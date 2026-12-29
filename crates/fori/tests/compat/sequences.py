@@ -13,6 +13,9 @@ import tempfile
 
 from mixed_checks import check, controls, Loss
 from mixed_steps import coverage, date_edit, fixture, INPUT, series
+import mixed_packs
+from scenarios import _patch_payload
+from state import index as decode_index
 from run import binary, difference, KINDS, Repo
 
 
@@ -60,17 +63,36 @@ def pack_contents(r, data):
 
 def state(r):
     result = r.state()
+    mixed_packs.normalize(r, result)
     key = 'repo/.git/objects/info/packs'
     if key in result:
-        # Pack names hash the encoding, not just the object IDs. Only normalize
-        # a well-formed advertisement of exactly the indexed packs on disk.
+        # Pack names hash the encoding, not just the object IDs.
         mode, listing = result[key]
+        if not isinstance(listing, bytes):
+            return result
         packs = sorted((r.root/'.git/objects/pack').glob('pack-*.pack'))
         expected = [b'P '+p.name.encode()+b'\n' for p in packs]
         if (listing.endswith(b'\n\n') and sorted(listing[:-1].splitlines(True)) == expected
                 and all(p.with_suffix('.idx').is_file() for p in packs)):
             result[key] = mode, 'all indexed packs'
+        else:
+            result[key] = mode, mixed_packs.advertised_subset(r, listing, expected)
     return result
+
+
+def index_times(r):
+    # Evidence only: never compare wall clocks between independent fixtures.
+    directory = r.root/'.git'
+    if r.cwd != r.root:
+        directory = directory/'worktrees'/r.cwd.name
+    path = directory/'index'
+    try:
+        meta = path.stat()
+    except FileNotFoundError:
+        return None
+    entries = []
+    decode_index(path.read_bytes(), r.cwd, r.algo, timestamps=entries)
+    return dict(ctime=divmod(meta.st_ctime_ns, 10**9), mtime=divmod(meta.st_mtime_ns, 10**9), entries=entries)
 
 
 def perform(r, inputs, item, mixed, refused):
@@ -89,6 +111,7 @@ def perform(r, inputs, item, mixed, refused):
         for obj in (r.root/'.git/objects').glob('[0-9a-f][0-9a-f]/*'):
             os.utime(obj, (r.object_time, r.object_time))
     data = inputs.get(cmd, INPUT.get(cmd, '').encode())
+    r.index_before = index_times(r)
     if mixed and item['fori']:
         before = r.state(raw=True)
         code, out, err = r.call(mixed, args, data)
@@ -109,7 +132,7 @@ def perform(r, inputs, item, mixed, refused):
         out = b''
     if cmd == 'pack-objects' and not code:
         out = pack_contents(r, out)
-    if cmd == 'fsck' and not code and re.fullmatch(
+    if cmd in ('fsck', 'fsck-objects') and not code and re.fullmatch(
             rb'(?:dangling (?:blob|tree|commit|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})\n)+', out):
         # Object traversal order depends on packing; retain multiplicity.
         out = b''.join(sorted(out.splitlines(keepends=True)))
@@ -152,8 +175,10 @@ def ref_image(snapshot):
     return dict(refs=refs, records=records)
 
 
-def record_step(history, item, states):
+def record_step(history, item, states, repos):
     row = dict(step=item, oracle=ref_image(states[0]), mixed=ref_image(states[1]))
+    for repo in repos:
+        row[repo.base.name]['index_times'] = dict(before=repo.index_before, after=index_times(repo))
     history.append(json.dumps(row, default=os.fsdecode, separators=(',', ':')).encode()+b'\n')
 
 
@@ -163,6 +188,27 @@ def save_history(path, history):
     with gzip.open(tmp, 'wb', compresslevel=1) as stream:
         stream.writelines(history)
     tmp.replace(target)
+
+
+def compare_bundles(repos, item, results, verified):
+    # An earlier pack can affect even a later upstream bundle's compression.
+    # Only inspect this recipe's named file after both commands succeeded.
+    name = 'bundle'+str(item['n'])
+    if (item['args'] == ['bundle', 'create', '../'+name, '--all']
+            and all(result.get('status') == 0 for result in results)):
+        images = [result['state'].get(name) for result in results]
+        if images[0] != images[1] and all(isinstance(v, tuple) and isinstance(v[1], bytes) for v in images):
+            values = [_patch_payload.observe(repo, ('bundle', 'create', '-', '--all'), image[1])
+                      for repo, image in zip(repos, images)]
+            if isinstance(values[0], tuple) and values[0] == values[1]:
+                verified[name] = images
+    # Later edits, deletion, mode changes and unsuccessful decoding must
+    # remain observable. Do not alter the raw unsupported-refusal snapshots.
+    for key, original in verified.items():
+        if all(result.get('state', {}).get(key) == old for result, old in zip(results, original)):
+            for result in results:
+                mode, _ = result['state'][key]
+                result['state'][key] = mode, 'verified bundle'
 
 
 def replay(opts, steps, refused, history):
@@ -179,11 +225,13 @@ def replay(opts, steps, refused, history):
                 r.env['GIT_TEMPLATE_DIR'] = str(templates)
         inputs = [fixture(r, opts.kind) for r in repos]
         failure = None
+        verified = {}
         for item in steps:
             left, right = [perform(r, data, item, i and opts.fori, refused)
                            for i, (r, data) in enumerate(zip(repos, inputs))]
+            compare_bundles(repos, item, (left, right), verified)
             record_step(history, item, [result['state'] if 'state' in result else state(repo)
-                                        for repo, result in zip(repos, (left, right))])
+                                        for repo, result in zip(repos, (left, right))], repos)
             for field in ('refusal changed state', 'state', 'status', 'stdout'):
                 delta = difference(left.get(field), right.get(field))
                 if delta:

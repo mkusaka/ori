@@ -1,5 +1,5 @@
 //! Resolve the editor and load the optional draft before taking the index lock.
-use super::message::Options;
+use super::message::{Cleanup, Options};
 use crate::{
     Context,
     config::editor::{comment, strip},
@@ -49,17 +49,145 @@ impl Editor {
         }
         Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec(), template }))
     }
-    pub(super) fn instructions(&self, text: &mut Vec<u8>, allow_empty: bool) {
+    pub(super) fn choose_prefix(
+        &mut self,
+        ctx: &Context<'_>,
+        opts: &Options,
+        reused: &mut Option<Vec<u8>>,
+        prefix: &[u8],
+    ) -> Result<()> {
+        let configured = ctx.repo.config.entries().rev().find_map(|(_, key, value)| {
+            matches!(key, b"core.commentchar" | b"core.commentstring").then_some(value).flatten()
+        });
+        if !configured.is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) {
+            return Ok(());
+        }
+        if reused.is_none() && self.template.is_none() {
+            *reused = Some(opts.read(ctx)?);
+        }
+        let text = reused.as_deref().or(self.template.as_deref()).unwrap_or_default();
+        let mut choices = *b"#;@!$%^&|:";
+        for data in [prefix, text] {
+            for line in data.split(|&b| matches!(b, b'\r' | b'\n')) {
+                if let Some(ch) = line.first()
+                    && let Some(slot) = choices.iter_mut().find(|s| **s == *ch)
+                {
+                    *slot = 0;
+                }
+            }
+        }
+        let ch = choices.into_iter().find(|&ch| ch != 0).ok_or_else(|| {
+            Error::invalid("unable to select a comment character that is not used\nin the current commit message")
+        })?;
+        self.prefix.clear();
+        self.prefix.push(ch);
+        Ok(())
+    }
+    pub(super) fn status<H: fori_core::HashKind>(
+        &self,
+        ctx: &mut Context<'_>,
+        opts: &Options,
+        old_tree: Option<fori_core::Id<H>>,
+        author: &[u8],
+        committer: &[u8],
+    ) -> Result<Vec<u8>> {
+        if !opts.include_status {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.prefix);
+        out.push(b'\n');
+        let start = out.len();
+        if let Some(end) = author.iter().rposition(|&b| b == b'>')
+            && let Some(identity) = author.get(..=end)
+        {
+            if !committer.starts_with(identity) {
+                out.extend_from_slice(&self.prefix);
+                out.extend_from_slice(b" Author:    ");
+                out.extend_from_slice(identity);
+                out.push(b'\n');
+            }
+            if opts.show_date() {
+                out.extend_from_slice(&self.prefix);
+                out.extend_from_slice(b" Date:      ");
+                let date = author.get(identity.len()..).unwrap_or_default().trim_ascii();
+                crate::for_each_ref::object::date_value(date, b"normal", &mut out)?;
+                out.push(b'\n');
+            }
+        }
+        // ident.c considers the committer sufficiently specified on Unix
+        // when the address was explicitly configured or supplied.
+        if std::env::var_os("GIT_COMMITTER_EMAIL").is_none()
+            && ctx.repo.config.get("committer.email").is_none()
+            && ctx.repo.config.get("user.email").is_none()
+            && let Some(end) = committer.iter().rposition(|&b| b == b'>')
+            && let Some(identity) = committer.get(..=end)
+        {
+            out.extend_from_slice(&self.prefix);
+            out.extend_from_slice(b" Committer: ");
+            out.extend_from_slice(identity);
+            out.push(b'\n');
+        }
+        if out.len() != start {
+            out.extend_from_slice(&self.prefix);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&crate::status::draft(ctx, &opts.status, opts.all, opts.amend, &self.prefix)?);
+        if opts.verbose > 0 {
+            // A verbose patch is deliberately not commented. The cut line
+            // separates it from the message, including a user-written diff.
+            if opts.cleanup != Cleanup::Scissors {
+                self.scissors(&mut out);
+            }
+            let twice = opts.verbose > 1;
+            let baseline = match old_tree {
+                Some(id) => id,
+                None => fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?,
+            };
+            if twice {
+                out.extend_from_slice(b"Changes to be committed:\n");
+            }
+            crate::diff_tree::status_patch(ctx, !opts.all, twice, Some(baseline), &mut out)?;
+            if twice && !opts.all {
+                let mut unstaged = Vec::new();
+                crate::diff_tree::status_patch::<H>(ctx, false, true, None, &mut unstaged)?;
+                if !unstaged.is_empty() {
+                    out.extend_from_slice(
+                        b"--------------------------------------------------\nChanges not staged for commit:\n",
+                    );
+                    out.extend_from_slice(&unstaged);
+                }
+            }
+        }
+        Ok(out)
+    }
+    // Git wt-status.c:wt_status_append_cut_line.
+    const CUT: &'static [u8] = b" ------------------------ >8 ------------------------\n";
+    fn scissors(&self, text: &mut Vec<u8>) {
+        for line in
+            [Self::CUT, b" Do not modify or remove the line above.\n", b" Everything below it will be ignored.\n"]
+        {
+            text.extend_from_slice(&self.prefix);
+            text.extend_from_slice(line);
+        }
+    }
+    pub(super) fn instructions(&self, text: &mut Vec<u8>, opts: &Options) {
         if !text.is_empty() && !text.ends_with(b"\n") {
             text.push(b'\n');
         }
         text.push(b'\n');
+        if opts.cleanup == Cleanup::Scissors {
+            self.scissors(text);
+            return;
+        }
         text.extend_from_slice(&self.prefix);
         text.extend_from_slice(b" Please enter the commit message for your changes. Lines starting\n");
         text.extend_from_slice(&self.prefix);
         text.extend_from_slice(b" with '");
         text.extend_from_slice(&self.prefix);
-        text.extend_from_slice(if allow_empty {
+        text.extend_from_slice(if opts.cleanup != Cleanup::Strip {
+            b"' will be kept; you may remove them yourself if you want to.\n"
+        } else if opts.allow_empty_message {
             b"' will be ignored.\n"
         } else {
             b"' will be ignored, and an empty message aborts the commit.\n"
@@ -80,12 +208,27 @@ impl Editor {
         }
         Ok(command.status().map_err(|e| Error::io("run editor", path, e))?.success())
     }
-    pub(super) fn cleanup(&self, message: &mut Vec<u8>) -> bool {
+    pub(super) fn cleanup(&self, message: &mut Vec<u8>, opts: &Options) -> bool {
+        let mode = opts.cleanup;
+        if mode == Cleanup::Scissors || opts.verbose > 0 {
+            let mut offset = 0;
+            for line in message.split_inclusive(|&b| b == b'\n') {
+                if line.strip_prefix(self.prefix.as_slice()) == Some(Self::CUT) {
+                    break;
+                }
+                offset += line.len();
+            }
+            message.truncate(offset);
+        }
+        if mode == Cleanup::Verbatim {
+            return false;
+        }
+        let comment = (mode == Cleanup::Strip).then_some(self.prefix.as_slice());
         let draft = std::mem::take(message);
-        strip(&draft, Some(&self.prefix), message);
+        strip(&draft, comment, message);
         let Some(template) = &self.template else { return false };
         let mut initial = Vec::new();
-        strip(template, Some(&self.prefix), &mut initial);
+        strip(template, comment, &mut initial);
         message.strip_prefix(initial.as_slice()).is_some_and(|rest| {
             rest.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
         })

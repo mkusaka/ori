@@ -3,7 +3,7 @@
 use super::{Context, ExitStatus, Snapshot, working};
 use crate::{output_error, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
-use fori_diff::text::{Unified, Workspace, is_binary};
+use fori_diff::text::{Workspace, is_binary};
 use fori_work::{Cleaner, Untracked};
 use std::io::{self, BufRead, Write};
 
@@ -18,6 +18,7 @@ struct Selection<'a> {
     path: &'a [u8],
     mode: u32,
     data: Vec<u8>,
+    stat: fori_index::StatData,
 }
 
 pub(super) fn select<H: HashKind>(
@@ -41,6 +42,7 @@ pub(crate) fn plan<H: HashKind>(
     if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
         return Err(Error::unsupported("patch on sparse or unmerged index"));
     }
+    let unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
     crate::effects::index::check_write_config(ctx)?;
     let policy = working::policy(ctx)?;
     let store = ctx.objects::<H>()?;
@@ -79,6 +81,7 @@ pub(crate) fn plan<H: HashKind>(
     let mut selected = Vec::new();
     let mut input = io::stdin().lock();
     let mut shown = false;
+    let mut binary = false;
     let mut quit = false;
     for (e, file) in files {
         if quit {
@@ -90,16 +93,17 @@ pub(crate) fn plan<H: HashKind>(
         if !e.flags.intent_to_add {
             store.read(&e.id, &mut old)?;
         }
-        let work_mode = if let Some(f) = file {
+        let (work_mode, stat) = if let Some(f) = file {
             let read = cleaner.read(e.path, f, &mut new)?;
-            working::mode(&read.stat, Some(e.mode), policy)?
+            (working::mode(&read.stat, Some(e.mode), policy)?, read.stat.stat)
         } else {
-            0
+            (0, Default::default())
         };
         if old == new && work_mode == e.mode && !e.flags.intent_to_add {
             continue;
         }
         if is_binary(&old) || is_binary(&new) {
+            binary = true;
             continue;
         }
         let id = hash_object::<H>(ObjectKind::Blob, &new)?;
@@ -107,7 +111,7 @@ pub(crate) fn plan<H: HashKind>(
         let new_hex = id.hex();
         let before = revision::abbreviated(&store, e.id, &old_hex, minimum)?;
         let after = revision::abbreviated(&store, id, &new_hex, minimum)?;
-        workspace.unified(&old, &new, Unified::default(), &mut patch)?;
+        workspace.unified(&old, &new, unified, &mut patch)?;
         let mut header = Vec::new();
         for part in [b"diff --git a/".as_slice(), e.path, b" b/", e.path, b"\n"] {
             header.extend_from_slice(part);
@@ -134,6 +138,26 @@ pub(crate) fn plan<H: HashKind>(
             write!(header, " {:o}", e.mode).map_err(output_error)?;
         }
         header.push(b'\n');
+        // Empty additions and deletions have no @@ lines, but the file
+        // header is still a selectable change. Never infer assent from EOF.
+        if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) && mode != Mode::Edit {
+            shown = true;
+            ctx.out.write_all(&header).map_err(output_error)?;
+            let prompt = if file.is_none() {
+                b"(1/1) Stage deletion [y,n,q,a,d,p,P,?]? "
+            } else {
+                b"(1/1) Stage addition [y,n,q,a,d,p,P,?]? "
+            };
+            let decision = answer(ctx.out, &mut input, prompt)?;
+            ctx.out.write_all(b"\n").map_err(output_error)?;
+            if decision == b'q' {
+                break;
+            }
+            if matches!(decision, b'y' | b'a') {
+                selected.push(Selection { path: e.path, mode: work_mode, data: Vec::new(), stat });
+            }
+            continue;
+        }
         if e.flags.intent_to_add {
             header.extend_from_slice(b"--- /dev/null\n");
         } else {
@@ -184,13 +208,13 @@ pub(crate) fn plan<H: HashKind>(
                 let [start, end] = bounds else { continue };
                 let hunk = patch.get(*start..*end).ok_or_else(|| Error::corrupt("hunk offsets"))?;
                 let action = if file.is_none() {
-                    "deletion"
+                    "deletion [y,n,q,a,d,p,P,?]"
                 } else if e.flags.intent_to_add {
-                    "addition"
+                    "addition [y,n,q,a,d,e,p,P,?]"
                 } else {
-                    "hunk"
+                    "this hunk [y,n,q,a,d,e,p,P,?]"
                 };
-                let prompt = format!("({}/{count}) Stage this {action} [y,n,q,a,d,e,p,P,?]? ", i.saturating_add(1));
+                let prompt = format!("({}/{count}) Stage {action}? ", i.saturating_add(1));
                 loop {
                     ctx.out.write_all(hunk).map_err(output_error)?;
                     match answer(ctx.out, &mut input, prompt.as_bytes())? {
@@ -206,8 +230,27 @@ pub(crate) fn plan<H: HashKind>(
                         }
                         b'd' => break 'hunks,
                         b'e' => {
-                            let edited = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", hunk)?;
-                            chosen.extend_from_slice(&edited);
+                            let mut draft = hunk.to_vec();
+                            let accepted = loop {
+                                draft = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
+                                if draft.is_empty() {
+                                    break false;
+                                }
+                                if edit_hunk(&old, &mut chosen, &draft)? {
+                                    break true;
+                                }
+                                if answer(
+                                    ctx.out,
+                                    &mut input,
+                                    b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ",
+                                )? != b'y'
+                                {
+                                    break false;
+                                }
+                            };
+                            if !accepted {
+                                continue;
+                            }
                         }
                         b'p' | b'P' => continue,
                         _ => {
@@ -233,10 +276,15 @@ pub(crate) fn plan<H: HashKind>(
         if file.is_none() && data.is_empty() {
             new_mode = 0;
         }
-        selected.push(Selection { path: e.path, mode: new_mode, data });
+        // Only the full, unchanged worktree image can vouch for stat data.
+        // A partial or edited hunk must remain visible to diff-files.
+        let stat = if new_mode == work_mode && data == new { stat } else { Default::default() };
+        selected.push(Selection { path: e.path, mode: new_mode, data, stat });
     }
     if !shown {
-        ctx.out.write_all(b"No changes.\n").map_err(output_error)?;
+        ctx.out
+            .write_all(if binary { b"Only binary files changed.\n" } else { b"No changes.\n" })
+            .map_err(output_error)?;
     }
     if selected.is_empty() {
         return Ok(None);
@@ -249,7 +297,7 @@ pub(crate) fn plan<H: HashKind>(
             working::Action::Remove
         } else {
             let id = tx.write(ObjectKind::Blob, &file.data)?;
-            working::Action::Stage(0, id, file.mode, Default::default(), Default::default())
+            working::Action::Stage(0, id, file.mode, file.stat, Default::default())
         };
         updates.push(file.path, action);
     }
@@ -258,18 +306,56 @@ pub(crate) fn plan<H: HashKind>(
     held.bind(base)?.check(ctx, updates).map(Some)
 }
 
+// Validate an edit against the selected prefix, never against a new index
+// read. An invalid edit must not discard earlier choices or reach publication.
+fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8]) -> Result<bool> {
+    let start = chosen.len();
+    // Like git apply, stop the body at trailing non-diff text. Do not
+    // silently drop changes following an invalid line inside a hunk.
+    let mut trailing = false;
+    let mut malformed = false;
+    for line in draft.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"@@ ") || matches!(line.first(), Some(b'+' | b'-' | b' ' | b'\n' | b'\\')) {
+            if trailing {
+                malformed = true;
+                break;
+            }
+            chosen.extend_from_slice(line);
+        } else {
+            trailing = true;
+        }
+    }
+    if !malformed && draft.starts_with(b"@@ ") && chosen.len() > start {
+        match crate::apply::selected(old, chosen, false, true) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => (),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    chosen.truncate(start);
+    Ok(false)
+}
+
 fn answer(out: &mut dyn Write, input: &mut impl BufRead, prompt: &[u8]) -> Result<u8> {
     use std::io::Read;
-    out.write_all(prompt).and_then(|()| out.flush()).map_err(output_error)?;
+    let keys = prompt.rsplit(|&b| b == b'[').next().unwrap_or_default();
     let mut line = Vec::new();
-    if input.take(4097).read_until(b'\n', &mut line).map_err(|e| Error::io("read answer", "stdin", e))? == 0 {
-        return Ok(b'q');
+    loop {
+        out.write_all(prompt).and_then(|()| out.flush()).map_err(output_error)?;
+        line.clear();
+        if input.take(4097).read_until(b'\n', &mut line).map_err(|e| Error::io("read answer", "stdin", e))? == 0 {
+            return Ok(b'q');
+        }
+        if line.len() > 4096 {
+            return Err(Error::invalid("answer too long"));
+        }
+        match line.trim_ascii() {
+            [one] if b"ynqadepP?".contains(one) && keys.contains(one) => return Ok(*one),
+            [one] => writeln!(out, "Unknown command '{}' (use '?' for help)", char::from(*one)),
+            [] => continue,
+            text => writeln!(out, "Only one letter is expected, got '{}'", String::from_utf8_lossy(text)),
+        }
+        .map_err(output_error)?;
     }
-    if line.len() > 4096 {
-        return Err(Error::invalid("answer too long"));
-    }
-    Ok(match line.trim_ascii() {
-        [one] => *one,
-        _ => b'?',
-    })
 }

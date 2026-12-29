@@ -1,6 +1,6 @@
 """Object plumbing and interchange of patches, mail and archives."""
 
-from . import step
+from . import step, _patch_payload as patch_payload
 
 
 def hashing(r):
@@ -160,6 +160,8 @@ def archive(r):
     yield step('archive', '--prefix=dir/', 'HEAD')
     yield step('archive', '--format=zip', 'HEAD')
     yield step('archive', '--format=tgz', 'HEAD')
+    yield step('archive', '--format=zip', '-0', 'HEAD')
+    yield step('archive', '--format=tgz', '-0', 'HEAD')
     yield step('archive', '--format=tar', 'HEAD', 'sub')
 
 
@@ -192,9 +194,16 @@ def bundle_create(r):
     r.write('file', b'one\n')
     r.setup('add', 'file')
     r.setup('commit', '-qm', 'root')
-    r.setup('repack', '-ad')
-    yield step('bundle', 'create', 'out.bundle', '--all')
     yield step('bundle', 'create', '--version=3', '-', 'HEAD')
+    r.setup('repack', '-ad')
+    # The packed fixture reuses identical compressed records. The file is
+    # compared byte for byte by the normal state check, without a decoder.
+    yield step('bundle', 'create', 'out.bundle', '--all')
+    patch_payload.verify_bundle(r, (r.cwd / 'out.bundle').read_bytes())
+    yield step('bundle', 'create', '--version=3', '-', 'HEAD')
+
+
+archive.observe = bundle_create.observe = patch_payload.observe
 
 
 def series(r):
@@ -300,6 +309,31 @@ def apply_paths(r):
         b'diff --git a/sub/x b/sub/y\nsimilarity index 100%\nrename from sub/x\nrename to sub/y\n'))
     yield step('apply', '--directory=prefix', data=(
         b'diff --git a/sub/y b/sub/y\nold mode 100644\nnew mode 100755\n'))
+
+
+def range_diff(r):
+    def add(name, data, subject):
+        r.write(name, data)
+        r.setup('add', name)
+        r.setup('commit', '-qm', subject)
+
+    base = b''.join(b'line%d\n' % n for n in range(15))
+    add('f', base, 'base')
+    r.setup('tag', 'base')
+    add('a', b'first\n', 'first')
+    add('f', base.replace(b'line7', b'changed'), 'change line')
+    add('b', b'b\n', 'dropped')
+    add('c', b'c\n', 'common')
+    r.setup('tag', 'v1')
+    r.setup('checkout', '-qb', 'v2', 'base')
+    add('a', b'first\n', 'renamed title')
+    add('new', b'new\n', 'inserted')
+    add('f', base.replace(b'line7', b'other'), 'second title')
+    add('c', b'c\n', 'common')
+    yield step('range-diff', 'base', 'v1', 'v2')
+    yield step('range-diff', '-s', 'v1...v2')
+    yield step('range-diff', '--creation-factor=10', 'base..v1', 'base..v2')
+    yield step('range-diff', '-U0', '--right-only', '--abbrev=10', 'base', 'v1', 'v2')
 
 
 def cherry(r):
@@ -427,6 +461,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stripspace': whitespace, 'patches.ignore': ignores, 'patches.attrs': attributes,
          'patches.describe': descriptions, 'patches.names': names, 'patches.patch-id': patch_ids,
          'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
+         'patches.range-diff': range_diff,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,

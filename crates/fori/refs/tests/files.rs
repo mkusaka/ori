@@ -9,6 +9,9 @@ use std::{fs, path::PathBuf, process::Command};
 #[path = "support/lifecycle.rs"]
 mod lifecycle;
 #[cfg(unix)]
+#[path = "support/drop.rs"]
+mod log_drop;
+#[cfg(unix)]
 #[path = "support/transactions.rs"]
 mod transactions;
 
@@ -111,6 +114,113 @@ fn fixture(algo: &str, tables: bool, suffix: &str) -> std::io::Result<Repo> {
 
 #[cfg(unix)]
 #[test]
+fn files_auto_pack_threshold() -> Test {
+    let repo = fixture("sha1", false, "auto-pack")?;
+    repo.git(&["pack-refs", "--all"]);
+    let dir = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&dir, &dir);
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let first = dir.join("refs/heads/auto-0");
+    fs::create_dir_all(dir.join("refs/heads"))?;
+    for i in 0..15 {
+        fs::write(dir.join(format!("refs/heads/auto-{i}")), &oid)?;
+    }
+    let needed = || repo.command(&["maintenance", "is-needed", "--auto", "--task=pack-refs"]).status();
+    assert_eq!(needed()?.code(), Some(1));
+    assert!(!store.pack_required(|_| true)?);
+    store.pack_selected(true, true, |_| true, |_| Ok(None))?;
+    assert!(first.is_file());
+    fs::write(dir.join("refs/heads/auto-15"), &oid)?;
+    assert!(!store.pack_required(|name| name != b"refs/heads/auto-15")?);
+    assert_eq!(needed()?.code(), Some(0));
+    assert!(store.pack_required(|_| true)?);
+    assert!(first.is_file());
+    store.pack_selected(true, true, |_| true, |_| Ok(None))?;
+    assert!(!first.exists());
+    assert_eq!(repo.git(&["rev-parse", "auto-0"]), oid);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reftable_auto_pack_threshold() -> Test {
+    let repo = fixture("sha256", true, "auto-pack")?;
+    repo.git(&["pack-refs", "--all"]);
+    let dir = repo.0.join(".git");
+    let store = fori_refs::Reftable::<Sha256>::new(&dir);
+    let path = dir.join("reftable/tables.list");
+    for (name, expected) in [("refs/tags/a", false), ("refs/tags/b", true)] {
+        let status =
+            repo.command(&["update-ref", name, "HEAD"]).env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0").status()?;
+        assert!(status.success());
+        let before = fs::read(&path)?;
+        let needed = repo.command(&["maintenance", "is-needed", "--auto", "--task=pack-refs"]).status()?;
+        assert_eq!(needed.code(), Some(i32::from(!expected)));
+        assert_eq!(store.optimize_required()?, expected);
+        assert_eq!(fs::read(&path)?, before);
+        store.optimize(true)?;
+        assert_eq!(fs::read(&path)? != before, expected);
+        assert_eq!(repo.git(&["rev-parse", name]), repo.git(&["rev-parse", "HEAD"]));
+    }
+    Ok(())
+}
+
+#[test]
+fn initial_packed_veto_leaves_no_loose_or_packed_references() -> Test {
+    struct Probe<'a> {
+        dir: &'a std::path::Path,
+        seen: Vec<Phase>,
+        veto: bool,
+    }
+    impl TransactionHook for Probe<'_> {
+        fn run(&mut self, phase: Phase, input: &[u8]) -> fori_core::Result<()> {
+            assert!(input.ends_with(b" refs/remotes/origin/main\n"));
+            assert!(!self.dir.join("refs/remotes").exists());
+            assert!(!self.dir.join("packed-refs").exists());
+            assert_eq!(self.dir.join("packed-refs.lock").exists(), self.seen.len() >= 2);
+            self.seen.push(phase);
+            if self.veto && self.seen.len() == 4 {
+                return Err(fori_core::Error::invalid("packed veto"));
+            }
+            Ok(())
+        }
+    }
+    let repo = Repo(std::env::temp_dir().join(format!("fori-initial-{}", std::process::id())));
+    fs::create_dir(&repo.0)?;
+    repo.git(&["init", "--object-format=sha1", "--ref-format=files", "-b", "main"]);
+    let dir = repo.0.join(".git");
+    let files = Files::<Sha1>::new(&dir, &dir);
+    let name = RefName::new(b"refs/remotes/origin/main")?;
+    let tree = String::from_utf8(repo.git(&["write-tree"]))?;
+    let id = Id::parse(repo.git(&["commit-tree", "-m", "first", tree.trim()]).trim_ascii())?;
+    let edits =
+        [Edit { name, change: Change::Set(id), expected: Expected::Missing, follow: Follow::NoDeref, message: b"" }];
+    for veto in [true, false] {
+        let mut probe = Probe { dir: &dir, seen: Vec::new(), veto };
+        let tx = Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1 +0000",
+            logs: LogPolicy::Existing,
+            hook: Some(&mut probe),
+        };
+        let result = files.initialize_packed(tx, |_| Ok(None));
+        let mut expected = vec![Phase::Preparing, Phase::Prepared, Phase::Preparing, Phase::Prepared];
+        if veto {
+            expected.push(Phase::Aborted);
+            assert!(result.is_err());
+        } else {
+            result?;
+        }
+        assert_eq!(probe.seen, expected);
+        assert!(!dir.join("packed-refs.lock").exists());
+        assert!(!dir.join("refs/remotes").exists());
+        assert_eq!(files.resolve(name)?.id, (!veto).then_some(id));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn relocation_veto_preserves_only_existing_parents() -> Test {
     struct Veto(bool);
     impl TransactionHook for Veto {
@@ -172,11 +282,37 @@ fn linked_reftable_locks_only_stacks_with_updates() -> Test {
     let store = fori_refs::Reftable::<Sha1>::with_common_dir(&private, &common);
     let id = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing linked HEAD")?;
     let locks = [&common, &private].map(|d| d.join("reftable/tables.list.lock"));
+    // With both acquisitions blocked, the first failure identifies the lock
+    // order without depending on scheduler timing or an observation window.
+    for lock in &locks {
+        fs::write(lock, b"foreign")?;
+    }
+    let edits = [Edit {
+        name: RefName::new(b"HEAD")?,
+        expected: Expected::Id(id),
+        change: Change::Set(Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?),
+        follow: Follow::Dereference,
+        message: b"move linked HEAD",
+    }];
+    let attempt = store.prepare(Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    });
+    let err = attempt.err().ok_or("unexpected success with both locks held")?;
+    assert!(matches!(err.reason(), fori_core::Reason::Locked(path) if path.starts_with(&private)));
+    for lock in &locks {
+        assert_eq!(fs::read(lock)?, b"foreign");
+        fs::remove_file(lock)?;
+    }
     for (name, expected) in [
         ("refs/heads/other", [true, false]),
         ("ORIG_HEAD", [false, true]),
         ("refs/worktree/other", [false, true]),
         ("refs/heads/topic", [true, true]),
+        // Same target, but only HEAD is explicit and the branch value is unchanged.
+        ("HEAD", [false, true]),
     ] {
         for busy in [false, true] {
             for (lock, needed) in locks.iter().zip(expected) {

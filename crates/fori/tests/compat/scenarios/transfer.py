@@ -446,6 +446,11 @@ def separate_clone(r):
     yield step('clone', '-q', '--no-checkout', '--separate-git-dir', '../admin/.git',
                '--template=', '--ref-storage-format='+refs, '.', '../checkout')
     r.setup('-C', '../checkout', 'fsck', '--full', '--strict')
+    # t5601: clone a gitfile itself, then fetch via either spelling.
+    yield step('clone', '-q', '--template=', '--ref-format='+refs, '../checkout/.git', '../again')
+    yield step('-C', '../again', 'fetch', '-q', '../checkout/.git')
+    yield step('-C', '../again', 'fetch', '-q', '../checkout')
+    r.setup('-C', '../again', 'fsck', '--full', '--strict')
 
 
 def fetch_options(r):
@@ -509,6 +514,114 @@ def init_templates(r):
     yield step('-C', '../work', 'init', '-q', '--template=')
     yield step('-C', '../work', 'init', '-q', '--template=', '--separate-git-dir=../moved/.git')
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
+
+
+def linked_bundle(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked', 'HEAD')
+    r.write('../linked/only-there', b'detached\n')
+    r.setup('-C', '../linked', 'add', 'only-there')
+    r.setup('-C', '../linked', 'commit', '-qm', 'detached only')
+    yield step('bundle', 'create', '-', '--all')
+    yield step('-C', '../linked', 'bundle', 'create', '-', '--all')
+
+
+def observe_linked_bundle(r, args, data):
+    from ._patch_payload import verify_bundle
+    # Header names and order are significant, including other worktrees.
+    # A fresh upstream receiver must recover the entire detached history.
+    header, sep, _ = data.partition(b'\n\n')
+    assert sep
+    tip = r.setup('-C', '../linked', 'rev-parse', 'HEAD').strip()
+    assert tip + (b' HEAD' if args[0] == '-C' else b' worktrees/linked/HEAD') in header.splitlines()
+    head, objects = verify_bundle(r, data)
+    assert any(record.startswith(tip + b' commit ') for record in objects)
+    return header, head, objects
+
+
+linked_bundle.observe = observe_linked_bundle
+
+
+def clone_bundle(r):
+    seed(r)
+    r.setup('tag', 'v1')
+    r.setup('bundle', 'create', '../full.bundle', '--all')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    yield step('ls-remote', '--symref', '../full.bundle')
+    for dest, flags in [('../from-bundle', []), ('../bare/.git', ['--bare']), ('../one', ['--single-branch','-b','main'])]:
+        yield step('clone', '-q', '--template=', '--ref-format='+refs, *flags, '../full.bundle', dest)
+        assert r.setup('-C', dest, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        r.setup('-C', dest, 'fsck', '--full', '--strict')
+    r.setup('bundle', 'create', '../without-head.bundle', 'main')
+    for branch in ('main', 'unborn'):
+        dest = '../without-head-' + branch
+        yield step('-c', 'init.defaultBranch='+branch, 'clone', '-q', '--template=', '--ref-format='+refs,
+                   '../without-head.bundle', dest)
+        r.setup('-C', dest, 'fsck', '--full', '--strict')
+
+
+def fetch_bundle(r):
+    r.setup('init', '-q', '--object-format='+r.algo, '-b', 'main', '../producer')
+    def src(*args):
+        return r.setup('-C', '../producer', *args)
+    r.write('../producer/file', b'first\\n')
+    src('add','file')
+    src('commit', '-qm', 'one')
+    src('bundle', 'create', '../first.bundle', '--all')
+    r.write('../producer/file', b'second\\n')
+    src('commit', '-qam', 'two')
+    src('bundle', 'create', '../incremental.bundle', 'main', '^main~1')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+echo "$1" >> phases
+cat >> phases
+''').chmod(0o755)
+    for flags in ([], ['--atomic']):
+        yield step('fetch', '-q', '--porcelain', *flags, '../incremental.bundle', 'main:refs/remotes/peer/main')
+        assert (r.root/'.git/FETCH_HEAD').read_bytes() == b''
+    assert (r.root/'phases').read_text().splitlines() == ['preparing', 'prepared', 'committed', 'aborted']
+    yield step('fetch', '-q', '--porcelain', '../first.bundle', 'main:refs/remotes/peer/main')
+    yield step('fetch', '-q', '--porcelain', '--atomic', '../incremental.bundle', 'main:refs/remotes/peer/main')
+    assert r.setup('rev-parse', 'refs/remotes/peer/main') == src('rev-parse', 'HEAD')
+    r.setup('fsck', '--full', '--strict')
+
+
+def clone_phases(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('tag', 'v1')
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.env['TRACE_DIR'] = str(r.base)
+    for event in ('reference-transaction', 'post-index-change', 'post-checkout'):
+        hook = r.write('../hooks/'+event, b'''#!/bin/sh
+kept=no
+for file in "$TRACE_DIR"/to/.git/objects/pack/*.keep; do
+    if test -f "$file"; then kept=yes; fi
+done
+case "$0" in
+    */reference-transaction)
+        rows=$(cat)
+        printf '%s %s %s\\n' "$1" "$kept" "$rows" >>"$TRACE_DIR/log"
+        case "$REFUSE:$1:$rows" in
+            head:prepared:*' ref:refs/heads/main HEAD') exit 1 ;;
+            second:prepared:*' refs/remotes/origin/main'*)
+                test ! -e "$TRACE_DIR/once" || exit 1
+                touch "$TRACE_DIR/once" ;;
+        esac ;;
+    */post-checkout) echo "post-checkout $kept" >>"$TRACE_DIR/log"; exit 7 ;;
+    *) echo "${0##*/} $kept" >>"$TRACE_DIR/log" ;;
+esac
+exit 0
+''')
+        hook.chmod(0o755)
+    for refuse in (['head', 'second', ''] if refs == 'files' else ['head', '']):
+        r.env['REFUSE'] = refuse
+        yield step('-c', 'core.hooksPath='+str(r.base/'hooks'), 'clone', '-q', '--template=',
+                   '--no-local', '--ref-format='+refs, '.', '../to')
+        if refuse:
+            assert not (r.base/'to').exists()
+    assert (r.base/'log').read_text().splitlines()[-2:] == ['post-index-change no', 'post-checkout no']
+    r.setup('-C', '../to', 'fsck', '--full', '--strict')
 
 
 def clone_ssh_arguments(r):
@@ -647,8 +760,14 @@ def mapped(r, ssh=False):
     r.setup('-C', '../source', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
             'commit', '--allow-empty', '-qm', 'new')
     yield step('fetch', '--porcelain', 'up', 'main')
-    yield step('fetch', '--append', '--porcelain', 'up', 'nested/topic')
-    yield step('fetch', '--append', '--porcelain', '--atomic', 'up', 'main:other', 'nested/topic:topic')
+    # An overlapping Git writer may already have opened the append fd.
+    import os
+    head = r.root/'.git/FETCH_HEAD'
+    with head.open('ab', buffering=0) as writer:
+        yield step('fetch', '--append', '--porcelain', 'up', 'nested/topic')
+        assert os.path.samestat(head.stat(), os.fstat(writer.fileno()))
+        yield step('fetch', '--append', '--porcelain', '--atomic', 'up', 'main:other', 'nested/topic:topic')
+        assert os.path.samestat(head.stat(), os.fstat(writer.fileno()))
     yield step('fetch', '--porcelain', url, 'refs/heads/*:refs/remotes/copy/*', '^refs/heads/skip')
     yield step('fetch', '--porcelain', '--atomic', url, 'nested/topic:other', 'main:extra')
     yield step('fetch', '--porcelain', url, 'nested/topic:other', 'main:extra')
@@ -904,7 +1023,7 @@ if test -f veto; then exit 1; fi
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),

@@ -26,15 +26,33 @@ fn deflate(mut input: &[u8], level: i32) -> Result<Vec<u8>> {
 }
 pub(super) fn gzip(data: &[u8], level: i32) -> Result<Vec<u8>> {
     let extra = match level {
-        1 => 4,
+        0 | 1 => 4,
         9 => 2,
         _ => 0,
     };
     let mut out = vec![31, 139, 8, 0, 0, 0, 0, 0, extra, 3];
-    out.extend_from_slice(&deflate(data, level)?);
+    if level == 0 {
+        // Git feeds zlib in 10 KiB tar records. At level zero the first
+        // complete record crossing 32 KiB flushes a stored block. Finish
+        // always writes one last block, even on an exact boundary.
+        let (blocks, tail) = data.as_chunks::<{ 40 * 1024 }>();
+        for block in blocks {
+            stored(&mut out, block, false)?;
+        }
+        stored(&mut out, tail, true)?;
+    } else {
+        out.extend_from_slice(&deflate(data, level)?);
+    }
     out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Ok(out)
+}
+fn stored(out: &mut Vec<u8>, block: &[u8], last: bool) -> Result<()> {
+    let size = u16::try_from(block.len()).map_err(|_| Error::invalid("oversized stored block"))?;
+    out.push(u8::from(last));
+    u16s(out, &[size, !size]);
+    out.extend_from_slice(block);
+    Ok(())
 }
 fn u16s(out: &mut Vec<u8>, values: &[u16]) {
     for x in values {

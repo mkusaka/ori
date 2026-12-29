@@ -11,7 +11,7 @@ pub(crate) struct MailPatch<'a> {
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
-        let (mut opts, _) = options(ctx, &[])?;
+        let (mut opts, _) = options(&ctx.repo.config, &[])?;
         opts.target = Target::Both;
         let patches = parse::parse(raw, &opts)?;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;

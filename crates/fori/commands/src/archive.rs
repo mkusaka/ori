@@ -81,7 +81,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             s if let Some(f) = s.strip_prefix(b"--format=") => fmt = Some(f),
             s if let Some(p) = s.strip_prefix(b"--prefix=") => opts.prefix = p,
             s if let Some(p) = s.strip_prefix(b"--output=") => opts.output = Some(OsStr::from_bytes(p)),
-            s if let Some(t) = s.strip_prefix(b"--mtime=@") => opts.time = Some(revision::number(t)? as u64),
+            s if let Some(t) = s.strip_prefix(b"--mtime=") => opts.time = Some(mtime(t)?),
             [b'-', ..] => return Err(Error::unsupported("archive option")),
             name if tree.is_none() => tree = Some(name),
             path => opts.paths.push(path),
@@ -182,6 +182,24 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     }
     Ok(ExitStatus::Success)
 }
+fn mtime(raw: &[u8]) -> Result<u64> {
+    let unsupported = || Error::unsupported("archive date expression");
+    if let Some(seconds) = raw.strip_prefix(b"@")
+        && seconds.iter().all(u8::is_ascii_digit)
+    {
+        // Without an explicit zone, approxidate reads short numbers as
+        // civil date components, not as seconds since the epoch.
+        let value = revision::number(seconds)? as u64;
+        return match value {
+            0..=99_999_999 => Err(unsupported()),
+            100_000_000..=4_102_444_799 => Ok(value),
+            _ => Ok(0),
+        };
+    }
+    let date =
+        fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| unsupported())?).map_err(|_| unsupported())?;
+    date.split_once(' ').and_then(|(s, _)| s.parse().ok()).ok_or_else(unsupported)
+}
 fn within(path: &[u8], dir: &[u8]) -> bool {
     path == dir || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with(b"/"))
 }
@@ -274,6 +292,11 @@ fn collect<H: HashKind>(
         }
         let mut name = opts.prefix.to_vec();
         name.extend_from_slice(&path);
+        // A prefix need not end in a slash. Its last component and the
+        // first tree component can form a reserved name together.
+        if !opts.prefix.is_empty() && !opts.prefix.ends_with(b"/") {
+            RepoPath::new(&name)?;
+        }
         if dir && !path.is_empty() {
             name.push(b'/');
         }
@@ -305,4 +328,40 @@ fn expand<H: HashKind>(mut data: &[u8], entry: &pretty::Entry<'_, H>) -> Result<
     }
     out.extend_from_slice(data);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_times() -> Result<()> {
+        assert_eq!(mtime(b"2002-02-02T02:02:02-0200")?, 1_012_622_522);
+        assert_eq!(mtime(b"@1700000000")?, 1_700_000_000);
+        assert_eq!(mtime(b"@4294967296 +0000")?, 4_294_967_296);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_entry_fields() {
+        let mut seed = 11u32;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mut name = vec![b'n'; i % 325];
+            if let Some(b) = name.get_mut(seed as usize % 325) {
+                *b = (seed >> 24) as u8;
+            }
+            let mode = match i % 5 {
+                0 => 0o120000,
+                1 => 0o100644,
+                2 => 0o100755,
+                3 => 0o040000,
+                _ => seed,
+            };
+            let entries = [Entry::<Sha1> { id: Id::null(), mode, name, data: vec![b'x'; i % 127] }];
+            let stamp = if i % 2 == 0 { u64::from(seed) } else { u64::MAX - u64::from(seed) };
+            let _ = tar::encode(&entries, Some(Id::null()), stamp, 2);
+            let _ = zip::encode(&entries, Some(Id::null()), stamp, 0);
+        }
+    }
 }

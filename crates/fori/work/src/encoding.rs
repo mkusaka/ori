@@ -35,12 +35,65 @@ enum Codec {
     Utf8,
     Ascii,
     Latin1,
+    ShiftJis,
     Utf16(Order),
     Utf32(Order),
 }
 pub(crate) struct Encoding<'a>(Codec, &'a [u8]);
 fn malformed() -> Error {
     Error::invalid("invalid working-tree-encoding data")
+}
+
+fn shift_jis(data: &[u8], path: &[u8], label: &[u8], check: bool) -> Result<String> {
+    let invalid = || {
+        Error::invalid(format!(
+            "failed to encode '{}' from {} to UTF-8",
+            String::from_utf8_lossy(path),
+            String::from_utf8_lossy(label)
+        ))
+    };
+    // The web codec also accepts CP932 extensions. Restrict lead bytes to
+    // JIS X 0208 and let the strict decoder validate trails and holes.
+    let mut bytes = data.iter();
+    while let Some(&lead) = bytes.next() {
+        match lead {
+            0..=0x7f | 0xa1..=0xdf => (),
+            0x81..=0x84 | 0x88..=0x9f | 0xe0..=0xea => {
+                bytes.next().ok_or_else(invalid)?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let codec = encoding_rs::SHIFT_JIS;
+    let text = codec.decode_without_bom_handling_and_without_replacement(data).ok_or_else(invalid)?;
+    // Check before the bijective punctuation substitutions below, since the
+    // web encoder expects its own character repertoire rather than iconv's.
+    if check {
+        let (encoded, _, errors) = codec.encode(&text);
+        if errors || encoded.as_ref() != data {
+            return Err(Error::invalid(format!(
+                "encoding '{}' from {} to UTF-8 and back is not the same",
+                String::from_utf8_lossy(path),
+                String::from_utf8_lossy(label)
+            )));
+        }
+    }
+    Ok(text
+        .chars()
+        .map(|ch| match ch {
+            '\\' => '¥',
+            '~' => '‾',
+            '～' => '〜',
+            '∥' => '‖',
+            '－' => '−',
+            '￠' => '¢',
+            '￡' => '£',
+            '￢' => '¬',
+            #[cfg(target_os = "macos")]
+            '―' => '—',
+            other => other,
+        })
+        .collect())
 }
 impl<'a> Encoding<'a> {
     pub(crate) fn select(attrs: &Resolved<'a>) -> Result<Self> {
@@ -64,6 +117,7 @@ impl<'a> Encoding<'a> {
                 b"" | b"UTF8" | b"UTF-8" => Codec::Utf8,
                 b"ASCII" | b"US-ASCII" => Codec::Ascii,
                 b"ISO-8859-1" | b"LATIN1" => Codec::Latin1,
+                b"SHIFT-JIS" | b"SHIFT_JIS" | b"SJIS" => Codec::ShiftJis,
                 b"UTF16" | b"UTF-16" | b"UTF16LE-BOM" | b"UTF-16LE-BOM" => Codec::Utf16(Order::Bom),
                 b"UTF16LE" | b"UTF-16LE" => Codec::Utf16(Order::Little),
                 b"UTF16BE" | b"UTF-16BE" => Codec::Utf16(Order::Big),
@@ -83,6 +137,12 @@ impl<'a> Encoding<'a> {
             Codec::Utf8 => return Ok(()),
             Codec::Ascii => return if data.is_ascii() { Ok(()) } else { Err(malformed()) },
             Codec::Latin1 => data.iter().copied().map(char::from).collect::<String>(),
+            Codec::ShiftJis => {
+                if data.is_ascii() && memchr::memchr2(b'\\', b'~', data).is_none() {
+                    return Ok(());
+                }
+                shift_jis(data, path, self.1, write.is_some_and(|c| c.check_roundtrip(self.1)))?
+            }
             Codec::Utf16(order) => {
                 let (little, bytes) = order.input(data, b"\xff\xfe", b"\xfe\xff", path, self.1)?;
                 let (pairs, tail) = bytes.as_chunks::<2>();

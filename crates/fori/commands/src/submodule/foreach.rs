@@ -63,7 +63,7 @@ pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]
             // Resolve the pointer without loading configuration from an
             // untrusted location outside this superproject.
             let actual =
-                Repository::resolve_git_dir(&dir, &dot)?.ok_or_else(|| Error::invalid("invalid submodule gitfile"))?;
+                Repository::resolve_child_git_dir(&dir)?.ok_or_else(|| Error::invalid("invalid submodule gitfile"))?;
             if actual != expected {
                 // Renaming the manifest section doesn't move an existing
                 // path-named gitdir. Still require a checked modules child
@@ -71,14 +71,14 @@ pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]
                 if name == path || actual != mapping::directory(&modules, path)? {
                     return Err(Error::invalid("unexpected submodule gitdir"));
                 }
-                let old = Repository::discover(&dir, &[])?;
+                let old = Repository::discover_child(&dir, &[])?;
                 if old.layout.git_dir != actual || old.layout.worktree.as_deref() != Some(&dir) {
                     return Err(Error::invalid("mismatched submodule worktree"));
                 }
             }
         }
         Ok(m) if m.is_dir() => {
-            if Repository::resolve_git_dir(&dir, &dot)?.is_none() {
+            if Repository::resolve_child_git_dir(&dir)?.is_none() {
                 return Ok(None);
             }
         }
@@ -146,12 +146,11 @@ impl Walk<'_> {
                 }
             }
             if self.recursive && populated(repo, root, entry.path, name)?.is_some() {
-                let mut child = Repository::discover(&dir, self.overrides)
+                let child = Repository::discover_child(&dir, self.overrides)
                     .map_err(|e| Error::invalid(format!("recursive foreach: {e}")))?;
                 if child.layout.worktree.as_deref() != Some(&dir) || child.layout.format != H::FORMAT {
                     return Err(Error::invalid("unexpected submodule repository"));
                 }
-                child.layout.index_file = child.layout.git_dir.join("index");
                 self.visit::<H>(&child, depth.saturating_add(1))
                     .map_err(|e| Error::invalid(format!("recursive foreach: {e}")))?;
             }

@@ -241,7 +241,12 @@ impl Options {
                 start = start.min(last);
                 end
             };
-            if start >= total || end <= start {
+            if start >= total {
+                let path = String::from_utf8_lossy(&self.path);
+                let unit = if total == 1 { "line" } else { "lines" };
+                return Err(Error::invalid(format!("file {path} has only {total} {unit}")));
+            }
+            if end <= start {
                 return Err(Error::invalid("blame range outside file"));
             }
             anchor = end.min(total);
@@ -404,7 +409,34 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
     let tree = history.get(position)?.tree;
     let mut reader = store.reader();
-    let (blob, data) = trace::start(&mut reader, tree, &opts.path)?;
+    let mut bases: Vec<_> = trace::start(&mut reader, position, tree, &opts.path)?.into_iter().collect();
+    if opts.revision.is_none() && !opts.first {
+        let path = ctx.repo.layout.git_dir.join("MERGE_HEAD");
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(Error::io("read", path, e)),
+        };
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            let id = Id::<H>::from_hex(line.trim_ascii_end()).ok_or_else(|| Error::invalid("invalid MERGE_HEAD"))?;
+            let parent = history.position(id)?;
+            if let Some(base) = trace::start(&mut reader, parent, history.get(parent)?.tree, &opts.path)? {
+                bases.push(base);
+            }
+        }
+    }
+    if bases.is_empty() {
+        if opts.revision.is_some() {
+            return Err(Error::invalid("missing blame path"));
+        }
+        let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
+        if !index.slots().any(|slot| index.path(slot).is_ok_and(|p| p == opts.path)) {
+            return Err(Error::invalid(format!("no such path '{}' in HEAD", String::from_utf8_lossy(&opts.path))));
+        }
+        if opts.copy_level != 0 {
+            return Err(Error::unsupported("blame copies for newly staged path"));
+        }
+    }
     let ignored = ignore::resolve(ctx, &store, &opts)?;
     let modified = if let Some(source) = &opts.contents {
         if source == "-" {
@@ -421,7 +453,13 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     } else {
         None
     };
-    let final_data = modified.as_deref().unwrap_or(&data);
+    let data = match modified {
+        Some(data) => data,
+        None => {
+            bases.first_mut().and_then(|base| base.data.take()).ok_or_else(|| Error::invalid("missing blame path"))?
+        }
+    };
+    let final_data = data.as_slice();
     let mut drivers = fori_diff::text::Drivers::default();
     let finder = if opts.ranges.iter().any(|r| r.starts_with(b":") || r.starts_with(b"^:")) {
         let index = Snapshot::<H>::read_for_diff(&ctx.repo.layout.index_file)?.index;
@@ -439,27 +477,10 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     } else {
         None
     };
-    let mut lines = opts.selected(final_data, finder)?;
-    let mut credits = Vec::new();
-    if final_data != data {
-        let mut workspace = fori_diff::text::Workspace::default();
-        let edits = workspace.diff(&data, final_data, opts.diff());
-        let passed = spans::pass(&mut lines, edits)?;
-        let path = std::rc::Rc::<[u8]>::from(opts.path.as_slice());
-        for span in lines {
-            credits.push(trace::Credit {
-                id: Id::null(),
-                span,
-                path: path.clone(),
-                previous: Some((id, path.clone())),
-                boundary: false,
-            });
-        }
-        lines = passed;
-    }
+    let lines = opts.selected(final_data, finder)?;
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
     let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
-    credits.extend(trace.run(position, &opts.path, blob, &data, lines, image.as_ref())?);
+    let credits = trace.run(bases, final_data, lines, image.as_ref())?;
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
     ctx.out.write_all(&output).map_err(output_error)?;
     Ok(ExitStatus::Success)

@@ -129,8 +129,11 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     crate::working::preflight_racy(&base, &mut cleaner)?;
     let original = fori_work::FileStat::from(stat);
     let mut data = Vec::new();
+    let policy = working::policy(ctx)?;
+    let cached = entry.stat;
     let clean = if !entry.flags.intent_to_add
-        && working::mode(&original, Some(entry.mode), working::policy(ctx)?)? == entry.mode
+        && !entry.flags.assume_valid
+        && working::mode(&original, Some(entry.mode), policy)? == entry.mode
     {
         if entry.mode & 0o170000 == 0o100000 && cleaner.would_convert(&dest)? {
             return Err(Error::unsupported("move with destination conversion"));
@@ -159,7 +162,10 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             let actual = fori_work::FileStat::from(s);
             let mut expected = original.stat;
             expected.ctime = actual.stat.ctime;
-            if actual.mode == original.mode && actual.stat == expected {
+            // refresh_cache_ent retains the old entry when ie_match_stat
+            // considers it clean. In particular a same-second rename can
+            // change ctime nanoseconds without triggering a stat refresh.
+            if actual.mode == original.mode && actual.stat == expected && !cached.matches(&actual.stat, policy) {
                 return Ok(Some(actual.stat));
             }
         }

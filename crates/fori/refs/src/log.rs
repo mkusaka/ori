@@ -2,18 +2,52 @@ use crate::{Files, RefName, RefStore, Target};
 use fori_core::{Error, HashKind, Id, Result};
 use std::{fs, io::Write, marker::PhantomData};
 
+/// An append changes the reverse index, but neither the ordinal nor the
+/// original bytes. Only a reader of the log can construct this evidence.
+#[derive(Debug)]
+pub struct SelectedEntry {
+    ordinal: usize,
+    line: Vec<u8>,
+    stash: bool,
+}
+
 #[derive(Debug)]
 pub enum LogCut<H: HashKind> {
-    Index(usize),
+    Entry(SelectedEntry),
     Before(u64),
     All,
     Expire { total: u64, unreachable: u64, detached: std::collections::HashSet<Id<H>> },
 }
 
 impl<H: HashKind> LogCut<H> {
+    pub(crate) fn check_locked<'a>(
+        &self,
+        name: RefName<'_>,
+        lines: impl Iterator<Item = &'a [u8]>,
+        target: impl FnOnce() -> Result<Option<Id<H>>>,
+    ) -> Result<bool> {
+        let Self::Entry(selected) = self else { return Ok(false) };
+        let mut lines = lines;
+        let changed = || Error::invalid("reflog entry changed before deletion");
+        let line = lines.nth(selected.ordinal).ok_or_else(changed)?;
+        if line != selected.line {
+            return Err(changed());
+        }
+        if !selected.stash {
+            return Ok(false);
+        }
+        let newer = lines.last();
+        let tip = newer.unwrap_or(line).strip_suffix(b"\n").and_then(parse::<H>).ok_or_else(changed)?.new;
+        if name.as_bytes() != b"refs/stash" || target()? != Some(tip) {
+            return Err(changed());
+        }
+        Ok(selected.ordinal == 0 && newer.is_none())
+    }
+
+    /// Position counts from the oldest entry, including entries being pruned.
     pub fn removes(&self, position: usize, entry: &LogEntry<'_, H>) -> bool {
         match self {
-            Self::Index(index) => position == *index,
+            Self::Entry(selected) => position == selected.ordinal,
             Self::Before(cutoff) => entry.timestamp < *cutoff,
             Self::All => true,
             Self::Expire { total, unreachable, detached } => {
@@ -80,6 +114,26 @@ impl<H: HashKind> Reflog<H> {
         complete.split(|b| *b == b'\n').filter_map(parse)
     }
 
+    pub fn delete_cut(&self, n: usize) -> Result<LogCut<H>> {
+        self.select_cut(n, false)
+    }
+
+    /// Remove refs/stash as well if this is still the sole entry under lock.
+    pub fn stash_cut(&self, n: usize) -> Result<LogCut<H>> {
+        self.select_cut(n, true)
+    }
+
+    fn select_cut(&self, n: usize, stash: bool) -> Result<LogCut<H>> {
+        let missing = || Error::invalid("no such reflog entry");
+        let count = self.checked_entries().try_fold(0usize, |count, entry| {
+            entry?;
+            count.checked_add(1).ok_or_else(|| Error::corrupt("invalid reflog count"))
+        })?;
+        let ordinal = count.checked_sub(n).and_then(|v| v.checked_sub(1)).ok_or_else(missing)?;
+        let line = self.0.split_inclusive(|&b| b == b'\n').nth(ordinal).ok_or_else(missing)?;
+        Ok(LogCut::Entry(SelectedEntry { ordinal, line: line.to_vec(), stash }))
+    }
+
     pub fn at_index(&self, n: usize) -> Option<Id<H>> {
         let mut previous = None;
         for (index, entry) in self.entries().rev().enumerate() {
@@ -117,14 +171,19 @@ impl<H: HashKind> Files<H> {
         let mut hold = self.loose_timeout.take(&reference)?;
         let log = match self.reflog(name) {
             Ok(log) => log,
-            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) if e.is_not_found() && !matches!(cut, LogCut::Entry(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
         let mut output = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+        let lines = log.0.split_inclusive(|b| *b == b'\n');
+        let cleanup = cut.check_locked(name, lines.clone(), || {
+            Ok(match self.read(name)? {
+                Some(Target::Direct(id, _)) => Some(id),
+                _ => None,
+            })
+        })?;
         let mut previous = Id::<H>::null();
-        let mut position = log.0.split_inclusive(|b| *b == b'\n').count();
-        for (entry, line) in log.checked_entries().zip(log.0.split_inclusive(|b| *b == b'\n')) {
-            position = position.checked_sub(1).ok_or_else(|| Error::corrupt("invalid reflog count"))?;
+        for (position, (entry, line)) in log.checked_entries().zip(lines).enumerate() {
             let mut entry = entry?;
             // Files feeds the rewritten predecessor into the expiry predicate;
             // reftable makes that decision using the original endpoints.
@@ -143,6 +202,9 @@ impl<H: HashKind> Files<H> {
                 output.write_all(line).map_err(err)?;
             }
             previous = entry.new;
+        }
+        if cleanup {
+            return self.remove_last_stash(&reference, &path);
         }
         crate::publish::adjust(output.file(), &path, self.shared)?;
         let advance = update && !previous.is_null() && matches!(self.read(name)?, Some(Target::Direct(..)));

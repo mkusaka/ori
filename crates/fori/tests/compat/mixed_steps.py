@@ -241,5 +241,9 @@ def series(seed_number, count):
             emit(rng.choice(['add -A', 'add -u', 'status --porcelain=v2 -z', 'commit -am edit%',
                              'stash push -u -m change%', 'diff --name-only -z']), tree, edit)
         else:
-            emit(recipes.pop() if recipes else rng.choice(COMMANDS))
+            command = recipes.pop() if recipes else rng.choice(COMMANDS)
+            # The general worktree may be mid-rebase. The shell merge helper
+            # embeds random temporary filenames in unresolved conflict labels.
+            # Use the dedicated handoff tree after its resolution instead.
+            emit(command, 'resolve' if command.startswith('merge-index ') else 'repo')
     return result[:count]

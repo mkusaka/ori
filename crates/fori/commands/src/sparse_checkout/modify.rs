@@ -16,13 +16,14 @@ pub(super) enum Operation {
     Set,
     Add,
     Disable,
+    Reapply,
 }
 
 #[derive(Default)]
 struct Options<'a> {
     paths: Vec<&'a [u8]>,
     cone: Option<bool>,
-    full_index: bool,
+    sparse: Option<bool>,
     skip_checks: bool,
     stdin: bool,
 }
@@ -34,10 +35,15 @@ pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result
     for arg in args {
         match arg.as_bytes() {
             b"--" if flags => flags = false,
-            b"--cone" if flags && matches!(op, Operation::Set | Operation::Init) => options.cone = Some(true),
-            b"--no-cone" if flags && matches!(op, Operation::Set | Operation::Init) => options.cone = Some(false),
-            b"--no-sparse-index" if flags && matches!(op, Operation::Set | Operation::Init) => {
-                options.full_index = true
+            b"--cone" | b"--no-cone"
+                if flags && matches!(op, Operation::Set | Operation::Init | Operation::Reapply) =>
+            {
+                options.cone = Some(arg == "--cone");
+            }
+            b"--no-sparse-index" | b"--sparse-index"
+                if flags && matches!(op, Operation::Set | Operation::Init | Operation::Reapply) =>
+            {
+                options.sparse = Some(arg == "--sparse-index");
             }
             b"--stdin" if flags && matches!(op, Operation::Set | Operation::Add) => options.stdin = true,
             b"--skip-checks" if flags && matches!(op, Operation::Set | Operation::Add) => options.skip_checks = true,
@@ -62,16 +68,24 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         return Err(Error::invalid("no sparse-checkout to add to"));
     }
     let cone = opts.cone.unwrap_or(!active || config.boolean("core.sparsecheckoutcone", false)?);
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if !active && op == Operation::Reapply {
+        return Err(Error::invalid("must be in a sparse-checkout to reapply sparsity patterns"));
+    }
+    let sparse = op != Operation::Disable && opts.sparse.unwrap_or(config.boolean("index.sparse", false)?);
+    if sparse && !cone {
+        return Err(Error::unsupported("non-cone sparse index"));
+    }
+    let (base, expanded) = super::read_expanded::<H>(ctx)?;
     reapply::preflight(ctx, &base)?;
-    let mut update = if op == Operation::Disable || !active || opts.cone.is_some() || opts.full_index {
-        Update::configure(ctx, op != Operation::Disable, cone, opts.full_index)?
+    let conversion = (sparse || expanded).then_some(sparse);
+    let mut update = if op == Operation::Disable || !active || opts.cone.is_some() || opts.sparse.is_some() {
+        Update::configure(ctx, op != Operation::Disable, cone, opts.sparse)?
     } else {
         Update::default()
     };
     let fold = config.boolean("core.ignorecase", false)?;
     if op == Operation::Disable {
-        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), update);
+        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), update, conversion);
     }
     let file = ctx.repo.layout.git_dir.join("info/sparse-checkout");
     if file.is_symlink() || file.parent().is_some_and(|p| p.is_symlink()) {
@@ -82,10 +96,9 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(e),
     };
-    if op == Operation::Init
-        && let Some(data) = &old
-    {
-        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), update);
+    if op == Operation::Reapply || (op == Operation::Init && old.is_some()) {
+        let data = old.as_deref().ok_or_else(|| Error::invalid("missing sparse-checkout rules"))?;
+        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), update, conversion);
     }
     let mut input = Vec::new();
     if opts.stdin {
@@ -127,7 +140,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     };
     let rules = Rules::patterns(&data, cone, fold);
     update.patterns(file, old, data);
-    reapply::apply(ctx, base, &rules, update)
+    reapply::apply(ctx, base, &rules, update, conversion)
 }
 
 fn validate<H: HashKind>(

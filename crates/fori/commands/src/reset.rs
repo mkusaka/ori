@@ -33,6 +33,22 @@ struct Options<'a> {
     paths: &'a [OsString],
 }
 
+// Git lockfile.c:unable_to_lock_message, for non-fatal lock errors.
+pub(super) fn lock_message(path: &std::path::Path) -> String {
+    format!(
+        "Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
+        path.display()
+    )
+}
+
+fn report_ref(name: &str, error: &Error) {
+    if let fori_core::Reason::Locked(path) = error.reason() {
+        eprintln!("error: update_ref failed for ref '{name}': cannot lock ref '{name}': {}", lock_message(path));
+    } else {
+        eprintln!("error: {error}");
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, args),
@@ -208,7 +224,7 @@ fn checked<H: HashKind>(
                 message: &msg,
             };
             if let Err(error) = refs::try_publish_as(ctx, &*store, &[edit], &committer)? {
-                eprintln!("error: {error}");
+                report_ref("ORIG_HEAD", &error);
             }
         }
         let msg = reason(b"updating HEAD", &[b"reset: moving to ".as_slice(), opts.rev].concat());
@@ -220,7 +236,7 @@ fn checked<H: HashKind>(
             message: &msg,
         };
         if let Err(error) = refs::try_publish_as(ctx, &*store, &[edit], &committer)? {
-            eprintln!("error: {error}");
+            report_ref("HEAD", &error);
             status = ExitStatus::Failure;
         } else if opts.kind == Kind::Hard && !opts.quiet {
             let mut buf = Vec::new();

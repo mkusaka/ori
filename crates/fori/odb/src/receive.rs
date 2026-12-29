@@ -22,6 +22,8 @@ pub use stats::PackStat;
 mod mutations;
 mod publish;
 pub use publish::KeepGuard;
+pub(crate) use publish::{Row, install_rows};
+pub(crate) use thin::seal;
 mod thin;
 
 /// Answers links that are not satisfied inside a received pack.

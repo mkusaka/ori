@@ -28,6 +28,21 @@ struct Job<H: HashKind> {
     time: u64,
 }
 
+// The priority queue is over commits, not files. Within one commit Git
+// visits newly discovered origins first, retaining source order per path.
+fn enqueue<H: HashKind>(queue: &mut Vec<Job<H>>, job: Job<H>) {
+    let mut at = queue.partition_point(|j| j.time < job.time);
+    if let Some(last) = queue.iter().rposition(|j| j.origin.position == job.origin.position) {
+        at = last.saturating_add(1);
+        if let Some(first) =
+            queue.iter().position(|j| j.origin.position == job.origin.position && j.origin.path == job.origin.path)
+        {
+            at = first;
+        }
+    }
+    queue.insert(at, job);
+}
+
 pub(super) struct Credit<H: HashKind> {
     pub id: Id<H>,
     pub path: Rc<[u8]>,
@@ -73,11 +88,22 @@ fn lookup<H: HashKind>(
     Ok(None)
 }
 
-pub(super) fn start<H: HashKind>(store: &mut Reader<'_, H>, tree: Id<H>, path: &[u8]) -> Result<(Id<H>, Vec<u8>)> {
-    let mut bytes = Vec::new();
-    let blob = lookup(store, tree, path, &mut bytes)?.ok_or_else(|| Error::invalid("missing blame path"))?;
-    read(store, blob, ObjectKind::Blob, &mut bytes)?;
-    Ok((blob, bytes))
+pub(super) struct Base<H: HashKind> {
+    position: Position,
+    blob: Id<H>,
+    pub data: Option<Vec<u8>>,
+}
+
+pub(super) fn start<H: HashKind>(
+    store: &mut Reader<'_, H>,
+    position: Position,
+    tree: Id<H>,
+    path: &[u8],
+) -> Result<Option<Base<H>>> {
+    let mut data = Vec::new();
+    let Some(blob) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
+    read(store, blob, ObjectKind::Blob, &mut data)?;
+    Ok(Some(Base { position, blob, data: Some(data) }))
 }
 
 type Renamed<H> = (Rc<[u8]>, Id<H>);
@@ -226,19 +252,51 @@ impl<H: HashKind> Trace<'_, H> {
 
     pub(super) fn run(
         &mut self,
-        position: Position,
-        path: &[u8],
-        blob: Id<H>,
+        bases: Vec<Base<H>>,
         data: &[u8],
-        lines: Vec<Span>,
+        mut lines: Vec<Span>,
         image: Option<&super::copies::Lines<'_>>,
     ) -> Result<Vec<Credit<H>>> {
         let mut result = Vec::new();
-        let mut queue =
-            vec![Job { origin: Origin { position, blob, path: Rc::from(path) }, lines, data: None, time: 0 }];
+        let mut queue = Vec::new();
         let mut workspace = Workspace::default();
         let mut scratch = Vec::new();
         let diff = self.opts.diff();
+        let path: Rc<[u8]> = Rc::from(self.opts.path.as_slice());
+        // The uncommitted image is a synthetic merge. Pass the remaining
+        // intervals to each parent before crediting any conflict markers.
+        let mut previous = None;
+        let exact = bases.iter().position(|base| base.data.as_deref().is_none_or(|body| body == data));
+        for base in bases.into_iter().skip(exact.unwrap_or(0)) {
+            if lines.is_empty() {
+                break;
+            }
+            let position = base.position;
+            if previous.is_none() {
+                previous = Some((self.history.id(position)?, path.clone()));
+            }
+            let (passed, body) = match base.data {
+                Some(body) if exact.is_none() => {
+                    let edits = workspace.diff(&body, data, diff);
+                    (spans::pass(&mut lines, edits)?, Some(body))
+                }
+                _ => (std::mem::take(&mut lines), None),
+            };
+            if !passed.is_empty() {
+                let time = self.history.get(position)?.time;
+                let origin = Origin { position, blob: base.blob, path: path.clone() };
+                enqueue(&mut queue, Job { origin, lines: passed, data: body, time });
+            }
+        }
+        for span in lines {
+            result.push(Credit {
+                id: Id::null(),
+                span,
+                path: path.clone(),
+                previous: previous.clone(),
+                boundary: false,
+            });
+        }
         while let Some(mut job) = queue.pop() {
             if job.lines.is_empty() {
                 continue;
@@ -281,8 +339,7 @@ impl<H: HashKind> Trace<'_, H> {
                     continue;
                 }
                 let time = self.history.get(parent.position)?.time;
-                let at = queue.partition_point(|j| j.time < time);
-                queue.insert(at, Job { origin: parent.clone(), lines: passed, data: body, time });
+                enqueue(&mut queue, Job { origin: parent.clone(), lines: passed, data: body, time });
             }
             if (!boundary || self.reverse.is_some())
                 && !job.lines.is_empty()
@@ -298,8 +355,7 @@ impl<H: HashKind> Trace<'_, H> {
                         let time = self.history.get(origin.position)?.time;
                         let mut bytes = Vec::new();
                         read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
-                        let at = queue.partition_point(|j| j.time < time);
-                        queue.insert(at, Job { origin, lines: vec![span], data: Some(bytes), time });
+                        enqueue(&mut queue, Job { origin, lines: vec![span], data: Some(bytes), time });
                     }
                 }
             }

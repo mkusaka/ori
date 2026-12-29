@@ -22,10 +22,13 @@ fn main() -> Test {
         Fixture::new(hash)?.commit_options()?;
         Fixture::new(hash)?.dispatch_and_status()?;
         Fixture::new(hash)?.standalone_queries()?;
-        Fixture::new(hash)?.partial_commit()?;
+        Fixture::new(hash)?.partial_commit(false)?;
+        Fixture::new(hash)?.partial_commit(true)?;
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.index_info()?;
         Fixture::new(hash)?.commit_editor()?;
+        Fixture::new(hash)?.fixup_reword()?;
+        Fixture::new(hash)?.dry_run_tree()?;
         Fixture::new(hash)?.commit_noncharacters()?;
         Fixture::new(hash)?.select_patch()?;
         Fixture::new(hash)?.menu()?;
@@ -271,6 +274,26 @@ impl Fixture {
         let edited = self.command(true)?.env("GIT_EDITOR", ":").args(["add", "-e", "a"]).output()?;
         assert!(edited.status.success(), "{edited:?}");
         assert_eq!(self.setup(&["show", ":a"])?.stdout, modified);
+        assert!(self.setup(&["diff-files", "--exit-code"])?.stdout.is_empty());
+        self.write("empty", b"")?;
+        self.setup(&["add", "empty"])?;
+        fs::remove_file(self.dir.join("empty"))?;
+        for accept in [false, true] {
+            let mut child = self
+                .command(true)?
+                .args(["add", "-p", "empty"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            let mut input = child.stdin.take().ok_or("missing patch stdin")?;
+            if accept {
+                input.write_all(b"y\n")?;
+            }
+            drop(input);
+            let out = child.wait_with_output()?;
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(self.setup(&["ls-files", "empty"])?.stdout.is_empty(), accept);
+        }
         Ok(())
     }
 
@@ -304,6 +327,92 @@ impl Fixture {
                 .output()?;
             assert!(edited.status.success(), "{edited:?}");
             assert_eq!(self.setup(&["log", "-1", "--format=%B"])?.stdout, expect.as_bytes());
+        }
+        self.write("a", b"staged\n")?;
+        self.setup(&["add", "a"])?;
+        self.write("a", b"unstaged\n")?;
+        self.write("capture.sh", b"cp \"$1\" verbose.txt\n")?;
+        let edited = self
+            .command(true)?
+            .env("GIT_EDITOR", "sh capture.sh")
+            .args(["commit", "-vv", "-e", "-m", "keep\n\ndiff --git my own text"])
+            .output()?;
+        assert!(edited.status.success(), "{edited:?}");
+        let draft = fs::read_to_string(self.dir.join("verbose.txt"))?;
+        assert!(draft.contains("+staged\n") && draft.contains("+unstaged\n"), "{draft}");
+        assert_eq!(self.setup(&["log", "-1", "--format=%B"])?.stdout, b"keep\n\ndiff --git my own text\n\n");
+        self.driver(&[
+            "-c",
+            "trailer.ifexists=replace",
+            "commit",
+            "--allow-empty",
+            "--cleanup=strip",
+            "-m",
+            "subject\n# ignored\n\nKey: old",
+            "--trailer",
+            "Key=new",
+        ])?;
+        assert_eq!(self.setup(&["log", "-1", "--format=%B"])?.stdout, b"subject\n\nKey: new\n\n");
+        Ok(())
+    }
+
+    fn dry_run_tree(&self) -> Test {
+        self.setup(&["update-ref", "-d", "refs/heads/main"])?;
+        self.write("a", b"x\n")?;
+        self.setup(&["add", "a"])?;
+        let index = self.dir.join(".git/index");
+        let before = fs::read(&index)?;
+        let args = ["commit", "-m", "one", "--dry-run"];
+        let expected = self.setup(&args)?;
+        let after = fs::read(&index)?;
+        let id = String::from_utf8(self.setup(&["write-tree"])?.stdout)?;
+        let (dir, file) = id.trim().split_at(2);
+        let tree = self.dir.join(".git/objects").join(dir).join(file);
+        fs::remove_file(&tree)?;
+        fs::write(&index, &before)?;
+        // A dry run takes a mandatory lock before publishing any trees.
+        self.write(".git/index.lock", b"foreign")?;
+        let busy = self.command(true)?.args(args).output()?;
+        assert_eq!(busy.status.code(), Some(128));
+        assert!(!tree.exists());
+        assert_eq!(fs::read(&index)?, before);
+        assert_eq!(fs::read(self.dir.join(".git/index.lock"))?, b"foreign");
+        fs::remove_file(self.dir.join(".git/index.lock"))?;
+        let actual = self.driver(&args)?;
+        assert_eq!(actual.stdout, expected.stdout);
+        assert!(tree.is_file());
+        assert_eq!(fs::read(&index)?, after);
+        assert!(!self.dir.join(".git/index.lock").exists());
+        assert!(!self.command(false)?.args(["rev-parse", "--verify", "HEAD"]).output()?.status.success());
+        self.driver(&["commit", "-s", "-m", "one"])?;
+        self.compare(&["commit", "--amend", "--no-edit"])?;
+        Ok(())
+    }
+
+    fn fixup_reword(&self) -> Test {
+        self.write("a", b"staged\n")?;
+        self.setup(&["add", "a"])?;
+        for option in ["--fixup=reword:HEAD", "--fixup=amend:HEAD"] {
+            let mut expected = Vec::new();
+            for driver in [false, true] {
+                let result = self
+                    .command(driver)?
+                    .env("GIT_EDITOR", "echo edited >>")
+                    .args(["commit", "-q", option])
+                    .output()?;
+                assert!(result.status.success(), "{result:?}");
+                let oid = self.setup(&["rev-parse", "HEAD"])?.stdout;
+                if driver {
+                    assert_eq!(oid, expected);
+                } else {
+                    expected = oid;
+                    self.setup(&["reset", "--soft", "HEAD^"])?;
+                }
+            }
+            if option.starts_with("--fixup=reword:") {
+                assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"one\n");
+                assert_eq!(self.setup(&["show", ":a"])?.stdout, b"staged\n");
+            }
         }
         Ok(())
     }
@@ -339,7 +448,10 @@ impl Fixture {
         Ok(())
     }
 
-    fn partial_commit(&self) -> Test {
+    fn partial_commit(&self, root: bool) -> Test {
+        if root {
+            self.setup(&["update-ref", "-d", "refs/heads/main"])?;
+        }
         self.write("other", b"staged\n")?;
         self.setup(&["add", "other"])?;
         self.write("a", b"second\n")?;
@@ -363,7 +475,8 @@ echo post >>.git/seen"#,
         assert_eq!(missing.stderr, b"error: pathspec 'never' did not match any file(s) known to git\n");
         assert!(!self.dir.join(".git/seen").exists());
         self.driver(&["commit", "--only", "-qm", "only a", "--", "a"])?;
-        assert_eq!(fs::read(self.dir.join(".git/seen"))?, b"0 0 no\n1 0 yes\npost\n");
+        let expected = if root { b"0 0 no\n0 0 yes\npost\n" } else { b"0 0 no\n1 0 yes\npost\n" };
+        assert_eq!(fs::read(self.dir.join(".git/seen"))?, expected);
         fs::remove_file(self.dir.join(".git/hooks/post-index-change"))?;
         fs::remove_file(self.dir.join(".git/hooks/post-commit"))?;
         assert_eq!(self.setup(&["ls-tree", "--name-only", "HEAD"])?.stdout, b"a\n");
@@ -407,7 +520,8 @@ echo post >>.git/seen"#,
         assert_eq!(actual.stderr, expected.stderr);
         assert_eq!(self.setup(&["ls-files", "-v"])?.stdout, b"S a\n");
         self.setup(&["update-index", "--no-skip-worktree", "a"])?;
-        self.write(".gitattributes", b"a text working-tree-encoding=SHIFT-JIS\n")?;
+        // Use an intentionally unknown encoding: SHIFT-JIS is now supported.
+        self.write(".gitattributes", b"a text working-tree-encoding=X-UNKNOWN\n")?;
         self.write("a", b"hi\n")?;
         let gitdir = fs::File::open(self.dir.join(".git"))?;
         gitdir.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))?;
@@ -421,6 +535,11 @@ echo post >>.git/seen"#,
             );
             assert_eq!(gitdir.metadata()?.modified()?, before, "{args:?}");
         }
+        self.write(".gitattributes", b"a text working-tree-encoding=SHIFT-JIS\n")?;
+        self.write("a", b"\x82\xa0\n")?;
+        self.driver(&["add", ".gitattributes", "a"])?;
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, "あ\n".as_bytes());
+        self.setup(&["reset", "-q", "HEAD", "--", ".gitattributes", "a"])?;
         fs::remove_file(self.dir.join(".gitattributes"))?;
         self.write("a", b"one\n")?;
         let oid = "1".repeat(if hash == "sha1" { 40 } else { 64 });
@@ -448,6 +567,16 @@ echo post >>.git/seen"#,
         self.driver(&["-c", "core.fsmonitor=true", "commit", "-am", "update sub"])?;
         assert_eq!(self.setup(&["rev-parse", "HEAD:sub"])?.stdout, sub_head()?);
         let id = sub_head()?;
+        self.write("sub/extra", b"child\n")?;
+        for staged in [false, true] {
+            if staged {
+                self.setup(&["-C", "sub", "add", "extra"])?;
+            }
+            for mode in ["--short", "--porcelain", "--porcelain=v2"] {
+                self.compare(&["status", mode])?;
+            }
+        }
+        self.setup(&["-C", "sub", "reset", "--hard", "HEAD"])?;
         fs::remove_file(self.dir.join("a"))?;
         fs::rename(self.dir.join("sub"), self.dir.join("a"))?;
         self.driver(&["add", "-u"])?;

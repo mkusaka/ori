@@ -328,6 +328,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let mut updates = Updates::for_image(base);
         updates.force_write = true;
         let mut stats = stats.into_iter();
+        let mut cursor = base.index.cursor();
         for (path, change) in plan.edits {
             let action = match change {
                 Change::Replace(None) => Action::Remove,
@@ -337,10 +338,19 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     } else {
                         StatData::default()
                     };
-                    if opts.staged {
+                    // Checking out the same source entry onto a dirty file
+                    // changes only its stat, not TREE or resolve-undo.
+                    if opts.staged
+                        && opts.work
+                        && cursor
+                            .get(path.as_bytes(), 0)?
+                            .is_some_and(|e| value(e) == item && e.flags == Default::default())
+                    {
+                        Action::Refresh(stat)
+                    } else if opts.staged {
                         Action::Stage(0, item.id, item.mode, stat, Default::default())
                     } else if opts.stage != 0
-                        && let Some(entry) = base.index.cursor().get(path.as_bytes(), opts.stage)?
+                        && let Some(entry) = cursor.get(path.as_bytes(), opts.stage)?
                     {
                         Action::Stage(entry.stage, entry.id, entry.mode, stat, entry.flags)
                     } else {

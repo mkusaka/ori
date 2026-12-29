@@ -1,9 +1,9 @@
+use crate::transfer::source::Peer;
 use crate::{
     Context, ExitStatus, output_error,
     transfer::{self, config::fetch_remote, transport_error},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_net::session::Negotiated;
 use fori_repo::{Config, Layout, Pattern};
 use std::{
     ffi::OsString,
@@ -80,7 +80,7 @@ struct Row<H: HashKind> {
     id: Id<H>,
 }
 
-fn list<H: HashKind>(peer: Negotiated, opts: &Options, out: &mut dyn Write) -> io::Result<bool> {
+fn list<H: HashKind>(peer: Peer, opts: &Options, out: &mut dyn Write) -> io::Result<bool> {
     let mut arena = Vec::new();
     let mut rows = Vec::new();
     let session = peer.list::<H>(|item| {

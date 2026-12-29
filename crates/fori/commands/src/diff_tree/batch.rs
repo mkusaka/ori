@@ -30,6 +30,7 @@ fn body<'a, 'p: 'a, H: HashKind>(
     reader: &mut Reader<'_, H>,
     q: &'a Queue<H>,
     item: Item<H>,
+    dirty: bool,
     buf: &'a mut Vec<u8>,
     results: &mut impl Iterator<Item = Result<Body<'p, H>>>,
 ) -> Result<&'a [u8]> {
@@ -38,7 +39,7 @@ fn body<'a, 'p: 'a, H: HashKind>(
     }
     if item.mode == 0o160000 {
         buf.clear();
-        writeln!(buf, "Subproject commit {}", item.id).map_err(output_error)?;
+        writeln!(buf, "Subproject commit {}{}", item.id, if dirty { "-dirty" } else { "" }).map_err(output_error)?;
         return Ok(buf);
     }
     if let Some(data) = q.content(item.id) {
@@ -67,7 +68,13 @@ impl<'a, H: HashKind> Batches<'a, H> {
         }
     }
 
-    pub(super) fn render(&mut self, q: &Queue<H>, opts: &Options, out: &mut Render) -> Result<bool> {
+    pub(super) fn render(
+        &mut self,
+        q: &Queue<H>,
+        opts: &Options,
+        out: &mut Render,
+        links: Option<&super::gitlinks::Links<'_>>,
+    ) -> Result<bool> {
         let mut changed = false;
         for group in q.pairs.chunks(64) {
             self.ids.clear();
@@ -106,16 +113,17 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);
                 let path = name(&q.paths, pair.path.clone())?;
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
-                let (old, new) = if opts.bodies() && pair.status != b'U' && pair.old.id != pair.new.id {
+                let dirty = pair.dirty != *b"..";
+                let (old, new) = if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {
                     (
-                        body(&mut self.reader, q, pair.old, &mut self.old, &mut results)?,
-                        body(&mut self.reader, q, pair.new, &mut self.new, &mut results)?,
+                        body(&mut self.reader, q, pair.old, dirty && opts.reverse, &mut self.old, &mut results)?,
+                        body(&mut self.reader, q, pair.new, dirty && !opts.reverse, &mut self.new, &mut results)?,
                     )
                 } else {
                     (b"".as_slice(), b"".as_slice())
                 };
                 changed |=
-                    out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, self.full_raw)?;
+                    out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, self.full_raw, links)?;
             }
         }
         Ok(changed)

@@ -113,7 +113,13 @@ impl Extras {
             removals.push(path);
         }
         removals.sort_by_cached_key(|path| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
-        let plan = Plan::<H> { removals, directories: Vec::new(), files: Vec::new(), edits: Vec::new() };
+        let plan = Plan::<H> {
+            removals,
+            prune_only: Vec::new(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            edits: Vec::new(),
+        };
         work.execute(&plan, |_| Ok(Vec::new()))?;
         for (name, expected) in &self.empty_dirs {
             work.prune_empty(RepoPath::new(name)?, *expected)?;
@@ -128,13 +134,24 @@ pub(super) fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, 
     let mut n = 0;
     let mut paths = Vec::new();
     let mut success = true;
+    let mut obstruction = None;
     while let Some((name, item)) = source.get(n)? {
         n = n.saturating_add(1);
         let path = RepoPath::new(name)?;
-        if work.stat(path)?.is_some() {
-            eprintln!("{} already exists, no checkout", String::from_utf8_lossy(name));
-            success = false;
-            continue;
+        match work.stat(path) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                eprintln!("{} already exists, no checkout", String::from_utf8_lossy(name));
+                success = false;
+                continue;
+            }
+            Err(error) => {
+                // checkout-index skips existing leaves, but stops at a
+                // blocked parent after writing the preceding paths.
+                let Some(parent) = work.blocker(path)? else { return Err(error) };
+                obstruction = Some(parent);
+                break;
+            }
         }
         paths.push(PathState { path, index: None, target: Some(item), disk: Disk::Missing, trees: Trees::One });
     }
@@ -142,5 +159,9 @@ pub(super) fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, 
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let prepared = checkout_index::prepare(ctx, objects, &base, Some(tree), &plan)?;
     checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+    if let Some(parent) = obstruction {
+        eprintln!("fatal: cannot create directory at '{}': File exists", String::from_utf8_lossy(parent.as_bytes()));
+        return Ok(false);
+    }
     Ok(success)
 }

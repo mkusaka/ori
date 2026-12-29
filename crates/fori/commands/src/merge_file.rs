@@ -118,8 +118,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 return Ok(ExitStatus::Negative);
             }
         };
-        if store.read(&id, buf)? != ObjectKind::Blob {
-            return Err(Error::invalid("not a blob"));
+        if let Err(e) = crate::merge::read_blob(&store, id, buf) {
+            if opts.quiet && !matches!(e.reason(), fori_core::Reason::Unsupported(_)) {
+                return Ok(ExitStatus::Code(128));
+            }
+            return Err(e);
         }
         if binary(name, buf, opts.quiet) {
             return Ok(ExitStatus::Negative);

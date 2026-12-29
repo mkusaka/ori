@@ -37,6 +37,14 @@ fn exists(path: &Path) -> Result<bool> {
 fn canonical(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| Error::io("resolve worktree", path, e))
 }
+fn link_data(path: &Path) -> Result<Option<Vec<u8>>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => read(path),
+        Ok(_) => Err(Error::invalid("expected a regular worktree link")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect worktree link", path, e)),
+    }
+}
 fn linked_dir(root: &Path) -> Result<PathBuf> {
     let file = root.join(".git");
     if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -46,12 +54,10 @@ fn linked_dir(root: &Path) -> Result<PathBuf> {
     let dir = data.strip_prefix(b"gitdir: ").ok_or_else(|| Error::invalid("invalid worktree gitfile"))?;
     canonical(&root.join(OsStr::from_bytes(dir)))
 }
-fn write_pointer(dir: &Path, root: &Path) -> Result<()> {
+fn write_pointer(dir: &Path, backlink: &[u8]) -> Result<()> {
     let file = dir.join("gitdir");
     let mut lock = Lock::take(&file, FileMode::Normal)?;
-    lock.file_mut()
-        .write_all(&[root.as_os_str().as_bytes(), b"/.git\n"].concat())
-        .map_err(|e| Error::io("write worktree link", &file, e))?;
+    lock.file_mut().write_all(&[backlink, b"\n"].concat()).map_err(|e| Error::io("write worktree link", &file, e))?;
     lock.commit()
 }
 pub(super) fn erase(dir: &Path) -> Result<()> {
@@ -73,7 +79,13 @@ pub(super) struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    pub(super) fn check(ctx: &Context<'_>, trees: &'a [Registration], path: &Path, force: u8) -> Result<Self> {
+    pub(super) fn check(
+        ctx: &Context<'_>,
+        trees: &'a [Registration],
+        path: &Path,
+        force: u8,
+        command: &str,
+    ) -> Result<Self> {
         let existing = match path.symlink_metadata() {
             Ok(meta)
                 if meta.is_dir()
@@ -88,12 +100,19 @@ impl<'a> Candidate<'a> {
         let root = super::resolve_root(path)?;
         let mut matches = trees.iter().filter(|wt| wt.root == root);
         let stale = if let Some(wt) = matches.next() {
-            if wt.main
-                || force == 0
-                || matches.next().is_some()
-                || (force < 2 && read(&wt.dir.join("locked"))?.is_some())
-            {
+            if wt.main || matches.next().is_some() {
                 return Err(Error::invalid("worktree path is already registered"));
+            }
+            let label = path.strip_prefix(&ctx.cwd).unwrap_or(path).display();
+            if force < 2 && read(&wt.dir.join("locked"))?.is_some() {
+                return Err(Error::invalid(format!(
+                    "'{label}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
+                )));
+            }
+            if force == 0 {
+                return Err(Error::invalid(format!(
+                    "'{label}' is a missing but already registered worktree;\nuse '{command} -f' to override, or 'prune' or 'remove' to clear"
+                )));
             }
             if wt.dir == ctx.repo.layout.git_dir || canonical(&wt.dir)? != wt.dir {
                 return Err(Error::invalid("unsafe worktree registration"));
@@ -163,9 +182,6 @@ fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
     Ok(status != ExitStatus::Success || output.0)
 }
 pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
-    if matches!(cmd, b"move" | b"repair") && ctx.repo.config.boolean("worktree.userelativepaths", false)? {
-        return Err(Error::unsupported("relative worktree links"));
-    }
     let trees = registrations(ctx)?;
     if cmd == b"prune" {
         let dry = match args {
@@ -188,60 +204,98 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         return Ok(ExitStatus::Success);
     }
     if cmd == b"repair" {
-        let mut changes = Vec::new();
+        let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
+        let mut explicit = std::collections::BTreeMap::new();
         for arg in args {
-            if arg.as_bytes().starts_with(b"-") {
-                return Err(Error::unsupported("worktree repair option"));
-            }
-            let root = canonical(&ctx.cwd.join(arg))?;
-            let dir = linked_dir(&root)?;
-            let wt = trees
-                .iter()
-                .find(|wt| !wt.main && wt.dir == dir)
-                .ok_or_else(|| Error::invalid("not a linked worktree"))?;
-            if wt.root != root {
-                changes.push((dir, root));
+            match arg.as_bytes() {
+                b"--relative-paths" => relative = true,
+                b"--no-relative-paths" => relative = false,
+                s if s.starts_with(b"-") => return Err(Error::unsupported("worktree repair option")),
+                _ => {
+                    let root = canonical(&ctx.cwd.join(arg))?;
+                    let dir = linked_dir(&root)?;
+                    if !trees.iter().any(|wt| !wt.main && wt.dir == dir) {
+                        return Err(Error::invalid("not a linked worktree"));
+                    }
+                    explicit.insert(dir, root);
+                }
             }
         }
+        if explicit.is_empty() && ctx.repo.layout.git_dir != ctx.repo.layout.common_dir {
+            explicit.insert(ctx.repo.layout.git_dir.clone(), canonical(ctx.root()?)?);
+        }
+        let mut format = super::add::link_format(ctx, relative)?;
+        let mut changes = Vec::new();
         // A main worktree move leaves linked roots in place but their
         // gitfiles still name the former common directory. Do not overwrite
         // an unrelated registration, even if the worktree id is the same.
-        let mut gitfiles = Vec::new();
         for wt in trees.iter().filter(|wt| !wt.main) {
-            let file = wt.root.join(".git");
-            if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let selected = explicit.get(&wt.dir);
+            let root = selected.unwrap_or(&wt.root);
+            if !exists(root)? {
                 continue;
             }
-            let Some(data) = read(&file)? else { continue };
-            let Some(link) = data.strip_prefix(b"gitdir: ") else { continue };
-            let old = wt.root.join(OsStr::from_bytes(link));
-            if old == wt.dir || old.canonicalize().is_ok_and(|p| p == wt.dir) {
-                continue;
+            if canonical(root)? != *root || canonical(&wt.dir)? != wt.dir || !root.is_dir() {
+                return Err(Error::invalid("unsafe worktree registration"));
             }
-            if exists(&old)?
-                || old.file_name() != wt.dir.file_name()
-                || old.parent().and_then(Path::file_name) != Some(OsStr::new("worktrees"))
-                || canonical(&wt.root)? != wt.root
-                || canonical(&wt.dir)? != wt.dir
-            {
-                return Err(Error::invalid("unrelated worktree gitfile"));
+            let file = root.join(".git");
+            let pointer = wt.dir.join("gitdir");
+            let back = link_data(&pointer)?.ok_or_else(|| Error::invalid("missing worktree link"))?;
+            let data = link_data(&file)?;
+            let reason = if root != &wt.root {
+                Some(("gitdir incorrect", pointer))
+            } else if selected.is_some() && Path::new(OsStr::from_bytes(&back)).is_relative() != relative {
+                Some(("gitdir absolute/relative path mismatch", pointer))
+            } else {
+                let broken = (".git file broken", root.clone());
+                if let Some(data) = &data {
+                    let link =
+                        data.strip_prefix(b"gitdir: ").ok_or_else(|| Error::invalid("invalid worktree gitfile"))?;
+                    let path = Path::new(OsStr::from_bytes(link));
+                    let old = root.join(path);
+                    if old == wt.dir || old.canonicalize().is_ok_and(|p| p == wt.dir) {
+                        (path.is_relative() != relative)
+                            .then(|| (".git file absolute/relative path mismatch", root.clone()))
+                    } else if !exists(&old)?
+                        && old.file_name() == wt.dir.file_name()
+                        && old.parent().and_then(Path::file_name) == Some(OsStr::new("worktrees"))
+                    {
+                        Some(broken)
+                    } else {
+                        return Err(Error::invalid("unrelated worktree gitfile"));
+                    }
+                } else {
+                    Some(broken)
+                }
+            };
+            if let Some(reason) = reason {
+                changes.push((root, &wt.dir, data, back, reason));
             }
-            gitfiles.push((file, &wt.dir, data));
         }
-        for (file, dir, previous) in gitfiles {
+        for (root, dir, previous, back, (reason, label)) in changes {
+            let file = root.join(".git");
+            let pointer = dir.join("gitdir");
             let mut lock = Lock::take(&file, FileMode::Normal)?;
-            if read(&file)?.as_ref() != Some(&previous) {
-                return Err(Error::invalid("worktree gitfile changed"));
+            let mut registration = Lock::take(&pointer, FileMode::Normal)?;
+            if canonical(root)? != *root
+                || canonical(dir)? != *dir
+                || link_data(&file)? != previous
+                || link_data(&pointer)?.as_ref() != Some(&back)
+            {
+                return Err(Error::invalid("worktree link changed during repair"));
             }
+            let (backlink, target) = super::add::links(ctx, format.take(), root, dir)?;
+            format = relative.then_some(super::add::RelativeLinks::Enabled);
             lock.file_mut()
-                .write_all(&[b"gitdir: ".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat())
+                .write_all(&[b"gitdir: ".as_slice(), &target, b"\n"].concat())
                 .map_err(|e| Error::io("repair worktree link", &file, e))?;
+            registration
+                .file_mut()
+                .write_all(&[backlink.as_slice(), b"\n"].concat())
+                .map_err(|e| Error::io("repair worktree link", &pointer, e))?;
             lock.commit()?;
-            eprintln!("repair: .git file broken: {}", file.display());
-        }
-        for (dir, root) in changes {
-            write_pointer(&dir, &root)?;
-            eprintln!("repair: gitdir incorrect: {}/gitdir", dir.display());
+            registration.commit()?;
+            eprintln!("repair: {reason}: {}", label.display());
         }
         return Ok(ExitStatus::Success);
     }
@@ -291,9 +345,25 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         if target.is_dir() {
             target.push(wt.root.file_name().ok_or_else(|| Error::invalid("worktree name"))?);
         }
-        Candidate::check(ctx, &trees, &target, force)?.clear()?;
+        // The outgoing link can be relative even when the current config
+        // requests absolute links. Both ends must follow the new location.
+        let format = super::add::link_format(ctx, ctx.repo.config.boolean("worktree.userelativepaths", false)?)?;
+        let root = pin(&wt.root)?;
+        let gitfile = pin(&wt.root.join(".git"))?;
+        Candidate::check(ctx, &trees, &target, force, "move")?.clear()?;
         fs::rename(&wt.root, &target).map_err(|e| Error::io("move worktree", &target, e))?;
-        write_pointer(&wt.dir, &canonical(&target)?)?;
+        let target = canonical(&target)?;
+        let file = target.join(".git");
+        let mut lock = Lock::take(&file, FileMode::Normal)?;
+        if !unchanged(&target, &root) || !unchanged(&file, &gitfile) {
+            return Err(Error::invalid("worktree changed during move"));
+        }
+        let (backlink, link) = super::add::links(ctx, format, &target, &wt.dir)?;
+        lock.file_mut()
+            .write_all(&[b"gitdir: ".as_slice(), &link, b"\n"].concat())
+            .map_err(|e| Error::io("move worktree link", &file, e))?;
+        lock.commit()?;
+        write_pointer(&wt.dir, &backlink)?;
     } else {
         let root = pin(&wt.root)?;
         let registration = pin(&wt.dir)?;

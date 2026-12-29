@@ -25,6 +25,31 @@ impl<H: HashKind> Selection<H> {
         }
         Ok(())
     }
+    fn heads(&mut self, ctx: &Context<'_>, refs: &dyn fori_refs::RefStore<H>) -> Result<()> {
+        let mut include = |name: Vec<u8>| -> Result<()> {
+            if let Some(id) = refs.resolve(fori_refs::RefName::new(&name)?)?.id {
+                self.refs.push((name, id));
+                self.tips.push(id);
+            }
+            Ok(())
+        };
+        include(b"HEAD".to_vec())?;
+        // Git revision.c:--all and worktree.c:other_head_refs. Preserve
+        // registration directory order, not worktree list's path ordering.
+        let layout = &ctx.repo.layout;
+        for dir in crate::fsck::worktrees(layout)? {
+            if dir == layout.git_dir {
+                continue;
+            }
+            if dir == layout.common_dir {
+                include(b"main-worktree/HEAD".to_vec())?;
+            } else if crate::worktree::read(&dir.join("gitdir"))?.is_some_and(|link| !link.is_empty()) {
+                let key = dir.file_name().ok_or_else(|| Error::invalid("invalid worktree registration"))?;
+                include([b"worktrees/".as_slice(), key.as_bytes(), b"/HEAD"].concat())?;
+            }
+        }
+        Ok(())
+    }
     fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
         let mut result = Self { refs: Vec::new(), tips: Vec::new(), exclude: Vec::new() };
         for arg in args {
@@ -35,18 +60,16 @@ impl<H: HashKind> Selection<H> {
                         b"--tags" => b"refs/tags/",
                         _ => b"refs/",
                     };
-                    ranges::ref_pages(revision::refs::<H>(&ctx.repo.layout)?.as_ref(), prefix, |page| {
+                    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                    ranges::ref_pages(refs.as_ref(), prefix, |page| {
                         for row in page.rows() {
                             result.refs.push((row.name.to_vec(), row.id));
                             result.tips.push(row.id);
                         }
                         Ok(())
                     })?;
-                    if flag == b"--all"
-                        && let Some(id) = revision::head::<H>(&ctx.repo.layout)?.id
-                    {
-                        result.refs.push((b"HEAD".to_vec(), id));
-                        result.tips.push(id);
+                    if flag == b"--all" {
+                        result.heads(ctx, refs.as_ref())?;
                     }
                 }
                 [b'-', ..] => return Err(Error::unsupported("bundle revision option")),
@@ -131,6 +154,7 @@ pub(super) fn run<H: HashKind>(
     header.push(b'\n');
     let storage = ctx.storage()?;
     let opts = PackOptions {
+        preserve_order: true,
         thin: true,
         delta_base_offset: true,
         compression: storage.pack_compression,

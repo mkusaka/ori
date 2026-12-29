@@ -54,8 +54,11 @@ impl<H: HashKind> Resolver<'_, H> {
 }
 pub(super) fn finish<H: HashKind>(file: &File, items: &[Item<H>]) -> Result<Id<H>> {
     let count = u32::try_from(items.len()).map_err(|_| invalid())?;
+    seal(file, count, items.last().ok_or_else(invalid)?.end)
+}
+
+pub(crate) fn seal<H: HashKind>(file: &File, count: u32, end: u64) -> Result<Id<H>> {
     file.write_all_at(&count.to_be_bytes(), 8).map_err(io_error)?;
-    let end = items.last().ok_or_else(invalid)?.end;
     let mut region = Region { file, pos: 0, end };
     let mut buf = [0; 65536];
     let mut hash = H::File::default();

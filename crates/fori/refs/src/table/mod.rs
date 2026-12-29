@@ -17,6 +17,25 @@ use std::{
 };
 pub use write::TablePrepared;
 
+// Git reftable/stack.c:reftable_stack_reload_maybe_reuse gives concurrent compaction
+// three seconds. Only a missing member with a changed list warrants another read.
+fn reload<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let budget = Duration::from_secs(3);
+    let mut delay = Duration::from_millis(1);
+    let mut tries = 0u32;
+    while tries < 3 || start.elapsed() < budget {
+        if let Some(value) = attempt()? {
+            return Ok(value);
+        }
+        tries = tries.saturating_add(1);
+        std::thread::sleep(delay.min(budget.saturating_sub(start.elapsed())));
+        delay = delay.saturating_mul(2).min(Duration::from_millis(100));
+    }
+    Err(Error::invalid("reftable stack changed repeatedly"))
+}
+
 #[derive(Default)]
 struct Snapshot<H: HashKind> {
     list: Vec<u8>,
@@ -124,10 +143,10 @@ impl<H: HashKind> Reftable<H> {
     fn snapshot(&self) -> Result<Arc<Snapshot<H>>> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
-        'reload: for _ in 0..4 {
+        reload(|| {
             let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
             if cache.list == list {
-                return Ok(Arc::clone(&cache));
+                return Ok(Some(Arc::clone(&cache)));
             }
             let mut next = Snapshot::default();
             for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
@@ -141,16 +160,15 @@ impl<H: HashKind> Reftable<H> {
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) =>
                     {
-                        continue 'reload;
+                        return Ok(None);
                     }
                     Err(e) => return Err(Error::io("read reftable", file, e)),
                 }
             }
             next.list = list;
             *cache = Arc::new(next);
-            return Ok(Arc::clone(&cache));
-        }
-        Err(Error::invalid("reftable stack changed repeatedly"))
+            Ok(Some(Arc::clone(&cache)))
+        })
     }
 
     /// Decode the full stack, including log blocks normally skipped by reference pages.

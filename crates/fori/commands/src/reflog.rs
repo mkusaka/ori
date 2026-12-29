@@ -1,7 +1,7 @@
 pub(super) mod expire;
 use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_refs::{LogCut, RefName, RefStore};
+use fori_refs::{RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -117,7 +117,7 @@ fn prune<H: HashKind>(
         let (name, pos) = selector(input)?;
         let full = resolve(refs, name)?;
         let cut = match (pos, &policy) {
-            (Some(index), None) => LogCut::Index(index),
+            (Some(index), None) => refs.reflog(RefName::new(&full)?)?.delete_cut(index)?,
             (None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
             _ => return Err(Error::invalid("invalid reflog selector")),
         };
@@ -133,14 +133,12 @@ fn prune<H: HashKind>(
         let name = RefName::new(&name)?;
         if verbose && refs.reflog_exists(name)? {
             let log = refs.reflog(name)?;
-            let mut pos = log.entries().count();
             let mut previous = fori_core::Id::null();
-            for entry in log.checked_entries() {
+            for (pos, entry) in log.checked_entries().enumerate() {
                 let mut entry = entry?;
                 if rewrite && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
                     entry.old = previous;
                 }
-                pos = pos.checked_sub(1).ok_or_else(|| Error::corrupt("bad reflog length"))?;
                 let status: &[u8] = if !cut.removes(pos, &entry) {
                     if !dry_run {
                         previous = entry.new;

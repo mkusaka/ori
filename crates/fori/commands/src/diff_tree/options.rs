@@ -41,6 +41,8 @@ pub(super) struct Options {
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
+    pub ignore_submodules: Option<crate::status::submodules::Ignore>,
+    pub submodule_log: bool,
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_index: bool,
@@ -50,6 +52,18 @@ pub(super) struct Options {
     pub threshold: u16,
     pub limit: usize,
     pub unified: Unified<'static>,
+}
+
+pub(crate) fn configured_patch(config: &fori_repo::Config) -> Result<Unified<'static>> {
+    let mut options = Options::default();
+    if let Some(algorithm) = config.get("diff.algorithm") {
+        set_algorithm(&mut options, algorithm)?;
+    }
+    options.unified.context = usize::try_from(config.integer("diff.context", 3)?)
+        .map_err(|_| Error::invalid("diff.context cannot be negative"))?;
+    options.unified.inter_hunk = usize::try_from(config.integer("diff.interhunkcontext", 0)?)
+        .map_err(|_| Error::invalid("diff.interHunkContext cannot be negative"))?;
+    Ok(options.unified)
 }
 
 fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
@@ -117,6 +131,7 @@ impl Options {
             ..Default::default()
         };
         if porcelain {
+            options.submodule_log = config.get("diff.submodule") == Some(b"log");
             options.detection = if config.get("diff.renames") == Some(b"copies") {
                 Detection::Copies
             } else if config.boolean("diff.renames", true)? {
@@ -124,13 +139,7 @@ impl Options {
             } else {
                 Detection::Off
             };
-            if let Some(algorithm) = config.get("diff.algorithm") {
-                set_algorithm(&mut options, algorithm)?;
-            }
-            options.unified.context =
-                usize::try_from(config.integer("diff.context", 3)?).map_err(|_| Error::invalid("diff context"))?;
-            options.unified.inter_hunk = usize::try_from(config.integer("diff.interhunkcontext", 0)?)
-                .map_err(|_| Error::invalid("invalid inter-hunk context"))?;
+            options.unified = configured_patch(config)?;
             options.stat_width = std::env::var("COLUMNS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
             options.stat_name = usize::try_from(config.integer("diff.statnamewidth", 0)?).unwrap_or(0);
             options.stat_graph = usize::try_from(config.integer("diff.statgraphwidth", 0)?).unwrap_or(0);
@@ -194,6 +203,12 @@ impl Options {
                 b"--ignore-space-at-eol" => options.unified.diff.whitespace = Whitespace::IgnoreSpaceAtEol,
                 b"--ignore-cr-at-eol" => options.unified.diff.whitespace = Whitespace::IgnoreCrAtEol,
                 b"--ignore-blank-lines" => options.unified.diff.ignore_blank_lines = true,
+                b"--ignore-submodules" => options.ignore_submodules = Some(crate::status::submodules::Ignore::All),
+                _ if let Some(value) = arg.strip_prefix(b"--ignore-submodules=") => {
+                    options.ignore_submodules = Some(crate::status::submodules::Ignore::parse(value)?);
+                }
+                b"--submodule" | b"--submodule=log" => options.submodule_log = true,
+                b"--submodule=short" => options.submodule_log = false,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
                 b"--minimal" => options.unified.diff.minimal = true,
                 b"--patience" => set_algorithm(&mut options, b"patience")?,

@@ -85,9 +85,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         match arg.as_bytes() {
             b"--" if flags => flags = false,
             b"-a" if flags => {
+                let start = paths.len();
                 for slot in base.index.slots() {
                     let entry = base.index.entry(slot)?;
-                    if entry.stage != 0 && paths.last() != Some(&entry.path) {
+                    if entry.stage != 0 && (paths.len() == start || paths.last() != Some(&entry.path)) {
                         paths.push(entry.path);
                     }
                 }
@@ -108,27 +109,35 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         let [name] = paths.as_slice() else { return Err(Error::unsupported("multiple one-file merges")) };
         let stages = Stages::lookup(&base, name)?.ok_or_else(|| Error::invalid("missing unmerged path"))?;
         let name = name.to_vec();
-        return crate::merge_one_file::apply(ctx, base, &name, stages);
+        return match crate::merge_one_file::apply(ctx, base, &name, stages)? {
+            ExitStatus::Success => Ok(ExitStatus::Success),
+            _ if opts.quiet => Ok(ExitStatus::Failure),
+            _ => Err(Error::invalid("merge program failed")),
+        };
     }
     if Path::new(opts.program).file_name().is_none_or(|p| p == "git" || p.as_bytes().starts_with(b"git-")) {
         return Err(Error::unsupported("merge-index Git helper"));
     }
     let root = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
-    let mut failures = 0u8;
+    let mut failures = 0usize;
     for name in paths {
         let Some(stages) = Stages::lookup(&base, name)? else { continue };
         let mut cmd = Command::new(opts.program);
         ctx.repo.child_env(&mut cmd);
         cmd.current_dir(root);
         for item in stages.0 {
-            cmd.arg(item.map(|v| v.id.to_string()).unwrap_or_default());
+            if let Some(v) = item {
+                cmd.arg(v.id.hex().as_str());
+            } else {
+                cmd.arg("");
+            }
         }
         cmd.arg(OsStr::from_bytes(name));
         for item in stages.0 {
             cmd.arg(item.map(|v| format!("{:o}", v.mode)).unwrap_or_default());
         }
         if !cmd.status().is_ok_and(|s| s.success()) {
-            failures = failures.wrapping_add(1);
+            failures = failures.saturating_add(1);
             if !opts.once {
                 break;
             }
@@ -137,7 +146,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     if failures == 0 {
         Ok(ExitStatus::Success)
     } else if opts.quiet {
-        Ok(ExitStatus::Code(failures))
+        // Only the low byte of the failure count reaches the parent.
+        Ok(ExitStatus::Code(failures.to_le_bytes().first().copied().unwrap_or(1)))
     } else {
         Err(Error::invalid("merge program failed"))
     }

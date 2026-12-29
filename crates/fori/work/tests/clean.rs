@@ -163,7 +163,7 @@ fn matrix() {
     assert_eq!(data, b"abc");
     assert_eq!(fs::read("filtered").unwrap(), b"xyz");
     assert_eq!(read.stat.stat.size, 0);
-    fs::write(".git/info/attributes",b"eolprobe text\nutf32 working-tree-encoding=UTF-32 text\nutf32be working-tree-encoding=UTF-32BE\nutf32le working-tree-encoding=UTF-32LE\nutfbom working-tree-encoding=UTF-16LE-BOM\nlatin working-tree-encoding=ISO-8859-1\nnoencoding -working-tree-encoding\nunsupported working-tree-encoding=UNKNOWN-TEST\n").unwrap();
+    fs::write(".git/info/attributes",b"eolprobe text\nutf32 working-tree-encoding=UTF-32 text\nutf32be working-tree-encoding=UTF-32BE\nutf32le working-tree-encoding=UTF-32LE\nutfbom working-tree-encoding=UTF-16LE-BOM\nlatin working-tree-encoding=ISO-8859-1\nsjis working-tree-encoding=SHIFT-JIS\nnoencoding -working-tree-encoding\nunsupported working-tree-encoding=UNKNOWN-TEST\n").unwrap();
     for (name, encoding, input, reason) in [
         ("utf", "UTF-16", b"A\0".as_slice(), "required"),
         ("utf32", "UTF-32", b"A\0\0\0", "required"),
@@ -183,6 +183,26 @@ fn matrix() {
             "{}",
             String::from_utf8_lossy(&git_error.stderr)
         );
+    }
+    let mut sjis = Cleaner::new(&configured, &index).unwrap().for_add();
+    for input in [
+        b"hi\n".as_slice(),
+        b"\x93\xfa\x96\x7b\x8c\xea\xa1\xdf",
+        b"\\~\x81\x5c\x81\x60\x81\x61\x81\x7c\x81\x91\x81\x92\x81\xca",
+        b"\x81",
+        b"\x87\x40",
+        b"\xfa\x40",
+        b"\x80",
+    ] {
+        fs::write("sjis", input).unwrap();
+        let stat = sjis.stat(b"sjis").unwrap().unwrap();
+        let actual = sjis.read(b"sjis", &stat, &mut data);
+        let upstream = Command::new(&git).args(["hash-object", "-w", "--path=sjis", "sjis"]).output().unwrap();
+        assert_eq!(actual.is_ok(), upstream.status.success(), "{input:?}");
+        if actual.is_ok() {
+            let hash = hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap();
+            assert_eq!(hash.hex().as_bytes(), upstream.stdout.trim_ascii_end(), "{input:?}");
+        }
     }
     let roundtrip = "core.checkRoundtripEncoding=utf-16, UTF-32 UTF-16LE-BOM";
     let strict = Repository::discover(Path::new("."), &[roundtrip.into()]).unwrap();

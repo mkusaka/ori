@@ -62,7 +62,10 @@ pub(super) fn compare<H: HashKind>(
             // contribute a pair. Skip path matching and object-id copies.
             let comparison = if let Observation::Present(f) = &obs {
                 let cmp = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false);
+                // A directory stat cannot vouch for the gitlink: its HEAD
+                // lives below .git and need not touch the directory at all.
                 let clean = e.stage == 0
+                    && e.mode != 0o160000
                     && !e.flags.intent_to_add
                     && cmp == Comparison::Clean
                     && !e.stat.is_racy(e.mode, timestamp, policy.nanoseconds);
@@ -164,13 +167,33 @@ pub(super) fn compare<H: HashKind>(
                 }
             }
             let mut unknown = false;
+            let mut dirty = *b"..";
+            let mut ignore = crate::status::submodules::Ignore::Untracked;
+            if e.mode == 0o160000 || before.is_some_and(|i| i.mode == 0o160000) {
+                if let Some(links) = &mut output.links {
+                    ignore = links.policy(path, output.opts)?;
+                }
+                if ignore == crate::status::submodules::Ignore::All {
+                    continue;
+                }
+            }
             let after = if e.flags.skip_worktree || e.flags.assume_valid {
                 Some(Item { mode: e.mode, id: e.id })
             } else if let (Observation::Present(f), Some((cmp, clean))) = (obs, comparison) {
                 if clean {
                     Some(Item { mode: e.mode, id: e.id })
                 } else if f.mode & 0o170000 == 0o040000 {
-                    match crate::ls_files::gitlink::<H>(repo, overrides, path)? {
+                    let tip = if e.mode == 0o160000
+                        && let Some(links) = &output.links
+                    {
+                        links.inspect::<H>(path, ignore)?.map(|(id, state)| {
+                            dirty = state;
+                            id
+                        })
+                    } else {
+                        crate::ls_files::gitlink::<H>(repo, overrides, path)?
+                    };
+                    match tip {
                         Some(id) => {
                             unknown = e.mode != 0o160000 || e.id != id;
                             Some(Item { mode: 0o160000, id })
@@ -220,8 +243,8 @@ pub(super) fn compare<H: HashKind>(
             } else {
                 None
             };
-            if before != after {
-                output.selected(Change { path, before, after, unmerged: false }, unknown)?;
+            if before != after || dirty != *b".." {
+                output.with_dirty(Change { path, before, after, unmerged: false }, unknown, dirty)?;
             }
         }
         Ok(())

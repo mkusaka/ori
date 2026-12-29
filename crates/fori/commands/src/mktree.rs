@@ -79,13 +79,30 @@ fn build<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         if !line.is_empty() {
             let (mode, kind, id, name) = parse::<H>(&line)?;
             let name = if opts.nul { name } else { unquote(name, &mut decoded)? };
-            if name.contains(&b'/') || name.contains(&0) {
+            if name.contains(&b'/') {
+                return Err(Error::invalid(format!("path {} contains slash", String::from_utf8_lossy(name))));
+            }
+            if name.contains(&0) {
                 return Err(Error::invalid("invalid name in tree"));
             }
             match reader.header(&id) {
-                Ok((actual, _)) if actual != kind => return Err(Error::invalid("incorrect object type")),
+                Ok((actual, _)) if actual != kind => {
+                    return Err(Error::invalid(format!(
+                        "entry '{}' object {id} is a {} but specified type was ({})",
+                        String::from_utf8_lossy(name),
+                        actual.name(),
+                        kind.name()
+                    )));
+                }
                 Ok(_) => (),
-                Err(e) if (opts.missing || kind == ObjectKind::Commit) && matches!(e.reason(), Reason::Missing(_)) => {}
+                Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
+                    if !opts.missing && kind != ObjectKind::Commit {
+                        return Err(Error::invalid(format!(
+                            "entry '{}' object {id} is unavailable",
+                            String::from_utf8_lossy(name)
+                        )));
+                    }
+                }
                 Err(e) => return Err(e),
             }
             let start = names.len();
@@ -97,7 +114,7 @@ fn build<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             break;
         }
         if !eof && !opts.batch {
-            return Err(Error::invalid("blank line outside batch mode"));
+            return Err(Error::invalid("input format error: (blank line only valid in batch mode)"));
         }
         // All ranges come from consecutive appends above, not from input offsets.
         entries.sort_by(|a, b| base_name_compare(&names[a.name.clone()], a.mode, &names[b.name.clone()], b.mode));

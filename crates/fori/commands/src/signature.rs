@@ -145,10 +145,20 @@ pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
 }
 
 pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<bool> {
+    verify_to(ctx, payload, armor, time, &mut io::stderr())
+}
+
+pub(crate) fn verify_to(
+    ctx: &Context<'_>,
+    payload: &[u8],
+    armor: &[u8],
+    time: u64,
+    diagnostics: &mut dyn Write,
+) -> Result<bool> {
     check_verification(ctx)?;
     let signature = temporary(ctx, armor)?;
     if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
-        return ssh_verify(ctx, payload, signature.path(), time);
+        return ssh_verify(ctx, payload, signature.path(), time, diagnostics);
     }
     let provider =
         if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") { Provider::X509 } else { Provider::OpenPgp };
@@ -158,7 +168,7 @@ pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64)
     }
     command.args(["--status-fd=1", "--verify"]).arg(signature.path()).arg("-");
     let output = child::capture(command, payload)?;
-    io::stderr().write_all(&output.stderr).map_err(|e| Error::io("write", "stderr", e))?;
+    diagnostics.write_all(&output.stderr).map_err(|e| Error::io("write", "signature diagnostics", e))?;
     let mut good = false;
     for line in output.stdout.split(|&b| b == b'\n') {
         let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { continue };
@@ -173,7 +183,13 @@ pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64)
     Ok(good && output.status.success())
 }
 
-fn ssh_verify(ctx: &Context<'_>, payload: &[u8], signature: &Path, time: u64) -> Result<bool> {
+fn ssh_verify(
+    ctx: &Context<'_>,
+    payload: &[u8],
+    signature: &Path,
+    time: u64,
+    diagnostics: &mut dyn Write,
+) -> Result<bool> {
     let config = &ctx.repo.config;
     let allowed = interpolate(
         config
@@ -188,7 +204,15 @@ fn ssh_verify(ctx: &Context<'_>, payload: &[u8], signature: &Path, time: u64) ->
     let mut find = Provider::Ssh.command(ctx);
     find.args(["-Y", "find-principals", "-f"]).arg(&allowed).arg("-s").arg(signature).arg("-O").arg(&option);
     let output = child::capture(find, b"")?;
-    if !output.status.success() {
+    if !output.status.success() || output.stdout.is_empty() {
+        // An unknown signer may still have a well-formed signature. Report
+        // what ssh-keygen found, but never grant trust from this check.
+        let mut describe = Provider::Ssh.command(ctx);
+        describe.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(signature).arg("-O").arg(&option);
+        let result = child::capture(describe, payload)?;
+        for bytes in [&result.stdout, &output.stderr, &result.stderr] {
+            diagnostics.write_all(bytes).map_err(|e| Error::io("write", "signature diagnostics", e))?;
+        }
         return Ok(false);
     }
     for principal in output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
@@ -207,7 +231,7 @@ fn ssh_verify(ctx: &Context<'_>, payload: &[u8], signature: &Path, time: u64) ->
         }
         let result = child::capture(command, payload)?;
         if result.status.success() && result.stdout.starts_with(b"Good \"git\" signature for ") {
-            io::stderr().write_all(&result.stdout).map_err(|e| Error::io("write", "stderr", e))?;
+            diagnostics.write_all(&result.stdout).map_err(|e| Error::io("write", "signature diagnostics", e))?;
             return Ok(true);
         }
     }

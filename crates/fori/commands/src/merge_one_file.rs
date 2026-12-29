@@ -1,5 +1,6 @@
-//! Resolve a regular-file content merge against exactly the three stages
-//! the caller saw. Refuse non-clean merges before touching the worktree.
+//! The seven arguments describe a proposed merge, not necessarily the
+//! index. Only a content merge needs an actual stage-two checkout.
+mod content;
 use crate::{
     Context, ExitStatus,
     effects::index::{self, Action, LockedIndex, Updates},
@@ -8,10 +9,7 @@ use crate::{
     stage::Snapshot,
 };
 use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
-use fori_diff::{
-    Item,
-    text::merge::{Merger, Settings},
-};
+use fori_diff::Item;
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -21,17 +19,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha256 => direct::<Sha256>(ctx, args),
     }
 }
-
 fn direct<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let [_, _, _, path, _, _, _] = args else { return Ok(ExitStatus::Usage) };
     let (ids, rest) = args.split_at(3);
     let stages = Stages::<H>::parse(ids, rest.get(1..).unwrap_or_default())?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let name = path.as_bytes();
-    if Stages::lookup(&base, name)? != Some(stages) {
-        return Err(Error::unsupported("one-file arguments differ from index stages"));
-    }
-    apply(ctx, base, name, stages)
+    apply(ctx, base, path.as_bytes(), stages)
+}
+
+fn announce(ctx: &mut Context<'_>, prefix: &[u8], name: &[u8]) -> Result<()> {
+    ctx.out.write_all(prefix).map_err(output_error)?;
+    ctx.line(name)
 }
 
 pub(super) fn apply<H: HashKind>(
@@ -40,20 +38,30 @@ pub(super) fn apply<H: HashKind>(
     name: &[u8],
     stages: Stages<H>,
 ) -> Result<ExitStatus> {
-    let [Some(ancestor), Some(ours), Some(theirs)] = stages.0 else {
-        return Err(Error::unsupported("one-file addition or deletion"));
-    };
-    if !matches!(ours.mode, 0o100644 | 0o100755) || ours.mode != theirs.mode || ancestor.mode != ours.mode {
-        return Err(Error::unsupported("one-file mode or type change"));
-    }
+    let path = RepoPath::checked(name, true, true)?;
+    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     if base.index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)? {
         return Err(Error::unsupported("sparse one-file merge"));
     }
-    let path = RepoPath::new(name)?;
-    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let before = tree.stat(path)?;
-    if before.is_some_and(|st| st.mode & 0o170000 != 0o100000) || tree.blocker(path)?.is_some() {
+    let [old, left, right] = stages.0;
+    let label = String::from_utf8_lossy(name);
+    // An ours-only addition is cacheinfo, even for an absent or unrelated
+    // index entry. In particular the working file must not be consulted.
+    if let [None, Some(ours), None] = stages.0 {
+        if !matches!(ours.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
+            return Err(Error::unsupported("one-file cacheinfo mode"));
+        }
+        let mut updates = Updates::for_image(&base);
+        updates.push(name, Action::Stage(0, ours.id, ours.mode, Default::default(), Default::default()));
+        LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
+        return Ok(ExitStatus::Success);
+    }
+    if tree.blocker(path)?.is_some() {
         return Err(Error::invalid("unsafe merge destination"));
+    }
+    let before = tree.stat(path)?;
+    if before.is_some_and(|st| st.mode & 0o170000 != 0o100000) {
+        return Err(Error::unsupported("non-regular one-file destination"));
     }
     let store = ctx.objects::<H>()?;
     let mut cleaner =
@@ -65,48 +73,125 @@ pub(super) fn apply<H: HashKind>(
         return Err(Error::unsupported("one-file conversion"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
+    let mut updates = Updates::for_image(&base);
+    let mut message = b"Adding ".as_slice();
+    let mut index_edit = true;
+    let mut body = Vec::new();
+    let target = match (old, left, right) {
+        (Some(ancestor), ours, theirs) if ours.is_none() || theirs.is_none() => {
+            let other = ours.or(theirs);
+            if other.is_some_and(|v| v.id != ancestor.id) {
+                let show = |v: Option<Item<H>>| v.map(|x| x.id.to_string()).unwrap_or_default();
+                eprintln!("ERROR: {label}: Not handling case {} -> {} -> {}", ancestor.id, show(ours), show(theirs));
+                return Ok(ExitStatus::Failure);
+            }
+            if other.is_none_or(|v| v.mode != ancestor.mode) {
+                eprintln!(
+                    "ERROR: File {label} deleted on one branch but had its\nERROR: permissions changed on the other."
+                );
+                return Ok(ExitStatus::Failure);
+            }
+            let mut cursor = base.index.cursor();
+            let prior = cursor.get(name, 0)?;
+            index_edit = prior.is_some()
+                || cursor.get(name, 1)?.is_some()
+                || cursor.get(name, 2)?.is_some()
+                || cursor.get(name, 3)?.is_some();
+            if ours.is_none() {
+                // update-index --remove still stages an existing tracked file.
+                if let Some(actual) = before {
+                    if !index_edit {
+                        eprintln!("error: {label}: cannot add to the index - missing --add option?");
+                        return Err(Error::invalid(format!("Unable to process path {label}")));
+                    }
+                    if cleaner.read_raw_stat(name, &mut body)? != Some(actual) {
+                        return Err(Error::invalid("merge destination changed"));
+                    }
+                    let mode = index::mode(&actual, prior.map(|e| e.mode), index::policy(ctx)?)?;
+                    let id = hash_object::<H>(ObjectKind::Blob, &body)?;
+                    updates.push(name, Action::Stage(0, id, mode, actual.stat, Default::default()));
+                } else if index_edit {
+                    updates.push(name, Action::Remove);
+                } else {
+                    return Ok(ExitStatus::Success);
+                }
+                drop(cleaner);
+                let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+                checked.publish_paths(ctx, || {
+                    if tree.stat(path)? != before {
+                        return Err(Error::invalid("merge destination changed"));
+                    }
+                    if before.is_some() {
+                        store.write(ObjectKind::Blob, &body)?;
+                    }
+                    Ok(Vec::new())
+                })?;
+                return Ok(ExitStatus::Success);
+            }
+            message = b"Removing ";
+            None
+        }
+        (None, ours, Some(theirs)) if ours.is_none_or(|v| v.id == theirs.id) => {
+            if let Some(ours) = ours
+                && ours.mode != theirs.mode
+            {
+                eprintln!(
+                    "ERROR: File {label} added identically in both branches,\nERROR: but permissions conflict {:o}->{:o}.",
+                    ours.mode, theirs.mode
+                );
+                return Ok(ExitStatus::Failure);
+            }
+            if ours.is_none() && before.is_some() {
+                announce(ctx, message, name)?;
+                eprintln!("ERROR: untracked {label} is overwritten by the merge.");
+                return Ok(ExitStatus::Failure);
+            }
+            if !matches!(theirs.mode, 0o100644 | 0o100755) {
+                return Err(Error::unsupported("one-file addition type"));
+            }
+            if store.read(&theirs.id, &mut body)? != ObjectKind::Blob {
+                return Err(Error::invalid("expected merge blob"));
+            }
+            Some(theirs)
+        }
+        (ancestor, Some(ours), Some(theirs)) => {
+            drop(cleaner);
+            return content::merge(ctx, base, name, ancestor, ours, theirs);
+        }
+        _ => return Err(Error::invalid("missing merge stages")),
+    };
     drop(cleaner);
-    let mut data = [Vec::new(), Vec::new(), Vec::new()];
-    for (item, body) in [ancestor, ours, theirs].iter().zip(&mut data) {
-        if store.read(&item.id, body)? != ObjectKind::Blob {
-            return Err(Error::invalid("expected merge blob"));
-        }
-        if body.iter().take(8000).any(|&b| b == 0) {
-            return Err(Error::unsupported("binary one-file merge"));
-        }
+    match target {
+        Some(item) => updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), Default::default())),
+        None => updates.push(name, Action::Remove),
     }
-    let [old, left, right] = data;
-    let outcome = Merger::default().merge_file(&old, &left, &right, Settings::default())?;
-    if outcome.conflicts != 0 {
-        return Err(Error::unsupported("one-file content conflict"));
-    }
-    let id = hash_object::<H>(ObjectKind::Blob, &outcome.data)?;
     let state = PathState {
         path,
         trees: Trees::One,
-        index: Some(ours),
-        target: Some(Item { id, mode: ours.mode }),
+        index: left,
+        target,
         disk: if before.is_some() { Disk::Modified } else { Disk::Missing },
     };
     let Decision::Ready(plan) = plan([state], Mode::Discard)? else {
         return Err(Error::invalid("one-file checkout refused"));
     };
-    let mut updates = Updates::for_image(&base);
-    updates.push(name, Action::Stage(0, id, ours.mode, Default::default(), Default::default()));
-    let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-    checked.publish_paths(ctx, || {
+    let edit = || {
         if tree.stat(path)? != before {
             return Err(Error::invalid("merge destination changed"));
         }
-        if store.write(ObjectKind::Blob, &outcome.data)? != id {
-            return Err(Error::corrupt("unexpected merge object name"));
-        }
-        let mut body = Some(outcome.data);
+        let mut body = Some(body);
         let stats =
             tree.execute(&plan, |_| Ok(vec![body.take().ok_or_else(|| Error::invalid("unexpected checkout batch"))?]))?;
         Ok(stats.into_iter().map(|stat| (name.to_vec(), stat)).collect())
-    })?;
-    ctx.out.write_all(b"Auto-merging ").map_err(output_error)?;
-    ctx.line(name)?;
+    };
+    if index_edit {
+        LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish_paths(ctx, edit)?;
+    } else {
+        // update-index --remove leaves a missing index absent, even if the
+        // deletion removed an unrelated file from the worktree.
+        let _held = LockedIndex::reserve(ctx, &base)?;
+        edit()?;
+    }
+    announce(ctx, message, name)?;
     Ok(ExitStatus::Success)
 }

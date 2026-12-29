@@ -1,6 +1,5 @@
 use super::{
-    Context, Error, ExitStatus, HashKind, Id, RefName, RefStore, Result, STASH, Snapshot, Store, clear, revision,
-    validate,
+    Context, Error, ExitStatus, HashKind, Id, RefName, RefStore, Result, STASH, Snapshot, Store, revision, validate,
 };
 use crate::{
     effects::index::{Action, LockedIndex, Updates},
@@ -33,14 +32,11 @@ pub(super) fn run<H: HashKind>(
             _ => return Err(Error::unsupported("stash apply option")),
         }
     }
-    let selector = selector.unwrap_or(b"0");
     let name = RefName::new(STASH)?;
     let Some((id, position)) = super::select(ctx, store, selector)? else {
-        if !quiet {
-            eprintln!("No stash entries found.");
-        }
-        return Ok(ExitStatus::Failure);
+        return Ok(ExitStatus::Fatal);
     };
+    let selector = selector.unwrap_or(b"0");
     let remove = verb != b"apply" && position.is_some();
     if verb != b"drop" && !quiet {
         ctx.repo.config.boolean("advice.statushints", true)?;
@@ -160,16 +156,8 @@ pub(super) fn run<H: HashKind>(
         }
     }
     if remove {
-        let n = position.ok_or_else(|| Error::invalid("missing stash position"))?;
-        let log = store.reflog(name)?;
-        let last = log.entries().nth(1).is_none();
-        if log.entries().rev().nth(n).map(|entry| entry.new) != Some(id) {
-            return Err(Error::invalid("stash changed while applying"));
-        }
-        store.prune_log_update(name, fori_refs::LogCut::Index(n), true)?;
-        if last {
-            clear(ctx, store, id)?;
-        }
+        let (n, cut) = position.ok_or_else(|| Error::invalid("missing stash position"))?;
+        store.prune_log_update(name, cut, true)?;
         if !quiet {
             let label = if selector.iter().all(u8::is_ascii_digit) {
                 format!("refs/stash@{{{n}}}")

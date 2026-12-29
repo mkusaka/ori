@@ -25,6 +25,21 @@ impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn replaces(&self, path: &[u8]) -> bool {
         self.plan.conflicts.contains_key(path)
     }
+    /// Use the cache from the target tree walk, not the pre-merge index:
+    /// clean directories may have been added by the other side. Checkout
+    /// only offers it when all other entries match the materialized tree.
+    pub(crate) fn cache(&self, payload: &[u8], count: usize) -> Result<Option<Vec<u8>>> {
+        if self.plan.conflicts.is_empty() {
+            return Ok(None);
+        }
+        let mut tree = fori_index::Index::<H>::checkout_cache(payload, count, self.root)?;
+        for path in self.plan.conflicts.keys() {
+            tree.invalidate(path);
+        }
+        let mut out = Vec::new();
+        tree.encode(&mut out)?;
+        Ok(Some(out))
+    }
     pub(crate) fn stage(self, ctx: &Context<'_>, updates: &mut Updates<H>) -> Result<bool> {
         for (path, stages) in &self.plan.conflicts {
             for (stage, item) in (1..=3).zip(stages) {
@@ -34,8 +49,6 @@ impl<H: HashKind> Overlay<'_, H> {
                 }
             }
         }
-        // Splicing stages invalidates affected cache-tree entries, retaining
-        // the invalid root and unaffected subtrees like unpack-trees.
         crate::effects::sequence::auto_merge(ctx, self.root, (!self.plan.clean()).then_some(self.labels))?;
         Ok(self.plan.conflicts.is_empty())
     }

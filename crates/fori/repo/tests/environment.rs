@@ -7,6 +7,38 @@ fn layouts() {
         .map(Into::into)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
     if let Some(expected) = env::var_os("FORI_ENV_RESULT") {
+        if expected == "child" {
+            let cwd = env::current_dir().unwrap();
+            let child = Repository::discover_child(&cwd, &[]).unwrap();
+            assert_eq!(child.layout.worktree.as_ref(), Some(&cwd));
+            assert_eq!(child.layout.git_dir, cwd.join(".git"));
+            assert_eq!(child.layout.common_dir, cwd.join(".git"));
+            assert_eq!(child.layout.index_file, cwd.join(".git/index"));
+            assert_eq!(child.layout.objects_dir, cwd.join(".git/objects"));
+            assert!(child.layout.alternates.is_empty());
+            assert!(Repository::discover_child(&cwd.join("a"), &[]).is_err());
+            let mut command = Command::new(&git);
+            child.child_env(&mut command);
+            for key in [
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_COMMON_DIR",
+                "GIT_WORK_TREE",
+                "GIT_NO_REPLACE_OBJECTS",
+                "GIT_REPLACE_REF_BASE",
+                "GIT_SHALLOW_FILE",
+                "GIT_GRAFT_FILE",
+            ] {
+                assert!(env::var_os(key).is_some());
+                assert_eq!(child.local_env(key), None);
+                assert!(command.get_envs().any(|(name, value)| name == key && value.is_none()), "{key}");
+            }
+            let output = command.args(["rev-parse", "--show-toplevel"]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout.trim_ascii_end(), cwd.as_os_str().as_bytes());
+            return;
+        }
         let repo = Repository::discover(Path::new("."), &[]);
         let result = Command::new(&git)
             .args([
@@ -138,6 +170,22 @@ fn layouts() {
     check("normal/a/b", &[("GIT_DIR", "../../.git"), ("GIT_WORK_TREE", "../..")], "ok");
     check("normal", &[("GIT_DIR", ".git"), ("GIT_IMPLICIT_WORK_TREE", "0")], "ok");
     check("normal", &[("GIT_COMMON_DIR", "../other")], "ok");
+    check(
+        "normal",
+        &[
+            ("GIT_DIR", "../other"),
+            ("GIT_COMMON_DIR", "../other"),
+            ("GIT_WORK_TREE", ".."),
+            ("GIT_INDEX_FILE", "../other/index"),
+            ("GIT_OBJECT_DIRECTORY", "../other/objects"),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "../bare/objects"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_REPLACE_REF_BASE", "refs/custom/"),
+            ("GIT_SHALLOW_FILE", "../other/shallow"),
+            ("GIT_GRAFT_FILE", "../other/info/grafts"),
+        ],
+        "child",
+    );
     check(
         "normal",
         &[("GIT_OBJECT_DIRECTORY", ".git/store"), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "\".git/alt:one\":.git/alt2")],

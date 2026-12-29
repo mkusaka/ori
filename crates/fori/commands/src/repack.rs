@@ -2,6 +2,8 @@
 //! publication: an I/O failure may leave redundant copies, never a gap.
 pub(super) mod bitmap;
 mod cruft;
+#[cfg(test)]
+mod tests;
 use crate::multi_pack_index::{Existing, Writer};
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
@@ -182,6 +184,8 @@ impl<H: HashKind> Prepared<H> {
     }
 
     pub(super) fn run(self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+        #[cfg(test)]
+        tests::pause(tests::Phase::Planned, ctx.repo.layout.worktree.as_deref());
         self.check_sources()?;
         // Unlike GC, repack has no mandate to expire pre-existing loose
         // objects. Only consider copies created by this repack itself.
@@ -338,7 +342,6 @@ struct Plan<H: HashKind> {
     loose: HashMap<Id<H>, Option<u32>>,
     old: Vec<Old<H>>,
     cruft: Option<cruft::Cruft<H>>,
-    refs: Option<Vec<u8>>,
     midx: Option<Writer>,
     existing: Option<Existing<H>>,
     bitmap: Option<bitmap::Bitmaps>,
@@ -361,20 +364,23 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         writer.capture_bitmap(store, root, None)?;
     }
     let existing = if retire && !opts.midx { Existing::inspect(store, root)? } else { None };
+    if opts.server {
+        // Check support now, but never publish this pre-repack snapshot.
+        server_refs(ctx, store)?;
+    }
     if let Selection::Geometric(factor) = opts.selection {
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
         let (ids, old) = geometry::<H>(root, factor, retire)?;
-        let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
-        return Ok(Plan { ids, old, refs, midx, existing, bitmap: None, cruft: None, loose: HashMap::new() });
+        return Ok(Plan { ids, old, midx, existing, bitmap: None, cruft: None, loose: HashMap::new() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
     let mut ages = cruft::Ages::<H>::default();
     let packs = catalogs::<H>(&dir)?;
     let mut seen = HashSet::new();
-    let mut ids = prune::mark(store, prune::plan_roots(ctx, opts.expire_logs)?, &mut seen)?;
+    let mut ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen)?;
     for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
         let bitmap = Stamp::get(&pack.path.with_extension("bitmap"))?;
@@ -463,7 +469,6 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
         }
     }
-    let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
     if opts.bitmap && (!skip.is_empty() || store.dirs().nth(1).is_some()) {
         return Err(Error::unsupported("bitmap with excluded packs"));
     }
@@ -471,7 +476,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if let Some(writer) = &mut midx {
         writer.bitmap = bitmap.take();
     }
-    Ok(Plan { ids, loose, old, cruft, refs, midx, existing, bitmap })
+    Ok(Plan { ids, loose, old, cruft, midx, existing, bitmap })
 }
 
 // Keep the longest geometric suffix. A rolled-up prefix can itself be too
@@ -658,6 +663,8 @@ fn apply<H: HashKind>(
     } else {
         Some(install(ctx, store, &plan.ids, &opts.pack)?)
     };
+    #[cfg(test)]
+    tests::pause(tests::Phase::Published, ctx.repo.layout.worktree.as_deref());
     if let (Some(bitmap), Some(result)) = (&plan.bitmap, &installed) {
         let pack = catalogs::<H>(&dir)?
             .into_iter()
@@ -757,6 +764,8 @@ fn apply<H: HashKind>(
             Some(index) => index.invalidate(&dir, &plan.old)?,
             None => published,
         };
+        #[cfg(test)]
+        tests::pause(tests::Phase::Retiring, ctx.repo.layout.worktree.as_deref());
         for prior in plan.old {
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
@@ -772,8 +781,11 @@ fn apply<H: HashKind>(
     if opts.delete {
         prune_packed::duplicates_with(ctx, false, replacements)?;
     }
-    if let Some(refs) = plan.refs {
-        server_info::<H>(ctx, &refs)?;
+    if opts.server {
+        server_info::<H>(ctx).map_err(|err| match err.reason() {
+            Reason::Unsupported(_) => Error::invalid("repository changed while updating server information"),
+            _ => err,
+        })?;
     }
     drop(cruft_pack);
     drop(installed);
@@ -854,7 +866,7 @@ pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>
     Ok(data)
 }
 
-fn server_info<H: HashKind>(ctx: &Context<'_>, refs: &[u8]) -> Result<()> {
+fn server_info<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let root = &ctx.repo.layout.objects_dir;
     let mut packs = Vec::new();
     for pack in catalogs::<H>(&root.join("pack"))? {
@@ -864,7 +876,10 @@ fn server_info<H: HashKind>(ctx: &Context<'_>, refs: &[u8]) -> Result<()> {
         packs.push(b'\n');
     }
     packs.push(b'\n');
-    write_info(ctx.repo.layout.common_dir.join("info/refs"), refs, false)?;
+    // Re-open both stores after retirement: a concurrent branch or tag may
+    // refer to an object that was not even present when planning began.
+    let refs = server_refs(ctx, &ctx.objects::<H>()?)?;
+    write_info(ctx.repo.layout.common_dir.join("info/refs"), &refs, false)?;
     write_info(root.join("info/packs"), &packs, false)
 }
 pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool) -> Result<()> {

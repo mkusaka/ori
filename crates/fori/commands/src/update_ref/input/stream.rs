@@ -2,13 +2,18 @@ use super::{Context, Edit, Error, ExitStatus, HashKind, Options, Result, extra, 
 use crate::effects::{hooks::Hook, refs};
 use std::io::{self, BufRead, Write};
 
-fn record(input: &mut impl BufRead, end: u8, data: &mut Vec<u8>) -> Result<bool> {
+// Keep the original terminator for diagnostics quoting the input line.
+fn record(input: &mut impl BufRead, end: u8, data: &mut Vec<u8>) -> Result<Option<&'static str>> {
     data.clear();
     let len = input.read_until(end, data).map_err(|e| Error::io("read", "stdin", e))?;
-    if data.last() == Some(&end) {
+    if len == 0 {
+        return Ok(None);
+    }
+    let terminated = data.last() == Some(&end);
+    if terminated {
         data.pop();
     }
-    Ok(len != 0)
+    Ok(Some(if terminated && end == b'\n' { "\n" } else { "" }))
 }
 
 fn reply(out: &mut impl Write, command: &str) -> Result<()> {
@@ -42,11 +47,12 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
         let mut closed = false;
         let mut started = false;
         loop {
-            let eof = !record(&mut input, end, &mut line)?;
+            let suffix = record(&mut input, end, &mut line)?;
+            let eof = suffix.is_none();
             if eof && closed {
                 break;
             }
-            if !eof {
+            if let Some(suffix) = suffix {
                 if line == b"start" {
                     if started {
                         return Err(Error::invalid("cannot restart ongoing transaction"));
@@ -68,22 +74,25 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     }
                     if line.first().is_some_and(u8::is_ascii_whitespace) {
                         return Err(Error::invalid(format!(
-                            "whitespace before command: {}",
+                            "whitespace before command: {}{suffix}",
                             String::from_utf8_lossy(&line)
                         )));
                     }
-                    let unknown = || Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(&line)));
+                    let unknown =
+                        || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
                     let split = line.iter().position(|&b| b == b' ').ok_or_else(unknown)?;
                     let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
                     if !options.nul && line.contains(&b'"') {
-                        decoded.push(super::quoted(&line)?);
+                        decoded.push(super::quoted(&line, suffix)?);
                     }
                     data.extend_from_slice(&line);
                     data.push(end);
                     if options.nul {
                         for _ in 0..count {
-                            if !record(&mut input, end, &mut line)? {
-                                return Err(Error::invalid("unexpected end of update-ref input"));
+                            // At EOF the command parser decides which trailing
+                            // arguments were optional (notably symref-update).
+                            if record(&mut input, end, &mut line)?.is_none() {
+                                break;
                             }
                             data.extend_from_slice(&line);
                             data.push(end);
@@ -102,7 +111,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)?;
                 let held = proposal.prepare(&*store)?;
                 reply(&mut output, "prepare")?;
-                if !record(&mut input, end, &mut line)? {
+                if record(&mut input, end, &mut line)?.is_none() {
                     held.abort();
                     break;
                 }

@@ -27,13 +27,14 @@ pub(super) fn prepare<H: HashKind>(
             text
         }
         Action::Revert => {
-            let mut text = [
-                b"Revert \"".as_slice(),
-                subject(commit.message()),
-                b"\"\n\nThis reverts commit ",
-                id.hex().as_bytes(),
-            ]
-            .concat();
+            let title = subject(commit.message());
+            // Only unwrap a single revert, not a pre-existing nested title.
+            let mut text = match title.strip_prefix(b"Revert \"") {
+                Some(original) if !original.starts_with(b"Revert \"") => [b"Reapply \"".as_slice(), original].concat(),
+                _ => [b"Revert \"".as_slice(), title, b"\""].concat(),
+            };
+            text.extend_from_slice(b"\n\nThis reverts commit ");
+            text.extend_from_slice(id.hex().as_bytes());
             if commit.parents().count() > 1
                 && let Some(parent) = parent
             {

@@ -207,6 +207,12 @@ def run_steps(base, repos, candidate, scenario):
             if out:
                 return 'different', label+' unsupported wrote stdout'
             return 'not supported',label+' '+repr(err)
+        # Keep raw artifacts and the unsupported-effects checks above intact.
+        # Only explicitly opted-in successful steps may decode their payload.
+        observe = getattr(scenario, 'observe', None)
+        if observe is not None and all(result[0] == 0 for result in outputs):
+            outputs = [(code, observe(r, s[0], stdout), stderr)
+                       for r, s, (code, stdout, stderr) in zip(repos, steps, outputs)]
         a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
         deltas = [difference(x,y,key) for x,y,key in zip(observable(args,a),observable(args,b),
                                                          ('exit','stdout','stderr'))]

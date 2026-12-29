@@ -14,6 +14,12 @@ pub(super) enum Mode {
     Squash,
     Fixup,
     Replace,
+    EditFixup,
+}
+impl Mode {
+    pub(super) fn edits_fold(self) -> bool {
+        matches!(self, Self::Squash | Self::EditFixup)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Step<H: HashKind> {
@@ -29,6 +35,7 @@ impl<H: HashKind> Step<H> {
             Mode::Squash => b"squash ",
             Mode::Fixup => b"fixup ",
             Mode::Replace => b"fixup -C ",
+            Mode::EditFixup => b"fixup -c ",
         }
     }
 }
@@ -107,7 +114,7 @@ pub(super) fn amend<H: HashKind>(
     if mode == Mode::Fixup {
         text.clear();
         text.extend_from_slice(base.message());
-    } else if mode == Mode::Replace
+    } else if matches!(mode, Mode::Replace | Mode::EditFixup)
         && text.starts_with(b"amend! ")
         && let Some(pos) = text.windows(2).position(|w| w == b"\n\n")
     {

@@ -46,11 +46,19 @@ fn path(value: &[u8]) -> &Path {
 fn hash(value: &[u8]) -> Result<Format> {
     Format::from_name(value).ok_or_else(|| Error::invalid("unknown hash algorithm"))
 }
+pub(crate) fn object_storage(value: &[u8]) -> Result<&[u8]> {
+    if value == b"files" || value.starts_with(b"files://") {
+        Ok(value)
+    } else {
+        Err(Error::invalid(format!("unknown object storage format '{}'", String::from_utf8_lossy(value))))
+    }
+}
+
 pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
     match value {
         b"files" => Ok(RefStorage::Files),
         b"reftable" => Ok(RefStorage::Reftable),
-        _ => Err(Error::invalid("unknown ref storage format")),
+        _ => Err(Error::invalid(format!("unknown ref storage format '{}'", String::from_utf8_lossy(value)))),
     }
 }
 
@@ -86,7 +94,7 @@ pub(super) fn explicit(
             b"--initial-branch" | b"-b" => options.branch = Some(required()?),
             b"--object-format" => options.hash = Some(hash(required()?)?),
             b"--ref-storage-format" | b"--ref-format" => options.refs = Some(storage(required()?)?),
-            b"--object-storage-format" => options.object_storage = Some(required()?),
+            b"--object-storage-format" => options.object_storage = Some(object_storage(required()?)?),
             b"--template" => options.template = Some(path(required()?)),
             b"--separate-git-dir" => options.separate = Some(path(required()?)),
             _ => return Err(Error::unsupported("init option")),

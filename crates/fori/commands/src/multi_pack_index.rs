@@ -3,7 +3,7 @@ use crate::repack::bitmap::{self, Bitmaps};
 use crate::{Context, ExitStatus, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -17,6 +17,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut progress = false;
     let mut stdin_packs = false;
     let mut preferred = None;
+    let mut batch = 0;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -31,6 +32,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => action = Some(arg.as_bytes()),
             b"--no-incremental" if action == Some(b"write") => (),
+            value if action == Some(b"repack") && (value == b"--batch-size" || value.starts_with(b"--batch-size=")) => {
+                let Some(raw) = value.strip_prefix(b"--batch-size=").or_else(|| args.next().map(|s| s.as_bytes()))
+                else {
+                    return Ok(ExitStatus::Usage);
+                };
+                let Some(size) = fori_repo::config_integer(raw).ok().and_then(|n| u64::try_from(n).ok()) else {
+                    eprintln!(
+                        "error: option `batch-size' expects a non-negative integer value with an optional k/m/g suffix"
+                    );
+                    return Ok(ExitStatus::Usage);
+                };
+                batch = size;
+            }
             b"--bitmap" | b"--no-bitmap" if action == Some(b"write") => bitmap = arg == "--bitmap",
             b"--preferred-pack" if action == Some(b"write") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -42,40 +56,47 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("multi-pack-index operation")),
         }
     }
-    let Some(action) = action else { return Ok(ExitStatus::Usage) };
+    let action = match action {
+        Some(b"write") => Action::Write { preferred, bitmap, stdin_packs },
+        Some(b"verify") => Action::Verify,
+        Some(b"expire") => Action::Expire,
+        Some(b"repack") => Action::Repack(batch),
+        _ => return Ok(ExitStatus::Usage),
+    };
     let dir = dir.canonicalize().map_err(|e| Error::io("open object directory", &dir, e))?;
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, preferred, bitmap, stdin_packs, progress),
-        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, preferred, bitmap, stdin_packs, progress),
+        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, progress),
+        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, progress),
     }
 }
 
-fn execute<H: HashKind>(
-    ctx: &Context<'_>,
-    dir: &Path,
-    action: &[u8],
-    preferred: Option<&[u8]>,
-    bitmap: bool,
-    stdin_packs: bool,
-    progress: bool,
-) -> Result<ExitStatus> {
+enum Action<'a> {
+    Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool },
+    Verify,
+    Expire,
+    Repack(u64),
+}
+
+fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|root| root == dir) {
         return Err(Error::unsupported("unknown object directory"));
     }
-    if action == b"verify" {
+    if matches!(action, Action::Verify) {
         return verify(&store, dir, progress);
     }
-    let mut writer = Writer::prepare(ctx, dir, bitmap)?;
-    if matches!(action, b"expire" | b"repack") {
+    let Action::Write { preferred, bitmap, stdin_packs } = action else {
+        let writer = Writer::prepare(ctx, dir, false)?;
         if writer.prior.is_none() {
             return Ok(ExitStatus::Success);
         }
         if ctx.repo.layout.precious_objects || store.dirs().next() != Some(dir) {
             return Err(Error::unsupported("maintenance of non-local or precious MIDX"));
         }
-        return maintain(ctx, &store, dir, writer, action == b"expire", progress);
-    }
+        let batch = if let Action::Repack(size) = action { Some(size) } else { None };
+        return maintain(ctx, &store, dir, writer, batch, progress);
+    };
+    let mut writer = Writer::prepare(ctx, dir, bitmap)?;
     let mut packs = catalogs::<H>(&dir.join("pack"))?;
     if stdin_packs {
         select_packs(&mut packs)?;
@@ -404,26 +425,117 @@ impl Writer {
     }
 }
 
+fn repack_options(ctx: &Context<'_>) -> Result<PackOptions> {
+    let storage = ctx.storage()?;
+    let cfg = &ctx.repo.config;
+    if cfg.boolean("repack.usedeltaislands", false)? {
+        return Err(Error::unsupported("delta islands"));
+    }
+    Ok(PackOptions {
+        compression: storage.pack_compression,
+        threads: storage.pack_threads.unwrap_or(0),
+        delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
+        window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
+        depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
+        ..Default::default()
+    })
+}
+
+pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenance::Invocation) -> Result<ExitStatus> {
+    if !ctx.repo.config.boolean("core.multipackindex", true)? {
+        eprintln!("warning: skipping incremental-repack task because core.multiPackIndex is disabled");
+        return Ok(ExitStatus::Success);
+    }
+    if ctx.repo.layout.precious_objects || ctx.repo.layout.partial_clone.is_some() {
+        return Err(Error::unsupported("incremental repack of precious or partial repository"));
+    }
+    let store = ctx.objects::<H>()?;
+    let dir = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
+    if store.dirs().nth(1).is_some() {
+        return Err(Error::unsupported("incremental repack with alternates"));
+    }
+    let writer = Writer::prepare(ctx, dir, false)?;
+    let packs = catalogs::<H>(&dir.join("pack"))?;
+    repack_options(ctx)?;
+    ctx.repo.config.boolean("repack.packkeptobjects", false)?;
+    let mut count = 0usize;
+    for pack in &packs {
+        count = count.saturating_add(pack.catalog.count());
+        if u32::try_from(count).is_err() || Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
+            return Err(Error::unsupported("incremental repack inventory"));
+        }
+    }
+    let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+    if run.child {
+        crate::maintenance::background::release(None)?;
+    }
+    if packs.is_empty() {
+        eprintln!(
+            "error: no pack files to index.\nerror: failed to write multi-pack-index\nerror: task 'incremental-repack' failed"
+        );
+        return Ok(ExitStatus::Failure);
+    }
+    if count == 0 {
+        return Ok(ExitStatus::Success);
+    }
+    // Each step opens the inventory installed by the preceding step. A
+    // different layout appearing after preflight is a race, not a refusal.
+    let perform = || -> Result<ExitStatus> {
+        writer.publish(&packs, None)?;
+        let status = execute::<H>(ctx, dir, Action::Expire, !run.quiet)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+        // Git builtin/gc.c:get_auto_pack_size: admit the second largest
+        // pack, while avoiding the cost of rewriting a large initial clone.
+        let (mut largest, mut second) = (0, 0);
+        for pack in catalogs::<H>(&dir.join("pack"))? {
+            let size = Stamp::get(&pack.path)?.ok_or_else(|| Error::invalid("missing MIDX pack"))?.len;
+            second = second.max(largest.min(size));
+            largest = largest.max(size);
+        }
+        let limit = second.saturating_add(1).min(i32::MAX as u64);
+        execute::<H>(ctx, dir, Action::Repack(limit), !run.quiet)
+    };
+    perform().map_err(|error| match error.reason() {
+        Reason::Unsupported(_) => Error::invalid("pack layout changed during incremental repack"),
+        _ => error,
+    })
+}
+
 fn maintain<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     dir: &Path,
     writer: Writer,
-    expire: bool,
+    batch: Option<u64>,
     progress: bool,
 ) -> Result<ExitStatus> {
+    let expire = batch.is_none();
+    let limit = batch.unwrap_or(0);
     let pack_dir = dir.join("pack");
     let mut packs = catalogs::<H>(&pack_dir)?;
     let mut selected = HashSet::new();
+    let pack_kept = !expire && ctx.repo.config.boolean("repack.packkeptobjects", false)?;
     for pack in &packs {
-        if repack::plain(&pack.path) && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none() {
+        let eligible = if expire {
+            repack::plain(&pack.path)
+        } else {
+            pack.catalog.count() != 0
+                && (pack_kept || Stamp::get(&pack.path.with_extension("keep"))?.is_none())
+                && Stamp::get(&pack.path.with_extension("promisor"))?.is_none()
+        };
+        if eligible && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none() {
             selected.insert(pack.catalog.checksum());
         }
     }
     let mut ids = Vec::new();
+    let mut counts = HashMap::new();
     let included = store.visit_multi_pack_index(dir, |id, pack| {
         if expire {
             selected.remove(&pack);
+        } else if limit != 0 {
+            *counts.entry(pack).or_insert(0u64) += 1;
         } else if selected.contains(&pack) {
             ids.push(id);
         }
@@ -431,8 +543,41 @@ fn maintain<H: HashKind>(
     if progress && expire {
         eprintln!("Finding and deleting unreferenced packfiles: {}, done.", included.len());
     }
-    let members = included.into_iter().collect::<HashSet<_>>();
-    selected.retain(|id| members.contains(id));
+    let slots = included.into_iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
+    selected.retain(|id| slots.contains_key(id));
+    if limit != 0 {
+        // Match midx-write.c's stable oldest-first order and fixed-point
+        // estimate of the part of each pack actually referenced by the MIDX.
+        packs.sort_by_key(|p| (p.seconds(), slots.get(&p.catalog.checksum()).copied()));
+        let mut total = 0u64;
+        for pack in &packs {
+            let id = pack.catalog.checksum();
+            if !selected.contains(&id) {
+                continue;
+            }
+            let count = pack.catalog.count() as u64;
+            if count == 0 || total >= limit {
+                selected.remove(&id);
+                continue;
+            }
+            let used = counts.get(&id).copied().unwrap_or(0);
+            let size = Stamp::get(&pack.path)?.ok_or_else(|| Error::invalid("missing MIDX pack"))?.len;
+            let fraction = (u128::from(used) << 14) / u128::from(count);
+            let expected = (fraction * u128::from(size) + (1 << 13)) >> 14;
+            if expected >= u128::from(limit) {
+                selected.remove(&id);
+            } else {
+                total = total.saturating_add(expected as u64);
+            }
+        }
+        if selected.len() > 1 {
+            store.visit_multi_pack_index(dir, |id, pack| {
+                if selected.contains(&pack) {
+                    ids.push(id);
+                }
+            })?;
+        }
+    }
     if selected.is_empty() {
         return Ok(ExitStatus::Success);
     }
@@ -443,19 +588,10 @@ fn maintain<H: HashKind>(
         if u32::try_from(ids.len()).is_err() {
             return Err(Error::unsupported("MIDX repack too large"));
         }
-        let storage = ctx.storage()?;
-        let cfg = &ctx.repo.config;
-        if cfg.boolean("repack.usedeltaislands", false)? {
-            return Err(Error::unsupported("delta islands"));
+        let options = repack_options(ctx)?;
+        if Stamp::get(&writer.path)? != writer.prior || !packs.iter().all(Pack::unchanged) {
+            return Err(Error::invalid("pack directory changed before MIDX repack"));
         }
-        let options = PackOptions {
-            compression: storage.pack_compression,
-            threads: storage.pack_threads.unwrap_or(0),
-            delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
-            window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
-            depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
-            ..Default::default()
-        };
         let installed = repack::install(ctx, store, &ids, &options)?;
         let preferred = format!("pack-{}", installed.checksum);
         packs = catalogs::<H>(&pack_dir)?;

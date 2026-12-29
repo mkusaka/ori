@@ -10,6 +10,15 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_refs::{Change, Expected, RefName};
 use std::fs;
 
+// Unlike a conflict, a stop on a newly empty patch retains CHERRY_PICK_HEAD.
+// Delete it before the reset cleanup, even when the next command is another pick.
+pub(super) fn clear_pick<H: HashKind>(ctx: &Context<'_>, refs: &dyn fori_refs::RefStore<H>) -> Result<()> {
+    if refs.resolve(RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some() {
+        state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
+    }
+    switch::clear_state(ctx, refs, &ctx.repo.config.committer()?)
+}
+
 pub(super) struct Resume<H: HashKind> {
     pub onto: Id<H>,
     pub completed: usize,
@@ -110,7 +119,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         } else {
             update(ctx, &*refs, b"HEAD", Expected::Id(tip), Change::Set(original), &log)?;
         }
-        switch::clear_state(ctx, &*refs, &ctx.repo.config.committer()?)?;
+        clear_pick(ctx, &*refs)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
         if let Some(restore) = restore {
@@ -144,6 +153,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let request = Request {
         action: b"rebase",
+        commit_hook: super::has_hook(ctx, "post-commit")?,
         quiet: read(&dir, "quiet")?.is_some(),
         reapply: true,
         redundant: if read(&dir, "keep_redundant_commits")?.is_some() {

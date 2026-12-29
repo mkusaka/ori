@@ -224,7 +224,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--is-inside-git-dir" => line(if ctx.cwd.starts_with(&layout.git_dir) { b"true" } else { b"false" }),
             b"--is-shallow-repository" => {
-                let shallow = std::env::var_os("GIT_SHALLOW_FILE")
+                let shallow = ctx
+                    .repo
+                    .local_env("GIT_SHALLOW_FILE")
                     .map(|path| if path.is_empty() { None } else { Some(ctx.cwd.join(path)) })
                     .unwrap_or_else(|| Some(layout.common_dir.join("shallow")));
                 let present = shallow.is_some_and(|path| path.is_file());

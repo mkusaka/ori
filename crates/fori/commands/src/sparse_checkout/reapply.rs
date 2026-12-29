@@ -4,32 +4,13 @@ use crate::{
     effects::index::{self, Action, LockedIndex, Updates},
     stage::Snapshot,
 };
-use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
+use fori_core::{Error, HashKind, ObjectKind, RepoPath, Result, hash_object};
 use fori_diff::Item;
 use fori_index::Comparison;
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
 use std::io::{self, Write};
 
-pub(super) fn run(ctx: &Context<'_>) -> Result<ExitStatus> {
-    ctx.root()?;
-    let rules =
-        Rules::open(ctx)?.ok_or_else(|| Error::invalid("must be in a sparse-checkout to reapply sparsity patterns"))?;
-    match ctx.repo.layout.format {
-        Format::Sha1 => current::<Sha1>(ctx, &rules),
-        Format::Sha256 => current::<Sha256>(ctx, &rules),
-    }
-}
-
-fn current<H: HashKind>(ctx: &Context<'_>, rules: &Rules) -> Result<ExitStatus> {
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    preflight(ctx, &base)?;
-    apply(ctx, base, rules, Update::default())
-}
-
 pub(super) fn preflight<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
-    if ctx.repo.config.boolean("index.sparse", false)? || base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("reapply sparse index"));
-    }
     if base.index.conflicts().len() != 0 {
         return Err(Error::unsupported("reapply with conflicts"));
     }
@@ -41,7 +22,12 @@ pub(super) fn apply<H: HashKind>(
     base: Snapshot<H>,
     rules: &Rules,
     metadata: Update,
+    conversion: Option<bool>,
 ) -> Result<ExitStatus> {
+    if conversion == Some(true) && !matches!(&rules.0, super::Matcher::Cone(_)) {
+        return Err(Error::unsupported("non-cone sparse index"));
+    }
+    let cache = conversion.map(|_| super::convert::cache(ctx, &base)).transpose()?;
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let store = ctx.objects::<H>()?;
     let mut cleaner =
@@ -53,6 +39,7 @@ pub(super) fn apply<H: HashKind>(
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut updates = Updates::for_image(&base);
     let mut names = Vec::new();
+    let mut dirty = Vec::new();
     let mut changes = Vec::new();
     let mut data = Vec::new();
     for slot in base.index.slots() {
@@ -81,11 +68,9 @@ pub(super) fn apply<H: HashKind>(
                     change = true;
                 } else {
                     skip = false;
-                    let _ = writeln!(
-                        io::stderr(),
-                        "warning: The following paths are not up to date and were left despite sparse patterns:\n\t{}",
-                        String::from_utf8_lossy(entry.path)
-                    );
+                    dirty.push(b'\t');
+                    dirty.extend_from_slice(entry.path);
+                    dirty.push(b'\n');
                 }
             }
         } else if include {
@@ -108,9 +93,11 @@ pub(super) fn apply<H: HashKind>(
         }
     }
     let cleanup = Cleanup::plan(ctx, &base, rules, &tree)?;
-    if updates.is_empty() && cleanup.names.is_empty() {
+    updates.force_write = conversion.is_some();
+    if conversion.is_none() && updates.is_empty() && cleanup.names.is_empty() {
         let _held = LockedIndex::reserve(ctx, &base)?;
         metadata.start()?.publish()?;
+        warn_dirty(&dirty);
         return Ok(ExitStatus::Success);
     }
     index::preflight_racy(&base, &mut cleaner)?;
@@ -135,7 +122,8 @@ pub(super) fn apply<H: HashKind>(
     updates.updated_skipworktree = true;
     let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
     let mut finish = None;
-    checked.publish_sparse(ctx, || {
+    let outside = |dir: &[u8]| !rules.includes(dir);
+    checked.publish_sparse(ctx, cache, (conversion == Some(true)).then_some(outside), || {
         for (range, _, before) in &changes {
             let path = RepoPath::new(names.get(range.clone()).ok_or_else(|| Error::corrupt("sparse checkout path"))?)?;
             if tree.stat(path)?.as_ref().map(|f| (f.mode, f.stat)) != before.as_ref().map(|f| (f.mode, f.stat)) {
@@ -148,5 +136,15 @@ pub(super) fn apply<H: HashKind>(
         Ok(plan.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())
     })?;
     finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?.publish()?;
+    warn_dirty(&dirty);
     Ok(ExitStatus::Success)
+}
+
+fn warn_dirty(paths: &[u8]) {
+    if !paths.is_empty() {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "warning: The following paths are not up to date and were left despite sparse patterns:");
+        let _ = err.write_all(paths);
+        let _ = writeln!(err, "\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.");
+    }
 }

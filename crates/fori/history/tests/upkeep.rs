@@ -85,6 +85,12 @@ fn compare<H: HashKind>(backend: &str) -> Test {
     fs::write(repo.0.join("nested/é-two"), b"two")?;
     fs::write(repo.0.join("nested/one"), b"one")?;
     fs::write(repo.0.join("nested/x中"), b"tail")?;
+    // Exactly 512 distinct changes including the two shared prefixes.
+    let group = repo.0.join("nested/group");
+    fs::create_dir(&group)?;
+    for i in 0..507 {
+        fs::hard_link(repo.0.join("nested/one"), group.join(format!("f{i}")))?;
+    }
     repo.git(&["add", "nested"], early)?;
     repo.git(&["commit", "-qm", "paths"], early)?;
     let paths = repo.git(&["rev-parse", "HEAD"], early)?;
@@ -110,7 +116,7 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         repo.git(&["commit-graph", "verify"], early)?;
         let graph = Graph::<H>::open(&objects).ok_or("cannot open Bloom graph")?;
         let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
-        for name in ["nested", "nested/one", "nested/x中", "not-present"] {
+        for name in ["nested", "nested/one", "nested/x中", "nested/group/f506", "not-present"] {
             let expected = repo.git(&["rev-list", "HEAD", "--", name], early)?;
             let options = Options { paths: vec![name.as_bytes().to_vec()], ..Default::default() };
             let actual =

@@ -77,6 +77,7 @@ struct Options {
     changed_paths: Option<bool>,
     multiple: usize,
     max_commits: usize,
+    expire: Option<u64>,
     maintenance: Option<crate::maintenance::GraphTask>,
 }
 
@@ -123,6 +124,7 @@ fn write(
         changed_paths: None,
         multiple: 2,
         max_commits: 0,
+        expire: None,
     };
     let mut dir = ctx.repo.layout.objects_dir.clone();
     let mut args = args.iter();
@@ -162,7 +164,16 @@ fn write(
                         }
                     }
                     b"--max-commits" => opts.max_commits = number()?,
-                    b"--expire-time" | b"--max-new-filters" => return Err(Error::unsupported("commit-graph option")),
+                    b"--expire-time" => {
+                        let cutoff = match jiff::Timestamp::strptime("%Y-%m-%d %H:%M %:z", value) {
+                            Ok(time) => {
+                                u64::try_from(time.as_second()).map_err(|_| Error::invalid("graph expiration"))?
+                            }
+                            Err(_) => crate::prune::expiry(value)?,
+                        };
+                        opts.expire = (cutoff != 0).then_some(cutoff);
+                    }
+                    b"--max-new-filters" => return Err(Error::unsupported("commit-graph option")),
                     _ => return Ok(ExitStatus::Usage),
                 }
             }
@@ -245,7 +256,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             return Ok(ExitStatus::Success);
         }
     }
-    if cfg.boolean("core.usereplacerefs", true)? && std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none() {
+    if cfg.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none() {
         let mut replacements = false;
         crate::ranges::ref_pages(refs.as_ref(), b"refs/replace/", |page| {
             replacements |= page.rows().next().is_some();
@@ -364,6 +375,22 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             }
         }
     }
+    // A prior expiration grace period may have left unreferenced layers.
+    // Snapshot them before publication, never sweep entries created later.
+    let mut stale = Vec::new();
+    if let Ok(entries) = fs::read_dir(&split_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "graph")
+                && !previous.iter().any(|(_, prior, _)| *prior == path)
+                && let Ok(Some(stamp)) = Stamp::get(&path)
+                && opts.expire.map_or_else(|| stamp.expired(), |time| stamp.older_than_or_equal(time))
+                && !marked(&path)
+            {
+                stale.push((path, stamp));
+            }
+        }
+    }
     if matches!(opts.shape, Shape::Replace | Shape::Whole) {
         base = None;
     }
@@ -460,9 +487,21 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     }
     // Do not race a writer starting just after commit(). Losing this lock
     // only postpones collection of unreferenced, immutable graph layers.
-    if !previous.is_empty()
+    if (!previous.is_empty() || !stale.is_empty())
         && let Ok(_guard) = Lock::take(target, FileMode::ReadOnly)
+        && split_dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
     {
+        // A whole graph supersedes the chain. Block a concurrent split
+        // writer from adopting an orphan while we consider removing it.
+        let _chain_guard = if !split && old_chain.is_none() {
+            let Ok(guard) = Lock::take(&chain, FileMode::ReadOnly) else { return Ok(ExitStatus::Success) };
+            if Stamp::get(&chain)?.is_some() {
+                return Ok(ExitStatus::Success);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let expected = base.iter().flat_map(Graph::layer_ids).chain([layer.checksum]);
         if Graph::<H>::open(dir).is_some_and(|g| g.layer_ids().eq(expected) && g.verify_checksums()) {
             for (id, path, stamp) in previous {
@@ -471,7 +510,34 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
                 {
                     continue;
                 }
-                if stamp.expired() && !marked(&path) && Stamp::get(&path).is_ok_and(|now| now == Some(stamp)) {
+                if !stamp.matches(&path) || marked(&path) {
+                    continue;
+                }
+                // Grace starts when a layer leaves the chain, not when its
+                // commits were first indexed.
+                let now = std::time::SystemTime::now();
+                if opts
+                    .expire
+                    .is_some_and(|time| now.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_secs() > time))
+                {
+                    if let Ok(file) = fs::File::open(&path)
+                        && file.metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp)
+                    {
+                        let _ = file.set_modified(now);
+                    }
+                } else if stamp.expired() {
+                    stale.push((path, stamp));
+                }
+            }
+            // A whole-to-split transition can adopt an orphan as its base.
+            let live = base
+                .iter()
+                .flat_map(Graph::layer_ids)
+                .chain([layer.checksum])
+                .map(|id| layer_path(&split_dir, id))
+                .collect::<std::collections::HashSet<_>>();
+            for (path, stamp) in stale {
+                if (!split || !live.contains(&path)) && !marked(&path) && stamp.matches(&path) {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -546,6 +612,14 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
     }
     if !report.checksums_match {
         eprintln!("the commit-graph file has incorrect checksum and is likely corrupt");
+    }
+    if let Some(parent) = report.invalid_parent {
+        eprintln!("fatal: invalid parent position {parent}");
+        return Ok(ExitStatus::Fatal);
+    }
+    if let Some(problem) = report.problem {
+        eprintln!("{problem}");
+        return Ok(ExitStatus::Failure);
     }
     if !report.complete {
         eprintln!("error: one or more commit-graph chain files could not be loaded");

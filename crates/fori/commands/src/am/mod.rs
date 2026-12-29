@@ -74,6 +74,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
+    if files.iter().any(|file| *file != "-" && ctx.cwd.join(file).is_dir()) {
+        return Err(Error::unsupported("am maildir"));
+    }
     let mut letters = Vec::new();
     let stdin = OsString::from("-");
     let default = [&stdin];
@@ -83,9 +86,6 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
             io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read mail", "stdin", e))?;
         } else {
             let path = ctx.cwd.join(file);
-            if path.is_dir() {
-                return Err(Error::unsupported("am maildir"));
-            }
             data = std::fs::read(&path).map_err(|e| Error::io("read mail", path, e))?;
         }
         for message in mail::messages(&data) {
@@ -119,6 +119,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?.id;
     let current = State::find(ctx)?;
+    let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
+    let conflict_advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
     let mut letters = Vec::new();
     if let Some(state) = &current {
         match opts.action {
@@ -154,6 +156,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         if !state.safe(head)? {
             return Err(Error::unsupported("am after moving HEAD"));
         }
+        Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         for n in state.next..=state.last {
             let mut letter = Letter::parse(state.raw(n)?)?;
             if n == state.next && opts.action == Action::Continue {
@@ -165,12 +168,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         if opts.action != Action::Start {
             return Err(Error::invalid("Resolve operation not in progress, we are not resuming."));
         }
-        // Hook/configuration refusals must leave a piped mbox unread.
+        // Refuse known hook, configuration and index limitations before
+        // consuming a piped mbox. Resumes may have staged resolutions.
         config(ctx)?;
-        letters = input(ctx, &opts.files)?;
-    }
-    let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if current.is_none() {
+        let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         if let Some(id) = head {
             let tree = revision::tree(&objects, id, &mut Vec::new())?;
             if !fori_diff::merge::staged_paths(&Store(&objects), tree, &index.index)?.is_empty() {
@@ -179,6 +180,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         } else if index.index.slots().next().is_some() {
             return Err(Error::unsupported("am on nonempty unborn index"));
         }
+        letters = input(ctx, &opts.files)?;
     }
     let mut steps = Vec::new();
     for (n, letter) in letters.iter().enumerate() {
@@ -193,7 +195,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         sequence::operation_head(ctx, refs.as_ref(), b"ORIG_HEAD", head)?;
         state
     };
-    let session = Session { state, head, objects: &objects, refs: refs.as_ref() };
+    let session = Session { state, head, objects: &objects, refs: refs.as_ref(), work_dir_advice, conflict_advice };
     session.play(ctx, steps, opts.action).map_err(|e| match e.reason() {
         Reason::Unsupported(_) => Error::invalid("repository changed during am"),
         _ => e,
@@ -220,6 +222,8 @@ struct Session<'a, H: HashKind> {
     head: Option<Id<H>>,
     objects: &'a ObjectStore<H>,
     refs: &'a dyn RefStore<H>,
+    work_dir_advice: bool,
+    conflict_advice: bool,
 }
 impl<H: HashKind> Session<'_, H> {
     fn play(
@@ -237,6 +241,20 @@ impl<H: HashKind> Session<'_, H> {
                 if patch.apply::<H>(ctx)? != ExitStatus::Success {
                     let failed = format!("Patch failed at {:04} ", self.state.next);
                     ctx.line(&[failed.as_bytes(), letter.subject()].concat())?;
+                    // Advice from Git builtin/am.c:die_user_resolve and am_run.
+                    if self.work_dir_advice {
+                        eprintln!("hint: Use 'git am --show-current-patch=diff' to see the failed patch");
+                    }
+                    if self.conflict_advice {
+                        eprintln!("hint: When you have resolved this problem, run \"git am --continue\".");
+                        eprintln!("hint: If you prefer to skip this patch, run \"git am --skip\" instead.");
+                        eprintln!("hint: To restore the original branch and stop patching, run \"git am --abort\".");
+                        if ctx.repo.config.get("advice.mergeconflict").is_none() {
+                            eprintln!(
+                                "hint: Disable this message with \"git config set --global advice.mergeConflict false\""
+                            );
+                        }
+                    }
                     return Ok(ExitStatus::Fatal);
                 }
             } else if action == Action::Skip {

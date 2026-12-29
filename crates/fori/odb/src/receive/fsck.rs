@@ -187,6 +187,9 @@ impl<H: HashKind> Report<'_, H> {
         let Some((id, kind)) = self.object else { return self.policy.issue(name) };
         match self.policy.level(name) {
             Level::Ignore => (),
+            Level::Warn if id.is_null() && kind == ObjectKind::Tag => {
+                eprintln!("warning: tag input does not pass fsck: {}", inspect::description(name));
+            }
             Level::Warn => eprintln!("warning in {} {id}: {}", kind.name(), inspect::description(name)),
             Level::Error => return Err(Error::corrupt(name)),
         }

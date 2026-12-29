@@ -136,7 +136,7 @@ pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: b
             return Err(Error::invalid("submodule clone failed"));
         }
         let mut child = Context {
-            repo: Repository::discover(&dest, &ctx.overrides)?,
+            repo: Repository::discover_child(&dest, &ctx.overrides)?,
             cwd: dest.clone(),
             out: &mut *ctx.out,
             optional_locks: true,

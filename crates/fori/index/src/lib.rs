@@ -15,6 +15,8 @@ mod merge;
 pub use merge::{Edit, WriteOptions};
 mod offsets;
 mod rewrite;
+mod sparse;
+pub use sparse::SparseWriter;
 mod splice;
 pub use splice::Splice;
 mod split;

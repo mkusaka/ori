@@ -2,7 +2,8 @@ mod create;
 mod header;
 use crate::{Context, ExitStatus, Standalone, pack_objects, ranges};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_odb::ReceiveOptions;
+use fori_history::{History, Overrides};
+use fori_odb::{ObjectStore, ReceiveOptions};
 use header::Header;
 use std::{
     collections::HashSet,
@@ -18,11 +19,57 @@ pub(crate) struct Source {
     pub(crate) pack: BufReader<File>,
 }
 impl Source {
+    /// A missing prerequisite has already been reported when this returns false.
+    pub(crate) fn verify_prerequisites<H: HashKind>(&self, store: &ObjectStore<H>, common_dir: &Path) -> Result<bool> {
+        if self.header.format != H::FORMAT {
+            return Err(Error::invalid("bundle uses a different hash algorithm"));
+        }
+        if self.header.prerequisites.is_empty() {
+            return Ok(true);
+        }
+        let mut overrides = Overrides::default();
+        overrides.read_shallow(&ranges::optional(&common_dir.join("shallow"))?)?;
+        let mut history = History::new(store, overrides);
+        connected(&self.header, store, &mut history, false)
+    }
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut pack = BufReader::new(File::open(path).map_err(|e| Error::io("open bundle", path, e))?);
         let header = Header::read(&mut pack)?;
         Ok(Self { header, pack })
     }
+}
+fn connected<H: HashKind>(
+    header: &Header,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    quiet: bool,
+) -> Result<bool> {
+    let mut roots = Vec::new();
+    let mut missing = false;
+    for hex in &header.prerequisites {
+        let id = Id::<H>::parse(hex)?;
+        if !store.contains(&id)? {
+            if !quiet {
+                if !missing {
+                    eprintln!("error: Repository lacks these prerequisite commits:");
+                }
+                eprintln!("error: {id} ");
+            }
+            missing = true;
+        }
+        roots.push(id);
+    }
+    if missing {
+        return Ok(false);
+    }
+    // A prerequisite commit without its referenced trees and blobs is
+    // not enough to receive an incremental bundle into a complete store.
+    let ids = pack_objects::closure(store, history, &roots, &mut HashSet::new())?;
+    let mut reader = store.reader();
+    for id in ids {
+        reader.header(&id)?;
+    }
+    Ok(true)
 }
 fn read<T>(cwd: &Path, path: &OsStr, consume: impl FnOnce(Header, &mut dyn BufRead) -> Result<T>) -> Result<T> {
     if path == "-" {
@@ -84,31 +131,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
             return Err(Error::invalid("bundle uses a different hash algorithm"));
         }
         let store = ctx.objects::<H>()?;
-        if !header.prerequisites.is_empty() {
-            let mut roots = Vec::new();
-            let mut missing = false;
-            for hex in &header.prerequisites {
-                let id = Id::<H>::parse(hex)?;
-                if !store.contains(&id)? {
-                    if !quiet {
-                        if !missing {
-                            eprintln!("error: Repository lacks these prerequisite commits:");
-                        }
-                        eprintln!("error: {id} ");
-                    }
-                    missing = true;
-                }
-                roots.push(id);
-            }
-            if missing {
-                return Ok(ExitStatus::Failure);
-            }
-            let mut history = ranges::history(ctx, &store)?;
-            let ids = pack_objects::closure(&store, &mut history, &roots, &mut HashSet::new())?;
-            let mut reader = store.reader();
-            for id in ids {
-                reader.header(&id)?;
-            }
+        if !header.prerequisites.is_empty() && !connected(&header, &store, &mut ranges::history(ctx, &store)?, quiet)? {
+            return Ok(ExitStatus::Failure);
         }
         if op == "verify" {
             if !quiet {

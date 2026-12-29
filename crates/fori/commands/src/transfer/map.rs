@@ -1,12 +1,12 @@
 //! Collect one advertisement in flat storage. Keep transport order until
 //! refspec expansion; FETCH_HEAD orders merge, other, then tracking-only rows.
+use super::source::{Download, Peer};
 use super::{
     config::Remote,
     refspec::{Mode, Spec},
     transport_error,
 };
 use fori_core::{Error, HashKind, Id, Result};
-use fori_net::session::{Negotiated, Session};
 use fori_refs::RefName;
 use std::{
     collections::{HashMap, HashSet},
@@ -29,7 +29,7 @@ struct Tip<N, H: HashKind> {
 }
 
 impl<H: HashKind> Listing<H> {
-    pub(crate) fn read(peer: Negotiated) -> Result<(Self, Session<H>)> {
+    pub(crate) fn read(peer: Peer) -> Result<(Self, Download<H>)> {
         let mut list = Self::default();
         let session = peer
             .list::<H>(|item| {

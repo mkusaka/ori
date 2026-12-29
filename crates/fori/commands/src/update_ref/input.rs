@@ -18,7 +18,7 @@ fn extra(command: &[u8]) -> Result<usize> {
 
 // Decode a whole record before borrowing its fields. A quoted path may
 // contain literal spaces or escaped newlines, but never a NUL.
-fn quoted(mut input: &[u8]) -> Result<Vec<u8>> {
+fn quoted(mut input: &[u8], suffix: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut decoded = Vec::new();
     loop {
@@ -29,7 +29,7 @@ fn quoted(mut input: &[u8]) -> Result<Vec<u8>> {
                 escaped = !escaped && b == b'\\';
                 close.then_some(i + 1)
             });
-            let bad = || Error::invalid(format!("badly quoted argument: {}", String::from_utf8_lossy(input)));
+            let bad = || Error::invalid(format!("badly quoted argument: {}{suffix}", String::from_utf8_lossy(input)));
             let end = end.ok_or_else(bad)?;
             let text =
                 crate::hash_object::unquote(input.get(..end).ok_or_else(bad)?, &mut decoded).map_err(|_| bad())?;
@@ -47,7 +47,10 @@ fn quoted(mut input: &[u8]) -> Result<Vec<u8>> {
             return Ok(out);
         }
         input = input.get(size..).and_then(|s| s.strip_prefix(b" ")).ok_or_else(|| {
-            Error::invalid(format!("unexpected character after quoted argument: {}", String::from_utf8_lossy(input)))
+            Error::invalid(format!(
+                "unexpected character after quoted argument: {}{suffix}",
+                String::from_utf8_lossy(input)
+            ))
         })?;
         out.push(0);
     }
@@ -65,16 +68,6 @@ fn parse<'a, H: HashKind>(
     let data = data.strip_suffix(&[end]).unwrap_or(data);
     let mut edits = Vec::new();
     let mut no_deref = options.immediate;
-    let resolve = |value: &[u8]| -> Result<Id<H>> {
-        if value.is_empty() {
-            return Ok(Id::null());
-        }
-        Ok(revision::resolve::<H>(ctx, value)?.id)
-    };
-    let expected = |value: &[u8]| -> Result<Expected<'_, H>> {
-        let id = resolve(value)?;
-        Ok(if id.is_null() { Expected::Missing } else { Expected::Id(id) })
-    };
     let mut lines = data.split(|b| *b == end).skip(usize::from(empty));
     let mut fields = Vec::new();
     while let Some(line) = lines.next() {
@@ -92,11 +85,16 @@ fn parse<'a, H: HashKind>(
             fields.extend([command, name]);
             let count = extra(command)?;
             fields.extend(lines.by_ref().take(count));
-            if fields.len() != count + 2 {
-                return Err(Error::invalid("unexpected end of update-ref input"));
+            if !name.is_empty() && fields.len() != count + 2 && !command.starts_with(b"symref-") {
+                let which = if matches!(command, b"update" | b"create") && fields.len() == 2 { "new" } else { "old" };
+                return Err(Error::invalid(format!(
+                    "{}: unexpected end of input when reading <{which}-oid>",
+                    String::from_utf8_lossy(line)
+                )));
             }
             // A NUL-delimited empty old value omits the compare-and-swap.
-            if matches!(command, b"update" | b"delete" | b"verify" | b"symref-delete")
+            if fields.len() > 2
+                && matches!(command, b"update" | b"delete" | b"verify" | b"symref-delete")
                 && fields.last().is_some_and(|value| value.is_empty())
             {
                 fields.pop();
@@ -118,11 +116,22 @@ fn parse<'a, H: HashKind>(
         if *command == b"option" {
             return Err(Error::invalid(format!("option unknown: {label}")));
         }
-        if matches!(*command, b"create" | b"update") && rest.is_empty() {
+        if matches!(*command, b"create" | b"update")
+            && (rest.is_empty() || (options.nul && *command == b"create" && rest.first().is_some_and(|v| v.is_empty())))
+        {
             return Err(Error::invalid(format!("{cmd} {label}: missing <new-oid>")));
         }
         if matches!(*command, b"symref-verify" | b"symref-delete") && !no_deref {
             return Err(Error::invalid(format!("{cmd}: cannot operate with deref mode")));
+        }
+        if *command == b"symref-update"
+            && let [_, arg, ..] = rest
+            && !matches!(*arg, b"" | b"oid" | b"ref")
+        {
+            return Err(Error::invalid(format!(
+                "{cmd} {label}: invalid arg '{}' for old value",
+                String::from_utf8_lossy(arg)
+            )));
         }
         if let Some(excess) = rest.get(extra(command)?..)
             && !excess.is_empty()
@@ -132,27 +141,47 @@ fn parse<'a, H: HashKind>(
                 String::from_utf8_lossy(&excess.join(&b' '))
             )));
         }
+        let resolve = |value: &[u8], which: &str| -> Result<Id<H>> {
+            if value.is_empty() {
+                if options.nul && which == "new" {
+                    eprintln!("warning: {cmd} {label}: missing <new-oid>, treating as zero");
+                }
+                return Ok(Id::null());
+            }
+            revision::resolve::<H>(ctx, value).map(|object| object.id).map_err(|err| {
+                if !matches!(err.reason(), fori_core::Reason::Invalid(_)) {
+                    return err;
+                }
+                let value = String::from_utf8_lossy(value);
+                let field = if *command == b"symref-update" { "oid".to_owned() } else { format!("<{which}-oid>") };
+                Error::invalid(format!("{cmd} {label}: invalid {field}: {value}"))
+            })
+        };
+        let expected = |value: &[u8]| -> Result<Expected<'_, H>> {
+            let id = resolve(value, "old")?;
+            Ok(if id.is_null() { Expected::Missing } else { Expected::Id(id) })
+        };
         let name = RefName::new(name)?;
         let (change, old) = match (*command, rest) {
             (b"update", [new, old @ ..]) if old.len() <= 1 => {
-                let id = resolve(new)?;
+                let id = resolve(new, "new")?;
                 (
                     if id.is_null() { Change::Delete } else { Change::Set(id) },
                     old.first().map(|v| expected(v)).transpose()?.unwrap_or(Expected::Any),
                 )
             }
             (b"create", [new]) => {
-                let id = resolve(new)?;
+                let id = resolve(new, "new")?;
                 if id.is_null() {
-                    return Err(Error::invalid("zero newvalue"));
+                    return Err(Error::invalid(format!("{cmd} {label}: zero <new-oid>")));
                 }
                 (Change::Set(id), Expected::Missing)
             }
             (b"delete", []) => (Change::Delete, Expected::Any),
             (b"delete", [old]) => {
-                let id = resolve(old)?;
+                let id = resolve(old, "old")?;
                 if id.is_null() {
-                    return Err(Error::invalid("zero oldvalue"));
+                    return Err(Error::invalid(format!("{cmd} {label}: zero <old-oid>")));
                 }
                 (Change::Delete, Expected::Id(id))
             }
@@ -164,7 +193,7 @@ fn parse<'a, H: HashKind>(
                 (Change::Symbolic(RefName::new(new)?), Expected::Symbolic(RefName::new(old)?))
             }
             (b"symref-update", [new, b"oid", old]) => (Change::Symbolic(RefName::new(new)?), expected(old)?),
-            (b"symref-delete", []) => (Change::Delete, Expected::Any),
+            (b"symref-delete", [] | [b""]) => (Change::Delete, Expected::Any),
             (b"symref-delete", [old]) => (Change::Delete, Expected::Symbolic(RefName::new(old)?)),
             (b"symref-verify", [] | [b""]) => (Change::Verify, Expected::Missing),
             (b"symref-verify", [old]) if no_deref => (Change::Verify, Expected::Symbolic(RefName::new(old)?)),

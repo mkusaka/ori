@@ -44,7 +44,15 @@ fn execute(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsSt
     }
     let Some(key) = key else { return Err(Error::invalid("missing --config=<config>")) };
     let Ok(key) = config::canonical(key) else {
-        let _ = writeln!(io::stderr(), "fatal: got bad config --config={}", String::from_utf8_lossy(key));
+        let key = String::from_utf8_lossy(key);
+        if key.ends_with('.') {
+            let _ = writeln!(io::stderr(), "error: key does not contain variable name: {key}");
+        }
+        // Usage text from Git builtin/for-each-repo.c and parse-options.
+        let _ = writeln!(
+            io::stderr(),
+            "fatal: got bad config --config={key}\n\nusage: git for-each-repo --config=<config> [--] <arguments>\n\n    --[no-]config <config>\n                          config key storing a list of repository paths\n    --[no-]keep-going     keep going even if command fails in a repository\n"
+        );
         return Ok(ExitStatus::Usage);
     };
     let key = std::str::from_utf8(&key).map_err(|_| Error::unsupported("non-UTF-8 repository list key"))?;
@@ -76,7 +84,9 @@ fn execute(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsSt
         let status = match cmd.args(args).status() {
             Ok(status) => status,
             Err(e) if !cwd.join(&repo).is_dir() => {
-                let _ = writeln!(io::stderr(), "fatal: cannot change to '{}': {e}", repo.display());
+                let reason = e.to_string();
+                let reason = reason.split(" (os error ").next().unwrap_or(&reason);
+                let _ = writeln!(io::stderr(), "fatal: cannot change to '{}': {reason}", repo.display());
                 if !keep {
                     return Ok(ExitStatus::Fatal);
                 }

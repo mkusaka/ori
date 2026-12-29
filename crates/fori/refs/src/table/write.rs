@@ -128,10 +128,16 @@ impl<H: HashKind> View<'_, H> {
         for edit in tx.edits {
             let original = edit.name.as_bytes();
             let name = if edit.follow == Follow::Dereference {
-                let (aliases, terminal, _) = self.follow(original)?;
+                let (aliases, terminal, old) = self.follow(original)?;
                 for alias in aliases {
                     private |= local(alias);
                     shared |= !local(alias);
+                }
+                // Git locks explicit edits up front, but queues a dereferenced
+                // target only when it changes. A reset to HEAD can thus write
+                // the linked HEAD log while the common stack is busy.
+                if terminal != original && matches!(edit.change, Change::Set(id) if Some(id) == old) {
+                    continue;
                 }
                 terminal
             } else {
@@ -303,23 +309,35 @@ impl<H: HashKind> Reftable<H> {
         let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
         let snapshot = backend.snapshot()?;
         let name = name.as_bytes();
-        let Some(records) = snapshot.logs.get(name) else { return Ok(()) };
+        let Some(records) = snapshot.logs.get(name) else {
+            return if matches!(cut, crate::LogCut::Entry(_)) {
+                Err(Error::invalid("reflog disappeared before deletion"))
+            } else {
+                Ok(())
+            };
+        };
         let next = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
         let mut delta = Delta::<H>::default();
+        let visible = records.values().filter_map(|line| {
+            let entry = crate::log::parse::<H>(line)?;
+            (!entry.old.is_null() || !entry.new.is_null()).then_some(line.as_slice())
+        });
+        let cleanup = cut.check_locked(crate::RefName::new(name)?, visible, || {
+            Ok(match snapshot.refs.get(name) {
+                Some((_, Target::Direct(id, _))) => Some(*id),
+                _ => None,
+            })
+        })?;
         let mut position = 0usize;
-        for line in records.values() {
-            let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
-            if !entry.old.is_null() || !entry.new.is_null() {
-                position = position.saturating_add(1);
-            }
-        }
         let mut previous: Option<Id<H>> = None;
         for (&index, line) in records {
             let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
             if entry.old.is_null() && entry.new.is_null() {
+                if cleanup {
+                    delta.logs.insert((name.to_vec(), Reverse(index)), None);
+                }
                 continue;
             }
-            position = position.checked_sub(1).ok_or_else(|| Error::corrupt("invalid table log count"))?;
             let value = if cut.removes(position, &entry) {
                 None
             } else {
@@ -332,6 +350,7 @@ impl<H: HashKind> Reftable<H> {
                 previous = Some(entry.new);
                 Some(copy)
             };
+            position = position.saturating_add(1);
             delta.logs.insert((name.to_vec(), Reverse(index)), value);
         }
         if previous.is_none() {
@@ -347,7 +366,22 @@ impl<H: HashKind> Reftable<H> {
         }
         let data = delta.encode(next, next, self.settings)?;
         let publication = stage(&backend.dir, next, next, &data, self.settings.sync)?;
-        publication.publish(list, &snapshot.list, &[], self.settings)?;
+        if cleanup {
+            // Preserve Git's separate expiry and deletion tables for geometric
+            // compaction, but make both visible in one tables.list rename.
+            let last = next.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
+            let mut removal = Delta::<H>::default();
+            removal.refs.insert(name.to_vec(), (last, None));
+            removal.logs.insert((name.to_vec(), Reverse(next)), None);
+            let data = removal.encode(last, last, self.settings)?;
+            let delete = stage(&backend.dir, last, last, &data, self.settings.sync)?;
+            adjust(delete.table.file(), delete.table.path(), self.settings.shared)?;
+            delete.table.persist_new(&delete.path)?;
+            crate::published();
+            publication.publish(list, &snapshot.list, &[&delete.name], self.settings)?;
+        } else {
+            publication.publish(list, &snapshot.list, &[], self.settings)?;
+        }
         let _ = super::compact::auto::<H>(&backend.dir, self.settings);
         Ok(())
     }
@@ -505,9 +539,11 @@ impl<H: HashKind> Reftable<H> {
         } else {
             (true, false)
         };
-        let list = need_shared.then(|| self.settings.timeout.take(&shared.dir.join("tables.list"))).transpose()?;
+        // A linked HEAD update in Git locks the worktree before following
+        // its symref. Taking the common stack first can deadlock that writer.
         let current_lock =
             need_private.then(|| self.settings.timeout.take(&self.dir.join("tables.list"))).transpose()?;
+        let list = need_shared.then(|| self.settings.timeout.take(&shared.dir.join("tables.list"))).transpose()?;
         let snapshot = shared.snapshot()?;
         let current = linked.then(|| self.snapshot()).transpose()?;
         let current = current.as_ref().unwrap_or(&snapshot);

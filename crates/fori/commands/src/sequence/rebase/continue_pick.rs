@@ -15,7 +15,8 @@ use fori_refs::{Change, Expected};
 use std::io::Write;
 
 fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let mut words = line.splitn(3, |b| *b == b' ');
+    let space = |b: &u8| *b == b' ';
+    let mut words = line.splitn(3, space);
     let verb = words.next().unwrap_or_default();
     if matches!(
         verb,
@@ -26,18 +27,36 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
         out.push(b'\n');
         return Ok(());
     }
-    let name = words.next().ok_or_else(|| Error::invalid("invalid rebase command"))?;
-    let id = Id::<H>::parse(name)?;
-    let hex = id.hex();
+    let mut name = words.next().ok_or_else(|| Error::invalid("invalid rebase command"))?;
     out.extend_from_slice(b"#    ");
     out.extend_from_slice(verb);
     out.push(b' ');
+    if matches!(name, b"-c" | b"-C") {
+        out.extend_from_slice(name);
+        out.push(b' ');
+        words = words.next().unwrap_or_default().splitn(2, space);
+        name = words.next().ok_or_else(|| Error::invalid("missing todo commit"))?;
+    }
+    let id = Id::<H>::parse(name)?;
+    let hex = id.hex();
     out.extend_from_slice(revision::abbreviated(machine.objects, id, &hex, machine.minimum)?);
     if let Some(rest) = words.next() {
         out.push(b' ');
         out.extend_from_slice(rest);
     }
     out.push(b'\n');
+    Ok(())
+}
+
+pub(super) fn check_editor(ctx: &Context<'_>) -> Result<()> {
+    let config = &ctx.repo.config;
+    if config.boolean("commit.gpgsign", false)?
+        || config.get("commit.cleanup").is_some()
+        || editor::comment(ctx)? != b"#"
+    {
+        return Err(Error::unsupported("rebase commit settings"));
+    }
+    config.boolean("commit.status", true)?;
     Ok(())
 }
 
@@ -104,11 +123,13 @@ impl<H: HashKind> Position<'_, H> {
 enum Purpose {
     Continue,
     Reword,
+    Fixup,
     Squash,
 }
 pub(super) struct Resolution<H: HashKind> {
     purpose: Purpose,
     parent: Id<H>,
+    second: Option<Id<H>>,
     pub tree: Id<H>,
     author: Vec<u8>,
     template: Vec<u8>,
@@ -140,6 +161,7 @@ impl<H: HashKind> Resolution<H> {
             template: required("message")?,
             purpose: Purpose::Continue,
             parent: ready.tip,
+            second: None,
         };
         edit.describe(ctx, machine, Position { branch, onto, journal, completed })
     }
@@ -149,7 +171,7 @@ impl<H: HashKind> Resolution<H> {
         position: Position<'_, H>,
         head: Id<H>,
         tree: Id<H>,
-        squash: Option<&[u8]>,
+        squash: Option<(super::fold::Mode, &[u8])>,
     ) -> Result<Option<Id<H>>> {
         let mut raw = Vec::new();
         machine.objects.read(&head, &mut raw)?;
@@ -157,7 +179,20 @@ impl<H: HashKind> Resolution<H> {
         let author =
             base.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
         let parent = base.parents().next().ok_or_else(|| Error::invalid("cannot amend root in rebase"))?;
-        let (template, purpose) = if let Some(text) = squash {
+        let (template, purpose) = if let Some((super::fold::Mode::EditFixup, text)) = squash {
+            // Git sequencer.c: fixup -c comments out the previous message.
+            let mut template =
+                b"# This is a combination of 2 commits.\n# The 1st commit message will be skipped:\n\n".to_vec();
+            for line in base.message().trim_ascii_end().split(|b| *b == b'\n') {
+                template.extend_from_slice(if line.is_empty() { b"#" } else { b"# " });
+                template.extend_from_slice(line);
+                template.push(b'\n');
+            }
+            template.extend_from_slice(b"\n# This is the commit message #2:\n\n");
+            template.extend_from_slice(text.trim_ascii_end());
+            template.push(b'\n');
+            (template, Purpose::Fixup)
+        } else if let Some((_, text)) = squash {
             // Git sequencer.c: combined message for a squash pair.
             (
                 [
@@ -173,20 +208,16 @@ impl<H: HashKind> Resolution<H> {
         } else {
             (base.message().to_vec(), Purpose::Reword)
         };
-        let edit = Self { tree, author, template, purpose, parent }.describe(ctx, machine, position)?;
+        let second = base.parents().nth(1);
+        let edit = Self { tree, author, template, purpose, parent, second }.describe(ctx, machine, position)?;
         let old = revision::tree(machine.objects, parent, &mut Vec::new())?;
         edit.commit(ctx, machine, Ready { tip: head, tree: old })
     }
     fn describe(self, ctx: &Context<'_>, machine: &Replay<'_, H>, position: Position<'_, H>) -> Result<Self> {
         let Position { branch, onto, journal, completed } = position;
-        let Self { tree, author, mut template, purpose, parent } = self;
+        let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
-        if config.boolean("commit.gpgsign", false)?
-            || config.get("commit.cleanup").is_some()
-            || editor::comment(ctx)? != b"#"
-        {
-            return Err(Error::unsupported("rebase commit settings"));
-        }
+        check_editor(ctx)?;
         if config.boolean("commit.status", true)? {
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
@@ -237,7 +268,7 @@ impl<H: HashKind> Resolution<H> {
             }
             resolution::changes(ctx, machine.objects, parent, &mut template)?;
         }
-        Ok(Self { tree, author, template, purpose, parent })
+        Ok(Self { tree, author, template, purpose, parent, second })
     }
     pub(super) fn commit(
         self,
@@ -264,11 +295,17 @@ impl<H: HashKind> Resolution<H> {
             return Ok(None);
         }
         let title = message::subject(&text);
-        let id = record::write(ctx, machine.objects, self.tree, &[self.parent], &self.author, &text)?;
+        let parents: &[Id<H>] = match self.second {
+            Some(other) => &[self.parent, other],
+            None => &[self.parent],
+        };
+        let id = record::write(ctx, machine.objects, self.tree, parents, &self.author, &text)?;
         let action: &[u8] = match self.purpose {
             Purpose::Continue => b"rebase (continue): ",
+            Purpose::Reword if self.second.is_some() => b"rebase (merge): ",
             Purpose::Reword => b"rebase (reword): ",
             Purpose::Squash => b"rebase (squash): ",
+            Purpose::Fixup => b"rebase (fixup): ",
         };
         let log = [action, title].concat();
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
@@ -279,7 +316,9 @@ impl<H: HashKind> Resolution<H> {
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
         let author = if self.purpose == Purpose::Continue { b"".as_slice() } else { &self.author };
-        record::summary(ctx, machine.objects, before.tree, self.tree, id, author, title)?;
+        // Merge amendments print a header without a first-parent diffstat.
+        let old = if self.second.is_some() { self.tree } else { before.tree };
+        record::summary(ctx, machine.objects, old, self.tree, id, author, title)?;
         Ok(Some(id))
     }
 }

@@ -26,7 +26,14 @@ fn unpack<H: HashKind>(ctx: &mut Context<'_>, name: &[u8]) -> Result<ExitStatus>
         return Err(Error::corrupt("blob changed while unpacking"));
     }
     // Publication must never replace a file already in the worktree.
-    let suffix = RandomState::new().hash_one(tmp.path()) % 36u64.pow(6);
+    let name = temporary_name()?;
+    tmp.persist_new(&dir.join(&name))?;
+    ctx.line(name.as_bytes())?;
+    Ok(ExitStatus::Success)
+}
+
+pub(super) fn temporary_name() -> Result<String> {
+    let suffix = RandomState::new().hash_one(()) % 36u64.pow(6);
     let mut name = String::from(".merge_file_");
     let mut digits = suffix;
     for _ in 0..6 {
@@ -37,7 +44,5 @@ fn unpack<H: HashKind>(ctx: &mut Context<'_>, name: &[u8]) -> Result<ExitStatus>
         name.push(digit);
         digits /= 36;
     }
-    tmp.persist_new(&dir.join(&name))?;
-    ctx.line(name.as_bytes())?;
-    Ok(ExitStatus::Success)
+    Ok(name)
 }

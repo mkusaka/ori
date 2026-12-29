@@ -21,7 +21,10 @@ use std::{
 struct Options<'a> {
     update: bool,
     update_index: bool,
+    sparse: bool,
+    rules: Option<crate::sparse_checkout::Rules>,
     all: bool,
+    ignore_removal: bool,
     dry: bool,
     force: bool,
     intent: bool,
@@ -87,7 +90,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg.as_bytes() {
             path if literal => opts.paths.push(path),
             b"--" => literal = true,
-            b"-A" | b"--all" => opts.all = true,
+            b"-A" | b"--all" | b"--no-ignore-removal" => {
+                opts.all = true;
+                opts.ignore_removal = false;
+            }
+            b"--no-all" | b"--ignore-removal" => {
+                opts.all = false;
+                opts.ignore_removal = true;
+            }
             b"-u" | b"--update" => opts.update = true,
             b"-n" | b"--dry-run" => opts.dry = true,
             b"-v" | b"--verbose" => opts.verbose = true,
@@ -103,6 +113,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-f" | b"--force" => opts.force = true,
             b"--refresh" => opts.refresh = true,
+            b"--sparse" | b"--no-sparse" => opts.sparse = arg == "--sparse",
             b"--no-warn-embedded-repo" => opts.no_warn_embedded = true,
             b"--warn-embedded-repo" => opts.no_warn_embedded = false,
             b"--ignore-missing" => opts.ignore_missing = true,
@@ -121,12 +132,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             path => opts.paths.push(path),
         }
     }
+    if !opts.sparse {
+        opts.rules = crate::sparse_checkout::Rules::open(ctx)?;
+    }
     if let Some(mode) = mode {
+        if opts.sparse || opts.rules.is_some() {
+            return Err(Error::unsupported("interactive sparse staging"));
+        }
         if opts.dry
             || opts.intent
             || opts.chmod.is_some()
             || opts.update
             || opts.all
+            || opts.ignore_removal
             || opts.refresh
             || opts.renormalize
             || from_file.is_some()
@@ -218,7 +236,7 @@ pub(super) fn file_paths<'a>(
             }
         }
     } else if nul {
-        return Err(Error::invalid("--pathspec-file-nul requires --pathspec-from-file"));
+        return Err(Error::invalid("the option '--pathspec-file-nul' requires '--pathspec-from-file'"));
     }
     Ok(())
 }
@@ -327,11 +345,13 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             continue;
         }
         let mut found = false;
+        let mut skipped = false;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if single.matches(entry.path, None)? {
-                if entry.flags.skip_worktree {
-                    return Err(Error::unsupported("sparse pattern selection"));
+                if entry.flags.skip_worktree || opts.rules.as_ref().is_some_and(|r| !r.includes(entry.path)) {
+                    skipped = true;
+                    continue;
                 }
                 found = true;
                 break;
@@ -340,10 +360,17 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         if !found {
             for name in listing.untracked.iter() {
                 if single.matches(name, None)? {
+                    if opts.rules.as_ref().is_some_and(|r| !r.includes(name)) {
+                        skipped = true;
+                        continue;
+                    }
                     found = true;
                     break;
                 }
             }
+        }
+        if !found && skipped {
+            return Err(Error::unsupported("sparse-only pattern selection"));
         }
         if !found {
             return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
@@ -368,9 +395,7 @@ fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Option<fori_co
     if !git_dir.try_exists().map_err(|e| Error::io("inspect gitlink", &git_dir, e))? {
         return Ok(None);
     }
-    let options =
-        fori_repo::DiscoverOptions { git_dir: Some(&git_dir), worktree: Some(&root), overrides: &ctx.overrides };
-    let repo = fori_repo::Repository::discover_with(&root, &options)?;
+    let repo = fori_repo::Repository::discover_child(&root, &ctx.overrides)?;
     if repo.layout.format != ctx.repo.layout.format {
         return Err(Error::invalid("cannot add a submodule of a different hash algorithm"));
     }
@@ -475,9 +500,17 @@ fn plan<H: HashKind>(
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
     }
     let mut status = ExitStatus::Success;
-    let selected = |name: &[u8]| match &opts.patterns {
-        Some(patterns) => patterns.matches(name, None),
-        None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
+    // A materialized path can be outside the sparse definition even when
+    // its skip-worktree bit is clear. Apply the same rule to new files.
+    let included = |name: &[u8]| opts.rules.as_ref().is_none_or(|rules| rules.includes(name));
+    let selected = |name: &[u8]| {
+        if !included(name) {
+            return Ok(false);
+        }
+        match &opts.patterns {
+            Some(patterns) => patterns.matches(name, None),
+            None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
+        }
     };
     let policy = working::policy(ctx)?;
     use fori_work::{Literal, Scan};
@@ -517,7 +550,10 @@ fn plan<H: HashKind>(
             let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
             for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
                 if matches(spec, entry.path) {
-                    if entry.flags.skip_worktree {
+                    if entry.flags.skip_worktree && opts.sparse {
+                        return Err(Error::unsupported("staging a skipped index entry"));
+                    }
+                    if entry.flags.skip_worktree || !included(entry.path) {
                         *skipped = true;
                     } else {
                         *normal = true;
@@ -527,8 +563,20 @@ fn plan<H: HashKind>(
         }
     }
     let mut sparse = Vec::new();
-    for (spec, (found, skipped)) in specs.iter().zip(seen) {
-        if found || opts.removed.iter().any(|p| matches(spec, p)) || untracked().any(|path| matches(spec, path)) {
+    for (spec, (found, mut skipped)) in specs.iter().zip(seen) {
+        if found || opts.removed.iter().any(|p| matches(spec, p)) {
+            continue;
+        }
+        if untracked().any(|path| {
+            if !matches(spec, path) {
+                return false;
+            }
+            if included(path) {
+                return true;
+            }
+            skipped = true;
+            false
+        }) {
             continue;
         }
         if skipped {
@@ -614,7 +662,13 @@ fn plan<H: HashKind>(
     preflight.seek(start)?;
     for file in &scan.tracked {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path)? || entry.flags.skip_worktree || entry.flags.assume_valid {
+        if !selected(entry.path)? || entry.flags.assume_valid {
+            continue;
+        }
+        if entry.flags.skip_worktree {
+            if opts.sparse {
+                return Err(Error::unsupported("staging a skipped index entry"));
+            }
             continue;
         }
         if opts.intent && entry.stage != 0 {
@@ -753,7 +807,7 @@ fn plan<H: HashKind>(
             }
         }
         let Some(file) = actual.as_ref().filter(|f| f.mode & 0o170000 != 0o040000) else {
-            if opts.refresh || opts.renormalize {
+            if opts.refresh || opts.renormalize || (opts.ignore_removal && !opts.update) {
                 continue;
             }
             if opts.dry || opts.verbose {

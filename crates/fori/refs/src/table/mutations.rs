@@ -3,6 +3,23 @@ use crate::{PackedRefs, Peel, Target, parse_loose, transaction::log_record};
 use fori_core::{HashKind, Id, Result, Sha1, Sha256};
 use std::cmp::Reverse;
 
+#[test]
+fn reload_survives_four_compactions_but_does_not_retry_corruption() -> Result<()> {
+    let mut attempts = 0;
+    let loaded = super::reload(|| {
+        attempts += 1;
+        Ok((attempts > 4).then_some(attempts))
+    })?;
+    assert_eq!(loaded, 5);
+    let failure = super::reload::<()>(|| {
+        attempts += 1;
+        Err(fori_core::Error::corrupt("missing member of unchanged stack"))
+    });
+    assert!(failure.is_err());
+    assert_eq!(attempts, 6);
+    Ok(())
+}
+
 fn mutate(mut seed: u64, input: &[u8], mut read: impl FnMut(&[u8])) -> usize {
     let mut completed = 0;
     for _ in 0..4096 {

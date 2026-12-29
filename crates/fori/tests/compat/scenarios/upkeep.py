@@ -121,6 +121,16 @@ def fsck(r):
 
 
 def missing(r):
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'xyz').strip().decode()
+    loose = r.root / '.git/objects' / oid[:2] / oid[2:]
+    original = loose.read_bytes()
+    loose.chmod(0o644)
+    loose.write_bytes(original + b'extra garbage\n')
+    yield step('fsck')
+    loose.write_bytes(original)
+    wrong = loose.rename(loose.with_name('f' * len(loose.name)))
+    yield step('fsck')
+    wrong.unlink()
     seed(r)
     oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
     (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
@@ -141,6 +151,12 @@ def strict(r):
         entry = b'120000 blob ' + blob.hex().encode() + b'\t' + name + b'\n'
         oid = r.setup('mktree', data=entry).strip().decode()
         yield step('fsck', '--full')
+        (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+    attributes = r.setup('hash-object', '-w', '--stdin', data=b'x' * 2048 + b'\n').strip()
+    tree = r.setup('mktree', data=b'100644 blob ' + attributes + b'\t.gitattributes\n').strip()
+    yield step('fsck', '--no-dangling')
+    for raw in (tree, attributes):
+        oid = raw.decode()
         (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
 
 
@@ -180,8 +196,20 @@ def write_split(r):
         r.setup('commit-graph', 'verify')
         r.write('a', f'{i}\n'.encode())
         r.setup('commit', '-qam', str(i))
+    layers = r.root / '.git/objects/info/commit-graphs'
+    for name, epoch in [('expired', 1546362000), ('recent', 1546362001)]:
+        path = layers / f'{name}.graph'
+        path.touch()
+        os.utime(path, (epoch, epoch))
+    yield step('commit-graph', 'write', '--reachable', '--split', '--expire-time=2019-01-01 12:00 -05:00')
+    r.setup('commit-graph', 'verify')
+    assert not (layers / 'expired.graph').exists()
+    assert (layers / 'recent.graph').is_file()
+    assert len(list(layers.glob('graph-*.graph'))) == 3
+    r.setup('commit', '--allow-empty', '-qm', 'cleanup')
     yield step('commit-graph', 'write', '--reachable', '--split')
     r.setup('commit-graph', 'verify')
+    assert not (layers / 'recent.graph').exists()
     yield step('commit-graph', 'verify')
 
 
@@ -346,11 +374,19 @@ def maintain_auto(r):
     r.setup('config', 'gc.auto', '6700')
     r.setup('config', 'maintenance.auto', 'true')
     task = ('maintenance', 'run', '--auto', '--no-quiet', '--no-detach')
+    needed = ('maintenance', 'is-needed', '--auto')
+    yield step('maintenance', 'is-needed')
+    yield step(*needed)
+    for name in ('gc', 'geometric-repack', 'commit-graph', 'loose-objects', 'incremental-repack', 'pack-refs'):
+        yield step(*needed, '--task=' + name)
+    yield step('-c', 'maintenance.loose-objects.auto=1', *needed, '--task=loose-objects')
     yield step(*task)
     r.setup('config', 'maintenance.commit-graph.auto', '1')
+    yield step(*needed, '--task=commit-graph')
     yield step(*task)
     assert (r.root / '.git/objects/info/commit-graphs/commit-graph-chain').is_file()
     r.setup('commit-graph', 'verify')
+    yield step(*needed, '--task=commit-graph')
     yield step(*task)
 
 
@@ -389,6 +425,17 @@ def graph_check(r):
         damaged[position] = 1 if position == 6 else 0
         graph.write_bytes(damaged)
         yield step('commit-graph', 'verify')
+    chunks = {data[i:i + 4]: int.from_bytes(data[i + 4:i + 12], 'big') for i in range(8, 8 + 12 * data[6], 12)}
+    record = chunks[b'CDAT']
+    width = 20 if r.algo == 'sha1' else 32
+    for position in (chunks[b'OIDF'], chunks[b'OIDF'] + 1020, record, record + width + 15):
+        damaged = bytearray(data)
+        damaged[position] ^= 1
+        graph.write_bytes(damaged)
+        yield step('commit-graph', 'verify')
+    parent = record + width
+    graph.write_bytes(data[:parent] + (42).to_bytes(4, 'big') + data[parent + 4:])
+    yield step('commit-graph', 'verify')
     graph.write_bytes(data)
     yield step('fsck', '--full')
     r.write('a', b'second\n')

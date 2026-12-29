@@ -8,12 +8,45 @@ use std::{
     path::PathBuf,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Autosquash {
+    Squash,
+    Fixup,
+    Amend,
+    Reword,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum Cleanup {
+    Verbatim,
+    #[default]
+    Whitespace,
+    Strip,
+    Scissors,
+}
+
+impl Cleanup {
+    fn parse(value: &[u8], edit: bool) -> Result<Self> {
+        match value {
+            b"default" if edit => Ok(Self::Strip),
+            b"scissors" if edit => Ok(Self::Scissors),
+            b"default" | b"whitespace" | b"scissors" => Ok(Self::Whitespace),
+            b"verbatim" => Ok(Self::Verbatim),
+            b"strip" => Ok(Self::Strip),
+            _ => Err(Error::invalid(format!("Invalid cleanup mode {}", String::from_utf8_lossy(value)))),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) all: bool,
     pub(super) interactive: bool,
     pub(super) patch: bool,
     pub(super) edit: bool,
+    pub(super) include_status: bool,
+    pub(super) verbose: u8,
+    pub(super) cleanup: Cleanup,
     pub(super) template: Option<OsString>,
     pub(super) supplied: bool,
     pub(super) paths: Vec<OsString>,
@@ -29,7 +62,7 @@ pub(super) struct Options {
     pub(super) quiet: bool,
     pub(super) reuse: Option<OsString>,
     pub(super) reset_author: bool,
-    pub(super) autosquash: Option<(bool, OsString)>,
+    pub(super) autosquash: Option<(Autosquash, OsString)>,
     pub(super) trailers: Vec<Vec<u8>>,
     signoff: bool,
     author: Option<OsString>,
@@ -49,9 +82,12 @@ pub(super) enum Signing {
 impl Options {
     pub(super) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
         let (mut path_file, mut nul) = (None, false);
-        let mut opts = Self { verify: true, ..Self::default() };
+        let mut opts =
+            Self { verify: true, include_status: ctx.repo.config.boolean("commit.status", true)?, ..Self::default() };
+        let mut cleanup = ctx.repo.config.get("commit.cleanup").unwrap_or(b"default");
         let mut iter = args.iter();
         let mut editing = None;
+        let mut verbose: Option<u8> = None;
         let mut reedit = false;
         let mut only = false;
         while let Some(arg) = iter.next() {
@@ -71,6 +107,12 @@ impl Options {
                 b"--only" => only = true,
                 b"--include" => opts.include = true,
                 b"--dry-run" => opts.dry = true,
+                b"--status" | b"--no-status" => opts.include_status = flag == b"--status",
+                b"--cleanup" => {
+                    let Some(value) = iter.next() else { return Ok(None) };
+                    cleanup = value.as_bytes();
+                }
+                value if let Some(mode) = value.strip_prefix(b"--cleanup=") => cleanup = mode,
                 b"--short" | b"--porcelain" | b"--long" | b"-z" | b"--null" => {
                     opts.dry = true;
                     opts.status.push(if flag == b"--null" { "-z".into() } else { arg.clone() });
@@ -113,10 +155,16 @@ impl Options {
                             if opts.autosquash.is_some() {
                                 return Err(Error::invalid("multiple autosquash targets"));
                             }
-                            if key == b"--fixup" && value.as_bytes().contains(&b':') {
-                                return Err(Error::unsupported("amend or reword fixup"));
-                            }
-                            opts.autosquash = Some((key == b"--fixup", value));
+                            let (kind, target) = if key == b"--squash" {
+                                (Autosquash::Squash, value)
+                            } else if let Some(target) = value.as_bytes().strip_prefix(b"amend:") {
+                                (Autosquash::Amend, OsStr::from_bytes(target).to_owned())
+                            } else if let Some(target) = value.as_bytes().strip_prefix(b"reword:") {
+                                (Autosquash::Reword, OsStr::from_bytes(target).to_owned())
+                            } else {
+                                (Autosquash::Fixup, value)
+                            };
+                            opts.autosquash = Some((kind, target));
                         }
                         b"--trailer" => {
                             let mut parts = value.as_bytes().splitn(2, |&b| matches!(b, b':' | b'='));
@@ -124,8 +172,7 @@ impl Options {
                             if token.is_empty() || value.as_bytes().contains(&b'\n') {
                                 return Err(Error::unsupported("complex trailer"));
                             }
-                            let text = parts.next().unwrap_or_default().trim_ascii();
-                            opts.trailers.push([token, b": ", text, b"\n"].concat());
+                            opts.trailers.push(value.as_bytes().to_vec());
                         }
                         b"--template" => opts.template = Some(value),
                         _ => {
@@ -150,6 +197,8 @@ impl Options {
                 b"--amend" => opts.amend = true,
                 b"--no-verify" => opts.verify = false,
                 b"--quiet" => opts.quiet = true,
+                b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
+                b"--no-verbose" => verbose = Some(0),
                 b"--message" => {
                     opts.append(iter.next().ok_or_else(|| Error::invalid("missing commit message"))?.as_bytes())
                 }
@@ -170,6 +219,7 @@ impl Options {
                             b'i' => opts.include = true,
                             b'o' => only = true,
                             b'q' => opts.quiet = true,
+                            b'v' => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
                             b'n' => opts.verify = false,
                             b's' => opts.signoff = true,
                             b'S' => {
@@ -214,6 +264,30 @@ impl Options {
             crate::add::file_paths(ctx, path_file, nul, &mut input, &mut decoded, &mut paths)?;
             opts.paths.extend(paths.into_iter().map(|p| OsStr::from_bytes(p).to_owned()));
         }
+        if let Some((kind @ (Autosquash::Reword | Autosquash::Amend), _)) = &opts.autosquash {
+            let reword = *kind == Autosquash::Reword;
+            if opts.message.is_some() {
+                let action = if reword { "reword" } else { "amend" };
+                return Err(Error::invalid(format!("options '-m' and '--fixup:{action}' cannot be used together")));
+            }
+            if reword {
+                if opts.patch || opts.interactive || opts.all || opts.include || only {
+                    return Err(Error::invalid(
+                        "reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together",
+                    ));
+                }
+                if let Some(path) = opts.paths.first() {
+                    return Err(Error::invalid(format!(
+                        "reword option of '--fixup' and path '{}' cannot be used together",
+                        path.to_string_lossy()
+                    )));
+                }
+                only = true;
+            }
+            if only && opts.paths.is_empty() {
+                opts.allow_empty = true;
+            }
+        }
         if opts.include && only {
             return Err(Error::invalid("options '-i/--include' and '-o/--only' cannot be used together"));
         }
@@ -224,8 +298,21 @@ impl Options {
         if (opts.include || only) && opts.paths.is_empty() && !opts.amend_only {
             return Err(Error::invalid("no paths specified for partial commit"));
         }
+        opts.verbose = match verbose {
+            Some(n) => n,
+            None if ctx.repo.config.raw("commit.verbose").is_some() => {
+                match ctx.repo.config.integer("commit.verbose", 0) {
+                    Ok(n) => n.clamp(0, 2) as u8,
+                    Err(_) => u8::from(ctx.repo.config.boolean("commit.verbose", false)?),
+                }
+            }
+            None => 0,
+        };
         if opts.dry {
-            if opts.amend || !opts.paths.is_empty() {
+            if opts.verbose > 0 {
+                opts.status.push(if opts.verbose > 1 { "-vv" } else { "-v" }.into());
+            }
+            if !opts.paths.is_empty() {
                 return Err(Error::unsupported("dry run with alternate commit tree"));
             }
             return Ok(Some(opts));
@@ -236,20 +323,30 @@ impl Options {
         if opts.reset_author && (opts.author.is_some() || (!opts.amend && opts.reuse.is_none())) {
             return Err(Error::invalid("incompatible --reset-author"));
         }
-        if matches!(opts.autosquash, Some((true, _))) && (opts.reuse.is_some() || opts.file.is_some()) {
-            return Err(Error::invalid("--fixup cannot be used with -C or -F"));
+        if let Some((kind, _)) = &opts.autosquash
+            && *kind != Autosquash::Squash
+            && (opts.reuse.is_some() || opts.file.is_some())
+        {
+            let option = if opts.file.is_some() { "-F" } else { "-C" };
+            return Err(Error::invalid(format!("options '{option}' and '--fixup' cannot be used together")));
         }
         let explicit = opts.message.is_some() || opts.file.is_some();
         if explicit && opts.reuse.is_some() {
             return Err(Error::invalid("options '-m' or '-F' and '-C' cannot be used together"));
         }
         opts.supplied = explicit || opts.autosquash.is_some();
-        opts.edit = editing
-            .unwrap_or(reedit || (!explicit && opts.reuse.is_none() && !matches!(opts.autosquash, Some((true, _)))));
+        opts.edit = editing.unwrap_or(
+            reedit || (!explicit && opts.reuse.is_none() && !matches!(opts.autosquash, Some((Autosquash::Fixup, _)))),
+        );
+        opts.cleanup = Cleanup::parse(cleanup, opts.edit)?;
         if opts.amend && !opts.supplied && opts.reuse.is_none() {
             opts.reuse = Some("HEAD".into());
         }
         Ok(Some(opts))
+    }
+
+    pub(super) fn show_date(&self) -> bool {
+        self.date.is_some() || (!self.reset_author && (self.reuse.is_some() || self.amend))
     }
 
     pub(super) fn summary_identity(&self, author: &[u8], committer: &[u8]) -> Result<Vec<u8>> {
@@ -265,7 +362,7 @@ impl Options {
                 out.extend_from_slice(b"\n Author: ");
                 out.extend_from_slice(identity);
             }
-            if self.date.is_some() || (!self.reset_author && (self.reuse.is_some() || self.amend)) {
+            if self.show_date() {
                 out.extend_from_slice(b"\n Date: ");
                 crate::for_each_ref::object::date_value(
                     author.get(end..).unwrap_or_default().trim_ascii(),
@@ -305,16 +402,21 @@ impl Options {
         Ok(())
     }
 
-    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8], config: &fori_repo::Config) {
+    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8], config: &fori_repo::Config) -> Result<()> {
         if self.signoff
             && let Some(end) = committer.iter().rposition(|&b| b == b'>')
             && let Some(who) = committer.get(..=end)
         {
+            if self.edit && message.is_empty() {
+                // Leave room for the subject and separator in a new draft.
+                message.push(b'\n');
+            }
             trailer(message, &[b"Signed-off-by: ".as_slice(), who, b"\n"].concat(), config);
         }
-        for line in &self.trailers {
-            trailer(message, line, config);
+        if !self.trailers.is_empty() {
+            crate::mail::commit_trailers(config, &self.trailers, message)?;
         }
+        Ok(())
     }
 
     fn append(&mut self, text: &[u8]) {
@@ -341,7 +443,9 @@ impl Options {
         } else {
             self.message.clone().unwrap_or_default()
         };
-        clean(&mut bytes)?;
+        if self.cleanup != Cleanup::Verbatim {
+            clean(&mut bytes)?;
+        }
         Ok(bytes)
     }
 }

@@ -15,40 +15,97 @@ impl<H: HashKind> Files<H> {
         self.pack_selected(false, true, |_| true, peel)
     }
 
+    /// Clone owns the unpublished store exclusively. Like Git's files_transaction_finish_initial,
+    /// prepare the outer transaction without loose locks and the nested one under packed-refs.lock.
+    pub fn initialize_packed(
+        &self,
+        mut tx: crate::Transaction<'_, H>,
+        peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+    ) -> Result<()> {
+        use crate::{Change, Expected, Phase, transaction::notify};
+        tx.validate()?;
+        let mut lines = Vec::new();
+        let mut records = BTreeMap::new();
+        for edit in tx.edits {
+            let (Expected::Missing, Change::Set(id), Scope::Shared) =
+                (edit.expected, edit.change, edit.name.split_scope().0)
+            else {
+                return Err(Error::invalid("initial packed references must be direct shared creations"));
+            };
+            records.insert(edit.name, (id, Peel::Unknown));
+            crate::hook_line(&mut lines, edit, edit.name.as_bytes());
+        }
+        for name in records.keys() {
+            let bytes = name.as_bytes();
+            for slash in memchr::memchr_iter(b'/', bytes) {
+                if let Some(parent) = bytes.get(..slash)
+                    && records.contains_key(&RefName::new(parent)?)
+                {
+                    return Err(Error::invalid("conflicting initial reference names"));
+                }
+            }
+        }
+        let mut phase = |phase| {
+            notify(&mut tx.hook, phase, &lines).inspect_err(|_| {
+                let _ = notify(&mut tx.hook, Phase::Aborted, &lines);
+            })
+        };
+        phase(Phase::Preparing)?;
+        phase(Phase::Prepared)?;
+        let path = self.common.join("packed-refs");
+        let _lock = self.packed_timeout.take(&path)?;
+        let mut loose = BTreeMap::new();
+        let mut broken = BTreeSet::new();
+        self.overlay(b"refs/", false, &mut loose, &mut broken)?;
+        if !loose.is_empty() || !broken.is_empty() || !self.packed()?.is_empty() {
+            return Err(Error::invalid("initial reference store is not empty"));
+        }
+        phase(Phase::Preparing)?;
+        let tmp = self.stage_packed(records, peel)?;
+        phase(Phase::Prepared)?;
+        tmp.persist(&path)?;
+        crate::published();
+        Ok(())
+    }
+
+    /// Whether packing the selected loose references would pass the auto threshold.
+    pub fn pack_required(&self, selected: impl Fn(&[u8]) -> bool) -> Result<bool> {
+        let path = self.common.join("packed-refs");
+        let size = match fs::metadata(&path) {
+            Ok(stat) => stat.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(Error::io("stat packed references", &path, e)),
+        };
+        // Git refs/files-backend.c:should_pack_refs estimates 100 bytes per packed name.
+        let limit = (size / 100).checked_ilog2().unwrap_or(0).saturating_mul(5).max(16) as usize;
+        let mut refs = BTreeMap::new();
+        self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
+        let mut count = 0usize;
+        for (key, target) in &refs {
+            if matches!(target, Target::Direct(..))
+                && selected(key)
+                && RefName::new(key)?.split_scope().0 == Scope::Shared
+            {
+                count = count.saturating_add(1);
+                if count >= limit {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn pack_selected(
         &self,
         auto: bool,
         prune_loose: bool,
         selected: impl Fn(&[u8]) -> bool,
-        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+        peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
     ) -> Result<()> {
-        let path = self.common.join("packed-refs");
-        if auto {
-            let size = match fs::metadata(&path) {
-                Ok(stat) => stat.len(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-                Err(e) => return Err(Error::io("stat packed references", &path, e)),
-            };
-            // Git refs/files-backend.c:should_pack_refs estimates 100 bytes per packed name.
-            let limit = (size / 100).checked_ilog2().unwrap_or(0).saturating_mul(5).max(16) as usize;
-            let mut refs = BTreeMap::new();
-            self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
-            let mut count = 0usize;
-            for (key, target) in &refs {
-                if matches!(target, Target::Direct(..))
-                    && selected(key)
-                    && RefName::new(key)?.split_scope().0 == Scope::Shared
-                {
-                    count = count.saturating_add(1);
-                    if count >= limit {
-                        break;
-                    }
-                }
-            }
-            if count < limit {
-                return Ok(());
-            }
+        if auto && !self.pack_required(&selected)? {
+            return Ok(());
         }
+        let path = self.common.join("packed-refs");
         let packed_lock = self.packed_timeout.take(&path)?;
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
@@ -71,6 +128,18 @@ impl<H: HashKind> Files<H> {
                 }
             }
         }
+        self.stage_packed(records, peel)?.persist(&path)?;
+        crate::published();
+        drop(packed_lock);
+        self.prune_packed(candidates)
+    }
+
+    fn stage_packed(
+        &self,
+        records: BTreeMap<RefName<'_>, (Id<H>, Peel<H>)>,
+        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+    ) -> Result<TempFile> {
+        let path = self.common.join("packed-refs");
         let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
         crate::publish::adjust(tmp.file(), &path, self.shared)?;
         let err = |e| Error::io("write packed references", &path, e);
@@ -93,9 +162,10 @@ impl<H: HashKind> Files<H> {
         if self.sync {
             fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
         }
-        tmp.persist(&path)?;
-        crate::published();
-        drop(packed_lock);
+        Ok(tmp)
+    }
+
+    fn prune_packed(&self, candidates: Vec<(RefName<'_>, Id<H>)>) -> Result<()> {
         // The loose value can change during the rewrite. Never prune a different one.
         for (name, id) in candidates {
             let file = self.path(name, false)?;

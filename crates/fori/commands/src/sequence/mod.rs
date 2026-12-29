@@ -126,7 +126,10 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         return Err(Error::unsupported("replay in progress"));
     }
     let config = &ctx.repo.config;
-    if config.boolean("commit.gpgsign", false)? || config.get("i18n.commitencoding").is_some() {
+    if config.boolean("commit.gpgsign", false)?
+        || config.get("i18n.commitencoding").is_some()
+        || (action == Action::Revert && config.boolean("revert.reference", false)?)
+    {
         return Err(Error::unsupported("replay configuration"));
     }
     let mut opts = Options::default();
@@ -153,6 +156,12 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
+    }
+    if opts.edit == Some(true) && !opts.no_commit {
+        if config.get("commit.cleanup").is_some() || crate::config::editor::comment(ctx)? != b"#" {
+            return Err(Error::unsupported("replay editor configuration"));
+        }
+        config.boolean("commit.status", true)?;
     }
     opts.allow_empty |= opts.redundant == Redundant::Keep;
     let tip =
@@ -187,7 +196,8 @@ impl<H: HashKind> Ready<H> {
         let plan::Prepared { merged, base, ancestor, label, text, output, .. } = prepared;
         let clean = merged.plan.clean();
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {
-            return Ok(Progress::Stopped);
+            // A refused checkout is a failed strategy, not a published conflict.
+            return Err(Error::invalid(format!("{} failed", machine.action.command())));
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         state::state(ctx, "MERGE_MSG", &text)?;
@@ -225,6 +235,6 @@ impl<H: HashKind> Ready<H> {
                 return Ok(Progress::Stopped);
             }
         }
-        record::commit(ctx, machine, self, merged.root, &commit, &text)
+        record::commit(ctx, machine, self, merged.root, id, &commit, text)
     }
 }

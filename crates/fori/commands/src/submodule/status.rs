@@ -33,11 +33,10 @@ impl Listing {
         if depth >= 32 {
             return Err(Error::invalid("submodule recursion too deep"));
         }
-        let mut repo = Repository::discover(dir, &ctx.overrides)?;
+        let repo = Repository::discover_child(dir, &ctx.overrides)?;
         if repo.layout.worktree.as_deref() != Some(dir) || repo.layout.format != H::FORMAT {
             return Err(Error::invalid("unexpected submodule layout"));
         }
-        repo.layout.index_file = repo.layout.git_dir.join("index");
         let head = revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule"))?;
         let id = if self.cached { index } else { head };
         let mut name = Vec::new();

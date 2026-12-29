@@ -166,7 +166,9 @@ fn push<'a, H: HashKind>(
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
-    let (listing, session) = Listing::<H>::read(transfer::open_push(config, &ctx.cwd, url)?)?;
+    let peer = transfer::open_push(config, &ctx.cwd, url)?;
+    let (listing, session) = Listing::<H>::read(transfer::source::Peer::Wire(peer))?;
+    let session = session.wire()?;
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
@@ -266,7 +268,7 @@ fn push<'a, H: HashKind>(
         }
         if ctx.hook(Hook::PrePush(OsStr::from_bytes(remote.name), OsStr::from_bytes(url), &input))? == Outcome::Veto {
             session.finish().map_err(transfer::transport_error)?;
-            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(url));
+            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
             return Ok(ExitStatus::Failure);
         }
     }
@@ -350,7 +352,7 @@ fn push<'a, H: HashKind>(
     if opts.helper_status {
         return Ok(helper_status(&listing, &rows, out));
     }
-    let result = report(minimum, &store, url, &rows, &opts, out)?;
+    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out)?;
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
     if opts.porcelain && !unpack_failed {

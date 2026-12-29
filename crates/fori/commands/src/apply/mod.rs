@@ -5,6 +5,65 @@ mod image;
 mod index;
 mod mail;
 pub(crate) use mail::MailPatch;
+
+// Compare patch contents independently of blob IDs and line numbers.
+pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    for patch in parse::parse(raw, &Options { strip: 1, ..Default::default() })? {
+        if patch.binary.is_some() {
+            return Err(Error::unsupported("binary range-diff"));
+        }
+        let name = patch.name()?;
+        out.extend_from_slice(b" ## ");
+        if patch.rename
+            && let Some(old) = &patch.old
+        {
+            out.extend_from_slice(old);
+            out.extend_from_slice(b" => ");
+        }
+        out.extend_from_slice(name);
+        if patch.old.is_none() {
+            out.extend_from_slice(b" (new)");
+        }
+        if patch.new.is_none() {
+            out.extend_from_slice(b" (deleted)");
+        }
+        if let (Some(a), Some(b)) = (patch.before, patch.after)
+            && a != 0
+            && b != 0
+            && a != b
+        {
+            write!(out, " (mode change {a:06o} => {b:06o})").map_err(crate::output_error)?;
+        }
+        out.extend_from_slice(b" ##\n");
+        for hunk in &patch.hunks {
+            let mut lines = hunk.raw.split_inclusive(|&b| b == b'\n');
+            let head = lines.next().unwrap_or_default();
+            out.extend_from_slice(b"@@");
+            if let Some(s) = head.strip_prefix(b"@@ ")
+                && let Some(i) = s.windows(3).position(|s| s == b"@@ ")
+            {
+                out.push(b' ');
+                out.extend_from_slice(name);
+                out.push(b':');
+                out.extend_from_slice(s.get(i + 2..).unwrap_or_default());
+            } else {
+                out.push(b'\n');
+            }
+            for line in lines {
+                if line.starts_with(b"\\") {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(line);
+            }
+        }
+        out.push(b'\n');
+    }
+    out.pop();
+    Ok(())
+}
 mod parse;
 mod space;
 mod stats;
@@ -68,15 +127,15 @@ fn whitespace(value: &[u8]) -> Result<Whitespace> {
         _ => Err(Error::invalid("invalid whitespace option")),
     }
 }
-fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<&'a OsString>)> {
+fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Options, Vec<&'a OsString>)> {
     let mut opts = Options { strip: 1, ..Default::default() };
-    if let Some(value) = ctx.repo.config.get("core.whitespace") {
+    if let Some(value) = config.get("core.whitespace") {
         opts.rules.style = space::Style::parse(value)?;
     }
-    if let Some(value) = ctx.repo.config.get("apply.whitespace") {
+    if let Some(value) = config.get("apply.whitespace") {
         opts.rules.whitespace = whitespace(value)?;
     }
-    if let Some(value) = ctx.repo.config.get("apply.ignorewhitespace") {
+    if let Some(value) = config.get("apply.ignorewhitespace") {
         opts.rules.ignore_space = match value {
             b"change" => true,
             b"false" | b"no" | b"never" | b"none" => false,
@@ -150,13 +209,13 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
         if opts.target == Target::Worktree {
             opts.target = Target::Both;
         }
-        opts.style = match ctx.repo.config.get("merge.conflictstyle") {
+        opts.style = match config.get("merge.conflictstyle") {
             None | Some(b"merge") => Style::Merge,
             Some(b"diff3") => Style::Diff3,
             Some(b"zdiff3") => Style::ZDiff3,
             _ => return Err(Error::unsupported("merge conflict style")),
         };
-        if ctx.repo.config.get("merge.default").is_some() {
+        if config.get("merge.default").is_some() {
             return Err(Error::unsupported("custom merge driver"));
         }
     } else if opts.favor != Favor::Conflict {
@@ -165,7 +224,7 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
     if opts.reject && opts.target != Target::Worktree {
         return Err(Error::unsupported("reject with index"));
     }
-    if opts.check && !opts.apply && ctx.repo.config.get("apply.whitespace").is_none() && !explicit_space {
+    if opts.check && !opts.apply && config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;
     }
     if opts.directory.starts_with(b"./") {
@@ -181,15 +240,36 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
     Ok((opts, files))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (opts, files) = options(ctx, args)?;
+    let (opts, files) = options(&ctx.repo.config, args)?;
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let (status, report) = process(Some(ctx), &ctx.cwd, opts, files, quote)?;
+    ctx.out.write_all(&report).map_err(crate::output_error)?;
+    Ok(status)
+}
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (opts, files) = options(&ctx.config, args)?;
+    if opts.target != Target::Worktree || opts.three {
+        return Err(Error::invalid("not a git repository"));
+    }
+    let quote = ctx.config.boolean("core.quotepath", true)?;
+    let (status, report) = process(None, &ctx.cwd, opts, files, quote)?;
+    ctx.out.write_all(&report).map_err(crate::output_error)?;
+    Ok(status)
+}
+fn process(
+    ctx: Option<&Context<'_>>,
+    cwd: &Path,
+    mut opts: Options,
+    files: Vec<&OsString>,
+    quote: bool,
+) -> Result<(ExitStatus, Vec<u8>)> {
     let processing = opts.check || opts.apply || !opts.stats.enabled();
     // A fallback cannot replay a pipe. Reject repository-wide settings
     // before touching stdin, including when the patch operand is '-'.
-    if processing {
+    if processing && let Some(ctx) = ctx {
         check_settings(ctx, &opts)?;
     }
     let mut report = Vec::new();
-    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut status = ExitStatus::Success;
     let stdin = OsString::from("-");
     for file in files.iter().copied().chain(files.is_empty().then_some(&stdin)) {
@@ -198,7 +278,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read patch", "stdin", e))?;
             b"<stdin>".as_slice()
         } else {
-            let path = ctx.cwd.join(file);
+            let path = cwd.join(file);
             input = std::fs::read(&path).map_err(|e| Error::io("read patch", path, e))?;
             file.as_bytes()
         };
@@ -206,9 +286,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Ok(patches) => patches,
             Err(error) => {
                 let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
-                ctx.out.write_all(&report).map_err(crate::output_error)?;
                 writeln!(io::stderr().lock(), "error: {message}").map_err(crate::output_error)?;
-                return Ok(ExitStatus::Fatal);
+                return Ok((ExitStatus::Fatal, report));
             }
         };
         if patches.is_empty() {
@@ -219,15 +298,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         report.extend(opts.stats.render(&patches, quote)?);
         if processing {
-            status = match ctx.repo.layout.format {
-                Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
-                Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+            status = if let Some(ctx) = ctx {
+                match ctx.repo.layout.format {
+                    Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
+                    Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+                }
+            } else {
+                if let Some(status) = check_links(cwd, &patches)? {
+                    return Ok((status, report));
+                }
+                let styles = std::iter::repeat_n(opts.rules.style, patches.len());
+                let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated| {
+                    Source::local(cwd, patch, vacated)
+                })?;
+                plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, false).map(|_| ()))?
             };
             break;
         }
     }
-    ctx.out.write_all(&report).map_err(crate::output_error)?;
-    Ok(status)
+    Ok((status, report))
 }
 struct Change {
     name: Vec<u8>,
@@ -256,7 +345,7 @@ impl Plan {
     fn prepare<H: HashKind>(
         &mut self,
         root: &Path,
-        store: &fori_odb::ObjectStore<H>,
+        store: Option<&fori_odb::ObjectStore<H>>,
         p: &parse::Patch<'_>,
         opts: &Options,
         source: Source,
@@ -283,7 +372,9 @@ impl Plan {
             }
             self.missing.push((old.clone(), data.clone(), mode));
         }
-        if let Some(merged) = three::attempt(store, p, &data, opts)? {
+        if let Some(store) = store
+            && let Some(merged) = three::attempt(store, p, &data, opts)?
+        {
             self.errors = self.errors.saturating_add(merged.errors);
             if p.old != p.new
                 && !p.copy
@@ -509,40 +600,67 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let styles = preflight(ctx, &options, patches, &index, &store)?;
-    if options.target != Target::Cached {
-        // A newly renamed symlink is not yet visible in the worktree. A
-        // check of the destination alone cannot detect this obstruction.
-        let mut links = HashSet::new();
-        for patch in patches {
-            for name in patch.old.iter().chain(patch.new.iter()) {
-                if name.iter().enumerate().any(|(i, &b)| b == b'/' && links.contains(name.split_at(i).0)) {
-                    let name = String::from_utf8_lossy(name);
-                    if patch.old.is_some() {
-                        writeln!(io::stderr().lock(), "error: {name}: No such file or directory")
-                            .map_err(crate::output_error)?;
-                    } else {
-                        writeln!(io::stderr().lock(), "error: affected file '{name}' is beyond a symbolic link")
-                            .map_err(crate::output_error)?;
-                        return Ok(ExitStatus::Fatal);
-                    }
-                    return Ok(ExitStatus::Failure);
+    let target = options.target;
+    if target != Target::Cached
+        && let Some(status) = check_links(root, patches)?
+    {
+        return Ok(status);
+    }
+    let plan = prepare(root, Some(&store), &mut options, patches, styles, |patch, vacated| {
+        Source::load(ctx, &index, &store, patch, target, vacated)
+    })?;
+    // Lock failure takes precedence over a dirty preimage, but no lock
+    // may be created until every unsupported case has been ruled out.
+    let locked = if target != Target::Worktree && (!options.check || options.apply) {
+        Some(crate::working::LockedIndex::after_preflight(ctx, index)?)
+    } else {
+        None
+    };
+    plan.finish(root, &options, |changes| index::publish(ctx, locked, &store, &options, changes))
+}
+fn check_links(root: &Path, patches: &[parse::Patch<'_>]) -> Result<Option<ExitStatus>> {
+    // A newly renamed symlink is not yet visible in the worktree. A
+    // check of the destination alone cannot detect this obstruction.
+    let mut links = HashSet::new();
+    for patch in patches {
+        for name in patch.old.iter().chain(patch.new.iter()) {
+            if name.iter().enumerate().any(|(i, &b)| b == b'/' && links.contains(name.split_at(i).0)) {
+                let name = String::from_utf8_lossy(name);
+                if patch.old.is_some() {
+                    writeln!(io::stderr().lock(), "error: {name}: No such file or directory")
+                        .map_err(crate::output_error)?;
+                } else {
+                    writeln!(io::stderr().lock(), "error: affected file '{name}' is beyond a symbolic link")
+                        .map_err(crate::output_error)?;
+                    return Ok(Some(ExitStatus::Fatal));
                 }
-            }
-            if (patch.rename || patch.copy)
-                && let (Some(old), Some(new)) = (&patch.old, &patch.new)
-                && files::symlink(root, old)?
-            {
-                links.insert(new.as_slice());
+                return Ok(Some(ExitStatus::Failure));
             }
         }
+        if (patch.rename || patch.copy)
+            && let (Some(old), Some(new)) = (&patch.old, &patch.new)
+            && files::symlink(root, old)?
+        {
+            links.insert(new.as_slice());
+        }
     }
+    Ok(None)
+}
+fn prepare<H: HashKind>(
+    root: &Path,
+    store: Option<&fori_odb::ObjectStore<H>>,
+    options: &mut Options,
+    patches: &[parse::Patch<'_>],
+    styles: impl IntoIterator<Item = space::Style>,
+    mut load: impl FnMut(&parse::Patch<'_>, bool) -> Result<Option<Source>>,
+) -> Result<Plan> {
     let mut plan = Plan::default();
     // Separate diffs in a concatenated patch see earlier results. Keep a
     // single physical preimage and only publish the final image per path.
     let mut staged = HashMap::<Vec<u8>, usize>::new();
     for (patch, style) in patches.iter().zip(styles) {
         options.rules.style = style;
-        let opts = &options;
+        let opts = &*options;
         let prior = patch.old.as_ref().and_then(|name| staged.get(name)).copied();
         let target = patch.new.as_ref().and_then(|name| staged.get(name)).copied();
         if (prior.is_some() || target.is_some()) && (opts.three || opts.reject || patch.copy) {
@@ -556,7 +674,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
             let earlier = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
             earlier.result.take().map(|(bytes, mode)| Source { identity: earlier.expected, mode: Some(mode), bytes })
         } else {
-            Source::load(ctx, &index, &store, patch, opts.target, target.is_some())?
+            load(patch, target.is_some())?
         };
         let Some(source) = source else {
             plan.reject(patch.name()?, opts);
@@ -564,7 +682,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         };
         let start = plan.changes.len();
         let checkouts = plan.missing.len();
-        plan.prepare(root, &store, patch, opts, source)?;
+        plan.prepare(root, store, patch, opts, source)?;
         if prior.is_some() {
             plan.missing.truncate(checkouts);
         }
@@ -582,13 +700,5 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         }
     }
     plan.preflight()?;
-    let opts = &options;
-    // Lock failure takes precedence over a dirty preimage, but no lock
-    // may be created until every unsupported case has been ruled out.
-    let locked = if opts.target != Target::Worktree && (!opts.check || opts.apply) {
-        Some(crate::working::LockedIndex::after_preflight(ctx, index)?)
-    } else {
-        None
-    };
-    plan.finish(root, opts, |changes| index::publish(ctx, locked, &store, opts, changes))
+    Ok(plan)
 }

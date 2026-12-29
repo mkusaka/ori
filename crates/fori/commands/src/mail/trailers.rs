@@ -75,7 +75,7 @@ struct Options<'a> {
     add: Vec<(&'a [u8], Policy)>,
 }
 
-pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
     let mut o = Options {
         trim: false,
         only: false,
@@ -110,6 +110,25 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             }
         }
     }
+    Ok((o, default))
+}
+
+/// Check for unsupported policies (notably external commands) without reading
+/// the commit message, which may not exist until after the pre-commit hook.
+pub(crate) fn check_commit(config: &Config) -> Result<()> {
+    configured(config).map(|_| ())
+}
+
+/// Apply commit's --trailer arguments in memory using the same config snapshot.
+pub(crate) fn commit(config: &Config, args: &[Vec<u8>], message: &mut Vec<u8>) -> Result<()> {
+    let (mut opts, default) = configured(config)?;
+    opts.no_divider = true;
+    opts.add.extend(args.iter().map(|arg| (arg.as_slice(), default)));
+    process(&opts, std::mem::take(message), message)
+}
+
+pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+    let (mut o, default) = configured(config)?;
     let mut policy = default;
     let mut only_input = false;
     let mut files = Vec::new();

@@ -201,7 +201,23 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut messages = Vec::new();
     let mut sections = Vec::new();
     for &short in &opts.names {
-        let full = if short.starts_with(b"@{-") {
+        // Expand only a local tracking name. Resolving the revision here would
+        // follow a symbolic branch and could delete its referent instead.
+        let upstream = short.iter().rposition(|&b| b == b'@').and_then(|at| {
+            let (branch, selector) = short.split_at_checked(at)?;
+            (selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}")).then_some(branch)
+        });
+        let full = if let Some(branch) = upstream
+            && let Some(branch) = match branch {
+                b"" | b"HEAD" => head.name.strip_prefix(b"refs/heads/"),
+                other => Some(other),
+            }
+            && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+                .into_iter()
+                .find(|r| r.branch == branch && r.target.starts_with(b"refs/heads/"))
+        {
+            record.target
+        } else if short.starts_with(b"@{-") {
             branch_name(ctx, short)?
         } else {
             [b"refs/heads/".as_slice(), short].concat()

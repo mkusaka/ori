@@ -24,15 +24,18 @@ mod commit_graph;
 mod commit_tree;
 mod config;
 mod count_objects;
+mod credential;
 mod describe;
 mod diff;
 mod diff_tree;
 mod effects;
 mod fetch;
 mod fetch_pack;
+mod fmt_merge_msg;
 mod for_each_ref;
 mod for_each_repo;
 mod format_patch;
+mod format_rev;
 mod fsck;
 mod gc;
 mod get_tar_commit_id;
@@ -71,12 +74,14 @@ mod prune;
 mod prune_packed;
 mod pull;
 mod push;
+mod range_diff;
 mod ranges;
 mod read_tree;
 mod reflog;
 mod refs;
 mod remote;
 mod repack;
+mod replace;
 mod rerere;
 mod reset;
 mod restore;
@@ -104,6 +109,7 @@ mod unpack_objects;
 mod update_index;
 mod update_ref;
 mod update_server_info;
+mod url_parse;
 mod var;
 mod verify_pack;
 mod verify_signature;
@@ -245,6 +251,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"check-ref-format", refs::check, RepositoryIfThere(refs::standalone)),
     (b"var", var::run, RepositoryIfThere(var::standalone)),
     (b"rev-parse", rev_parse::run),
+    (b"range-diff", range_diff::run),
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
     (b"merge-file", merge_file::run, RepositoryIfThere(merge_file::standalone)),
@@ -257,8 +264,11 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"revert", sequence::revert),
     (b"rebase", sequence::rebase::run),
     (b"rerere", rerere::run),
+    (b"fmt-merge-msg", fmt_merge_msg::run),
     (b"for-each-ref", for_each_ref::run),
     (b"for-each-repo", for_each_repo::run, RepositoryIfThere(for_each_repo::standalone)),
+    (b"credential", credential::run, RepositoryIfThere(credential::standalone)),
+    (b"credential-store", credential::store::run, RepositoryIfThere(credential::store::standalone)),
     (b"gc", gc::run),
     (b"get-tar-commit-id", get_tar_commit_id::run, RepositoryIfThere(get_tar_commit_id::standalone)),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
@@ -282,9 +292,10 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"sparse-checkout", sparse_checkout::run),
     (b"stage", add::run),
     (b"am", am::run),
-    (b"apply", apply::run),
+    (b"apply", apply::run, RepositoryIfThere(apply::standalone)),
     (b"archive", archive::run, RepositoryIfThere(archive::standalone)),
     (b"format-patch", format_patch::run),
+    (b"format-rev", format_rev::run),
     (b"read-tree", read_tree::run),
     (b"reset", reset::run),
     (b"restore", restore::run),
@@ -313,6 +324,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"commit", commit::run),
     (b"commit-graph", commit_graph::run),
     (b"update-server-info", update_server_info::run),
+    (b"url-parse", url_parse::run, Nothing),
     (b"hook", hook::run),
     (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
@@ -341,6 +353,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"prune", prune::run),
     (b"prune-packed", prune_packed::run),
     (b"repack", repack::run),
+    (b"replace", replace::run),
     (b"ls-files", ls_files::run),
     (b"ls-tree", ls_tree::run),
     (b"log", log::run),
@@ -365,7 +378,17 @@ pub fn run(args: &[OsString]) -> ExitStatus {
             if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::BrokenPipe) {
                 fori_core::broken_pipe()
             }
-            if let Reason::Locked(path) = e.reason() {
+            if let Reason::Io { action: "create temporary object directory", path, source } = e.reason() {
+                let cwd = std::env::current_dir().ok();
+                let path = cwd.as_ref().and_then(|dir| path.strip_prefix(dir).ok()).unwrap_or(path);
+                let message = source.to_string();
+                let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "error: unable to create temporary object directory in {}: {reason}\nfatal: failed to start object transaction",
+                    path.display()
+                );
+            } else if let Reason::Locked(path) = e.reason() {
                 // Git lockfile.c:unable_to_lock_message.
                 let _ = writeln!(
                     io::stderr().lock(),

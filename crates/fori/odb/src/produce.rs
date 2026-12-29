@@ -1,4 +1,6 @@
 mod matches;
+mod open;
+pub use open::OpenPack;
 pub(crate) mod output;
 mod reuse;
 mod runs;
@@ -115,13 +117,13 @@ struct Location {
     depth: usize,
 }
 struct Base<H: HashKind> {
+    kind: ObjectKind,
     id: Id<H>,
     location: Location,
     data: Vec<u8>,
     seeds: Seeds,
 }
 struct Window<H: HashKind> {
-    kind: Option<ObjectKind>,
     bases: VecDeque<Base<H>>,
     written: HashMap<Id<H>, Location>,
     bytes: usize,
@@ -133,7 +135,6 @@ struct Window<H: HashKind> {
 impl<H: HashKind> Window<H> {
     fn new(opts: &PackOptions) -> Self {
         Self {
-            kind: None,
             bases: VecDeque::new(),
             written: HashMap::new(),
             bytes: 0,
@@ -150,11 +151,6 @@ impl<H: HashKind> Window<H> {
         options: &PackOptions,
         out: &mut Output<H, impl Write>,
     ) -> Result<()> {
-        if self.kind != Some(req.kind) {
-            self.kind = Some(req.kind);
-            self.bases.clear();
-            self.bytes = 0;
-        }
         let Prepared { data, reuse, mut whole, mut copied } = ready;
         let mut location = Location { pos: None, depth: 0 };
         if !req.external {
@@ -189,7 +185,8 @@ impl<H: HashKind> Window<H> {
                 // the winning stream, not every match in the window.
                 for other in self.bases.iter_mut().rev() {
                     let loc = other.location;
-                    if loc.depth >= options.depth
+                    if other.kind != req.kind
+                        || loc.depth >= options.depth
                         || other.data.len() > data.len().saturating_mul(4)
                         || data.len() > other.data.len().saturating_mul(4)
                     {
@@ -220,10 +217,12 @@ impl<H: HashKind> Window<H> {
             out.entry(req.kind, base, size, &whole, options)?;
             out.stats.record(base.is_some(), copied);
         }
-        self.written.insert(req.id, location);
+        if options.reuse_deltas {
+            self.written.insert(req.id, location);
+        }
         if (50..=32 << 20).contains(&data.len()) && options.window > 0 && location.depth < options.depth {
             self.bytes += data.len();
-            self.bases.push_back(Base { id: req.id, location, data, seeds: Seeds::default() });
+            self.bases.push_back(Base { kind: req.kind, id: req.id, location, data, seeds: Seeds::default() });
             while self.bases.len() > options.window || self.bytes > 64 << 20 {
                 let old = self.bases.pop_front().ok_or_else(invalid)?;
                 self.bytes -= old.data.len();

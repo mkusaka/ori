@@ -15,7 +15,7 @@ pub(crate) enum Ignore {
     All,
 }
 impl Ignore {
-    pub(super) fn parse(s: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(s: &[u8]) -> Result<Self> {
         match s {
             b"none" => Ok(Self::None),
             b"untracked" => Ok(Self::Untracked),
@@ -37,7 +37,17 @@ pub(super) fn policy<H: HashKind>(
     }
     let mut modules = Config::default();
     let mut data = Vec::new();
-    if fori_work::Cleaner::new(&ctx.repo, index)?.read_raw(b".gitmodules", &mut data)? {
+    // An unmerged .gitmodules can contain conflict markers, not config.
+    let mut unmerged = false;
+    for slot in index.conflicts() {
+        match index.path(slot)?.cmp(b".gitmodules") {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Equal => unmerged = true,
+            std::cmp::Ordering::Greater => (),
+        }
+        break;
+    }
+    if !unmerged && fori_work::Cleaner::new(&ctx.repo, index)?.read_raw(b".gitmodules", &mut data)? {
         modules.parse(Source { scope: Scope::Local, file: Some(ctx.root()?.join(".gitmodules")) }, &data)?;
     }
     let config = &ctx.repo.config;
@@ -90,7 +100,7 @@ pub(super) fn summaries<H: HashKind>(
             if !cwd.join(".git").exists() {
                 continue;
             }
-            let child = Repository::discover(&cwd, &ctx.overrides)?;
+            let child = Repository::discover_child(&cwd, &ctx.overrides)?;
             if child.layout.worktree.as_ref() != Some(&cwd) || child.layout.format != ctx.repo.layout.format {
                 return Err(Error::unsupported("submodule summary layout"));
             }

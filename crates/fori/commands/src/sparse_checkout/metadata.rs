@@ -64,7 +64,7 @@ pub(super) struct Update {
 }
 
 impl Update {
-    pub(super) fn configure(ctx: &Context<'_>, enabled: bool, cone: bool, full: bool) -> Result<Self> {
+    pub(super) fn configure(ctx: &Context<'_>, enabled: bool, cone: bool, sparse: Option<bool>) -> Result<Self> {
         let layout = &ctx.repo.layout;
         let mut config = Vec::new();
         if !ctx.repo.config.boolean("extensions.worktreeconfig", false)? {
@@ -78,8 +78,8 @@ impl Update {
         }
         let mut pairs =
             vec![(b"core.sparseCheckout".as_slice(), enabled), (b"core.sparseCheckoutCone", enabled && cone)];
-        if full || !enabled {
-            pairs.push((b"index.sparse", false));
+        if sparse.is_some() || !enabled {
+            pairs.push((b"index.sparse", enabled && sparse.unwrap_or(false)));
         }
         config.push(File::config(layout.git_dir.join("config.worktree"), &pairs)?);
         Ok(Self { config, patterns: None, disable: !enabled })

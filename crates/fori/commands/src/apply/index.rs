@@ -22,6 +22,19 @@ pub(super) struct Source {
     pub bytes: Vec<u8>,
 }
 impl Source {
+    pub(super) fn local(root: &Path, patch: &Patch<'_>, vacated: bool) -> Result<Option<Self>> {
+        if !vacated
+            && patch.old != patch.new
+            && let Some(new) = &patch.new
+            && files::stat(root, new)?.is_some()
+        {
+            return Ok(None);
+        }
+        let empty = Self { identity: None, mode: None, bytes: Vec::new() };
+        let Some(old) = &patch.old else { return Ok(Some(empty)) };
+        let Some(id) = files::stat(root, old)? else { return Ok(patch.may_create.then_some(empty)) };
+        Ok(Some(Self { identity: Some(id), mode: Some(id.mode()), bytes: files::read(root, old, id)? }))
+    }
     pub(super) fn load<H: HashKind>(
         ctx: &Context<'_>,
         index: &Snapshot<H>,
@@ -31,53 +44,51 @@ impl Source {
         vacated: bool,
     ) -> Result<Option<Self>> {
         let root = ctx.root()?;
+        if target == Target::Worktree {
+            return Self::local(root, patch, vacated);
+        }
         let mut cursor = index.index.cursor();
         if !vacated
             && patch.old != patch.new
             && let Some(new) = &patch.new
-            && (target != Target::Cached && files::stat(root, new)?.is_some()
-                || target != Target::Worktree && cursor.get(new, 0)?.is_some())
+            && (target != Target::Cached && files::stat(root, new)?.is_some() || cursor.get(new, 0)?.is_some())
         {
             return Ok(None);
         }
         let mut source = Self { identity: None, mode: None, bytes: Vec::new() };
         let Some(name) = &patch.old else { return Ok(Some(source)) };
-        if target != Target::Cached {
-            if let Some(id) = files::stat(root, name)? {
-                source.bytes = files::read(root, name, id)?;
-                source.identity = Some(id);
-                source.mode = Some(id.mode());
-            } else if target == Target::Worktree {
-                return Ok(patch.may_create.then_some(source));
+        if target != Target::Cached
+            && let Some(id) = files::stat(root, name)?
+        {
+            source.bytes = files::read(root, name, id)?;
+            source.identity = Some(id);
+            source.mode = Some(id.mode());
+        }
+        let Some(entry) = cursor.get(name, 0)? else {
+            return Ok((patch.may_create && source.identity.is_none()).then_some(source));
+        };
+        if entry.flags.skip_worktree || entry.flags.intent_to_add || !matches!(entry.mode, 0o100644 | 0o100755) {
+            return Err(Error::unsupported("nonregular patch index entry"));
+        }
+        if source.identity.is_none() {
+            if store.read(&entry.id, &mut source.bytes)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected patch blob"));
+            }
+        } else {
+            let policy = working::policy(ctx)?;
+            let Some(id) = source.identity else { return Ok(None) };
+            if !entry.stat.matches(&id.stat, policy)
+                || policy.file_mode && source.mode != Some(entry.mode)
+                || hash_object::<H>(ObjectKind::Blob, &source.bytes)? != entry.id
+            {
+                return Ok(None);
             }
         }
-        if target != Target::Worktree {
-            let Some(entry) = cursor.get(name, 0)? else {
-                return Ok((patch.may_create && source.identity.is_none()).then_some(source));
-            };
-            if entry.flags.skip_worktree || entry.flags.intent_to_add || !matches!(entry.mode, 0o100644 | 0o100755) {
-                return Err(Error::unsupported("nonregular patch index entry"));
-            }
-            if source.identity.is_none() {
-                if store.read(&entry.id, &mut source.bytes)? != ObjectKind::Blob {
-                    return Err(Error::corrupt("expected patch blob"));
-                }
-            } else {
-                let policy = working::policy(ctx)?;
-                let Some(id) = source.identity else { return Ok(None) };
-                if !entry.stat.matches(&id.stat, policy)
-                    || policy.file_mode && source.mode != Some(entry.mode)
-                    || hash_object::<H>(ObjectKind::Blob, &source.bytes)? != entry.id
-                {
-                    return Ok(None);
-                }
-            }
-            source.mode = Some(entry.mode);
-        }
+        source.mode = Some(entry.mode);
         Ok(Some(source))
     }
 }
-fn worktree(root: &Path, changes: &[Change], refresh: bool) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
+pub(super) fn worktree(root: &Path, changes: &[Change], refresh: bool) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
     let mut written = Vec::new();
     for change in changes {
         let stat = files::write(

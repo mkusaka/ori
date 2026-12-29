@@ -1,3 +1,4 @@
+mod open;
 mod runs;
 use super::{Repo, Test};
 use fori_core::{HashKind, Id, ObjectKind, Sha1, Sha256, hash_object};

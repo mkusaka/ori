@@ -41,7 +41,7 @@ pub(super) struct Stamp {
     changed: (i64, i64),
 }
 impl Stamp {
-    fn from_metadata(m: &fs::Metadata) -> Self {
+    pub(super) fn from_metadata(m: &fs::Metadata) -> Self {
         Self {
             device: m.dev(),
             inode: m.ino(),

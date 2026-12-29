@@ -7,6 +7,8 @@ pub(crate) mod receive;
 pub(crate) mod refspec;
 pub(crate) mod send;
 pub(crate) mod shallow;
+pub(crate) mod source;
+use source::Peer;
 pub(crate) mod updates;
 
 use fori_core::{Error, Result};
@@ -17,6 +19,30 @@ use fori_net::{
 };
 use fori_repo::Config;
 use std::{env, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
+
+/// Git transport.c:transport_anonymize_url. Keep userinfo in the
+/// configured URL, but not in reflog messages, FETCH_HEAD or reports.
+pub(crate) fn anonymize(url: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    let Some(colon) = url.iter().position(|&b| b == b':') else { return Cow::Borrowed(url) };
+    let Some((scheme, tail)) = url.split_at_checked(colon) else { return Cow::Borrowed(url) };
+    if scheme.contains(&b'/') {
+        return Cow::Borrowed(url);
+    }
+    if let Some(authority) = tail.strip_prefix(b"://") {
+        let host = authority.split(|&b| b == b'/').next().unwrap_or_default();
+        if let Some(i) = host.iter().rposition(|&b| b == b'@')
+            && let Some(rest) = authority.get(i + 1..)
+        {
+            return Cow::Owned([scheme, b"://", rest].concat());
+        }
+    } else if let Some(i) = scheme.iter().rposition(|&b| b == b'@')
+        && let Some(rest) = url.get(i + 1..)
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(url)
+}
 
 pub(crate) fn transport_error(e: io::Error) -> Error {
     match e.kind() {
@@ -66,11 +92,11 @@ pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negot
     endpoint.open_push(cwd, &ssh).map_err(transport_error)
 }
 
-pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
     open_upload(config, cwd, url, None, None)
 }
 
-pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Negotiated> {
+pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
     let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
     open_upload(config, cwd, &remote.url, upload, None)
 }
@@ -81,20 +107,13 @@ pub(crate) fn open_upload(
     url: &[u8],
     upload: Option<&OsStr>,
     family: Option<Family>,
-) -> Result<Negotiated> {
+) -> Result<Peer> {
     let (endpoint, mut ssh) = connection(config, url)?;
     ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
         let source = cwd.join(path);
-        if source.is_file() {
-            use std::io::Read;
-            let mut header = [0u8; 16];
-            if let Ok(mut file) = std::fs::File::open(&source)
-                && file.read_exact(&mut header).is_ok()
-                && matches!(&header, b"# v2 git bundle\n" | b"# v3 git bundle\n")
-            {
-                return Err(Error::unsupported("bundle transport"));
-            }
+        if source::is_bundle(&source) {
+            return crate::bundle::Source::open(&source).map(Peer::Bundle);
         }
     }
     // Git protocol.c:get_protocol_version_config: explicit config wins.
@@ -109,6 +128,7 @@ pub(crate) fn open_upload(
         Some(program) => endpoint.open_upload(cwd, &ssh, version, program),
         None => endpoint.open(cwd, &ssh, version),
     }
+    .map(Peer::Wire)
     .map_err(|error| {
         if upload.is_some() && error.kind() == io::ErrorKind::UnexpectedEof {
             // Git connect.c:die_initial_contact before the first advertisement.

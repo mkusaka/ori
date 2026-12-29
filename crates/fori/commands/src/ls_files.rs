@@ -15,6 +15,7 @@ struct Options {
     modified: bool,
     others: bool,
     exclude: bool,
+    exclude_files: Vec<OsString>,
     stage: bool,
     unmerged: bool,
     tags: bool,
@@ -46,6 +47,12 @@ impl Options {
                 b"--stage" => opts.stage = true,
                 b"--unmerged" => opts.unmerged = true,
                 b"--exclude-standard" => opts.exclude = true,
+                b"--exclude-from" => {
+                    opts.exclude_files.push(args.next().ok_or_else(|| Error::invalid("missing exclude file"))?.clone())
+                }
+                _ if let Some(file) = bytes.strip_prefix(b"--exclude-from=") => {
+                    opts.exclude_files.push(std::ffi::OsStr::from_bytes(file).into())
+                }
                 b"--error-unmatch" => opts.error_unmatch = true,
                 b"--full-name" => opts.full = true,
                 b"--sparse" => opts.sparse = true,
@@ -62,8 +69,18 @@ impl Options {
                     opts.abbrev = Some(Some(revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?))
                 }
                 [b'-', flags @ ..] if !flags.is_empty() => {
-                    for flag in flags {
+                    let mut flags = flags.iter();
+                    while let Some(flag) = flags.next() {
                         match flag {
+                            b'X' => {
+                                let file = if flags.as_slice().is_empty() {
+                                    args.next().ok_or_else(|| Error::invalid("missing exclude file"))?.clone()
+                                } else {
+                                    std::ffi::OsStr::from_bytes(flags.as_slice()).into()
+                                };
+                                opts.exclude_files.push(file);
+                                break;
+                            }
                             b'c' => opts.cached = true,
                             b'd' => opts.deleted = true,
                             b'm' => opts.modified = true,

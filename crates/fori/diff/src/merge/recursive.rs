@@ -47,10 +47,14 @@ impl<H: HashKind, S: Objects<H>> Layer<'_, H, S> {
         if self.depth >= 64 {
             return Err(Error::unsupported("recursive merge base depth exceeds 64"));
         }
+        let mut synthetic = false;
         let (ancestor, label): (_, &[u8]) = match bases {
             [] => {
                 let empty = hash_object(ObjectKind::Tree, b"")?;
-                self.objects.trees.entry(empty).or_default();
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.objects.trees.entry(empty) {
+                    entry.insert(Vec::new());
+                    synthetic = true;
+                }
                 (empty, b"empty tree")
             }
             [base] => (base.tree, &base.label),
@@ -75,7 +79,13 @@ impl<H: HashKind, S: Objects<H>> Layer<'_, H, S> {
         } else {
             [label, b"Temporary merge branch 1", b"Temporary merge branch 2"]
         };
-        trees(self, [ancestor, heads[0], heads[1]], &Options { labels, ..*options })
+        let result = trees(self, [ancestor, heads[0], heads[1]], &Options { labels, ..*options });
+        // An unrelated merge reads a virtual empty base. Only actual
+        // results belong in the publication plan, not that input.
+        if synthetic {
+            self.objects.trees.remove(&ancestor);
+        }
+        result
     }
 }
 impl<H: HashKind, S: Objects<H>> ReadTrees<H> for Layer<'_, H, S> {

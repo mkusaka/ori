@@ -389,6 +389,7 @@ impl<H: HashKind> CheckedIndex<H> {
         ctx: &Context<'_>,
         objects: &fori_odb::ObjectStore<H>,
         mut undo: Updates<H>,
+        has_head: bool,
     ) -> Result<(Id<H>, Held, fori_core::ClosedLock)> {
         if !undo.image.as_ref().is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.base.identity())) {
             return Err(Error::invalid("partial plan for different index"));
@@ -412,7 +413,8 @@ impl<H: HashKind> CheckedIndex<H> {
         let mut lock = Lock::take(&path, fori_core::FileMode::Normal)?;
         write(ctx, &mut lock, &bytes)?;
         let temporary = lock.close()?;
-        ctx.post_index_change(true, false)?;
+        // create_base_index calls unpack_trees only for an existing HEAD.
+        ctx.post_index_change(has_head, false)?;
         Ok((tree, held, temporary))
     }
 
@@ -466,13 +468,15 @@ impl<H: HashKind> CheckedIndex<H> {
         ctx: &Context<'_>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
-        self.publish_paths_with_tree(ctx, None, edit)
+        self.publish_paths_with_tree(ctx, None, None::<fn(&[u8]) -> bool>, edit)
     }
 
     /// Only skip bits and stat data may change when retaining the locked cache-tree.
     pub(crate) fn publish_sparse(
         self,
         ctx: &Context<'_>,
+        rebuilt: Option<crate::sparse_checkout::SparseTree>,
+        outside: Option<impl Fn(&[u8]) -> bool>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
         let mut cursor = self.base.index.cursor();
@@ -489,17 +493,31 @@ impl<H: HashKind> CheckedIndex<H> {
                 return Err(Error::invalid("sparse checkout changed staged content"));
             }
         }
-        let tree = self.base.index.extension(b"TREE").map(<[u8]>::to_vec);
-        self.publish_paths_with_tree(ctx, tree.as_deref(), edit)
+        let tree = match rebuilt {
+            Some(proof) => Some(proof.for_image(&self.base)?),
+            None => self.base.index.extension(b"TREE").map(<[u8]>::to_vec),
+        };
+        self.publish_paths_with_tree(ctx, tree.as_deref(), outside, edit)
     }
 
     fn publish_paths_with_tree(
         mut self,
         ctx: &Context<'_>,
         tree: Option<&[u8]>,
+        outside: Option<impl Fn(&[u8]) -> bool>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
-        self.encode(ctx, tree)?;
+        // Check the final representation before touching paths. The second
+        // encoding differs only in stat fields of materialized files.
+        let encode = |this: &mut Self| -> Result<()> {
+            this.encode(ctx, tree)?;
+            if let Some(predicate) = &outside {
+                let bytes = this.encoded.take().ok_or_else(|| Error::corrupt("missing index encoding"))?;
+                this.encoded = Some(fori_index::Index::<H>::parse(bytes)?.collapse_sparse(predicate)?);
+            }
+            Ok(())
+        };
+        encode(&mut self)?;
         let mut stats = edit()?;
         if !stats.is_empty() {
             stats.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -517,7 +535,7 @@ impl<H: HashKind> CheckedIndex<H> {
             if found != stats.len() {
                 return Err(Error::corrupt("missing path for index stat update"));
             }
-            self.encode(ctx, tree)?;
+            encode(&mut self)?;
         }
         self.publish(ctx)
     }

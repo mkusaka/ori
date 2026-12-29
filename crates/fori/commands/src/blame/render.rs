@@ -139,11 +139,11 @@ fn header<H: HashKind>(out: &mut Vec<u8>, c: &Credit<H>, meta: &Info, first: boo
         if c.boundary {
             out.extend_from_slice(b"boundary\n");
         }
-        if let Some((id, path)) = &c.previous {
-            write!(out, "previous {} ", id.hex().as_str()).map_err(output_error)?;
-            fori_diff::quote_path(out, path, quote);
-            out.push(b'\n');
-        }
+    }
+    if let Some((id, path)) = &c.previous {
+        write!(out, "previous {} ", id.hex().as_str()).map_err(output_error)?;
+        fori_diff::quote_path(out, path, quote);
+        out.push(b'\n');
     }
     out.extend_from_slice(b"filename ");
     fori_diff::quote_path(out, &c.path, quote);
@@ -179,10 +179,20 @@ pub(super) fn render<H: HashKind>(
     let mut raw = Vec::new();
     let mut last = 0;
     for c in &credits {
-        if let std::collections::hash_map::Entry::Vacant(slot) = authors.entry(c.id) {
-            let meta = info(&mut reader, c.id, &mut raw, opts)?;
-            widths.name = widths.name.max(meta.who.len());
-            slot.insert(meta);
+        // A commit can contribute more than one file with -C. Only the
+        // author is then reusable across groups, not filename or previous.
+        use std::collections::hash_map::Entry;
+        match authors.entry(c.id) {
+            Entry::Vacant(slot) => {
+                let meta = info(&mut reader, c.id, &mut raw, opts)?;
+                widths.name = widths.name.max(meta.who.len());
+                slot.insert((meta, Some(c.path.as_ref())));
+            }
+            Entry::Occupied(mut slot) => {
+                if slot.get().1 != Some(c.path.as_ref()) {
+                    slot.get_mut().1 = None;
+                }
+            }
         }
         last = last.max(c.span.final_line.saturating_add(c.span.source.len()));
         widths.path = widths.path.max(c.path.len());
@@ -202,13 +212,13 @@ pub(super) fn render<H: HashKind>(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut lines = data.split_inclusive(|&b| b == b'\n').enumerate().peekable();
-    for c in credits {
-        let meta = authors.get(&c.id).ok_or_else(|| Error::corrupt("missing blame author"))?;
+    for c in &credits {
+        let (meta, single_path) = authors.get(&c.id).ok_or_else(|| Error::corrupt("missing blame author"))?;
         for (offset, source) in c.span.source.clone().enumerate() {
             let dest = c.span.final_line.saturating_add(offset);
             let number = dest.saturating_add(1);
             if opts.mode == Mode::Normal {
-                widths.line(&mut out, &c, meta, opts, number)?;
+                widths.line(&mut out, c, meta, opts, number)?;
             } else {
                 write!(out, "{} {} {number}", c.id.hex().as_str(), source.saturating_add(1)).map_err(output_error)?;
                 if offset == 0 {
@@ -216,8 +226,8 @@ pub(super) fn render<H: HashKind>(
                 }
                 out.push(b'\n');
                 let first = opts.mode == Mode::Line || seen.insert(c.id);
-                if first || opts.mode == Mode::Incremental {
-                    header(&mut out, &c, meta, first, quote)?;
+                if first || opts.mode == Mode::Incremental || (offset == 0 && single_path.is_none()) {
+                    header(&mut out, c, meta, first, quote)?;
                 }
                 if opts.mode == Mode::Incremental {
                     break;

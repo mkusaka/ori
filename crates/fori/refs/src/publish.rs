@@ -739,6 +739,21 @@ fn remove_empty_tree(path: &Path) -> Result<()> {
 }
 
 impl<H: HashKind> Files<H> {
+    // Caller holds both the loose ref and log locks. Never expose a stale
+    // packed stash when removing its last loose value.
+    pub(crate) fn remove_last_stash(&self, reference: &Path, log: &Path) -> Result<()> {
+        let mut packed = self.stage_deletes(&[b"refs/stash".to_vec()], &mut None)?;
+        if let Some(file) = packed.replacement.take() {
+            file.persist(&packed.path)?;
+            crate::published();
+        }
+        unlink(reference)?;
+        crate::published();
+        unlink(log)?;
+        crate::published();
+        Ok(())
+    }
+
     fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
         let path = self.common.join("packed-refs");
         let lock = self.packed_timeout.take(&path)?;

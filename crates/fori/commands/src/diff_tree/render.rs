@@ -93,7 +93,13 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], name: &[u8], h
 }
 
 impl Render {
-    pub(super) fn file<H: HashKind>(&mut self, opts: &Options, file: File<'_, H>, full_raw: bool) -> Result<bool> {
+    pub(super) fn file<H: HashKind>(
+        &mut self,
+        opts: &Options,
+        file: File<'_, H>,
+        full_raw: bool,
+        links: Option<&super::gitlinks::Links<'_>>,
+    ) -> Result<bool> {
         let p = file.pair;
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
@@ -121,16 +127,27 @@ impl Render {
         if !opts.quiet && opts.names != Names::None {
             file.names(opts, &mut self.raw, full_raw)?;
         }
-        if unchanged && opts.bodies() {
+        if unchanged && opts.bodies() && p.dirty == *b".." {
             return Ok(false);
         }
         if !opts.quiet {
             if opts.summary() {
-                self.stats.record(opts, Some(stat), file.from, file.path, file.high)?;
+                // A dirty worktree changes the synthetic patch line, not the
+                // recorded gitlink. Diffstat counts only commit movement.
+                let counts =
+                    if p.old.id == p.new.id && p.dirty != *b".." { Stat::Text { added: 0, deleted: 0 } } else { stat };
+                self.stats.record(opts, Some(counts), file.from, file.path, file.high)?;
             }
             if opts.patch {
                 let start = self.patch.len();
-                self.patch(&file, opts, stat)?;
+                if opts.submodule_log
+                    && (p.old.mode == 0o160000 || p.new.mode == 0o160000)
+                    && let Some(links) = links
+                {
+                    links.patch(file.path, p, &mut self.patch)?;
+                } else {
+                    self.patch(&file, opts, stat)?;
+                }
                 if opts.colour.enabled() {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(self.patch.get(start..).unwrap_or_default());
@@ -172,17 +189,20 @@ impl Render {
             out.push(b'\n');
         }
         if p.old.id == p.new.id {
-            return Ok(());
+            if p.dirty == *b".." {
+                return Ok(());
+            }
+        } else {
+            let [left, right] = if opts.full_index { [usize::MAX; 2] } else { file.widths };
+            out.extend_from_slice(b"index ");
+            oid(out, p.old.id, left);
+            out.extend_from_slice(b"..");
+            oid(out, p.new.id, right);
+            if p.old.mode == p.new.mode {
+                write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
+            }
+            out.push(b'\n');
         }
-        let [left, right] = if opts.full_index { [usize::MAX; 2] } else { file.widths };
-        out.extend_from_slice(b"index ");
-        oid(out, p.old.id, left);
-        out.extend_from_slice(b"..");
-        oid(out, p.new.id, right);
-        if p.old.mode == p.new.mode {
-            write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
-        }
-        out.push(b'\n');
         let a = if p.old.mode == 0 { b"/dev/null".as_slice() } else { &self.a };
         let b = if p.new.mode == 0 { b"/dev/null".as_slice() } else { &self.b };
         if matches!(stat, Stat::Binary { .. }) {

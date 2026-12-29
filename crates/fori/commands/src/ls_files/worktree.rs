@@ -23,8 +23,7 @@ pub(crate) fn gitlink<H: HashKind>(
     if !git.try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
         return Ok(None);
     }
-    let options = fori_repo::DiscoverOptions { git_dir: Some(&git), worktree: Some(&cwd), overrides };
-    let repo = fori_repo::Repository::discover_with(&cwd, &options)?;
+    let repo = fori_repo::Repository::discover_child(&cwd, overrides)?;
     if repo.layout.format != parent.layout.format {
         return Err(Error::unsupported("submodule layout"));
     }
@@ -38,10 +37,22 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
 ) -> Result<Vec<Change>> {
     let opts = output.opts;
     let mut dirty = Vec::new();
+    let mut excludes = fori_repo::Ignore::new(ctx.repo.config.boolean("core.ignorecase", false)?);
+    for file in &opts.exclude_files {
+        let path = ctx.cwd.join(file);
+        let data = std::fs::read(&path).map_err(|e| Error::io("read exclude file", &path, e))?;
+        if opts.exclude && data.split(|&c| c == b'\n').any(|line| line.starts_with(b"!")) {
+            return Err(Error::unsupported("negated exclude file together with standard excludes"));
+        }
+        excludes.push(b"", path, &data);
+    }
     if opts.others {
         let mode = if opts.exclude { Untracked::All } else { Untracked::Unfiltered };
         scan_pages(&ctx.repo, &base.index, Selection::All(mode), |page| {
             for path in page.untracked() {
+                if !opts.exclude_files.is_empty() && excludes.check(path, false).is_some_and(|hit| hit.ignored) {
+                    continue;
+                }
                 output.other(path)?;
             }
             Ok(())

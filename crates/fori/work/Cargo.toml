@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
 fori-core.workspace = true
 fori-diff.workspace = true
 fori-index.workspace = true

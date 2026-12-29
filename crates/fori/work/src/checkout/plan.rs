@@ -6,6 +6,9 @@ use std::cmp::Reverse;
 #[derive(Debug)]
 pub struct Plan<'a, H: HashKind> {
     pub removals: Vec<RepoPath<'a>>,
+    /// Deleted tracked leaves already absent on disk. Prune empty parents
+    /// without unlinking anything which has since appeared at the leaf.
+    pub prune_only: Vec<RepoPath<'a>>,
     pub directories: Vec<RepoPath<'a>>,
     pub files: Vec<(RepoPath<'a>, Item<H>)>,
     pub edits: Vec<(RepoPath<'a>, Change<H>)>,
@@ -35,7 +38,13 @@ pub enum Decision<'a, H: HashKind> {
 /// The input is the union of tree and index paths, in index order. Disk facts
 /// for blocking directories must include untracked contents below the directory.
 pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, mode: Mode) -> Result<Decision<'a, H>> {
-    let mut plan = Plan { removals: Vec::new(), directories: Vec::new(), files: Vec::new(), edits: Vec::new() };
+    let mut plan = Plan {
+        removals: Vec::new(),
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        edits: Vec::new(),
+    };
     let mut refusals = Vec::new();
     let mut previous = None;
     for state in paths {
@@ -58,6 +67,8 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
         }
         if state.disk != Disk::Missing {
             plan.removals.push(path);
+        } else if next.is_none() && state.index.is_some() && path.as_bytes().contains(&b'/') {
+            plan.prune_only.push(path);
         }
         if let Some(item) = next {
             let prior = plan.files.last().map(|(p, _)| p.as_bytes()).unwrap_or_default();

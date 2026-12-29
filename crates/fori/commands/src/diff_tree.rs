@@ -3,6 +3,7 @@
 mod batch;
 mod colour;
 mod combined;
+mod gitlinks;
 pub(crate) mod options;
 pub(crate) mod queue;
 mod render;
@@ -86,6 +87,12 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
             )
         })
         && args.iter().any(|a| matches!(a.as_bytes(), b"--raw" | b"--name-only" | b"--name-status" | b"--quiet"))
+        && !ctx
+            .repo
+            .config
+            .entries()
+            .any(|(_, k, _)| k == b"diff.ignoresubmodules" || k.starts_with(b"submodule.") && k.ends_with(b".ignore"))
+        && !ctx.repo.layout.worktree.as_ref().is_some_and(|root| root.join(".gitmodules").is_file())
     {
         return crate::diff::run(ctx, args);
     }
@@ -105,6 +112,7 @@ struct Output<'a, H: HashKind> {
     opts: &'a Options,
     paths: &'a Pathspec,
     batches: Batches<'a, H>,
+    links: Option<gitlinks::Links<'a>>,
     queue: Queue<H>,
     render: Render,
     out: &'a mut dyn Write,
@@ -116,12 +124,22 @@ impl<H: HashKind> Output<'_, H> {
         if !self.paths.matches(c.path, None)? {
             return Ok(());
         }
+        if (c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000))
+            && let Some(links) = &mut self.links
+            && links.policy(c.path, self.opts)? == crate::status::submodules::Ignore::All
+        {
+            return Ok(());
+        }
         self.selected(c, false)
     }
     fn selected(&mut self, c: Change<'_, H>, unknown: bool) -> Result<()> {
+        self.with_dirty(c, unknown, *b"..")
+    }
+    fn with_dirty(&mut self, c: Change<'_, H>, unknown: bool, dirty: [u8; 2]) -> Result<()> {
         self.queue.add(c, self.opts.reverse);
         if let Some(p) = self.queue.pairs.last_mut() {
             p.unknown = unknown;
+            p.dirty = dirty;
         }
         if self.opts.detection == Detection::Off
             && !self.opts.summary()
@@ -144,7 +162,7 @@ impl<H: HashKind> Output<'_, H> {
                 .and_then(|()| self.out.write_all(&[opts.term()]))
                 .map_err(output_error)?;
         }
-        self.changed |= self.batches.render(&self.queue, opts, &mut self.render)?;
+        self.changed |= self.batches.render(&self.queue, opts, &mut self.render, self.links.as_ref())?;
         if !opts.quiet {
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
@@ -171,6 +189,7 @@ pub(crate) fn status_patch<H: HashKind>(
     ctx: &mut Context<'_>,
     cached: bool,
     mnemonic: bool,
+    baseline: Option<Id<H>>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let args = [OsString::from("--cached")];
@@ -178,7 +197,9 @@ pub(crate) fn status_patch<H: HashKind>(
     if mnemonic {
         opts.prefixes = Some(if cached { (b"c/", b"i/") } else { (b"i/", b"w/") });
     }
-    compare::<H>(ctx, Command::Diff, &opts, &[], &paths, Some(out))?;
+    let hex = baseline.map(|id| id.hex());
+    let rev = hex.as_ref().map(|s| s.as_bytes());
+    compare::<H>(ctx, Command::Diff, &opts, rev.as_slice(), &paths, Some(out))?;
     Ok(())
 }
 
@@ -276,6 +297,7 @@ fn compare<H: HashKind>(
         opts,
         paths,
         batches: Batches::new(&store, minimum, full_raw, high),
+        links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, command)),
         queue: Queue::default(),
         render: Render::default(),
         out: match destination {
@@ -417,6 +439,7 @@ impl LogDiff {
                 opts: &opts,
                 paths: &self.paths,
                 batches: Batches::new(store, minimum, false, self.high),
+                links: None,
                 queue: Queue::default(),
                 render: Render::default(),
                 out,
@@ -453,6 +476,7 @@ impl LogDiff {
             opts: &self.opts,
             paths: &self.paths,
             batches: Batches::new(store, minimum, false, self.high),
+            links: None,
             queue: Queue::default(),
             render: Render::default(),
             out,

@@ -125,9 +125,17 @@ def inflated(cmd, data, reset, root, side):
             )
         env["LD_PRELOAD" if bench.LINUX else "DYLD_INSERT_LIBRARIES"] = str(library)
     invoke(cmd, data, reset, **env).check_returncode()
-    # No event means either no inflation or no instrumented reader. It is not
-    # evidence of zero work (in particular for an ordinary release of fori).
     if not log.exists():
+        # Worktree grep can read only plain files. Prove the same binary and
+        # environment observe inflation when reading the fixture's HEAD blob
+        # before reporting zero. Never add control bytes to the measurement.
+        if list(cmd[1:]) == ["grep", "-F", "needle"]:
+            control = [*cmd, "HEAD", "--", "bench-history"]
+            result = invoke(control, data, reset, **env)
+            if result.returncode == 0 and log.exists():
+                observed = sum(map(int, log.read_text().splitlines()))
+                if observed > 0:
+                    return dict(bytes_inflated=0, control_bytes_inflated=observed)
         return {}
     return dict(bytes_inflated=sum(map(int, log.read_text().splitlines())))
 

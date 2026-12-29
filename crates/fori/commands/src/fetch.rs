@@ -9,7 +9,7 @@ use crate::{
         updates::{self, Action, FollowHead, Update},
     },
 };
-use fori_core::{Error, FileMode, Format, HashKind, Id, Result, Sha1, Sha256, TempFile};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{
     ffi::OsString,
@@ -346,7 +346,7 @@ struct Request<'a> {
 fn fetch<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_>,
-    peer: fori_net::session::Negotiated,
+    peer: transfer::source::Peer,
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
     let Request { action, opts, remote, specs, configured } = request;
@@ -361,7 +361,7 @@ fn fetch<H: HashKind>(
     if matches!(opts.depth, Some(fori_net::protocol::Depth::Unshallow)) && !shallow {
         return Err(Error::invalid("--unshallow on a complete repository"));
     }
-    if !session.shallow.is_empty() && !opts.update_shallow {
+    if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
@@ -380,6 +380,7 @@ fn fetch<H: HashKind>(
         }
     };
     let mut options = receive::options::<H>(ctx, opts.keep)?;
+    options.explicit_keep(opts.keep);
     if opts.update_shallow {
         options.update_shallow();
     }
@@ -431,7 +432,27 @@ fn fetch<H: HashKind>(
         deletions.clear();
     }
     let wants = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new);
-    let installed = receive::fetch(&options, session, opts.depth, &*refs, &store, wants)?;
+    let bundle = matches!(session, transfer::source::Download::Bundle(_));
+    let installed = match receive::try_fetch(&options, session, opts.depth, &*refs, &store, wants) {
+        Ok(receive::Receipt::Success(pack)) => pack,
+        Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+        failure => {
+            if let Err(error) = failure {
+                eprintln!("error: {error}");
+            }
+            // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
+            // when unbundle failed before it could enqueue the first update.
+            if write_head && !opts.append {
+                fetch_head::<H>(ctx, &[], &remote.url, false)?;
+            }
+            if opts.atomic {
+                ctx.hook(effects::hooks::Hook::Reference(fori_refs::Phase::Aborted, b""))?;
+            } else {
+                effects::refs::publish(ctx, &*refs, &[], false)?;
+            }
+            return Ok(ExitStatus::Failure);
+        }
+    };
     let backfill;
     let mut tag_pack = None;
     if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
@@ -494,7 +515,8 @@ fn fetch<H: HashKind>(
             rejected = true;
         }
         if write_head && opts.atomic {
-            fetch_head(ctx, &rows, &remote.url, opts.append)?;
+            // The atomic transaction already cleared FETCH_HEAD before prepare.
+            fetch_head(ctx, &rows, &remote.url, true)?;
         }
     }
     if !(opts.atomic && rejected)
@@ -539,11 +561,14 @@ fn display_url(mut url: &[u8]) -> &[u8] {
 }
 
 fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>], url: &[u8]) {
+    if opts.quiet {
+        return;
+    }
     let mut displayed = false;
     // Git builtin/fetch.c:refcol_width excludes long lines and updates
     // without a destination from the width estimate.
     let mut width = 10;
-    if !opts.porcelain && !opts.quiet {
+    if !opts.porcelain {
         let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(80);
         for row in rows {
             if let Some(dst) = row.dest
@@ -565,10 +590,10 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
         let flag = row.action.flag();
         if opts.porcelain {
             porcelain(out, flag, row.old.unwrap_or_else(Id::null), row.new, dst);
-        } else if !opts.quiet {
+        } else {
             let mut err = io::stderr().lock();
             if !displayed {
-                let _ = writeln!(err, "From {}", String::from_utf8_lossy(display_url(url)));
+                let _ = writeln!(err, "From {}", String::from_utf8_lossy(display_url(&transfer::anonymize(url))));
                 displayed = true;
             }
             let (kind, source) = if let Some(short) = row.source.strip_prefix(b"refs/heads/") {
@@ -601,25 +626,28 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
 }
 
 fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], url: &[u8], append: bool) -> Result<()> {
-    let dir = &ctx.repo.layout.git_dir;
-    let path = dir.join("FETCH_HEAD");
-    let mut file = TempFile::new(dir, FileMode::Normal)?;
-    if append {
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => return Err(Error::invalid("FETCH_HEAD is not a regular file")),
-            Ok(_) => {
-                let mut previous = std::fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
-                io::copy(&mut previous, &mut file).map_err(|e| Error::io("copy", &path, e))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(Error::io("inspect", &path, e)),
-        }
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
+    // Git builtin/fetch.c:open_fetch_head. Replacing the inode loses
+    // concurrent appends, including writes through an already open fd.
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(&path)
+        .map_err(|e| Error::io("open", &path, e))?;
+    let meta = file.metadata().map_err(|e| Error::io("stat", &path, e))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::invalid("FETCH_HEAD is not a private regular file"));
     }
-    let url = display_url(url);
+    if !append {
+        file.set_len(0).map_err(|e| Error::io("truncate", &path, e))?;
+    }
+    let anonymous = transfer::anonymize(url);
+    let url = display_url(&anonymous);
     let mut data = Vec::new();
-    let mut output = io::BufWriter::new(file.file_mut());
     for row in rows.iter().filter(|r| r.entry != Entry::Tracking) {
-        data.clear();
         data.extend_from_slice(row.new.hex().as_bytes());
         data.extend_from_slice(if row.entry == Entry::Merge { b"\t\t" } else { b"\tnot-for-merge\t" });
         if row.source != b"HEAD" {
@@ -643,9 +671,7 @@ fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], url: &[u8]
             }
         }
         data.push(b'\n');
-        output.write_all(&data).map_err(|e| Error::io("write", &path, e))?;
     }
-    output.flush().map_err(|e| Error::io("flush", &path, e))?;
-    drop(output);
-    file.persist(&path)
+    // Submit all records together so two fetches cannot interleave rows.
+    file.write_all(&data).map_err(|e| Error::io("write", &path, e))
 }

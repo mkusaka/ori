@@ -13,7 +13,7 @@ struct Member {
 fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -> Result<()> {
     let start = tables.len();
     let path = dir.join("tables.list");
-    'reload: for _ in 0..4 {
+    super::reload(|| {
         tables.truncate(start);
         let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
         for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
@@ -25,15 +25,14 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
             let fd = match fs::File::open(&file) {
                 Ok(fd) => fd,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) => {
-                    continue 'reload;
+                    return Ok(None);
                 }
                 Err(e) => return Err(Error::io("open reftable", file, e)),
             };
             tables.push(Member { table: Table::open::<H>(file, fd)?, local });
         }
-        return Ok(());
-    }
-    Err(Error::invalid("reftable stack changed repeatedly"))
+        Ok(Some(()))
+    })
 }
 
 impl<H: HashKind> Reftable<H> {

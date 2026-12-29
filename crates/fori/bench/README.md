@@ -77,6 +77,9 @@ second fori built with `-p fori -p fori-odb --features fori-odb/inflate-count`.
 This build appends decoder output sizes to `FORI_INFLATE_LOG` in the separate
 pass. The ordinary binary supplied with `--b` is used for all other metrics.
 A dash means no counter event was recorded; it does not mean zero.
+For worktree grep, zero is reported only after a separate positive control:
+the same instrumented executable must inflate data for `grep -F needle HEAD
+-- bench-history`. Its `control_bytes_inflated` are not part of the count.
 
 For a separate scripted SSH tail-latency check, run `python3 fetch_tail.py
 --a "$FORI_GIT" --b "$FORI" --size middle --mib 32 --rate 10485760`.

@@ -36,7 +36,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(missing());
     };
     let dir = foreach::populated(&ctx.repo, root, path, module.name)?.ok_or_else(missing)?;
-    let child = Repository::discover(&dir, &ctx.overrides)?;
+    let child = Repository::discover_child(&dir, &ctx.overrides)?;
     if child.layout.worktree.as_deref() != Some(&dir) {
         return Err(missing());
     }

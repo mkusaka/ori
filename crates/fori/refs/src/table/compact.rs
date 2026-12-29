@@ -19,6 +19,15 @@ fn segment(sizes: &[u64], factor: u8) -> Option<Range<usize>> {
 }
 
 impl<H: HashKind> Reftable<H> {
+    /// Inspect the current stack without taking or publishing a lock. A
+    /// writer repeats this decision under the tables.list lock.
+    pub fn optimize_required(&self) -> Result<bool> {
+        let path = self.dir.join("tables.list");
+        let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+        let names: Vec<_> = list.lines().collect();
+        Ok(compaction_range::<H>(&self.dir, &names, true, self.settings.factor)?.is_some())
+    }
+
     /// `pack-refs` operates on the current worktree stack only.
     pub fn optimize(&self, geometric: bool) -> Result<()> {
         compact::<H>(&self.dir, geometric, self.settings)
@@ -37,17 +46,18 @@ pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
     compact::<H>(dir, true, settings)
 }
 
-fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
-    let path = dir.join("tables.list");
-    let lock = settings.timeout.take(&path)?;
-    let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+fn compaction_range<H: HashKind>(
+    dir: &Path,
+    names: &[&str],
+    geometric: bool,
+    factor: u8,
+) -> Result<Option<Range<usize>>> {
     let invalid = || Error::corrupt("invalid reftable stack");
-    let names: Vec<_> = list.lines().collect();
     if names.len() < 2 {
-        return Ok(());
+        return Ok(None);
     }
     let mut sizes = Vec::new();
-    for name in &names {
+    for name in names {
         if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
             return Err(invalid());
         }
@@ -62,13 +72,17 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Resu
         let footer = header + 44;
         sizes.push(meta.len().checked_sub(footer + header - 1).ok_or_else(invalid)?);
     }
-    let range = if geometric {
-        let Some(range) = segment(&sizes, settings.factor) else {
-            return Ok(());
-        };
-        range
-    } else {
-        0..names.len()
+    Ok(if geometric { segment(&sizes, factor) } else { Some(0..names.len()) })
+}
+
+fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
+    let path = dir.join("tables.list");
+    let lock = settings.timeout.take(&path)?;
+    let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+    let invalid = || Error::corrupt("invalid reftable stack");
+    let names: Vec<_> = list.lines().collect();
+    let Some(range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
+        return Ok(());
     };
     let selected = names.get(range.clone()).ok_or_else(invalid)?;
     let mut held = Vec::new();

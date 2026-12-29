@@ -33,7 +33,7 @@ pub(super) fn attempt<H: HashKind>(
         return Err(Error::invalid("three-way base is not a blob"));
     }
     let (incoming, errors) = if let Some(binary) = &patch.binary {
-        let Some(data) = binary.apply(store, patch, &base)? else { return Ok(None) };
+        let Some(data) = binary.apply(Some(store), patch, &base)? else { return Ok(None) };
         (data, 0)
     } else {
         let mut image = Image::new(&base);

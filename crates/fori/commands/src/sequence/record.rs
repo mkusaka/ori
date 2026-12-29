@@ -12,17 +12,22 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::Commit;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 
-fn prepare(ctx: &Context<'_>, text: &[u8], edit: bool) -> Result<Option<Vec<u8>>> {
+fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8>>> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     let event = "prepare-commit-msg";
     let prepare = hooks.find(event).is_some() || hooks.configured(event)?.next().is_some();
     if !prepare && !edit {
-        return Ok(Some(text.to_vec()));
+        return Ok(Some(text));
     }
-    state::state(ctx, "COMMIT_EDITMSG", text)?;
+    state::state(ctx, "COMMIT_EDITMSG", &text)?;
     let file = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
     let arg = file.strip_prefix(ctx.root()?).unwrap_or(&file).as_os_str();
-    if ctx.hook(Hook::PrepareMessage(&ctx.repo.layout.index_file, arg))? == Outcome::Veto {
+    let event = if edit {
+        Hook::PrepareMergeMessage(arg, true)
+    } else {
+        Hook::PrepareMessage(&ctx.repo.layout.index_file, arg)
+    };
+    if ctx.hook(event)? == Outcome::Veto {
         return Ok(None);
     }
     let mut prepared = std::fs::read(&file).map_err(|e| Error::io("read", &file, e))?;
@@ -34,24 +39,74 @@ fn prepare(ctx: &Context<'_>, text: &[u8], edit: bool) -> Result<Option<Vec<u8>>
     Ok(Some(cleaned))
 }
 
+fn template<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    tip: Id<H>,
+    source: Id<H>,
+    author: &[u8],
+    text: &mut Vec<u8>,
+) -> Result<()> {
+    if !ctx.repo.config.boolean("commit.status", true)? {
+        return Ok(());
+    }
+    let pick = machine.action == Action::Pick;
+    // Git builtin/commit.c and wt-status.c: editor instructions for a clean pick.
+    if pick {
+        text.extend_from_slice(b"#\n# It looks like you may be committing a cherry-pick.\n# If this is not correct, please run\n#\tgit update-ref -d CHERRY_PICK_HEAD\n# and try again.\n\n");
+    }
+    text.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
+    if pick && let Some(end) = author.iter().rposition(|b| *b == b'>') {
+        let (who, date) = author.split_at(end.saturating_add(1));
+        if !ctx.repo.config.committer()?.starts_with(who) {
+            text.extend_from_slice(b"# Author:    ");
+            text.extend_from_slice(who);
+            text.push(b'\n');
+        }
+        text.extend_from_slice(b"# Date:      ");
+        crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", text)?;
+        text.extend_from_slice(b"\n#\n");
+    }
+    let head = machine.refs.resolve(RefName::new(b"HEAD")?)?;
+    if let Some(branch) = head.name.strip_prefix(b"refs/heads/") {
+        text.extend_from_slice(b"# On branch ");
+        text.extend_from_slice(branch);
+    } else {
+        text.extend_from_slice(b"# HEAD detached at ");
+        text.extend_from_slice(revision::abbreviated(machine.objects, tip, &tip.hex(), machine.minimum)?);
+    }
+    text.push(b'\n');
+    if pick {
+        text.extend_from_slice(b"# You are currently cherry-picking commit ");
+        text.extend_from_slice(revision::abbreviated(machine.objects, source, &source.hex(), machine.minimum)?);
+        text.extend_from_slice(b".\n#\n");
+    }
+    super::resolution::changes(ctx, machine.objects, tip, text)
+}
+
 pub(super) fn commit<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     ready: Ready<H>,
     tree: Id<H>,
+    source_id: Id<H>,
     source: &Commit<'_, H>,
-    text: &[u8],
+    mut text: Vec<u8>,
 ) -> Result<Progress<H>> {
-    let Some(text) = prepare(ctx, text, machine.opts.edit.unwrap_or(false))? else { return Ok(Progress::Stopped) };
-    if text.is_empty() && !machine.opts.empty_message {
-        return Ok(Progress::Stopped);
-    }
     let author = match machine.action {
         Action::Pick => {
             source.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec()
         }
         Action::Revert => ctx.repo.config.author()?,
     };
+    let edited = machine.opts.edit == Some(true);
+    if edited {
+        template(ctx, machine, ready.tip, source_id, &author, &mut text)?;
+    }
+    let Some(text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
+    if text.is_empty() && !machine.opts.empty_message {
+        return Ok(Progress::Stopped);
+    }
     let id = write(ctx, machine.objects, tree, &[ready.tip], &author, &text)?;
     let committer = ctx.repo.config.committer()?;
     let title = message::subject(&text);
@@ -65,10 +120,24 @@ pub(super) fn commit<H: HashKind>(
         message: &log,
     };
     refs::publish_as(ctx, machine.refs, &[edit], &committer)?;
+    // Edited picks go through the ordinary commit path in Git. Its
+    // post-commit runs after cleanup, unlike the sequencer's fast path.
+    if edited {
+        if machine.action == Action::Pick {
+            state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
+        }
+        state::finish_resolution(ctx, machine.refs)?;
+        if machine.rerere {
+            crate::rerere::record::<H>(ctx)?;
+        }
+    }
     ctx.hook(Hook::PostCommit)?;
-    summary(ctx, machine.objects, ready.tree, tree, id, &author, title)?;
-    state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
-    let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_MSG"));
+    let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
+    summary(ctx, machine.objects, ready.tree, tree, id, show_author, title)?;
+    if !edited {
+        state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
+        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_MSG"));
+    }
     Ok(Progress::Advanced(Ready { tip: id, tree }))
 }
 

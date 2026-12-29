@@ -1,6 +1,7 @@
 """Comparable repository state.
 Normalize fixture roots (absolute paths), reftable filename salts (random),
-reftable blocking and compression (compare every ref/log record instead),
+reftable blocking and compression (compare every ref/log record instead,
+including bare repositories),
 fixture paths inside decoded reflog messages (clone records the absolute source),
 nested index stat correspondence against its own worktree (distinct clone inodes),
 nested loose objects by verified uncompressed bytes (zlib encoders differ),
@@ -8,6 +9,8 @@ temporary object/pack/index suffixes (mkstemp; run.py also allows only
 upstream to leave extra temporary object files on error, not published data),
 object placement/compression (storage choice), and index timestamps/device/
 inode to correspondence with the local file (independent filesystems).
+Once ctime differs, a removed file's inode can be reused by chance: keep
+zero distinct but treat all recorded nonzero inode numbers alike there.
 Index checksum becomes validity because stat fields feed it. Ignore empty
 object fanout directories and directory timestamps (allocation history).
 A cache-tree is a memo of write-tree, not a staged change. Only where Git
@@ -173,7 +176,7 @@ def fsmonitor(payload):
     return payload[:4] + token + payload[end:]
 
 
-def index(data, root, algo):
+def index(data, root, algo, timestamps=None):
     n = hashlib.new(algo).digest_size
     magic, version, count = struct.unpack_from('>4sII', data)
     if magic != b'DIRC' or version not in (2, 3, 4):
@@ -219,7 +222,12 @@ def index(data, root, algo):
                 return 'match'
             return 'stale' if any(actual) else 'zero'
 
-        correspondence = (classify(0,2), classify(2,4), *(classify(j,j+1) for j in range(4,10)))
+        if timestamps is not None:
+            timestamps.append(dict(path=name, stage=flags >> 12 & 3, cached=fields[:6], disk=expected[:6]))
+        ctime = classify(0, 2)
+        inode = classify(5, 6) if ctime == 'match' else ('nonzero' if fields[5] else 'zero')
+        correspondence = (ctime, classify(2, 4), classify(4, 5), inode,
+                          *(classify(j, j+1) for j in range(6, 10)))
         result[i] = dict(path=name, stage=flags >> 12 & 3, flags=(flags, extra),
                          mode=oct(fields[6]), oid=oid, stat=correspondence, metadata=fields[7:])
     offset = p
@@ -308,7 +316,10 @@ def snapshot(git, base, env, algo, raw=False, held=None):
         data = path.read_bytes()
         if not raw and rel.endswith('/.git'):
             data = data.replace(os.fsencode(base), b'<ROOT>')
-        if not raw and '/.git/' in rel:
+        bare_table = (not raw and path.parent.name == 'reftable'
+                      and (path.parent.parent/'HEAD').is_file()
+                      and (path.parent.parent/'objects').is_dir())
+        if not raw and ('/.git/' in rel or bare_table):
             if TEMP.search(rel):
                 key = rel[:-6] + '<random>'
                 result.setdefault(key, []).append((mode,data))

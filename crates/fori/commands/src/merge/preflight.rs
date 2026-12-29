@@ -61,6 +61,43 @@ pub(crate) fn inspect<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<bool> {
+    inspect_with(ctx, objects, old, new, plan, |_| Ok(()))
+}
+
+/// New paths on the initial rebase checkout can collide with user files.
+/// In that case let checkout decide *before* publishing any replay object,
+/// even if a later pick would remove the obstructed path again.
+pub(crate) fn detach<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    plan: &Plan<H>,
+) -> Result<bool> {
+    let mut obstruction = false;
+    let mut work = None;
+    inspect_with(ctx, objects, old, new, Some(plan), |name| {
+        if !obstruction {
+            let path = fori_core::RepoPath::new(name)?;
+            let work = match &work {
+                Some(tree) => tree,
+                None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
+            };
+            obstruction = work.blocker(path)?.is_some() || work.stat(path)?.is_some();
+        }
+        Ok(())
+    })?;
+    Ok(obstruction)
+}
+
+fn inspect_with<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    plan: Option<&Plan<H>>,
+    mut added: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
     let mut plain = true;
     let source = Proposed { objects, plan };
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
@@ -79,6 +116,9 @@ pub(crate) fn inspect<H: HashKind>(
     let mut work = None;
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
         if let Some(item) = change.after {
+            if change.before.is_none() {
+                added(change.path)?;
+            }
             plain &= change.before.is_some_and(|old| old.mode == item.mode)
                 && item.mode & 0o170000 == 0o100000
                 && change.path.rsplit(|b| *b == b'/').next() != Some(b".gitattributes");

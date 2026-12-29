@@ -39,10 +39,18 @@ pub(super) fn heading<H: HashKind>(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let Some(name) = head.name.strip_prefix(b"refs/heads/") else {
-        out.extend_from_slice(b"HEAD detached at ");
-        if let Some(id) = head.id {
-            let minimum = revision::minimum(&ctx.repo.config, store)?;
-            out.extend_from_slice(revision::abbreviated(store, id, &id.hex(), minimum)?);
+        let label = if let Some(id) = head.id {
+            let refs = revision::refs::<H>(&ctx.repo.layout)?;
+            crate::branch::detached(ctx, &*refs, store, id)?
+        } else {
+            Vec::new()
+        };
+        if let Some(text) = label.strip_prefix(b"(").and_then(|s| s.strip_suffix(b")"))
+            && text.starts_with(b"HEAD detached ")
+        {
+            out.extend_from_slice(text);
+        } else {
+            out.extend_from_slice(b"Not currently on any branch.");
         }
         out.push(b'\n');
         return Ok(());
@@ -204,13 +212,13 @@ fn label(status: u8) -> &'static [u8] {
 fn conflict<H: HashKind>(stages: &[fori_diff::Item<H>; 3]) -> &'static [u8] {
     let [base, ours, theirs] = stages;
     match (base.mode != 0, ours.mode != 0, theirs.mode != 0) {
-        (true, false, false) => b"both deleted:   ",
-        (false, true, false) => b"added by us:    ",
-        (true, true, false) => b"deleted by them:",
-        (false, false, true) => b"added by them:  ",
-        (true, false, true) => b"deleted by us:  ",
-        (false, true, true) => b"both added:     ",
-        _ => b"both modified:  ",
+        (true, false, false) => b"both deleted:    ",
+        (false, true, false) => b"added by us:     ",
+        (true, true, false) => b"deleted by them: ",
+        (false, false, true) => b"added by them:   ",
+        (true, false, true) => b"deleted by us:   ",
+        (false, true, true) => b"both added:      ",
+        _ => b"both modified:   ",
     }
 }
 
@@ -257,6 +265,8 @@ pub(super) fn display<H: HashKind>(
                     if section != b'Y' {
                         buf.extend_from_slice(if initial {
                             b"  (use \"git rm --cached <file>...\" to unstage)\n"
+                        } else if opts.amend {
+                            b"  (use \"git restore --source=HEAD^1 --staged <file>...\" to unstage)\n"
                         } else {
                             b"  (use \"git restore --staged <file>...\" to unstage)\n"
                         });
@@ -274,7 +284,16 @@ pub(super) fn display<H: HashKind>(
                             );
                         }
                     } else if section == b'U' {
-                        buf.extend_from_slice(b"  (use \"git add <file>...\" to mark resolution)\n");
+                        let (mut add, mut remove) = (false, false);
+                        for [base, ours, theirs] in records.iter().filter_map(|r| r.stages.as_ref()) {
+                            add |= ours.mode != 0 || theirs.mode != 0;
+                            remove |= base.mode != 0 && (ours.mode == 0 || theirs.mode == 0);
+                        }
+                        buf.extend_from_slice(match (add, remove) {
+                            (true, true) => b"  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n",
+                            (false, true) => b"  (use \"git rm <file>...\" to mark resolution)\n",
+                            _ => b"  (use \"git add <file>...\" to mark resolution)\n",
+                        });
                     }
                 }
             }

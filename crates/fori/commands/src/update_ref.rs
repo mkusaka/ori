@@ -63,6 +63,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
         }
     }
     if opts.nul && !opts.stdin {
+        eprintln!("usage: git update-ref [<options>] -d <refname> [<old-oid>]");
         return Ok(ExitStatus::Usage);
     }
     match (ctx.repo.layout.format, sym) {
@@ -107,7 +108,7 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         }
     };
     let edit = Edit { name, expected, change, follow, message: opts.message };
-    match publish(ctx, &*refs, &[edit], opts.create_log) {
+    match crate::effects::refs::publish_named(ctx, &*refs, edit, opts.create_log) {
         Err(e) if opts.delete => {
             eprintln!("error: {e}");
             Ok(ExitStatus::Failure)
@@ -116,10 +117,6 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         {
             let name = String::from_utf8_lossy(name.as_bytes());
             Err(Error::invalid(format!("update_ref failed for ref '{name}': {e}")))
-        }
-        Err(e) if e.to_string().starts_with("Unable to create '") => {
-            let name = String::from_utf8_lossy(name.as_bytes());
-            Err(Error::invalid(format!("update_ref failed for ref '{name}': cannot lock ref '{name}': {e}")))
         }
         result => result.map(|()| ExitStatus::Success),
     }

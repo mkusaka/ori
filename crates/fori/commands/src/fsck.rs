@@ -232,7 +232,30 @@ impl<H: HashKind> Inventory<H> {
         node.kind = kind.or(node.kind);
     }
 
-    fn scan(&mut self, store: &ObjectStore<H>, opts: &Options) -> Result<()> {
+    fn loose_error(&mut self, ctx: &Context<'_>, path: &Path, id: Id<H>, err: Error) {
+        let layout = &ctx.repo.layout;
+        let display = if (layout.worktree.is_none() || ctx.cwd == layout.git_dir)
+            && let Ok(relative) = path.strip_prefix(&layout.git_dir)
+        {
+            Path::new(".").join(relative)
+        } else {
+            layout.worktree.as_ref().and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path).to_owned()
+        };
+        match err.reason() {
+            fori_core::Reason::Corrupt(message) if message == "garbage at end of loose object" => {
+                eprintln!("error: {message} '{id}'");
+                eprintln!("error: unable to unpack contents of {}", display.display());
+                eprintln!("error: {id}: object corrupt or missing: {}", display.display());
+            }
+            fori_core::Reason::Corrupt(message) if message.ends_with(": hash-path mismatch") => {
+                eprintln!("error: {message}, found at: {}", display.display());
+            }
+            _ => return self.corrupt(err),
+        }
+        self.errors |= 1;
+    }
+
+    fn scan(&mut self, ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<()> {
         let connectivity = opts.connectivity;
         for dir in store.dirs().take(if opts.full || connectivity { usize::MAX } else { 1 }) {
             count_objects::loose_files::<H>(dir, |path, id| {
@@ -242,7 +265,7 @@ impl<H: HashKind> Inventory<H> {
                 } else {
                     match Inspection::loose(path, &id, &mut std::io::sink()) {
                         Ok(kind) => self.found(id, Some(kind)),
-                        Err(err) => self.corrupt(err),
+                        Err(err) => self.loose_error(ctx, path, id, err),
                     }
                 }
                 Ok(())
@@ -380,10 +403,12 @@ impl<H: HashKind> Inventory<H> {
                 self.corrupt(err);
             }
         }
-        if let Some(policy) = checker
-            && let Err(err) = policy.finish(store)
-        {
-            self.corrupt(err);
+        if let Some(policy) = checker {
+            policy.finish_with(store, |id, err| {
+                eprintln!("error in blob {id}: {}", Inspection::<H>::diagnostic(&err, &[]));
+                self.errors |= 1;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -490,7 +515,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     // --no-full still walks links into packs and alternates, but does not
     // enumerate their objects for dangling/unreachable reports.
     let lazy = !opts.full && !opts.connectivity;
-    inventory.scan(&store, &opts)?;
+    inventory.scan(ctx, &store, &opts)?;
     if !opts.connectivity {
         let check_graph = ctx.repo.config.boolean("core.commitgraph", true)?;
         let check_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
@@ -562,6 +587,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         }
         have_refs |= !matches!(source, Root::Log(_));
         roots.push(id);
+    }
+    if tips.is_empty() && !have_refs {
+        eprintln!("notice: No default references");
     }
     if opts.cache {
         let layout = &ctx.repo.layout;

@@ -32,19 +32,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let Some(opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
-        return status::preview(ctx, &opts.status, opts.all);
+        return status::preview(ctx, &opts.status, opts.all, opts.amend);
     }
     working::policy(ctx)?;
     let config = &ctx.repo.config;
     if config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }
-    if !opts.trailers.is_empty() && config.entries().any(|(_, key, _)| key.starts_with(b"trailer.")) {
-        return Err(Error::unsupported("configured trailer rules"));
-    }
-    if config.raw("commit.cleanup").is_some()
-        || (opts.amend
-            && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
+    if (opts.amend && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
         || ctx.storage()?.shared_repository != 0
     {
         return Err(Error::unsupported("commit configuration"));
@@ -191,13 +186,16 @@ fn partial<H: HashKind>(
     let (tree, held, temporary) = if opts.include {
         (staged, checked.close(ctx)?, None)
     } else {
-        let (tree, held, temp) = checked.partial(ctx, objects, undo)?;
+        let (tree, held, temp) = checked.partial(ctx, objects, undo, head.is_some())?;
         (tree, held, Some(temp))
     };
     Ok(Some((Candidate { tree, lock: Some(held) }, temporary)))
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    if !opts.trailers.is_empty() {
+        crate::mail::check_commit_trailers(&ctx.repo.config)?;
+    }
     let rerere = crate::rerere::enabled(ctx)?;
     if rerere {
         crate::rerere::preflight_commit::<H>(ctx)?;
@@ -216,7 +214,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         return Err(Error::invalid("invalid commit encoding"));
     }
     let encoding = encoding.map(<[u8]>::to_vec);
-    let editor = editor::Editor::prepare(ctx, opts)?;
+    let mut editor = editor::Editor::prepare(ctx, opts)?;
+    let strip_prefix = if !opts.edit && opts.cleanup == message::Cleanup::Strip {
+        Some(crate::config::editor::comment(ctx)?.to_vec())
+    } else {
+        None
+    };
     let upkeep = maintenance::Auto::settings(ctx)?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
@@ -271,7 +274,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
                 commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
         }
         let mut text = commit.message().to_vec();
-        message::clean(&mut text)?;
+        if opts.cleanup != message::Cleanup::Verbatim {
+            message::clean(&mut text)?;
+        }
         reused = Some(text);
     }
     let mut prefix = Vec::new();
@@ -283,7 +288,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         if commit.headers().any(|h| h.value(b"encoding").is_some()) {
             return Err(Error::unsupported("encoded autosquash target"));
         }
-        prefix.extend_from_slice(if *fixup { b"fixup! " } else { b"squash! " });
+        use message::Autosquash;
+        prefix.extend_from_slice(match fixup {
+            Autosquash::Fixup => b"fixup! ",
+            Autosquash::Squash => b"squash! ",
+            Autosquash::Amend | Autosquash::Reword => b"amend! ",
+        });
         if opts.reuse.as_ref() != Some(target) {
             for (i, line) in commit
                 .message()
@@ -299,6 +309,19 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             }
             prefix.push(b'\n');
         }
+        if matches!(fixup, Autosquash::Amend | Autosquash::Reword) {
+            let mut original = commit.message();
+            // A second amend! must not copy the previous instruction into
+            // the replacement body. Keep only its text after the subject.
+            if original.starts_with(b"amend!") {
+                original = original
+                    .windows(2)
+                    .position(|s| s == b"\n\n")
+                    .and_then(|pos| original.get(pos.saturating_add(2)..))
+                    .unwrap_or_default();
+            }
+            reused = Some(original.to_vec());
+        }
     }
     opts.override_author(&mut author)?;
     let identity = opts.summary_identity(&author, &committer)?;
@@ -308,6 +331,21 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         current.as_ref().map(|c| c.tree)
     };
     let author_env = author_environment(&author)?;
+    if let Some(editor) = &mut editor {
+        editor.choose_prefix(ctx, opts, &mut reused, &prefix)?;
+    }
+    // Prepare optional status text before reserving either index: unsupported
+    // display modes must not be discovered after a hook or object write.
+    let draft = if let Some(editor) = &editor
+        && opts.paths.is_empty()
+        && !opts.interactive
+        && !opts.patch
+        && parents.len() < 2
+    {
+        editor.status(ctx, opts, old_tree, &author, &committer)?
+    } else {
+        Vec::new()
+    };
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let selected = if opts.patch {
@@ -360,9 +398,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         prefix.append(&mut message);
         message = prefix;
     }
-    opts.finish(&mut message, &committer, &ctx.repo.config);
-    if let Some(editor) = &editor {
-        editor.instructions(&mut message, opts.allow_empty_message);
+    opts.finish(&mut message, &committer, &ctx.repo.config)?;
+    if let Some(editor) = &editor
+        && opts.include_status
+    {
+        editor.instructions(&mut message, opts);
+        message.extend_from_slice(&draft);
     }
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
@@ -378,7 +419,13 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         old_tree
     };
     if !opts.allow_empty && parents.len() < 2 && candidate.tree == compare.unwrap_or(empty) {
-        ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;
+        // This is already a failed commit, not a refusal. Optional diagnostics
+        // must neither publish an index refresh nor replace that exit status.
+        if let Ok(report) = status::empty_commit(ctx, &opts.status) {
+            ctx.out.write_all(&report).map_err(output_error)?;
+        } else {
+            ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;
+        }
         return Ok(ExitStatus::Failure);
     }
     if pre == Outcome::Passed {
@@ -405,20 +452,39 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     }
     let mut message = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
     if let Some(editor) = &editor
-        && editor.cleanup(&mut message)
+        && editor.cleanup(&mut message, opts)
         && !opts.allow_empty_message
     {
         let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
         return Ok(ExitStatus::Failure);
     }
-    message::clean(&mut message)?;
+    if message.contains(&0) {
+        return Err(Error::invalid("NUL in commit message"));
+    }
+    if editor.is_none() && opts.cleanup != message::Cleanup::Verbatim {
+        let raw = std::mem::take(&mut message);
+        crate::config::editor::strip(&raw, strip_prefix.as_deref(), &mut message);
+    }
     // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
     if !opts.allow_empty_message
+        && (message.is_empty() || opts.cleanup != message::Cleanup::Verbatim)
         && message
             .split(|b| *b == b'\n')
             .all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
     {
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message.");
+        return Ok(ExitStatus::Failure);
+    }
+    if !opts.allow_empty_message
+        && opts.autosquash.is_some()
+        && message.starts_with(b"amend! ")
+        && message
+            .windows(2)
+            .position(|s| s == b"\n\n")
+            .and_then(|pos| message.get(pos.saturating_add(2)..))
+            .is_none_or(|body| body.trim_ascii().is_empty())
+    {
+        let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message body.");
         return Ok(ExitStatus::Failure);
     }
     let mut body = Vec::new();
@@ -498,7 +564,15 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             full = [title, identity.as_slice()].concat();
             &full
         };
-        summary::print(ctx.out, &objects, &head.name, short, title, old_tree, candidate.tree)?;
+        summary::print_head(
+            ctx.out,
+            &objects,
+            (&head.name, head.id.is_none()),
+            short,
+            title,
+            old_tree,
+            candidate.tree,
+        )?;
     }
     Ok(ExitStatus::Success)
 }

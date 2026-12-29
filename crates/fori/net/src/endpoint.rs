@@ -62,6 +62,41 @@ fn host_part(input: &[u8]) -> Result<(OsString, &[u8])> {
     Ok((OsString::from_vec(host), after))
 }
 
+// Git connect.c:get_host_and_port. A bare IPv6 literal has no port;
+// brackets can surround just the address or the whole user@address.
+fn ssh_target(authority: &[u8], path: OsString) -> Result<Endpoint> {
+    let (user, server) = if authority.starts_with(b"[") {
+        (&[][..], authority)
+    } else {
+        authority
+            .iter()
+            .rposition(|&b| b == b'@')
+            .and_then(|i| authority.split_at_checked(i + 1))
+            .unwrap_or((&[], authority))
+    };
+    let (host, port) = if !server.starts_with(b"[") && server.iter().filter(|&&b| b == b':').nth(1).is_some() {
+        (OsStr::from_bytes(server).to_owned(), &[][..])
+    } else {
+        host_part(server)?
+    };
+    let host = if user.is_empty() { host } else { OsString::from_vec([user, host.as_bytes()].concat()) };
+    let port = if port.is_empty() {
+        None
+    } else {
+        Some(
+            std::str::from_utf8(port)
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .ok_or_else(|| Error::invalid("invalid SSH port"))?,
+        )
+    };
+    let path = match path.as_bytes() {
+        [b'/', tail @ ..] if tail.starts_with(b"~") => OsStr::from_bytes(tail).to_owned(),
+        _ => path,
+    };
+    Ok(Endpoint::Ssh { host, port, path })
+}
+
 impl Endpoint {
     pub fn parse(url: &[u8]) -> Result<Self> {
         if url.is_empty() || url.contains(&0) {
@@ -75,7 +110,7 @@ impl Endpoint {
         }
         let Some(uri) = tail.strip_prefix(b"//") else {
             let (host, path) = host_part(url)?;
-            return Ok(Self::Ssh { host, port: None, path: OsStr::from_bytes(path).to_owned() });
+            return ssh_target(host.as_bytes(), OsStr::from_bytes(path).to_owned());
         };
         match scheme {
             b"https" => return Err(Error::unsupported("HTTPS is unavailable: no TLS provider selected")),
@@ -89,32 +124,7 @@ impl Endpoint {
         if scheme == b"file" {
             return Ok(Self::File(path.into()));
         }
-        let authority = decode(authority)?;
-        // A colon in the userinfo is not the port separator. Only parse
-        // the host (possibly bracketed IPv6) after the final '@'.
-        let authority = authority.as_bytes();
-        let (userinfo, server) = authority
-            .iter()
-            .rposition(|&b| b == b'@')
-            .and_then(|i| authority.split_at_checked(i + 1))
-            .unwrap_or((&[], authority));
-        let (host, port) = host_part(server)?;
-        let host = if userinfo.is_empty() { host } else { OsString::from_vec([userinfo, host.as_bytes()].concat()) };
-        let port = if port.is_empty() {
-            None
-        } else {
-            Some(
-                std::str::from_utf8(port)
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .ok_or_else(|| Error::invalid("invalid SSH port"))?,
-            )
-        };
-        let path = match path.as_bytes() {
-            [b'/', tail @ ..] if tail.starts_with(b"~") => OsStr::from_bytes(tail).to_owned(),
-            _ => path,
-        };
-        Ok(Self::Ssh { host, port, path })
+        ssh_target(decode(authority)?.as_bytes(), path)
     }
 
     pub fn protocol(&self) -> &'static str {
@@ -172,6 +182,16 @@ mod tests {
             Endpoint::parse(b"host:dir/%20")?,
             Endpoint::Ssh { host: "host".into(), port: None, path: "dir/%20".into() }
         );
+        assert_eq!(
+            Endpoint::parse(b"[myhost:123]:src")?,
+            Endpoint::Ssh { host: "myhost".into(), port: Some(123), path: "src".into() }
+        );
+        for url in [b"ssh://user@::1/~me".as_slice(), b"ssh://[user@::1]:/~me", b"user@[::1]:/~me"] {
+            assert_eq!(
+                Endpoint::parse(url)?,
+                Endpoint::Ssh { host: "user@::1".into(), port: None, path: "~me".into() }
+            );
+        }
         assert_eq!(
             Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
             Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }

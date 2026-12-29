@@ -28,10 +28,24 @@ pub(crate) fn print<H: HashKind>(
     old: Option<Id<H>>,
     tree: Id<H>,
 ) -> Result<()> {
+    print_head(out, objects, (branch, old.is_none()), short, title, old, tree)
+}
+
+// Amending the root still diffs against an empty tree, but HEAD was not
+// unborn. Only a first commit gets the root-commit label.
+pub(super) fn print_head<H: HashKind>(
+    out: &mut dyn Write,
+    objects: &ObjectStore<H>,
+    (branch, unborn): (&[u8], bool),
+    short: &[u8],
+    title: &[u8],
+    old: Option<Id<H>>,
+    tree: Id<H>,
+) -> Result<()> {
     let mut line = Vec::new();
     line.push(b'[');
     line.extend_from_slice(branch.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD"));
-    if old.is_none() {
+    if unborn {
         line.extend_from_slice(b" (root-commit)");
     }
     line.push(b' ');

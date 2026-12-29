@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""Two real writers in one disposable repo. Run with FORI_GIT and FORI set.
+
+    python3 overlap.py [case ...] [-j 3]
+
+Requires cc and locally built, dynamically linked programs on Darwin or Linux.
+A tiny test-only file trace pauses a writer at a named operation. No sleeps
+choose a schedule. A missing checkpoint is a test error, not a passing race.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[4]
+GIT = Path(os.getenv('FORI_GIT', ROOT / '.work/upstream-install/bin/git')).resolve()
+TARGET = Path(os.getenv('CARGO_TARGET_DIR', ROOT / 'crates/fori/target'))
+FORI = Path(os.getenv('FORI', TARGET / 'debug/fori')).resolve()
+TIMEOUT = 60
+
+# The gate directory is an exclusive, one-shot rendezvous even if Git uses
+# subprocesses. Keep errno and the original operation/result intact.
+TRACE = r'''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#define WRAP(f) static int watch_##f
+#define STREAM(f) static FILE *watch_##f
+#define REAL(f) f
+#define RECORD(f) __attribute__((used,section("__DATA,__interpose"))) \
+ static const struct { const void *watch, *original; } pair_##f = { watch_##f, f };
+#else
+#include <dlfcn.h>
+#define WRAP(f) int f
+#define STREAM(f) FILE *f
+#define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT,#f))
+#define RECORD(f)
+#endif
+static void gate(const char *kind, const char *path) {
+    int saved = errno;
+    const char *op = getenv("OV_OP"), *tail = getenv("OV_PATH");
+    if (op && tail && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&
+        strlen(path) >= strlen(tail) &&
+        (tail[0] != '.' || strstr(path,"pack/pack-")) &&
+        !strcmp(path + strlen(path) - strlen(tail), tail) && !mkdir(getenv("OV_HIT"),0700)) {
+        for (int n = 0; access(getenv("OV_GO"),F_OK); n++) {
+            if (n > 90000) _exit(124);
+            usleep(1000);
+        }
+    }
+    errno = saved;
+}
+#define TWO(f) WRAP(f)(const char *a, const char *b) { \
+    gate(#f,b); int r = REAL(f)(a,b); if (!r) gate("after-" #f,b); return r; } RECORD(f)
+TWO(rename)
+TWO(link)
+WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
+    gate("link",b); int r = REAL(linkat)(x,a,y,b,flags); if (!r) gate("after-link",b); return r;
+}
+RECORD(linkat)
+WRAP(unlink)(const char *p) {
+    gate("unlink",p); int r = REAL(unlink)(p); if (!r) gate("after-unlink",p); return r;
+}
+RECORD(unlink)
+#define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
+    FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
+FOPEN(fopen)
+#define OPEN(f) WRAP(f)(const char *p, int flags, ...) { \
+    int r; \
+    if (flags & O_CREAT) { \
+        va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
+        gate("create",p); r = REAL(f)(p,flags,mode); if (r >= 0) gate("after-create",p); \
+    } else r = REAL(f)(p,flags); \
+    if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)
+OPEN(open)
+#ifndef __APPLE__
+OPEN(open64)
+FOPEN(fopen64)
+#endif
+'''
+
+
+def build_trace(base):
+    lib = base / 'trace.so'
+    darwin = sys.platform == 'darwin'
+    flags = ['-dynamiclib'] if darwin else ['-shared', '-ldl']
+    sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
+    return {'DYLD_INSERT_LIBRARIES' if darwin else 'LD_PRELOAD': str(lib)}
+
+
+def check(ok, detail):
+    if not ok:
+        raise AssertionError(detail)
+
+
+def argv(exe, cmd):
+    return [exe, *(shlex.split(cmd) if isinstance(cmd, str) else cmd)]
+
+
+class Repo:
+    def __init__(self, base, exe, trace, table, seed=None):
+        self.base, self.exe, self.trace = base, exe, trace
+        self.root = base / 'repo'
+        self.root.mkdir(parents=True)
+        self.dot = self.root / '.git'
+        self.packs = self.dot / 'objects/pack'
+        self.env = dict(HOME=str(base), PATH=str(GIT.parent) + os.pathsep + os.defpath,
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='maintenance.auto', GIT_CONFIG_VALUE_0='false',
+                        GIT_CONFIG_KEY_1='gc.auto', GIT_CONFIG_VALUE_1='0',
+                        GIT_AUTHOR_NAME='Overlap', GIT_AUTHOR_EMAIL='test@example.org',
+                        GIT_COMMITTER_NAME='Overlap', GIT_COMMITTER_EMAIL='test@example.org',
+                        GIT_AUTHOR_DATE='1750000000 +0000', GIT_COMMITTER_DATE='1750000000 +0000',
+                        GIT_EDITOR=':', GIT_SEQUENCE_EDITOR=':', GIT_TERMINAL_PROMPT='0',
+                        GIT_NO_LAZY_FETCH='1', LC_ALL='C', TZ='UTC')
+        if seed:
+            shutil.copytree(seed.root, self.root, dirs_exist_ok=True)
+            self.a, self.b = seed.a, seed.b
+        else:
+            self.git('init -q -b main --ref-format=' + ('reftable' if table else 'files'))
+            self.a = self.commit('one')
+            self.b = self.commit('two')
+        self.refusal = None
+        self.errors = []
+        self.detail = []
+        self.extra = {}
+        self.at_gate = set()
+
+    def run(self, cmd, data=b'', exe=GIT, cwd=None):
+        return sp.run(argv(exe, cmd), cwd=cwd or self.root, env=self.env, input=data,
+                      capture_output=True, timeout=TIMEOUT)
+
+    def git(self, cmd, data=b'', cwd=None):
+        p = self.run(cmd, data, cwd=cwd)
+        check(not p.returncode, (cmd, p.returncode, p.stderr[:400]))
+        return p.stdout.rstrip(b'\n')
+
+    def oid(self, ref='HEAD'):
+        return self.git('rev-parse --verify ' + ref).decode()
+
+    def commit(self, name):
+        (self.root / name).write_text(name + '\n')
+        self.git('add ' + name)
+        self.git('commit -qm ' + name)
+        return self.oid()
+
+    def expect(self, ok, detail):
+        if not ok:
+            self.errors.append(detail)
+
+    def overlap(self, first, point, second, *, pause_candidate=False, stdin=b'', other_input=b'',
+                held=(), receipt=None, success=(True, True)):
+        """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
+        op, path = point.split(' ', 1)
+        hit, go = self.base / 'hit', self.base / 'go'
+        left, right = (self.exe, GIT) if pause_candidate else (GIT, self.exe)
+        env = dict(self.env, **self.trace, OV_OP=op, OV_PATH=path, OV_HIT=str(hit), OV_GO=str(go))
+        source = self.base / 'input'
+        source.write_bytes(stdin)
+        with source.open('rb') as inp, sp.Popen(argv(left, first), cwd=self.root, env=env,
+                                              stdin=inp, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                end = time.monotonic() + TIMEOUT
+                while not hit.exists():
+                    if p.poll() is not None:
+                        raise AssertionError((first, 'missed ' + point, p.returncode, p.communicate()[1][:400]))
+                    check(time.monotonic() < end, (first, 'timeout at ' + point))
+                    time.sleep(.003)
+                self.at_gate = {str(f.relative_to(self.dot)) for f in self.dot.rglob('*.lock')}
+                guards = {self.dot / f: (self.dot / f).stat().st_ino for f in held}
+                q = self.run(second, other_input, right)
+                for file, ino in guards.items():
+                    self.expect(file.exists() and file.stat().st_ino == ino, 'foreign lock replaced: ' + file.name)
+                if receipt and not q.returncode:
+                    receipt()
+            finally:
+                go.touch()
+                try:
+                    _, err = p.communicate(timeout=TIMEOUT)
+                except sp.TimeoutExpired:
+                    p.kill()
+                    p.communicate()
+                    raise
+        for cmd, status, msg, want in zip((first, second), (p.returncode, q.returncode),
+                                          (err, q.stderr), success):
+            self.detail.append(str(status))
+            self.expect(status in (0, 1, 2, 128, 129, 255), f'{cmd}: abnormal status {status}')
+            if want is not None and (status == 0) != want:
+                self.errors.append(f'{cmd}: exit {status} {msg[:180]!r}')
+        return p.returncode, q.returncode
+
+    def snapshot(self, cwd=None):
+        # Neither pack names nor reftable filenames are receipts. Ask Git to
+        # enumerate logical data and independently verify the on-disk copies.
+        state = {}
+        for key, cmd in [('refs', 'for-each-ref --format=%(refname):%(objectname):%(symref)'),
+                         ('HEAD', 'rev-parse --verify HEAD'), ('index', 'ls-files -s -z'),
+                         ('logs', 'reflog show --all --format=%gD:%H'),
+                         ('objects', 'cat-file --batch-all-objects --batch-check')]:
+            p = self.run(cmd, cwd=cwd)
+            self.expect(not p.returncode, f'{key}: {p.stderr[:180]!r}')
+            state[key] = sorted(p.stdout.splitlines()) if key in ('objects', 'logs') else p.stdout
+        state['sym'] = self.run('symbolic-ref -q HEAD', cwd=cwd).stdout
+        fsck = self.run('fsck --full --strict', cwd=cwd)
+        self.expect(not fsck.returncode, f'fsck {fsck.returncode}: {(fsck.stderr + fsck.stdout)[:300]!r}')
+        return state
+
+    def verify(self):
+        state = self.snapshot()
+        for cmd, pattern in [('multi-pack-index verify', 'objects/pack/multi-pack-index*'),
+                             ('commit-graph verify', 'objects/info/commit-graph*')]:
+            if not any(self.dot.glob(pattern)):
+                continue
+            p = self.run(cmd)
+            self.expect(not p.returncode, f'{cmd}: {p.stderr[:180]!r}')
+        for idx in self.packs.glob('pack-*.idx'):
+            p = self.run(['verify-pack', idx])
+            self.expect(not p.returncode, f'pack: {p.stderr[:180]!r}')
+        self.expect(not list(self.dot.rglob('*.lock')), 'leftover lock')
+        state.update(self.extra)
+        return state
+
+
+CASES = {}
+
+
+def case(name, table=False):
+    def register(fn):
+        CASES[name] = (fn, table)
+        return fn
+    return register
+
+
+@case('stash-last')
+@case('stash-last-table', True)
+@case('stash')
+@case('stash-table', True)
+def stash(r):
+    for text in (['b'] if 'last' in r.name else ['a', 'b']):
+        (r.root / 'one').write_text(text)
+        r.git('stash push -qm ' + text)
+    (r.root / 'two').write_text('third')
+    tip = []
+    gate = 'tables.list.lock' if (r.dot / 'reftable').exists() else 'refs/stash.lock'
+    r.overlap('stash drop -q', 'create ' + gate, 'stash push -qm third', pause_candidate=True,
+              receipt=lambda: tip.append(r.oid('refs/stash')), success=(None, True))
+    actual = r.run('rev-parse --verify refs/stash').stdout.strip()
+    r.expect(tip and actual == tip[0].encode() and actual in r.git('stash list --format=%H'),
+             f'LOST stash receipt {tip}')
+
+
+@case('log-cut')
+@case('log-cut-table', True)
+def log_cut(r):
+    c = r.commit('three')
+    r.git('branch x ' + r.a)
+    r.git('update-ref -m second refs/heads/x ' + r.b)
+    gate = 'tables.list.lock' if (r.dot / 'reftable').exists() else 'refs/heads/x.lock'
+    r.overlap('reflog delete --rewrite --updateref refs/heads/x@{0}', 'create ' + gate,
+              'update-ref -m third refs/heads/x ' + c, pause_candidate=True, success=(None, True))
+    r.expect(r.oid('x') == c and c.encode() in r.git('reflog show --format=%H x'), 'LOST log receipt ' + c)
+
+
+@case('log-lock')
+def log_lock(r):
+    r.overlap('reflog expire --expire=all refs/heads/main', 'rename logs/refs/heads/main',
+              'update-ref refs/heads/main ' + r.a, held=['refs/heads/main.lock', 'logs/refs/heads/main.lock'],
+              success=(True, False))
+
+
+@case('cas')
+@case('cas-table', True)
+def cas(r):
+    c = r.commit('three')
+    r.git('branch x ' + r.a)
+    gate = 'tables.list.lock' if (r.dot / 'reftable').exists() else 'refs/heads/x.lock'
+    r.overlap(f'update-ref refs/heads/x {r.b} {r.a}', 'create ' + gate,
+              f'update-ref refs/heads/x {c} {r.a}', pause_candidate=True, success=(False, True))
+    r.expect(r.oid('x') == c, 'LOST concurrent CAS ' + c)
+
+
+@case('pack-refs')
+def pack_refs(r):
+    r.git('branch x ' + r.a)
+    r.overlap('pack-refs --all', 'rename packed-refs', 'update-ref refs/heads/x ' + r.b,
+              pause_candidate=True, held=['packed-refs.lock'])
+    r.expect(r.oid('x') == r.b, 'LOST loose override')
+
+
+@case('delete-packed')
+def delete_packed(r):
+    r.git('branch x ' + r.a)
+    r.git('pack-refs --all')
+    r.overlap('update-ref -d refs/heads/x', 'rename packed-refs', 'pack-refs --all',
+              held=['refs/heads/x.lock', 'packed-refs.lock'], success=(True, False))
+
+
+@case('delete-order')
+def delete_order(r):
+    r.git('branch x ' + r.a)
+    r.git('pack-refs --all')
+    r.overlap('update-ref -d refs/heads/x', 'create packed-refs.lock', 'update-ref refs/heads/x ' + r.b,
+              pause_candidate=True, held=['refs/heads/x.lock'], success=(True, False))
+
+
+@case('table-lock', True)
+def table_lock(r):
+    r.overlap('branch x', 'rename tables.list', 'branch y', held=['reftable/tables.list.lock'],
+              success=(True, False))
+
+
+@case('table-order', True)
+def table_order(r):
+    r.git('worktree add -b linked ../linked')
+    c = r.commit('third')
+    cmd = '-C ../linked update-ref HEAD '
+    r.overlap(cmd + r.a, 'after-create tables.list.lock', cmd + c, pause_candidate=True, success=(True, False))
+    stacks = [p for p in r.at_gate if p.endswith('tables.list.lock')]
+    check(len(stacks) == 1, stacks)
+    r.detail.append('private-first' if stacks[0].startswith('worktrees/') else 'shared-first')
+    r.extra['linked'] = r.snapshot(r.base / 'linked')
+    r.expect(r.oid('refs/heads/linked') == r.a, 'linked HEAD update vanished')
+
+
+@case('table-compact', True)
+def table_compact(r):
+    r.git('config reftable.autoCompact false')
+    for name in ['x', 'y', 'z']:
+        r.git('branch ' + name)
+    r.overlap('pack-refs --all', 'after-unlink tables.list.lock', 'branch appended', pause_candidate=True)
+    r.expect(any(f.endswith('.ref.lock') for f in r.at_gate), 'no compaction input locked')
+    r.expect(r.oid('appended') == r.b, 'LOST append during compaction')
+    for layer in (r.dot / 'reftable/tables.list').read_text().splitlines():
+        r.expect((r.dot / 'reftable' / layer).exists(), 'missing live table')
+
+
+@case('head')
+def head(r):
+    r.git('branch x')
+    r.overlap('update-ref HEAD ' + r.a, 'rename refs/heads/main', 'symbolic-ref HEAD refs/heads/x',
+              held=['HEAD.lock', 'refs/heads/main.lock'], success=(True, False))
+
+
+@case('pseudo')
+def pseudo(r):
+    r.overlap('update-ref ORIG_HEAD ' + r.a, 'rename ORIG_HEAD', 'update-ref ORIG_HEAD ' + r.b,
+              held=['ORIG_HEAD.lock'], success=(True, False))
+    r.extra['orig'] = r.oid('ORIG_HEAD')
+
+
+@case('index')
+@case('split')
+def index_lock(r):
+    if r.name == 'split':
+        r.git('update-index --split-index')
+    (r.root / 'one').write_text('outer')
+    (r.root / 'two').write_text('inner')
+    r.overlap('add one', 'rename /index', 'add two', held=['index.lock'], success=(True, False))
+    if r.name == 'split':
+        shared = r.git('rev-parse --shared-index-path').decode()
+        r.expect(shared and (r.root / shared).is_file(), 'shared base removed')
+
+
+@case('index-before')
+def index_before(r):
+    (r.root / 'one').write_text('outer')
+    (r.root / 'two').write_text('inner')
+    tip = r.git('hash-object two')
+    peer = []
+    rc, _ = r.overlap('add one', 'create index.lock', 'add two', pause_candidate=True,
+                      receipt=lambda: peer.append(r.snapshot()), success=(None, True))
+    if rc:
+        r.refusal = peer[0]
+    r.expect(r.oid(':two').encode() == tip, 'LOST staged two')
+
+
+@case('split-before')
+def split_before(r):
+    (r.root / 'one').write_text('changed')
+    peer = []
+    rc, _ = r.overlap('add one', 'create index.lock', 'update-index --split-index', pause_candidate=True,
+                      receipt=lambda: peer.append(r.snapshot()), success=(None, True))
+    if rc:
+        r.refusal = peer[0]
+    shared = r.git('rev-parse --shared-index-path').decode()
+    r.expect(shared and (r.root / shared).is_file(), 'stale full index replaced split image')
+
+
+@case('config')
+@case('config-before')
+def config(r):
+    before = r.name == 'config-before'
+    r.overlap('config overlap.x first', 'create config.lock' if before else 'rename /config',
+              'config overlap.y second', pause_candidate=before, held=[] if before else ['config.lock'],
+              success=(True, before))
+    r.extra['config'] = r.git('config --get-regexp ^overlap')
+
+
+@case('gc')
+@case('gc-lock')
+@case('maintenance')
+def gc(r):
+    task = r.name == 'maintenance'
+    cmd = 'maintenance run --task=pack-refs' if task else 'gc --quiet'
+    path = 'objects/maintenance.lock' if task else 'gc.pid.lock' if r.name == 'gc-lock' else 'gc.pid'
+    point = 'after-rename ' if path == 'gc.pid' else 'after-create '
+    r.overlap(cmd, point + path, cmd, held=[path], success=(True, task),
+              receipt=lambda: r.expect(not (r.dot / 'packed-refs').exists(), 'peer ran despite maintenance lock'))
+    r.expect(not (r.dot / path).exists(), 'owner did not release ' + path)
+
+
+@case('graph')
+@case('chain')
+@case('graph-switch')
+@case('graph-before')
+def graph(r):
+    cmd = 'commit-graph write --reachable'
+    split = cmd + ' --split=no-merge'
+    if r.name in ('chain', 'graph-switch'):
+        r.git(split)
+        r.commit('three')
+    if r.name == 'graph-switch':
+        r.overlap(cmd, 'rename objects/info/commit-graph', split, held=['objects/info/commit-graph.lock'])
+    elif r.name == 'graph-before':
+        r.overlap(split, 'create commit-graph-chain.lock', cmd, pause_candidate=True, success=(None, True))
+    else:
+        chain = r.name != 'graph'
+        path = 'objects/info/' + ('commit-graphs/commit-graph-chain' if chain else 'commit-graph')
+        writer = split if chain else cmd
+        r.overlap(writer, 'rename ' + path, writer, held=[path + '.lock'], success=(True, False))
+    chainfile = r.dot / 'objects/info/commit-graphs/commit-graph-chain'
+    if chainfile.exists():
+        for oid in chainfile.read_text().splitlines():
+            r.expect(chainfile.with_name('graph-' + oid + '.graph').is_file(), 'dangling graph layer')
+
+
+@case('midx')
+@case('midx-chain')
+@case('midx-before')
+def midx(r):
+    r.git('repack -ad')
+    cmd = 'multi-pack-index write'
+    if r.name == 'midx-chain':
+        r.git(cmd + ' --incremental')
+        r.commit('three')
+        r.git('repack -d')
+        r.overlap(cmd + ' --incremental', 'rename multi-pack-index-chain', cmd,
+                  held=['objects/pack/multi-pack-index.d/multi-pack-index-chain.lock'], success=(True, None))
+    elif r.name == 'midx-before':
+        r.overlap(cmd, 'create multi-pack-index.lock', cmd + ' --bitmap', pause_candidate=True, success=(None, True))
+    else:
+        r.overlap(cmd, 'rename multi-pack-index', cmd, held=['objects/pack/multi-pack-index.lock'], success=(True, False))
+
+
+@case('midx-expire')
+def midx_expire(r):
+    blob = r.oid(':one')
+    r.git('pack-objects .git/objects/pack/pack', (blob + '\n').encode())
+    small = next(r.packs.glob('*.pack'))
+    r.git('repack -a')
+    large = next(p for p in r.packs.glob('*.pack') if p != small)
+    r.git('multi-pack-index write --preferred-pack=' + large.name)
+    r.overlap('multi-pack-index expire', 'after-rename multi-pack-index', 'multi-pack-index write',
+              pause_candidate=True, success=(None, True))
+    r.expect(r.git('cat-file blob ' + blob) == b'one', 'lost duplicate during expiry')
+
+
+@case('pack')
+@case('reverse')
+@case('idx')
+def receive(r):
+    r.git('repack -ad')
+    payload = r.run('pack-objects --stdout --revs', b'HEAD\n^HEAD~\n').stdout
+    stem = 'pack-' + payload[-20:].hex()
+    point = {'pack': 'after-link .pack', 'reverse': 'after-link .rev', 'idx': 'after-link .idx'}[r.name]
+    r.overlap('index-pack --stdin --rev-index', point, 'multi-pack-index write',
+              pause_candidate=True, stdin=payload)
+    for ext in ['pack', 'rev', 'idx']:
+        r.expect((r.packs / f'{stem}.{ext}').is_file(), f'missing received {ext}')
+    listed = (stem + '.idx').encode() in (r.packs / 'multi-pack-index').read_bytes()
+    r.expect(listed == (r.name == 'idx'), 'wrong MIDX visibility at ' + point)
+
+
+@case('bitmap')
+@case('mtimes')
+def sidecar(r):
+    cruft = r.name == 'mtimes'
+    if cruft:
+        blob = r.git('hash-object -w --stdin', b'cruft')
+    ext = '.mtimes' if cruft else '.bitmap'
+    op = 'rename ' if r.exe == GIT else 'link '
+    cmd = 'repack -ad ' + ('--cruft' if cruft else '--write-bitmap-index')
+    r.overlap(cmd, op + ext, 'rev-list --objects --all', pause_candidate=True)
+    for f in r.packs.glob('*' + ext):
+        r.expect(f.with_suffix('.idx').exists() and f.with_suffix('.pack').exists(), 'orphan ' + ext)
+    r.expect(any(r.packs.glob('*' + ext)), 'missing ' + ext)
+    if cruft:
+        r.expect(r.git('cat-file blob ' + blob.decode()) == b'cruft', 'LOST cruft')
+    else:
+        r.git('rev-list --test-bitmap HEAD')
+
+
+@case('server-refs')
+@case('retire')
+@case('retire-chain')
+@case('retire-promisor')
+def repack(r):
+    r.git('repack -ad')
+    old = next(r.packs.glob('*.pack'))
+    r.commit('three')
+    peer = {'server-refs': 'branch late', 'retire': 'multi-pack-index write',
+            'retire-chain': 'multi-pack-index write --incremental',
+            'retire-promisor': 'index-pack --stdin --promisor'}[r.name]
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack -ad', point, peer, pause_candidate=True,
+              other_input=old.read_bytes() if r.name == 'retire-promisor' else b'')
+    if r.name == 'server-refs':
+        r.expect((r.oid('late') + '\trefs/heads/late').encode() in (r.dot / 'info/refs').read_bytes(),
+                 'missing late ref from server info')
+    advertised = (r.dot / 'objects/info/packs').read_text().splitlines()
+    names = {line[2:] for line in advertised if line}
+    live = {p.name for p in r.packs.glob('*.pack')}
+    r.expect(names <= live, 'advertised retired pack')
+    if r.exe != GIT:
+        r.expect(names == live, 'installed pack not advertised')
+
+
+@case('info-packs')
+def info_packs(r):
+    r.git('repack -adn')
+    r.overlap('update-server-info', 'rename objects/info/packs', 'update-server-info')
+    for p in r.packs.glob('*.pack'):
+        r.expect('P ' + p.name in (r.dot / 'objects/info/packs').read_text().splitlines(), 'missing advertised pack')
+
+
+@case('prune')
+@case('prune-packed')
+def prune(r):
+    blob = r.git('hash-object -w --stdin', b'receipt').decode()
+    path = 'objects/' + blob[:2] + '/' + blob[2:]
+    if r.name == 'prune-packed':
+        r.git('pack-objects .git/objects/pack/pack', (blob + '\n').encode())
+        r.overlap('prune-packed', 'unlink ' + path, 'repack -ad --keep-unreachable', pause_candidate=True)
+    else:
+        r.overlap('prune --expire=now', 'after-unlink ' + path, 'hash-object -w --stdin',
+                  pause_candidate=True, other_input=b'receipt')
+    r.expect(r.git('cat-file blob ' + blob) == b'receipt', 'LOST blob ' + blob)
+
+
+@case('gc-roots')
+def gc_roots(r):
+    oid = r.git('hash-object -w --stdin', b'late-root').decode()
+    r.overlap('gc --prune=now --quiet', 'create gc.pid.lock', 'update-ref refs/tags/live ' + oid,
+              pause_candidate=True)
+    r.expect(r.git('cat-file blob refs/tags/live') == b'late-root', 'LOST newly rooted blob')
+
+
+@case('clone')
+def clone(r):
+    r.git('repack -ad')
+    r.overlap('clone --local -q . ../copy', 'after-link .pack', 'branch late', pause_candidate=True)
+    clone = r.snapshot(r.base / 'copy')
+    r.expect(clone['HEAD'] == (r.b + '\n').encode(), 'wrong clone tip')
+    r.extra['copy'] = clone
+
+
+@case('append')
+@case('append-before')
+def append(r):
+    r.git('branch earlier ' + r.a)
+    first = 'fetch --append . earlier'
+    second = 'fetch --append . main'
+    before = r.name == 'append-before'
+    r.overlap(first, 'append FETCH_HEAD', second, pause_candidate=before)
+    lines = (r.dot / 'FETCH_HEAD').read_bytes().splitlines()
+    r.extra['FETCH_HEAD'] = sorted(line.split(b'\t')[0] for line in lines)
+    r.expect(r.extra['FETCH_HEAD'] == sorted([r.a.encode(), r.b.encode()]),
+             f'LOST append: {r.extra["FETCH_HEAD"]}')
+
+
+@case('shallow')
+@case('shallow-before')
+@case('promisor')
+def fetch(r):
+    remote = r.base / 'source'
+    r.git('clone -q . ../source')
+    (remote / 'three').write_text('three')
+    r.git('add three', cwd=remote)
+    r.git('commit -qm three', cwd=remote)
+    new = r.git('rev-parse HEAD', cwd=remote)
+    r.git('config uploadpack.allowFilter true', cwd=remote)
+    r.git(['remote', 'add', 'origin', str(remote)])
+    if r.name == 'promisor':
+        r.overlap('fetch --filter=blob:none origin', 'link .idx', 'count-objects -v', pause_candidate=True)
+        markers = list(r.packs.glob('*.promisor'))
+        r.expect(markers and all(p.with_suffix('.idx').exists() for p in markers), 'missing promisor set')
+    else:
+        before = r.name == 'shallow-before'
+        r.overlap('fetch --depth=1 origin', 'create shallow.lock' if before else 'rename /shallow',
+                  'fetch --depth=2 origin', pause_candidate=before, held=[] if before else ['shallow.lock'],
+                  success=(None, True) if before else (True, False))
+        r.extra['shallow'] = (r.dot / 'shallow').read_bytes()
+    r.expect(r.oid('origin/main').encode() == new, 'LOST fetch tip')
+    r.extra['fetch'] = (r.dot / 'FETCH_HEAD').read_bytes().replace(str(remote).encode(), b'SOURCE')
+
+
+@case('worktree-init')
+@case('worktree-lock')
+@case('worktree-move')
+def worktree(r):
+    add = 'worktree add --detach ../linked HEAD'
+    path = 'worktrees/linked/locked'
+    root = r.base / 'linked'
+    if r.name == 'worktree-init':
+        r.overlap(add, 'after-create ' + path, 'worktree prune', held=[path])
+    else:
+        r.git(add)
+        if r.name == 'worktree-lock':
+            r.overlap('worktree lock --reason saving ../linked', 'after-create ' + path,
+                      'worktree remove ../linked', held=[path], success=(True, False))
+            r.extra['locked'] = (r.dot / path).read_bytes()
+        else:
+            (root / 'one').write_text('changed')
+            oid = r.git('hash-object one', cwd=root)
+            r.overlap('worktree move ../linked ../moved', 'rename moved', '-C ../linked add one', pause_candidate=True)
+            root = r.base / 'moved'
+            r.expect(r.git('rev-parse :one', cwd=root) == oid, 'LOST linked index')
+    r.extra['linked'] = r.snapshot(root)
+
+
+@case('merge')
+@case('rebase')
+@case('am')
+def journal(r):
+    if r.name == 'am':
+        data = r.run('format-patch -1 --stdout').stdout
+        r.git('reset --hard HEAD~')
+        first, peer, state = 'am', 'am', 'rebase-apply'
+    else:
+        data = b''
+        r.git('switch -qc side HEAD~')
+        r.commit('other')
+        r.git('switch -q main')
+        if r.name == 'merge':
+            r.git('merge --no-commit side')
+            first, peer, state = 'commit -qm merged', 'merge side', 'MERGE_HEAD'
+        else:
+            first, peer, state = 'rebase side', 'rebase side', 'rebase-merge'
+    r.overlap(first, 'rename refs/heads/main', peer, stdin=data, other_input=data,
+              held=[state, 'refs/heads/main.lock'], success=(True, False))
+    r.expect(not (r.dot / state).exists(), 'owner did not finish ' + state)
+    r.extra['state'] = sorted(p.name for p in r.dot.iterdir() if p.name.startswith(('MERGE_', 'rebase-')))
+
+
+def compare(a, b):
+    return [key for key in a.keys() | b.keys() if a.get(key) != b.get(key)]
+
+
+def pair(args):
+    name, base, trace, seeds = args
+    fn, table = CASES[name]
+    states, outcomes = [], []
+    for label, exe in [('control', GIT), ('mixed', FORI)]:
+        try:
+            r = Repo(base / name / label, exe, trace, table, seeds[table])
+            r.name = name
+            fn(r)
+            states.append(r.verify())
+            outcomes.append('/'.join(r.detail))
+            if r.errors:
+                return False, f'{name} {label} {outcomes}: {r.errors}'
+        except Exception as e:
+            return False, f'{name} {label}: {e!r}'
+    diff = compare(r.refusal, states[1]) if r.refusal is not None else compare(*states)
+    return not diff, f'{name} {" ".join(outcomes)}' + (f' differs: {sorted(diff)}' if diff else '')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cases', nargs='*')
+    parser.add_argument('-j', type=int, default=3)
+    args = parser.parse_args()
+    names = args.cases or list(CASES)
+    check(set(names) <= CASES.keys() and len(set(names)) == len(names), 'unknown or duplicate test')
+    check(GIT.is_file() and FORI.is_file(), 'set FORI_GIT and FORI to the built binaries')
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='overlap-') as td:
+        base = Path(td).resolve()
+        trace = build_trace(base)
+        seeds = {table: Repo(base / str(table), GIT, trace, table) for table in (False, True)}
+        r = Repo(base / 'negative', GIT, trace, False, seeds[False])
+        check(r.git('--version') == b'git version 2.98.0', 'expected Git 2.98.0')
+        r.git('branch receipt')
+        before = r.verify()
+        r.git('branch -D receipt')
+        lost = compare(before, r.verify())
+        check(not r.errors and set(lost) == {'refs', 'logs'}, ('negative control', lost, r.errors))
+        print('PASS negative: detected missing ref + log with clean fsck', flush=True)
+        failed = 0
+        with ThreadPoolExecutor(args.j) as pool:
+            for ok, desc in pool.map(pair, [(name, base, trace, seeds) for name in names]):
+                print('PASS' if ok else 'FAIL', desc, flush=True)
+                failed += not ok
+        print(f'{len(names)} pairs, {failed} failures, {time.monotonic()-start:.1f}s')
+        return int(bool(failed))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -75,16 +75,15 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
         b"show" => {
             let mut options = args;
-            let mut selector = b"0".as_slice();
+            let mut selector = None;
             if let Some((last, rest)) = args.split_last()
                 && !last.as_bytes().starts_with(b"-")
             {
-                selector = last.as_bytes();
+                selector = Some(last.as_bytes());
                 options = rest;
             }
             let Some((id, _)) = select(ctx, &*store, selector)? else {
-                eprintln!("No stash entries found.");
-                return Ok(ExitStatus::Failure);
+                return Ok(ExitStatus::Fatal);
             };
             let objects = ctx.objects::<H>()?;
             let mut buf = Vec::new();
@@ -106,12 +105,16 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     }
     Ok(ExitStatus::Success)
 }
-// Only selectors identifying an entry in refs/stash may pop or drop one.
+// Keep the original entry across the merge and its hooks. A concurrent
+// push changes reverse positions; the backend verifies the cut under lock.
+type Selection<H> = (Id<H>, Option<(usize, fori_refs::LogCut<H>)>);
+
 fn select<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
-    selector: &[u8],
-) -> Result<Option<(Id<H>, Option<usize>)>> {
+    argument: Option<&[u8]>,
+) -> Result<Option<Selection<H>>> {
+    let selector = argument.unwrap_or(b"0");
     let short = selector.strip_prefix(b"refs/").unwrap_or(selector);
     let digits = match short {
         b"stash" => b"0".as_slice(),
@@ -120,12 +123,29 @@ fn select<H: HashKind>(
     if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
         let n = revision::number(digits)?;
         let name = RefName::new(STASH)?;
-        if store.resolve(name)?.id.is_none() {
-            return Ok(None);
+        if store.resolve(name)?.id.is_some() {
+            let log = store.reflog(name)?;
+            if let Some(entry) = log.entries().rev().nth(n) {
+                return Ok(Some((entry.new, Some((n, log.stash_cut(n)?)))));
+            }
+            let label = if selector.starts_with(b"stash@{") { "stash" } else { "refs/stash" };
+            return Err(Error::invalid(format!("log for '{label}' only has {} entries", log.entries().count())));
         }
-        return Ok(store.reflog(name)?.entries().rev().nth(n).map(|entry| (entry.new, Some(n))));
+    } else {
+        match revision::resolve::<H>(ctx, selector) {
+            Ok(object) => return Ok(Some((object.id, None))),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(Some((revision::resolve::<H>(ctx, selector)?.id, None)))
+    match argument {
+        None => eprintln!("No stash entries found."),
+        Some(value) if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
+            eprintln!("error: refs/stash@{{{}}} is not a valid reference", String::from_utf8_lossy(value));
+        }
+        Some(value) => eprintln!("error: {} is not a valid reference", String::from_utf8_lossy(value)),
+    }
+    Ok(None)
 }
 
 fn validate<'a, H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &'a mut Vec<u8>) -> Result<Commit<'a, H>> {
@@ -395,15 +415,25 @@ pub(crate) fn create<H: HashKind>(
         })?;
     }
     let original;
+    let staged_image;
     let reverse = if staged {
         original = crate::restore::Leaves::read(&Store(&objects), Some(base.tree))?;
-        Some(staged::Reverse::prepare(ctx, &objects, &original, &snapshot)?)
+        // The reverse plan borrows names past publication of the refreshed index.
+        staged_image = Snapshot::read(&ctx.repo.layout.index_file)?;
+        Some(staged::Reverse::prepare(ctx, &objects, &original, &staged_image)?)
     } else {
         None
     };
     // A competing index writer must stop stash before it emits blobs or
     // updates refs/stash. Internal autostash callers own their lock order.
-    let reservation = capture.is_none().then(|| index::LockedIndex::reserve(ctx, &snapshot)).transpose()?;
+    let reservation = match capture.is_none().then(|| index::LockedIndex::reserve(ctx, &snapshot)).transpose() {
+        Ok(lock) => lock,
+        Err(error) => {
+            let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
+            eprintln!("error: {}\nerror: could not write index", reset::lock_message(path));
+            return Ok(ExitStatus::Fatal);
+        }
+    };
     let mut data = Vec::new();
     let mut edits = Vec::new();
     let mut transaction = objects.transaction();
@@ -417,7 +447,7 @@ pub(crate) fn create<H: HashKind>(
             }
             if staged {
                 unstaged_match = true;
-                break;
+                continue;
             }
             if !additions.contains(entry.path) {
                 edits.push(Edit::Remove(entry.path));
@@ -446,7 +476,7 @@ pub(crate) fn create<H: HashKind>(
         }
         if staged {
             unstaged_match = true;
-            break;
+            continue;
         }
         let oid = transaction.write(ObjectKind::Blob, &data)?;
         edits.push(Edit::Put(Entry { mode, id: oid, stat: StatData::default(), ..entry }));
@@ -473,9 +503,9 @@ pub(crate) fn create<H: HashKind>(
     }
     transaction.commit()?;
     let tree_store = Store(&objects);
-    // Explicit create leaves the saved index in place. Keep the TREE
-    // payload from that same traversal, as write_index_as_tree does.
-    let (index_tree, saved_cache) = if !push && capture.is_none() && !exact {
+    // Explicit create and staged --keep-index leave the saved index in
+    // place. Keep the TREE payload from the same traversal.
+    let (index_tree, saved_cache) = if (!push || staged && keep) && capture.is_none() && !exact {
         let (tree, payload) = fori_diff::trees_for_splice(&tree_store, &index.splice(&[], &Default::default())?)?;
         (tree, Some(payload))
     } else {
@@ -504,12 +534,6 @@ pub(crate) fn create<H: HashKind>(
             ctx.line(b"No local changes to save")?;
         }
         return Ok(ExitStatus::Success);
-    }
-    // A push will publish its cleanup index separately. Release the
-    // refresh lock before ref hooks, which may themselves inspect it.
-    let mut reservation = reservation;
-    if push {
-        drop(reservation.take());
     }
     let work_tree = if staged {
         index_tree
@@ -546,9 +570,30 @@ pub(crate) fn create<H: HashKind>(
         ctx.line(stash.hex().as_bytes())?;
         return Ok(ExitStatus::Success);
     }
+    // Refresh before the ref hook and before a path-limited cleanup can
+    // skip clean paths outside the selection. A hard reset must also see
+    // matching stats or it may needlessly replace those paths.
+    let filter_ran = refresh.filter_ran;
+    let snapshot = if refresh.is_empty() && saved_cache.is_none() {
+        drop(reservation);
+        snapshot
+    } else {
+        let lock = reservation.ok_or_else(|| Error::invalid("missing stash reservation"))?;
+        let mut checked = lock.bind(snapshot)?.check(ctx, refresh)?;
+        if let Some(payload) = saved_cache {
+            checked.prime(ctx, &payload)?;
+        }
+        checked.publish(ctx)?;
+        let updated = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if fori_diff::trees_from_index(&tree_store, &updated.index)? != index_tree {
+            return Err(Error::invalid("index changed while refreshing stash"));
+        }
+        updated
+    };
     if !snapshot.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed while stashing"));
     }
+    let index = &snapshot.index;
     save(ctx, store, stash, &summary)?;
     if !quiet {
         ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
@@ -580,7 +625,7 @@ pub(crate) fn create<H: HashKind>(
     extras.remove::<H>(ctx)?;
     // A hook or filter can replace paths after the scan. With neither,
     // reuse the very same index image and observations for reset --hard.
-    if reuse_scan && !refresh.filter_ran {
+    if reuse_scan && !filter_ran {
         return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
     }
     paths = selected;

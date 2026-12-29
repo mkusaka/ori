@@ -6,12 +6,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-struct Row<H: HashKind> {
-    id: Id<H>,
-    offset: u64,
-    crc: u32,
-    order: usize,
-    redundant: bool,
+pub(crate) struct Row<H: HashKind> {
+    pub(crate) id: Id<H>,
+    pub(crate) offset: u64,
+    pub(crate) crc: u32,
+    pub(crate) order: usize,
+    pub(crate) redundant: bool,
 }
 fn sidecar<H: HashKind>(path: &Path, mut data: Vec<u8>, checksum: Id<H>) -> Result<TempFile> {
     data.extend_from_slice(checksum.as_bytes());
@@ -22,15 +22,12 @@ fn sidecar<H: HashKind>(path: &Path, mut data: Vec<u8>, checksum: Id<H>) -> Resu
     file.write_all(&data).map_err(io_error)?;
     Ok(file)
 }
-fn indexes<H: HashKind>(batch: Batch<H>, v1: bool) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut rows = Vec::new();
+fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut fanout = [0u32; 256];
-    for (order, item) in batch.items.into_iter().enumerate() {
-        let (id, _) = item.resolved.ok_or_else(invalid)?;
-        let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
+    for row in &rows {
+        let bucket = usize::from(*row.id.as_bytes().first().ok_or_else(invalid)?);
         let count = fanout.get_mut(bucket).ok_or_else(invalid)?;
         *count = count.checked_add(1).ok_or_else(invalid)?;
-        rows.push(Row { id, order, offset: item.offset, crc: item.crc, redundant: item.redundant });
     }
     // lower_bound must pick the base that broke a REF_DELTA cycle.
     rows.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.redundant.cmp(&b.redundant)));
@@ -162,14 +159,29 @@ pub(super) fn install<H: HashKind>(
     opts: &ReceiveOptions,
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
-    let mut batch = batch;
-    let tail = std::mem::take(&mut batch.tail);
-    let checksum = batch.checksum;
-    let count = u32::try_from(batch.items.len()).map_err(|_| invalid())?;
+    let mut rows = Vec::with_capacity(batch.items.len());
+    for (order, item) in batch.items.into_iter().enumerate() {
+        let (id, _) = item.resolved.ok_or_else(invalid)?;
+        rows.push(Row { id, order, offset: item.offset, crc: item.crc, redundant: item.redundant });
+    }
+    let mut installed = install_rows(temp, rows, batch.checksum, dir, opts, mode)?;
+    installed.tail = batch.tail;
+    Ok(installed)
+}
+
+pub(crate) fn install_rows<H: HashKind>(
+    temp: Option<TempFile>,
+    rows: Vec<Row<H>>,
+    checksum: Id<H>,
+    dir: &Path,
+    opts: &ReceiveOptions,
+    mode: i32,
+) -> Result<ReceivedPack<H>> {
+    let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
     let pack = opts.pack_path.clone().unwrap_or_else(|| dir.join(format!("pack-{checksum}.pack")));
     let idx = opts.output.clone().unwrap_or_else(|| pack.with_extension("idx"));
     let rev = idx.with_extension("rev");
-    let (index, reverse) = indexes(batch, opts.index_v1)?;
+    let (index, reverse) = indexes(rows, opts.index_v1)?;
     if idx == pack
         || (!opts.no_reverse_index && (rev == idx || rev == pack))
         || (opts.keep.is_some() && pack.with_extension("keep") == idx)
@@ -301,7 +313,7 @@ pub(super) fn install<H: HashKind>(
             link(file, &path, false)?;
         }
     }
-    Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail })
+    Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail: Vec::new() })
 }
 
 #[cfg(test)]

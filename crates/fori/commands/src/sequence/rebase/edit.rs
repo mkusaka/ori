@@ -1,8 +1,9 @@
 //! Convert between the editor's short object names and the durable todo.
 use super::journal::HELP;
 use crate::{Context, ExitStatus, effects::sequence as state, ranges, revision};
-use fori_core::{Error, HashKind, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
+use std::ops::ControlFlow;
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
 pub(super) fn observe<H: HashKind>(
@@ -10,7 +11,8 @@ pub(super) fn observe<H: HashKind>(
     machine: &super::Replay<'_, H>,
     head: fori_core::Id<H>,
     command: Option<&[u8]>,
-) -> Result<Option<ExitStatus>> {
+    quiet: bool,
+) -> Result<ControlFlow<ExitStatus, Id<H>>> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let Some(command) = command else {
         let mut raw = Vec::new();
@@ -23,23 +25,100 @@ pub(super) fn observe<H: HashKind>(
             String::from_utf8_lossy(short),
             String::from_utf8_lossy(super::message::subject(commit.message()))
         );
-        return Ok(Some(ExitStatus::Success));
+        return Ok(ControlFlow::Break(ExitStatus::Success));
     };
     let text = String::from_utf8_lossy(command);
-    eprintln!("Executing: {text}");
+    if !quiet {
+        eprintln!("Executing: {text}");
+    }
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(OsStr::from_bytes(command)).current_dir(ctx.root()?);
     ctx.repo.child_env(&mut cmd);
-    if !cmd.status().map_err(|e| Error::io("exec", "/bin/sh", e))?.success() {
+    let result = cmd.status().map_err(|e| Error::io("exec", "/bin/sh", e))?;
+    let current = machine
+        .refs
+        .resolve(fori_refs::RefName::new(b"HEAD")?)?
+        .id
+        .ok_or_else(|| Error::invalid("missing HEAD after rebase exec"))?;
+    let dirty = changed(ctx, machine, current).map_err(|err| match err.reason() {
+        fori_core::Reason::Unsupported(reason) => {
+            Error::invalid(format!("cannot verify worktree after rebase exec: {reason}"))
+        }
+        _ => err,
+    })?;
+    // Git sequencer.c:do_exec. A successful command can still stop replay.
+    if !result.success() {
+        let detail = if dirty { "and made changes to the index and/or the working tree.\n" } else { "" };
         eprintln!(
-            "warning: execution failed: {text}\nYou can fix the problem, and then run\n\n  git rebase --continue\n\n"
+            "warning: execution failed: {text}\n{detail}You can fix the problem, and then run\n\n  git rebase --continue\n\n"
         );
-        return Ok(Some(ExitStatus::Failure));
+        return Ok(ControlFlow::Break(ExitStatus::Failure));
     }
-    if machine.refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id != Some(head) {
-        return Err(Error::invalid("HEAD changed by rebase exec"));
+    if dirty {
+        eprintln!(
+            "warning: execution succeeded: {text}\nbut left changes to the index and/or the working tree.\nCommit or stash your changes, and then run\n\n  git rebase --continue\n\n"
+        );
+        return Ok(ControlFlow::Break(ExitStatus::Failure));
     }
-    Ok(None)
+    Ok(ControlFlow::Continue(current))
+}
+
+pub(super) struct Replacement<H: HashKind> {
+    pub journal: super::Journal,
+    pub chain: super::Chain<H>,
+    pub updates: super::updates::Updates<H>,
+}
+
+/// An exec can amend HEAD, add a commit, or rewrite the remaining todo.
+/// Never overwrite those edits with the precomputed tail.
+pub(super) fn reload<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &super::Replay<'_, H>,
+    request: &super::Request<'_>,
+    journal: &super::Journal,
+    completed: usize,
+    old: Id<H>,
+    head: Id<H>,
+) -> Result<Option<Replacement<H>>> {
+    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    let (done, expected) = journal.split(completed)?;
+    let todo = crate::sequence::resume::read(&dir, "git-rebase-todo")?
+        .ok_or_else(|| Error::invalid("missing todo after rebase exec"))?;
+    if old == head && todo == expected {
+        return Ok(None);
+    }
+    let (journal, steps, _) = super::Journal::resume(done.to_vec(), &todo)?;
+    let saved = crate::sequence::resume::read(&dir, "update-refs")?;
+    let updates = super::updates::Updates::prepare(ctx, machine.refs, &journal, saved.as_deref())?;
+    let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
+    let chain = super::prepare(
+        ctx,
+        machine,
+        request,
+        super::Ready { tip: head, tree },
+        Default::default(),
+        (&steps, &journal),
+        tree,
+    )?;
+    super::merge::preflight::target(ctx, machine.objects, tree, chain.end.tree, Some(&chain.pending))?;
+    journal.begin(ctx)?;
+    Ok(Some(Replacement { journal, chain, updates }))
+}
+
+fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head: fori_core::Id<H>) -> Result<bool> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
+    let staged = !fori_diff::merge::staged_paths(&crate::stage::Store(machine.objects), tree, &image.index)?.is_empty();
+    let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
+    let mut dirty = false;
+    crate::status::refresh_after(ctx, &image, machine.objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+    if dirty {
+        eprintln!("error: cannot rebase: You have unstaged changes.");
+    }
+    if staged {
+        eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
+    }
+    Ok(staged || dirty)
 }
 
 fn word(line: &[u8]) -> (&[u8], &[u8]) {

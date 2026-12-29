@@ -79,17 +79,38 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
 }
 
 fn roots<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<Id<H>>> {
-    plan_roots(ctx, false)
+    let mut operations = Vec::new();
+    let mut roots = plan_roots(ctx, false, &mut operations)?;
+    roots.extend(operations);
+    Ok(roots)
 }
 
-pub(super) fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool) -> Result<Vec<Id<H>>> {
+/// Placement is not permission to expire. Git leaves operation-only objects
+/// loose or records them with their actual ages in cruft. Check the entire
+/// closure here, but don't promote it into a fresh ordinary pack. Retirement
+/// still requires a replacement and prune always includes operation roots.
+pub(super) fn mark_for_pack<H: HashKind>(
+    store: &ObjectStore<H>,
+    ctx: &Context<'_>,
+    expire_logs: bool,
+    seen: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let mut operations = Vec::new();
+    let ids = mark(store, plan_roots(ctx, expire_logs, &mut operations)?, seen)?;
+    for id in mark(store, operations, seen)? {
+        seen.remove(&id);
+    }
+    Ok(ids)
+}
+
+fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool, operations: &mut Vec<Id<H>>) -> Result<Vec<Id<H>>> {
     let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
     let mut roots = Vec::new();
     let layout = &ctx.repo.layout;
     let dirs = fsck::worktrees(layout)?;
     fsck::reference_roots(ctx, &dirs, !expire_logs, |id, _| roots.push(id))?;
     for dir in dirs {
-        operation_ids(&dir, &mut roots)?;
+        operation_ids(&dir, operations)?;
         // Root refs may have no loose file (notably ORIG_HEAD in reftable).
         let refs = fsck::worktree_refs::<H>(layout, &dir);
         // GC expires logs before repacking. Project the same cuts for planning
@@ -115,7 +136,7 @@ pub(super) fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool) -> R
             if key.is_root()
                 && let Some(id) = refs.resolve(key)?.id
             {
-                roots.push(id);
+                operations.push(id);
             }
         }
         let index = dir.join("index");
@@ -280,6 +301,11 @@ impl<H: HashKind> Horizon<H> {
         self.0.entry(id).or_insert(stamp);
     }
     pub(super) fn prune(self, ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
+        // The preceding repack already pruned verified duplicates. With
+        // no expiration candidates, a second scan can only find new writes.
+        if self.0.is_empty() {
+            return Ok(ExitStatus::Success);
+        }
         execute::<H>(ctx, Options { expiry, dry: false, verbose: false, tips: Vec::new() }, Some(self))
     }
 }

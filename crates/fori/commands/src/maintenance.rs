@@ -64,7 +64,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Some(t) if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,
             Some(t) if t.eq_ignore_ascii_case(b"loose-objects") => Task::Loose,
             Some(t) if t.eq_ignore_ascii_case(b"geometric-repack") => Task::Geometric,
-            Some(t) if query && t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
+            Some(t) if t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
             Some(t) if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
             Some(t) if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
             _ => return Err(Error::unsupported("maintenance task or option")),
@@ -90,7 +90,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if tasks.is_empty() {
         return Ok(ExitStatus::Success);
     }
-    if detach && !child && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric)) {
+    if detach
+        && !child
+        && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental))
+    {
         return background::spawn(ctx, "maintenance", rest);
     }
     let run = Invocation { auto, quiet, child };
@@ -140,7 +143,10 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
                 }
                 count >= limit
             }
-            Task::PackRefs => return Err(Error::unsupported("pack-refs auto query")),
+            Task::PackRefs => match ctx.repo.layout.ref_storage {
+                fori_repo::RefStorage::Files => crate::effects::refs::files::<H>(ctx)?.pack_required(|_| true)?,
+                fori_repo::RefStorage::Reftable => crate::effects::refs::tables::<H>(ctx)?.optimize_required()?,
+            },
         };
         if due {
             return Ok(true);
@@ -163,7 +169,9 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
         [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
-        _ if tasks.contains(&Task::Gc) || tasks.contains(&Task::Loose) => {
+        [Task::Incremental] if run.auto && !needed::<H>(ctx, tasks)? => Ok(ExitStatus::Success),
+        [Task::Incremental] => crate::multi_pack_index::incremental::<H>(ctx, run),
+        _ if tasks.contains(&Task::Gc) || tasks.contains(&Task::Loose) || tasks.contains(&Task::Incremental) => {
             Err(Error::unsupported("combined maintenance tasks"))
         }
         _ => group::<H>(ctx, run, tasks),
@@ -184,14 +192,13 @@ fn configured(ctx: &Context<'_>) -> Result<Vec<Task>> {
     {
         gc::check_auxiliary(ctx)?;
     }
-    for (name, default) in [("prefetch", false), ("incremental-repack", false)] {
-        if cfg.boolean(&format!("maintenance.{name}.enabled"), default)? {
-            return Err(Error::unsupported("configured maintenance task"));
-        }
+    if cfg.boolean("maintenance.prefetch.enabled", false)? {
+        return Err(Error::unsupported("configured maintenance task"));
     }
     let mut tasks = Vec::new();
     for (name, task, default) in [
         ("loose-objects", Task::Loose, false),
+        ("incremental-repack", Task::Incremental, false),
         ("geometric-repack", Task::Geometric, geometric),
         ("gc", Task::Gc, !geometric),
         ("commit-graph", Task::Graph, geometric),
@@ -286,8 +293,10 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
             return Ok(ExitStatus::Success);
         }
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-        if hooks.find("pre-auto-gc").is_some() || hooks.configured("pre-auto-gc")?.next().is_some() {
-            return Err(Error::unsupported("automatic maintenance hook threshold"));
+        if (hooks.find("pre-auto-gc").is_some() || hooks.configured("pre-auto-gc")?.next().is_some())
+            && !needed::<H>(ctx, tasks)?
+        {
+            return Ok(ExitStatus::Success);
         }
     }
     let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };

@@ -20,6 +20,7 @@ pub(crate) struct Pair<H: HashKind> {
     pub status: u8,
     pub score: u16,
     pub unknown: bool,
+    pub dirty: [u8; 2],
 }
 
 #[derive(Default)]
@@ -50,6 +51,7 @@ impl<H: HashKind> Queue<H> {
             status: stage::letter(change),
             score: 0,
             unknown: false,
+            dirty: *b"..",
         });
     }
 

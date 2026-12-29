@@ -3,7 +3,7 @@
 mod columns;
 pub(crate) mod long;
 mod renames;
-mod submodules;
+pub(crate) mod submodules;
 use crate::{
     Context, ExitStatus, output_error, revision,
     stage::{self, Snapshot},
@@ -17,12 +17,14 @@ use std::{ffi::OsString, io::Write, ops::Range, os::unix::ffi::OsStrExt};
 use submodules::Ignore;
 
 struct Options {
+    short_submodules: bool,
     v2: bool,
     long: bool,
     hints: bool,
     ignored: bool,
     ignore: Option<Ignore>,
     preview: bool,
+    amend: bool,
     paths: Option<fori_repo::Pathspec>,
     stage_all: bool,
     verbose: u8,
@@ -56,19 +58,49 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    report(ctx, args, false, false)
+    report(ctx, args, false, false, false, None)
 }
 
-pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString], all: bool) -> Result<ExitStatus> {
-    report(ctx, args, true, all)
+pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString], all: bool, amend: bool) -> Result<ExitStatus> {
+    report(ctx, args, true, all, amend, None)
 }
 
-fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bool) -> Result<ExitStatus> {
+pub(super) fn empty_commit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    report(ctx, args, true, false, false, Some((&mut output, true)))?;
+    Ok(output)
+}
+
+pub(super) fn draft(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    all: bool,
+    amend: bool,
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut comments = long::Comments { out: &mut output, prefix: prefix.to_vec(), start: true };
+    report(ctx, args, true, all, amend, Some((&mut comments, false)))?;
+    Ok(output)
+}
+
+fn report(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    preview: bool,
+    stage_all: bool,
+    amend: bool,
+    capture: Option<(&mut dyn std::io::Write, bool)>,
+) -> Result<ExitStatus> {
+    let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
+    let draft = capture.map(|(output, _)| output);
     let mut opts = Options {
         preview,
+        amend,
         paths: None,
         stage_all,
         verbose: 0,
+        short_submodules: false,
         v2: false,
         long: false,
         hints: true,
@@ -176,8 +208,9 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
         None => porcelain || opts.nul || ctx.repo.config.boolean("status.aheadbehind", true)?,
     };
     opts.long = !short && !porcelain && !opts.nul;
+    opts.short_submodules = short && !porcelain && !opts.nul;
     if opts.long {
-        opts.hints = ctx.repo.config.boolean("advice.statushints", true)?;
+        opts.hints = hints && ctx.repo.config.boolean("advice.statushints", true)?;
         for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"] {
             let path = ctx.repo.layout.git_dir.join(state);
             if path.try_exists().map_err(|e| Error::io("inspect status state", &path, e))? {
@@ -185,15 +218,15 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
             }
         }
     }
-    if !porcelain && !opts.nul {
+    if draft.is_none() && !porcelain && !opts.nul {
         opts.colours = ctx.colour("status")?;
     }
     if !opts.nul && (opts.v2 || !porcelain) && ctx.repo.config.boolean("status.relativepaths", true)? {
         opts.prefix.clone_from(&ctx.repo.layout.prefix);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => collect::<Sha1>(ctx, &opts),
-        Format::Sha256 => collect::<Sha256>(ctx, &opts),
+        Format::Sha1 => collect::<Sha1>(ctx, &opts, draft),
+        Format::Sha256 => collect::<Sha256>(ctx, &opts, draft),
     }
 }
 
@@ -209,10 +242,25 @@ struct Record<H: HashKind> {
     sub: [u8; 4],
 }
 
-fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+fn collect<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: &Options,
+    draft: Option<&mut dyn std::io::Write>,
+) -> Result<ExitStatus> {
     ctx.root()?;
     let layout = &ctx.repo.layout;
     let base = Snapshot::<H>::read(&layout.index_file)?;
+    let prepare_commit = opts.preview && draft.is_none();
+    if prepare_commit {
+        crate::effects::index::check_write_config(ctx)?;
+        if base.index.extension(b"sdir").is_some() {
+            return Err(Error::unsupported("commit preview with sparse index"));
+        }
+        if !base.index.racy().is_empty() {
+            let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+            working::preflight_racy(&base, &mut cleaner)?;
+        }
+    }
     let store = ctx.objects()?;
     ctx.repo.config.boolean("index.skiphash", false)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
@@ -258,7 +306,19 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let mut names = Vec::new();
     let empty = Item { mode: 0, id: Id::null() };
     let mut conflicts = base.index.cursor();
-    stage::changes(&store, head.id, &base.index, false, |change| {
+    // An amend compares the index to HEAD's first parent. Tracking still
+    // describes the current branch tip, not that parent.
+    let baseline = if opts.amend {
+        let id = head.id.ok_or_else(|| Error::invalid("You have nothing to amend."))?;
+        let mut data = Vec::new();
+        if store.read(&id, &mut data)? != ObjectKind::Commit {
+            return Err(Error::corrupt("expected commit"));
+        }
+        fori_history::Commit::<H>::parse(&data)?.parents().next()
+    } else {
+        head.id
+    };
+    stage::changes(&store, baseline, &base.index, false, |change| {
         if let Some(spec) = &opts.paths
             && !spec.matches(change.path, None)?
         {
@@ -328,8 +388,8 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         }
     }
     if opts.stage_all {
-        // Project tracked worktree changes into the staged column without
-        // writing objects or refreshing the user's real index for a preview.
+        // Project tracked changes before preparing the temporary index so
+        // all display checks precede staging and the real index stays intact.
         for r in &mut records {
             if r.y == b'.' || r.stages.is_some() {
                 continue;
@@ -376,12 +436,17 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         if twice && records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
             patch.extend_from_slice(b"Changes to be committed:\n");
         }
-        crate::diff_tree::status_patch::<H>(ctx, true, twice, &mut patch)?;
+        let from = match (opts.amend || opts.stage_all, baseline) {
+            (true, None) => Some(hash_object::<H>(ObjectKind::Tree, b"")?),
+            (true, id) => id,
+            _ => None,
+        };
+        crate::diff_tree::status_patch::<H>(ctx, !opts.stage_all, twice, from, &mut patch)?;
         if twice && records.iter().any(|r| r.y != b'.') {
             patch.extend_from_slice(
                 b"--------------------------------------------------\nChanges not staged for commit:\n",
             );
-            crate::diff_tree::status_patch::<H>(ctx, false, true, &mut patch)?;
+            crate::diff_tree::status_patch::<H>(ctx, false, true, None, &mut patch)?;
         }
     }
     let mut listing = Listing {
@@ -487,7 +552,25 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     } else {
         None
     };
-    if !opts.stage_all
+    // builtin/commit.c:dry_run_commit still calls prepare_index. As-is
+    // commits publish the cache-tree and its objects; -a rolls back the
+    // temporary index but leaves the staged objects. A draft collected for
+    // an editor or an empty-commit diagnostic must do neither.
+    if prepare_commit && base.index.conflicts().next().is_none() {
+        if opts.stage_all {
+            let (locked, staged) = crate::add::tracked(ctx, base)?;
+            let mut checked = locked.check(ctx, staged)?;
+            checked.tree(ctx, &store)?;
+            drop(checked.close(ctx)?);
+        } else {
+            updates.force_write = false;
+            let locked = working::LockedIndex::after_preflight(ctx, base)?;
+            let mut checked = locked.check(ctx, updates)?;
+            checked.tree(ctx, &store)?;
+            checked.publish(ctx)?;
+        }
+    } else if draft.is_none()
+        && !opts.stage_all
         && !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
@@ -501,14 +584,16 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     if opts.long {
         records.sort_unstable_by_key(|r| names.get(r.name.clone()));
         let mut comment;
-        let out: &mut dyn Write = if let Some(prefix) = prefix {
+        let out: &mut dyn Write = if let Some(out) = draft {
+            out
+        } else if let Some(prefix) = prefix {
             comment = long::Comments { out: ctx.out, prefix, start: true };
             &mut comment
         } else {
             ctx.out
         };
         out.write_all(&header).map_err(output_error)?;
-        long::display(out, opts, &listing, &records, &names, head.id.is_none(), stash)?;
+        long::display(out, opts, &listing, &records, &names, baseline.is_none(), stash)?;
         return Ok(result);
     }
     ctx.out.write_all(&header).map_err(output_error)?;
@@ -668,13 +753,10 @@ fn submodule<H: HashKind>(
     if cwd.components().count() > 128 {
         return Err(Error::unsupported("submodule depth"));
     }
-    let mut repo = fori_repo::Repository::discover(&cwd, &ctx.overrides)?;
+    let mut repo = fori_repo::Repository::discover_child(&cwd, &ctx.overrides)?;
     if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
         return Err(Error::unsupported("submodule layout"));
     }
-    // GIT_INDEX_FILE selects the superproject image. A nested status must
-    // read the child's index and query its monitor with the child's cursor.
-    repo.layout.index_file = repo.layout.git_dir.join("index");
     repo.optional_locks = false;
     let head = revision::head::<H>(&repo.layout)?;
     if ignore_dirty {
@@ -704,7 +786,12 @@ fn submodule<H: HashKind>(
     let mut watch = crate::monitor::query(&child.repo, &base)?;
     let seen =
         if watch.active { watch.scan(&child.repo, &base, listing)? } else { scan(&child.repo, &base.index, listing)? };
-    refresh(&child, &base, &store, &seen, listing, |_, _, _, _| modified = true)?;
+    // A nested S..U is untracked all the way up, not a content change.
+    let mut nested_untracked = false;
+    refresh(&child, &base, &store, &seen, listing, |_, _, _, sub| {
+        nested_untracked |= sub[3] == b'U';
+        modified |= sub != *b"S..U";
+    })?;
     {
         let [_, commit, dirty, untracked] = &mut state;
         if head.id != Some(id) {
@@ -713,7 +800,7 @@ fn submodule<H: HashKind>(
         if modified {
             *dirty = b'M';
         }
-        if seen.untracked.iter().next().is_some() {
+        if nested_untracked || seen.untracked.iter().next().is_some() {
             *untracked = b'U';
         }
     }
@@ -820,7 +907,12 @@ fn display<H: HashKind>(
             )
             .map_err(output_error)?;
         } else {
-            for (c, colour) in [(r.x, staged), (r.y, changed)] {
+            let y = match (opts.short_submodules, r.y, r.sub) {
+                (true, b'M', [b'S', b'.', b'M', _]) => b'm',
+                (true, b'M', [b'S', b'.', b'.', b'U']) => b'?',
+                _ => r.y,
+            };
+            for (c, colour) in [(r.x, staged), (y, changed)] {
                 if c == b'.' {
                     buf.push(b' ');
                 } else {

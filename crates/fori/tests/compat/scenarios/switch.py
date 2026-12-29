@@ -98,6 +98,17 @@ def ref_nul(r):
     yield step('update-ref', '--stdin', '-z', data=b'delete refs/heads/one\0')
 
 
+def ref_eof(r):
+    seed(r)
+    for record in (b'symref-update refs/heads/alias\0refs/heads/main\0',
+                   b'symref-delete refs/heads/alias\0',
+                   b'create refs/heads/one\0HEAD\0update refs/heads/two\0HEAD\0',
+                   b'create refs/heads/one\0\0', b'create refs/heads/one\0unknown\0',
+                   b'update refs/heads/one\0HEAD\0unknown\0'):
+        yield step('update-ref', '--stdin', '--no-deref', '-z', data=record)
+    assert r.call(r.git, ['rev-parse', '--verify', 'refs/heads/one'])[0] != 0
+
+
 def ref_hooks(r):
     seed(r)
     r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
@@ -385,6 +396,63 @@ def stash_empty_dirs(r):
     assert not (r.root / 'ignored').exists()
 
 
+def missing_parent(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '-b', 'other', '../linked')
+    r.cwd = r.base / 'linked'
+    for args in [('stash', 'push', '-u'), ('reset', '--hard'), ('restore', '-SW', '--', 'dir')]:
+        (r.cwd / 'dir').mkdir()
+        leaf = r.cwd / 'dir/sub'
+        leaf.write_bytes(b'staged\n')
+        r.setup('add', 'dir/sub')
+        leaf.unlink()
+        yield step(*args)
+        assert not leaf.parent.exists()
+    assert r.setup('show', 'stash:dir/sub') == b'staged\n'
+
+
+def stash_missing(r):
+    seed(r)
+    for args in [('pop',), ('pop', '-q'), ('apply',), ('drop',), ('show',), ('branch', 'topic'),
+                 ('pop', '0'), ('drop', 'stash@{0}'), ('show', 'missing')]:
+        yield step('stash', *args)
+    r.write('a', b'saved\n')
+    r.setup('stash', 'push')
+    yield step('stash', 'pop', '2')
+    yield step('stash', 'show', 'stash@{2}')
+    assert r.setup('show', 'stash:a') == b'saved\n'
+
+
+def stash_obstructed_extras(r):
+    seed(r)
+    r.setup('worktree', 'add', '-b', 'other', '../linked')
+    r.cwd = r.base / 'linked'
+    (r.cwd / '.gitignore').write_bytes(b'*.tmp\n')
+    (r.cwd / 'shape').mkdir()
+    (r.cwd / 'shape/nested').write_bytes(b'saved\n')
+    (r.cwd / 'zzz').write_bytes(b'later\n')
+    r.setup('stash', 'push', '-u', '-m', 'extras')
+    r.cwd = r.root
+    r.write('shape', b'keep\n')
+    (r.root / 'outside').mkdir()
+    for symlink in (False, True):
+        if symlink:
+            (r.root / 'shape').symlink_to('outside')
+        yield step('stash', 'pop')
+        assert (r.root / '.gitignore').read_bytes() == b'*.tmp\n'
+        assert not (r.root / 'zzz').exists() and not (r.root / 'outside/nested').exists()
+        assert r.setup('show', 'stash^3:shape/nested') == b'saved\n'
+        if not symlink:
+            assert (r.root / 'shape').read_bytes() == b'keep\n'
+        (r.root / 'shape').unlink()
+        (r.root / '.gitignore').unlink()
+    r.write('shape/nested', b'keep\n')
+    yield step('stash', 'pop')
+    assert (r.root / 'shape/nested').read_bytes() == b'keep\n'
+    assert (r.root / 'zzz').read_bytes() == b'later\n'
+    assert r.setup('stash', 'list')
+
+
 def stash_conflict_extras(r):
     seed(r)
     r.setup('worktree', 'add', '-b', 'other', '../linked')
@@ -505,6 +573,22 @@ def stash_refresh(r):
     yield step('stash', 'create')
 
 
+def stash_dirty_refresh(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'two')
+    for args in [['--', 'b'], ['-u', '--', 'u'], ['--staged', '-k'], [], ['-k']]:
+        r.setup('reset', '--hard', '-q')
+        r.setup('read-tree', 'HEAD')
+        os.utime(r.root / 'a', (1577880000, 1577880000))
+        r.write('b', b'new\n')
+        r.setup('add', 'b')
+        r.write('u', b'untracked\n')
+        yield step('stash', 'push', *args)
+        assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', 'a')
+
+
 def stash_empty_index(r):
     seed(r)
     r.setup('rm', '-q', 'a')
@@ -587,7 +671,12 @@ def stash_staged_paths(r):
     yield step('stash', 'push', '--staged', '--', 'a')
     r.write('b', b'also staged\n')
     r.setup('add', 'a', 'b')
-    yield step('stash', 'push', '--staged', '--', 'a')
+    # b is reversed on disk but retains the staged stat. Keep its old
+    # inode live even if creation and replacement share a clock tick.
+    with (r.root / 'b').open('rb') as prior:
+        yield step('stash', 'push', '--staged', '--', 'a')
+        assert (r.root / 'b').read_bytes() == b'b\n'
+        assert r.setup('show', ':b') == prior.read() == b'also staged\n'
     yield step('stash', 'show')
 
 
@@ -1200,6 +1289,23 @@ def worktree_remote(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def checkout_ambiguous(r):
+    seed(r)
+    r.write('all', b'hello\n')
+    r.setup('add', 'all')
+    r.setup('commit', '-qm', 'all')
+    r.setup('branch', 'a')
+    r.write('all', b'local\n')
+    yield step('checkout', 'a', 'all')
+    assert (r.root / 'all').read_bytes() == b'local\n'
+    (r.root / 'sub').mkdir()
+    yield step('-C', 'sub', 'checkout', 'a', '../all')
+    r.write('sub/a', b'local\n')
+    yield step('-C', 'sub', 'checkout', 'a', '../all')
+    yield step('checkout', 'HEAD', 'main', '--')
+    yield step('checkout', 'a', '--', 'all')
+
+
 def checkout_tracking(r):
     seed(r)
     r.setup('branch', '--track', 'behind', 'main')
@@ -1277,6 +1383,38 @@ def worktree_relative(r):
     yield step('worktree', 'list', '--porcelain', '-z')
     r.cwd = r.base / 'linkwt'
     yield step('status', '--porcelain')
+
+
+def relative_repair(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../side')
+    side = r.base / 'side'
+    link = side / '.git'
+    back = r.root / '.git/worktrees/side/gitdir'
+    for args, relative in [(['--relative-paths', '../side'], True), (['../side'], False),
+                           (['--relative-paths'], True), (['--no-relative-paths'], False)]:
+        yield step('worktree', 'repair', *args)
+        assert link.read_bytes().startswith(b'gitdir: ../') == relative
+        assert back.read_bytes().startswith(b'../') == relative
+        assert r.setup('-C', '../side', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    r.setup('config', 'worktree.useRelativePaths', 'true')
+    link.unlink()
+    yield step('worktree', 'repair')
+    assert link.read_bytes() == b'gitdir: ../repo/.git/worktrees/side\n'
+    assert r.setup('-C', '../side', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+
+
+def relative_move(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '--relative-paths', '../linkwt')
+    (r.base / 'nested').mkdir()
+    for mode, src, dest in [('false', 'linkwt', 'nested/absolute'),
+                            ('true', 'nested/absolute', 'relative'),
+                            ('true', 'relative', 'nested/again')]:
+        r.setup('config', 'worktree.useRelativePaths', mode)
+        yield step('worktree', 'move', '../' + src, '../' + dest)
+        assert r.setup('-C', '../' + dest, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        yield step('worktree', 'list', '--porcelain', '-z')
 
 
 def relative_manage(r):
@@ -1362,14 +1500,16 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bad-head': worktree_bad_head,
-         'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
-         'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,
+         'update-ref.eof': ref_eof, 'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
+         'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,
+         'checkout.ambiguous': checkout_ambiguous, 'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,
          'switch.spelling': spelling, 'worktree.bisect': worktree_bisect, 'stash.cache': stash_cache,
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
-         'worktree.relative-manage': relative_manage,
+         'worktree.relative-manage': relative_manage, 'worktree.relative-move': relative_move,
+         'worktree.relative-repair': relative_repair,
          'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.filter': reset_filter, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,

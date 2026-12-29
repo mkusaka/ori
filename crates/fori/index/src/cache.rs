@@ -44,7 +44,7 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         }
         Ok(Self { name, valid, children })
     }
-    pub(super) fn invalidate(&mut self, path: &[u8]) {
+    pub fn invalidate(&mut self, path: &[u8]) {
         self.valid = None;
         let mut components = path.splitn(2, |&c| c == b'/');
         let Some(name) = components.next() else { return };
@@ -80,6 +80,15 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
 impl<H: HashKind> Index<H> {
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'_, H>>> {
         self.extension(b"TREE").map(|data| Self::decode_cache(data, self.len())).transpose()
+    }
+    /// Decode the cache from a full tree checkout before replacing marker
+    /// entries by unmerged stages. It must describe that exact checkout.
+    pub fn checkout_cache(data: &[u8], count: usize, target: Id<H>) -> Result<CacheTree<'_, H>> {
+        let tree = Self::decode_cache(data, count)?;
+        if tree.valid != Some((count, target)) {
+            return Err(bad());
+        }
+        Ok(tree)
     }
     pub(super) fn decode_cache(mut data: &[u8], count: usize) -> Result<CacheTree<'_, H>> {
         let root = CacheTree::parse(&mut data, 0)?;

@@ -1,11 +1,12 @@
 use super::shallow::Boundary;
+use super::source::Download;
 use super::{
     negotiate::{self, Algorithm},
     transport_error,
 };
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_net::{protocol::Depth, session::Session};
+use fori_net::protocol::Depth;
 use fori_odb::{FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
 use fori_refs::RefStore;
 
@@ -43,6 +44,12 @@ impl Keep {
 }
 
 impl Options<'_> {
+    // Only an explicit -k/--keep may create a marker on a reused pack.
+    // Clones and the unpack threshold protect newly installed packs only.
+    pub(crate) fn explicit_keep(&mut self, requested: bool) {
+        self.receive.explicit_keep = requested;
+    }
+
     pub(crate) fn thin(&mut self, enabled: bool) {
         self.receive.fix_thin = enabled;
     }
@@ -114,12 +121,31 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
 
 pub(crate) fn fetch<H: HashKind>(
     options: &Options<'_>,
-    mut session: Session<H>,
+    session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     tips: impl Iterator<Item = Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
+    match try_fetch(options, session, depth, refs, store, tips)? {
+        Receipt::Success(pack) => Ok(pack),
+        Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
+    }
+}
+
+pub(crate) enum Receipt<H: HashKind> {
+    Success(Option<ReceivedPack<H>>),
+    MissingPrerequisites,
+}
+
+pub(crate) fn try_fetch<H: HashKind>(
+    options: &Options<'_>,
+    session: Download<H>,
+    depth: Option<Depth>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    tips: impl Iterator<Item = Id<H>>,
+) -> Result<Receipt<H>> {
     let mut wants: Vec<_> = tips.collect();
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -140,8 +166,24 @@ pub(crate) fn fetch<H: HashKind>(
     }
     if wants.is_empty() {
         session.finish().map_err(transport_error)?;
-        return Ok(None);
+        return Ok(Receipt::Success(None));
     }
+    let mut session = match session {
+        Download::Wire(session) => session,
+        Download::Bundle(source) => {
+            // transport.c:fetch_refs_from_bundle always runs index-pack,
+            // including for small packs and thin incremental bundles.
+            if !source.verify_prerequisites(store, options.dir)? {
+                return Ok(Receipt::MissingPrerequisites);
+            }
+            let mut receive = options.receive.clone();
+            receive.fix_thin = true;
+            receive.keep = None;
+            let incoming = store.receive(source.pack, &receive)?;
+            let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
+            return Ok(Receipt::Success(Some(verified.install()?)));
+        }
+    };
     let mut haves = Vec::new();
     // Promisor retrieval uses noop: an existing commit does not imply
     // that its referenced blobs are present in a partial repository.
@@ -229,5 +271,5 @@ pub(crate) fn fetch<H: HashKind>(
         boundary.prepare_clone(store)?;
     }
     boundary.commit(store)?;
-    Ok(installed)
+    Ok(Receipt::Success(installed))
 }

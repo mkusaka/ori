@@ -1,5 +1,7 @@
 mod cleanup;
 mod cone;
+mod convert;
+pub(crate) use convert::{SparseTree, read_expanded};
 mod metadata;
 mod modify;
 mod reapply;
@@ -104,7 +106,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"add" => modify::run(ctx, Operation::Add, args),
         b"disable" => modify::run(ctx, Operation::Disable, args),
         b"list" if args.is_empty() => list(ctx),
-        b"reapply" if args.is_empty() => reapply::run(ctx),
+        b"reapply" => modify::run(ctx, Operation::Reapply, args),
         b"check-rules" => check(ctx, args),
         _ => Err(Error::unsupported("sparse-checkout subcommand or option")),
     }

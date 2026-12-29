@@ -42,7 +42,7 @@ fn create<H: HashKind>(ctx: &mut Context<'_>, strict: bool) -> Result<ExitStatus
     policy.configure::<H>(FsckScope::Local, &ctx.cwd, entries)?;
     let mut raw = Vec::new();
     io::stdin().lock().read_to_end(&mut raw).map_err(|e| Error::io("read tag", "stdin", e))?;
-    policy.inspection::<H>(true).check(&Id::null(), ObjectKind::Tag, &raw, |target, expected| {
+    let checked = policy.inspection::<H>(true).check(&Id::null(), ObjectKind::Tag, &raw, |target, expected| {
         let actual = replacements.resolve(target)?;
         let (kind, size) = objects.header(&actual)?;
         if kind != expected {
@@ -57,7 +57,18 @@ fn create<H: HashKind>(ctx: &mut Context<'_>, strict: bool) -> Result<ExitStatus
             return Err(Error::corrupt("invalid tag target"));
         }
         Ok(())
-    })?;
+    });
+    if let Err(err) = checked {
+        if matches!(err.reason(), fori_core::Reason::Corrupt(_)) {
+            let _ = writeln!(
+                io::stderr(),
+                "error: tag input does not pass fsck: {}",
+                fori_odb::Inspection::<H>::diagnostic(&err, &raw)
+            );
+            return Err(Error::invalid("tag on stdin did not pass our strict fsck check"));
+        }
+        return Err(err);
+    }
     let id = objects.write(ObjectKind::Tag, &raw)?;
     ctx.line(id.hex().as_bytes())?;
     Ok(ExitStatus::Success)

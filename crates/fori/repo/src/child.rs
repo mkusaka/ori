@@ -38,10 +38,35 @@ pub(crate) fn parameters(args: &[OsString]) -> Option<OsString> {
     Some(OsString::from_vec(out))
 }
 impl Repository {
+    /// A repository-local override in the process environment belongs only
+    /// to the top-level command, not to its in-process submodule operations.
+    pub fn local_env(&self, key: &str) -> Option<OsString> {
+        if self.nested { None } else { env::var_os(key) }
+    }
+
     /// Environment shared by commands, filters, and hooks launched from the
     /// repository root. A hook's prospective index is supplied by its caller.
     pub fn child_env(&self, cmd: &mut Command) {
         fori_core::child::prepare_path(cmd);
+        if self.nested {
+            // Git's sanitize_repo_env keeps command configuration, not
+            // repository-local variables. GIT_DIR and GIT_PREFIX follow.
+            for name in [
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_CONFIG",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_WORK_TREE",
+                "GIT_IMPLICIT_WORK_TREE",
+                "GIT_GRAFT_FILE",
+                "GIT_INDEX_FILE",
+                "GIT_NO_REPLACE_OBJECTS",
+                "GIT_REPLACE_REF_BASE",
+                "GIT_SHALLOW_FILE",
+                "GIT_COMMON_DIR",
+            ] {
+                cmd.env_remove(name);
+            }
+        }
         cmd.env("GIT_PREFIX", OsStr::from_bytes(&self.layout.prefix));
         if let Some(dir) = &self.child_git_dir {
             cmd.env("GIT_DIR", dir);

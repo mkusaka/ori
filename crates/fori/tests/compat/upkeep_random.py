@@ -79,6 +79,7 @@ def trial(base, git, fori, number, commands):
     initial = objects(repo)
     saved = base / 'saved'
     shutil.copytree(repo.root, saved, symlinks=True)
+    mismatches = 0
     for command in commands:
         answers = []
         for tool in (git, fori):
@@ -96,10 +97,17 @@ def trial(base, git, fori, number, commands):
                 repo.setup('commit-graph', 'verify')
             answers.append(objects(repo))
         expected, actual = answers
-        if expected != actual:
-            raise AssertionError((number, kind, command, 'lost', sorted(expected - actual),
-                                  'extra', sorted(actual - expected)))
-        print(number, kind, *command, len(initial), '->', len(actual), flush=True)
+        lost, extra = expected - actual, actual - expected
+        if lost:
+            raise AssertionError((number, kind, command, 'lost', sorted(lost), 'extra', sorted(extra)))
+        if extra:
+            # Keep the share red, but finish the other independent trials so
+            # over-retention cannot obscure a later loss in the same share.
+            mismatches += 1
+            print(number, kind, *command, 'lost', [], 'extra', sorted(extra), flush=True)
+        else:
+            print(number, kind, *command, len(initial), '->', len(actual), flush=True)
+    return mismatches
 
 
 def main():
@@ -111,9 +119,12 @@ def main():
     parser.add_argument('--command', type=int, choices=range(len(COMMANDS)), action='append')
     args = parser.parse_args()
     selected = [COMMANDS[i] for i in args.command] if args.command else COMMANDS
+    mismatches = 0
     for number in range(args.start, args.start + args.count):
         with TemporaryDirectory() as tmp:
-            trial(Path(tmp), args.upstream.resolve(), args.fori.resolve(), number, selected)
+            mismatches += trial(Path(tmp), args.upstream.resolve(), args.fori.resolve(), number, selected)
+    if mismatches:
+        raise SystemExit(f'{mismatches} retained-object sets differed')
 
 
 if __name__ == '__main__':

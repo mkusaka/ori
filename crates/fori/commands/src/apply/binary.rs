@@ -78,7 +78,7 @@ impl Binary {
     }
     pub(super) fn apply<H: HashKind>(
         &self,
-        store: &ObjectStore<H>,
+        store: Option<&ObjectStore<H>>,
         patch: &Patch<'_>,
         base: &[u8],
     ) -> Result<Option<Vec<u8>>> {
@@ -95,6 +95,7 @@ impl Binary {
         let data = if let Some(body) = &self.0 {
             body.apply(base)?
         } else {
+            let Some(store) = store else { return Ok(None) };
             let mut bytes = Vec::new();
             if !store.contains(&after)? || store.read(&after, &mut bytes)? != ObjectKind::Blob {
                 return Ok(None);

@@ -46,7 +46,35 @@ def update_gitlink(r):
     r.setup('add', 'sub')
     r.setup('commit', '-qm', 'link')
     r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'two')
+    yield step('diff', '--raw', '--no-abbrev')
     yield step('add', 'sub')
+
+
+def gitlink_environment(r):
+    seed(r)
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, 'sub')
+    r.write('sub/doc', b'original\n')
+    r.setup('-C', 'sub', 'add', 'doc')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.setup('add', 'sub')
+    r.setup('commit', '-qm', 'link')
+    r.setup('-C', 'sub', 'config', 'core.fsmonitor', '.git/monitor')
+    r.setup('-C', 'sub', 'config', 'core.fsmonitorHookVersion', '2')
+    r.write('sub/.git/monitor', br'''#!/bin/sh
+printf '%s:%s:%s:%s:%s\n' "$GIT_DIR" "${GIT_INDEX_FILE+set}" "${GIT_OBJECT_DIRECTORY+set}" "${GIT_WORK_TREE+set}" "${GIT_COMMON_DIR+set}" >>.git/seen
+printf 'token\000/\000'
+''').chmod(0o755)
+    git = r.root / '.git'
+    parent = dict(GIT_INDEX_FILE=git / 'index', GIT_OBJECT_DIRECTORY=git / 'objects',
+                  GIT_WORK_TREE=r.root, GIT_DIR=git, GIT_COMMON_DIR=git)
+    r.env.update({key: str(value) for key, value in parent.items()})
+    try:
+        yield step('--no-optional-locks', 'status', '--porcelain=v2', '-z')
+        r.write('sub/doc', b'changed in the child\n')
+        yield step('--no-optional-locks', 'status', '--porcelain=v2', '-z')
+    finally:
+        for key in parent:
+            r.env.pop(key)
 
 
 def split_add(r):
@@ -350,7 +378,7 @@ def command(*args):
 
 cases = {'official-ci.' + f.__name__.replace('_', '-'): f for f in (
     checkout_head, checkout_implicit, checkout_unborn, checkout_unmerged, checkout_skip,
-    gitlink, update_gitlink, split_add, bad_modes, trace_setup, fetch_no_head, fetch_object_tags,
+    gitlink, update_gitlink, gitlink_environment, split_add, bad_modes, trace_setup, fetch_no_head, fetch_object_tags,
     long_log, encoding, restore_monitor, checkout_tag, replace_blob, invalid_refspec, fetch_oid,
     sparse_add, conflicting_index, fetch_config, fetch_helper, fetch_graph, fetch_legacy,
     fetch_prune, fetch_bundle, outside, shared_refs, packed_delete, fetch_locked,

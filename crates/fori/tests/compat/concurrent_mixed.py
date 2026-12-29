@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 
+import mixed_cuts
+import pack_race
 from mixed_checks import check, controls, Loss
 from run import binary, KINDS, Repo
 from scenarios import seed
@@ -29,24 +31,37 @@ def worktree(repo, name):
     return r
 
 
-def exercise(opts, base, log):
+def stash_tip(repo, tree, head, ident, token):
+    # Both index and worktree contain the same staged edit in this fixture.
+    prefix = b'tree '+tree+b'\nparent '+head+b'\n'
+    identity = b'author '+ident+b'\ncommitter '+ident+b'\n\n'
+    short = repo.setup('rev-parse', '--short', 'HEAD').strip()
+    index = prefix+identity+b'index on shelf: '+short+b' first\n'
+    parent = repo.setup('hash-object', '-t', 'commit', '--stdin', data=index).strip()
+    work = prefix+b'parent '+parent+b'\n'+identity+b'On shelf: '+token.encode()
+    return repo.setup('hash-object', '-t', 'commit', '--stdin', data=work).strip(), parent
+
+
+def exercise(opts, base, log, shared, peer):
     rng = random.Random(opts.seed)
-    shared, peer = [Repo(base/side, opts.upstream, opts.kind) for side in ('shared', 'peer')]
     for r in (shared, peer):
         seed(r)
     log_lock = threading.Lock()
-    record, shelf = [worktree(shared, name) for name in ('record', 'shelf')]
+    record, shelf, restore = [worktree(shared, name) for name in ('record', 'shelf', 'restore')]
+    if opts.pack_race:
+        pack_race.prepare(shared)
     initial = oid(shared, 'HEAD')
-    refs = {'refs/heads/'+name: initial for name in ('main', 'record', 'shelf')}
+    refs = {'refs/heads/'+name: initial for name in ('main', 'record', 'shelf', 'restore')}
+    cuts = mixed_cuts.Cuts(shared, restore, refs)
     staged = {'a': oid(shared, ':a')}
-    fetched, objects, stashes = {}, set(), []
+    fetched, objects = {}, set()
     counts = {}
     planned, succeeded = set(), set()
     delays = 0
     first_start = None
     elapsed = 0
     epoch = 0
-    while epoch == 0 or elapsed < opts.seconds:
+    while epoch < (4 if opts.pack_race else 1) or elapsed < opts.seconds:
         epoch += 1
         token = str(epoch)
         jobs = []
@@ -85,7 +100,8 @@ def exercise(opts, base, log):
                 b'\n\n'+token.encode()+b'\n')
         commit = record.setup('hash-object', '-t', 'commit', '--stdin', data=data).strip()
         job(record, 'commit', '-m', token, receipt=('ref', 'refs/heads/record', commit))
-        job(shelf, 'stash', 'push', '-m', token, receipt=('stash', 'refs/stash', tree))
+        tip, index_tip = stash_tip(shelf, tree, initial, ident, token)
+        job(shelf, 'stash', 'push', '-m', token, receipt=('stash', 'refs/stash', tip))
         job(shared, 'branch', 'b'+token, 'main', receipt=('ref', 'refs/heads/b'+token, initial))
         destination = 'refs/heads/in'+token
         job(peer, 'push', str(shared.root), 'main:'+destination, receipt=('ref', destination, remote))
@@ -94,8 +110,16 @@ def exercise(opts, base, log):
             receipt=('fetch', destination, parent))
         job(shared, 'pack-refs', '--all')
         job(shared, 'reflog', 'expire', '--expire=now', 'refs/heads/main')
-        job(shared, 'gc', '--quiet')
-        job(shared, 'repack', '-ad')
+        if opts.pack_race:
+            jobs.extend(pack_race.collectors(shared, opts, epoch))
+            if epoch % 4 == 0:
+                for trace in base.glob('collector-*.trace'):
+                    trace.unlink()
+        else:
+            job(shared, 'gc', '--quiet')
+            job(shared, 'repack', '-ad')
+        cuts.schedule(jobs, opts, epoch, refs)
+        before = pack_race.inventory(shared)
         gate = threading.Barrier(len(jobs))
         rng.shuffle(jobs)
         # A first write can hold the index lock. A close after a write
@@ -107,7 +131,9 @@ def exercise(opts, base, log):
             i, (r, tool, args, receipt) = task
             command = [tool, *args]
             trace = None
-            if sys.platform.startswith('linux') and (args[0] == 'add' or i < 2):
+            if opts.pack_race and args[0] in pack_race.COLLECTORS:
+                command = pack_race.trace_collector(base, i, command, epoch)
+            elif sys.platform.startswith('linux') and (args[0] == 'add' or i < 2):
                 trace = base/f'trace-{i}'
                 call = 'write' if args[0] == 'add' else pause
                 command = ['strace', '-qq', '-o', str(trace), '-e', 'trace='+call, '-e',
@@ -121,8 +147,15 @@ def exercise(opts, base, log):
             if trace and trace.exists():
                 result['delay_reached'] = any(line.startswith(call+'(') for line in
                                               trace.read_text(errors='replace').splitlines())
-            if receipt and not code:
-                result['receipt'] = [*receipt[:2], receipt[2].decode()]
+            if receipt:
+                result['expected'] = [*receipt[:2], receipt[2].decode()]
+                if not code:
+                    result['receipt'] = result['expected'].copy()
+                    if receipt[0] in ('drop', 'pop'):
+                        result['receipt'][2] = mixed_cuts.dropped(result['out'])
+            if args[0] in pack_race.COLLECTORS:
+                result['packs_before'] = before
+                result['packs_at_exit'] = pack_race.inventory(shared)
             # Preserve every completed job even when a sibling times out.
             with log_lock:
                 print(json.dumps(result), file=log, flush=True)
@@ -133,11 +166,14 @@ def exercise(opts, base, log):
         if first_start is None:
             first_start = min(result['start'] for result in results)
         elapsed = (max(result['end'] for result in results)-first_start)/1e9
-        stashed = False
+        content = token.encode()+b'\n'
+        shelf_contents = (content,)
+        saved = None
         for result, (_, tool, args, receipt) in zip(results, jobs):
             code = result['code']
             delays += int(result.get('delay_reached', False))
-            key = (Path(tool).name, args[0], code)
+            label = ' '.join(args[:2]) if args[0] in ('reflog', 'stash') else args[0]
+            key = (Path(tool).name, label, code)
             counts[key] = counts.get(key, 0)+1
             planned.add(key[:2])
             if code:
@@ -148,28 +184,35 @@ def exercise(opts, base, log):
                 for missing in re.findall(r'object ([a-f0-9]{40,64}) is missing', result['err']):
                     observed = shared.setup('cat-file', '--batch-check', data=missing.encode()+b'\n')
                     print('epoch', epoch, key, 'after barrier:', observed.strip(), flush=True)
-                continue
-            succeeded.add(key[:2])
+                # A stash can acknowledge publication, then fail its reset.
+                # Require the exact new commit and all prior reflog entries;
+                # do not credit the failed command as a successful execution.
+                if label != 'stash push' or result['out'] != f'Saved working directory and index state On shelf: {token}\n':
+                    continue
+                print('epoch', epoch, 'stash acknowledged before failure', tip.decode(), flush=True)
+            else:
+                succeeded.add(key[:2])
             if not receipt:
                 continue
             kind, name, value = receipt
+            if kind in ('delete', 'append', 'drop', 'pop'):
+                continue
             if kind == 'stash':
-                if oid(shared, name+'^{tree}') != value or oid(shared, name+'^2^{tree}') != value:
-                    raise Loss(('stash', token, value))
-                value = oid(shared, name)
-                stashes.append(value)
-                stashed = True
-            {'stage': staged, 'fetch': fetched}.get(kind, refs)[name] = value
+                saved = value, content
+                shelf_contents = (b'first\n', content) if code else (b'first\n',)
+            else:
+                {'stage': staged, 'fetch': fetched}.get(kind, refs)[name] = value
             objects.add(value)
+        cuts.verify(epoch, results, refs, objects, saved, index_tip)
+        if saved and tip in objects:
+            if oid(shared, tip.decode()+'^{tree}') != tree or oid(shared, tip.decode()+'^2^{tree}') != tree:
+                raise Loss(('stash trees', token, tree))
+        mixed_cuts.verify_graph(shared, cuts.removed)
         check(shared, refs, staged, sorted(objects))
         check(peer, fetched, {})
-        if stashes:
-            history = shared.setup('reflog', 'show', '--format=%H', 'refs/stash').splitlines()
-            if history != stashes[::-1]:
-                raise Loss(('stash reflog', epoch, stashes, history))
-        content = token.encode()+b'\n'
-        for r, expected in ((record, content), (shelf, b'first\n' if stashed else content)):
-            if r.setup('show', ':a') != expected or (r.cwd/'a').read_bytes() != expected:
+        for r, allowed in ((record, (content,)), (shelf, shelf_contents)):
+            indexed = r.setup('show', ':a')
+            if indexed not in allowed or (r.cwd/'a').read_bytes() != indexed:
                 raise Loss(('linked index or worktree', r.cwd.name, epoch))
     print('epochs', epoch, 'seconds', elapsed, 'delays reached', delays,
           'results', sorted(counts.items()), flush=True)
@@ -188,9 +231,20 @@ if __name__ == '__main__':
     p.add_argument('--seconds', type=int, default=30)
     p.add_argument('--log', type=Path, required=True)
     p.add_argument('--controls', action='store_true')
+    p.add_argument('--pack-race', action='store_true', help='overlap both collectors with writers and packed sources')
     opts = p.parse_args()
     if opts.controls:
+        mixed_cuts.controls()
         controls(opts, check)
     else:
         with tempfile.TemporaryDirectory() as tmp, opts.log.open('w') as log:
-            exercise(opts, Path(tmp).resolve(), log)
+            base = Path(tmp).resolve()
+            repos = [Repo(base/side, opts.upstream, opts.kind) for side in ('shared', 'peer')]
+            try:
+                exercise(opts, base, log, *repos)
+            except Exception:
+                try:
+                    pack_race.failure_evidence(opts.log.with_suffix('.failure'), repos)
+                except Exception as exc:
+                    print('secondary error collecting evidence:', exc, file=sys.stderr)
+                raise

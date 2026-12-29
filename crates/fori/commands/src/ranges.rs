@@ -41,8 +41,8 @@ pub(crate) fn optional(path: &Path) -> Result<Vec<u8>> {
 pub(crate) fn replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
     let layout = &ctx.repo.layout;
     let mut overrides = Overrides::default();
-    if ctx.repo.config.boolean("core.usereplacerefs", true)? && std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none() {
-        let base = std::env::var_os("GIT_REPLACE_REF_BASE");
+    if ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none() {
+        let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
         let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
         ref_pages(revision::refs::<H>(layout)?.as_ref(), prefix, |page| {
             for row in page.rows() {

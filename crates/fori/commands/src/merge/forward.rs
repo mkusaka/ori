@@ -189,6 +189,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, next)).transpose()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     if opts.ff == FastForward::Never || !graph.is_ancestor(before, next)? {
+        let bases = graph.merge_bases(before, &[next])?;
+        if !opts.unrelated && bases.is_empty() {
+            original(ctx, &*store, before)?;
+            return Err(Error::invalid("refusing to merge unrelated histories"));
+        }
         if opts.ff == FastForward::Only {
             original(ctx, &*store, before)?;
             if ctx.repo.config.boolean("advice.diverging", true)? {
@@ -201,15 +206,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         let (source, mut message) = super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next)?;
         let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
         let (merged, label) = if opts.ours {
-            if !opts.unrelated && graph.merge_bases(before, &[next])?.is_empty() {
-                return Err(Error::invalid("refusing to merge unrelated histories"));
-            }
             if !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
                 return Err(Error::unsupported("ours strategy with staged changes"));
             }
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
-            integrate(ctx, &objects, Input::Heads([before, next], opts.unrelated), &strategy)?
+            integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy)?
         };
         let clean = merged.plan.clean();
         if clean
@@ -230,6 +232,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         } else {
             fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?
         };
+        if !staged.is_empty() {
+            // A saved index cannot be reapplied through a non-directory
+            // parent. Refuse before saving or resetting any staged paths.
+            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            for name in &staged {
+                if work.blocker(fori_core::RepoPath::new(name)?)?.is_some() {
+                    return Err(Error::unsupported("staged merge backup obstructed by a parent file"));
+                }
+            }
+        }
         let mut backup = None;
         let refresh = if autostash {
             None
@@ -248,9 +260,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
                 refresh.publish(ctx, &objects)?;
             }
             eprintln!("error: Your local changes to the following files would be overwritten by merge:");
-            for path in staged {
-                eprintln!("  {}", String::from_utf8_lossy(&path));
-            }
+            eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
             return failed_strategy(ctx, &objects, backup);
         }
         super::install(&objects, &merged.plan)?;

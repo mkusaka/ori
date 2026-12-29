@@ -96,6 +96,7 @@ def alternating(r):
         yield step('config', 'get', 'branch.' + moved + '.description')
         r.setup('pack-refs', '--all')
         yield step('branch', '-D', moved)
+        r.setup('tag', 'checkpoint-' + str(index), 'HEAD')
 
 
 def held_locks(r):
@@ -367,6 +368,9 @@ def tracking(r):
     yield step('branch', '-u', 'topic', 'local')
     yield step('branch', '-d', 'local', 'topic')
     yield step('branch', '-D', 'child')
+    r.setup('checkout', '-q', '-t', '-b', 'other', 'main')
+    yield step('branch', '-d', '@{u}')
+    yield step('show-ref', '--exists', 'refs/heads/main')
 
 
 def auto_tracking(r):
@@ -391,6 +395,15 @@ def linked(r):
     yield step('branch', 'free')
     yield step('reflog', 'list')
     yield step('branch', '-D', 'free')
+    # A linked reset to the current tip only needs the private HEAD log.
+    if (r.root / '.git/reftable').is_dir():
+        r.setup('config', 'reftable.lockTimeout', '0')
+        lock = r.write('../repo/.git/reftable/tables.list.lock', b'foreign')
+        tip = r.setup('rev-parse', 'HEAD').strip().decode()
+        yield step('update-ref', '-m', 'same tip', 'HEAD', tip, tip)
+        assert lock.read_bytes() == b'foreign'
+        lock.unlink()
+        yield step('reflog', 'show', '--format=%gs', '-1', 'HEAD')
 
 
 def long_log(r):

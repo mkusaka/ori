@@ -97,6 +97,30 @@ def sparse_cleanup(r):
     assert lock.read_bytes() == b'held'
 
 
+def sparse_index(r):
+    for path in ('top', 'one/a', 'one/child/b', 'one/other/c', 'two/d', 'three/e', 'three/deep/f'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sparse')
+    root = r.setup('rev-parse', 'HEAD^{tree}')
+    r.setup('config', 'advice.sparseIndexExpanded', 'false')
+    yield step('sparse-checkout', 'set', '--sparse-index', 'one/child')
+    assert r.setup('ls-files', '--sparse') == b'one/a\none/child/b\none/other/\nthree/\ntop\ntwo/\n'
+    assert r.setup('write-tree') == root
+    yield step('sparse-checkout', 'add', 'three/deep')
+    assert (r.root / 'three/deep/f').read_bytes() == b'three/deep/f\n'
+    assert b'two/\n' in r.setup('ls-files', '--sparse')
+    yield step('sparse-checkout', 'reapply', '--no-cone', '--no-sparse-index')
+    assert b'two/d\n' in r.setup('ls-files', '--sparse')
+    yield step('sparse-checkout', 'reapply', '--cone', '--sparse-index')
+    assert b'two/\n' in r.setup('ls-files', '--sparse')
+    yield step('sparse-checkout', 'set', 'two')
+    assert r.setup('ls-files', '--sparse') == b'one/\nthree/\ntop\ntwo/d\n'
+    yield step('sparse-checkout', 'disable')
+    assert r.setup('write-tree') == root
+    assert (r.root / 'one/other/c').read_bytes() == b'one/other/c\n'
+
+
 def sparse_modify(r):
     for path in ('top', 'one/a', 'one/child/b', 'one/other/c', 'two/d', 'three/e'):
         r.write(path, path.encode() + b'\n')
@@ -130,6 +154,182 @@ def sparse_reapply(r):
     r.write('.git/info/sparse-checkout', b'/one/\n/three/\n')
     yield step('sparse-checkout', 'reapply')
     yield step('ls-files', '-t')
+
+
+def credential_store(r):
+    args = ('credential-store', '--file=creds')
+    key = b'protocol=https\nhost=example.org:9443\n'
+    user = b'username=some@one\n'
+    path = b'path=space here/a?b#c\n'
+    yield step(*args, 'store', data=key + user)
+    yield step(*args, 'store', data=key + user + path + b'password=a:%@\xff\n\n')
+    yield step(*args, 'get', data=key + path)
+    yield step(*args, 'store', data=key + user + path + b'password=second\n')
+    yield step(*args, 'store', data=b'url=https://other:pw@example.org:9443/path/\n')
+    yield step(*args, 'get', data=key)
+    yield step(*args, 'get', data=key + user)
+    yield step(*args, 'erase', data=b'\n')
+    yield step(*args, 'erase', data=key + user + b'password=wrong\n')
+    yield step(*args, 'erase', data=key + user + b'password=second\n')
+    yield step(*args, 'get', data=key + user)
+    yield step('credential-store', '--file', 'creds', 'erase', data=key)
+    r.write('creds', b'bad\n\nhttps://a:b@server\r\nhttps://a:b@server/path\r\n')
+    yield step(*args, 'get', data=b'host=server\n')
+    yield step(*args, 'erase', data=b'host=server\n')
+
+
+def url_parse(r):
+    urls = ('ssh://User@HOST:22/~u/repo?query', 'https://user:pass@example.com:443/a/b/../c',
+            'user@[myhost:123]:src', 'user@[2001:db8::1]:~user/repo#fragment', 'file:///git/repo', 'file://')
+    yield step('url-parse', '--', *urls)
+    for component in ('scheme', 'user', 'password', 'host', 'port', 'path'):
+        yield step('url-parse', '-c', component, *urls)
+    yield step('url-parse', '--component=path', 'host:path', './relative')
+    yield step('url-parse', '--component=path', '/absolute')
+    yield step('url-parse', '-chost', 'https://')
+    yield step('url-parse', '--component=port', 'ssh://host:66000/x')
+    yield step('url-parse', '-c', 'unknown', 'file:///repo')
+    yield step('url-parse')
+
+
+def fmt_merge_msg(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'other')
+    for msg in ('first change', 'next change', 'last change'):
+        r.setup('commit', '--allow-empty', '-qm', msg)
+    head = r.setup('rev-parse', 'HEAD').strip()
+    parent = r.setup('rev-parse', 'HEAD^').strip()
+    r.setup('checkout', '-q', 'main')
+    fetch = (head + b"\t\tbranch 'other' of .\n" + parent + b"\t\tbranch 'old' of .\n" +
+             head + b"\tnot-for-merge\tbranch 'skip' of .\n")
+    yield step('fmt-merge-msg', data=fetch)
+    yield step('fmt-merge-msg', '--log=2', '--into-name=topic', data=fetch)
+    yield step('fmt-merge-msg', '--log', '-m', 'custom title', data=fetch)
+    r.write('heads', head + b"\t\tbranch 'other' of https://example.com/upstream\n")
+    r.setup('config', 'merge.log', 'true')
+    yield step('fmt-merge-msg', '-F', 'heads')
+    yield step('fmt-merge-msg', '--no-log', '-Fheads')
+    r.setup('tag', '-a', 'annotated', '-m', 'Annotation text', 'other')
+    tag = r.setup('rev-parse', 'annotated').strip()
+    yield step('fmt-merge-msg', data=tag + b"\t\ttag 'annotated' of .\n")
+    yield step('fmt-merge-msg', data=b'')
+
+
+def format_rev(r):
+    seed(r)
+    r.setup('tag', '-am', 'tagged', 'version')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    tip, tree, tag = (r.setup('rev-parse', arg).strip() for arg in ('HEAD', 'HEAD^{tree}', 'version'))
+    text = b'fixed in ' + tip + b', not ' + tree + b'.\n' + tip + b' ' + tip + b'\n' + tag + b'\n'
+    yield step('format-rev', '--stdin-mode=text', '--format=reference', data=text)
+    yield step('format-rev', '--stdin-mode=text', '--format=%s', '-z', data=text.replace(b'\n', b'\0'))
+    yield step('format-rev', '--stdin-mode=revs', '--format=%h %s %aI', data=b'HEAD\nHEAD~\nversion')
+    yield step('format-rev', '--stdin-mode', 'revs', '--format', 'oneline', '--null-input', data=b'version\0HEAD\0')
+    yield step('format-rev', '--stdin-mode=revs', '--format=tformat:%s', '--null-output',
+               data=b'HEAD\nno-such-name\n' + tree + b'\n' + b'1' * len(tip) + b'\nHEAD~\n')
+
+
+def graft(r):
+    seed(r)
+    r.setup('tag', '-a', 'first', '-m', 'first')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    r.setup('tag', '-a', 'third', '-m', 'third')
+    raw = r.setup('cat-file', 'commit', 'HEAD')
+    expected = raw.replace(r.setup('rev-parse', 'HEAD~1').strip(), r.setup('rev-parse', 'first^{}').strip())
+    yield step('replace', '--graft', 'HEAD')
+    assert b'\nparent ' not in r.setup('cat-file', 'commit', 'HEAD')
+    yield step('replace', '--format=long')
+    yield step('replace', '-f', '-g', 'third', 'first')
+    assert r.setup('cat-file', 'commit', 'HEAD') == expected
+    yield step('replace', '-d', 'HEAD')
+    yield step('replace', '--graft', 'HEAD', 'HEAD~1', 'first')
+    assert r.setup('cat-file', 'commit', 'HEAD').count(b'\nparent ') == 2
+    yield step('replace', '-d', 'HEAD')
+    yield step('replace', '--graft', 'HEAD', 'HEAD~1')
+
+
+def replace(r):
+    seed(r)
+    old, new, last = [r.setup('hash-object', '-w', '--stdin', data=data).strip().decode('ascii')
+                      for data in (b'old', b'new', b'last')]
+    yield step('replace')
+    yield step('replace', old, new)
+    yield step('replace', old, new)
+    yield step('replace', '-l', old[:5] + '*')
+    yield step('replace', '--format=medium')
+    yield step('replace', '--list', '--format', 'long')
+    yield step('replace', '--force', old, last)
+    assert r.setup('cat-file', 'blob', old) == b'last'
+    yield step('replace', '--delete', old[:12])
+    yield step('replace', '-d', old)
+    yield step('replace', old, 'HEAD')
+    yield step('replace', '-f', old, 'HEAD')
+    yield step('replace', '--format=long')
+    yield step('replace', '-d', old)
+    assert not r.setup('replace', '--list')
+
+
+def merge_one_file(r):
+    seed(r)
+    ids = [r.setup('hash-object', '-w', '--stdin', data=data).strip().decode('ascii')
+           for data in (b'base\n', b'ours\n', b'theirs\n')]
+    def merge(path, *sides):
+        return step('merge-one-file', *sides, path, *('100644' if s else '' for s in sides))
+    base, ours, theirs = ids
+    # Cacheinfo doesn't require the input stages to already be in the index.
+    yield merge('absent', '', ours, '')
+    assert r.setup('cat-file', 'blob', ':absent') == b'ours\n'
+    assert not (r.root / 'absent').exists()
+    yield merge('a', '', ours, '')
+    assert (r.root / 'a').read_bytes() == b'first\n'
+    r.write('untracked', b'local\n')
+    yield merge('untracked', '', '', theirs)
+    yield merge('untracked', base, '', base)
+    assert (r.root / 'untracked').read_bytes() == b'local\n'
+    yield merge('untracked', '', ours, '')
+    assert (r.root / 'untracked').read_bytes() == b'local\n'
+    yield merge('added', '', '', theirs)
+    assert (r.root / 'added').read_bytes() == b'theirs\n'
+    yield merge('added', '', ours, ours)
+    assert (r.root / 'added').read_bytes() == b'ours\n'
+    yield merge('added', base, ours, '')
+    yield merge('added', base, '', theirs)
+    yield merge('added', base, '', '')
+    yield merge('added', ours, ours, '')
+    assert not (r.root / 'added').exists()
+    r.setup('update-index', '--index-info', data=f'100644 {ours} 2\tstaged\n'.encode())
+    yield merge('staged', '', ours, '')
+    assert not r.setup('ls-files', '-u')
+
+
+def merge_index(r):
+    seed(r)
+    base = b'1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n'
+    left = base.replace(b'2', b'two')
+    right = base.replace(b'10', b'ten')
+    ids = [r.setup('hash-object', '-w', '--stdin', data=data).strip().decode('ascii')
+           for data in (base, left, right)]
+    def stages(path):
+        r.write(path, left)
+        info = ''.join(f'100644 {oid} {i}\t{path}\n' for i, oid in enumerate(ids, 1))
+        r.setup('update-index', '--index-info', data=info.encode())
+    stages('dir/merge me')
+    r.write('program', b'#!/bin/sh\nprintf "%s\\\\n" "$@" >>args\n').chmod(0o755)
+    yield step('merge-index', './program', '-a')
+    assert (r.root / 'args').read_text().splitlines() == ids + ['dir/merge me'] + ['100644'] * 3
+    yield step('merge-index', 'git-merge-one-file', '-a')
+    assert (r.root / 'dir/merge me').read_bytes() == left.replace(b'10', b'ten')
+    assert not r.setup('ls-files', '-u')
+    stages('direct')
+    yield step('merge-one-file', *ids, 'direct', '100644', '100644', '100644')
+    assert r.setup('cat-file', 'blob', ':direct') == left.replace(b'10', b'ten')
+    yield step('merge-index', './program', '--', 'direct')
+    stages('one')
+    stages('two')
+    r.write('fail', b'#!/bin/sh\necho "$4" >>attempts\nexit 1\n').chmod(0o755)
+    yield step('merge-index', '-o', '-q', './fail', '-a')
+    assert (r.root / 'attempts').read_bytes() == b'one\ntwo\n'
 
 
 def merge_ours(r):
@@ -345,6 +545,7 @@ esac
 
 cases = {'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
-         'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
-         'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
+         'rest.credential-store': credential_store,
+         'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
+         'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
          'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup}

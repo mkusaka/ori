@@ -169,6 +169,22 @@ def history(r):
                  ('--incremental',), ('-w', 'HEAD^')]:
         yield step('blame', *args, '--', 'file')
 
+    # A pending merge has an additional parent even before it is committed.
+    # Limit porcelain to the other parent's line to avoid wall-clock metadata.
+    r.setup('branch', 'incoming')
+    r.write('file', b'ours\n')
+    r.setup('commit', '-qam', 'ours')
+    r.setup('switch', '-q', 'incoming')
+    r.write('file', b'theirs\n')
+    r.setup('commit', '-qam', 'theirs')
+    r.setup('switch', '-q', 'main')
+    status, _, _ = r.call(r.git, ('merge', '--no-edit', 'incoming'))
+    if status != 1 or r.cwd.joinpath('file').read_bytes().splitlines()[3:4] != [b'theirs']:
+        raise RuntimeError('expected conflicting merge')
+    yield step('blame', '--porcelain', '-L4,4', '--', 'file')
+    yield step('blame', '-s', '--', 'file')
+    yield step('blame', '-s', '--first-parent', '--', 'file')
+
 
 def attribution(r):
     first = b'First original line with more than forty interesting letters\n'
@@ -195,6 +211,26 @@ def attribution(r):
     yield step('blame', '--ignore-revs-file', 'ignore', '--', 'file')
     yield step('blame', '--since=@1699999999', 'HEAD', '--', 'file')
     yield step('blame', '--since=2001-02-03T04:05:06Z', 'HEAD', '--', 'file')
+
+    # One commit can be responsible for lines from two distinct paths.
+    # The shared commit metadata must not hide either previous pointer.
+    for modified in (False, True):
+        combined = b''
+        for path, base in [('left', 3000), ('right', 4000)]:
+            lines = [f'{base + i}\n' for i in range(11)]
+            if modified:
+                lines[5] = 'edited ' + lines[5]
+            body = ''.join(lines).encode()
+            r.write(path, body)
+            combined += body
+        r.setup('add', 'left', 'right')
+        r.setup('commit', '-qm', 'edit' if modified else 'create')
+    r.write('combined', combined)
+    r.setup('add', 'combined')
+    r.setup('rm', 'left', 'right')
+    r.setup('commit', '-qm', 'combine')
+    for mode in ('--porcelain', '--line-porcelain', '--incremental'):
+        yield step('blame', '--root', '-C', mode, 'combined')
 
 
 def random_blame(r):

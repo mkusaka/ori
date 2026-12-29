@@ -87,8 +87,8 @@ pub(crate) fn initialize<H: HashKind>(
     prepared.commit()
 }
 
-/// Clone seeds a fresh store without creating tracking reflogs. Later HEAD
-/// and branch updates use the normal log policy.
+/// Clone publishes the initial advertised names before the ordinary HEAD transactions.
+/// Initial transactions have prepare hooks but no committed notification.
 pub(crate) fn initialize_refs<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -99,20 +99,16 @@ pub(crate) fn initialize_refs<H: HashKind>(
         return Err(Error::invalid("initial references must be creations"));
     }
     let committer = ctx.repo.config.committer()?;
-    let remotes = ctx.repo.layout.common_dir.join("refs/remotes");
-    let existed = remotes.try_exists().map_err(|e| Error::io("inspect", &remotes, e))?;
-    Move::checked(ctx, edits, &committer, LogPolicy::Existing)?.apply(refs, || Ok(()), || Ok(()))?.finish()?;
+    let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
+    proposal.hook.initial = true;
+    if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+        return proposal.apply(refs, || Ok(()), || Ok(()))?.finish();
+    }
     let mut scratch = Vec::new();
-    files::<H>(ctx)?.pack_refs(|id| {
+    files::<H>(ctx)?.initialize_packed(proposal.transaction(), |id| {
         let (peeled, _) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
         Ok((id != peeled).then_some(peeled))
-    })?;
-    // Packing preserves namespace roots. A fresh clone did not have this
-    // one unless supplied by its template; remove only an empty directory.
-    if !existed {
-        let _ = std::fs::remove_dir(remotes);
-    }
-    Ok(())
+    })
 }
 
 struct RefHook<'a, 'b, H: HashKind> {
@@ -120,6 +116,7 @@ struct RefHook<'a, 'b, H: HashKind> {
     kinds: Vec<Option<ObjectKind>>,
     peeled: Vec<(usize, fori_core::Id<H>)>,
     veto: bool,
+    initial: bool,
 }
 
 impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
@@ -137,6 +134,9 @@ impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
     }
 
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
+        if self.initial && matches!(phase, Phase::Committed) {
+            return Ok(());
+        }
         if self.ctx.hook(Hook::Reference(phase, input))? == Outcome::Veto {
             let phase = match phase {
                 Phase::Preparing => "preparing",
@@ -177,7 +177,8 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         logs: LogPolicy,
     ) -> Result<Self> {
         let mut objects = None;
-        let mut hook = RefHook { ctx, kinds: Vec::with_capacity(edits.len()), peeled: Vec::new(), veto: false };
+        let mut hook =
+            RefHook { ctx, kinds: Vec::with_capacity(edits.len()), peeled: Vec::new(), veto: false, initial: false };
         let mut scratch = Vec::new();
         for (slot, edit) in edits.iter().enumerate() {
             let kind = if let Change::Set(id) = edit.change {

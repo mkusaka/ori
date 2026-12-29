@@ -102,7 +102,7 @@ fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
     Err(Error::invalid("too many worktrees of this name"))
 }
 
-enum RelativeLinks {
+pub(super) enum RelativeLinks {
     Upgrade,
     Enable,
     Enabled,
@@ -110,7 +110,7 @@ enum RelativeLinks {
 
 // Repository format comes from the common config alone, never a command
 // override. An unknown v0 extension could make a v1 repository unreadable.
-fn link_format(ctx: &Context<'_>, relative: bool) -> Result<Option<RelativeLinks>> {
+pub(super) fn link_format(ctx: &Context<'_>, relative: bool) -> Result<Option<RelativeLinks>> {
     if !relative {
         return Ok(None);
     }
@@ -132,6 +132,26 @@ fn link_format(ctx: &Context<'_>, relative: bool) -> Result<Option<RelativeLinks
     } else {
         RelativeLinks::Enable
     }))
+}
+
+pub(super) fn links(
+    ctx: &Context<'_>,
+    format: Option<RelativeLinks>,
+    root: &Path,
+    dir: &Path,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let link = root.join(".git");
+    if let Some(format) = format {
+        if matches!(format, RelativeLinks::Upgrade) {
+            crate::config::set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
+        }
+        if !matches!(format, RelativeLinks::Enabled) {
+            crate::config::set_local(ctx, b"extensions.relativeWorktrees", Some(b"true"))?;
+        }
+        Ok((crate::rev_parse::relative(dir, &link), crate::rev_parse::relative(root, dir)))
+    } else {
+        Ok((link.as_os_str().as_bytes().to_vec(), dir.as_os_str().as_bytes().to_vec()))
+    }
 }
 
 fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool> {
@@ -237,7 +257,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
     let trees = super::registrations(ctx)?;
-    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force)?;
+    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add")?;
     let store = refs::store::<H>(ctx)?;
     let previous;
     if rev == Some(OsStr::new("-")) {
@@ -254,8 +274,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         if let Ok(name) = RefName::new(&full)
             && store.resolve(name)?.id.is_some()
         {
-            if force == 0 {
-                super::check_branch(ctx, &*store, &full, true)?;
+            if force == 0
+                && let Err(e) = super::check_branch(ctx, &*store, &full, true)
+            {
+                if !quiet && matches!(e.reason(), fori_core::Reason::Invalid(_)) {
+                    eprintln!("Preparing worktree (checking out '{}')", short.to_string_lossy());
+                }
+                return Err(e);
             }
             start = short;
             branch_name = Some(full);
@@ -407,17 +432,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     mkdir(&dir.join("refs"))?;
     put(&dir.join("commondir"), b"../..\n")?;
     let link = root.join(".git");
-    let (backlink, target) = if let Some(format) = relative {
-        if matches!(format, RelativeLinks::Upgrade) {
-            crate::config::set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
-        }
-        if !matches!(format, RelativeLinks::Enabled) {
-            crate::config::set_local(ctx, b"extensions.relativeWorktrees", Some(b"true"))?;
-        }
-        (crate::rev_parse::relative(&dir, &link), crate::rev_parse::relative(&root, &dir))
-    } else {
-        (link.as_os_str().as_bytes().to_vec(), dir.as_os_str().as_bytes().to_vec())
-    };
+    let (backlink, target) = links(ctx, relative, &root, &dir)?;
     put(&dir.join("gitdir"), &[backlink.as_slice(), b"\n"].concat())?;
     put(&link, &[b"gitdir: ".as_slice(), &target, b"\n"].concat())?;
     pending.link = Some((link.clone(), pin(&link)?));

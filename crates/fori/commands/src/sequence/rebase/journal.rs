@@ -157,9 +157,10 @@ impl Journal {
                         return Err(Error::invalid("cannot fixup without a previous commit"));
                     }
                     let mut name = fields.next().ok_or_else(|| Error::invalid("missing fixup commit"))?;
-                    let mode = if name == b"-C" {
+                    let mode = if matches!(name, b"-C" | b"-c") {
+                        let edit = name == b"-c";
                         name = fields.next().ok_or_else(|| Error::invalid("missing fixup commit"))?;
-                        Mode::Replace
+                        if edit { Mode::EditFixup } else { Mode::Replace }
                     } else {
                         Mode::Fixup
                     };
@@ -167,7 +168,7 @@ impl Journal {
                 }
                 Some(b"exec" | b"x" | b"drop" | b"d" | b"update-ref" | b"u") if fields.next().is_some() => {}
                 Some(b"noop" | b"break" | b"b" | b"label" | b"l" | b"reset" | b"t") => {}
-                Some(b"merge" | b"m") if fields.next() == Some(b"-C") => {
+                Some(b"merge" | b"m") if matches!(fields.next(), Some(b"-C" | b"-c")) => {
                     let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing merge source"))?)?;
                     ids.push(Step { id, mode: Mode::Merge });
                 }
@@ -192,12 +193,16 @@ impl Journal {
             matches!(s.split(u8::is_ascii_whitespace).next(), Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m"))
         })
     }
+    pub(super) fn edits_merge(&self) -> bool {
+        self.text.split(|b| *b == b'\n').any(|s| s.starts_with(b"merge -c ") || s.starts_with(b"m -c "))
+    }
     pub(super) fn observed(&self) -> bool {
         self.text.split(|b| *b == b'\n').any(|line| {
             matches!(
                 line.split(u8::is_ascii_whitespace).next(),
                 Some(b"break" | b"b" | b"exec" | b"x" | b"edit" | b"e" | b"squash" | b"s" | b"reword" | b"r")
-            )
+            ) || line.starts_with(b"fixup -c ")
+                || line.starts_with(b"f -c ")
         })
     }
     pub(super) fn count(&self) -> usize {
@@ -257,17 +262,20 @@ impl Journal {
         Ok(Some((journal, ids)))
     }
     pub(super) fn begin(&self, ctx: &Context<'_>) -> Result<()> {
-        write(ctx, "end", format!("{}\n", self.count()).as_bytes())?;
-        self.advance(ctx, 0)
+        write(ctx, "end", format!("{}\n", self.count()).as_bytes())
     }
-    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<()> {
+    pub(super) fn split(&self, number: usize) -> Result<(&[u8], &[u8])> {
         let end = self.ends.last().copied().unwrap_or(0);
         let offset = number.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or(0);
         let todo = self.text.get(offset..end).ok_or_else(|| Error::corrupt("invalid rebase position"))?;
         let todo = if todo.ends_with(b"\n\n") { todo.strip_suffix(b"\n").unwrap_or(todo) } else { todo };
+        Ok((self.text.get(..offset).ok_or_else(|| Error::corrupt("missing rebase history"))?, todo))
+    }
+    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<()> {
+        let (done, todo) = self.split(number)?;
         write(ctx, "git-rebase-todo", todo)?;
         if number != 0 {
-            write(ctx, "done", self.text.get(..offset).ok_or_else(|| Error::corrupt("missing rebase history"))?)?;
+            write(ctx, "done", done)?;
             write(ctx, "msgnum", format!("{number}\n").as_bytes())?;
         }
         Ok(())
@@ -291,6 +299,11 @@ impl Pause {
         tree: Id<H>,
         minimum: usize,
     ) -> Result<Self> {
+        let mut patch = Vec::new();
+        LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
+        Ok(Self { author: Self::author(raw), patch })
+    }
+    pub(super) fn author(raw: &[u8]) -> Vec<u8> {
         let person = pretty::Person::parse(raw, b"author ");
         let mut author = Vec::new();
         for (key, value) in [(b"NAME".as_slice(), person.name), (b"EMAIL", person.email), (b"DATE", person.date)] {
@@ -309,9 +322,7 @@ impl Pause {
             }
             author.extend_from_slice(b"'\n");
         }
-        let mut patch = Vec::new();
-        LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
-        Ok(Self { author, patch })
+        author
     }
     pub(super) fn amend<H: HashKind>(
         self,

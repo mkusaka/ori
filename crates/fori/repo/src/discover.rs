@@ -35,6 +35,7 @@ pub struct Repository {
     pub optional_locks: bool,
     dot_git_here: bool,
     pub(crate) policies: std::sync::OnceLock<crate::Policies>,
+    pub(crate) nested: bool,
     pub(crate) child_git_dir: Option<PathBuf>,
     pub(crate) child_worktree: bool,
     pub(crate) child_parameters: Option<OsString>,
@@ -108,6 +109,9 @@ fn invalid_destination(dir: &Path) -> Error {
     Error::invalid(format!("gitfile does not point to a valid repository: {}", dir.display()))
 }
 fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
+    probe_from(Some(cwd), dir, root)
+}
+fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     let meta = match dir.metadata() {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -139,14 +143,15 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     {
         return invalid();
     }
-    let (common, common_override) = if let Some(p) = setting(cwd, "GIT_COMMON_DIR") {
+    let (common, common_override) = if let Some(p) = env_base.and_then(|cwd| setting(cwd, "GIT_COMMON_DIR")) {
         (real(&p)?, true)
     } else if let Some(p) = optional(&git.join("commondir"))? {
         (real(&git.join(path(line(&p))))?, true)
     } else {
         (git.clone(), false)
     };
-    let objects = setting(cwd, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| common.join("objects"));
+    let objects =
+        env_base.and_then(|cwd| setting(cwd, "GIT_OBJECT_DIRECTORY")).unwrap_or_else(|| common.join("objects"));
     if !objects.is_dir() || !common.join("refs").is_dir() {
         return invalid();
     }
@@ -346,6 +351,11 @@ impl Repository {
         Ok(probe(cwd, &cwd.join(name), None)?.map(|f| if f.link.is_some() { f.git } else { name.to_owned() }))
     }
 
+    /// Check a submodule's pointer before loading any config from it.
+    pub fn resolve_child_git_dir(cwd: &Path) -> Result<Option<PathBuf>> {
+        Ok(probe_from(None, &cwd.join(".git"), Some(cwd))?.map(|f| f.git))
+    }
+
     /// The local .git directory retains its spelling for rev-parse, even
     /// when the directory is reached through a symlink.
     pub fn dot_git_here(&self) -> bool {
@@ -354,10 +364,24 @@ impl Repository {
     pub fn discover(cwd: &Path, args: &[OsString]) -> Result<Self> {
         Self::discover_with(cwd, &DiscoverOptions { overrides: args, ..Default::default() })
     }
+    /// A submodule has its own .git or gitfile. Never search its parents or
+    /// borrow the superproject's paths, even when supplied via environment.
+    pub fn discover_child(cwd: &Path, args: &[OsString]) -> Result<Self> {
+        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true)
+    }
     pub fn discover_with(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        Self::open(cwd, options, false)
+    }
+    fn open(cwd: &Path, options: &DiscoverOptions<'_>, nested: bool) -> Result<Self> {
         let args = options.overrides;
         let cwd = real(cwd)?;
-        let (f, explicit) = find(&cwd, options.git_dir)?;
+        let (f, explicit) = if nested {
+            let child = probe_from(None, &cwd.join(".git"), Some(&cwd))?
+                .ok_or_else(|| Error::invalid("invalid submodule repository"))?;
+            (child, false)
+        } else {
+            find(&cwd, options.git_dir)?
+        };
         let dot_git_here = f.root.as_ref() == Some(&cwd) && f.link.is_none();
         let (mut c, command) = Config::base(&cwd, args)?;
         let mut includes = crate::includes::Includes::default();
@@ -440,18 +464,19 @@ impl Repository {
         // setup.c takes layout only from repository format files, before
         // includes, -c and the rest of the command's configuration.
         let use_local = !f.common_override || per_tree;
-        let worktree = if let Some(p) = options.worktree.map(|p| cwd.join(p)).or_else(|| setting(&cwd, "GIT_WORK_TREE"))
-        {
-            Some(worktree_path(&p)?)
-        } else if use_local && local.boolean("core.bare", false)? {
-            None
-        } else if use_local && let Some(v) = local.get("core.worktree") {
-            Some(real(&f.git.join(path(v)))?)
-        } else if explicit {
-            env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
-        } else {
-            f.root
-        };
+        let env_path = |base: &Path, key: &str| if nested { None } else { setting(base, key) };
+        let worktree =
+            if let Some(p) = options.worktree.map(|p| cwd.join(p)).or_else(|| env_path(&cwd, "GIT_WORK_TREE")) {
+                Some(worktree_path(&p)?)
+            } else if use_local && local.boolean("core.bare", false)? {
+                None
+            } else if use_local && let Some(v) = local.get("core.worktree") {
+                Some(real(&f.git.join(path(v)))?)
+            } else if explicit {
+                env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
+            } else {
+                f.root
+            };
         let mut prefix = worktree
             .as_ref()
             .and_then(|p| cwd.strip_prefix(p).ok())
@@ -478,11 +503,13 @@ impl Repository {
             crate::config::boolean(value)?;
         }
         let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
-        let index_file = setting(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
-        let objects_dir = setting(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));
-        let alternates = alternates(base)?;
-        let child_worktree = options.worktree.is_some() || env::var_os("GIT_WORK_TREE").is_some();
-        let child_git_dir = if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {
+        let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
+        let objects_dir = env_path(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));
+        let alternates = if nested { Vec::new() } else { alternates(base)? };
+        let child_worktree = options.worktree.is_some() || (!nested && env::var_os("GIT_WORK_TREE").is_some());
+        let child_git_dir = if nested && f.link.is_none() {
+            Some(PathBuf::from(".git"))
+        } else if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {
             let original = options.git_dir.map(Path::to_path_buf).or_else(|| env::var_os("GIT_DIR").map(PathBuf::from));
             if base == cwd && f.link.is_none() {
                 Some(original.unwrap_or_else(|| f.git.strip_prefix(base).unwrap_or(&f.git).to_owned()))
@@ -496,6 +523,7 @@ impl Repository {
             optional_locks: true,
             dot_git_here,
             policies: Default::default(),
+            nested,
             child_git_dir,
             child_worktree,
             child_parameters: crate::child::parameters(args),

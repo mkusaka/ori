@@ -223,6 +223,59 @@ def embedded(r):
     yield step('diff-files', '--name-only', '-z')
 
 
+def dirty_submodules(r):
+    r.setup('init', '-q', '--object-format='+r.algo, 'sub')
+    r.write('sub/f', b'one\n')
+    r.setup('-C', 'sub', 'add', 'f')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
+    r.setup('add', 'sub', '.gitmodules')
+    r.setup('commit', '-qm', 'parent')
+    r.write('sub/untracked', b'new\n')
+    for arg in [(), ('--ignore-submodules=none',), ('--ignore-submodules=untracked',)]:
+        yield step('diff', *arg)
+    yield step('-c', 'diff.ignoreSubmodules=none', 'diff', '--raw')
+    yield step('-c', 'submodule.child.ignore=none', 'diff', '--raw')
+    r.write('sub/f', b'two\n')
+    for args in [('-p',), ('-R',), ('--raw',), ('--name-status', '-z'), ('--numstat',),
+                 ('--shortstat',), ('--stat', '-p'), ('--quiet',), ('--exit-code',),
+                 ('--ignore-submodules',), ('--ignore-submodules=dirty', '--raw'),
+                 ('--ignore-submodules=untracked', '--raw'), ('--submodule=log',),
+                 ('--ignore-submodules=none', '--submodule=log')]:
+        yield step('diff', *args)
+    for args in [('diff-files',), ('diff-index', 'HEAD'), ('diff', 'HEAD')]:
+        yield step(*args, '--raw')
+        yield step(*args, '--ignore-submodules=dirty', '--raw')
+        yield step('-c', 'submodule.child.ignore=all', *args, '--raw')
+        yield step('-c', 'diff.ignoreSubmodules=all', *args, '--raw')
+    yield step('-c', 'submodule.child.ignore=all', 'diff', '--ignore-submodules=none', '--raw')
+    r.setup('-C', 'sub', 'add', 'f')
+    yield step('diff', '--raw')
+    r.setup('-C', 'sub', 'commit', '-qm', 'second')
+    r.write('sub/f', b'three\n')
+    for args in [('--raw',), ('-p',), ('--stat',), ('--ignore-submodules=dirty',),
+                 ('--ignore-submodules=all',), ('--ignore-submodules=none',)]:
+        yield step('diff', *args)
+    r.setup('add', 'sub')
+    yield step('diff', '--cached', '--ignore-submodules=all', '--raw')
+    yield step('-c', 'submodule.child.ignore=all', 'diff', '--cached', '--name-status')
+    yield step('-c', 'diff.ignoreSubmodules=all', 'diff', '--cached', '--raw')
+    yield step('-c', 'diff.submodule=log', 'diff', '--cached')
+    yield step('diff', '--cached', '-R', '--submodule=log')
+    yield step('diff', 'HEAD', '--submodule=log')
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n ignore = all\n')
+    yield step('diff', '--cached', '--raw')
+    yield step('diff', '--raw', '--', 'sub')
+    yield step('-c', 'submodule.child.ignore=none', 'diff', '--name-status', '--', 'sub')
+    yield step('diff', '--ignore-submodules=none', '--name-status', '--', 'sub')
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
+    r.setup('rm', '--cached', '-f', 'sub')
+    yield step('diff', '--cached', '--submodule=log')
+    r.setup('commit', '-qm', 'remove')
+    r.setup('add', 'sub')
+    yield step('diff', '--cached', '--submodule=log')
+
+
 def gitlink_diff(r):
     fork(r)
     for rev in ['HEAD^', 'topic']:
@@ -453,6 +506,27 @@ def mailmap_config(r):
     for source in ['mailmap.file=aliases', 'mailmap.blob=HEAD:aliases', 'mailmap.blob=bogus', 'mailmap.file=missing']:
         yield step('-c', source, 'log', '-1', '--format=%aN %aE %cN %cE %an %ae')
         yield step('-c', source, 'show', '-s', '--format=fuller')
+
+
+def exclude_files(r):
+    r.write('whitespace/untracked', b'')
+    slash = '\\'
+    for names, patterns in [([''], ['   ']), (['  '], [r'\ \ ']),
+            ([' 1  ', ' 2 '+slash*2, ' 3 '+slash*2, ' 4   '+slash+' ',
+              ' 5 '+slash+' '+slash+' ', ' 6 '+slash+'a'+slash],
+             [' 1 '+slash+'    ', ' 2 '+slash*4, ' 3 '+slash*4+' ',
+              ' 4   '+slash*3+'    ', ' 5 '+slash*2+' '+slash*3+'   ',
+              ' 6 '+slash*2+'a'+slash*2])]:
+        for name in names:
+            r.write('whitespace/trailing'+name, b'')
+        r.write('ignore', ''.join('whitespace/trailing'+p+'\n' for p in patterns).encode())
+        yield step('ls-files', '-o', '-X', 'ignore', 'whitespace')
+        for name in names:
+            (r.root/('whitespace/trailing'+name)).unlink()
+    r.write('whitespace/hidden/file', b'')
+    r.write('ignore', b'hidden/\n')
+    yield step('ls-files', '-oXignore', 'whitespace')
+    yield step('ls-files', '-o', '--exclude-from=ignore', 'whitespace')
 
 
 def refresh_index(r):
@@ -731,7 +805,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

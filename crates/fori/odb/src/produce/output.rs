@@ -3,8 +3,8 @@ use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::io::Write;
 
 pub(super) struct Output<H: HashKind, W> {
-    sink: W,
-    hash: H::File,
+    pub(super) sink: W,
+    pub(super) hash: Option<H::File>,
     header: Vec<u8>,
     pub(super) pos: u64,
     pub(super) stats: super::PackStats,
@@ -17,7 +17,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
         let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
         let mut output = Self {
             sink,
-            hash: Default::default(),
+            hash: Some(Default::default()),
             header: Vec::with_capacity(12 + H::LEN),
             pos: 0,
             stats: super::PackStats { objects: count as usize, ..Default::default() },
@@ -29,7 +29,9 @@ impl<H: HashKind, W: Write> Output<H, W> {
     pub(super) fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.pos = self.pos.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
         self.sink.write_all(bytes).map_err(io)?;
-        self.hash.update(bytes);
+        if let Some(hash) = &mut self.hash {
+            hash.update(bytes);
+        }
         Ok(())
     }
     pub(super) fn entry(
@@ -68,7 +70,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
         Ok(())
     }
     pub(super) fn finish(mut self) -> Result<(Id<H>, super::PackStats)> {
-        let id = self.hash.finish();
+        let id = self.hash.ok_or_else(invalid)?.finish();
         self.sink.write_all(id.as_bytes()).map_err(io)?;
         self.sink.flush().map_err(io)?;
         Ok((id, self.stats))

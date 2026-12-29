@@ -77,17 +77,18 @@ impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects
             out.extend_from_slice(data);
             return Ok(());
         }
-        let kind = self.objects.read(&id, out).map_err(|err| match err.reason() {
-            fori_core::Reason::Missing(_) => Error::invalid(format!("unable to read blob object {id}")),
-            _ => err,
-        })?;
-        if kind != ObjectKind::Blob {
-            return Err(Error::corrupt("expected blob"));
-        }
-        Ok(())
+        read_blob(self.objects, id, out)
     }
     fn attributes(&self, path: &[u8], _: bool) -> Result<Attributes<'_>> {
         self.attrs.borrow_mut()(path)
+    }
+}
+
+pub(super) fn read_blob<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+    match objects.read(&id, out) {
+        Ok(ObjectKind::Blob) => Ok(()),
+        Err(err) if !matches!(err.reason(), fori_core::Reason::Missing(_)) => Err(err),
+        _ => Err(Error::invalid(format!("unable to read blob object {id}"))),
     }
 }
 
@@ -158,6 +159,7 @@ fn verify_trivial<H: HashKind>(objects: &ObjectStore<H>, [base, left, right]: [I
 pub(super) enum Input<H: HashKind> {
     Trees([Id<H>; 3]),
     Heads([Id<H>; 2], bool),
+    Resolved([Id<H>; 2], Vec<Id<H>>),
 }
 
 pub(super) fn integrate<H: HashKind>(
@@ -191,23 +193,21 @@ pub(super) fn integrate<H: HashKind>(
             select(&attrs, &ctx.repo.config)
         }),
     };
-    let ([a, b], unrelated) = match input {
+    let ([a, b], unrelated, resolved) = match input {
         Input::Trees(trees) => {
             verify_trivial(objects, trees)?;
             return Ok((merge::trees(&source, trees, options)?, Vec::new()));
         }
-        Input::Heads(heads, unrelated) => (heads, unrelated),
+        Input::Heads(heads, unrelated) => (heads, unrelated, None),
+        Input::Resolved(heads, bases) => (heads, true, Some(bases)),
     };
     let mut buf = Vec::new();
     let heads = [revision::tree(objects, a, &mut buf)?, revision::tree(objects, b, &mut buf)?];
     let history = RefCell::new(ranges::history(ctx, objects)?);
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
-    let common = |others: &[Id<H>], first| -> Result<Vec<Base<H>>> {
+    let describe = |ids: Vec<Id<H>>| -> Result<Vec<Base<H>>> {
         let mut scratch = Vec::new();
-        history
-            .borrow_mut()
-            .merge_bases(first, others)?
-            .into_iter()
+        ids.into_iter()
             .rev()
             .map(|commit| {
                 let tree = revision::tree(objects, commit, &mut scratch)?;
@@ -216,7 +216,11 @@ pub(super) fn integrate<H: HashKind>(
             })
             .collect()
     };
-    let bases = common(&[b], a)?;
+    let common = |others: &[Id<H>], first| describe(history.borrow_mut().merge_bases(first, others)?);
+    let bases = match resolved {
+        Some(ids) => describe(ids)?,
+        None => common(&[b], a)?,
+    };
     if !unrelated && bases.is_empty() {
         return Err(Error::invalid("refusing to merge unrelated histories"));
     }

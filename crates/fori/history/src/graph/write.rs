@@ -210,11 +210,13 @@ impl<'a, H: HashKind> Plan<'a, H> {
     }
 }
 
-struct Trees<'a, H: HashKind>(&'a ObjectStore<H>);
+// The diff visitor borrows its source immutably, but each graph writer
+// owns one cursor so sibling trees can share an open pack and scratch.
+struct Trees<'a, H: HashKind>(std::cell::RefCell<fori_odb::Reader<'a, H>>);
 
 impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        if self.0.read(&id, out)? != ObjectKind::Tree {
+        if self.0.try_borrow_mut().map_err(|_| invalid())?.read(&id, out)? != ObjectKind::Tree {
             return Err(invalid());
         }
         Ok(())
@@ -247,10 +249,16 @@ impl Paths {
         // Each path and each of its directory prefixes contributes once.
         // Store ranges into one slab instead of a heap string per prefix.
         let mut large = false;
+        let mut previous = 0;
         let result = fori_diff::tree_to_tree(trees, old, Some(new), |change| {
+            // Adjacent changes usually share a directory. Its prefixes have
+            // already contributed and need not repeatedly trigger sorting.
             let start = self.bytes.len();
+            let prior = self.bytes.get(previous..).ok_or_else(invalid)?;
+            let shared = prior.iter().zip(change.path).take_while(|(a, b)| a == b).count();
+            previous = start;
             self.bytes.extend_from_slice(change.path);
-            for (i, &byte) in change.path.iter().enumerate() {
+            for (i, &byte) in change.path.iter().enumerate().skip(shared) {
                 if byte == b'/' {
                     self.ranges.push(start..start + i);
                 }
@@ -311,7 +319,7 @@ impl<H: HashKind> Plan<'_, H> {
             put(&mut filters.data, value);
         }
         let mut paths = Paths::default();
-        let trees = Trees(store);
+        let trees = Trees(std::cell::RefCell::new(store.reader()));
         for row in self.sorted() {
             let first = self.edges.get(row.parents.clone()).ok_or_else(invalid)?.first();
             let old = if let Some(&position) = first {
@@ -500,6 +508,8 @@ pub struct GraphImage<H: HashKind> {
 pub struct GraphCheck {
     pub complete: bool,
     pub checksums_match: bool,
+    pub problem: Option<Error>,
+    pub invalid_parent: Option<u32>,
 }
 
 fn invalid() -> Error {
@@ -541,7 +551,82 @@ fn check_header<H: HashKind>(data: &[u8]) -> Result<()> {
             return Err(Error::invalid(format!("commit-graph required {name} chunk missing or corrupted")));
         }
     }
+    let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+    let chunks = super::Chunks::parse(data, *count, end).ok_or_else(invalid)?;
+    let fan = data.get(chunks.fanout).ok_or_else(invalid)?;
+    if fan.len() != 1024 {
+        return Err(Error::invalid("commit-graph required OID fanout chunk missing or corrupted"));
+    }
+    if !fan.as_chunks::<4>().0.is_sorted() {
+        return Err(Error::invalid(
+            "commit-graph fanout values out of order\nerror: commit-graph required OID fanout chunk missing or corrupted",
+        ));
+    }
+    let rows = super::word(fan, 255).ok_or_else(invalid)? as usize;
+    if rows.checked_mul(H::LEN) != Some(chunks.ids.len()) {
+        return Err(Error::invalid(
+            "commit-graph OID lookup chunk is the wrong size\nerror: commit-graph required OID lookup chunk missing or corrupted",
+        ));
+    }
+    if rows.checked_mul(H::LEN + 16) != Some(chunks.data.len()) {
+        return Err(Error::invalid("commit-graph required commit data chunk missing or corrupted"));
+    }
     Ok(())
+}
+
+// A corrupt whole graph must never become a walk source. Inspect its rows
+// directly for diagnostics when the normal checked parser rejected it.
+fn rejected<H: HashKind>(store: &ObjectStore<H>, data: &[u8]) -> Result<GraphCheck> {
+    let (body, trailer) =
+        data.split_at_checked(data.len().checked_sub(H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?;
+    let chunks = super::Chunks::parse(data, *data.get(6).ok_or_else(invalid)?, body.len()).ok_or_else(invalid)?;
+    let mut digest = H::File::default();
+    digest.update(body);
+    let mut result = GraphCheck {
+        complete: true,
+        checksums_match: digest.finish().as_bytes() == trailer,
+        problem: None,
+        invalid_parent: None,
+    };
+    let ids = data.get(chunks.ids).ok_or_else(invalid)?;
+    let records = data.get(chunks.data).ok_or_else(invalid)?;
+    let count = ids.len() / H::LEN;
+    let mut previous = None;
+    for (i, (oid, row)) in ids.chunks_exact(H::LEN).zip(records.chunks_exact(H::LEN + 16)).enumerate() {
+        let id = Id::<H>::from_bytes(oid).ok_or_else(invalid)?;
+        if let Some(prev) = previous
+            && prev >= id
+        {
+            result.problem = Some(Error::invalid(format!("commit-graph has incorrect OID order: {prev} then {id}")));
+            return Ok(result);
+        }
+        previous = Some(id);
+        let parents = row.get(H::LEN..).ok_or_else(invalid)?;
+        for j in 0..2 {
+            let pos = super::word(parents, j).ok_or_else(invalid)?;
+            if pos == NONE || (j == 1 && pos >= HIGH) {
+                continue;
+            }
+            if pos as usize >= count {
+                result.invalid_parent = Some(pos);
+                return Ok(result);
+            }
+            if pos as usize == i {
+                let mut buf = Vec::new();
+                if store.read(&id, &mut buf)? != ObjectKind::Commit {
+                    return Err(invalid());
+                }
+                let commit = Commit::<H>::parse(&buf)?;
+                let message = match commit.parents().nth(j) {
+                    Some(parent) => format!("commit-graph parent for {id} is {id} != {parent}"),
+                    None => format!("commit-graph parent list for commit {id} is too long"),
+                };
+                result.problem = Some(Error::invalid(message));
+                return Ok(result);
+            }
+        }
+    }
+    Err(invalid())
 }
 
 impl<H: HashKind> Layer<H> {
@@ -566,10 +651,15 @@ impl<H: HashKind> Graph<H> {
         let graph = if single.try_exists().map_err(|e| Error::io("stat", &single, e))? {
             let data = fs::read(&single).map_err(|e| Error::io("read", &single, e))?;
             check_header::<H>(&data)?;
-            Self::parse(data).ok_or_else(invalid)?
+            let Some(parsed) = Self::parse(data) else {
+                let bytes = fs::read(&single).map_err(|e| Error::io("read", &single, e))?;
+                check_header::<H>(&bytes)?;
+                return rejected(store, &bytes);
+            };
+            parsed
         } else {
             let chain = info.join("commit-graphs/commit-graph-chain");
-            let absent = GraphCheck { complete: true, checksums_match: true };
+            let absent = GraphCheck { complete: true, checksums_match: true, problem: None, invalid_parent: None };
             match fs::metadata(&chain) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(absent),
                 Err(e) => return Err(Error::io("stat", &chain, e)),
@@ -598,8 +688,8 @@ impl<H: HashKind> Graph<H> {
             Self::from_layers(layers).ok_or_else(invalid)?
         };
         let checksums_match = graph.verify_layer_checksums(shallow);
-        graph.verify_commits(store, shallow)?;
-        Ok(GraphCheck { complete, checksums_match })
+        let problem = graph.verify_commits(store, shallow).err();
+        Ok(GraphCheck { complete, checksums_match, problem, invalid_parent: None })
     }
 
     pub fn verify_layer_checksums(&self, shallow: bool) -> bool {
@@ -613,37 +703,63 @@ impl<H: HashKind> Graph<H> {
         let mut buf = Vec::new();
         for layer in self.layers.iter().rev().take(if shallow { 1 } else { self.layers.len() }) {
             let mut zero = None;
+            let mut nonzero = None;
             for i in 0..layer.end.checked_sub(layer.start).ok_or_else(invalid)? {
                 let id = layer.id(i).and_then(Id::<H>::from_bytes).ok_or_else(invalid)?;
                 let entry = layer.entry(i, self.corrected).ok_or_else(invalid)?;
-                if reader.read(&id, &mut buf)? != ObjectKind::Commit {
-                    return Err(invalid());
+                if !matches!(reader.read(&id, &mut buf), Ok(ObjectKind::Commit)) {
+                    return Err(Error::invalid(format!(
+                        "error: Could not read {id}\nfailed to parse commit {id} from object database for commit-graph"
+                    )));
                 }
                 let commit = Commit::<H>::parse(&buf)?;
-                if entry.tree != commit.tree || entry.time != commit.time {
-                    return Err(Error::corrupt(format!("commit-graph tree or date differs for {id}")));
+                if entry.tree != commit.tree {
+                    return Err(Error::invalid(format!(
+                        "root tree OID for commit {id} in commit-graph is {} != {}",
+                        entry.tree, commit.tree
+                    )));
                 }
-                if zero.get_or_insert(entry.generation == 0) != &(entry.generation == 0) {
-                    return Err(Error::corrupt("mixed zero and nonzero generations"));
+                if entry.time != commit.time {
+                    return Err(Error::invalid(format!(
+                        "commit date for commit {id} in commit-graph is {} != {}",
+                        entry.time, commit.time
+                    )));
+                }
+                if entry.generation == 0 {
+                    zero = Some(id);
+                } else {
+                    nonzero = Some(id);
                 }
                 let mut expected = commit.parents();
                 let mut maximum = 0;
                 for pos in entry.parents() {
                     let base = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
                     let local = pos.checked_sub(base.start).ok_or_else(invalid)?;
-                    let parent = expected.next().ok_or_else(invalid)?;
-                    if base.id(local) != Some(parent.as_bytes()) {
-                        return Err(invalid());
+                    let parent = expected.next().ok_or_else(|| {
+                        Error::invalid(format!("commit-graph parent list for commit {id} is too long"))
+                    })?;
+                    let actual = base.id(local).and_then(Id::<H>::from_bytes).ok_or_else(invalid)?;
+                    if actual != parent {
+                        return Err(Error::invalid(format!("commit-graph parent for {id} is {actual} != {parent}")));
                     }
                     maximum = maximum.max(base.entry(local, self.corrected).ok_or_else(invalid)?.generation);
                 }
                 if expected.next().is_some() {
-                    return Err(invalid());
+                    return Err(Error::invalid(format!("commit-graph parent list for commit {id} terminates early")));
                 }
                 let saturated = !self.corrected && maximum == (1 << 30) - 1 && entry.generation == maximum;
                 if entry.generation != 0 && !saturated && entry.generation <= maximum {
-                    return Err(Error::corrupt(format!("invalid commit-graph generation for {id}")));
+                    return Err(Error::invalid(format!(
+                        "commit-graph generation for commit {id} is {} < {}",
+                        entry.generation,
+                        maximum.saturating_add(1)
+                    )));
                 }
+            }
+            if let (Some(a), Some(b)) = (zero, nonzero) {
+                return Err(Error::invalid(format!(
+                    "commit-graph has both zero and non-zero generations (e.g., commits '{a}' and '{b}')"
+                )));
             }
         }
         Ok(())

@@ -10,6 +10,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => unpack::<Sha1>(ctx, args),
         Format::Sha256 => unpack::<Sha256>(ctx, args),
     }
+    .map_err(|e| match e.reason() {
+        fori_core::Reason::Io { action: "receive pack", source, .. }
+            if source.kind() == io::ErrorKind::UnexpectedEof =>
+        {
+            Error::invalid("early EOF")
+        }
+        _ => e,
+    })
 }
 
 fn unpack<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

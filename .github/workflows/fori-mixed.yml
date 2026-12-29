@@ -65,6 +65,7 @@ jobs:
         run: |
           args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}')
           python3 "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --controls
+          if [[ '${{ matrix.seed }}' == 2002 ]]; then args+=(--pack-race); fi
           python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --seconds 600 2>&1 | tee run.log
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -72,6 +73,7 @@ jobs:
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
           path: |
             receipts.jsonl
+            receipts.failure/
             run.log
   kills:
     name: interrupted ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}

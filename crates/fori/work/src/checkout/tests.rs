@@ -32,6 +32,7 @@ fn replacement_link_cannot_redirect_unlink_or_create() -> TestResult {
     let path = RepoPath::new(b"parent/leaf")?;
     let plan = Plan::<Sha256> {
         removals: vec![path],
+        prune_only: Vec::new(),
         directories: vec![RepoPath::new(b"parent")?],
         files: vec![(path, Item { mode: 0o100644, id: Id::null() })],
         edits: Vec::new(),
@@ -56,11 +57,36 @@ fn replacement_link_cannot_redirect_unlink_or_create() -> TestResult {
 }
 
 #[test]
+fn deleting_missing_leaves_only_prunes_empty_parents() -> TestResult {
+    use super::{Decision, Disk, Mode, PathState, Trees, plan};
+    let scratch = Scratch::new("prune")?;
+    let tree = Worktree::open(&scratch.0, &Config::default())?;
+    let state = PathState {
+        path: RepoPath::new(b"dir/sub/leaf")?,
+        trees: Trees::One,
+        index: Some(Item { mode: 0o100644, id: Id::<Sha256>::null() }),
+        target: None,
+        disk: Disk::Missing,
+    };
+    let Decision::Ready(plan) = plan([state], Mode::Discard)? else { return Err("unexpected refusal".into()) };
+    fs::create_dir_all(scratch.0.join("dir/sub"))?;
+    let leaf = scratch.0.join("dir/sub/leaf");
+    fs::write(&leaf, b"concurrent")?;
+    tree.execute(&plan, |_| Ok(Vec::new()))?;
+    assert_eq!(fs::read(&leaf)?, b"concurrent");
+    fs::remove_file(leaf)?;
+    tree.execute(&plan, |_| Ok(Vec::new()))?;
+    assert!(!scratch.0.join("dir").exists());
+    Ok(())
+}
+
+#[test]
 fn modes_and_stats_follow_the_written_file() -> TestResult {
     let scratch = Scratch::new("stats")?;
     let tree = Worktree::open(&scratch.0, &Config::default())?;
     let plan = Plan::<Sha256> {
         removals: Vec::new(),
+        prune_only: Vec::new(),
         directories: vec![RepoPath::new(b"dir")?],
         files: vec![
             (RepoPath::new(b"dir/script")?, Item { mode: 0o100755, id: Id::null() }),

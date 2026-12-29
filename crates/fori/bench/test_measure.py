@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import bench
 import count
 import shards
@@ -31,6 +32,22 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_requested_operations(self):
+        requested = set(
+            "diff diff-commits log-20 log log-path show rev-list-count branch "
+            "for-each-ref ls-files merge-base commit-a restore reset stash "
+            "switch-near switch-far worktree-add worktree-list worktree-remove "
+            "status-20 fetch-local-none fetch-local-little fetch-local-much "
+            "fetch-ssh-none fetch-ssh-little fetch-ssh-much clone-local clone-ssh "
+            "pack-objects grep blame".split()
+        )
+        for mode in ("bench", "counts", "profile"):
+            for name in requested:
+                with self.subTest(mode=mode, operation=name):
+                    rows = shards.plan(mode, name)
+                    self.assertTrue(rows)
+                    self.assertTrue(all(row["ops"] == name for row in rows))
+
     def test_file_trace(self):
         import file_trace
 
@@ -50,6 +67,26 @@ class Measurement(unittest.TestCase):
         self.assertEqual(
             file_trace.files(trace, Path("/repo")), {".git/index": [5, 7, 8192]}
         )
+
+    def test_inflate_control(self):
+        cmd = ["fori", "grep", "-F", "needle"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def probe(argv, data, reset, **env):
+                if argv == [*cmd, "HEAD", "--", "bench-history"]:
+                    Path(env["FORI_INFLATE_LOG"]).write_text("8\n4\n")
+                return sp.CompletedProcess(argv, 0)
+
+            with patch.object(count, "invoke", side_effect=probe):
+                self.assertEqual(
+                    count.inflated(cmd, None, None, root, "fori"),
+                    {"bytes_inflated": 0, "control_bytes_inflated": 12},
+                )
+            with patch.object(
+                count, "invoke", return_value=sp.CompletedProcess(cmd, 0)
+            ):
+                self.assertEqual(count.inflated(cmd, None, None, root, "fori"), {})
 
     def test_kernel_panels(self):
         rows = shards.plan("bench", "")

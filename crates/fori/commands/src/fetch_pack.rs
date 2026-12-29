@@ -1,12 +1,13 @@
 //! Fetch objects and print the requested advertised names. Unlike fetch,
 //! this plumbing command never publishes tracking refs or FETCH_HEAD.
+use crate::transfer::source::Peer;
 use crate::{
     Context, ExitStatus,
     effects::refs,
     transfer::{self, map::Listing, receive, shallow},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_net::{protocol::Depth, session::Negotiated};
+use fori_net::protocol::Depth;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -58,17 +59,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
     }
     let peer = transfer::open(&ctx.repo.config, &ctx.cwd, url)?;
+    if matches!(peer, Peer::Bundle(_)) {
+        return Err(Error::invalid("fetch-pack requires an upload-pack service"));
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => fetch::<Sha1>(ctx, opts, peer),
         Format::Sha256 => fetch::<Sha256>(ctx, opts, peer),
     }
 }
 
-fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Negotiated) -> Result<ExitStatus> {
+fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) -> Result<ExitStatus> {
     let (listing, session) = Listing::<H>::read(peer)?;
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let mut options = receive::options::<H>(ctx, opts.keep)?;
+    options.explicit_keep(opts.keep);
     options.thin(opts.thin);
     if opts.cloning {
         options.clone_source(false);

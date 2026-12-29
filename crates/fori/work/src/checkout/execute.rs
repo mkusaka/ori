@@ -569,6 +569,10 @@ impl Worktree {
             return Err(Error::unsupported("checkout file mode"));
         }
         let mut stats = vec![StatData::default(); plan.files.len()];
+        // An empty parent may itself obstruct a directory-to-file change.
+        for name in plan.prune_only.iter().rev() {
+            self.prune_parents(name.as_bytes());
+        }
         for name in &plan.removals {
             let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
             self.remove(name.as_bytes(), deleted)?;

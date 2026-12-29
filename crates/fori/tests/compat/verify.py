@@ -2,16 +2,138 @@
 """Check snapshot and child observations against known upstream fixture facts."""
 import argparse
 import ast
+import hashlib
 import os
+import struct
 from pathlib import Path
 import tempfile
+import zlib
 
+import mixed_packs
 from run import KINDS, Repo, binary, cases
 from scenarios import seed
+from scenarios._patch_payload import bundle_records
+from state import TABLE, index as decode_index
+
+
+def inode_control(r):
+    # Emulate two filesystems which either reuse a removed inode immediately
+    # or allocate a new one. Keep every other index byte identical.
+    image = bytearray((r.root/'.git/index').read_bytes())
+    st = (r.root/'a').lstat()
+    sec, ns = divmod(st.st_ctime_ns, 10**9)
+    ino = st.st_ino & 0xffffffff
+    other = 1 if ino != 1 else 2
+    def observed(ctime, inode):
+        struct.pack_into('>II', image, 12, sec, ctime)
+        struct.pack_into('>I', image, 32, inode)
+        n = hashlib.new(r.algo).digest_size
+        image[-n:] = hashlib.new(r.algo, image[:-n]).digest()
+        return decode_index(bytes(image), r.root, r.algo)[0]['stat']
+    assert observed(ns, ino)[3] == 'match' and observed(ns, other)[3] == 'stale'
+    stale = (ns+1) % 10**9
+    assert observed(stale, 1) == observed(stale, 2)
+    assert observed(stale, 0) != observed(stale, other)
+    if ino:
+        assert observed(stale, ino) == observed(stale, other)
+    print('  inode reuse ignored only with mismatched ctime; zero distinct')
+
+
+def bare_control(r):
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '--ref-format=reftable', '../empty.git')
+    folder = r.base/'empty.git/reftable'
+    listing = folder/'tables.list'
+    old, = listing.read_bytes().splitlines()
+    prefix = TABLE.fullmatch(old)[1]
+    new = prefix + (b'11111111.ref' if old.endswith(b'00000000.ref') else b'00000000.ref')
+    before, raw = r.state(), r.state(raw=True)
+    renamed = folder/os.fsdecode(new)
+    (folder/os.fsdecode(old)).rename(renamed)
+    listing.write_bytes(new+b'\n')
+    assert r.state() == before and r.state(raw=True) != raw
+    original = renamed.read_bytes()
+    renamed.write_bytes(original[:-1]+bytes([original[-1] ^ 1]))
+    assert r.state() != before
+    renamed.write_bytes(original)
+    r.setup('-C', '../empty.git', 'symbolic-ref', 'HEAD', 'refs/heads/changed')
+    assert r.state() != before
+    print('  bare reftable salt ignored; bad footer and changed HEAD detected')
+
+
+def delta_control():
+    # Two equal-length blob bases, followed by an OFS_DELTA replacing the
+    # base with a literal. Changing the base must not disappear even when
+    # it leaves the reconstructed bytes identical.
+    def sample(level, target=0, literal=b'x', offset=None):
+        pack = b'PACK'+struct.pack('>II', 2, 3)
+        starts = []
+        for char in (b'a', b'b'):
+            starts.append(len(pack))
+            pack += b'\xb0\x06'+zlib.compress(char*96, level)
+        distance = len(pack)-starts[target] if offset is None else offset
+        encoded = bytes([distance]) if distance < 128 else bytes([127+(distance >> 7), distance & 127])
+        pack += b'\x64'+encoded+zlib.compress(b'\x60\x01\x01'+literal)
+        tip = hashlib.sha1(b'blob 96\0'+b'a'*96).hexdigest().encode()
+        header = b'# v2 git bundle\n'+tip+b' refs/tags/example\n\n'
+        return bundle_records(header+pack+hashlib.sha1(pack).digest(), 'sha1')
+    baseline = sample(0)
+    assert sample(9) == baseline and sample(9, 1) != baseline and sample(9, literal=b'y') != baseline
+    for offset in (0, 1, 500):
+        try:
+            sample(9, offset=offset)
+        except ValueError:
+            continue
+        raise AssertionError('invalid OFS_DELTA base accepted')
+    print('OFS_DELTA verified base, inflated instructions, malformed backreferences')
+
+
+def sidecar_control(r):
+    seed(r)
+    r.setup('repack', '-ad')
+    r.setup('multi-pack-index', 'write')
+    folder = r.base/mixed_packs.PREFIX
+    width = hashlib.new(r.algo).digest_size
+
+    def observed(path, data, mode=0o444):
+        image = {mixed_packs.PREFIX+path.name: (mode, data)}
+        mixed_packs.normalize(r, image)
+        return image
+
+    def changed(data, pos):
+        body = bytearray(data[:-width])
+        body[pos] ^= 1
+        return bytes(body)+hashlib.new(r.algo, body).digest()
+
+    path = folder/'multi-pack-index'
+    data = path.read_bytes()
+    expected = observed(path, data)
+    assert isinstance(next(iter(expected.values()))[1], tuple)
+    for bad in (data+b'x', data[:-1], changed(data, 77), changed(data, -1)):
+        assert next(iter(observed(path, bad).values()))[1] == bad
+    path.unlink()
+    r.setup('hash-object', '-w', '--stdin', data=b'unreachable')
+    r.setup('repack', '--cruft', '-d')
+    path, = folder.glob('*.mtimes')
+    names = [b'P '+p.name.encode()+b'\n' for p in folder.glob('pack-*.pack')]
+    first, second = names
+    a, b = [mixed_packs.advertised_subset(r, line+b'\n', names) for line in names]
+    assert a[0] == b[0] == 'advertised subset' and a != b
+    for bad in (first, first+first+b'\n', second+b'x\n\n', first+second+b'\n'):
+        assert mixed_packs.advertised_subset(r, bad, names) == bad
+    data = path.read_bytes()
+    expected = observed(path, data)
+    key = ('verified', 'cruft packs')
+    assert key in expected and observed(path, data, 0o644) != expected
+    aged = observed(path, changed(data, 12))
+    assert key in aged and aged != expected
+    for bad in (data+b'x', data[:-1], changed(data, 7), changed(data, -1)):
+        assert next(iter(observed(path, bad).values()))[1] == bad
+    print('  MIDX member/offset, MTME mode/age/header/trailer and extra bytes checked')
 
 
 def check_state(r):
     seed(r)
+    inode_control(r)
     head = r.setup('rev-parse','HEAD').strip()
     tree = r.setup('rev-parse','HEAD^{tree}').strip()
     blob = r.setup('rev-parse','HEAD:a').strip()
@@ -95,11 +217,16 @@ if __name__=='__main__':
     args = parser.parse_args()
     if not __debug__:
         parser.error('run without -O to enable assertions')
+    delta_control()
     print('Registered scenarios:',len(cases),', '.join(sorted(cases)))
     for kind in KINDS:
         print(kind)
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             check_state(Repo(base/'state',args.upstream,kind))
+            if kind.endswith('-reftable'):
+                bare_control(Repo(base/'bare',args.upstream,kind))
+            else:
+                sidecar_control(Repo(base/'packs',args.upstream,kind))
             for name in ('hook.reference-transaction','filter.clean'):
                 check_child(Repo(base/name,args.upstream,kind),name)

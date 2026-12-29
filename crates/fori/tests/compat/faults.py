@@ -44,6 +44,50 @@ def sites(trace, all_fs=False):
             yield name,counts[name]
 
 
+EDIT = b'edited before interruption\n'
+
+
+def linked_edit(repo, cwd, recipe, original):
+    if recipe not in DIRTY or recipe == 'checkout -- a':
+        return
+    # Recovery in main must not mask lost edits in a different worktree.
+    # A killed stash may have reset its worktree only after publishing the
+    # saved edit. A killed commit may already have advanced its branch.
+    branch = 'refs/heads/resolve'
+    current = repo.setup('rev-parse', '--verify', branch).strip()
+    if current != original:
+        if (recipe != 'commit -am tracked%' or repo.setup('rev-parse', branch+'^').strip() != original
+                or repo.setup('cat-file', 'blob', branch+':a') != EDIT):
+            raise RuntimeError('unexpected linked branch after interruption')
+    work = cwd/'a'
+    if work.is_file() and not work.is_symlink() and work.read_bytes() == EDIT:
+        return
+    if (recipe != 'stash push -u -m save%' or repo.setup('cat-file', 'blob', 'refs/stash:a') != EDIT
+            or repo.setup('rev-parse', 'refs/stash^').strip() != original):
+        raise RuntimeError('lost linked worktree edit')
+
+
+def linked_control(opts):
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Repo(Path(tmp).resolve(), opts.upstream, opts.kind)
+        seed(r)
+        cwd = r.base/'resolve'
+        r.setup('worktree', 'add', '-q', '-b', 'resolve', str(cwd), 'HEAD')
+        original = r.setup('rev-parse', 'HEAD').strip()
+        recipe = 'stash push -u -m save%'
+        r.write('../resolve/a', EDIT)
+        linked_edit(r, cwd, recipe, original)
+        r.setup('-C', str(cwd), 'stash', 'push', '-u', '-m', 'saved')
+        linked_edit(r, cwd, recipe, original)
+        r.setup('stash', 'drop', '-q')
+        try:
+            linked_edit(r, cwd, recipe, original)
+        except RuntimeError:
+            print('caught reset linked edit without its published stash')
+        else:
+            raise AssertionError('lost linked edit not detected')
+
+
 def attempt(opts,site=None,delay=None):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
@@ -55,12 +99,15 @@ def attempt(opts,site=None,delay=None):
             inputs = fixture(r, opts.kind)
             cwd = r.base/'resolve'
             if opts.recipe in DIRTY:
-                r.write('../resolve/a', b'edited before interruption\n')
+                r.write('../resolve/a', EDIT)
         else:
             seed(r)
         r.setup('branch', 'anchor')
         original = r.setup('rev-parse', 'HEAD').strip()
         refs = {'refs/heads/anchor': original, 'refs/heads/main': original}
+        if opts.recipe:
+            for name in ('refs/heads/other', 'refs/tags/initial'):
+                refs[name] = r.setup('rev-parse', '--verify', name).strip()
         r.write('keep', b'already staged')
         r.setup('add', 'keep')
         staged = {'keep': r.setup('rev-parse', ':keep').strip()}
@@ -133,6 +180,7 @@ def attempt(opts,site=None,delay=None):
                         raise RuntimeError(('wrong published tree', name))
                 refs['refs/heads/main'] = current
         check(r, refs, staged, protected)
+        linked_edit(r, cwd, opts.recipe, original)
         if (r.root/'a').read_bytes() != b'changed\n'*10000:
             raise RuntimeError('lost original worktree content')
         if ids:
@@ -150,6 +198,7 @@ def attempt(opts,site=None,delay=None):
         check(r, refs, staged, protected)
         if opts.recipe:
             r.setup('-C', str(cwd), 'status', '--porcelain=v2')
+            linked_edit(r, cwd, opts.recipe, original)
         if r.setup('rev-parse', 'HEAD:keep').strip() != staged['keep']:
             raise RuntimeError('lost staged content on continuation')
         return True
@@ -195,6 +244,7 @@ if __name__=='__main__':
     rng = random.Random(options.seed)
     if options.controls:
         controls(options, check)
+        linked_control(options)
         sys.exit(0)
     if options.site:
         name, occurrence = options.site.split(':')

@@ -116,7 +116,9 @@ impl<H: HashKind> Inspection<H> {
     ) -> Result<()> {
         let silent = Fsck { suppress: true, ..Default::default() };
         let policy = if self.policy.skipped(id) { &silent } else { &self.policy };
-        let policy = &Report { policy, object: (!id.is_null()).then_some((id, kind)) };
+        // mktag validates input before an object exists, so its warnings
+        // identify the input rather than a synthetic all-zero object ID.
+        let policy = &Report { policy, object: (!id.is_null() || kind == ObjectKind::Tag).then_some((id, kind)) };
         match kind {
             ObjectKind::Commit => commit(bytes, policy, link),
             ObjectKind::Tree => tree(bytes, policy, &mut self.files, link),

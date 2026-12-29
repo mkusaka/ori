@@ -67,7 +67,33 @@ impl<H: HashKind> Image<H> {
             Ok(Self { index, delta: None })
         }
     }
-    /// Bytes read from the index path, not the materialized split index.
+    /// Expand sparse directories before issuing slots. The lock still has to
+    /// compare against the unexpanded file read from disk.
+    pub fn expand_sparse(
+        self,
+        timestamp: Timestamp,
+        nanoseconds: bool,
+        mut expand: impl FnMut(Entry<'_, H>, &mut crate::SparseWriter<H>) -> Result<()>,
+    ) -> Result<Self> {
+        if self.extension(b"sdir").is_none() {
+            return Ok(self);
+        }
+        if self.delta.is_some() {
+            return Err(Error::unsupported("split sparse index"));
+        }
+        let mut writer = self.sparse_writer(false)?;
+        for slot in self.slots() {
+            let entry = self.entry(slot)?;
+            if entry.mode == 0o040000 {
+                expand(entry, &mut writer)?;
+            } else {
+                writer.push(entry)?;
+            }
+        }
+        let index = Index::parse_at(writer.finish(None, false)?, timestamp, nanoseconds)?;
+        Ok(Self { index, delta: Some(self.index.bytes) })
+    }
+    /// Bytes read from the index path, not the materialized logical index.
     pub fn original_bytes(&self) -> &[u8] {
         self.delta.as_deref().unwrap_or_else(|| self.as_bytes())
     }

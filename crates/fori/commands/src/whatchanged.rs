@@ -47,6 +47,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         forwarded.push(arg.clone());
     }
     if !enabled {
+        // Diagnostic from Git builtin/log.c and usage.c (you_still_use_that).
+        eprintln!(
+            "'git whatchanged' will be removed soon.\n\n\
+hint: You can replace 'git whatchanged <opts>' with:\n\
+hint:\tgit log <opts> --raw --no-merges\n\
+hint: Or make an alias:\n\
+hint:\tgit config set --global alias.whatchanged 'log --raw --no-merges'\n\n\
+If you need a replacement:\n\n\
+- Read https://git-scm.com/docs/BreakingChanges.html.\n\n\
+- Check what others on the mailing list suggest as a replacement:\n  https://lore.kernel.org/git/?q=git%20whatchanged\n\n\
+- Send an email to <git@vger.kernel.org> asking for help, only if\n  suggestions by others do not work for you.\n"
+        );
         return Err(Error::invalid("refusing to run without --i-still-use-this"));
     }
     if !format {

@@ -51,6 +51,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
         let (before, rest) = args.split_at(pos);
+        if before.len() > 1 && before.iter().all(|arg| !arg.as_bytes().starts_with(b"-")) {
+            return Err(Error::invalid(format!("only one reference expected, {} given.", before.len())));
+        }
         if let Some((_, paths)) = rest.split_first()
             && !paths.is_empty()
         {
@@ -92,6 +95,19 @@ fn implicit<H: HashKind>(
 ) -> Result<ExitStatus> {
     match revision::resolve::<H>(ctx, name) {
         Ok(_) if paths.len() > 1 => {
+            // A lone branch wins over a file. With implicit paths the
+            // source must be unambiguous in the caller's directory.
+            let path = ctx.cwd.join(OsStr::from_bytes(name));
+            match path.symlink_metadata() {
+                Ok(_) => {
+                    return Err(Error::invalid(format!(
+                        "ambiguous argument '{}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(Error::io("inspect checkout source", path, e)),
+            }
             let (source, rest) = args.split_at(before.len() + 1);
             crate::restore::checkout_selected(ctx, source, rest, true)
         }
@@ -759,6 +775,8 @@ fn install<H: HashKind>(
     let mut missing_parent = b"".as_slice();
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
+    let mut directories = std::collections::BTreeSet::new();
+    let mut parents = std::collections::BTreeMap::new();
     let ignore_case = ctx.repo.config.boolean("core.ignorecase", false)?;
     let mut prime = true;
     let mut rules = None;
@@ -940,6 +958,7 @@ fn install<H: HashKind>(
                 if work.vacant_after(state.path, |leaf| cursor.get(leaf, 0).is_ok_and(|e| e.is_some()))? {
                     Disk::VacatedDirectory
                 } else {
+                    directories.insert(path);
                     Disk::Untracked
                 }
             } else if entry.is_some_and(|e| e.stage != 0) {
@@ -977,17 +996,10 @@ fn install<H: HashKind>(
         // A case-only rename can sort in either direction. Defer the new
         // spelling until the old tracked path has passed its own stat and
         // content checks. A dirty/staged old path cannot authorize a write.
-        if ignore_case
-            && entry.is_none()
-            && next.is_some()
-            && actual.is_some_and(|file| file.mode & 0o170000 != 0o040000)
-            && (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
+        if (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
+            && (operation == Operation::DiscardTracked || (ignore_case && entry.is_none() && next.is_some()))
         {
             blocked.push((paths.len(), state.path, true));
-        } else if operation == Operation::DiscardTracked
-            && (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
-        {
-            return Err(untracked_reset(path));
         }
         paths.push(state);
     }
@@ -996,14 +1008,18 @@ fn install<H: HashKind>(
         for candidate in &paths {
             if candidate.index.is_some()
                 && candidate.disk != Disk::Missing
-                && matches!(candidate.decide(mode), Ok(Change::Replace(None)))
+                && let Ok(Change::Replace(next)) = candidate.decide(mode)
             {
-                removing.insert(candidate.path.as_bytes().to_ascii_lowercase(), candidate.path);
+                removing.insert(candidate.path.as_bytes().to_ascii_lowercase(), (candidate.path, next.is_none()));
             }
         }
     }
     for (slot, parent, leaf) in blocked {
-        if let Some(&alias) = removing.get(&parent.as_bytes().to_ascii_lowercase())
+        // A parent replaced by another file is also vacated before
+        // checkout. Its new contents participate in ordered D/F collisions.
+        if !directories.contains(parent.as_bytes())
+            && let Some(&(alias, deleted)) = removing.get(&parent.as_bytes().to_ascii_lowercase())
+            && (!leaf || deleted)
             && work.same_file(alias, parent)?
         {
             if leaf {
@@ -1017,9 +1033,19 @@ fn install<H: HashKind>(
             continue;
         }
         if discard {
-            return Err(untracked_reset(parent.as_bytes()));
+            let label = String::from_utf8_lossy(parent.as_bytes());
+            if directories.contains(parent.as_bytes()) {
+                eprintln!("error: Updating '{label}' would lose untracked files in it");
+            } else {
+                eprintln!("error: Untracked working tree file '{label}' would be overwritten by merge.");
+            }
+            return Ok(false);
         }
-        paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout obstruction"))?.disk = Disk::Untracked;
+        let state = paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout obstruction"))?;
+        if !leaf {
+            parents.insert(state.path.as_bytes(), parent.as_bytes());
+        }
+        state.disk = Disk::Untracked;
     }
     let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
@@ -1031,7 +1057,7 @@ fn install<H: HashKind>(
             {
                 *retry = true;
             } else {
-                report(&reasons, operation == Operation::Integrate);
+                report(&reasons, operation == Operation::Integrate, &directories, &parents);
             }
             return Ok(false);
         }
@@ -1039,6 +1065,12 @@ fn install<H: HashKind>(
     plan.displace(&displaced)?;
     let payload =
         if prime && incremental { Some(checkout_cache(&Store(objects), &base.index, &plan, to)?) } else { None };
+    // An overlay always walks the complete target. Keep clean cache rows
+    // from that walk and invalidate the paths getting numbered stages.
+    let conflict_cache = match &overlay {
+        Some(overlay) if prime => overlay.cache(&target.cache, right)?,
+        _ => None,
+    };
     let mut prepared = checkout_index::prepare(ctx, objects, base, destination, &plan)?;
     if let Some(dest) = branch {
         prepared.source = Some(dest.id);
@@ -1074,6 +1106,8 @@ fn install<H: HashKind>(
     let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
     if prime {
         checked.prime(ctx, payload.as_deref().unwrap_or(&target.cache))?;
+    } else if let Some(cache) = conflict_cache {
+        checked.prime(ctx, &cache)?;
     }
     checked.publish(ctx)?;
     Ok(true)
@@ -1125,13 +1159,6 @@ fn checkout_cache<H: HashKind>(
     Ok(payload)
 }
 
-fn untracked_reset(path: &[u8]) -> Error {
-    Error::invalid(format!(
-        "Untracked working tree file '{}' would be overwritten by merge.",
-        String::from_utf8_lossy(path)
-    ))
-}
-
 fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool {
     name.iter().enumerate().filter(|(_, byte)| **byte == b'/').any(|(i, _)| {
         let Some(parent) = name.get(..i) else { return false };
@@ -1143,10 +1170,27 @@ fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool
     })
 }
 
-fn report(reasons: &[(RepoPath<'_>, Refusal)], merge: bool) {
+fn report(
+    reasons: &[(RepoPath<'_>, Refusal)],
+    merge: bool,
+    directories: &std::collections::BTreeSet<&[u8]>,
+    parents: &std::collections::BTreeMap<&[u8], &[u8]>,
+) {
     let (action, verb) = if merge { ("merge", "merge") } else { ("checkout", "switch branches") };
     for untracked in [false, true] {
-        let mut items = reasons.iter().filter(|(_, reason)| (*reason == Refusal::Untracked) == untracked).peekable();
+        if untracked && !directories.is_empty() {
+            eprintln!("error: Updating the following directories would lose untracked files in them:");
+            for path in directories {
+                eprintln!("\t{}", String::from_utf8_lossy(path));
+            }
+            eprintln!();
+        }
+        let mut items = reasons
+            .iter()
+            .filter(|(path, reason)| {
+                (*reason == Refusal::Untracked) == untracked && (!untracked || !directories.contains(path.as_bytes()))
+            })
+            .peekable();
         if items.peek().is_none() {
             continue;
         }
@@ -1155,8 +1199,13 @@ fn report(reasons: &[(RepoPath<'_>, Refusal)], merge: bool) {
         } else {
             eprintln!("error: Your local changes to the following files would be overwritten by {action}:");
         }
+        let mut last = None;
         for (path, _) in items {
-            eprintln!("\t{}", String::from_utf8_lossy(path.as_bytes()));
+            let path = parents.get(path.as_bytes()).copied().unwrap_or(path.as_bytes());
+            if last != Some(path) {
+                eprintln!("\t{}", String::from_utf8_lossy(path));
+                last = Some(path);
+            }
         }
         if untracked {
             eprintln!("Please move or remove them before you {verb}.");

@@ -43,8 +43,11 @@ pub(super) fn links<H: HashKind>(journal: &Journal, store: &dyn RefStore<H>) -> 
                 continue;
             }
             b"merge" | b"m" => {
-                if arg()? != b"-C" {
-                    return Err(Error::unsupported("merge without original message"));
+                match arg()? {
+                    b"-C" => (),
+                    b"-c" if i.saturating_add(1) == journal.count() => (),
+                    b"-c" => return Err(Error::unsupported("reworded merge below branch tip")),
+                    _ => return Err(Error::unsupported("merge without original message")),
                 }
                 arg()?;
                 let other = *labels.get(arg()?).ok_or_else(|| Error::invalid("unknown merge label"))?;
@@ -139,9 +142,25 @@ fn chain<H: HashKind>(objects: &ObjectStore<H>, selected: &BTreeSet<Id<H>>, mut 
 }
 
 /// A single fork and join. Emit the side first so each shared pick appears once.
-pub(super) fn generate<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], head: Id<H>) -> Result<Vec<u8>> {
+pub(super) fn generate<H: HashKind>(
+    objects: &ObjectStore<H>,
+    ids: &[Id<H>],
+    head: Id<H>,
+    join: Option<Id<H>>,
+) -> Result<Vec<u8>> {
+    let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut raw = Vec::new();
-    objects.read(&head, &mut raw)?;
+    // The graph walk omits merge commits from `selected`, so the first
+    // parent chain above the join naturally stops just before it.
+    let merge = join.unwrap_or(head);
+    let tail = if merge != head { chain(objects, &selected, head)? } else { Vec::new() };
+    if let Some(first) = tail.first() {
+        objects.read(first, &mut raw)?;
+        if Commit::<H>::parse(&raw)?.parents().next() != Some(merge) {
+            return Err(Error::unsupported("merge outside the first-parent chain"));
+        }
+    }
+    objects.read(&merge, &mut raw)?;
     let tip = Commit::<H>::parse(&raw)?;
     let mut parents = tip.parents();
     let first = parents.next().ok_or_else(|| Error::unsupported("root merge"))?;
@@ -149,7 +168,6 @@ pub(super) fn generate<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], hea
     if parents.next().is_some() {
         return Err(Error::unsupported("octopus rebase"));
     }
-    let selected: BTreeSet<_> = ids.iter().copied().collect();
     let main = chain(objects, &selected, if side.is_some() { first } else { head })?;
     let mut body = b"label onto\n\nreset onto\n".to_vec();
     let mut buf = Vec::new();
@@ -168,7 +186,7 @@ pub(super) fn generate<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], hea
     if let Some(side) = side {
         let other = chain(objects, &selected, side)?;
         let shared = main.iter().zip(&other).take_while(|(a, b)| a == b).count();
-        if main.len().saturating_add(other.len()).saturating_sub(shared) != ids.len() {
+        if main.len().saturating_add(other.len()).saturating_sub(shared).saturating_add(tail.len()) != ids.len() {
             return Err(Error::unsupported("complex rebase graph"));
         }
         let (common, left) = main.split_at_checked(shared).ok_or_else(|| Error::corrupt("invalid merge fork"))?;
@@ -190,12 +208,13 @@ pub(super) fn generate<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], hea
         body.push(b'\n');
         picks(&mut body, left)?;
         body.extend_from_slice(b"merge -C ");
-        body.extend_from_slice(head.hex().as_bytes());
+        body.extend_from_slice(merge.hex().as_bytes());
         body.push(b' ');
         body.extend_from_slice(label);
         body.extend_from_slice(b" # ");
         body.extend_from_slice(title);
         body.push(b'\n');
+        picks(&mut body, &tail)?;
     } else {
         if main.len() != ids.len() {
             return Err(Error::unsupported("merge below branch tip"));

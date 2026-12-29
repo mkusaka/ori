@@ -218,6 +218,38 @@ def check_retention(repo, tool):
             assert not list((repo.root / '.git/objects/pack').glob('*.keep'))
 
 
+def check_operation_ages(repo, tool):
+    seed(repo)
+    repo.setup('worktree', 'add', '-q', '--detach', '../linked')
+    blob = repo.setup('hash-object', '-w', '--stdin', data=b'conflict markers').strip()
+    tree = repo.setup('mktree', data=b'100644 blob ' + blob + b'\ta\n').strip()
+    repo.setup('-C', '../linked', 'update-ref', 'AUTO_MERGE', tree.decode())
+    before = objects(repo)
+    root = repo.root / '.git/objects'
+    ages = {}
+    for number, oid in enumerate([blob, tree]):
+        path = root / oid[:2].decode() / oid[2:].decode()
+        age = int(path.stat().st_mtime) - 3600 - number
+        os.utime(path, (age, age))
+        ages[oid] = age
+    candidate(repo, tool, 'repack', '-adn')
+    for oid, age in ages.items():
+        assert int((root / oid[:2].decode() / oid[2:].decode()).stat().st_mtime) == age
+    candidate(repo, tool, 'gc', '--quiet', '--no-detach', '--cruft')
+    sidecar, = (root / 'pack').glob('*.mtimes')
+    rows = repo.setup('show-index', data=sidecar.with_suffix('.idx').read_bytes()).splitlines()
+    assert [row.split()[1] for row in rows] == sorted(ages)
+    width = len(tree) // 2
+    assert sidecar.read_bytes()[12:-2*width] == b''.join(ages[oid].to_bytes(4, 'big') for oid in sorted(ages))
+    # Placement must never weaken protection, including once the objects
+    # are packed and older than the requested expiry.
+    for cmd in [('repack', '-adn'), ('gc', '--no-detach', '--prune=now'), ('prune', '--expire=now')]:
+        candidate(repo, tool, *cmd)
+        assert objects(repo) == before, cmd
+        repo.setup('-C', '../linked', 'cat-file', '-e', 'AUTO_MERGE:a')
+        repo.setup('fsck', '--full')
+
+
 def check_cruft_expiry(repo, tool):
     seed(repo)
     old = 1000000000
@@ -352,6 +384,51 @@ def check_empty_midx(repo, tool):
             assert set(directory.iterdir()) == before
 
 
+def check_batches(repo, tool):
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    ids = []
+    for i in range(5):
+        oid = repo.setup('hash-object', '-w', '--stdin', data=f'candidate-{i}'.encode()).strip()
+        ids.append(oid)
+        # One pack is only partly referenced. A full-size estimate would
+        # select the wrong batch; a foreign keep must always survive.
+        rows = [oid, ids[0]] if i == 2 else [oid]
+        checksum = repo.setup('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(rows)+b'\n').strip().decode()
+        pack = directory / f'pack-{checksum}.pack'
+        os.utime(pack, (1600000000+i, 1600000000+i))
+        if i == 1:
+            keep = pack.with_suffix('.keep')
+            keep.write_bytes(b'foreign\n')
+    before = objects(repo)
+    saved = repo.base / 'saved'
+    shutil.copytree(repo.root, saved)
+    task = ['maintenance', 'run', '--task=incremental-repack', '--no-detach']
+    cases = [[['multi-pack-index', 'write'], ['multi-pack-index', 'repack', '--batch-size='+size]]
+             for size in ('1', '100', '160', '1k', '0')]
+    cases.append([['-c', 'maintenance.incremental-repack.auto=2', *task, '--auto'], task])
+    for commands in cases:
+        for binary in (repo.git, tool):
+            shutil.rmtree(repo.root)
+            shutil.copytree(saved, repo.root)
+            snapshots = []
+            for args in commands:
+                candidate(repo, binary, *args)
+                repo.setup('multi-pack-index', 'verify')
+                assert keep.read_bytes() == b'foreign\n'
+                assert objects(repo) == before
+                groups = []
+                for idx in directory.glob('*.idx'):
+                    rows = repo.setup('show-index', data=idx.read_bytes()).splitlines()
+                    groups.append([row.split()[1] for row in rows])
+                snapshots.append(sorted(groups))
+            repo.setup('fsck', '--full')
+            if binary == repo.git:
+                expected = snapshots
+            else:
+                assert snapshots == expected, (commands, snapshots, expected)
+
+
 def check_packs(repo, tool, case):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -393,7 +470,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -406,6 +483,10 @@ def main():
                 check_empty_midx(repo, args.fori.resolve())
             elif case == 'retention':
                 check_retention(repo, args.fori.resolve())
+            elif case == 'batches':
+                check_batches(repo, args.fori.resolve())
+            elif case == 'operation-ages':
+                check_operation_ages(repo, args.fori.resolve())
             elif case == 'cruft-expiry':
                 check_cruft_expiry(repo, args.fori.resolve())
             elif case == 'source-pin':
