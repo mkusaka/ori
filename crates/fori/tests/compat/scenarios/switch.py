@@ -1604,6 +1604,21 @@ def read_update(kind):
     return run
 
 
+def restore_hardlinks(r):
+    r.write('z', b'first\n')
+    r.write('sub/a', b'second\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'separate files')
+    r.write('z', b'shared edits\n')
+    (r.root/'sub/a').unlink()
+    os.link(r.root/'z', r.root/'sub/a')
+    os.link(r.root/'z', r.root/'keep')
+    yield step('restore', '--', 'z', 'sub/a')
+    assert (r.root/'z').read_bytes() == b'first\n'
+    assert (r.root/'sub/a').read_bytes() == b'second\n'
+    assert (r.root/'keep').read_bytes() == b'shared edits\n'
+
+
 def checkout_overlay_shape(r):
     r.write('shape/sub/one', b'one\n')
     r.write('shape/two', b'two\n')
@@ -3295,6 +3310,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.during-rebase-merge': lambda r: stash_during_rebase(r, '--merge'),
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.overlay-shape': checkout_overlay_shape,
+         'restore.hardlinks': restore_hardlinks,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'checkout.patch-sources': patch_sources, 'checkout.patch-empty': patch_empty,
          'checkout.patch-invalid': patch_invalid, 'checkout.merge-style': lambda r: local_merge(r, True, True),

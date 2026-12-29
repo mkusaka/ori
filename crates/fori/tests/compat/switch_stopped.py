@@ -78,12 +78,84 @@ def read_tree_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def path_editor(base, trace):
+    for i, (cmd, change) in enumerate((
+        ('restore .', 'replace'),
+        ('checkout HEAD -- one two', 'create'),
+        ('checkout-index -fu one two', 'link'),
+        ('restore -m -- one two', 'conflict'),
+        ('reset --hard HEAD', 'create'),
+        ('restore -- one two', 'later'),
+        ('restore -p -- one two', 'later'),
+    )):
+        r = Repo(base/str(i), FORI, trace, False)
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'first edit\n')
+        two.write_bytes(b'second edit\n')
+        if change == 'create':
+            two.unlink()
+        elif change == 'conflict':
+            a, b = r.oid(':one'), r.oid(':two')
+            r.git('update-index --force-remove two')
+            r.git('update-index --index-info', f'100644 {a} 2\ttwo\n100644 {b} 3\ttwo\n'.encode())
+        before = (r.dot/'index').read_bytes()
+
+        def edit():
+            if change == 'link':
+                two.unlink()
+                two.symlink_to('one')
+            else:
+                two.write_bytes(b'editor after planning\n')
+
+        point = 'after-unlink one' if change == 'later' else 'after-create index.lock'
+        r.overlap(cmd, point, 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
+                  held=['index.lock'], receipt=edit, success=(False, True))
+        check(two.is_symlink() if change == 'link' else two.read_bytes() == b'editor after planning\n', cmd)
+        if change != 'later':
+            check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))
+        check((r.dot/'index').read_bytes() == before and r.oid() == r.b, cmd)
+        r.verify()
+        check(not r.errors, r.errors)
+
+
+def directory_editor(base, trace):
+    for i, cmd in enumerate(('reset --hard HEAD', 'checkout-index -fu two',
+                             'sparse-checkout clean -f', 'sparse-checkout reapply')):
+        r = Repo(base/str(i), FORI, trace, False)
+        if cmd.startswith('sparse-checkout'):
+            directory = r.root/'outside'
+            directory.mkdir()
+            (directory/'tracked').write_bytes(b'tracked\n')
+            r.git('add outside')
+            r.git('commit -qm outside')
+            r.git('sparse-checkout set --no-sparse-index inside')
+            (r.dot/'info/exclude').write_bytes(b'outside/\n')
+        else:
+            directory = r.root/'two'
+            directory.unlink()
+        directory.mkdir()
+        for name in ('first', 'second'):
+            (directory/name).write_bytes(b'original\n')
+        before = (r.dot/'index').read_bytes()
+        r.overlap(cmd, 'after-unlink first', 'rev-parse HEAD', pause_candidate=True,
+                  held=['index.lock'], receipt=lambda: (directory/'second').write_bytes(b'peer'),
+                  success=(False, True))
+        check((directory/'second').read_bytes() == b'peer' and not (directory/'first').exists(), cmd)
+        check((r.dot/'index').read_bytes() == before, cmd)
+        r.verify()
+        check(not r.errors, r.errors)
+
+
 def main():
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         trace = build_trace(root)
         for exe in (FORI, GIT):
             require_dynamic(exe, trace, root)
+        directory_editor(root/'directories', trace)
+        print('Forced replacements and sparse cleanup kept late directory edits')
+        path_editor(root/'paths', trace)
+        print('Path checkout kept peer changes before and during removals')
         read_tree_editor(root/'read-tree', trace)
         print('Three-tree checkout kept late edits and additions')
         for algorithm in ('sha1', 'sha256'):

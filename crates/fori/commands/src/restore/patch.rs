@@ -46,6 +46,8 @@ fn install<H: HashKind>(
     let mut cursor = snapshot.index.cursor();
     let mut stat_only = true;
     let mut refresh = Vec::new();
+    let mut observed = Vec::new();
+    let mut missing = Vec::new();
     for choice in &choices {
         let path = RepoPath::new(&choice.name)?;
         let target = if choice.mode == 0 {
@@ -74,6 +76,11 @@ fn install<H: HashKind>(
             if work.stat(path)? != choice.before.map(|v| v.0) {
                 return Err(Error::invalid("file changed during patch selection"));
             }
+            if let Some((file, _)) = choice.before {
+                observed.push((path, file));
+            } else {
+                missing.push(path);
+            }
             let index = choice.before.map(|v| v.1);
             if target == index {
                 return Err(Error::invalid("empty patch selection"));
@@ -86,9 +93,10 @@ fn install<H: HashKind>(
             }
         }
     }
-    let Decision::Ready(plan) = plan(states, Mode::Discard)? else {
+    let Decision::Ready(mut plan) = plan(states, Mode::Discard)? else {
         return Err(Error::invalid("cannot apply selected hunks"));
     };
+    plan.expect_removals(observed)?;
     let publish = staged && !updates.is_empty();
     let apply = || {
         if publish && !stat_only {
@@ -101,6 +109,9 @@ fn install<H: HashKind>(
             transaction.commit()?;
         }
         let Some(work) = work else { return Ok(Vec::new()) };
+        if !plan.removals.is_empty() {
+            work.verify_absent(&missing)?;
+        }
         let mut remaining = bodies.as_slice();
         let stats = work.execute_pages(
             &plan,

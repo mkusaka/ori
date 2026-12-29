@@ -102,12 +102,20 @@ pub(super) fn recreate<H: HashKind>(
     let policy = ctx.repo.policies()?.stat;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut scratch = Vec::new();
+    let mut observed = Vec::new();
+    let mut missing = Vec::new();
     for state in &mut paths {
         let name = state.path.as_bytes();
         let file = tree.stat(state.path)?;
         state.disk = match file {
-            None => Disk::Missing,
-            Some(file) if matches!(file.mode & 0o170000, 0o100000 | 0o120000) => Disk::Modified,
+            None => {
+                missing.push(state.path);
+                Disk::Missing
+            }
+            Some(file) if matches!(file.mode & 0o170000, 0o100000 | 0o120000) => {
+                observed.push((state.path, file));
+                Disk::Modified
+            }
             Some(_) => return Err(Error::unsupported("conflict checkout obstruction")),
         };
         if let Some(entry) = cursor.get(name, 0)? {
@@ -182,6 +190,7 @@ pub(super) fn recreate<H: HashKind>(
     let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("conflict checkout refused"));
     };
+    plan.expect_removals(observed)?;
     crate::effects::index::check_checkout(ctx, &plan)?;
     let prepared = checkout_index::prepare_resolved(ctx, objects, &base, None, &plan, true)?;
     if prepared.has_filters() {
@@ -212,6 +221,9 @@ pub(super) fn recreate<H: HashKind>(
                 transaction.write(ObjectKind::Blob, &bytes)?;
             }
             transaction.commit()?;
+            if !plan.removals.is_empty() {
+                tree.verify_absent(&missing)?;
+            }
             written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)?;
             Ok(plan
                 .files
