@@ -190,10 +190,52 @@ fn execute(
                 opts.version = match sort.strip_prefix(b"-").unwrap_or(sort) {
                     b"refname" => false,
                     b"version:refname" | b"v:refname" => true,
-                    b"authordate" if layout.is_none() => {
-                        return Err(Error::invalid(
-                            "not a git repository, but the field 'authordate' requires access to object data",
-                        ));
+                    key if layout.is_none() => {
+                        let field = key.strip_prefix(b"version:").or_else(|| key.strip_prefix(b"v:")).unwrap_or(key);
+                        let atom =
+                            field.strip_prefix(b"*").unwrap_or(field).split(|&b| b == b':').next().unwrap_or_default();
+                        if matches!(
+                            atom,
+                            b"objecttype"
+                                | b"objectsize"
+                                | b"objectname"
+                                | b"deltabase"
+                                | b"tree"
+                                | b"parent"
+                                | b"numparent"
+                                | b"object"
+                                | b"type"
+                                | b"tag"
+                                | b"author"
+                                | b"authorname"
+                                | b"authoremail"
+                                | b"authordate"
+                                | b"committer"
+                                | b"committername"
+                                | b"committeremail"
+                                | b"committerdate"
+                                | b"tagger"
+                                | b"taggername"
+                                | b"taggeremail"
+                                | b"taggerdate"
+                                | b"creator"
+                                | b"creatordate"
+                                | b"describe"
+                                | b"subject"
+                                | b"body"
+                                | b"trailers"
+                                | b"contents"
+                                | b"signature"
+                                | b"raw"
+                                | b"ahead-behind"
+                                | b"is-base"
+                        ) {
+                            return Err(Error::invalid(format!(
+                                "not a git repository, but the field '{}' requires access to object data",
+                                String::from_utf8_lossy(field)
+                            )));
+                        }
+                        return Err(Error::unsupported("ls-remote sort key"));
                     }
                     _ => return Err(Error::unsupported("ls-remote sort key")),
                 };

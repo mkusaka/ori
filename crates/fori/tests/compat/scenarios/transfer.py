@@ -35,7 +35,8 @@ def legacy_listing(r):
     r.write('input', b'0000')
     yield step('ls-remote', '--exit-code', '--upload-pack=./send', '.')
     r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.parent)
-    yield step('-C', '..', 'ls-remote', '--sort=authordate', 'repo')
+    for key in ('authordate', '-*taggerdate:iso', 'objectsize:disk', 'v:authorname', 'objectname', 'subject'):
+        yield step('-C', '..', 'ls-remote', '--sort='+key, 'repo')
 
 
 def ssh_script(r):
@@ -867,6 +868,20 @@ def fetch_refmap(r):
     yield step('fetch', '--refmap=', 'source')
 
 
+def custom_prune(r):
+    seed(r)
+    r.setup('remote', 'add', 'source', '.')
+    for name in ('refs/remotes/source/stale', 'refs/hidden/stale', 'refs/hidden/excluded'):
+        r.setup('update-ref', name, 'HEAD')
+    args = ('--prune', '--refmap=', 'source', '+refs/heads/*:refs/hidden/*', '^refs/heads/excluded')
+    yield step('fetch', '--dry-run', *args)
+    r.setup('rev-parse', '--verify', 'refs/hidden/stale')
+    yield step('fetch', '--atomic', *args)
+    assert not r.setup('for-each-ref', 'refs/hidden/stale')
+    for name in ('refs/remotes/source/stale', 'refs/hidden/main', 'refs/hidden/excluded'):
+        r.setup('rev-parse', '--verify', name)
+
+
 def fetch_detached(r):
     seed(r)
     for option in ('--no-ipv4', '--no-ipv6'):
@@ -1122,11 +1137,55 @@ def remote_update(r):
     yield step('remote', 'update', 'first', 'other')
 
 
+def parallel_gate(r, slow, fast):
+    # Both servers must be live. Force the second remote to publish first so
+    # exact FETCH_HEAD bytes and reftable update indices are reproducible.
+    r.env['FAST_HEAD'] = 'refs/remotes/'+fast+'/HEAD'
+    for name, role in ((slow, 'slow'), (fast, 'fast')):
+        r.setup('config', 'remote.'+name+'.uploadpack', '../'+role+'-gate')
+        r.write('../'+role+'-gate', b'''#!/bin/sh
+case "$0" in
+  */slow-gate) echo started >../slow-start ;;
+esac
+for i in $(seq 1 250); do
+    case "$0" in
+      */slow-gate) git rev-parse --verify -q "$FAST_HEAD" >/dev/null && exec git-upload-pack "$1" ;;
+      */fast-gate) test -s ../slow-start && exec git-upload-pack "$1" ;;
+    esac
+    sleep 0.02
+done
+exit 1
+''').chmod(0o755)
+
+
+def parallel_receipts(r):
+    seed(r)
+    for name in ('slow', 'fast'):
+        r.setup('clone', '-q', '--bare', '.', '../'+name)
+        r.setup('-C', '../'+name, 'remote', 'remove', 'origin')
+        r.setup('remote', 'add', name, '../'+name)
+    parallel_gate(r, 'slow', 'fast')
+    yield step('fetch', '--jobs=2', '--multiple', 'slow', 'fast')
+    rows = (r.root/'.git/FETCH_HEAD').read_bytes().splitlines()
+    assert len(rows) == 2 and rows[0].endswith(b'../fast') and rows[1].endswith(b'../slow'), rows
+
+
 def fetch_parallel_actions(r):
     seed(r)
     for name in ('first', 'second'):
         r.setup('remote', 'add', name, '.')
-    yield step('fetch', '--jobs=2', '--no-write-fetch-head', '--all')
+    parallel_gate(r, 'first', 'second')
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve()/'trace'
+        r.env['GIT_TRACE'] = str(trace)
+        yield step('-c', 'maintenance.auto=true', '-c', 'maintenance.autoDetach=false',
+                   'fetch', '--jobs=2', '--no-write-fetch-head', '--all')
+        del r.env['GIT_TRACE']
+        data = trace.read_bytes()
+        assert b'preparing to run up to 2 tasks' in data
+        assert data.count(b'built-in: git maintenance') == 1, data
     for name in ('first', 'second'):
         action = r.setup('reflog', 'show', '-1', '--format=%gs', name+'/main')
         assert b'--end-of-options '+name.encode()+b':' in action
@@ -2849,6 +2908,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.reftable-conflict': lambda r: fetch_directory_conflict(r, 'reftable'),
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
+         'fetch.parallel-receipts': parallel_receipts,
+         'fetch.custom-prune': custom_prune,
          'fetch.negotiation-include': negotiation_include,
          'ls-remote.legacy': legacy_listing,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),

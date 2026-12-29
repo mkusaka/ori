@@ -368,10 +368,9 @@ pub(super) fn multiple<H: HashKind>(
     opts: &Options,
     names: &[OsString],
     inherited: Option<&[u8]>,
-    parallel: bool,
+    jobs: usize,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
-    let mut plans = Vec::new();
     for name in names {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
@@ -382,11 +381,14 @@ pub(super) fn multiple<H: HashKind>(
         {
             return Err(Error::unsupported("recursive multiple fetch policy"));
         }
+    }
+    let results = super::parallel::remotes(ctx, names, jobs, |ctx, name| {
+        let config = &ctx.repo.config;
+        let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
         let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
-        let mut child = opts.clone();
-        child.append = opts.append || !plans.is_empty();
+        let child = opts.clone();
         let mut args = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
-        if parallel {
+        if jobs > 1 {
             args.push("--end-of-options".into());
         }
         args.push(name.clone());
@@ -399,16 +401,33 @@ pub(super) fn multiple<H: HashKind>(
             configured,
         };
         let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
-        let Some(plan) = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? else {
-            return Ok(ExitStatus::Failure);
-        };
-        plans.push(plan);
+        stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)
+    })?;
+    let mut plans = Vec::new();
+    for (i, result) in results {
+        match result {
+            Ok(Some(mut plan)) => {
+                plan.opts.append = opts.append || !plans.is_empty();
+                plans.push(plan);
+            }
+            Ok(None) => super::parallel::failure(&names[i], 1, jobs > 1),
+            Err(error) if matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+            Err(error) => {
+                eprintln!("fatal: {error}");
+                super::parallel::failure(&names[i], 128, jobs > 1);
+            }
+        }
+    }
+    if plans.len() != names.len() {
+        return Ok(ExitStatus::Failure);
     }
     let mut out = Vec::new();
-    for (plan, name) in plans.into_iter().zip(names) {
-        if !opts.quiet {
+    if !opts.quiet {
+        for name in names {
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
         }
+    }
+    for plan in plans {
         plan.publish(ctx, &mut out)?;
     }
     ctx.out.write_all(&out).map_err(crate::output_error)?;

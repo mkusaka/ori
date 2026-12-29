@@ -155,6 +155,12 @@ jobs:
           http: true
       - name: Stop writers during directory pruning and expiry
         run: python3 -B crates/fori/refs/tests/stopped.py
+      - name: Stop fetch and branch writers
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          python3 -B crates/fori/tests/compat/fetch_interrupted.py "$FORI"
+          python3 -B crates/fori/tests/compat/names_stopped.py
       - name: Compare concurrent writer pairs at file checkpoints
         if: ${{ !cancelled() }}
         shell: bash

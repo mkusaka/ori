@@ -15,6 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) mod submodules;
@@ -33,7 +34,8 @@ pub(crate) enum Integration {
 
 #[derive(Clone, Default)]
 struct Options {
-    bundles_checked: bool,
+    batch: Option<Arc<Mutex<()>>>,
+    no_auto_gc: bool,
     upload: Option<OsString>,
     server: Vec<Vec<u8>>,
     recursion: Option<Mode>,
@@ -72,7 +74,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(ctx, args, &action(b"fetch", args), false, Integration::None, false)
+    execute(ctx, args, &action(b"fetch", args), false, Integration::None, None)
 }
 
 pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
@@ -126,7 +128,7 @@ pub(crate) fn run_as<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
-    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, integrate, false, deferred))
+    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, integrate, None, deferred))
 }
 
 fn execute(
@@ -135,11 +137,11 @@ fn execute(
     action: &[u8],
     inherited: bool,
     integrate: Integration,
-    bundles_checked: bool,
+    batch: Option<Arc<Mutex<()>>>,
 ) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, integrate, bundles_checked, &mut None),
-        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, integrate, bundles_checked, &mut None),
+        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, integrate, batch, &mut None),
+        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, integrate, batch, &mut None),
     }
 }
 
@@ -149,17 +151,16 @@ fn execute_for<H: HashKind>(
     action: &[u8],
     inherited: bool,
     integrate: Integration,
-    bundles_checked: bool,
+    batch: Option<Arc<Mutex<()>>>,
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
-    let mut opts = Options { integrate, bundles_checked, ..Default::default() };
+    let mut opts = Options { integrate, batch, ..Default::default() };
     let mut probe = false;
     let mut tips = Vec::new();
     let mut all = None;
     let mut many = false;
     let mut refmap = Vec::new();
     let mut write_graph = None;
-    let mut auto_gc = true;
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -279,8 +280,8 @@ fn execute_for<H: HashKind>(
             b"--no-all" => all = Some(false),
             b"--write-commit-graph" => write_graph = Some(true),
             b"--no-write-commit-graph" => write_graph = Some(false),
-            b"--no-auto-maintenance" | b"--no-auto-gc" => auto_gc = false,
-            b"--auto-maintenance" | b"--auto-gc" => auto_gc = true,
+            b"--no-auto-maintenance" | b"--no-auto-gc" => opts.no_auto_gc = true,
+            b"--auto-maintenance" | b"--auto-gc" => opts.no_auto_gc = false,
             b"--no-recurse-submodules" => opts.recursion = Some(Mode::No),
             b"--recurse-submodules" => opts.recursion = Some(Mode::Yes),
             _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
@@ -576,20 +577,7 @@ fn execute_for<H: HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
-    let maintenance = if auto_gc
-        && !opts.dry_run
-        && config.get("maintenance.strategy").is_some_and(|v| v.eq_ignore_ascii_case(b"gc"))
-        && config.boolean("maintenance.auto", true)?
-    {
-        let detach = if config.raw("maintenance.autodetach").is_some() {
-            config.boolean("maintenance.autodetach", true)?
-        } else {
-            config.boolean("gc.autodetach", true)?
-        };
-        Some((opts.quiet, detach))
-    } else {
-        None
-    };
+    let maintenance = maintenance_options(ctx, &opts, false)?;
     let upload = match opts.upload.as_deref() {
         Some(program) => Some(program),
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
@@ -614,6 +602,24 @@ fn execute_for<H: HashKind>(
         return Ok(status);
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
+    maintain(ctx, maintenance);
+    Ok(status)
+}
+
+fn maintenance_options(ctx: &Context<'_>, opts: &Options, many: bool) -> Result<Option<(bool, bool)>> {
+    let config = &ctx.repo.config;
+    if opts.no_auto_gc
+        || opts.dry_run
+        || !(many || config.get("maintenance.strategy").is_some_and(|v| v.eq_ignore_ascii_case(b"gc")))
+        || !config.boolean("maintenance.auto", true)?
+    {
+        return Ok(None);
+    }
+    let key = if config.raw("maintenance.autodetach").is_some() { "maintenance.autodetach" } else { "gc.autodetach" };
+    Ok(Some((opts.quiet, config.boolean(key, true)?)))
+}
+
+fn maintain(ctx: &mut Context<'_>, maintenance: Option<(bool, bool)>) {
     // The transfer has dropped its object readers, pack guards and locks.
     // A housekeeping failure must never make the caller retry the fetch.
     if let Some((quiet, detach)) = maintenance {
@@ -623,14 +629,15 @@ fn execute_for<H: HashKind>(
             if quiet { "--quiet" } else { "--no-quiet" }.into(),
             if detach { "--detach" } else { "--no-detach" }.into(),
         ];
+        fori_core::trace::builtin("maintenance", &args);
         if !matches!(crate::maintenance::run(ctx, &args), Ok(ExitStatus::Success)) {
             eprintln!("warning: automatic maintenance failed");
         }
     }
-    Ok(status)
 }
 
 fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
+    let maintenance = maintenance_options(ctx, opts, true)?;
     let status = fetch_many(ctx, opts, names, inherited)?;
     if opts.write_graph {
         match ctx.repo.layout.format {
@@ -638,8 +645,11 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited
             Format::Sha256 => write_graph::<Sha256>(ctx, None),
         }
     }
+    maintain(ctx, maintenance);
     Ok(status)
 }
+
+mod parallel;
 
 fn fetch_many(
     ctx: &mut Context<'_>,
@@ -658,18 +668,19 @@ fn fetch_many(
         None => usize::try_from(ctx.repo.config.integer("fetch.parallel", 1)?)
             .map_err(|_| Error::invalid("fetch.parallel cannot be negative"))?,
     };
-    let parallel = names.len() > 1
-        && match jobs {
-            0 => std::thread::available_parallelism().is_ok_and(|n| n.get() > 1),
-            n => n > 1,
-        };
+    let jobs = match jobs {
+        _ if names.len() < 2 => 1,
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    };
+    let parallel = jobs > 1;
     if !names.is_empty() {
         match ctx.repo.layout.format {
             Format::Sha1 if submodules::needed::<Sha1>(ctx, opts)? => {
-                return submodules::multiple::<Sha1>(ctx, opts, names, inherited, parallel);
+                return submodules::multiple::<Sha1>(ctx, opts, names, inherited, jobs);
             }
             Format::Sha256 if submodules::needed::<Sha256>(ctx, opts)? => {
-                return submodules::multiple::<Sha256>(ctx, opts, names, inherited, parallel);
+                return submodules::multiple::<Sha256>(ctx, opts, names, inherited, jobs);
             }
             _ => (),
         }
@@ -720,32 +731,38 @@ fn fetch_many(
     if parallel {
         child.push("--end-of-options".into());
     }
-    let mut status = ExitStatus::Success;
-    for name in names {
-        if !opts.quiet && !opts.porcelain {
+    if !opts.quiet && !opts.porcelain {
+        for name in names {
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
         }
+    }
+    let batch = Arc::new(Mutex::new(()));
+    let results = parallel::remotes(ctx, names, jobs, |ctx, name| {
+        let batch = Some(batch.clone());
+        let mut child = child.clone();
         child.push(name.clone());
-        let status_for_remote = match inherited {
+        match inherited {
             Some(action) => {
                 fori_core::trace::builtin("fetch", &child);
                 fori_core::trace::with_packet_identity("fetch", || {
-                    execute(ctx, &child, action, true, Integration::None, true)
+                    execute(ctx, &child, action, true, Integration::None, batch)
                 })
             }
-            None => execute(ctx, &child, &action(b"fetch", &child), false, Integration::None, true),
-        };
-        match status_for_remote {
-            Ok(ExitStatus::Success) => (),
-            other => {
-                if let Err(error) = other {
-                    eprintln!("fatal: {error}");
-                }
-                eprintln!("error: could not fetch {}", name.to_string_lossy());
-                status = ExitStatus::Failure;
-            }
+            None => execute(ctx, &child, &action(b"fetch", &child), false, Integration::None, batch),
         }
-        child.pop();
+    })?;
+    let mut status = ExitStatus::Success;
+    for (i, result) in results {
+        let code = match result {
+            Ok(ExitStatus::Success) => continue,
+            Ok(s) => s.code(),
+            Err(error) => {
+                eprintln!("fatal: {error}");
+                128
+            }
+        };
+        parallel::failure(&names[i], code, parallel);
+        status = ExitStatus::Failure;
     }
     Ok(status)
 }
@@ -912,7 +929,12 @@ fn fetch<H: HashKind>(
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let stale = if opts.prune == Some(true) {
-        list.stale(&*refs, if specs.is_empty() { &configured } else { &specs }, false)?
+        list.stale(
+            &*refs,
+            if specs.is_empty() { &configured } else { &specs },
+            false,
+            opts.refmap && configured.is_empty(),
+        )?
     } else {
         Vec::new()
     };
@@ -923,8 +945,8 @@ fn fetch<H: HashKind>(
         deletions.push(Edit {
             name,
             change: Change::Delete,
-            // Pruning names is unconditional; the observed ID is for display only.
-            expected: Expected::Any,
+            // An explicit custom mapping must not delete a concurrent replacement.
+            expected: if opts.refmap && configured.is_empty() { Expected::Id(*id) } else { Expected::Any },
             follow: Follow::NoDeref,
             message: b"fetch: prune",
         });
@@ -971,7 +993,7 @@ fn fetch<H: HashKind>(
             }
         }
     }
-    if !opts.bundles_checked && !opts.dry_run {
+    if opts.batch.is_none() && !opts.dry_run {
         crate::clone::bundles::update::<H>(ctx)?;
     }
     if opts.register && !opts.dry_run {
@@ -1099,8 +1121,23 @@ fn fetch<H: HashKind>(
         widths.resize(ids.len(), 0);
         store.abbreviations(&ids, crate::revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
     }
+    // Two remotes can select the same tag. Keep both receipts, but only
+    // install it once. A different value must still fail the original CAS.
+    let _publication =
+        opts.batch.as_ref().map(|lock| lock.lock()).transpose().map_err(|_| Error::invalid("fetch worker failed"))?;
     if write_head && !(opts.atomic && opts.append) {
         fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url, opts.append)?;
+    }
+    if opts.batch.is_some() {
+        let current = effects::refs::store::<H>(ctx)?;
+        for row in &mut rows {
+            if let Some(name) = row.dest
+                && row.action == Action::New
+                && matches!(current.read(name)?, Some(fori_refs::Target::Direct(id, _)) if id == row.new)
+            {
+                row.action = Action::Same;
+            }
+        }
     }
     // Protect the packs through FETCH_HEAD, but release before reference hooks as Git does.
     drop((installed, tag_pack));
@@ -1118,7 +1155,7 @@ fn fetch<H: HashKind>(
             Ok(paths) => paths,
             Err(error) if opts.atomic => {
                 // REF_TRANSACTION_ERROR_NAME_CONFLICT aborts the entire atomic fetch.
-                if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '"))
+                if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains(" exists; cannot create '"))
                 {
                     report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
                     eprintln!("error: {error}");
@@ -1130,9 +1167,44 @@ fn fetch<H: HashKind>(
             Err(error) => return Err(error),
         };
         let mut advised = false;
+        let mut case_advised = false;
         for failure in locked {
             let path = match failure {
                 fori_refs::Rejection::NameConflict(name) => {
+                    if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                        let destinations = rows.iter().filter_map(|row| row.dest.map(|d| d.as_bytes()));
+                        if destinations.clone().any(|other| other != name && other.eq_ignore_ascii_case(&name)) {
+                            if !case_advised {
+                                eprintln!(
+                                    "error: You're on a case-insensitive filesystem, and the remote has references that differ only in casing. The files backend cannot store both."
+                                );
+                                case_advised = true;
+                            }
+                        } else if let Some(child) = destinations.clone().find(|other| {
+                            other.get(name.len()) == Some(&b'/') && other[..name.len()].eq_ignore_ascii_case(&name)
+                        }) {
+                            if destinations.take_while(|&d| d != name).any(|d| d == child) {
+                                let target = String::from_utf8_lossy(&name);
+                                let dir = ctx
+                                    .repo
+                                    .layout
+                                    .common_dir
+                                    .strip_prefix(&ctx.cwd)
+                                    .unwrap_or(&ctx.repo.layout.common_dir);
+                                let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+                                eprintln!(
+                                    "error: cannot lock ref '{target}': there is a non-empty directory '{}/{target}' blocking reference '{target}'",
+                                    dir.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "error: cannot process '{}' and '{}' at the same time",
+                                    String::from_utf8_lossy(&child[..name.len()]),
+                                    String::from_utf8_lossy(child)
+                                );
+                            }
+                        }
+                    }
                     if !advised {
                         eprintln!(
                             "error: some local refs could not be updated; try running\n 'git remote prune {}' to remove any old, conflicting branches",

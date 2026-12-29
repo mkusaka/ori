@@ -498,6 +498,92 @@ fn empty_reftable_transaction_runs_hooks_without_locking_the_stack() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn folding_directory_conflict_is_rejected_before_commit() -> Test {
+    let repo = fixture("sha1", false, "folding-directory")?;
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let id = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing test ref")?;
+    let parent = RefName::new(b"refs/heads/Foo")?;
+    let child = RefName::new(b"refs/heads/foo/bar")?;
+    let other = RefName::new(b"refs/heads/other")?;
+    let edits = [parent, child, other].map(|name| Edit {
+        name,
+        expected: Expected::Missing,
+        change: Change::Set(id),
+        follow: Follow::NoDeref,
+        message: b"fetch",
+    });
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    };
+    let (prepared, rejected) = store.prepare_partial(tx)?;
+    let folds = root.join("refs/heads/Foo").is_dir();
+    if folds {
+        assert_eq!(rejected, [fori_refs::Rejection::NameConflict(parent.as_bytes().to_vec())]);
+    } else {
+        assert!(rejected.is_empty());
+    }
+    assert!(root.join("refs/heads/foo/bar.lock").is_file());
+    prepared.commit()?;
+    assert_eq!(store.resolve(parent)?.id, (!folds).then_some(id));
+    assert_eq!(store.resolve(child)?.id, Some(id));
+    assert_eq!(store.resolve(other)?.id, Some(id));
+    assert_eq!(root.join("logs/refs/heads/Foo").is_file(), !folds);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_alias_moves_the_log_under_one_reference_lock() -> Test {
+    let repo = fixture("sha1", false, "alias-move")?;
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    for (old, new) in [("Topic", "topic"), ("caf\u{e9}", "cafe\u{301}")] {
+        repo.git(&["branch", old]);
+        let src = format!("refs/heads/{old}");
+        let dst = format!("refs/heads/{new}");
+        let source = RefName::new(src.as_bytes())?;
+        let dest = RefName::new(dst.as_bytes())?;
+        let id = store.resolve(source)?.id.ok_or("missing source")?;
+        let expected = store.resolve(dest)?.id.map_or(Expected::Missing, Expected::Id);
+        let log = fs::read(root.join("logs").join(&src))?;
+        let edits = [
+            Edit {
+                name: source,
+                expected: Expected::Id(id),
+                change: Change::Delete,
+                follow: Follow::NoDeref,
+                message: b"rename",
+            },
+            Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: b"rename" },
+        ];
+        let tx = || Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: None,
+        };
+        let prepare = || store.prepare_relocation(tx(), fori_refs::Relocation::Branch);
+        let prepared = prepare()?;
+        assert!(root.join(format!("{dst}.lock")).is_file());
+        prepared.abort();
+        assert_eq!(fs::read(root.join("logs").join(&src))?, log);
+        prepare()?.commit()?;
+        for dir in ["refs/heads", "logs/refs/heads"] {
+            assert!(fs::read_dir(root.join(dir))?.flatten().any(|entry| entry.file_name() == new));
+        }
+        let moved = fs::read(root.join("logs").join(&dst))?;
+        assert!(moved.starts_with(&log) && moved.ends_with(b"\trename\n"));
+        assert_eq!(store.resolve(dest)?.id, Some(id));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
     for case in ["one-locked", "all-locked", "name-conflict", "child-lock"] {
         let both = case == "all-locked";

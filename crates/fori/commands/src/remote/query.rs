@@ -59,7 +59,7 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
     let bare_mirror = ctx.repo.layout.worktree.is_none()
         && matches!(std::fs::symlink_metadata(ctx.repo.layout.common_dir.join("worktrees")), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let mut stale =
-        listing.as_ref().map(|list| list.stale(&*store, &specs, bare_mirror)).transpose()?.unwrap_or_default();
+        listing.as_ref().map(|list| list.stale(&*store, &specs, bare_mirror, false)).transpose()?.unwrap_or_default();
     fn short(name: &[u8]) -> &[u8] {
         name.strip_prefix(b"refs/heads/").unwrap_or(name)
     }

@@ -565,9 +565,45 @@ impl<H: HashKind> Files<H> {
         check_path(&src, source.name, true)?;
         check_path(&dst, dest.name, true)?;
         let rename = source.change == Change::Delete;
-        let (source_lock, saved) = if rename { self.hide_log(source.name, &src)? } else { (None, None) };
+        let mut same = source.name == dest.name;
+        let (source_lock, saved) = if rename
+            && !same
+            && (dest.expected == source.expected
+                || dest.expected == Expected::Missing && !self.path(source.name, false)?.exists())
+        {
+            // Test the actual lock names, not a guessed case or Unicode normalization.
+            // A shared lock must publish with the destination spelling.
+            let target = self.path(dest.name, false)?;
+            let lock = self.loose_timeout.take_loose(&target, dest.name, false, self.shared)?;
+            let source_path = self.path(source.name, false)?;
+            check_path(&source_path, source.name, false)?;
+            let mut other = source_path.into_os_string();
+            other.push(".lock");
+            let held = lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?;
+            if fs::symlink_metadata(&other)
+                .is_ok_and(|m| m.nlink() == 1 && (m.dev(), m.ino()) == (held.dev(), held.ino()))
+            {
+                match (dest.expected, self.read(dest.name)?) {
+                    (Expected::Missing, None) => (),
+                    (Expected::Id(expected), Some(Target::Direct(actual, _))) if expected == actual && actual == id => {
+                    }
+                    _ => return Err(Error::invalid("reference has unexpected old value")),
+                }
+                same = true;
+                tx.edits = &tx.edits[..1];
+                let saved =
+                    SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?;
+                (Some(lock), saved)
+            } else {
+                drop(lock);
+                self.hide_log(source.name, &src)?
+            }
+        } else if rename {
+            self.hide_log(source.name, &src)?
+        } else {
+            (None, None)
+        };
         // Only the old branch deletion is a transaction in the files backend.
-        let same = source.name == dest.name;
         let mut prepared =
             self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id), source_lock)?;
         prepared.created = created;
@@ -576,7 +612,7 @@ impl<H: HashKind> Files<H> {
         }
         let mut destination = Destination { saved, log: None, reference: None, nested: None };
         for item in &mut prepared.updates {
-            if item.log == dst && same && rename {
+            if item.log == src && same && rename {
                 destination.reference = item.lock.take();
             } else if item.log == dst && matches!(item.action, Action::Publish) {
                 destination.reference = item.lock.take();
@@ -586,7 +622,7 @@ impl<H: HashKind> Files<H> {
                 if let Some((_, line)) = &mut item.record {
                     *line = log_record(id, id, committer, dest.message);
                 }
-            } else if item.log == dst || !rename {
+            } else if item.log == dst || same && item.log == src || !rename {
                 item.record = None;
             }
         }
@@ -788,6 +824,7 @@ impl<H: HashKind> Files<H> {
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
+        let mut pending_sets = Vec::new();
         'edits: for (slot, edit) in tx.edits.iter().enumerate() {
             let mut current = edit.name.as_bytes().to_vec();
             let mut chain = Vec::new();
@@ -820,9 +857,7 @@ impl<H: HashKind> Files<H> {
                 ) {
                     Ok(lock) => lock,
                     Err(error) => {
-                        if rejected.is_none()
-                            && let fori_core::Reason::Locked(path) = error.reason()
-                            && let Some(hook) = &mut tx.hook
+                        if let fori_core::Reason::Locked(path) = error.reason()
                             && let Ok(meta) = path.symlink_metadata()
                             && prepared.updates.iter().filter_map(|u| u.lock.as_ref()).any(|held| {
                                 held.path()
@@ -835,6 +870,15 @@ impl<H: HashKind> Files<H> {
                                         .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
                             })
                         {
+                            if let Some(rows) = rejected.as_deref_mut()
+                                && edit.follow == Follow::NoDeref
+                                && matches!(edit.change, Change::Set(_))
+                            {
+                                hook_line(&mut prepared.lines, edit, &current);
+                                rows.push(crate::Rejection::NameConflict(current));
+                                continue 'edits;
+                            }
+                            let Some(hook) = &mut tx.hook else { return Err(error) };
                             hook.reject(
                                 slot,
                                 &current,
@@ -985,6 +1029,7 @@ impl<H: HashKind> Files<H> {
                     record: record(&n),
                 });
             }
+            let index = prepared.updates.len();
             prepared.updates.push(Update {
                 path,
                 log: self.path(name, true)?,
@@ -1009,6 +1054,30 @@ impl<H: HashKind> Files<H> {
                     action: Action::Hold,
                     record: record(b"HEAD"),
                 });
+            }
+            if tx.edits.len() > 1
+                && edit.follow == Follow::NoDeref
+                && matches!(edit.change, Change::Set(_))
+                && matches!(prepared.updates[index].action, Action::Publish)
+            {
+                pending_sets.push((index..prepared.updates.len(), edit.name));
+            }
+        }
+        // A later child lock can turn an earlier destination into a directory
+        // even when the two byte prefixes differ on a folding filesystem.
+        for (range, name) in pending_sets {
+            if prepared.updates[range.start].path.is_dir() {
+                let Some(rows) = rejected.as_deref_mut() else {
+                    let target = String::from_utf8_lossy(name.as_bytes());
+                    return Err(Error::invalid(format!(
+                        "cannot lock ref '{target}': directory exists; cannot create '{target}'"
+                    )));
+                };
+                for item in &mut prepared.updates[range] {
+                    item.action = Action::Hold;
+                    item.record = None;
+                }
+                rows.push(crate::Rejection::NameConflict(name.as_bytes().to_vec()));
             }
         }
         prepared.lines.extend_from_slice(&redirected);

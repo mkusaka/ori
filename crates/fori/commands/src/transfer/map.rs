@@ -14,6 +14,52 @@ use std::{
     ops::Range,
 };
 
+// Only a fixed namespace can be checked before expanding a wildcard. Reject
+// case aliases of repository state even when running on a case-sensitive disk.
+fn custom_namespace(dst: &[u8]) -> bool {
+    let Some(rest) = dst.strip_prefix(b"refs/") else { return false };
+    let Some(end) = rest.iter().position(|&c| c == b'/') else { return false };
+    let name = &rest[..end];
+    !name.is_empty()
+        && name.is_ascii()
+        && !name.contains(&b'*')
+        && !matches!(
+            name.to_ascii_lowercase().as_slice(),
+            b"heads"
+                | b"stash"
+                | b"notes"
+                | b"replace"
+                | b"bisect"
+                | b"worktree"
+                | b"rewritten"
+                | b"original"
+                | b"namespaces"
+                | b"remotes"
+                | b"tags"
+                | b"prefetch"
+        )
+}
+
+#[test]
+fn custom_prune_requires_an_unprotected_namespace() {
+    assert!(custom_namespace(b"refs/hidden/*"));
+    for dst in [
+        "refs/*",
+        "refs/he*ds/main",
+        "refs/HEADS/*",
+        "refs/stash",
+        "refs/notes/*",
+        "refs/replace/*",
+        "refs/worktree/*",
+        "refs/bisect/*",
+        "refs/rewritten/*",
+        "refs/namespaces/*",
+        "HEAD",
+    ] {
+        assert!(!custom_namespace(dst.as_bytes()), "{dst}");
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Listing<H: HashKind> {
     names: Vec<u8>,
@@ -124,6 +170,7 @@ impl<H: HashKind> Listing<H> {
         refs: &dyn fori_refs::RefStore<H>,
         specs: &[Spec<'_>],
         bare_mirror: bool,
+        empty_refmap: bool,
     ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
         let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
@@ -134,7 +181,8 @@ impl<H: HashKind> Listing<H> {
                 continue;
             }
             if !spec.source.starts_with(b"refs/")
-                || ![b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
+                || !([b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
+                    || empty_refmap && custom_namespace(dst))
             {
                 // An explicit branch mapping whose source was advertised
                 // cannot cause a deletion. Keep it in the inverse mapping
