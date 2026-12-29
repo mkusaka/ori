@@ -80,6 +80,7 @@ TABLE_SEARCH = "crates/fori/odb/src/table/search.rs"
 SEEK_BLOCK = "crates/fori/refs/src/table/decode/seek/block.rs"
 CACHE_DECISION = "crates/fori/index/src/cache/decision.rs"
 PAINT = "crates/fori/history/src/reach/paint.rs"
+MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -411,6 +412,27 @@ PROOFS = [
         ("stop", PAINT, "else if !matches!(self, Self::Counts) && generation < ceiling", "else if generation < ceiling",
          "postcondition not satisfied"),
         ("stop", PAINT, "generation < ceiling && (left", "generation <= ceiling && (left", "postcondition not satisfied"),
+    ]),
+    ("F14", "verus", "compat/verify/fori_region.rs", set(), [
+        ("extend", MERGE_REGION, "if edit.start > *end", "if edit.start >= *end", "postcondition not satisfied"),
+        ("extend", MERGE_REGION, "if edit.start > *end", "if edit.end > *end", "postcondition not satisfied"),
+        ("extend", MERGE_REGION, "return false;", "return true;", "postcondition not satisfied"),
+        ("extend", MERGE_REGION, "(*end).max(edit.end)", "edit.end", "postcondition not satisfied"),
+        ("extend", MERGE_REGION, "(*end).max(edit.end)", "(*end).max(edit.start)", "postcondition not satisfied"),
+        ("project", MERGE_REGION, "let start = cursor + (base.start - prev);", "let start = cursor;",
+         "postcondition not satisfied"),
+        ("project", MERGE_REGION, "let start = cursor + (base.start - prev);", "let start = base.start - prev;",
+         "postcondition not satisfied"),
+        ("project", MERGE_REGION, "=> new_end + (base.end - old_end)", "=> new_end", "postcondition not satisfied"),
+        ("project", MERGE_REGION, "=> new_end + (base.end - old_end)", "=> start + (base.end - old_end)",
+         "postcondition not satisfied"),
+        ("project", MERGE_REGION, "None => start + (base.end - base.start)", "None => start",
+         "postcondition not satisfied"),
+        ("project", MERGE_REGION, "None => start + (base.end - base.start)", "None => cursor + (base.end - base.start)",
+         "postcondition not satisfied"),
+        ("absolute", MERGE_REGION, "block.start + part.start..", "part.start..", "postcondition not satisfied"),
+        ("absolute", MERGE_REGION, "..block.start + part.end", "..block.start + part.start", "postcondition not satisfied"),
+        ("absolute", MERGE_REGION, "..block.start + part.end", "..block.end", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
