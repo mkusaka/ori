@@ -8,6 +8,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{self, Write},
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -335,7 +336,7 @@ pub(crate) fn prune(path: &Path, depth: usize) {
 }
 fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> Result<()> {
     check_components(path, depth, true)?;
-    let mut file = match fs::OpenOptions::new().append(true).open(path) {
+    let mut file = match fs::OpenOptions::new().read(true).append(true).open(path) {
         Ok(file) => file,
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => {
             if !create {
@@ -348,6 +349,7 @@ fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> 
                 remove_empty_tree(path)?;
             }
             fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .create_new(true)
                 .open(path)
@@ -357,6 +359,14 @@ fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> 
     };
     check_components(path, depth, true)?;
     adjust(&file, path, shared)?;
+    let err = |e| Error::io("check reflog tail", path, e);
+    if let Some(last) = file.metadata().map_err(err)?.len().checked_sub(1) {
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, last).map_err(err)?;
+        if byte != *b"\n" {
+            file.write_all(b"\n").map_err(|e| Error::io("terminate reflog line", path, e))?;
+        }
+    }
     file.write_all(line).map_err(|e| Error::io("append reflog", path, e))?;
     fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
 }
@@ -427,13 +437,13 @@ impl Prepared<'_> {
                 crate::published();
             }
         }
-        self.packed = None;
         for item in self.updates.drain(..) {
             drop(item.lock);
             if let Action::Delete(depth) = item.action {
                 prune(&item.path, depth);
             }
         }
+        self.packed = None;
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         if let Some(dest) = self.destination.take() {
             if let Some(nested) = dest.nested {
@@ -801,6 +811,29 @@ impl<H: HashKind> Files<H> {
                 {
                     Ok(lock) => lock,
                     Err(error) => {
+                        if rejected.is_none()
+                            && let fori_core::Reason::Locked(path) = error.reason()
+                            && let Some(hook) = &mut tx.hook
+                            && let Ok(meta) = path.symlink_metadata()
+                            && prepared.updates.iter().filter_map(|u| u.lock.as_ref()).any(|held| {
+                                held.path()
+                                    .as_os_str()
+                                    .as_encoded_bytes()
+                                    .eq_ignore_ascii_case(path.as_os_str().as_encoded_bytes())
+                                    && held
+                                        .path()
+                                        .symlink_metadata()
+                                        .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+                            })
+                        {
+                            hook.reject(
+                                slot,
+                                &current,
+                                "reference conflict due to case-insensitive filesystem",
+                                error,
+                            )?;
+                            continue 'edits;
+                        }
                         // A rejected fetch row remains part of every hook payload.
                         // Never retry prepare, or release any earlier successful lock.
                         if let Some(locked) = rejected.as_deref_mut()
@@ -861,7 +894,8 @@ impl<H: HashKind> Files<H> {
                 if raw.is_none() && matches!(edit.expected, Expected::Id(_)) && self.path(name, false)?.is_dir() {
                     return Err(unresolved(edit.name, name, ""));
                 }
-                return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
+                crate::transaction::mismatch(&mut tx.hook, slot, edit, &current, old, raw.as_ref())?;
+                continue 'edits;
             }
             let path = self.path(name, false)?;
             let mut write_id = recreate;
@@ -882,9 +916,7 @@ impl<H: HashKind> Files<H> {
                     (Action::Publish, Some(id))
                 }
                 Change::Symbolic(target) => {
-                    lock.write_all(b"ref: ")
-                        .and_then(|()| lock.write_all(target.as_bytes()))
-                        .and_then(|()| lock.write_all(b"\n"))
+                    lock.write_all(&[b"ref: ".as_slice(), target.as_bytes(), b"\n"].concat())
                         .map_err(|e| Error::io("write symbolic reference", &path, e))?;
                     let action = match self.symlink_notice {
                         Some(notice) => Action::Symlink(crate::files::os(target.as_bytes())?.into(), notice),
@@ -901,14 +933,14 @@ impl<H: HashKind> Files<H> {
             }
             if matches!(action, Action::Publish | Action::Symlink(..)) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
-                let conflict = self.check_conflicts(edit.name, name, &names).map_err(|error| {
+                let conflict = self.check_conflicts(edit.name, name, &names).or_else(|error| {
                     if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
                         let requested = String::from_utf8_lossy(edit.name.as_bytes());
                         let target = String::from_utf8_lossy(&current);
                         let display = std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(&path);
-                        return Error::invalid(format!("cannot lock ref '{requested}': there is a non-empty directory '{}' blocking reference '{target}'", display.display()));
+                        return Ok(Some(Error::invalid(format!("cannot lock ref '{requested}': there is a non-empty directory '{}' blocking reference '{target}'", display.display()))));
                     }
-                    error
+                    Err(error)
                 })?;
                 if let Some(error) = conflict {
                     if let Some(rows) = rejected.as_deref_mut()
@@ -920,7 +952,10 @@ impl<H: HashKind> Files<H> {
                         rows.push(crate::Rejection::NameConflict(current));
                         continue 'edits;
                     }
-                    return Err(error);
+                    let Some(hook) = &mut tx.hook else { return Err(error) };
+                    hook.reject(slot, &current, "refname conflict", error)?;
+                    names.remove(&current);
+                    continue 'edits;
                 }
             }
             let record = |n: &[u8]| {
@@ -1015,8 +1050,8 @@ impl<H: HashKind> Files<H> {
         error
     }
 
-    // Only a proven reference collision is a row-level rejection. Other
-    // failures (including an obstructing non-ref file) abort the transaction.
+    // A proven collision or nonempty directory can reject one destination.
+    // Inspection and removal errors still abort the transaction.
     fn check_conflicts(
         &self,
         requested: RefName<'_>,
@@ -1154,7 +1189,8 @@ impl<H: HashKind> Files<H> {
             let deletes: BTreeSet<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
             let mut tmp = TempFile::create(path.with_added_extension("new"), FileMode::Normal)?;
             adjust(tmp.file(), &path, self.shared)?;
-            tmp.write_all(crate::pack::HEADER).map_err(|e| Error::io("write packed header", &path, e))?;
+            let mut out = io::BufWriter::new(&mut tmp);
+            out.write_all(crate::pack::HEADER).map_err(|e| Error::io("write packed header", &path, e))?;
             let mut skip = false;
             for line in bytes.split_inclusive(|b| *b == b'\n') {
                 if line.starts_with(b"#") {
@@ -1168,9 +1204,11 @@ impl<H: HashKind> Files<H> {
                         .is_some_and(|name| deletes.contains(name));
                 }
                 if !skip {
-                    tmp.write_all(line).map_err(|e| Error::io("rewrite packed references", &path, e))?;
+                    out.write_all(line).map_err(|e| Error::io("rewrite packed references", &path, e))?;
                 }
             }
+            out.flush().map_err(|e| Error::io("flush packed references", &path, e))?;
+            drop(out);
             if let Some(method) = self.sync {
                 fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", &path, e))?;
             }

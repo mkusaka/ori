@@ -1,6 +1,6 @@
 //! Recorded resolutions. The per-worktree list owns pending paths; the
 //! common cache is keyed by canonical conflict content, never by path.
-use crate::{Context, ExitStatus, effects::rerere::Locked, revision, stage};
+use crate::{Context, ExitStatus, effects::rerere::Locked, prune_packed::Stamp, revision, stage};
 use fori_core::{Error, Format, HashKind, Id, RepoPath, Result, Sha1, Sha256};
 use fori_diff::text::{
     merge::{Merger, Settings},
@@ -29,6 +29,11 @@ struct Key<H: HashKind> {
     variant: usize,
 }
 impl<H: HashKind> Key<H> {
+    fn stamps(self, cache: &Path) -> Result<[Option<Stamp>; 3]> {
+        let stamp = |kind| Stamp::get(&self.file(cache, kind));
+        Ok([stamp("preimage")?, stamp("postimage")?, stamp("thisimage")?])
+    }
+
     fn file(self, cache: &Path, kind: &str) -> PathBuf {
         let mut path = cache.join(self.id.hex().as_str());
         if self.variant == 0 {
@@ -337,19 +342,40 @@ fn prune<H: HashKind>(
     if clear {
         for key in entries.into_values() {
             let dir = cache.join(key.id.hex().as_str());
-            if regular(&dir, true)? && !regular(&key.file(&cache, "postimage"), false)? {
-                delete.push(key);
+            if regular(&dir, true)? {
+                let stamps = key.stamps(&cache)?;
+                if stamps[1].is_none() {
+                    delete.push((key, stamps));
+                }
             }
         }
     } else if regular(&cache, true)? {
-        visit_stale(ctx, &cache, false, |key| {
-            delete.push(key);
+        visit_stale(ctx, &cache, false, |key, stamps| {
+            delete.push((key, stamps));
             false
         })?;
     }
-    for key in delete {
-        for kind in ["preimage", "postimage", "thisimage"] {
-            lock.remove(&key.file(&cache, kind))?;
+    for (key, mut stamps) in delete {
+        // MERGE_RR.lock does not exclude a recorder in another worktree.
+        let pre = key.file(&cache, "preimage");
+        if !regular(&cache.join(key.id.hex().as_str()), true)? || key.stamps(&cache)? != stamps {
+            continue;
+        }
+        let saved = if stamps[0].is_some() && stamps[1].is_none() { Some(read(&pre)?) } else { None };
+        for (i, kind) in ["preimage", "postimage", "thisimage"].into_iter().enumerate().rev() {
+            if stamps[i].is_some() {
+                if key.stamps(&cache)? != stamps {
+                    break;
+                }
+                lock.remove(&key.file(&cache, kind))?;
+                stamps[i] = None;
+            }
+        }
+        if let Some(saved) = saved
+            && regular(&key.file(&cache, "postimage"), false)?
+            && !regular(&pre, false)?
+        {
+            lock.ensure_preimage(&pre, &saved)?;
         }
         lock.remove_empty(&cache.join(key.id.hex().as_str()));
     }
@@ -371,7 +397,7 @@ pub(crate) fn gc_needed<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
     // Git rerere_gc_needed samples one of 256 prefixes. Count variants,
     // not directories, and stop as soon as the estimate reaches the limit.
     let mut remaining = limit;
-    visit_stale::<H>(ctx, &cache, true, |_| {
+    visit_stale::<H>(ctx, &cache, true, |_, _| {
         remaining -= 256;
         remaining <= 0
     })
@@ -381,7 +407,7 @@ fn visit_stale<H: HashKind>(
     ctx: &Context<'_>,
     cache: &Path,
     sample: bool,
-    mut stop: impl FnMut(Key<H>) -> bool,
+    mut stop: impl FnMut(Key<H>, [Option<Stamp>; 3]) -> bool,
 ) -> Result<bool> {
     let days = |key: &str, default| {
         let n = match ctx.repo.config.get(key) {
@@ -404,11 +430,13 @@ fn visit_stale<H: HashKind>(
         let Some(id) = Id::<H>::from_hex(dir.file_name().as_bytes()) else { continue };
         for variant in variants(&dir.path())? {
             let key = Key { id, variant };
-            let post = key.file(cache, "postimage");
-            let (file, age) =
-                if regular(&post, false)? { (post, resolved) } else { (key.file(cache, "preimage"), unresolved) };
-            let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| Error::io("stat", &file, e))?;
-            if modified.elapsed().is_ok_and(|t| t.as_secs() > age.saturating_mul(86400)) && stop(key) {
+            let stamps = key.stamps(cache)?;
+            let Some(file) = stamps[1].or(stamps[0]) else { continue };
+            let age = if stamps[1].is_some() { resolved } else { unresolved };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            if now.as_secs().saturating_sub(file.seconds().max(0) as u64) > age.saturating_mul(86400)
+                && stop(key, stamps)
+            {
                 return Ok(true);
             }
         }
@@ -533,7 +561,11 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
         if let Some(key) = previous
             && current.is_none()
         {
-            lock.store(&key.file(&cache, "postimage"), &raw)?;
+            let pre = key.file(&cache, "preimage");
+            if !regular(&pre, false)? {
+                return Err(Error::invalid("missing recorded preimage"));
+            }
+            lock.resolve(&pre, &key.file(&cache, "postimage"), &raw)?;
             entries.remove(name);
             eprintln!("Recorded resolution for '{display}'.");
             continue;

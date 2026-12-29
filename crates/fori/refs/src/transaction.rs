@@ -16,6 +16,11 @@ pub trait TransactionHook {
         Ok(())
     }
 
+    /// Only an explicitly partial transaction can continue past a bad row.
+    fn reject(&mut self, _slot: usize, _name: &[u8], _reason: &'static str, error: Error) -> Result<()> {
+        Err(error)
+    }
+
     /// Object evidence for a direct tag update, when supplied by the caller.
     fn peeled(&self, _slot: usize) -> Option<&[u8]> {
         None
@@ -205,6 +210,27 @@ fn branch_slots_exclude_repository_state() -> Result<()> {
         assert!(!writable(RefName::new(key.as_bytes())?));
     }
     Ok(())
+}
+
+pub(crate) fn mismatch<H: HashKind>(
+    hook: &mut Option<&mut dyn TransactionHook>,
+    slot: usize,
+    edit: &Edit<'_, H>,
+    name: &[u8],
+    old: Option<Id<H>>,
+    raw: Option<&crate::Target<H>>,
+) -> Result<()> {
+    let error = locked_mismatch(edit, name, old, raw);
+    let Some(hook) = hook else { return Err(error) };
+    let reason = match edit.expected {
+        Expected::Missing => "reference already exists",
+        Expected::Symbolic(_) if matches!(raw, Some(crate::Target::Direct(..))) => {
+            "expected symref but found regular ref"
+        }
+        _ if old.is_none() => "reference does not exist",
+        _ => "incorrect old value provided",
+    };
+    hook.reject(slot, name, reason, error)
 }
 
 pub(crate) fn locked_mismatch<H: HashKind>(

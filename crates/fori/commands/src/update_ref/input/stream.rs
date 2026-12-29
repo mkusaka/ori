@@ -1,4 +1,4 @@
-use super::{Context, Edit, Error, ExitStatus, HashKind, Options, Result, extra, parse, publish};
+use super::{Change, Context, Edit, Error, ExitStatus, Expected, HashKind, Id, Options, Result, extra, parse};
 use crate::effects::{hooks::Hook, refs};
 use std::io::{self, BufRead, Write};
 
@@ -33,6 +33,19 @@ fn object_error<H: HashKind>(err: Error, edits: &[Edit<'_, H>]) -> Error {
     err
 }
 
+pub(super) fn rejected<H: HashKind>(out: &mut impl Write, edit: &Edit<'_, H>, name: &[u8], reason: &str) -> Result<()> {
+    let new = if let Change::Set(id) = edit.change { id } else { Id::null() };
+    let old = match edit.expected {
+        Expected::Any => "(null)".to_owned(),
+        Expected::Id(id) => id.hex().as_str().to_owned(),
+        _ => Id::<H>::null().hex().as_str().to_owned(),
+    };
+    out.write_all(b"rejected ")
+        .and_then(|()| out.write_all(name))
+        .and_then(|()| writeln!(out, " {new} {old} {reason}"))
+        .map_err(crate::output_error)
+}
+
 fn abort<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
     let mut lines = Vec::new();
     for edit in edits {
@@ -45,6 +58,13 @@ fn abort<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
 pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Result<ExitStatus> {
     if !options.args.is_empty() || options.delete {
         return Ok(ExitStatus::Usage);
+    }
+    if options.batch {
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        if hooks.find("reference-transaction").is_some() || hooks.configured("reference-transaction")?.next().is_some()
+        {
+            return Err(Error::unsupported("batch reference hooks"));
+        }
     }
     let store = refs::store::<H>(ctx)?;
     let logs = if options.create_log { fori_refs::LogPolicy::Always } else { refs::log_policy(ctx)? };
@@ -95,7 +115,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                         || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
                     let Some(split) = line.iter().position(|&b| b == b' ') else {
                         // An extra NUL field must not mask an earlier malformed edit.
-                        parse::<H>(ctx, &options, &data, &decoded)?;
+                        parse::<H>(ctx, &options, &data, &decoded, &mut output)?;
                         return Err(unknown());
                     };
                     let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
@@ -118,7 +138,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     continue;
                 }
             }
-            let mut edits = parse::<H>(ctx, &options, &data, &decoded)?;
+            let mut edits = parse::<H>(ctx, &options, &data, &decoded, &mut output)?;
             let aborting = line == b"abort" || (eof && started);
             let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
             let store = linked.as_deref().unwrap_or(&*store);
@@ -127,30 +147,35 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 if !eof {
                     reply(&mut output, "abort")?;
                 }
-            } else if line == b"prepare" {
+            } else {
                 let mut proposal =
                     refs::Move::checked(ctx, &edits, &committer, logs).map_err(|e| object_error(e, &edits))?;
-                let held = proposal.prepare(store)?;
-                reply(&mut output, "prepare")?;
-                if record(&mut input, end, &mut line)?.is_none() {
-                    held.abort();
-                    break;
+                if options.batch {
+                    proposal.allow_rejections();
                 }
-                match line.as_slice() {
-                    b"commit" => {
-                        held.commit()?;
+                let held = proposal.prepare(store)?;
+                if line == b"prepare" {
+                    reply(&mut output, "prepare")?;
+                    if record(&mut input, end, &mut line)?.is_none() {
+                        held.abort();
+                        break;
+                    }
+                    if !matches!(line.as_slice(), b"commit" | b"abort") {
+                        return Err(Error::invalid("prepared transactions can only be closed"));
+                    }
+                }
+                if line == b"abort" {
+                    held.abort();
+                    reply(&mut output, "abort")?;
+                } else {
+                    held.commit()?;
+                    for row in proposal.rejections() {
+                        let edit = edits.get(row.slot).ok_or_else(|| Error::invalid("unknown rejected edit"))?;
+                        rejected(&mut output, edit, &row.name, row.reason)?;
+                    }
+                    if !eof {
                         reply(&mut output, "commit")?;
                     }
-                    b"abort" => {
-                        held.abort();
-                        reply(&mut output, "abort")?;
-                    }
-                    _ => return Err(Error::invalid("prepared transactions can only be closed")),
-                }
-            } else {
-                publish(ctx, store, &edits, options.create_log).map_err(|e| object_error(e, &edits))?;
-                if !eof {
-                    reply(&mut output, "commit")?;
                 }
             }
             if eof {

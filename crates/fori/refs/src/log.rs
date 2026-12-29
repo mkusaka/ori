@@ -107,18 +107,29 @@ impl<H: HashKind> Reflog<H> {
         Self(data, PhantomData)
     }
 
-    /// Reachability callers must not mistake a damaged or incomplete line for
-    /// the absence of a root. Ordinary display retains Git's tolerant reader.
-    pub fn checked_entries(&self) -> impl DoubleEndedIterator<Item = Result<LogEntry<'_, H>>> {
-        self.0.split_inclusive(|&b| b == b'\n').map(|raw| {
-            let invalid = || Error::corrupt("invalid reflog line");
-            let line = raw.strip_suffix(b"\n").ok_or_else(invalid)?;
-            let entry = parse(line).ok_or_else(invalid)?;
-            if line.contains(&0) || !entry.committer.contains(&b'<') {
-                return Err(invalid());
-            }
-            Ok(entry)
+    fn checked(raw: &[u8]) -> Result<LogEntry<'_, H>> {
+        let invalid = || Error::corrupt("invalid reflog line");
+        let line = raw.strip_suffix(b"\n").ok_or_else(invalid)?;
+        let entry = parse(line).ok_or_else(invalid)?;
+        if line.contains(&0) || !entry.committer.contains(&b'<') {
+            return Err(invalid());
+        }
+        Ok(entry)
+    }
+
+    // A separated prefix of the first ID cannot contain an object root.
+    fn fragment(raw: &[u8]) -> bool {
+        raw.strip_suffix(b"\n").is_some_and(|prefix| {
+            !prefix.is_empty() && prefix.len() < H::LEN * 2 && prefix.iter().all(u8::is_ascii_hexdigit)
         })
+    }
+
+    pub fn checked_entries(&self) -> impl DoubleEndedIterator<Item = Result<LogEntry<'_, H>>> {
+        self.0.split_inclusive(|&b| b == b'\n').filter(|line| !Self::fragment(line)).map(Self::checked)
+    }
+
+    pub(crate) fn strict_entries(&self) -> impl DoubleEndedIterator<Item = Result<LogEntry<'_, H>>> {
+        self.0.split_inclusive(|&b| b == b'\n').map(Self::checked)
     }
 
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = LogEntry<'_, H>> {
@@ -138,7 +149,7 @@ impl<H: HashKind> Reflog<H> {
 
     fn select_cut(&self, n: usize, stash: bool) -> Result<LogCut<H>> {
         let missing = || Error::invalid("no such reflog entry");
-        let count = self.checked_entries().try_fold(0usize, |count, entry| {
+        let count = self.strict_entries().try_fold(0usize, |count, entry| {
             entry?;
             count.checked_add(1).ok_or_else(|| Error::corrupt("invalid reflog count"))
         })?;
@@ -210,8 +221,12 @@ impl<H: HashKind> Files<H> {
             })
         })?;
         let mut previous = Id::<H>::null();
-        for (position, (entry, line)) in log.checked_entries().zip(lines).enumerate() {
-            let mut entry = entry?;
+        for (position, line) in lines.enumerate() {
+            if !matches!(cut, LogCut::Entry(_)) && Reflog::<H>::fragment(line) {
+                output.write_all(line).map_err(|e| Error::io("preserve reflog fragment", &path, e))?;
+                continue;
+            }
+            let mut entry = Reflog::<H>::checked(line)?;
             // Files feeds the rewritten predecessor into the expiry predicate;
             // reftable makes that decision using the original endpoints.
             if rewrite {

@@ -82,6 +82,19 @@ def ref_batch(r):
     yield step('update-ref', '--stdin', data=b'symref-create refs/heads/alias refs/heads/one\n')
 
 
+def partial_transaction(r):
+    seed(r)
+    r.setup('branch', 'taken')
+    r.setup('branch', 'dir/child')
+    args = ('update-ref', '--stdin', '--batch-updates')
+    yield step(*args, data=(b'start\ncreate refs/heads/kept HEAD\ncreate refs/heads/taken HEAD\n'
+                            b'delete refs/heads/missing HEAD\nprepare\ncommit\n'))
+    yield step(*args, '-z', data=(b'create refs/heads/bad\0HEAD^{tree}\0create refs/heads/valid\0HEAD\0'
+                                  b'create refs/heads/dir\0HEAD\0'))
+    yield step(*args, data=b'start\ndelete refs/heads/taken HEAD\nprepare\nabort\n')
+    yield step('for-each-ref', '--format=%(refname) %(objectname)')
+
+
 def quoted_transaction(r):
     seed(r)
     yield step('update-ref', '--stdin', data=b'create "refs/heads/one" "ma\\151n"\n')
@@ -2208,6 +2221,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
     'worktree.bare-common': worktree_bare_common, 'worktree.bad-head': worktree_bad_head,
          'update-ref.linked': linked_transaction,
+         'update-ref.partial': partial_transaction,
          'update-ref.eof': ref_eof, 'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
          'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,
          'checkout.ambiguous': checkout_ambiguous, 'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,

@@ -16,14 +16,46 @@ impl Locked {
     }
 
     pub(crate) fn create(&self, dir: &Path) -> Result<()> {
-        fs::create_dir(dir).map_err(|e| Error::io("mkdir", dir, e))
+        match fs::create_dir(dir) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                Ok(())
+            }
+            result => result.map_err(|e| Error::io("mkdir", dir, e)),
+        }
     }
 
     pub(crate) fn store(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.stage(path, data)?.persist(path)
+    }
+
+    fn stage(&self, path: &Path, data: &[u8]) -> Result<TempFile> {
         let dir = path.parent().ok_or_else(|| Error::corrupt("corrupt MERGE_RR"))?;
-        let mut tmp = TempFile::new(dir, FileMode::Normal)?;
+        let mut tmp = match TempFile::new(dir, FileMode::Normal) {
+            Err(e) if e.is_not_found() => {
+                self.create(dir)?;
+                TempFile::new(dir, FileMode::Normal)?
+            }
+            result => result?,
+        };
         tmp.file_mut().write_all(data).map_err(|e| Error::io("write", path, e))?;
-        tmp.persist(path)
+        Ok(tmp)
+    }
+
+    pub(crate) fn ensure_preimage(&self, path: &Path, saved: &[u8]) -> Result<()> {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() && fs::read(path).is_ok_and(|bytes| bytes == saved) => Ok(()),
+            Ok(_) => Err(Error::invalid("recorded preimage changed")),
+            Err(e) if e.kind() == ErrorKind::NotFound => self.stage(path, saved)?.persist_new(path),
+            Err(e) => Err(Error::io("stat", path, e)),
+        }
+    }
+
+    pub(crate) fn resolve(&self, pre: &Path, post: &Path, data: &[u8]) -> Result<()> {
+        let saved = fs::read(pre).map_err(|e| Error::io("read", pre, e))?;
+        let tmp = self.stage(post, data)?;
+        self.ensure_preimage(pre, &saved)?;
+        tmp.persist(post)?;
+        self.ensure_preimage(pre, &saved)
     }
 
     pub(crate) fn touch(&self, post: &Path) -> Result<()> {

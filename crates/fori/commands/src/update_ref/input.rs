@@ -1,7 +1,5 @@
 //! One transaction's edits borrow its input until commit or abort.
-use super::{
-    Change, Context, Edit, Error, ExitStatus, Expected, Follow, HashKind, Options, RefName, Result, publish, revision,
-};
+use super::{Change, Context, Edit, Error, ExitStatus, Expected, Follow, HashKind, Options, RefName, Result, revision};
 use fori_core::Id;
 mod stream;
 pub(super) use stream::run;
@@ -53,7 +51,9 @@ fn parse<'a, H: HashKind>(
     options: &Options<'a>,
     data: &'a [u8],
     decoded: &'a [Vec<u8>],
+    output: &mut impl std::io::Write,
 ) -> Result<Vec<Edit<'a, H>>> {
+    let objects = options.batch.then(|| ctx.objects::<H>()).transpose()?;
     let mut quoted = decoded.iter();
     let end = if options.nul { 0 } else { b'\n' };
     let empty = data.is_empty();
@@ -193,7 +193,32 @@ fn parse<'a, H: HashKind>(
         };
         let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
         no_deref = options.immediate;
-        edits.push(Edit { name, change, expected: old, follow, message: options.message });
+        let mut edit = Edit { name, change, expected: old, follow, message: options.message };
+        if let (Some(objects), Change::Set(id)) = (&objects, change) {
+            match objects.header(&id) {
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                    eprintln!("error: trying to write ref '{label}' with nonexistent object {id}");
+                }
+                Err(e) => return Err(e),
+                Ok((kind, _))
+                    if kind != fori_core::ObjectKind::Commit
+                        && (name.as_bytes() == b"HEAD" || name.as_bytes().starts_with(b"refs/heads/")) =>
+                {
+                    eprintln!("error: trying to write non-commit object {id} to branch '{label}'");
+                }
+                Ok(_) => {
+                    edits.push(edit);
+                    continue;
+                }
+            }
+            // A rejected create has no explicit old value until it enters the transaction.
+            if *command == b"create" {
+                edit.expected = Expected::Any;
+            }
+            stream::rejected(output, &edit, name.as_bytes(), "invalid new value provided")?;
+        } else {
+            edits.push(edit);
+        }
     }
     Ok(edits)
 }

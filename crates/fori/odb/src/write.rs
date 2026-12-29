@@ -84,9 +84,12 @@ fn loose_file(parent: &fs::File, leaf: &std::ffi::OsStr) -> io::Result<fs::File>
 fn touch_loose(path: &Path) -> bool {
     let (Some(dir), Some(leaf)) = (path.parent(), path.file_name()) else { return false };
     let Ok(file) = fanout_dir(dir).and_then(|parent| loose_file(&parent, leaf)) else { return false };
+    file.metadata().is_ok_and(|m| m.is_file() && m.len() != 0) && renew(&file).is_ok()
+}
+
+fn renew(file: &fs::File) -> io::Result<()> {
     let now = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
-    file.metadata().is_ok_and(|m| m.is_file() && m.len() != 0)
-        && rustix::fs::futimens(&file, &Timestamps { last_access: now, last_modification: now }).is_ok()
+    Ok(rustix::fs::futimens(file, &Timestamps { last_access: now, last_modification: now })?)
 }
 
 fn touch(path: &Path) -> bool {
@@ -248,11 +251,11 @@ impl<H: HashKind> Transaction<'_, H> {
             let dest =
                 if previous == bucket { loose_path(&self.store.root, id) } else { self.store.destination(id)? };
             previous = bucket;
-            self.store.publish_pending(id, source, &dest)?;
+            self.store.publish_pending(id, source, &dest, true)?;
             // A collector can retire the destination while the private link
             // is still live. Reuse the already synced file before releasing it.
             if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
-                self.store.publish_pending(id, source, &dest)?;
+                self.store.publish_pending(id, source, &dest, true)?;
             }
         }
         Ok(())
@@ -291,7 +294,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         Ok(self.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
-    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path) -> Result<bool> {
+    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path, freshen: bool) -> Result<bool> {
         let dir = dest.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         let leaf = dest.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
         let publish = || -> io::Result<bool> {
@@ -301,8 +304,11 @@ impl<H: HashKind> ObjectStore<H> {
                 Ok(()) => Ok(true),
                 Err(rustix::io::Errno::EXIST) => {
                     let file = loose_file(&parent, leaf)?;
-                    super::loose::decode(io::BufReader::new(file), dest, id, Some(&mut io::sink()))
+                    super::loose::decode(io::BufReader::new(&file), dest, id, Some(&mut io::sink()))
                         .map_err(io::Error::other)?;
+                    if freshen {
+                        renew(&file)?;
+                    }
                     Ok(false)
                 }
                 Err(e) => Err(e.into()),
@@ -350,7 +356,7 @@ impl<H: HashKind> ObjectStore<H> {
         // A concurrent pack and retirement can consume the new loose name
         // before link returns. Restore it while the caller still owns the bytes.
         if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-            self.write_loose_copy(id, kind, data, None)?;
+            self.encode(kind, data.len() as u64, data, Some((id, path)), None, None)?;
         }
         Ok(id)
     }
@@ -461,7 +467,7 @@ impl<H: HashKind> ObjectStore<H> {
             .transpose()
             .map_err(|e| Error::io("stat", temp.path(), e))?;
         let source = staging.stage(id, temp)?;
-        if self.publish_pending(&id, source, &path)?
+        if self.publish_pending(&id, source, &path, publication.is_none())?
             && let Some(slot) = publication
         {
             *slot = identity;

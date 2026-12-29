@@ -9,6 +9,7 @@ mod input;
 #[derive(Default)]
 struct Options<'a> {
     stdin: bool,
+    batch: bool,
     nul: bool,
     delete: bool,
     immediate: bool,
@@ -48,9 +49,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
             b"--no-no-deref" if !sym => opts.immediate = false,
             b"--stdin" if !sym => opts.stdin = true,
             b"-z" if !sym => opts.nul = true,
-            b"--batch-updates" if !sym => {
-                return Err(Error::unsupported("update-ref batch input"));
-            }
+            b"--batch-updates" if !sym => opts.batch = true,
+            b"--no-batch-updates" if !sym => opts.batch = false,
             b"-m" => {
                 let Some(reason) = args.next() else { return Ok(ExitStatus::Usage) };
                 if reason.is_empty() {
@@ -61,6 +61,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("reference option")),
             _ => opts.args.push(arg),
         }
+    }
+    if opts.batch && !opts.stdin {
+        return Err(Error::invalid("--batch-updates can only be used with --stdin"));
     }
     if opts.nul && !opts.stdin {
         eprintln!("usage: git update-ref [<options>] -d <refname> [<old-oid>]");

@@ -172,15 +172,29 @@ pub(crate) fn initialize_refs<H: HashKind>(
     files::<H>(ctx)?.initialize_packed(proposal.transaction(), |id| cached_peel(objects, id, &mut scratch))
 }
 
+pub(crate) struct Rejected {
+    pub slot: usize,
+    pub name: Vec<u8>,
+    pub reason: &'static str,
+}
+
 struct RefHook<'a, 'b, H: HashKind> {
     ctx: &'a Context<'b>,
     kinds: Vec<Option<ObjectKind>>,
     peeled: Vec<(usize, fori_core::Id<H>)>,
     veto: bool,
     initial: bool,
+    rejected: Option<Vec<Rejected>>,
 }
 
 impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
+    fn reject(&mut self, slot: usize, name: &[u8], reason: &'static str, error: Error) -> Result<()> {
+        let Some(rows) = &mut self.rejected else { return Err(error) };
+        eprintln!("error: {error}");
+        rows.push(Rejected { slot, name: name.to_vec(), reason });
+        Ok(())
+    }
+
     fn peeled(&self, slot: usize) -> Option<&[u8]> {
         let index = self.peeled.binary_search_by_key(&slot, |(i, _)| *i).ok()?;
         Some(self.peeled.get(index)?.1.as_bytes())
@@ -250,8 +264,14 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         existing: Option<&fori_odb::ObjectStore<H>>,
     ) -> Result<Self> {
         let mut objects = None;
-        let mut hook =
-            RefHook { ctx, kinds: Vec::with_capacity(edits.len()), peeled: Vec::new(), veto: false, initial: false };
+        let mut hook = RefHook {
+            ctx,
+            kinds: Vec::with_capacity(edits.len()),
+            peeled: Vec::new(),
+            veto: false,
+            initial: false,
+            rejected: None,
+        };
         let mut scratch = Vec::new();
         for (slot, edit) in edits.iter().enumerate() {
             let kind = if let Change::Set(id) = edit.change {
@@ -274,6 +294,14 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
             hook.check_target(slot, edit.name.as_bytes())?;
         }
         Ok(Self { edits, committer, logs, hook })
+    }
+
+    pub(crate) fn allow_rejections(&mut self) {
+        self.hook.rejected = Some(Vec::new());
+    }
+
+    pub(crate) fn rejections(self) -> Vec<Rejected> {
+        self.hook.rejected.unwrap_or_default()
     }
 
     fn transaction(&mut self) -> Transaction<'_, H> {

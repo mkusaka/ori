@@ -107,7 +107,7 @@ impl<H: HashKind> Reftable<H> {
         if logs {
             for name in source.reflog_names()? {
                 let key = checked(&name)?;
-                for entry in source.reflog(key)?.checked_entries() {
+                for entry in source.reflog(key)?.strict_entries() {
                     let entry = entry?;
                     max = max.checked_add(1).ok_or_else(|| Error::invalid("too many log entries"))?;
                     let mut who = entry.committer.to_vec();

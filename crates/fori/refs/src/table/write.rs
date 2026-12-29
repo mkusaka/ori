@@ -158,7 +158,7 @@ impl<H: HashKind> View<'_, H> {
 
     fn plan(
         &self,
-        tx: &Transaction<'_, H>,
+        tx: &mut Transaction<'_, H>,
         index: u64,
         settings: Settings,
         moving: Option<&[u8]>,
@@ -204,7 +204,33 @@ impl<H: HashKind> View<'_, H> {
                 Expected::Symbolic(dest) => matches!(raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
-                return Err(crate::transaction::locked_mismatch(edit, name, old, raw));
+                crate::transaction::mismatch(&mut tx.hook, slot, edit, name, old, raw)?;
+                continue;
+            }
+            if matches!(edit.change, Change::Set(_) | Change::Symbolic(_)) {
+                let refs = &self.stack(name).refs;
+                let mut prefix = name.to_vec();
+                prefix.push(b'/');
+                let other = refs
+                    .range(prefix.clone()..)
+                    .map(|(n, _)| n.as_slice())
+                    .take_while(|n| n.starts_with(&prefix))
+                    .chain(
+                        memchr::memchr_iter(b'/', name)
+                            .filter_map(|pos| name.get(..pos))
+                            .filter(|n| refs.contains_key(*n)),
+                    )
+                    .find(|n| Some(*n) != moving);
+                if let Some(other) = other {
+                    let error = Error::invalid(format!(
+                        "'{}' exists; cannot create '{}'",
+                        String::from_utf8_lossy(other),
+                        String::from_utf8_lossy(name)
+                    ));
+                    let Some(hook) = &mut tx.hook else { return Err(error) };
+                    hook.reject(slot, name, "refname conflict", error)?;
+                    continue;
+                }
             }
             let (target, new) = match edit.change {
                 Change::Verify => continue,
@@ -269,22 +295,6 @@ impl<H: HashKind> View<'_, H> {
             }
             let mut prefix = name.clone();
             prefix.push(b'/');
-            let conflict = |other: &[u8]| {
-                Error::invalid(format!(
-                    "'{}' exists; cannot create '{}'",
-                    String::from_utf8_lossy(other),
-                    String::from_utf8_lossy(name)
-                ))
-            };
-            if let Some((child, _)) = self
-                .stack(name)
-                .refs
-                .range(prefix.clone()..)
-                .take_while(|(n, _)| n.starts_with(&prefix))
-                .find(|(n, _)| Some(n.as_slice()) != moving)
-            {
-                return Err(conflict(child));
-            }
             if delta
                 .refs
                 .range(prefix.clone()..)
@@ -292,14 +302,6 @@ impl<H: HashKind> View<'_, H> {
                 .any(|(n, _)| Some(n.as_slice()) != moving)
             {
                 return Err(Error::invalid("reference has descendants"));
-            }
-            for pos in memchr::memchr_iter(b'/', name) {
-                if let Some(parent) = name.get(..pos)
-                    && Some(parent) != moving
-                    && self.stack(name).refs.contains_key(parent)
-                {
-                    return Err(conflict(parent));
-                }
             }
         }
         lines.extend_from_slice(&redirected);
@@ -456,7 +458,7 @@ impl<H: HashKind> Reftable<H> {
             }
             _ => None,
         };
-        let (mut delta, lines) = view.plan(&tx, min, self.settings, moving)?;
+        let (mut delta, lines) = view.plan(&mut tx, min, self.settings, moving)?;
         let mut max = min;
         let mut next = min;
         for [source, dest] in pairs {
@@ -602,7 +604,7 @@ impl<H: HashKind> Reftable<H> {
         }
         let overflow = || Error::corrupt("update index overflow");
         let index = if need_shared { snapshot.max } else { current.max }.checked_add(1).ok_or_else(overflow)?;
-        let (mut delta, lines) = view.plan(&tx, index, self.settings, None)?;
+        let (mut delta, lines) = view.plan(&mut tx, index, self.settings, None)?;
         let mut publications = Vec::new();
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;
