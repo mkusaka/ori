@@ -118,11 +118,8 @@ def run(base, kind, tool, case, limit, pressure, *, detach=False, reverse=False)
     check(len(after) == 1 if collect else after == packs, (case, tool.name, 'wrong pack selection', after))
     regions = [(e['category'], e['label']) for e in map(json.loads, trace.read_text().splitlines())
                if e['event'] == 'region_enter' and e.get('category') in ('maintenance', 'maintenance foreground')]
-    # A busy collector may be detected before entering the GC task itself.
-    if case in ('busy', 'late'):
-        check(regions.count(GRAPH) == 1, ('missing independent graph', regions))
-    elif not detach:
-        scheduled = collect or second_veto
+    if not detach:
+        scheduled = ran and pressure
         order = [FOREGROUND, BACKGROUND] if scheduled else []
         if write:
             order.insert(len(order) if reverse else min(1, len(order)), GRAPH)

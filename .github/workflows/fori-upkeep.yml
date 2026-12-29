@@ -216,6 +216,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Check foreground maintenance alongside a live collector
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_busy.py" --kind '${{ matrix.kind }}' --native
       - name: Check maintenance exclusion and graph replanning after GC
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_then_graph.py" --kind '${{ matrix.kind }}' --native
