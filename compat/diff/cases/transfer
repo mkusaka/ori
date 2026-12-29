@@ -14,9 +14,10 @@ git fetch-pack ../up main
 git fetch-pack ../up refs/heads/main refs/heads/none
 git fetch-pack -v ../up refs/heads/topic
 git fetch-pack -q ../up refs/heads/topic refs/tags/v2
-git fetch-pack -k ../up refs/heads/topic; ls .git/objects/pack
+# index-pack and the process that passes on the messages of the other side write at the same time.
+{ git fetch-pack -k ../up refs/heads/topic 2>&1 >&3 | tr '\r' '\n' | sort >&2; } 3>&1; ls .git/objects/pack
 git fetch-pack --include-tag ../up refs/heads/main
-git fetch-pack --thin -k ../up refs/heads/main; sed 's/ [0-9].*//' .git/objects/pack/*.keep; rm .git/objects/pack/*.keep
+{ git fetch-pack --thin -k ../up refs/heads/main 2>&1 >&3 | tr '\r' '\n' | sort >&2; } 3>&1; sed 's/ [0-9].*//' .git/objects/pack/*.keep; rm .git/objects/pack/*.keep
 git fetch-pack --depth=1 ../up refs/heads/main; cat .git/shallow
 git fetch-pack --shallow-since=2100-01-01 ../up refs/heads/main
 git fetch-pack --shallow-exclude=refs/heads/old ../up refs/heads/main; cat .git/shallow
