@@ -32,11 +32,18 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     repo.git(&["update-ref", "refs/heads/p0001", "HEAD^"]);
     repo.git(&["symbolic-ref", "refs/heads/p0000-alias", "refs/heads/p0001"]);
     let mut page = RefPage::default();
+    let keys: Vec<_> = (0..513).rev().map(|i| format!("refs/heads/p{i:04}")).collect();
+    let candidates = keys.iter().map(|key| RefName::new(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(store.read_batch(Query::Candidates(&candidates), &mut page)?, Next::Done);
+    assert!(page.rows().map(|row| row.name).eq(keys.iter().map(String::as_bytes)));
     let mut out = Vec::new();
     let mut after = None;
     for expected in [Next::More, Next::Done] {
         let next = store.read_batch(Query::Prefix { prefix: b"refs/heads/p", after: after.as_deref() }, &mut page)?;
         assert_eq!(next, expected);
+        if next == Next::More {
+            assert_eq!(page.rows().count(), 512);
+        }
         for row in page.rows() {
             out.extend_from_slice(row.name);
             writeln!(out, " {}", row.id.hex().as_str())?;

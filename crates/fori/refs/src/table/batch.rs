@@ -73,7 +73,7 @@ impl<H: HashKind> Reftable<H> {
     }
 
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        page.clear();
+        page.clear(query);
         self.batch_from(&self.pinned()?, query, page)
     }
 
@@ -144,7 +144,7 @@ struct Display<H: HashKind> {
 
 impl<H: HashKind> RefStore<H> for Display<H> {
     fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        page.clear();
+        page.clear(query);
         self.backend.batch_from(self.tables.as_deref().unwrap_or_default(), query, page)
     }
 

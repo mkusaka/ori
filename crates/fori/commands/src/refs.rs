@@ -66,7 +66,7 @@ pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
             if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
                 && matches!(e.reason(), fori_core::Reason::Locked(_)) =>
         {
-            eprintln!("error: unable to compact stack: data is locked");
+            eprintln!("error: unable to compact stack: data is locked: {e}");
             Ok(ExitStatus::Negative)
         }
         Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s == "entry too large") => {

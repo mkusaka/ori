@@ -139,14 +139,17 @@ def replaced_table(base, trace, target):
     r.git('fsck --full --strict')
 
 
-def collapse_failure(base, trace):
+def nested_failure(base, trace, source, dest, *, packed=False):
     r = Repo(base, FORI, trace, False)
-    r.git('branch topic/old')
-    r.git('config branch.topic/old.description original')
-    ref = 'refs/heads/topic'
+    r.git(f'branch {source}')
+    r.git(f'config branch.{source}.description original')
+    if packed:
+        r.git('pack-refs --all')
+    ref = 'refs/heads/' + dest
     log = 'logs/' + ref
-    command = 'branch -m topic/old topic'
-    original = (r.dot / log / 'old').read_bytes()
+    command = f'branch -m {source} {dest}'
+    old_log = r.dot / 'logs/refs/heads' / source
+    original = old_log.read_bytes()
     config = (r.dot / 'config').read_bytes()
     sites = [('close', ref + '.lock', 1), ('close', log + '.lock', 1),
              ('close', 'tmp_fori_*', 1), ('close', 'tmp_fori_*', 2), ('link', log, 1), ('link', ref, 1)]
@@ -157,12 +160,75 @@ def collapse_failure(base, trace):
                         OV_IO_NTH=str(nth), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
             result = r.run(command, exe=FORI)
         check(hit.is_dir() and result.returncode == 128 and op.encode() in result.stderr, (i, result))
-        check(r.oid('topic/old') == r.b and (r.dot / log / 'old').read_bytes() == original, i)
+        check(r.oid(source) == r.b and old_log.read_bytes() == original, i)
+        check(r.run(f'show-ref --verify --quiet {ref}').returncode == 1, i)
         check((r.dot / 'config').read_bytes() == config and not (r.dot / 'logs/refs/.tmp-renamed-log').exists(), i)
         check(not list(r.dot.rglob('*.lock')) and not list(r.dot.glob('tmp_fori_*')), i)
     r.run(command, exe=FORI).check_returncode()
-    check(r.oid('topic') == r.b and (r.dot / log).read_bytes().startswith(original), command)
-    check(r.git('config branch.topic.description') == b'original', command)
+    check(r.oid(dest) == r.b and (r.dot / log).read_bytes().startswith(original), command)
+    check(r.git(f'config branch.{dest}.description') == b'original', command)
+    r.git('fsck --full --strict')
+
+
+def expansion_replacement(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic')
+    original = (r.dot / 'logs/refs/heads/topic').read_bytes()
+    log = r.dot / 'logs/refs/heads/topic/new'
+    peer = base / 'peer'
+
+    def replace():
+        peer.write_bytes(log.read_bytes())
+        log.unlink()
+        log.hardlink_to(peer)
+
+    r.overlap('branch -m topic topic/new', 'after-link logs/refs/heads/topic/new',
+              'show-ref --verify refs/heads/main', pause_candidate=True, receipt=replace,
+              held=('refs/heads/topic.lock', 'refs/heads/topic/new.lock', 'logs/refs/heads/topic/new.lock'),
+              success=(False, True))
+    check(not r.errors and log.samefile(peer), r.errors)
+    check(r.oid('topic') == r.b and not list(r.dot.rglob('*.lock')), 'lost source or leaked lock')
+    check((r.dot / 'logs/refs/.tmp-renamed-log').read_bytes() == original, 'lost original log')
+
+
+def expansion_obstruction(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic')
+    original = (r.dot / 'logs/refs/heads/topic').read_bytes()
+    peer = r.dot / 'refs/heads/topic/new'
+
+    def obstruct():
+        with peer.open('x') as f:
+            f.write(r.a + '\n')
+
+    leader, _ = r.overlap('branch -m topic topic/new', 'after-link logs/refs/heads/topic/new',
+                          'show-ref --verify refs/heads/main', pause_candidate=True, receipt=obstruct,
+                          held=('refs/heads/topic.lock', 'refs/heads/topic/new.lock'), success=(False, True))
+    check(not r.errors and r.oid('topic/new') == r.a, r.errors)
+    drafts = list(r.dot.glob('tmp_fori_*'))
+    check(leader == 128 and len(drafts) == 1 and drafts[0].read_text().strip() == r.b, (drafts, leader))
+    check((r.dot / 'logs/refs/.tmp-renamed-log').read_bytes() == original, 'lost obstructed log')
+
+
+def compaction_lock(base, trace):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    before = listing.read_bytes()
+    for target in (listing, directory / before.decode().splitlines()[-1]):
+        lock = target.with_name(target.name + '.lock')
+        with lock.open('xb') as peer:
+            peer.write(b'busy')
+            peer.flush()
+            p = r.run('pack-refs --all', exe=FORI)
+            check(p.returncode == 255 and os.fsencode(lock) in p.stderr, p)
+            check(os.path.samestat(lock.lstat(), os.fstat(peer.fileno())) and lock.read_bytes() == b'busy', p)
+            check(listing.read_bytes() == before and r.oid('topic') == r.b, p)
+        lock.unlink()
+    r.run('pack-refs --all', exe=FORI).check_returncode()
+    check(len(listing.read_bytes().splitlines()) == 1 and r.oid('topic') == r.b, 'bad compaction retry')
     r.git('fsck --full --strict')
 
 
@@ -238,7 +304,10 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
-        collapse_failure(root / 'collapse', injection)
+        nested_failure(root / 'collapse', injection, 'topic/old', 'topic')
+        nested_failure(root / 'expand', injection, 'topic', 'topic/new')
+        nested_failure(root / 'packed', injection, 'topic', 'topic/deep/new', packed=True)
+        compaction_lock(root / 'compaction-lock', injection)
         deletion_close(root / 'stash', injection, 'stash drop')
         deletion_close(root / 'log', injection, 'reflog drop refs/stash')
         failed_list(root / 'update', injection, 'update-ref refs/heads/new HEAD')
@@ -249,6 +318,8 @@ if __name__ == '__main__':
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         collapse_replacement(root / 'collapse-peer', trace)
+        expansion_replacement(root / 'expand-peer', trace)
+        expansion_obstruction(root / 'obstruct', trace)
         for algo in ('sha1', 'sha256'):
             pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
