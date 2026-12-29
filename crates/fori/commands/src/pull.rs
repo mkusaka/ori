@@ -304,8 +304,20 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let colors = ctx.colour("advice")?;
     let defaults = merge::preflight_pull(ctx, &head.name)?;
     let checked = defaults.check::<H>(ctx, &opts.merge)?;
-    if opts.recurse && !opts.dry && (opts.ff == Some(Ff::Never) || opts.autostash == Some(true)) {
-        return Err(Error::unsupported("recursive pull with autostash or forced merge"));
+    if opts.recurse && !opts.dry {
+        if opts.ff == Some(Ff::Never) {
+            return Err(Error::unsupported("recursive pull with forced merge"));
+        }
+        if opts.autostash == Some(true) {
+            // Stashing staged gitlinks would invalidate the child checkout preview.
+            let tip = head.id.ok_or_else(|| Error::unsupported("recursive autostash into unborn branch"))?;
+            let objects = ctx.objects::<H>()?;
+            let tree = revision::tree(&objects, tip, &mut Vec::new())?;
+            let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            if !fori_diff::merge::staged_paths(&crate::stage::Store(&objects), tree, &image.index)?.is_empty() {
+                return Err(Error::unsupported("recursive autostash with staged changes"));
+            }
+        }
     }
     let mut fork = None;
     let mut apply = false;
@@ -350,7 +362,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if update_current || opts.recurse || head.id.is_none() || opts.autostash == Some(true) {
             return Err(Error::unsupported("combined apply-backend pull"));
         }
-        fetch::Integration::ApplyForward
+        fetch::Integration::Apply
     } else if !opts.recurse {
         let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let mut mode = fetch::Integration::None;
@@ -365,12 +377,13 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             }
         }
         mode
-    } else if opts.rebase == Some(true) {
+    } else if opts.rebase == Some(true) && opts.autostash != Some(true) {
         fetch::Integration::Rebase
     } else {
         fetch::Integration::Merge
     };
-    match fetch::run_as(ctx, &opts.fetch, &action, integration) {
+    let mut deferred = None;
+    match fetch::run_as::<H>(ctx, &opts.fetch, &action, integration, &mut deferred) {
         Ok(ExitStatus::Success) if opts.dry => return Ok(ExitStatus::Success),
         Ok(ExitStatus::Success) => (),
         Ok(_) => return Ok(ExitStatus::Failure),
@@ -380,7 +393,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Ok(ExitStatus::Failure);
         }
     }
-    let Some(next) = target::<H>(ctx, &opts, head.id.is_none(), &colors)? else {
+    let target = match deferred.as_ref().and_then(|plan| plan.replay) {
+        Some(next) => Some(Target::Single(next)),
+        None => target::<H>(ctx, &opts, head.id.is_none(), &colors)?,
+    };
+    let Some(next) = target else {
         missing::explain(ctx, &opts, head.name.strip_prefix(b"refs/heads/"));
         return Ok(ExitStatus::Failure);
     };
@@ -390,7 +407,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         return merge::pull::<H>(ctx, checked, &action, false).map_err(after_fetch);
     };
-    let objects = ctx.objects::<H>()?;
+    let objects = match &deferred {
+        Some(plan) => plan.store(ctx)?,
+        None => ctx.objects::<H>()?,
+    };
     let Some(before) = head.id else {
         // An explicit src:dst may already have created the unborn branch.
         // The initial-pull HEAD log entry is still a separate update.
@@ -450,7 +470,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     let mut graph = ranges::history(ctx, &objects)?;
     let forward = graph.is_ancestor(before, next)?;
-    if apply && !forward {
+    if apply && forward == deferred.is_some() {
         return Err(Error::invalid("apply pull target changed after preflight"));
     }
     if !forward && !graph.is_ancestor(next, before)? {
@@ -486,7 +506,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         for (arg, id) in opts.rebase_args.iter_mut().rev().zip([upstream, next]) {
             *arg = id.to_string().into();
         }
-        rebase::pull(ctx, &opts.rebase_args, &action)
+        rebase::execute(ctx, &opts.rebase_args, &action, deferred)
     } else {
         // Fast-forward diffstat reads the changed blobs before checkout
         // can prefetch them. Merge opens a new reader after this batch.

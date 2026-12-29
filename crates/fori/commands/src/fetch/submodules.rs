@@ -16,7 +16,7 @@ use std::{
 };
 
 mod stage;
-use stage::Pending;
+pub(crate) use stage::Pending;
 pub(crate) use stage::update::{PreparedUpdate, UpdateTarget, prepare_update};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,6 +415,7 @@ pub(super) fn fetch<H: HashKind>(
     request: Request<'_>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
+    deferred: &mut Option<Pending<H>>,
 ) -> Result<ExitStatus> {
     let clear = !request.opts.dry_run && !request.opts.no_head && !request.opts.append;
     let url = &request.remote.url;
@@ -424,6 +425,10 @@ pub(super) fn fetch<H: HashKind>(
         }
         return Ok(ExitStatus::Failure);
     };
-    pending.publish(ctx, out)?;
+    if pending.replay.is_some() {
+        *deferred = Some(pending);
+    } else {
+        pending.publish(ctx, out)?;
+    }
     Ok(ExitStatus::Success)
 }

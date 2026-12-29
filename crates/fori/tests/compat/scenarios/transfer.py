@@ -1934,6 +1934,23 @@ def pull_pending_after_fetch(r):
     assert not (r.root/'.git/ORIG_HEAD').exists()
 
 
+def pull_apply_replay(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'peer', '../source')
+    for name in ('one', 'two'):
+        r.write(name, name.encode()+b'\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    r.write('../source/new', b'incoming\n')
+    r.setup('-C', '../source', 'add', 'new')
+    r.setup('-C', '../source', 'commit', '-qm', 'incoming')
+    yield step('-c', 'rebase.backend=apply', 'pull', '--rebase', 'peer', 'main')
+    assert r.setup('rev-parse', 'HEAD~2') == r.setup('rev-parse', 'peer/main')
+    assert r.setup('log', '-2', '--format=%s') == b'two\none\n'
+    r.setup('fsck', '--full', '--strict')
+
+
 def pull_apply_forward(r):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
@@ -2794,6 +2811,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.send-options': send_options,
          'transfer.usage': transfer_usage,
          'pull.apply-forward': pull_apply_forward,
+         'pull.apply-replay': pull_apply_replay,
          'fetch.staged-branch': staged_branch,
          'fetch.legacy-depth': legacy_depth,
          'fetch.unadvertised': unadvertised,

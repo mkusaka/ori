@@ -16,13 +16,9 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    pull(ctx, args, b"")
-}
-
-pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, action),
-        Format::Sha256 => execute::<Sha256>(ctx, args, action),
+        Format::Sha1 => execute::<Sha1>(ctx, args, b"", None),
+        Format::Sha256 => execute::<Sha256>(ctx, args, b"", None),
     }
 }
 
@@ -768,7 +764,12 @@ fn reflog_action() -> std::borrow::Cow<'static, [u8]> {
     std::env::var_os("GIT_REFLOG_ACTION").map_or(Cow::Borrowed(b"rebase"), |s| Cow::Owned(s.into_encoded_bytes()))
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
+pub(crate) fn execute<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    action: &[u8],
+    deferred: Option<crate::fetch::submodules::Pending<H>>,
+) -> Result<ExitStatus> {
     edit::warn_auto_comment(ctx);
     if let [arg] = args
         && matches!(
@@ -786,7 +787,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         });
         return control::run::<H>(ctx, arg.as_bytes());
     }
-    let Some(mut request) = parse(ctx, args, true, false)? else { return Ok(ExitStatus::Usage) };
+    let Some(mut request) = parse(ctx, args, true, deferred.is_some())? else { return Ok(ExitStatus::Usage) };
     fori_core::trace::mode(if request.interactive {
         "interactive"
     } else if !request.exec.is_empty() {
@@ -802,7 +803,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     request.action = if action.is_empty() { &env } else { action };
     check_operation(ctx, !action.is_empty())?;
     let refs = refs::store::<H>(ctx)?;
-    let objects = ctx.objects::<H>()?;
+    let objects = match &deferred {
+        Some(plan) => plan.store(ctx)?,
+        None => ctx.objects::<H>()?,
+    };
     let resolved = refs.resolve(RefName::new(b"HEAD")?)?;
     let current = resolved.id.ok_or_else(|| Error::invalid("cannot rebase unborn HEAD"))?;
     let local;
@@ -841,7 +845,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             request.onto = &tracked;
         }
     }
-    let upstream = (!request.root).then(|| ranges::commit(ctx, &objects, request.upstream)).transpose()?;
+    // Pull passes full IDs; the staged tip isn't visible to repository revision lookup yet.
+    let resolve = |arg: &[u8]| {
+        if deferred.is_some() {
+            Id::<H>::from_hex(arg).ok_or_else(|| Error::invalid("invalid staged rebase target"))
+        } else {
+            ranges::commit(ctx, &objects, arg)
+        }
+    };
+    let upstream = (!request.root).then(|| resolve(request.upstream)).transpose()?;
     let mut graph = ranges::history(ctx, &objects)?;
     let mut synthetic = None;
     let mut onto = if request.root && request.onto.is_empty() {
@@ -858,7 +870,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         let [base] = bases.as_slice() else { return Err(Error::invalid("need exactly one merge base")) };
         *base
     } else {
-        ranges::commit(ctx, &objects, request.onto).map_err(|e| {
+        resolve(request.onto).map_err(|e| {
             if matches!(e.reason(), fori_core::Reason::Invalid(_)) {
                 Error::invalid(format!("Does not point to a valid commit '{}'", String::from_utf8_lossy(request.onto)))
             } else {
@@ -1018,6 +1030,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         } else {
             None
         };
+        if let Some(fetch) = deferred {
+            fetch.publish_pull(ctx)?;
+        }
         let saved = capture(ctx, &machine, request.autostash)?;
         if let Some(id) = saved {
             state::RebaseDir::create(ctx)?;
@@ -1122,6 +1137,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     {
         return Err(Error::unsupported("observed non-linear rebase pick"));
     }
+    if deferred.is_some() && chain.picks.len() != ids.len() {
+        return Err(Error::unsupported("apply pull with an unvalidated conflict tail"));
+    }
     let mails = if request.apply && !ids.is_empty() {
         Some(apply::Series::prepare(ctx, &machine, &chain, &ids, request.quiet)?)
     } else {
@@ -1165,9 +1183,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             Err(e) => return Err(Error::io("stat", path, e)),
         }
     }
+    let _apply_lock = mails.as_ref().map(|_| state::Apply::lock(ctx)).transpose()?;
+    // Keep the validated chain and mails, but install their objects in the real repository.
+    let installed;
+    let mut machine = machine;
+    if let Some(fetch) = deferred {
+        fetch.publish_pull(ctx)?;
+        installed = ctx.objects::<H>()?;
+        machine.objects = &installed;
+    }
     // Capture can reject an unsupported index. Do this before creating
     // rebase-merge so that a refusal never leaves a live journal.
-    let _apply_lock = mails.as_ref().map(|_| state::Apply::lock(ctx)).transpose()?;
     let captured = capture(ctx, &machine, request.autostash)?;
     // The pre-rebase hook sees the clean checkout and only the stash receipt.
     if let Some(id) = captured {
@@ -1214,7 +1240,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         }
         if !switch::transition(
             ctx,
-            &objects,
+            machine.objects,
             Some(old),
             tree,
             (switch::Operation::Switch, switch::Ignored::Overwrite),

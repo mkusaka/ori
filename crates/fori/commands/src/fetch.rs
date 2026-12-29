@@ -26,7 +26,7 @@ pub(crate) enum Integration {
     None,
     ProtectGitlinks,
     MergeGitlinks,
-    ApplyForward,
+    Apply,
     Merge,
     Rebase,
 }
@@ -116,14 +116,15 @@ pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) ->
     }
 }
 
-pub(crate) fn run_as(
+pub(crate) fn run_as<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     action: &[u8],
     integrate: Integration,
+    deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
-    fori_core::trace::with_packet_identity("fetch", || execute(ctx, args, action, true, integrate, false))
+    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, integrate, false, deferred))
 }
 
 fn execute(
@@ -133,6 +134,21 @@ fn execute(
     inherited: bool,
     integrate: Integration,
     bundles_checked: bool,
+) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, integrate, bundles_checked, &mut None),
+        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, integrate, bundles_checked, &mut None),
+    }
+}
+
+fn execute_for<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    action: &[u8],
+    inherited: bool,
+    integrate: Integration,
+    bundles_checked: bool,
+    deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     let mut opts = Options { integrate, bundles_checked, ..Default::default() };
     let mut probe = false;
@@ -308,10 +324,7 @@ fn execute(
             .first()
             .copied()
             .ok_or_else(|| Error::invalid("must supply remote when using --negotiate-only"))?;
-        let output = match layout.format {
-            Format::Sha1 => transfer::negotiate::only::<Sha1>(ctx, Some(remote), &tips),
-            Format::Sha256 => transfer::negotiate::only::<Sha256>(ctx, Some(remote), &tips),
-        }?;
+        let output = transfer::negotiate::only::<H>(ctx, Some(remote), &tips)?;
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
@@ -553,18 +566,15 @@ fn execute(
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let Some(peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
-        return match layout.format {
-            Format::Sha1 => failed_transfer::<Sha1>(ctx, &opts, error),
-            Format::Sha256 => failed_transfer::<Sha256>(ctx, &opts, error),
-        };
+        return failed_transfer::<H>(ctx, &opts, error);
     };
     let peer = server.apply(peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
-    let status = match layout.format {
-        Format::Sha1 => fetch::<Sha1>(ctx, request, peer, &mut output),
-        Format::Sha256 => fetch::<Sha256>(ctx, request, peer, &mut output),
-    }?;
+    let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
+    if deferred.is_some() {
+        return Ok(status);
+    }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     // The transfer has dropped its object readers, pack guards and locks.
     // A housekeeping failure must never make the caller retry the fetch.
@@ -744,12 +754,13 @@ fn fetch<H: HashKind>(
     request: Request<'_>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
+    deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     if submodules::needed::<H>(ctx, &request.opts)? {
         if !request.opts.restrict.is_empty() {
             return Err(Error::unsupported("negotiation tips with recursive fetch"));
         }
-        return submodules::fetch::<H>(ctx, request, peer, out);
+        return submodules::fetch::<H>(ctx, request, peer, out, deferred);
     }
     let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;

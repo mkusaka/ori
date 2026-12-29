@@ -369,6 +369,18 @@ def recursive_update(r):
     yield step('-C', '../copy', 'status', '-su')
 
 
+def recursive_autostash(r):
+    r.write('local', b'base\n')
+    r.setup('add', 'local')
+    steps = recursive_fetch(r, True)
+    args, _ = next(steps)
+    r.write('../copy/local', b'edited\n')
+    yield step(*args, '--autostash')
+    assert (r.root/'../copy/local').read_bytes() == b'edited\n'
+    assert (r.root/'../copy/a/file').read_bytes() == b'second\n'
+    yield from steps
+
+
 def recursive_fetch(r, pull=False):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo)
@@ -486,6 +498,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.relative-add': relative_add, 'nested.file-add': file_add,
          'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
          'push.partial-child': lambda r: recursive_push(r, True),
+         'nested.recursive-autostash': recursive_autostash,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),

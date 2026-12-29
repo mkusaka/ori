@@ -45,7 +45,8 @@ impl<H: HashKind> Row<H> {
     }
 }
 
-pub(super) struct Pending<H: HashKind> {
+pub(crate) struct Pending<H: HashKind> {
+    pub(crate) replay: Option<Id<H>>,
     pub(super) opts: Options,
     scratch: Claimed,
     shallow: Option<transfer::shallow::Boundary<H>>,
@@ -132,9 +133,7 @@ pub(super) fn prepare<H: HashKind>(
     let refs = effects::refs::store::<H>(ctx)?;
     let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
     scratch.packs()?;
-    let mut alternates = layout.alternates.clone();
-    alternates.insert(0, layout.objects_dir.clone());
-    let store = ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })?;
+    let store = staged_store::<H>(ctx, &scratch)?;
     let (list, session) = Listing::<H>::read(peer)?;
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
@@ -233,19 +232,25 @@ pub(super) fn prepare<H: HashKind>(
     use crate::fetch::Integration;
     let sparse_rebase =
         opts.integrate == Integration::Rebase && ctx.repo.config.boolean("core.sparsecheckout", false)?;
-    if opts.integrate == Integration::ApplyForward {
-        // A fast-forward bypasses rebase. Never publish a fetch and only then
-        // discover that replay needs an unsupported mail or conflict shape.
+    let mut replay = None;
+    if opts.integrate == Integration::Apply {
         let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
         let before = revision::head::<H>(layout)?.id.ok_or_else(|| Error::invalid("pull HEAD changed"))?;
         let next = candidates.next().ok_or_else(|| Error::unsupported("apply pull without a merge candidate"))?.new;
-        if candidates.next().is_some() || !crate::ranges::history(ctx, &store)?.is_ancestor(before, next)? {
-            return Err(Error::unsupported("apply pull requiring replay"));
+        if candidates.next().is_some() {
+            return Err(Error::unsupported("apply pull with multiple candidates"));
         }
-        let mut buf = Vec::new();
-        let from = revision::tree(&store, before, &mut buf)?;
-        let to = revision::tree(&store, next, &mut buf)?;
-        crate::merge::preflight::incoming(ctx, &store, from, to, None)?;
+        let (next, _) =
+            fori_history::peel(&store, next, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?;
+        let mut graph = crate::ranges::history(ctx, &store)?;
+        if graph.is_ancestor(before, next)? {
+            let mut buf = Vec::new();
+            let from = revision::tree(&store, before, &mut buf)?;
+            let to = revision::tree(&store, next, &mut buf)?;
+            crate::merge::preflight::incoming(ctx, &store, from, to, None)?;
+        } else {
+            replay = Some(next);
+        }
     } else if sparse_rebase || matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
         // Ordinary pull does not update children. Only let a known
         // obstruction through when merge will diagnose it after fetch.
@@ -311,6 +316,7 @@ pub(super) fn prepare<H: HashKind>(
         )?;
     }
     Ok(Some(Pending {
+        replay,
         opts,
         scratch,
         shallow,
@@ -384,7 +390,24 @@ fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::ne
     }
 }
 
+fn staged_store<H: HashKind>(ctx: &Context<'_>, scratch: &Claimed) -> Result<ObjectStore<H>> {
+    let layout = &ctx.repo.layout;
+    let mut alternates = layout.alternates.clone();
+    alternates.insert(0, layout.objects_dir.clone());
+    ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })
+}
+
 impl<H: HashKind> Pending<H> {
+    pub(crate) fn store(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
+        staged_store(ctx, &self.scratch)
+    }
+
+    pub(crate) fn publish_pull(self, ctx: &mut Context<'_>) -> Result<()> {
+        let mut out = Vec::new();
+        self.publish(ctx, &mut out)?;
+        ctx.out.write_all(&out).map_err(crate::output_error)
+    }
+
     pub(super) fn publish(self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<()> {
         let refs = effects::refs::store::<H>(ctx)?;
         let store = ctx.objects::<H>()?;
