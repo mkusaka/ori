@@ -13,6 +13,13 @@ pub(crate) struct Objects<H: HashKind> {
     pub bases: Vec<Id<H>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Walk {
+    Plain,
+    ByPath,
+    Bitmap { use_midx: bool },
+}
+
 pub(crate) fn objects<H: HashKind>(
     store: &ObjectStore<H>,
     shallow: &[Id<H>],
@@ -20,8 +27,9 @@ pub(crate) fn objects<H: HashKind>(
     bases: &[Id<H>],
     remote_shallow: &[Id<H>],
     negotiated: bool,
-    by_path: bool,
+    walk: Walk,
 ) -> Result<Objects<H>> {
+    let by_path = matches!(walk, Walk::ByPath);
     if tips.is_empty() {
         return Ok(Objects::default());
     }
@@ -62,13 +70,28 @@ pub(crate) fn objects<H: HashKind>(
     };
     let _walk = by_path.then(|| fori_core::trace::region("pack-objects", "path-walk"));
     let mut hints = by_path.then(Hints::by_path);
-    let mut bases = match closure_with_hints(store, exclusions, bases, &mut seen, hints.as_mut()) {
-        Ok(bases) => bases,
-        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-            seen.clear();
-            Vec::new()
+    // A bitmap can replace the peer's full HAVE walk, never a shallow boundary
+    // or a path-hint walk. A missing or unreadable index is only a cache miss.
+    let mut bases = if let Walk::Bitmap { use_midx } = walk
+        && shallow.is_empty()
+        && remote_shallow.is_empty()
+        && let [base] = bases
+        && let Ok(Some(index)) = fori_history::Bitmap::open(store, Some(*base), use_midx, true, false)
+        && index.indexed()
+    {
+        let ids = index.reachable(true)?;
+        seen.extend(ids.iter().copied());
+        fori_core::trace::number("bitmap", "bitmap/hits", 1);
+        ids
+    } else {
+        match closure_with_hints(store, exclusions, bases, &mut seen, hints.as_mut()) {
+            Ok(bases) => bases,
+            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                seen.clear();
+                Vec::new()
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     };
     let ids = closure_with_hints(store, history, tips, &mut seen, hints.as_mut())?;
     let names = if let Some(hints) = hints {

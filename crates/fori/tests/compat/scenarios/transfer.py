@@ -2844,6 +2844,36 @@ def push_negotiate(r, wildcard=False):
     yield step('push', '--porcelain', 'up', ':main')
 
 
+def push_bitmaps(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    seed(r)
+    r.setup('repack', '-adb')
+    r.write('b', b'first\n')  # Reuse a blob from the advertised commit under a different name.
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'reuse')
+    r.setup('branch', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for name, config, hit in [('default', (), True), ('off', ('push.useBitmaps=false',), False),
+                              ('pack-off', ('pack.useBitmaps=false', 'push.useBitmaps=true'), False)]:
+        peer = '../'+name+'/.git'
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, peer)
+        r.setup('push', '-q', peer, 'HEAD~2:refs/heads/main')
+        with TemporaryDirectory() as directory:
+            trace = Path(directory)/'event'
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            yield step(*(arg for key in config for arg in ('-c', key)), 'push', '--porcelain', peer, 'main', 'topic')
+            del r.env['GIT_TRACE2_EVENT']
+            events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+            assert any(e.get('key') == 'bitmap/hits' and int(e['value']) > 0 for e in events) == hit
+            assert any(e.get('key') == 'write_pack_file/wrote' and int(e['value']) == 3 for e in events)
+        assert r.setup('-C', peer, 'rev-parse', 'main', 'topic') == r.setup('rev-parse', 'main', 'topic')
+        r.setup('-C', peer, 'fsck', '--strict')
+    yield step('-c', 'push.useBitmaps=wrong', 'push', peer, 'main:new')
+    assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/new')
+
+
 def push_prune(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
@@ -3252,6 +3282,7 @@ if test -f veto; then exit 1; fi
 cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
+         'push.bitmaps': push_bitmaps,
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
          'push.follow-tags': push_follow,
