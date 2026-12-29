@@ -266,12 +266,7 @@ pub(crate) fn convert_grafts(ctx: &Context<'_>, data: &[u8], publish: impl FnOnc
 }
 
 pub(crate) fn discard(ctx: &Context<'_>, name: &str) -> Result<()> {
-    let path = ctx.repo.layout.git_dir.join(name);
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io("stat", path, e)),
-        Ok(_) => cleanup::remove([path]),
-    }
+    cleanup::remove([ctx.repo.layout.git_dir.join(name)])
 }
 
 pub(crate) fn operation_head<H: HashKind>(
@@ -379,8 +374,6 @@ pub(crate) fn finish_resolution<H: HashKind>(ctx: &Context<'_>, store: &dyn RefS
 
 fn finish_files<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, names: &[&str]) -> Result<()> {
     let paths = names.iter().map(|name| ctx.repo.layout.git_dir.join(name));
-    cleanup::remove(
-        paths.filter(|path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
-    )?;
+    cleanup::remove(paths)?;
     refs::cleanup_auto_merge(ctx, store, &ctx.repo.config.reflog_ident()?)
 }

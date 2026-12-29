@@ -29,6 +29,18 @@ ROLLUP_LOCKS = ('.git/objects/pack/multi-pack-index.lock',
 RETIRED = '.git/.fori-stage-#/retired'
 
 
+def absorption_site(writer, op, path):
+    return writer in ('module-absorb', 'module-rm-embedded') and (op, path) in (
+        ('write', 'sub/.git/config.lock'), ('close', 'sub/.git/config.lock'),
+        ('write', 'sub/tmp'), ('close', 'sub/tmp'), ('unlink', 'sub/tmp'),
+        ('rename', '.git/modules/sub'), ('link', 'sub/.git'), ('rename', '.git/modules/sub/config'))
+
+
+def rerere_record_site(writer, op, path):
+    return writer == 'rerere-record' and (op, path) in (
+        ('write', '.git/MERGE_RR.lock'), ('close', '.git/MERGE_RR.lock'), ('rename', '.git/MERGE_RR'))
+
+
 def reset_table_site(opts, writer, path):
     return (writer in ('reset-keep', 'reset-merge') and path.startswith('.git/reftable/')
             and opts.fori != opts.upstream)
@@ -94,7 +106,7 @@ FULL_DISK = {'clone-local': '../copy/two', 'fetch': '.git/FETCH_HEAD',
              'gc-full': '.git/objects/pack/tmp', 'linked-add': '../.fori-stage-#/.fori-stage-#/two',
              'checkout-merge': 'two', 'merge-autostash': 'two', 'stash-untracked': 'two',
              'pop-untracked': 'extra', 'reset-keep': 'three', 'reset-merge': 'three',
-             'smudge': 'three', 'module-absorb': '.git/modules/sub/config.lock',
+             'smudge': 'three', 'module-absorb': 'sub/.git/config.lock',
              'sparse-dirty': '.git/index.lock', 'push-quiet': 'two', 'pop-quiet': 'extra',
              'pull-auto': 'two', 'rebase-auto': 'two', 'fetch-shallow': '.git/shallow.lock',
              'merge-content': 'two', 'repack-rollup': '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain.lock'}
@@ -644,6 +656,10 @@ def effects(opts, trial):
                 }.get(writer)
                 if required and not any((op, path) == required for op, _, path in candidate):
                     raise RuntimeError(('missing mandatory publication site', required))
+                if writer == 'rerere-record' and opts.fori != opts.upstream:
+                    operations = {op for op, _, path in candidate if rerere_record_site(writer, op, path)}
+                    if operations != {'write', 'close', 'rename'}:
+                        raise RuntimeError(('missing rerere record publication site', operations))
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
                 if writer in ('merge-pending', 'merge-driver') and opts.fori != opts.upstream:
@@ -687,9 +703,13 @@ def effects(opts, trial):
                         tool_output = path == tool_path and op in ('write', 'close')
                         checkout_table = (writer in writers.CHECKOUT_HEAD and path.startswith('.git/reftable/')
                                           and opts.fori != opts.upstream)
-                        compare_image = op == 'write' or retirement or reset_table or checkout_table or tool_output
+                        record = rerere_record_site(writer, op, path)
+                        absorb = opts.fori != opts.upstream and absorption_site(writer, op, path)
+                        compare_image = op == 'write' or retirement or reset_table or checkout_table or tool_output or record or absorb
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None)
+                        if record and (not code or retry_error):
+                            raise RuntimeError(('ignored rerere record error or failed retry', code, retry_error))
                         if tool_output and (not code or retry_error):
                             raise RuntimeError(('ignored child failure or failed tool retry', code, retry_error))
                         if checkout_table and op in ('write', 'close', 'link', 'rename') and not code:

@@ -268,6 +268,14 @@ pub struct TempFile {
 
 impl TempFile {
     pub fn new(dir: &Path, mode: impl Into<FileMode>) -> Result<Self> {
+        Self::with_suffix(dir, mode, "")
+    }
+
+    /// Reserve a unique name with a file type recognizable by an external editor.
+    pub fn with_suffix(dir: &Path, mode: impl Into<FileMode>, suffix: &str) -> Result<Self> {
+        if suffix.contains('/') {
+            return Err(Error::invalid("temporary file suffix contains a path separator"));
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mode = mode.into();
         let absolute;
@@ -278,7 +286,8 @@ impl TempFile {
             &absolute
         };
         for _ in 0..128 {
-            let path = dir.join(format!("tmp_fori_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path =
+                dir.join(format!("tmp_fori_{}_{}{suffix}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             match Self::create(path, mode) {
                 Err(e) if matches!(e.reason(), Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {
                     continue;
@@ -485,6 +494,31 @@ impl ClosedLock {
         Ok(())
     }
 
+    /// Move the directory without releasing its reservation or leaving signal cleanup at the old path.
+    pub fn move_parent(&mut self, destination: &Path) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let parent = self.target.parent().ok_or_else(|| Error::invalid("missing lock parent"))?;
+        let destination = std::path::absolute(destination).map_err(|e| Error::io("resolve", destination, e))?;
+        let target = destination.join(self.target.file_name().ok_or_else(|| Error::invalid("missing target"))?);
+        let lock = destination.join(self.path().file_name().ok_or_else(|| Error::invalid("missing lock"))?);
+        check_interrupt();
+        let mut files = live();
+        let file = files.get_mut(&self.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        if file.moved() {
+            return Err(Error::invalid("lock directory moved"));
+        }
+        if file.editable {
+            return Err(Error::invalid("cannot relocate editable lock"));
+        }
+        file.check_identity().map_err(|e| Error::io("verify lock", self.path(), e))?;
+        renameat_with(CWD, parent, CWD, &destination, RenameFlags::NOREPLACE)
+            .map_err(|e| Error::io("relocate", parent, e.into()))?;
+        file.path = lock.into();
+        self.guard.0 = Arc::clone(&file.path);
+        self.target = target;
+        Ok(())
+    }
+
     /// The containing registration was removed with its lock. The same path
     /// may already belong to a different registration.
     pub fn parent_removed(self) {
@@ -502,6 +536,11 @@ impl ClosedLock {
 
     /// On rename failure the lock must still exclude writers during rollback.
     pub fn commit_or_rollback(self, rollback: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.commit_or_restore(|_| rollback())
+    }
+
+    /// A failed publication may need to move the locked parent back as well.
+    pub fn commit_or_restore(mut self, rollback: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.guard.publish(&self.target, false).inspect_err(|_| {
             // Release the registry before rollback takes other locks.
             let owned = live().get(&self.guard.1).is_some_and(|f| !f.moved() && f.check_identity().is_ok());
@@ -509,7 +548,7 @@ impl ClosedLock {
                 eprintln!("warning: cannot verify lock '{}'; skipping rollback", self.path().display());
                 return;
             }
-            if let Err(error) = rollback() {
+            if let Err(error) = rollback(&mut self) {
                 eprintln!("warning: rollback failed: {error}");
             }
         })

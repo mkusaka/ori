@@ -1,6 +1,6 @@
 //! Journal retirement must never recurse through another writer's locks.
 use fori_core::{Error, Lock, Reason, Result};
-use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat, unlinkat};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -32,20 +32,47 @@ pub(crate) fn check_journal(dir: &Path, skip_todo: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Acquire the whole set before the first unlink, even if a target is
-/// missing but a writer is preparing to install it.
+// Editors can save in place. Retain full-width identity and length in addition to index stat fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp(i128, u64, i64, fori_work::FileStat);
+
+impl Stamp {
+    fn of(stat: Stat) -> Self {
+        Self(i128::from(stat.st_dev), stat.st_ino, stat.st_size, stat.into())
+    }
+
+    fn check(self, dir: impl std::os::fd::AsFd, path: &Path) -> std::io::Result<()> {
+        if Self::of(statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)?) != self {
+            return Err(std::io::Error::other("journal entry changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Lock the complete set before the first unlink. Never delete a newly arrived marker.
 pub(super) fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
     let mut held = Vec::new();
     for file in files {
-        let lock = Lock::take(&file, 0o666)?.close()?;
-        held.push((file, lock));
-    }
-    for (file, _) in &held {
-        if let Err(e) = fs::remove_file(file)
-            && e.kind() != ErrorKind::NotFound
-        {
-            return Err(Error::io("remove", file, e));
+        let stat = match statat(CWD, &file, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(Error::io("inspect", file, e.into())),
+            Ok(stat) => stat,
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(Error::invalid("unexpected operation marker"));
         }
+        let lock = Lock::take(&file, 0o666)?;
+        let guard = Stamp::of(fstat(lock.file()).map_err(|e| Error::io("inspect", lock.path(), e.into()))?);
+        held.push((file, Stamp::of(stat), lock.close()?, guard));
+    }
+    let check = |(file, original, lock, guard): &(PathBuf, Stamp, fori_core::ClosedLock, Stamp)| {
+        guard.check(CWD, lock.path()).map_err(|e| Error::io("verify lock", lock.path(), e))?;
+        original.check(CWD, file).map_err(|e| Error::io("verify marker", file, e))
+    };
+    held.iter().try_for_each(check)?;
+    for entry in &held {
+        check(entry)?;
+        fs::remove_file(&entry.0).map_err(|e| Error::io("remove", &entry.0, e))?;
     }
     Ok(())
 }
@@ -53,14 +80,12 @@ pub(super) fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
 // A path-based lock guard would unlink a new session's lock after rename.
 struct Locks<'a> {
     dir: &'a File,
-    names: Vec<(OsString, u64)>,
+    names: Vec<(OsString, Stamp)>,
 }
 impl Locks<'_> {
     fn release_one(&mut self) -> std::io::Result<()> {
-        let Some((name, ino)) = self.names.pop() else { return Ok(()) };
-        if rustix::fs::statat(self.dir, &name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino != ino {
-            return Err(ErrorKind::InvalidData.into());
-        }
+        let Some((name, stamp)) = self.names.pop() else { return Ok(()) };
+        stamp.check(self.dir, Path::new(&name))?;
         unlinkat(self.dir, &name, AtFlags::empty())?;
         Ok(())
     }
@@ -68,7 +93,9 @@ impl Locks<'_> {
 impl Drop for Locks<'_> {
     fn drop(&mut self) {
         while !self.names.is_empty() {
-            let _ = self.release_one();
+            if let Err(error) = self.release_one() {
+                eprintln!("warning: cannot release journal lock: {error}");
+            }
         }
     }
 }
@@ -104,11 +131,13 @@ fn retire_to(
         if name.as_encoded_bytes().ends_with(b".lock") {
             return Err(Reason::Locked(entry.path()).into());
         }
-        let meta = entry.metadata().map_err(io)?;
-        if !meta.is_file() || allowed.is_some_and(|names| !names.iter().any(|s| name == *s)) {
+        let stat = statat(&pin, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| io(e.into()))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || allowed.is_some_and(|names| !names.iter().any(|s| name == *s))
+        {
             return Err(Error::invalid("unexpected journal entry"));
         }
-        files.push((name, meta.ino()));
+        files.push((name, Stamp::of(stat)));
     }
     let mut locks = Locks { dir: &pin, names: Vec::new() };
     for (name, _) in &files {
@@ -119,7 +148,19 @@ fn retire_to(
             .map_err(|e| Error::io("lock", dir.join(&lock), e.into()))?;
         let file = File::from(fd);
         let path = dir.join(&lock);
-        locks.names.push((lock, file.metadata().map_err(io)?.ino()));
+        let stat = match fstat(&file) {
+            Ok(stat) => stat,
+            Err(error) => {
+                // Identify the new lock for cleanup only; never proceed after a failed stat.
+                if let Ok(stat) = fstat(&file) {
+                    locks.names.push((lock, Stamp::of(stat)));
+                } else {
+                    eprintln!("warning: cannot verify new journal lock '{}'; leaving it in place", path.display());
+                }
+                return Err(Error::io("inspect lock", path, error.into()));
+            }
+        };
+        locks.names.push((lock, Stamp::of(stat)));
         close(file).map_err(|e| Error::io("close journal lock", path, e))?;
     }
     let same = |path: &Path| -> Result<()> {
@@ -130,39 +171,115 @@ fn retire_to(
         Ok(())
     };
     same(dir)?;
-    let mut expected: std::collections::BTreeSet<_> = files.iter().chain(&locks.names).collect();
+    let mut expected: std::collections::BTreeMap<_, _> =
+        files.iter().chain(&locks.names).map(|(n, s)| (n, s)).collect();
     for entry in fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
-        let key = (entry.file_name(), entry.metadata().map_err(io)?.ino());
-        if !expected.remove(&key) {
+        let name = entry.file_name();
+        let stat = statat(&pin, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| io(e.into()))?;
+        if expected.remove(&name) != Some(&Stamp::of(stat)) {
             return Err(Error::invalid("journal changed while locking"));
         }
     }
     if !expected.is_empty() {
         return Err(Error::invalid("journal entry disappeared"));
     }
+    same(dir)?;
     let parent = private;
     let retired = crate::effects::claim::retire(dir, parent).map_err(|e| Error::io("retire journal", dir, e.into()))?;
     let private = retired.as_path();
-    same(private)?;
-    for (name, ino) in files {
-        let path = private.join(&name);
-        before_remove(&path)?;
-        if rustix::fs::statat(&pin, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| io(e.into()))?.st_ino != ino {
-            return Err(Error::invalid("retired journal entry changed"));
+    let mut cleanup = || -> Result<()> {
+        same(private)?;
+        for ((name, stamp), (lock, guard)) in files.iter().zip(&locks.names) {
+            let path = private.join(name);
+            before_remove(&path)?;
+            same(private)?;
+            guard.check(&pin, Path::new(lock)).map_err(|e| Error::io("verify lock", private.join(lock), e))?;
+            stamp.check(&pin, Path::new(name)).map_err(|e| Error::io("verify marker", &path, e))?;
+            unlinkat(&pin, name, AtFlags::empty()).map_err(|e| Error::io("remove", path, e.into()))?;
         }
-        unlinkat(&pin, &name, AtFlags::empty()).map_err(|e| Error::io("remove", path, e.into()))?;
-    }
-    while let Some((name, _)) = locks.names.last() {
-        before_remove(&private.join(name))?;
-        locks.release_one().map_err(|e| Error::io("unlock", private, e))?;
-    }
-    before_remove(private)?;
-    same(private)?;
-    fs::remove_dir(private).map_err(|e| Error::io("remove", private, e))?;
+        while let Some((name, _)) = locks.names.last() {
+            before_remove(&private.join(name))?;
+            same(private)?;
+            locks.release_one().map_err(|e| Error::io("unlock", private, e))?;
+        }
+        before_remove(private)?;
+        same(private)?;
+        fs::remove_dir(private).map_err(|e| Error::io("remove", private, e))
+    };
+    cleanup().inspect_err(|_| {
+        if same(private).is_ok() {
+            eprintln!("warning: journal cleanup incomplete; inspect '{}'", private.display());
+        }
+    })?;
     if private != parent {
         fs::remove_dir(parent).map_err(|e| Error::io("remove", parent, e))?;
     }
+    Ok(())
+}
+
+#[test]
+fn preserve_replaced_markers() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-peer-markers-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let head = root.join("MERGE_HEAD");
+    let msg = root.join("MERGE_MSG");
+    let lock = root.join("MERGE_MSG.lock");
+    let peer = root.join("peer");
+    fs::write(&head, b"original")?;
+    fs::write(&msg, b"message")?;
+    for target in [&msg, &lock] {
+        fs::write(&peer, b"updated")?;
+        let files = [head.clone(), msg.clone()].into_iter().chain(std::iter::once_with(|| {
+            assert!(lock.exists());
+            fs::rename(&peer, target).unwrap();
+            root.join("MERGE_MODE")
+        }));
+        assert!(remove(files).is_err());
+        assert_eq!(fs::read(target)?, b"updated");
+        assert_eq!(fs::read(&head)?, b"original");
+        assert_eq!(fs::read(&msg)?, b"updated");
+    }
+    fs::remove_file(lock)?;
+    remove([head, msg])?;
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+fn preserve_edited_journal() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-edited-journal-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let dir = root.join("sequencer");
+    let private = root.join("private");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("todo"), b"pick")?;
+    let result = retire_to(
+        &dir,
+        None,
+        &private,
+        |file| {
+            fori_core::close(file)?;
+            fs::write(dir.join("todo"), b"peer edit")
+        },
+        |_| Ok(()),
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(dir.join("todo"))?, b"peer edit");
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    let mut changed = None;
+    let result = retire_to(&dir, None, &private, fori_core::close, |path| {
+        if path.ends_with("todo") {
+            fs::write(path, b"later edit").map_err(|e| Error::io("edit", path, e))?;
+            changed = Some(path.to_owned());
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    let file = changed.unwrap();
+    assert_eq!(fs::read(&file)?, b"later edit");
+    assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 

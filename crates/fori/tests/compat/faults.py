@@ -540,11 +540,41 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 stash_log = (r.dot/'logs/refs/stash').read_bytes()
             if writer == 'refs-migrate':
                 before = migration_state(r)
+            native_site = not oracle and opts.fori != opts.upstream and io_site
+            absorb = native_site and io_errors.absorption_site(writer, io_site[0], io_site[2])
+            if absorb:
+                admin = r.root/'sub/.git'
+                config = admin/'config'
+                embedded = admin.lstat(), config.lstat(), config.read_bytes()
+            cleanup = (native_site and writer in ('module-rm-populated', 'module-rm-embedded')
+                       and io_site[0] == 'rmdir' and io_site[2] == '.git/objects/tmp_objdir')
+            if cleanup and any((r.dot/'objects').glob('tmp_objdir-*')):
+                raise RuntimeError('unexpected pre-existing object transaction')
             if volume is not None:
                 from full_volume import run_full
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+            if absorb:
+                if (not p.returncode or not os.path.samestat(embedded[0], admin.lstat())
+                        or not os.path.samestat(embedded[1], config.lstat()) or config.read_bytes() != embedded[2]
+                        or config.lstat().st_mode != embedded[1].st_mode or os.path.lexists(r.dot/'modules/sub')
+                        or r.git('-C sub rev-parse HEAD') != r.private_tip):
+                    raise RuntimeError('failed absorption changed embedded repository')
+                r.git('-C sub fsck --full --strict')
+            if cleanup and not p.returncode:
+                import stat
+                leftover, = (r.dot/'objects').glob('tmp_objdir-fori-*')
+                meta = leftover.lstat()
+                if (not stat.S_ISDIR(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o700
+                        or meta.st_uid != os.geteuid() or any(leftover.iterdir())):
+                    raise RuntimeError('unverified object transaction residue')
+                writers.check_child(r)
+                writers.check_publication(r, writer)
+                warnings = [line for line in p.stderr.splitlines() if os.fsencode(leftover.name) in line]
+                print('retained empty object transaction', meta.st_dev, meta.st_ino, r.private_tip, warnings, flush=True)
+                if len(warnings) != 1 or not warnings[0].startswith(b'warning: unable to remove '):
+                    raise RuntimeError('unreported object transaction residue')
             if (not oracle and opts.fori != opts.upstream and writer in ('merge-pending', 'merge-driver')
                     and io_site and io_site[0] in ('write', 'close')
                     and io_site[2] in {f'.git/{name}.lock' for name in writers.MERGE_STATE}):
@@ -562,6 +592,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if r.git('for-each-ref refs/remotes/origin/HEAD'):
                     raise RuntimeError('expected only the optional remote HEAD to be absent')
             if oracle and not interrupted_io:
+                if p.returncode and writer in ('module-rm-embedded', 'module-rm-populated'):
+                    print('failed unforced rm', writer, 'private tip', r.private_tip, 'events', len(events), flush=True)
+                    for query in ('rev-parse HEAD:sub :sub', '-C sub rev-parse HEAD', '-C sub status --porcelain=v2',
+                                  'diff --raw --ignore-submodules=none -- sub'):
+                        diagnostic = r.run(query)
+                        print(query, diagnostic.returncode, diagnostic.stdout[:320], diagnostic.stderr[:160], flush=True)
                 if p.returncode:
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
                 if writer in ('module-deinit', 'module-absorb', 'quiltimport') and not events:
@@ -675,6 +711,18 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if reset_table or (io_site and io_site[0] in ('write', 'close')
                                        and io_site[2] == '.git/reftable/tables.list.lock'):
                         check_tables = True
+                if (not oracle and writer in writers.STASH_PUSH and io_site and io_site[2] == '.git/index.lock'
+                        and opts.kind.endswith('-reftable')):
+                    check_tables = True
+                    if phase == 'before' and baseline and hasattr(r, 'saved_entry') and opts.fori != opts.upstream:
+                        saved = baseline['references'][b'refs/stash'][1]
+                        if (r.saved_entry != saved or getattr(r, 'first_stash', None) != saved
+                                or r.git('reflog show --format=%H stash').splitlines() != [saved]
+                                or r.oid('stash^1') != tip or r.oid('stash^2^{tree}') != r.oid('HEAD^{tree}')
+                                or r.git('diff --cached --name-status HEAD')):
+                            raise RuntimeError('unexpected saved input or index before stash retry')
+                if not oracle and writer in ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
+                    check_tables = True
                 if check_tables:
                     writers.check_listed_tables(r)
                     if writer == 'module-fetch':
@@ -724,6 +772,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     applied = (not oracle and writer == 'stash-pop' and io_site
                                and io_site[0] == 'close' and io_site[2] == '.git/reftable/tables.list.lock'
                                and (r.root/'two').read_bytes() == b'saved\n' and r.oid(':two') == r.oid('HEAD:two'))
+                    if (not oracle and io_site and io_errors.rerere_record_site(writer, io_site[0], io_site[2])):
+                        baseline = writers.rerere_retry(r, p, baseline, opts.kind.split('-')[0])
                     if detached or applied:
                         copy = shutil.copytree(r.root, base/'restart', symlinks=True)
                         peer = r.run(cmd, data, cwd=copy)
@@ -759,6 +809,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if writer in ('remote-http', 'remote-https') and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
                         raise RuntimeError('retry did not publish download')
                 if baseline is not None and not retry_error:
+                    if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
+                        writers.check_listed_tables(r)
                     image = writers.retry_state(r, opts.kind.split('-')[0])
                     if not interrupted_io:
                         baseline.update(image)

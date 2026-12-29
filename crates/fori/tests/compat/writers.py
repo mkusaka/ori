@@ -280,21 +280,50 @@ def check_acknowledged(r, receipts, writer):
         r.saved_tip = saved
 
 
-def retry_state(r, algorithm):
+def retry_state(r, algorithm, base=None):
     from state import snapshot
     import re
     import overlap
-    image = snapshot(overlap.GIT, r.base, r.env, algorithm)
+    base = base or r.base
+    image = snapshot(overlap.GIT, base, r.env, algorithm)
     for name in ('io.log', 'injected'):
         image.pop(name, None)
     for name, entry in list(image.items()):
         if isinstance(entry, tuple) and isinstance(entry[1], bytes):
-            image[name] = entry[0], entry[1].replace(os.fsencode(r.base), b'<ROOT>')
+            image[name] = entry[0], entry[1].replace(os.fsencode(base), b'<ROOT>')
         if re.fullmatch(r'repo/\.merge_file_[a-z0-9]{6}', name):
             image.setdefault('inspection files', []).append(image.pop(name))
     if 'inspection files' in image:
         image['inspection files'].sort()
     return image
+
+
+def rerere_retry(r, result, baseline, algorithm):
+    import shutil
+    import tempfile
+    from pathlib import Path
+    # rerere.c:assign_variant chooses the first unused slot. An installed
+    # preimage without a published MERGE_RR is occupied, not disposable.
+    record = 'repo/.git/MERGE_RR'
+    before = baseline.copy()
+    mode, row = before.pop(record)
+    key, name = row.split(b'\t')
+    image = 'repo/.git/rr-cache/' + key.decode() + '/preimage'
+    if (result.returncode != 128 or name != b'one\0' or image + '.1' in before
+            or before[image][1] != b'<<<<<<<\nmain\n=======\nside\n>>>>>>>\n'
+            or retry_state(r, algorithm) != before):
+        raise RuntimeError('failed rerere publication changed more than the record')
+    change = {record: (mode, key + b'.1\tone\0'), image + '.1': before[image]}
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        peer = shutil.copytree(r.root, base/'repo', symlinks=True)
+        # Copied worktree stat data can differ. Require exactly the same two changes there too.
+        initial = retry_state(r, algorithm, base)
+        r.git('rerere', cwd=peer)
+        if retry_state(r, algorithm, base) != initial | change:
+            raise RuntimeError('Git did not record the expected second preimage')
+        r.git('fsck --full --strict', cwd=peer)
+    return before | change
 
 
 def check_merge_backup(r, retry):
