@@ -98,18 +98,22 @@ pub(super) fn decode<H: HashKind>(
     id: &Id<H>,
     output: Option<&mut impl Write>,
 ) -> Result<(ObjectKind, u64)> {
-    decode_with(input, path, id, output, |_, _, _| Ok(()))
+    decode_with(input, &mut None, path, id, output, |_, _, _| Ok(()))
 }
 
 pub(super) fn decode_with<H: HashKind, W: Write>(
     input: impl BufRead,
+    state: &mut Option<Inflate>,
     path: &Path,
     id: &Id<H>,
     output: Option<&mut W>,
     prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
 ) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
-    let mut decoder = Decoder::new(input);
+    let mut decoder = match state.take() {
+        Some(z) => Decoder::reuse(input, z),
+        None => Decoder::new(input),
+    };
     // Also used under ref validation and checkout on a limited stack.
     let mut buf = [0; 8192];
     let mut used = 0;
@@ -126,6 +130,7 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     };
     let (kind, size) = parse(buf.get(..end).ok_or_else(invalid)?)?;
     let Some(output) = output else {
+        *state = Some(decoder.state());
         return Ok((kind, size));
     };
     prefix(output, kind, size)?;
@@ -145,12 +150,34 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     if remaining != 0 {
         return Err(invalid());
     }
-    if !decoder.into_inner().fill_buf().map_err(io)?.is_empty() {
+    if !decoder.input.fill_buf().map_err(io)?.is_empty() {
         return Err(Error::corrupt("garbage at end of loose object"));
     }
     let actual = hash.finish()?;
     if actual != *id {
         return Err(Error::corrupt(format!("{actual}: hash-path mismatch")));
     }
+    *state = Some(decoder.state());
     Ok((kind, size))
+}
+
+#[test]
+fn reset_inflater_after_partial_header_and_full_read() -> Result<()> {
+    let mut state = None;
+    for data in [&[1; 128][..], b"next"] {
+        let id = fori_core::hash_object::<fori_core::Sha1>(ObjectKind::Blob, data)?;
+        let mut z = zlib_rs::Deflate::new(1, true, 15);
+        let mut encoded = Vec::new();
+        super::write::compress(&mut z, format!("blob {}\0", data.len()).as_bytes(), &mut encoded)?;
+        super::write::compress(&mut z, data, &mut encoded)?;
+        super::write::compress(&mut z, &[], &mut encoded)?;
+        let mut out = Vec::new();
+        for dest in [None, Some(&mut out)] {
+            let header = decode_with(encoded.as_slice(), &mut state, Path::new("blob"), &id, dest, |_, _, _| Ok(()))?;
+            assert_eq!(header, (ObjectKind::Blob, data.len() as u64));
+            assert!(state.is_some());
+        }
+        assert_eq!(out, data);
+    }
+    Ok(())
 }

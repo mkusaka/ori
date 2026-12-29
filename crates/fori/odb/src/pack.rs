@@ -297,6 +297,10 @@ fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
 }
 
 impl<H: HashKind> Reader<'_, H> {
+    pub(super) fn inflate_state(&mut self) -> &mut Option<zlib_rs::Inflate> {
+        &mut self.scratch.state
+    }
+
     /// A received link needs a stored copy, not just a readable staging file.
     pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         let info = self.header(id)?;

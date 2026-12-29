@@ -129,7 +129,20 @@ fn alternatives(root: &Path, dirs: &mut Vec<PathBuf>, parent: &Path, depth: usiz
 fn loose_path<H: HashKind>(root: &Path, id: &Id<H>) -> PathBuf {
     let hex = id.hex();
     let (dir, name) = hex.as_str().split_at(2);
-    root.join(dir).join(name)
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 2 + hex.as_bytes().len());
+    path.push(root);
+    path.push(dir);
+    path.push(name);
+    path
+}
+
+#[test]
+fn loose_fanout_preserves_root_and_full_digest() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = Path::new(std::ffi::OsStr::from_bytes(b"objects-\xff"));
+    let id = Id::<fori_core::Sha256>::null();
+    let expected = root.join("00").join("0".repeat(62));
+    assert_eq!(loose_path(root, &id), expected);
 }
 
 impl<H: HashKind> ObjectStore<H> {
@@ -198,6 +211,7 @@ impl<H: HashKind> Reader<'_, H> {
                 };
                 let result = loose::decode_with(
                     io::BufReader::new(file),
+                    self.inflate_state(),
                     &path,
                     id,
                     output.as_deref_mut(),
