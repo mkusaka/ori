@@ -2,6 +2,78 @@
 //! Keep groups separate until resets such as --no-to have been applied.
 use fori_core::{Error, Result};
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Thread {
+    #[default]
+    Off,
+    Shallow,
+    Deep,
+}
+
+impl Thread {
+    pub(super) fn parse(value: Option<&[u8]>) -> Result<Self> {
+        match value {
+            Some(b"deep") => Ok(Self::Deep),
+            Some(b"shallow") => Ok(Self::Shallow),
+            _ if fori_repo::config_boolean(value)? => Ok(Self::Shallow),
+            _ => Ok(Self::Off),
+        }
+    }
+}
+
+pub(super) fn reply_id(value: &[u8]) -> Result<&[u8]> {
+    let value = value.trim_ascii();
+    let id = value.strip_prefix(b"<").and_then(|v| v.strip_suffix(b">")).unwrap_or(value);
+    if id.is_empty() || id.iter().any(|c| !c.is_ascii_graphic() || matches!(c, b'<' | b'>')) {
+        return Err(Error::invalid("invalid in-reply-to message id"));
+    }
+    Ok(id)
+}
+
+pub(super) fn thread(header: &mut Vec<u8>, id: Option<Vec<u8>>, refs: &mut Vec<Vec<u8>>, remember: bool) -> Result<()> {
+    let mut fields = Vec::new();
+    if let Some(id) = &id {
+        fields.extend_from_slice(b"Message-ID: <");
+        fields.extend_from_slice(id);
+        fields.extend_from_slice(b">\n");
+    }
+    if let Some(parent) = refs.last() {
+        fields.extend_from_slice(b"In-Reply-To: <");
+        fields.extend_from_slice(parent);
+        fields.extend_from_slice(b">\nReferences: ");
+        for (i, entry) in refs.iter().enumerate() {
+            if i != 0 {
+                fields.push(b'\t');
+            }
+            fields.push(b'<');
+            fields.extend_from_slice(entry);
+            fields.extend_from_slice(b">\n");
+        }
+    }
+    if remember {
+        refs.extend(id);
+    }
+    let pos = header.iter().position(|&b| b == b'\n').ok_or_else(|| Error::invalid("missing envelope"))?;
+    header.splice(pos + 1..pos + 1, fields);
+    Ok(())
+}
+
+#[test]
+fn threaded_replies_keep_ancestry() -> Result<()> {
+    let mut refs = vec![reply_id(b"<base>")?.to_vec()];
+    let mut first = b"From envelope\nFrom: sender".to_vec();
+    thread(&mut first, Some(b"one".to_vec()), &mut refs, true)?;
+    let mut next = b"From envelope\nFrom: sender".to_vec();
+    thread(&mut next, Some(b"two".to_vec()), &mut refs, false)?;
+    assert_eq!(
+        next,
+        b"From envelope\nMessage-ID: <two>\nIn-Reply-To: <one>\nReferences: <base>\n\t<one>\nFrom: sender"
+    );
+    assert_eq!(refs.len(), 2);
+    assert!(reply_id(b"bad\nheader").is_err());
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) enum Sender {
     #[default]

@@ -49,12 +49,11 @@ pub(super) fn compare<H: HashKind>(
     repo: &Repository,
     overrides: &[std::ffi::OsString],
     policy: StatOptions,
-    command: Command,
+    (command, refresh): (Command, bool),
     tree: Option<Id<H>>,
-    refresh: bool,
+    base: stage::Snapshot<H>,
 ) -> Result<Plans<H>> {
     let mut plans = Plans { parent: None, children: Vec::new() };
-    let base = crate::ls_files::snapshot(repo)?;
     if let Some(links) = &mut output.links {
         links.check_index(&base.index)?;
     }
@@ -159,6 +158,15 @@ pub(super) fn compare<H: HashKind>(
                     combined = false;
                 }
                 if tree.is_none() && output.opts.patch {
+                    if output.opts.rotate.is_some()
+                        || output.opts.statuses.all_or_none()
+                        || !output.opts.anchors.is_empty()
+                    {
+                        return Err(Error::unsupported("whole-queue options with combined patches"));
+                    }
+                    if output.opts.statuses.active() && !output.opts.statuses.matches(b'U') {
+                        continue;
+                    }
                     // Modify/delete conflicts have no second comparison. Git
                     // emits U followed by an ordinary diff against stage 2.
                     if first && let (Some(ours), Some(theirs)) = (stages.get(path, 2)?, stages.get(path, 3)?) {

@@ -18,6 +18,11 @@ struct Mail<'a> {
     headers: headers::Headers,
     encode: bool,
     ignore_upstream: bool,
+    right_only: bool,
+    cherry_pick: bool,
+    topo: bool,
+    encoding: &'a [u8],
+    paths: Vec<Vec<u8>>,
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
@@ -73,12 +78,27 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let signature = ctx.repo.config.get("format.signature").unwrap_or(b"2.98.0").to_vec();
     let suffix = ctx.repo.config.get("format.suffix").unwrap_or(b".patch").to_vec();
     let mut explicit_prefix = false;
+    let mut signature_file = ctx.repo.config.get("format.signaturefile").map(<[u8]>::to_vec);
+    let mut explicit_signature = ctx.repo.config.get("format.signature").is_some();
+    let encoding = ctx
+        .repo
+        .config
+        .get("i18n.logoutputencoding")
+        .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+        .unwrap_or(b"UTF-8")
+        .to_vec();
+    let mut paths = &[][..];
     let mut opts = Mail {
         comparison: Default::default(),
         grep: Vec::new(),
         headers: Default::default(),
         encode: ctx.repo.config.boolean("format.encodeemailheaders", true)?,
         ignore_upstream: false,
+        right_only: false,
+        cherry_pick: false,
+        topo: false,
+        encoding: &encoding,
+        paths: Vec::new(),
         multipart: None,
         numbered_files: false,
         suffix: &suffix,
@@ -104,6 +124,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         revs: Vec::new(),
     };
     opts.comparison.configure(ctx, &mut opts.headers)?;
+    let configured_cover = opts.comparison.cover.take();
     let prefix_mode =
         if ctx.repo.config.boolean("format.noprefix", false)? { "--no-prefix" } else { "--default-prefix" };
     opts.diff.push(prefix_mode.into());
@@ -111,6 +132,26 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--in-reply-to" => {
+                let value = iter.next().ok_or_else(|| Error::invalid("missing in-reply-to"))?;
+                opts.comparison.reply = Some(headers::reply_id(value.as_bytes())?);
+            }
+            b"--commit-list-format" => {
+                let value = iter.next().ok_or_else(|| Error::invalid("missing commit list format"))?;
+                opts.comparison.cover.get_or_insert(true);
+                opts.comparison.list = Some(value.as_bytes().to_vec());
+            }
+            b"--right-only" => opts.right_only = true,
+            b"--cherry-pick" => opts.cherry_pick = true,
+            b"--topo-order" => opts.topo = true,
+            b"--no-base" => (),
+            v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
+            [b'-', b'U', n @ ..] if !n.is_empty() => opts.diff.push(arg.clone()),
+            b"--signature-file" => {
+                signature_file =
+                    Some(iter.next().ok_or_else(|| Error::invalid("missing signature file"))?.as_bytes().to_vec())
+            }
+            v if let Some(file) = v.strip_prefix(b"--signature-file=") => signature_file = Some(file.to_vec()),
             v if let Some(pattern) = v.strip_prefix(b"--grep=") => opts.grep.push(pattern),
             b"--from" => opts.comparison.sender = headers::Sender::Committer,
             b"--no-from" => opts.comparison.sender = headers::Sender::Author,
@@ -188,8 +229,12 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             v if let Some(start) = v.strip_prefix(b"--start-number=") => opts.start = revision::number(start)?,
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
-            b"--no-signature" => opts.signature = b"",
+            b"--no-signature" => {
+                explicit_signature = true;
+                opts.signature = b"";
+            }
             b"--signature" => {
+                explicit_signature = true;
                 opts.signature = iter.next().ok_or_else(|| Error::invalid("missing signature"))?.as_bytes()
             }
             b"--signoff" | b"-s" => opts.signoff = true,
@@ -229,16 +274,23 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
-            v if let Some(sig) = v.strip_prefix(b"--signature=") => opts.signature = sig,
+            v if let Some(sig) = v.strip_prefix(b"--signature=") => {
+                explicit_signature = true;
+                opts.signature = sig;
+            }
             v if let Some(n) = v.strip_prefix(b"--max-count=") => opts.limit = Some(revision::number(n)?),
             [b'-', n @ ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {
                 opts.limit = Some(revision::number(n)?)
             }
-            b"--" if iter.len() == 0 => break,
+            b"--" => {
+                paths = iter.as_slice();
+                break;
+            }
             [b'-', ..] => return Err(Error::unsupported("format-patch option")),
             v => opts.revs.push(v),
         }
     }
+    opts.comparison.cover = opts.comparison.cover.or(configured_cover);
     if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
         return Ok(ExitStatus::Usage);
     }
@@ -264,7 +316,27 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.diff.push("--stat".into());
         opts.diff.extend_from_slice(&opts.widths);
     }
+    let file_bytes;
+    if !explicit_signature && let Some(path) = signature_file {
+        file_bytes = crate::bounded::Budget::new(1 << 20).file(&ctx.cwd.join(std::ffi::OsStr::from_bytes(&path)))?;
+        opts.signature = &file_bytes;
+    }
+    if !paths.is_empty() {
+        if opts.comparison.cover == Some(true)
+            || opts.comparison.auto_cover
+            || opts.comparison.previous.is_some()
+            || paths.iter().any(|p| p.as_bytes().iter().any(|b| b":*?[\\".contains(b)))
+        {
+            return Err(Error::unsupported("nonliteral or cover-letter patch paths"));
+        }
+        opts.paths = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?
+            .literal_prefixes()
+            .ok_or_else(|| Error::unsupported("patch paths"))?;
+        opts.diff.push("--".into());
+        opts.diff.extend_from_slice(paths);
+    }
     if capture.is_some() {
+        opts.encoding = b"UTF-8";
         // am's mailsplit --mboxrd undoes format-patch's From escaping
         // before storing the numbered mail. Avoid the round trip here.
         opts.comparison.mboxrd = false;
@@ -286,7 +358,20 @@ fn series<H: HashKind>(
         range.add(ctx, &store, &mut history, rev)?;
     }
     if !range.left.is_empty() {
-        return Err(Error::unsupported("symmetric patch series"));
+        let ([left], [_, right]) = (range.left.as_slice(), range.tips.as_slice()) else {
+            return Err(Error::unsupported("multiple symmetric patch ranges"));
+        };
+        if !opts.right_only
+            || opts.revs.len() != 1
+            || opts.cherry_pick && (opts.limit.is_some() || !opts.paths.is_empty())
+        {
+            return Err(Error::unsupported("symmetric patch series selection"));
+        }
+        // Right-only reachability is right minus every ancestor of left.
+        range.tips = vec![*right];
+        range.negative = vec![*left];
+    } else if opts.cherry_pick || opts.right_only {
+        return Err(Error::unsupported("side selection without a symmetric patch range"));
     }
     if range.tips.is_empty() {
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
@@ -298,7 +383,7 @@ fn series<H: HashKind>(
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let diff = LogDiff::mail(ctx, &opts.diff, !opts.no_binary)?;
     let diff = if opts.stat { diff.with_merge_summary() } else { diff };
-    let mut upstream = if opts.ignore_upstream {
+    let mut upstream = if opts.ignore_upstream || opts.cherry_pick {
         let ([head], [base]) = (range.tips.as_slice(), range.negative.as_slice()) else {
             return Err(Error::unsupported("ignore-if-in-upstream without a two-endpoint range"));
         };
@@ -308,7 +393,27 @@ fn series<H: HashKind>(
     };
     let filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
     let mut remaining = opts.limit.unwrap_or(usize::MAX);
-    let mut walk_opts = Options { max_count: opts.limit.filter(|_| filter.is_none()), ..Default::default() };
+    let mut walk_opts =
+        Options { max_count: opts.limit.filter(|_| filter.is_none()), paths: opts.paths.clone(), ..Default::default() };
+    if opts.topo {
+        walk_opts.order = fori_history::Order::Topo;
+    }
+    let charset = if opts.encoding.eq_ignore_ascii_case(b"utf8") || opts.encoding.eq_ignore_ascii_case(b"utf-8") {
+        b"UTF-8".as_slice()
+    } else if (opts.encoding.eq_ignore_ascii_case(b"iso8859-1") || opts.encoding.eq_ignore_ascii_case(b"iso-8859-1"))
+        && opts.multipart.is_none()
+        && opts.stdout
+        && !opts.signoff
+        && opts.comparison.cover != Some(true)
+        && !opts.comparison.auto_cover
+        && opts.comparison.previous.is_none()
+    {
+        opts.encoding
+    } else {
+        return Err(Error::unsupported("patch output encoding"));
+    };
+    let encoding = crate::log::Encoding::parse(charset)?;
+    let mut converted = Vec::new();
     if !opts.per_parent {
         walk_opts.parents.max = Some(1);
     }
@@ -335,12 +440,16 @@ fn series<H: HashKind>(
     // Resolve every diff and encoding before exposing a numbered series.
     'pages: while remaining != 0 && walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
+            let original = Commit::<H>::parse(raw)?;
+            let source = original.encoding();
+            let bytes = encoding.convert(source, raw, &mut converted)?;
+            if std::ptr::eq(bytes, raw) && (source.is_some() || charset != b"UTF-8") {
+                return Err(Error::unsupported("unconvertible patch encoding"));
+            }
+            let raw = bytes;
             let commit = Commit::<H>::parse(raw)?;
             if opts.per_parent && commit.parents().nth(1).is_some() {
                 return Err(Error::unsupported("per-parent merge mail"));
-            }
-            if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-                return Err(Error::unsupported("patch encoding"));
             }
             if remaining == 0 {
                 break 'pages;
@@ -375,7 +484,7 @@ fn series<H: HashKind>(
             if !person.name.is_ascii() && !matches!(opts.comparison.sender, headers::Sender::Author) {
                 return Err(Error::unsupported("encoded author with sender override"));
             }
-            text::field(&mut header, person.name, true, opts.encode)?;
+            text::field(&mut header, person.name, true, opts.encode, charset)?;
             header.extend_from_slice(b" <");
             header.extend_from_slice(person.email);
             header.extend_from_slice(b">\nDate: ");
@@ -415,7 +524,8 @@ fn series<H: HashKind>(
             }
             let first_line = title.split(|&c| c == b'\n').next().map_or(0, |line| line.trim_ascii_end().len());
             let title = subject;
-            if title.contains(&b'\r') || title.contains(&0) || std::str::from_utf8(msg).is_err() {
+            if title.contains(&b'\r') || title.contains(&0) || charset == b"UTF-8" && std::str::from_utf8(msg).is_err()
+            {
                 return Err(Error::unsupported("non-UTF-8 mail or control in subject"));
             }
             message_info.push((first_line, !msg.is_ascii()));
@@ -500,11 +610,32 @@ fn series<H: HashKind>(
     if opts.multipart.is_some() && (from.is_some() || opts.comparison.force_from) {
         return Err(Error::unsupported("multipart From override"));
     }
-    for (index, (header, title, content)) in series.iter_mut().enumerate() {
+    let threading = opts.comparison.thread;
+    let mut refs: Vec<Vec<u8>> = opts.comparison.reply.into_iter().map(<[u8]>::to_vec).collect();
+    let suffix = if threading == headers::Thread::Off {
+        None
+    } else {
+        let actor = ctx.repo.config.committer()?;
+        let email = headers::reply_id(Person::parse(&actor, b"").email)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::invalid("invalid clock"))?
+            .as_secs();
+        Some([format!(".{now}.git.").as_bytes(), email].concat())
+    };
+    for (index, (header, title, content)) in series.iter_mut().enumerate().rev() {
         if let Some(from) = &from {
             headers::sender(header, content, from, cover && index == count, opts.comparison.force_from)?;
         } else if opts.comparison.force_from {
             return Err(Error::unsupported("forced in-body From without sender"));
+        }
+        if suffix.is_some() || !refs.is_empty() {
+            let id = suffix.as_deref().map(|tail| match ids.get(index) {
+                Some(id) => [id.hex().as_bytes(), tail].concat(),
+                None => [b"cover".as_slice(), tail].concat(),
+            });
+            let remember = threading == headers::Thread::Deep || refs.is_empty() || cover && index == count;
+            headers::thread(header, id, &mut refs, remember)?;
         }
         final_size.charge(header.len())?;
         final_size.charge(title.len())?;
@@ -557,15 +688,15 @@ fn series<H: HashKind>(
         } else {
             message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?
         };
-        text::field(&mut header, &title, false, opts.encode)?;
+        text::field(&mut header, &title, false, opts.encode, charset)?;
         header.push(b'\n');
         crate::pretty::mail::fold(&mut header, 0);
         opts.headers.append(&mut header);
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if eight_bit && mime.is_none() {
-            header.extend_from_slice(
-                b"MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n",
-            );
+            header.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: text/plain; charset=");
+            header.extend_from_slice(charset);
+            header.extend_from_slice(b"\nContent-Transfer-Encoding: 8bit\n");
         }
         if mime.is_none() {
             header.push(b'\n');

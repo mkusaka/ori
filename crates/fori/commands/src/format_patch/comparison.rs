@@ -13,6 +13,9 @@ pub(super) struct Comparison<'a> {
     pub description_file: Option<&'a [u8]>,
     pub numbered: Option<bool>,
     pub mboxrd: bool,
+    pub thread: super::headers::Thread,
+    pub reply: Option<&'a [u8]>,
+    pub list: Option<Vec<u8>>,
     pub sender: super::headers::Sender,
     pub force_from: bool,
     pub version: Option<&'a [u8]>,
@@ -23,7 +26,11 @@ impl<'a> Comparison<'a> {
     pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<()> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
-                b"format.subjectprefix" | b"format.signature" | b"format.filenamemaxlength" | b"format.suffix"
+                b"format.subjectprefix"
+                | b"format.signature"
+                | b"format.signaturefile"
+                | b"format.filenamemaxlength"
+                | b"format.suffix"
                     if value.is_some() => {}
                 b"format.signoff" | b"format.encodeemailheaders" | b"format.noprefix" => (),
                 b"format.from" => self.sender = super::headers::Sender::configured(value)?,
@@ -37,6 +44,10 @@ impl<'a> Comparison<'a> {
                     headers.add(option, value.ok_or_else(|| Error::invalid("missing format header value"))?)?;
                 }
                 b"format.mboxrd" => self.mboxrd = fori_repo::config_boolean(value)?,
+                b"format.thread" => self.thread = super::headers::Thread::parse(value)?,
+                b"format.commitlistformat" => {
+                    self.list = Some(value.ok_or_else(|| Error::invalid("missing commit list format"))?.to_vec())
+                }
                 b"format.numbered" => {
                     self.numbered = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) };
                 }
@@ -64,6 +75,16 @@ impl<'a> Comparison<'a> {
     pub(super) fn option(&mut self, arg: &'a [u8]) -> Result<bool> {
         match arg {
             b"--cover-letter" | b"--no-cover-letter" => self.cover = Some(arg == b"--cover-letter"),
+            b"--thread" => self.thread = super::headers::Thread::Shallow,
+            b"--no-thread" => self.thread = super::headers::Thread::Off,
+            _ if let Some(style) = arg.strip_prefix(b"--thread=") => {
+                self.thread = super::headers::Thread::parse(Some(style))?
+            }
+            _ if let Some(id) = arg.strip_prefix(b"--in-reply-to=") => self.reply = Some(super::headers::reply_id(id)?),
+            _ if let Some(fmt) = arg.strip_prefix(b"--commit-list-format=") => {
+                self.cover.get_or_insert(true);
+                self.list = Some(fmt.to_vec());
+            }
             _ if let Some(value) = arg.strip_prefix(b"--cover-from-description=") => {
                 self.description = super::cover::Mode::parse(value)?
             }
@@ -158,30 +179,89 @@ pub(super) fn prepare<H: HashKind>(
     let date = if matches!(spec.sender, super::headers::Sender::Author) { person.date } else { b"0 +0000" };
     date_value(date, b"rfc", &mut header)?;
     let (cover_title, mut content) = super::cover::text(ctx, opts, tip)?;
-    let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
-    for (head, title, _) in series.iter().rev() {
-        authors.entry(Person::parse(head, b"From: ").name).or_default().push(title);
-    }
-    for (author, titles) in authors {
-        content.extend_from_slice(author);
-        writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
-        for title in titles {
-            content.extend_from_slice(b"  ");
-            let mut width = 2usize;
-            for word in title.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
-                if width > 2 && width.saturating_add(word.len()) >= 72 {
-                    content.extend_from_slice(b"\n    ");
-                    width = 4;
-                } else if width > 2 {
-                    content.push(b' ');
-                    width = width.saturating_add(1);
+    if let Some(format) = spec.list.as_deref().filter(|v| *v != b"shortlog") {
+        let format = match format {
+            b"modern" => b"%w(72)[%(count)/%(total)] %s".as_slice(),
+            value if value.starts_with(b"log:") => value.strip_prefix(b"log:").unwrap_or_default(),
+            value if value.contains(&b'%') => value,
+            _ => return Err(Error::invalid("commit list is not a valid format string")),
+        };
+        let mut raw = Vec::new();
+        let mut line = Vec::new();
+        for (n, &id) in ids.iter().rev().enumerate() {
+            let mut fmt = crate::pretty::Format { style: b"format:".to_vec(), ..Default::default() };
+            let mut rest = format;
+            while let Some((&byte, tail)) = rest.split_first() {
+                rest = tail;
+                if byte == b'%'
+                    && let Some(tail) = rest.strip_prefix(b"(count)")
+                {
+                    write!(fmt.style, "{}", n + 1).map_err(output_error)?;
+                    rest = tail;
+                } else if byte == b'%'
+                    && let Some(tail) = rest.strip_prefix(b"(total)")
+                {
+                    write!(fmt.style, "{}", ids.len()).map_err(output_error)?;
+                    rest = tail;
+                } else {
+                    fmt.style.push(byte);
+                    if byte == b'%'
+                        && let Some(tail) = rest.strip_prefix(b"%")
+                    {
+                        fmt.style.push(b'%');
+                        rest = tail;
+                    }
                 }
-                content.extend_from_slice(word);
-                width = width.saturating_add(word.len());
             }
+            store.read(&id, &mut raw)?;
+            let commit = fori_history::Commit::parse(&raw)?;
+            let encoding = commit.encoding();
+            line.clear();
+            crate::pretty::Entry {
+                id,
+                commit,
+                raw: &raw,
+                encoding,
+                store: &store,
+                minimum,
+                width: None,
+                refs: b"",
+                notes: b"",
+            }
+            .render(&fmt, &mut line)?;
+            if content.len().saturating_add(line.len()) > 128 << 20 {
+                return Err(Error::invalid("oversized commit list"));
+            }
+            content.extend_from_slice(&line);
             content.push(b'\n');
         }
         content.push(b'\n');
+    } else {
+        let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
+        for (head, title, _) in series.iter().rev() {
+            authors.entry(Person::parse(head, b"From: ").name).or_default().push(title);
+        }
+        for (author, titles) in authors {
+            content.extend_from_slice(author);
+            writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
+            for title in titles {
+                content.extend_from_slice(b"  ");
+                let mut width = 2usize;
+                for word in title.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
+                    if width > 2 && width.saturating_add(word.len()) >= 72 {
+                        content.extend_from_slice(b"\n    ");
+                        width = 4;
+                    } else if width > 2 {
+                        content.push(b' ');
+                        width = width.saturating_add(1);
+                    }
+                    content.extend_from_slice(word);
+                    width = width.saturating_add(word.len());
+                }
+                content.push(b'\n');
+            }
+            content.push(b'\n');
+        }
     }
     if let Some(base) = base {
         let mut flags = vec!["--stat".into(), "--no-color".into()];

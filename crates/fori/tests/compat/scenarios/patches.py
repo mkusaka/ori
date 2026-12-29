@@ -251,6 +251,78 @@ def am_conflict(r):
     yield step('am', '--continue')
 
 
+def diff_pair_options(r):
+    one, two = b'alpha\n' * 90, b'bravo\n' * 90
+    r.write('a', one)
+    r.write('b', two)
+    for i in range(5):
+        r.write(f'unchanged{i}', str(i).encode())
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', two)
+    r.write('b', one)
+    r.setup('add', '.')
+    yield step('diff-index', '-B', '-M', '--cached', '--name-status', 'HEAD')
+    yield step('diff', '--cached', '--name-only', '--rotate-to=b')
+    yield step('diff', '--cached', '--name-only', '--skip-to=b')
+    yield step('diff', '--cached', '--output', 'result', '--name-only')
+    yield step('diff', '--cached', '--diff-filter=u')
+    r.write('copy', one + b'extra\n')
+    r.setup('add', 'copy')
+    yield step('diff', '-l', '2', '-C', '-C', '--cached', '--name-status')
+    yield step('diff', '--exit-code', '--unknown-diff-option')
+    yield step('diff', '--no-such-option')
+    yield step('diff', '-Q')
+    r.setup('rm', '-qf', 'b')
+    yield step('diff', '-D', '--cached', '--', 'b')
+    r.write('pre', b'a\nb\nc\n')
+    r.write('post', b'c\na\nb\n')
+    yield step('diff', '--no-index', '--anchored=c', 'pre', 'post')
+
+
+def sparse_diff_index(r):
+    r.write('inside/a', b'keep\n')
+    r.write('outside/a', b'a\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('outside/a', b'new content\n')
+    r.setup('commit', '-qam', 'change outside')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    yield step('diff-index', '-R', 'HEAD~1', '--no-color', '--ignore-submodules=dirty', '-p', '--')
+
+
+def patch_range(r):
+    r.write('a', b'base\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'equivalent\n')
+    r.setup('commit', '-qam', 'right equivalent')
+    left = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', data=b'left equivalent\n').strip().decode()
+    r.write('b', b'right\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'right only')
+    yield step('format-patch', '-k', '--stdout', '--full-index', '--cherry-pick', '--right-only',
+               '--default-prefix', '--no-renames', '--no-cover-letter', '--pretty=mboxrd',
+               '--topo-order', '--no-base', left + '...HEAD')
+    yield step('diff', '--merge-base', left, 'HEAD')
+    yield step('diff-index', '--cached', '--merge-base', left)
+    yield step('format-patch', '--stdout', 'HEAD~2..HEAD', '--', 'a')
+    r.write('sig', b'custom signature\n')
+    yield step('format-patch', '--stdout', '-1', '--signature-file=sig')
+    r.write('b', b'one\ntwo\nthree\nfour\nfive\n')
+    r.setup('commit', '-qam', 'context')
+    r.write('b', b'one\ntwo\nchanged\nfour\nfive\n')
+    r.setup('commit', '-qam', 'middle')
+    yield step('format-patch', '--stdout', '-U1', '-1')
+    yield step('format-patch', '--stdout', '--in-reply-to=<prev@example.com>', '-1')
+    yield step('format-patch', '--stdout', '--commit-list-format=[%(count)/%(total)] %s (%an)', '-2')
+    r.write('a', b'legacy\n')
+    r.setup('add', 'a')
+    r.setup('-c', 'i18n.commitEncoding=ISO8859-1', 'commit', '-qF', '-', data=b'caf\xe9\n\nbody\xe9\n')
+    yield step('format-patch', '--encoding=UTF-8', '--stdout', '-1')
+    yield step('format-patch', '--encoding=ISO8859-1', '--stdout', '-1')
+
+
 def diff_drivers(r):
     r.write('.gitattributes', b'*.bin -diff\n')
     r.write('dir/file', b'old\n')
@@ -279,6 +351,9 @@ def diff_conflicts(r):
         r.setup('rev-parse', 'HEAD').strip() + b'\tchild\n'))
     r.write('.gitmodules', b'<<<<<<< HEAD\nbase\n=======\nother\n>>>>>>> topic\n')
     yield step('diff', '--cached', '--name-only', '--', 'child')
+    (r.cwd / '.git/modules').mkdir(exist_ok=True)
+    r.setup('clone', '-q', '--no-local', '--separate-git-dir=.git/modules/child', '.', 'child')
+    yield step('diff', '--submodule', '--', '.gitmodules', 'child')
 
 
 def format_link(r):
@@ -550,6 +625,8 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
          'patches.range-diff': range_diff, 'patches.format-link': format_link,
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
+         'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,
+         'patches.diff-pair-options': diff_pair_options,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,

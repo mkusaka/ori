@@ -140,6 +140,60 @@ impl<H: HashKind> Queue<H> {
         })
     }
 
+    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<()> {
+        let mut original = std::collections::HashMap::new();
+        let mut reader = store.reader();
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        let empty = Item { mode: 0, id: Id::null() };
+        for mut p in std::mem::take(&mut self.pairs) {
+            let score = if p.status == b'T' && (p.old.mode == 0o120000 || p.new.mode == 0o120000) {
+                Some(100)
+            } else if p.status == b'M' && p.old.mode & 0o170000 == 0o100000 && p.old.id != p.new.id {
+                for (id, buf) in [(p.old.id, &mut old), (p.new.id, &mut new)] {
+                    if let Some(bytes) = self.content(id) {
+                        buf.clear();
+                        buf.extend_from_slice(bytes);
+                    } else if reader.read(&id, buf)? != ObjectKind::Blob {
+                        return Err(Error::corrupt("expected rewrite blob"));
+                    }
+                }
+                super::rewrite::score(&old, &new)
+            } else {
+                None
+            };
+            if let Some(score) = score {
+                p.score = score;
+                original.insert(p.path.start, p.clone());
+                self.pairs.push(Pair { status: b'D', new: empty, ..p.clone() });
+                p.status = b'A';
+                p.old = empty;
+                p.score = 0;
+            }
+            self.pairs.push(p);
+        }
+        self.detect(store, opts.detection, opts.threshold, opts.limit)?;
+        // The two halves share a path span. Only a matched destination
+        // replaces the original; a surviving source was copied, not moved.
+        self.pairs.retain_mut(|p| {
+            if let Some(saved) = original.get(&p.path.start) {
+                match p.status {
+                    b'D' => return false,
+                    b'R' | b'C' => {
+                        original.remove(&p.path.start);
+                    }
+                    _ => *p = saved.clone(),
+                }
+            }
+            true
+        });
+        for p in &mut self.pairs {
+            if p.status == b'R' && p.from.as_ref().is_some_and(|s| original.contains_key(&s.start)) {
+                p.status = b'C';
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
         if mode == Detection::Off {
             return Ok(());
@@ -188,6 +242,25 @@ impl<H: HashKind> Queue<H> {
                 copies(&src, &dst, minimum, limit, score, &mut matches);
             }
             if ids.is_empty() {
+                if matches.needed_limit != 0 && mode == Detection::Copies {
+                    // Retry inexact matching without unchanged -C -C sources,
+                    // keeping the sources of exact copies already selected.
+                    let used: std::collections::HashSet<_> = matches.pairs.iter().map(|m| m.source).collect();
+                    let before = src.len();
+                    (src, sources) = src
+                        .into_iter()
+                        .zip(sources)
+                        .enumerate()
+                        .filter_map(|(i, (file, slot))| {
+                            (used.contains(&i) || self.pairs.get(slot).is_some_and(|p| p.status != b'='))
+                                .then_some((file, slot))
+                        })
+                        .unzip();
+                    if src.len() < before {
+                        eprintln!("warning: exhaustive copy detection limited to changed files");
+                        continue;
+                    }
+                }
                 break matches;
             }
             ids.retain(|&id| {

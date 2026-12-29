@@ -30,11 +30,12 @@ pub(super) struct Links<'a> {
     overrides: &'a [OsString],
     command: Command,
     modules: Option<Config>,
+    refresh_children: bool,
 }
 
 impl<'a> Links<'a> {
     pub(super) fn new(repo: &'a Repository, overrides: &'a [OsString], command: Command) -> Self {
-        Self { repo, overrides, command, modules: None }
+        Self { repo, overrides, command, modules: None, refresh_children: repo.optional_locks }
     }
 
     pub(super) fn check_index<H: HashKind>(&mut self, index: &fori_index::Image<H>) -> Result<()> {
@@ -42,7 +43,11 @@ impl<'a> Links<'a> {
         for slot in index.conflicts() {
             match index.path(slot)?.cmp(b".gitmodules") {
                 std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => self.modules = Some(Config::default()),
+                std::cmp::Ordering::Equal => {
+                    self.modules = Some(Config::default());
+                    // A conflicted mapping cannot authorize optional child index writes.
+                    self.refresh_children = false;
+                }
                 std::cmp::Ordering::Greater => (),
             }
             break;
@@ -120,7 +125,7 @@ impl<'a> Links<'a> {
         use fori_work::Untracked;
         let mut sink = std::io::sink();
         let Some(ctx) = self.child(path, &mut sink)? else { return Ok(None) };
-        if self.repo.optional_locks && ignore != Ignore::Dirty {
+        if self.refresh_children && ignore != Ignore::Dirty {
             crate::submodule::children::check_refresh(self.repo, &ctx.repo, path)?;
         }
         let Some(head) = crate::revision::head::<H>(&ctx.repo.layout)?.id else { return Ok(None) };
@@ -145,7 +150,7 @@ impl<'a> Links<'a> {
         let untracked = if scan.untracked.iter().next().is_some() { b'U' } else { b'.' };
         // The child status invoked by diff also refreshes its index, including
         // marking stat-identical dirty files racy. Do not lock during inspection.
-        if self.repo.optional_locks && !updates.is_empty() && crate::working::check_write_config(&ctx).is_ok() {
+        if self.refresh_children && !updates.is_empty() && crate::working::check_write_config(&ctx).is_ok() {
             pending.push(ChildRefresh { repo: ctx.repo, cwd: ctx.cwd, base, updates });
         }
         Ok(Some((head, [modified, untracked])))

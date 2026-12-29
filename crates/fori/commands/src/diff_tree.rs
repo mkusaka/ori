@@ -197,9 +197,9 @@ fn sourced_blobs<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], source: 
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match diff_inner(ctx, args) {
-        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg.starts_with("--inter-hunk-context expects ") || msg == "invalid option: --no-rename") =>
+        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg.starts_with("--inter-hunk-context expects ") || msg.starts_with("invalid option: ")) =>
         {
-            eprintln!("error: {error}");
+            eprintln!("error: {error}\nusage: git diff [<options>] [<commit>] [--] [<path>...]");
             Ok(ExitStatus::Usage)
         }
         result => result,
@@ -255,15 +255,19 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     let mut dest = None;
     let mut filtered;
     let args = if command == Command::Diff
-        && args.iter().take_while(|a| *a != "--").any(|a| a.as_bytes().starts_with(b"--output="))
+        && args.iter().take_while(|a| *a != "--").any(|a| a == "--output" || a.as_bytes().starts_with(b"--output="))
     {
         filtered = Vec::new();
         let mut flags = true;
-        for arg in args {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
             if arg == "--" {
                 flags = false;
             }
-            if flags && let Some(name) = arg.as_bytes().strip_prefix(b"--output=") {
+            if flags && arg == "--output" {
+                let Some(path) = iter.next() else { return Ok(ExitStatus::Usage) };
+                dest = Some(ctx.cwd.join(path));
+            } else if flags && let Some(name) = arg.as_bytes().strip_prefix(b"--output=") {
                 dest = Some(ctx.cwd.join(std::ffi::OsStr::from_bytes(name)));
             } else {
                 filtered.push(arg.clone());
@@ -274,6 +278,18 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         args
     };
     let (opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
+    if opts.merge_base {
+        if revs.iter().any(|rev| rev.windows(2).any(|p| p == b"..")) {
+            return Err(Error::invalid("--merge-base does not work with ranges"));
+        }
+        if command == Command::Tree && revs.len() != 2 {
+            return Err(Error::invalid("--merge-base only works with two commits"));
+        }
+        if revs.is_empty() || revs.len() > 2 || (opts.cached || command == Command::Index) && revs.len() != 1 {
+            eprintln!("usage: git diff --merge-base <commit> [<commit>]");
+            return Ok(ExitStatus::Usage);
+        }
+    }
     if command == Command::Diff && !opts.cached {
         if revs.len() > 1 && revs.iter().any(|arg| !arg.contains(&b':') && arg.windows(2).any(|w| w == b"..")) {
             eprintln!("usage: git diff [<options>] <commit>..<commit> [--] [<path>...]");
@@ -403,6 +419,7 @@ impl<H: HashKind> Output<'_, H> {
         }
         if self.opts.detection == Detection::Off
             && self.opts.order.is_none()
+            && self.opts.rotate.is_none()
             && !self.opts.summary()
             && self.opts.drivers.is_none()
             && !self.opts.moved.active()
@@ -428,7 +445,11 @@ impl<H: HashKind> Output<'_, H> {
                 return Ok(());
             }
         }
-        self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
+        if opts.break_rewrites && opts.detection != Detection::Off {
+            self.queue.detect_rewrites(self.store, opts)?;
+        } else {
+            self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
+        }
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
         if opts.statuses.active() {
@@ -448,6 +469,19 @@ impl<H: HashKind> Output<'_, H> {
         if opts.order.is_some() {
             let paths = &self.queue.paths;
             self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
+        }
+        if let Some((path, skip)) = &opts.rotate {
+            let pos = self
+                .queue
+                .pairs
+                .iter()
+                .position(|p| self.queue.paths.get(p.path.clone()) == Some(path.as_slice()))
+                .ok_or_else(|| Error::invalid("no such path in the diff"))?;
+            if *skip {
+                self.queue.pairs.drain(..pos);
+            } else {
+                self.queue.pairs.rotate_left(pos);
+            }
         }
         if let Some(drivers) = &opts.drivers {
             drivers.total.set(self.queue.pairs.len());
@@ -565,6 +599,24 @@ fn compare<H: HashKind>(
     let mut blobs = None;
     let mut work_blob = None;
     let (before, after) = match (command, revs, opts.cached) {
+        (_, [first, rest @ ..], _) if opts.merge_base => {
+            let commit = |name: &[u8]| {
+                let id = resolve(name)?;
+                if store.header(&id)?.0 == ObjectKind::Tree {
+                    return Err(Error::invalid(format!("{} is a tree, not a commit", id.hex().as_str())));
+                }
+                peel(&store, id, Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| r.0)
+            };
+            let left = commit(first)?;
+            let right = commit(rest.first().copied().unwrap_or(b"HEAD"))?;
+            let bases = crate::ranges::history(ctx, &store)?.merge_bases(left, &[right])?;
+            let base = match bases.as_slice() {
+                [base] => *base,
+                [] => return Err(Error::invalid("no merge base found")),
+                _ => return Err(Error::invalid("multiple merge bases found")),
+            };
+            (Some(tree(base)?), if rest.is_empty() { None } else { Some(tree(right)?) })
+        }
         (Command::Tree, [name], _) if !name.windows(2).any(|p| p == b"..") => {
             let id = peel(&store, resolve(name)?, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
             let mut data = Vec::new();
@@ -702,6 +754,12 @@ fn compare<H: HashKind>(
         }
     };
     let store = if fetched { ctx.objects::<H>().map_err(after_fetch)? } else { store };
+    let index = if policy.is_some() || opts.cached {
+        let base = crate::ls_files::snapshot(&ctx.repo)?;
+        Some(crate::sparse_checkout::expand_snapshot(ctx, base)?)
+    } else {
+        None
+    };
     let refresh = command == Command::Diff && standalone;
     let mut pending = worktree::Plans { parent: None, children: Vec::new() };
     let mut output = Output {
@@ -728,20 +786,29 @@ fn compare<H: HashKind>(
                 pair.unknown = true;
             }
         }
-    } else if let Some(policy) = policy {
-        pending = worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before, refresh)?;
-    } else if opts.cached {
-        let index = crate::ls_files::snapshot(&ctx.repo)?;
-        if let Some(links) = &mut output.links {
-            links.check_index(&index.index)?;
-        }
-        let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
-        staged(&stage::Store(&store), before, &index.index, intent, |c| {
-            if opts.deletions_only && stage::letter(c) != b'D' {
-                return Ok(());
+    } else if let Some((index, expanded)) = index {
+        if let Some(policy) = policy {
+            pending = worktree::compare(
+                &mut output,
+                &ctx.repo,
+                &ctx.overrides,
+                policy,
+                (command, refresh && !expanded),
+                before,
+                index,
+            )?;
+        } else {
+            if let Some(links) = &mut output.links {
+                links.check_index(&index.index)?;
             }
-            output.push(c)
-        })?;
+            let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
+            staged(&stage::Store(&store), before, &index.index, intent, |c| {
+                if opts.deletions_only && stage::letter(c) != b'D' {
+                    return Ok(());
+                }
+                output.push(c)
+            })?;
+        }
     } else if let Some(levels) = opts.tree_levels {
         fori_diff::tree_to_tree_bounded(
             &DisplayTrees(&store),
@@ -987,6 +1054,8 @@ impl LogDiff {
                 pickaxe: None,
                 ignored: self.opts.ignored.clone(),
                 order: self.opts.order.clone(),
+                rotate: self.opts.rotate.clone(),
+                anchors: self.opts.anchors.clone(),
                 relative: self.opts.relative.clone(),
                 line_prefix: Vec::new(),
                 drivers: None,

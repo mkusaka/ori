@@ -80,6 +80,10 @@ impl StatusFilter {
 #[derive(Default)]
 pub(super) struct Options {
     pub statuses: StatusFilter,
+    pub merge_base: bool,
+    pub rotate: Option<(Vec<u8>, bool)>,
+    pub irreversible: bool,
+    pub anchors: Vec<Vec<u8>>,
     pub colour: crate::colour::Palette,
     pub names: Names,
     pub filesystem: bool,
@@ -194,6 +198,7 @@ pub(super) fn algorithm(name: &[u8]) -> Result<(fori_diff::text::Algorithm<'stat
 
 fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
     (options.unified.diff.algorithm, options.unified.diff.minimal) = algorithm(name)?;
+    options.anchors.clear();
     options.explicit_algorithm = true;
     Ok(())
 }
@@ -413,7 +418,9 @@ impl Options {
                 b"--pickaxe-regex" => search.regex = true,
                 b"--pickaxe-all" => options.pickaxe_all = true,
                 b"--regexp-ignore-case" | b"-i" if command == Command::Log => search.fold = true,
-                b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
+                b"--no-pickaxe-regex" if command != Command::Diff => {
+                    return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex"));
+                }
                 b"--no-prefix" | b"--default-prefix" => {
                     no_prefix = arg == b"--no-prefix";
                     mnemonic = false;
@@ -524,6 +531,29 @@ impl Options {
                     options.tree_levels = usize::try_from(depth).ok();
                 }
                 b"-R" => options.reverse = true,
+                b"--merge-base" if matches!(command, Command::Diff | Command::Tree | Command::Index) => {
+                    options.merge_base = true
+                }
+                b"-D" | b"--irreversible-delete" => options.irreversible = true,
+                [b'-', b'l', n @ ..] => {
+                    let n = if n.is_empty() {
+                        iter.next().ok_or_else(|| Error::invalid("missing rename limit"))?.as_bytes()
+                    } else {
+                        n
+                    };
+                    options.limit = number(n)?;
+                }
+                _ if arg.starts_with(b"--anchored=") => {
+                    options.anchors.push(arg.strip_prefix(b"--anchored=").unwrap_or_default().to_vec());
+                    options.explicit_algorithm = true;
+                    options.unified.diff.minimal = false;
+                }
+                _ if command == Command::Diff
+                    && (arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=")) =>
+                {
+                    let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
+                    options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to=")));
+                }
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
                 b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
@@ -600,7 +630,49 @@ impl Options {
                 _ if arg.starts_with(b"--") => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
-                    let value = pair.next().ok_or_else(|| Error::refused_option("diff", arg))?;
+                    let unknown = || {
+                        if command != Command::Diff
+                            || matches!(
+                                key,
+                                b"--no-follow"
+                                    | b"--no-rename-empty"
+                                    | b"--no-compact-summary"
+                                    | b"--no-exit-code"
+                                    | b"--no-quiet"
+                                    | b"--no-full-index"
+                                    | b"--no-text"
+                                    | b"--no-ignore-matching-lines"
+                                    | b"--no-index"
+                            )
+                            || matches!(
+                                key,
+                                b"--follow"
+                                    | b"--find-object"
+                                    | b"--rename-empty"
+                                    | b"--ita-invisible-in-index"
+                                    | b"--ita-visible-in-index"
+                                    | b"--combined-all-paths"
+                                    | b"--remerge-diff"
+                                    | b"--diff-merges"
+                                    | b"--output"
+                                    | b"--skip-to"
+                                    | b"--rotate-to"
+                                    | b"--anchored"
+                                    | b"--break-rewrites"
+                                    | b"--diff-filter"
+                                    | b"--line-prefix"
+                                    | b"--src-prefix"
+                                    | b"--dst-prefix"
+                                    | b"--diff-algorithm"
+                                    | b"--inter-hunk-context"
+                            )
+                        {
+                            Error::refused_option("diff", arg)
+                        } else {
+                            Error::invalid(format!("invalid option: {}", key.escape_ascii()))
+                        }
+                    };
+                    let value = pair.next().ok_or_else(unknown)?;
                     match key {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
                         b"--diff-algorithm" => set_algorithm(&mut options, value)?,
@@ -653,8 +725,12 @@ impl Options {
                                 if key == b"--find-renames" { Detection::Renames } else { Detection::Copies };
                             options.threshold = score(value)?;
                         }
-                        _ => return Err(Error::refused_option("diff", arg)),
+                        _ => return Err(unknown()),
                     }
+                }
+                [b'-', b'B' | b'X' | b'h', ..] => return Err(Error::refused_option("diff", arg)),
+                [b'-', _, ..] if command == Command::Diff => {
+                    return Err(Error::invalid(format!("invalid option: {}", arg.escape_ascii())));
                 }
                 _ if arg.starts_with(b"-") => return Err(Error::refused_option("diff", arg)),
                 _ if !explicit
@@ -723,9 +799,11 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        // Combined worktree patches bypass the queue's final status filter.
-        if command == Command::Diff && options.statuses.active() && (options.patch || revs.len() >= 3) {
-            return Err(Error::unsupported("diff-filter with patch or combined output"));
+        if command == Command::Diff && (options.statuses.active() || options.rotate.is_some()) && revs.len() >= 3 {
+            return Err(Error::unsupported("filter or rotation with combined output"));
+        }
+        if !options.anchors.is_empty() && (options.combined_tree || revs.len() >= 3 || options.check) {
+            return Err(Error::unsupported("anchors with combined output or check"));
         }
         if options.bodies() {
             options.drivers = super::drivers::Drivers::build_with_attributes(

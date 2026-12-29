@@ -5,6 +5,8 @@ use fori_core::{Error, HashKind, Result};
 
 pub(super) fn workers<H: HashKind>(q: &Queue<H>, opts: &Options) -> usize {
     if q.pairs.len() < 256
+        || !opts.anchors.is_empty()
+        || opts.irreversible
         || !opts.patch
         || opts.quiet
         || opts.check

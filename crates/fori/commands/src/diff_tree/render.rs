@@ -71,7 +71,7 @@ impl<H: HashKind> File<'_, H> {
         };
         if opts.names != Names::Only {
             out.push(p.status);
-            if p.status == b'M' && p.score != 0 {
+            if matches!(p.status, b'M' | b'T') && p.score != 0 {
                 write!(out, "{:03}", p.score).map_err(output_error)?;
             }
             let sep = if opts.z { 0 } else { b'\t' };
@@ -142,9 +142,13 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut rewritten;
-        let file = if opts.break_rewrites && file.pair.status == b'M' && file.pair.old.mode & 0o170000 == 0o100000 {
+        let file = if opts.break_rewrites
+            && (opts.filesystem || opts.detection == super::options::Detection::Off)
+            && file.pair.status == b'M'
+            && file.pair.old.mode & 0o170000 == 0o100000
+        {
             rewritten = file.pair.clone();
-            rewritten.score = super::rewrite::score(file.old, file.new);
+            rewritten.score = super::rewrite::score(file.old, file.new).unwrap_or_default();
             File { pair: &rewritten, ..file }
         } else {
             file
@@ -157,6 +161,11 @@ impl Render {
             return Ok(true);
         }
         let mut unified = opts.unified;
+        let anchors;
+        if !opts.anchors.is_empty() {
+            anchors = opts.anchors.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            unified.diff.algorithm = fori_diff::text::Algorithm::Patience(&anchors);
+        }
         let mut binary = false;
         let (old, new);
         let file = if let Some(drivers) = &opts.drivers {
@@ -235,7 +244,7 @@ impl Render {
         {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
         } else if rewrite {
-            super::rewrite::render(file.old, file.new, opts.patch.then_some(&mut self.hunks))?
+            super::rewrite::render(file.old, file.new, opts.patch.then_some(&mut self.hunks), opts.irreversible)?
         } else if opts.functions || !opts.ignored.is_empty() {
             let ignore =
                 |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
@@ -402,6 +411,9 @@ impl Render {
                 write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
             }
             out.push(b'\n');
+        }
+        if opts.irreversible && p.new.mode == 0 {
+            return Ok(());
         }
         let a = if p.old.mode == 0 { b"/dev/null".as_slice() } else { &self.a };
         let b = if p.new.mode == 0 { b"/dev/null".as_slice() } else { &self.b };
