@@ -137,10 +137,15 @@ fn finish<H: HashKind>(
         refs: b"",
         notes: b"",
     };
-    entry.render(&pretty::Format::default(), out)?;
+    let mut format = pretty::Format { use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
+    if format.use_map {
+        format.map.load_once(ctx)?;
+    }
+    entry.render(&format, out)?;
     let mut stat = Vec::new();
     let args = [
         OsString::from("--stat"),
+        OsString::from("--summary"),
         OsString::from(parent.to_string()),
         OsString::from(bad.to_string()),
         OsString::from("--"),

@@ -269,6 +269,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut follow = None;
     let mut follow_merges = false;
     let mut output = false;
+    let mut implicit_patch = false;
     let mut destination = None;
     let mut zero = false;
     let mut fallback = None;
@@ -513,10 +514,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--diff-merges=dense-combined" => {
                 non_dense = matches!(arg, b"-c" | b"--diff-merges=c" | b"--diff-merges=combined");
                 merge_diff = Some(MergeDiff::Combined);
-                if matches!(arg, b"-c" | b"--cc") {
-                    output = true;
-                    diff.push("-p".into());
-                }
+                implicit_patch |= matches!(arg, b"-c" | b"--cc");
             }
             b"--remerge-diff" | b"--diff-merges=remerge" | b"--diff-merges=r" => {
                 merge_diff = Some(MergeDiff::Remerge);
@@ -683,6 +681,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }))
     {
         return Err(Error::invalid("incompatible log options cannot be used together"));
+    }
+    if implicit_patch && !output {
+        diff.insert(0, "-p".into());
+        output = true;
     }
     let mut list = Listing::parse_log(ctx, &walk, !show && !output)?;
     let merge_range;

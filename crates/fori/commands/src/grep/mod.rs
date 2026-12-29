@@ -165,7 +165,12 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         let mut pending = Vec::new();
         for name in &opts.revisions {
             let id = revision::resolve_in(ctx, name.as_bytes(), &search.store)?.id;
-            let tree = revision::tree(&search.store, id, &mut Vec::new())?;
+            let (tree, _) = fori_history::peel(
+                &search.store,
+                id,
+                fori_history::Peel::To(fori_core::ObjectKind::Tree),
+                &mut Vec::new(),
+            )?;
             if let Some(download) = search.tree(ctx, tree, name.as_bytes(), &mut matches, &mut pending)? {
                 pending.push(nested::Pending { repo: None, download });
             }

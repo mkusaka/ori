@@ -231,6 +231,42 @@ def everyday(r):
     yield step('-c', 'blame.date=unix', 'blame', 'new.txt')
 
 
+def reflog_formats(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('rev-list', '-g', '--format=%h %gd:%gs %s', '--parents', 'HEAD')
+    yield step('rev-list', '-g', '--pretty=format:%H%x00%an', '--no-commit-header', 'HEAD')
+    yield step('rev-list', '--walk-reflogs', '--oneline', 'HEAD')
+    yield step('rev-list', '-g', '--format=%C(red)%h%Creset %s', '--color=always', 'HEAD')
+
+
+def history_options(r):
+    r.env['GIT_TEST_DATE_NOW'] = '1700049600'
+    seed(r)
+    r.setup('tag', '-a', 'version', '-m', 'version')
+    r.write('a', b'first\nsecond\n')
+    r.setup('commit', '-qam', 'café')
+    yield step('grep', '-c', 'first', 'version', 'HEAD')
+    yield step('last-modified', '--foo')
+    yield step('log', '--cc', '--stat', '-1')
+    yield step('log', '--cc', '--stat', '-p', '-1')
+    yield step('rev-parse', '--since=last.friday')
+    yield step('log', '-P', '--encoding=ISO-8859-1', '--format=%s', '--grep=.*caf()')
+
+
+def bisect_mailmap(r):
+    r.env.update(GIT_AUTHOR_NAME='Alias', GIT_AUTHOR_EMAIL='old@example.org')
+    r.write('.mailmap', b'Mapped <new@example.org> Alias <old@example.org>\n')
+    r.setup('add', '.mailmap')
+    seed(r)
+    r.write('marker', b'changed\n')
+    r.setup('add', 'marker')
+    r.setup('commit', '-qm', 'change')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    r.setup('bisect', 'start', 'main', 'main~2')
+    yield step('bisect', 'run', 'sh', '-c', 'test ! -f marker')
+
+
 def reflog_patches(r):
     seed(r)
     r.write('a', b'second\n')
@@ -476,6 +512,9 @@ cases = {
     'revision.reflog-limits': reflog_limits,
     'revision.bisect-gitlink': bisect_gitlink,
     'revision.everyday': everyday,
+    'revision.reflog-formats': reflog_formats,
+    'revision.history-options': history_options,
+    'revision.bisect-mailmap': bisect_mailmap,
     'revision.pretty-headers': pretty_headers,
     'revision.graph-tracking': graph_tracking,
     'revision.split-failure': split_failure,

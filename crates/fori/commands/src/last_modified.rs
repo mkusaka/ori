@@ -78,10 +78,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                         b't' => opts.trees = true,
                         b'z' => opts.nul = true,
                         _ => {
-                            return Err(Error::unsupported(format!(
-                                "unknown last-modified argument: {}",
-                                word.to_string_lossy()
-                            )));
+                            eprintln!("error: unknown last-modified argument: {}", word.to_string_lossy());
+                            return crate::help::usage_error(b"last-modified");
                         }
                     }
                 }

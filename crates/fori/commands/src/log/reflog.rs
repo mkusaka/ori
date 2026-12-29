@@ -88,6 +88,9 @@ pub(crate) fn show<H: HashKind>(
     let mut multiline = None;
     let mut patch = false;
     let mut abbreviate = !rev_list;
+    let mut rev_style = None;
+    let mut header = true;
+    let mut colour = None;
     let mut date = b"".as_slice();
     let separator = args
         .iter()
@@ -98,17 +101,21 @@ pub(crate) fn show<H: HashKind>(
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
-            b"--no-color" => (),
+            b"--no-color" | b"--color=never" => colour = Some(false),
+            b"--color" | b"--color=always" if rev_list => colour = Some(true),
             b"-g" | b"--walk-reflogs" if rev_list => (),
             b"--parents" => parents = true,
             b"--count" if rev_list => count = true,
             _ if crate::rev_list::walk_limit(&mut limits, value, &mut args)? => (),
+            b"--commit-header" | b"--no-commit-header" if rev_list => header = value == b"--commit-header",
+            b"--oneline" if rev_list => {
+                abbreviate = true;
+                rev_style = Some(b"oneline".as_slice());
+            }
             _ if rev_list
-                && (value.starts_with(b"--pretty")
-                    || value.starts_with(b"--format")
-                    || matches!(value, b"--oneline" | b"-p" | b"--patch")) =>
+                && let Some(style) = value.strip_prefix(b"--pretty=").or_else(|| value.strip_prefix(b"--format=")) =>
             {
-                return Err(Error::unsupported("rev-list reflog format"));
+                rev_style = Some(style);
             }
             b"-p" | b"--patch" => patch = true,
             b"-s" | b"--no-patch" => patch = false,
@@ -189,11 +196,27 @@ pub(crate) fn show<H: HashKind>(
     let reflog_filter = messages.compile(ctx, false)?;
     let filter = grep.compile(ctx, false)?;
     let mut identity = Vec::new();
-    let commit_date = if date.is_empty() { ctx.repo.config.get("log.date").unwrap_or_default() } else { date };
+    let commit_date =
+        if !rev_list && date.is_empty() { ctx.repo.config.get("log.date").unwrap_or_default() } else { date };
     let fields = compile(template, commit_date)?;
     let mut standard =
         pretty::Format { abbrev: abbreviate, show_parents: parents, date: commit_date.to_vec(), ..Default::default() };
-    if let Some(style) = multiline {
+    if let Some(style) = rev_style {
+        standard.select(&ctx.repo.config, style)?;
+        if standard.decorations() || matches!(standard.style.as_slice(), b"email" | b"mboxrd") {
+            return Err(Error::unsupported("rev-list reflog format"));
+        }
+        if standard.custom().is_some() {
+            standard.source = b"%S".to_vec();
+        }
+        if let Some(enabled) = colour {
+            standard.colour = ctx.colour("diff")?.force(enabled);
+        }
+        if standard.custom().is_some_and(|s| s.windows(3).any(|w| matches!(w, [b'%', b'a' | b'c', b'N' | b'E' | b'L'])))
+        {
+            standard.map.load(ctx)?;
+        }
+    } else if let Some(style) = multiline {
         standard.style = style.to_vec();
     }
     if (multiline.is_some() || filter.as_ref().is_some_and(super::MessageFilter::identities))
@@ -407,10 +430,15 @@ pub(crate) fn show<H: HashKind>(
             continue;
         }
         line.clear();
-        if oneline {
-            for oid in std::iter::once(id).chain(commit.parents().take(if parents { usize::MAX } else { 0 })) {
-                let short = abbreviate && (line.is_empty() || !rev_list);
-                if !line.is_empty() {
+        if oneline && (rev_style.is_none() || header && standard.custom().is_some()) {
+            if rev_style.is_some() {
+                line.extend_from_slice(b"commit ");
+            }
+            for (i, oid) in
+                std::iter::once(id).chain(commit.parents().take(if parents { usize::MAX } else { 0 })).enumerate()
+            {
+                let short = abbreviate && (i == 0 || !rev_list);
+                if i != 0 {
                     line.push(b' ');
                 }
                 let hex = oid.hex();
@@ -422,7 +450,10 @@ pub(crate) fn show<H: HashKind>(
             }
             if rev_list {
                 ctx.line(&line)?;
-                continue;
+                if rev_style.is_none() {
+                    continue;
+                }
+                line.clear();
             }
         }
         let entry = pretty::Entry {
@@ -436,6 +467,14 @@ pub(crate) fn show<H: HashKind>(
             refs: b"",
             notes: b"",
         };
+        if rev_list {
+            // rev-list uses the normal commit formatter, without log's %g fields.
+            entry.render(&standard, &mut line)?;
+            if !line.is_empty() {
+                ctx.line(&line)?;
+            }
+            continue;
+        }
         let who = pretty::Person::parse(record.committer, b"");
         for field in &fields {
             match field {

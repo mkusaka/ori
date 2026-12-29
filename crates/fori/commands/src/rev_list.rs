@@ -180,7 +180,7 @@ pub(crate) fn approximate(text: &str, author: bool) -> Result<u64> {
     } else {
         let mut day = None;
         let mut clock = None;
-        let mut words = text.split_ascii_whitespace();
+        let mut words = text.split(|c: char| c == '.' || c.is_ascii_whitespace()).filter(|s| !s.is_empty());
         while let Some(word) = words.next() {
             match word {
                 "at" => continue,

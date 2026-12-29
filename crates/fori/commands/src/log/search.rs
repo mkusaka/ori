@@ -77,12 +77,17 @@ impl<'a> Query<'a> {
                 Field::Committer => &mut committer,
             };
             for term in raw.split(|&b| b == b'\n') {
-                // For a boolean search a leading .* cannot change whether a
-                // literal occurs. Match bytes even in a non-UTF-8 output encoding.
+                // In a boolean search, leading .* and trailing empty Perl
+                // captures do not affect a literal match. Keep the original bytes.
+                let mut literal = term.strip_prefix(b".*").unwrap_or(term);
+                if syntax == Syntax::Perl {
+                    while let Some(rest) = literal.strip_suffix(b"()") {
+                        literal = rest;
+                    }
+                }
                 if !colour
                     && !self.fold
                     && syntax != Syntax::Fixed
-                    && let Some(literal) = term.strip_prefix(b".*")
                     && !literal.is_empty()
                     && crate::grep::pattern::fixed(literal)
                 {
