@@ -34,10 +34,13 @@ const LIST: &str = "usage: git hook list [--allow-unknown-hook-name] [-z] [--sho
 ";
 
 #[derive(Clone, Copy)]
-pub(crate) struct Event<'a>(&'a str);
+pub(crate) struct Event<'a> {
+    name: &'a str,
+    pub(crate) jobs: usize,
+}
 impl<'a> Event<'a> {
     pub(crate) fn name(self) -> &'a str {
-        self.0
+        self.name
     }
 }
 
@@ -74,6 +77,7 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut allow = false;
     let mut ignore = false;
     let mut file = None;
+    let mut jobs = 0;
     let mut name = None;
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
@@ -96,13 +100,29 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
                 let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
                 file = Some(path.as_os_str());
             }
-            b"--jobs" | b"-j" => {
-                let Some(n) = args.next() else { return Ok(ExitStatus::Usage) };
-                if n != "1" && n != "0" {
-                    return Err(Error::unsupported("hook jobs"));
-                }
+            b"--no-jobs" => jobs = 0,
+            flag if flag == b"--jobs" || flag.starts_with(b"--jobs=") || flag.starts_with(b"-j") => {
+                let short = flag.starts_with(b"-j");
+                let value = match flag {
+                    b"--jobs" | b"-j" => args.next().map(|a| a.as_bytes()),
+                    _ => Some(&flag[if short { 2 } else { 7 }..]),
+                };
+                let flag = if short { "switch `j'" } else { "option `jobs'" };
+                let Some(n) = value.and_then(|v| fori_repo::config_integer(v).ok()) else {
+                    let reason = match value {
+                        None => "requires a value",
+                        Some([]) => "expects a numerical value",
+                        Some(_) => "expects an integer value with an optional k/m/g suffix",
+                    };
+                    eprintln!("error: {flag} {reason}");
+                    return Ok(ExitStatus::Usage);
+                };
+                let Ok(n) = i32::try_from(n) else {
+                    eprintln!("error: value {n} for {flag} not in range [{},{}]", i32::MIN, i32::MAX);
+                    return Ok(ExitStatus::Usage);
+                };
+                jobs = n;
             }
-            b"-j1" | b"--jobs=1" | b"-j0" | b"--jobs=0" => (),
             bytes if bytes.starts_with(b"--to-stdin=") => {
                 file = bytes.strip_prefix(b"--to-stdin=").map(OsStr::from_bytes)
             }
@@ -111,6 +131,15 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             _ => name = Some(arg),
         }
     }
+    let jobs = match jobs {
+        -1 => std::thread::available_parallelism().map_or(1, usize::from),
+        0.. => jobs as usize,
+        _ => {
+            return Err(Error::invalid(format!(
+                "invalid value for -j: {jobs} (use -1 for CPU count or a positive integer)"
+            )));
+        }
+    };
     let Some(name) = name else { return Ok(ExitStatus::Usage) };
     let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
     if !allow && !Hooks::is_known(name) {
@@ -133,15 +162,16 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         };
         return list(hooks, out, name, scope, end);
     }
+    let event = Event { name, jobs };
     let arguments: Vec<_> = args.map(OsString::as_os_str).collect();
     let (outcome, status) = match site {
         Site::Repository(ctx) => {
-            let input = file.map(|path| ctx.cwd.join(path));
-            ctx.hook_status(Hook::Explicit(Event(name), &arguments, input.as_deref()))?
+            let input = file.map(|path| crate::push::push_dir(ctx).join(path));
+            ctx.hook_status(Hook::Explicit(event, &arguments, input.as_deref()))?
         }
         Site::Outside(ctx) => {
             let input = file.map(|path| ctx.cwd.join(path));
-            ctx.explicit_hook(Event(name), &arguments, input.as_deref())?
+            ctx.explicit_hook(event, &arguments, input.as_deref())?
         }
     };
     if outcome == Outcome::Absent && !ignore {

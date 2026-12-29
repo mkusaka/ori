@@ -681,12 +681,16 @@ impl Session {
                 let mut perf = format!("{indent}label:{label}");
                 let mut fields =
                     format!("\"nesting\":{nesting},\"category\":{},\"label\":{}", json(category), json(label));
-                // The hook dispatcher runs the list serially.
-                if category == "hook" && !leaving {
-                    perf.push_str(" max:1");
-                    fields.push_str(",\"msg\":\"max:1\"");
-                }
-                if let Some(fori_core::trace::Detail::Number(n)) = detail {
+                if category == "hook" {
+                    if !leaving {
+                        let jobs = match detail {
+                            Some(fori_core::trace::Detail::Number(n)) => n,
+                            _ => 1,
+                        };
+                        let _ = write!(perf, " max:{jobs}");
+                        let _ = write!(fields, ",\"msg\":\"max:{jobs}\"");
+                    }
+                } else if let Some(fori_core::trace::Detail::Number(n)) = detail {
                     let _ = write!(perf, " {n}");
                     let _ = write!(fields, ",\"msg\":\"{n}\"");
                 }

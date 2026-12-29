@@ -272,7 +272,7 @@ fn pushes<H: HashKind>(
     if rows.is_empty() {
         return Ok(());
     }
-    rows.sort_by_key(|r| r.0);
+    rows.sort_by_key(|r| (r.0, r.1));
     out.extend_from_slice(if rows.len() == 1 {
         b"  Local ref configured for 'git push'"
     } else {
