@@ -368,6 +368,7 @@ pub(super) fn multiple<H: HashKind>(
     opts: &Options,
     names: &[OsString],
     inherited: Option<&[u8]>,
+    parallel: bool,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
     let mut plans = Vec::new();
@@ -384,7 +385,11 @@ pub(super) fn multiple<H: HashKind>(
         let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
         let mut child = opts.clone();
         child.append = opts.append || !plans.is_empty();
-        let args = ["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into(), name.clone()];
+        let mut args = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
+        if parallel {
+            args.push("--end-of-options".into());
+        }
+        args.push(name.clone());
         let action = super::action(b"fetch", &args);
         let request = Request {
             action: inherited.unwrap_or(&action),

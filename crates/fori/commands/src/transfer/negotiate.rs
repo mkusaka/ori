@@ -294,6 +294,7 @@ pub(super) fn start_with<H: HashKind>(
     algorithm: Algorithm,
     wants: &[Id<H>],
     tips: &[Id<H>],
+    include: &std::collections::BTreeSet<Id<H>>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
@@ -302,7 +303,11 @@ pub(super) fn start_with<H: HashKind>(
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
     if !stateful && !session.supports_rounds() {
-        return finish(session, tips, change);
+        if include.is_empty() {
+            return finish(session, tips, change);
+        }
+        let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id))).copied().collect();
+        return finish(session, &offers, change);
     }
     let mut history = History::new(store, Default::default());
     let mut queue = Queue::default();
@@ -317,9 +322,12 @@ pub(super) fn start_with<H: HashKind>(
         let mut request = wants;
         loop {
             haves.clear();
+            if !request.is_empty() {
+                haves.extend(include);
+            }
             for _ in 0..32 {
                 let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
-                if store.stored(&id)? {
+                if !include.contains(&id) && store.stored(&id)? {
                     haves.push(id);
                 }
             }
@@ -346,16 +354,19 @@ pub(super) fn start_with<H: HashKind>(
             fori_core::trace::region_detail("negotiation_v2", "round", Some(fori_core::trace::Detail::Number(rounds)));
         haves.clear();
         haves.extend_from_slice(&common);
+        // Includes are offers in each request, not roots for the history walk.
+        haves.extend(include.iter().filter(|id| !common.contains(id)));
+        let before = haves.len();
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
             // Parents may have been read from a still-private repack.
-            if store.stored(&id)? {
+            if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);
             }
         }
         // Even a short last batch needs acknowledgments. Sending done with
         // it would skip the server's ready/delimiter transition entirely.
-        let added = haves.len() - common.len();
+        let added = haves.len() - before;
         unanswered = unanswered.saturating_add(added);
         fori_core::trace::number("negotiation_v2", "haves_added", added);
         fori_core::trace::number("negotiation_v2", "in_vain", unanswered);

@@ -24,6 +24,20 @@ def listing(r):
     yield step('-c', 'protocol.file.allow=never', 'ls-remote', '.')
 
 
+def legacy_listing(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    caps = b'symref=HEAD:refs/heads/main symref=refs/remotes/up/HEAD:refs/remotes/up/main object-format='+r.algo.encode()
+    lines = [oid+b' HEAD\0'+caps, oid+b' refs/heads/main', oid+b' refs/remotes/up/HEAD', oid+b' refs/remotes/up/main']
+    r.write('input', b''.join(b'%04x'%(len(line)+5)+line+b'\n' for line in lines)+b'0000')
+    r.write('send', b'#!/bin/sh\ncat input\ncat\n').chmod(0o755)
+    yield step('ls-remote', '--symref', '--upload-pack=./send', '.')
+    r.write('input', b'0000')
+    yield step('ls-remote', '--exit-code', '--upload-pack=./send', '.')
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.parent)
+    yield step('-C', '..', 'ls-remote', '--sort=authordate', 'repo')
+
+
 def ssh_script(r):
     script = r.write('../ssh', b'''#!/bin/sh
 if test "$1" = -o; then shift 2; fi
@@ -168,8 +182,10 @@ def remote_query(r):
     r.setup('fetch', '-q', 'peer')
     r.setup('update-ref', 'refs/remotes/peer/obsolete', 'HEAD')
     yield step('remote', 'show', 'peer')
+    r.setup('symbolic-ref', 'refs/remotes/peer/HEAD', 'refs/remotes/peer/obsolete')
     yield step('remote', 'prune', '--dry-run', 'peer')
     yield step('remote', 'prune', 'peer')
+    r.setup('symbolic-ref', '-d', 'refs/remotes/peer/HEAD')
     r.setup('config', '--add', 'remote.peer.fetch', 'refs/heads/main:refs/heads/upstream')
     r.setup('update-ref', 'refs/heads/upstream', 'HEAD')
     yield step('remote', 'show', '-n', 'peer')
@@ -1051,6 +1067,22 @@ def negotiation_transfer(r):
     yield step('fetch', '--negotiation-tip='+zero, 'origin')
 
 
+def negotiation_include(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    for name in ('extra1', 'extra2'):
+        r.setup('commit', '--allow-empty', '-qm', name)
+        r.setup('tag', name)
+    r.setup('config', 'remote.origin.negotiationInclude', 'refs/tags/extra*')
+    for version, args in [('2', []), ('2', ['--negotiation-include=extra2']), ('0', ['--negotiation-include=extra2'])]:
+        r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'next')
+        packets = yield from fetch_packets(r, '-c', 'protocol.version='+version, 'fetch', '--no-tags',
+                                           '--negotiation-restrict=HEAD~2', *args, 'origin')
+        assert b'fetch> have '+r.setup('rev-parse', 'extra2').strip() in packets
+        assert (b'fetch> have '+r.setup('rev-parse', 'extra1').strip() in packets) == (not args)
+
+
 def negotiation_config(r):
     r.write('.git/FETCH_HEAD', b'old\n')
     yield step('-c', 'fetch.negotiationAlgorithm', 'fetch')
@@ -1088,6 +1120,16 @@ def remote_update(r):
     yield step('fetch', 'pair')
     yield step('fetch', 'pair', 'main')
     yield step('remote', 'update', 'first', 'other')
+
+
+def fetch_parallel_actions(r):
+    seed(r)
+    for name in ('first', 'second'):
+        r.setup('remote', 'add', name, '.')
+    yield step('fetch', '--jobs=2', '--no-write-fetch-head', '--all')
+    for name in ('first', 'second'):
+        action = r.setup('reflog', 'show', '-1', '--format=%gs', name+'/main')
+        assert b'--end-of-options '+name.encode()+b':' in action
 
 
 def fetch_all(r):
@@ -1722,6 +1764,9 @@ def fetch_directory_conflict(r, backend='files'):
     r.setup('branch', 'blocked')
     r.setup('branch', 'other')
     r.setup('-C', dest, 'update-ref', 'refs/remotes/origin/blocked/file', 'HEAD')
+    yield step('-C', dest, 'fetch', '--atomic', 'origin')
+    assert not r.setup('-C', dest, 'for-each-ref', 'refs/remotes/origin/other')
+    assert not (r.base/'df/.git/FETCH_HEAD').read_bytes()
     yield step('-C', dest, 'fetch', 'origin')
     r.setup('-C', dest, 'rev-parse', '--verify', 'refs/remotes/origin/other')
     r.setup('-C', dest, 'pack-refs', '--all')
@@ -2758,6 +2803,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.populated-boundary': lambda r: populated_shallow(r, by_id=True),
          'fetch.reftable-conflict': lambda r: fetch_directory_conflict(r, 'reftable'),
          'fetch.policy': fetch_policy,
+         'fetch.parallel-actions': fetch_parallel_actions,
+         'fetch.negotiation-include': negotiation_include,
+         'ls-remote.legacy': legacy_listing,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),

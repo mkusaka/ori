@@ -98,6 +98,14 @@ impl Upload {
         let output = child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?;
         Ok(Self { input: Box::new(input), output: Box::new(output), child: Some(child) })
     }
+    // A legacy listing helper may echo the client's final flush before exiting.
+    pub(crate) fn drain_flush(&mut self) -> io::Result<()> {
+        if self.child.is_some() {
+            drop(std::mem::replace(&mut self.input, Box::new(io::sink())));
+            io::copy(&mut io::Read::take(&mut self.output, 4), &mut io::sink())?;
+        }
+        Ok(())
+    }
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         drop(self.output);

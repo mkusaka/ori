@@ -48,7 +48,7 @@ struct Capabilities {
     atomic: bool,
     delete: bool,
     unborn: bool,
-    head: Option<Vec<u8>>,
+    symrefs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     client_sid: Option<&'static str>,
     server_option: bool,
     accepted_promisors: Box<[u8]>,
@@ -129,9 +129,11 @@ impl Capabilities {
                 self.unborn = value.split(|&c| c == b' ').any(|feature| feature == b"unborn");
             }
             b"symref" => {
-                if let Some(name) = value.strip_prefix(b"HEAD:") {
+                let mut fields = value.splitn(2, |&b| b == b':');
+                if let (Some(name), Some(target)) = (fields.next(), fields.next()) {
                     check_name(name)?;
-                    self.head = Some(name.to_vec());
+                    check_name(target)?;
+                    self.symrefs.insert(name.to_vec(), target.to_vec());
                 }
             }
             _ => {}
@@ -341,7 +343,7 @@ impl Negotiated {
                             check_name(name)?;
                             if !(id.is_null() && name == b"capabilities^{}") {
                                 advertised.insert(id);
-                                let symref = if name == b"HEAD" { self.caps.head.as_deref() } else { None };
+                                let symref = self.caps.symrefs.get(name).map(Vec::as_slice);
                                 emit(Reference { name, id: Some(id), symref, peeled: None })?;
                             }
                         }
@@ -428,6 +430,7 @@ impl<H: HashKind> Session<H> {
         {
             child.input.write_all(b"0000")?;
             crate::packet::sent(b"0000");
+            child.drain_flush()?;
         }
         self.upload.finish()
     }

@@ -121,11 +121,13 @@ pub(crate) fn prepare<'a, H: HashKind>(
     Ok(rows)
 }
 
-impl<H: HashKind> Mapped<'_, H> {
+impl<H: HashKind, State> Update<'_, H, State> {
     pub(crate) fn virtual_tree(&self, empty: Id<H>) -> bool {
         self.dest.is_none() && self.new == empty && Id::<H>::from_hex(self.source) == Some(empty)
     }
+}
 
+impl<H: HashKind> Mapped<'_, H> {
     fn decide(&self, history: &mut History<'_, H>, store: &ObjectStore<H>) -> Result<Action> {
         let kind = store.header(&self.new)?.0;
         if self.source.starts_with(b"refs/heads/") && kind != ObjectKind::Commit {

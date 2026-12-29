@@ -91,7 +91,7 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
                         .binary_search_by(|(dst, _)| short(dst).cmp(short(target)).then(dst.as_slice().cmp(target)))
                         .is_ok()
                 {
-                    dangling.push(row.name.to_vec());
+                    dangling.push((row.name.to_vec(), target.to_vec()));
                 }
             }
             Ok(())
@@ -99,9 +99,10 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
         if !dry {
             refs::publish(ctx, &*store, &edits, false)?;
         }
-        for sym in dangling {
-            let verb = if dry { b"will become".as_slice() } else { b"has become" };
-            out.extend_from_slice(&[b" ".as_slice(), sym.as_slice(), b" ", verb, b" dangling!\n"].concat());
+        for (sym, target) in dangling {
+            let verb = if dry { b" will become".as_slice() } else { b" has become" };
+            let when = if dry { b" is deleted\n".as_slice() } else { b" was deleted\n" };
+            out.extend_from_slice(&[b" ".as_slice(), &sym, verb, b" dangling after ", &target, when].concat());
         }
         return Ok(());
     }

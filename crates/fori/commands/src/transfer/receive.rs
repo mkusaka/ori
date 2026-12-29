@@ -224,7 +224,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    let haves = Haves { local: seeds, alternates: Vec::new(), restricted: None };
+    let haves = Haves { local: seeds, alternates: Vec::new(), restricted: None, include: Default::default() };
     match receive(options, session, depth, refs, store, (tips.collect(), &mut []), haves)? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
@@ -261,6 +261,12 @@ pub(crate) fn unadvertised<H: HashKind>(id: Id<H>) -> Error {
     Error::invalid(format!("Server does not allow request for unadvertised object {id}"))
 }
 
+pub(crate) struct FetchTips<H: HashKind> {
+    pub restricted: Option<Vec<Id<H>>>,
+    pub include: Vec<Id<H>>,
+    pub empty: Id<H>,
+}
+
 pub(crate) fn try_fetch<H: HashKind>(
     options: &Options<'_, '_>,
     session: Download<H>,
@@ -268,7 +274,7 @@ pub(crate) fn try_fetch<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     rows: &mut [super::updates::Mapped<'_, H>],
-    (restricted, empty): (Option<Vec<Id<H>>>, Id<H>),
+    FetchTips { restricted, include, empty }: FetchTips<H>,
 ) -> Result<Receipt<H>> {
     // fetch-pack sorts by advertised name; keep the update and FETCH_HEAD order intact.
     let mut wanted: Vec<_> = rows.iter().filter(|row| !row.virtual_tree(empty)).collect();
@@ -284,15 +290,16 @@ pub(crate) fn try_fetch<H: HashKind>(
     {
         crate::rev_list::alternate_refs(options.ctx, store, &mut alternates)?;
     }
-    let haves = Haves { local: Vec::new(), alternates, restricted };
+    let haves = Haves { local: Vec::new(), alternates, restricted, include: include.into_iter().collect() };
     receive(options, session, depth, refs, store, (tips, rows), haves)
 }
 
-// Only local tips may bound connectivity. The other two sets govern wire offers.
+// Only local tips may bound connectivity. The other sets govern wire offers.
 struct Haves<H: HashKind> {
     local: Vec<Id<H>>,
     alternates: Vec<Id<H>>,
     restricted: Option<Vec<Id<H>>>,
+    include: std::collections::BTreeSet<Id<H>>,
 }
 
 fn receive<H: HashKind>(
@@ -302,7 +309,7 @@ fn receive<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
-    Haves { local: mut haves, mut alternates, mut restricted }: Haves<H>,
+    Haves { local: mut haves, mut alternates, mut restricted, include }: Haves<H>,
 ) -> Result<Receipt<H>> {
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -459,6 +466,14 @@ fn receive<H: HashKind>(
     // server's own shallow roots may be far outside the requested history.
     let explicit_http_depth = session.http_legacy() && depth.is_some();
     // Restrict wire offers only. A user-supplied tip must never stop the closure walk.
+    let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
+    let direct =
+        filtered || depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth();
+    if !include.is_empty() && (unfiltered || direct) {
+        let offers = restricted.get_or_insert_with(|| haves.clone());
+        offers.retain(|id| !include.contains(id));
+        offers.extend(&include);
+    }
     let offers = restricted.as_mut().unwrap_or(&mut haves);
     let date_order = session.http_legacy() && offers.len() >= 16;
     if date_order {
@@ -473,7 +488,6 @@ fn receive<H: HashKind>(
         dated.sort_unstable();
         offers.extend(dated.into_iter().map(|(_, id)| id));
     }
-    let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     let links =
         if filtered && !unfiltered && options.filter.omits_trees() { Check::TreePromises } else { Check::Normal };
     let stream = if unfiltered {
@@ -481,11 +495,7 @@ fn receive<H: HashKind>(
             boundary.change(id, true).map_err(transport_error)?;
         }
         session.fetch(&wants, offers).map_err(transport_error)?
-    } else if filtered
-        || depth.is_some()
-        || !boundary.original.is_empty()
-        || accept_boundary && session.supports_depth()
-    {
+    } else if direct {
         let original = std::mem::take(&mut boundary.original);
         let direct_v2 = session.supports_rounds();
         let stream = session
@@ -515,7 +525,7 @@ fn receive<H: HashKind>(
             alternates.extend_from_slice(offers);
             &alternates
         };
-        negotiate::start_with(session, store, options.algorithm, &wants, tips, |id, add| {
+        negotiate::start_with(session, store, options.algorithm, &wants, tips, &include, |id, add| {
             boundary.source_change(id, add)
         })?
     };
@@ -748,7 +758,10 @@ fn install<'a, H: HashKind>(
     };
     let uris = std::mem::take(&mut stream.uris);
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
-    stream.finish().map_err(transport_error)?;
+    stream.finish().map_err(|e| match e.kind() {
+        std::io::ErrorKind::Other => Error::io("finish upload", "remote", e),
+        _ => transport_error(e),
+    })?;
     // Keep all URI packs private until the last response has arrived intact.
     let mut staged = Vec::with_capacity(uris.len());
     for (hash, uri) in uris {

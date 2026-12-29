@@ -41,6 +41,7 @@ struct Options {
     default_mode: Option<Mode>,
     jobs: Option<usize>,
     restrict: Vec<Vec<u8>>,
+    include: Vec<Vec<u8>>,
     prefix: Vec<u8>,
     depth: Option<fori_net::protocol::Depth>,
     atomic: bool,
@@ -194,7 +195,7 @@ fn execute_for<H: HashKind>(
             continue;
         }
         match opt {
-            b"--" => options = false,
+            b"--" | b"--end-of-options" => options = false,
             b"--refetch" => opts.refetch = true,
             b"--no-ipv4" | b"--no-ipv6" => {
                 eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&opt[2..]));
@@ -238,6 +239,11 @@ fn execute_for<H: HashKind>(
             b"--dry-run" => opts.dry_run = true,
             b"--no-tags" | b"-n" => opts.tags = Tags::None,
             b"--negotiate-only" => probe = true,
+            b"--negotiation-include" => {
+                let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
+                opts.include.push(tip.to_vec());
+            }
+            _ if let Some(tip) = opt.strip_prefix(b"--negotiation-include=") => opts.include.push(tip.to_vec()),
             b"--negotiation-restrict" | b"--negotiation-tip" => {
                 let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
                 tips.push(tip);
@@ -371,7 +377,7 @@ fn execute_for<H: HashKind>(
             many = true;
         }
     }
-    if (all || many) && !tips.is_empty() {
+    if (all || many) && (!tips.is_empty() || !opts.include.is_empty()) {
         return Err(Error::unsupported("negotiation tips with multiple remotes"));
     }
     if (all || many) && opts.upload.is_some() {
@@ -449,6 +455,9 @@ fn execute_for<H: HashKind>(
         tips = remote.field(config, b".negotiationrestrict")?;
     }
     opts.restrict = tips.into_iter().map(<[u8]>::to_vec).collect();
+    if opts.include.is_empty() {
+        opts.include = remote.field(config, b".negotiationinclude")?.into_iter().map(<[u8]>::to_vec).collect();
+    }
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
     let configured_filter = configured_filter.filter(|_| !opts.no_filter).map(receive::blob_filter).transpose()?;
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
@@ -619,13 +628,23 @@ fn fetch_many(
     if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
+    let jobs = match opts.jobs {
+        Some(n) => n,
+        None => usize::try_from(ctx.repo.config.integer("fetch.parallel", 1)?)
+            .map_err(|_| Error::invalid("fetch.parallel cannot be negative"))?,
+    };
+    let parallel = names.len() > 1
+        && match jobs {
+            0 => std::thread::available_parallelism().is_ok_and(|n| n.get() > 1),
+            n => n > 1,
+        };
     if !names.is_empty() {
         match ctx.repo.layout.format {
             Format::Sha1 if submodules::needed::<Sha1>(ctx, opts)? => {
-                return submodules::multiple::<Sha1>(ctx, opts, names, inherited);
+                return submodules::multiple::<Sha1>(ctx, opts, names, inherited, parallel);
             }
             Format::Sha256 if submodules::needed::<Sha256>(ctx, opts)? => {
-                return submodules::multiple::<Sha256>(ctx, opts, names, inherited);
+                return submodules::multiple::<Sha256>(ctx, opts, names, inherited, parallel);
             }
             _ => (),
         }
@@ -672,6 +691,9 @@ fn fetch_many(
         let mut arg = OsString::from("--server-option=");
         arg.push(OsStr::from_bytes(value));
         child.push(arg);
+    }
+    if parallel {
+        child.push("--end-of-options".into());
     }
     let mut status = ExitStatus::Success;
     for name in names {
@@ -761,7 +783,7 @@ fn fetch<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     if submodules::needed::<H>(ctx, &request.opts)? {
-        if !request.opts.restrict.is_empty() {
+        if !request.opts.restrict.is_empty() || !request.opts.include.is_empty() {
             return Err(Error::unsupported("negotiation tips with recursive fetch"));
         }
         return submodules::fetch::<H>(ctx, request, peer, out, deferred);
@@ -772,6 +794,7 @@ fn fetch<H: HashKind>(
     let ids = (!opts.restrict.is_empty())
         .then(|| transfer::negotiate::resolve(ctx, &store, opts.restrict.iter().map(Vec::as_slice), false))
         .transpose()?;
+    let include = transfer::negotiate::resolve(ctx, &store, opts.include.iter().map(Vec::as_slice), true)?;
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
         FollowHead::Never
     } else {
@@ -959,42 +982,42 @@ fn fetch<H: HashKind>(
         wire.request_tags();
     }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
-    let installed =
-        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, (ids, empty_tree)) {
-            Ok(receive::Receipt::Success(pack)) => pack,
-            Ok(receive::Receipt::Shallow(pack, rejected)) => {
-                rows.retain(|row| {
-                    if rejected.binary_search(&row.new).is_err() {
-                        return true;
-                    }
-                    let name = row.dest.map_or(row.source, |dest| dest.as_bytes());
-                    eprintln!(
-                        "warning: rejected {} because shallow roots are not allowed to be updated",
-                        String::from_utf8_lossy(name)
-                    );
-                    false
-                });
-                pack
+    let tips = receive::FetchTips { restricted: ids, include, empty: empty_tree };
+    let installed = match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, tips) {
+        Ok(receive::Receipt::Success(pack)) => pack,
+        Ok(receive::Receipt::Shallow(pack, rejected)) => {
+            rows.retain(|row| {
+                if rejected.binary_search(&row.new).is_err() {
+                    return true;
+                }
+                let name = row.dest.map_or(row.source, |dest| dest.as_bytes());
+                eprintln!(
+                    "warning: rejected {} because shallow roots are not allowed to be updated",
+                    String::from_utf8_lossy(name)
+                );
+                false
+            });
+            pack
+        }
+        Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
+        Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+        failure => {
+            if let Err(error) | Ok(receive::Receipt::Incomplete(error)) = failure {
+                eprintln!("error: {error}");
             }
-            Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
-            Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
-            failure => {
-                if let Err(error) | Ok(receive::Receipt::Incomplete(error)) = failure {
-                    eprintln!("error: {error}");
-                }
-                // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
-                // when unbundle or connectivity failed before the first update.
-                if write_head && !opts.append {
-                    fetch_head::<H>(ctx, &[], &remote.url, false)?;
-                }
-                if opts.atomic {
-                    ctx.hook(effects::hooks::Hook::Reference(fori_refs::Phase::Aborted, b""))?;
-                } else {
-                    effects::refs::publish(ctx, &*refs, &[], false)?;
-                }
-                return Ok(ExitStatus::Failure);
+            // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
+            // when unbundle or connectivity failed before the first update.
+            if write_head && !opts.append {
+                fetch_head::<H>(ctx, &[], &remote.url, false)?;
             }
-        };
+            if opts.atomic {
+                ctx.hook(effects::hooks::Hook::Reference(fori_refs::Phase::Aborted, b""))?;
+            } else {
+                effects::refs::publish(ctx, &*refs, &[], false)?;
+            }
+            return Ok(ExitStatus::Failure);
+        }
+    };
     let backfill;
     let mut tag_pack = None;
     if plan.follow_tags {
@@ -1051,12 +1074,11 @@ fn fetch<H: HashKind>(
         widths.resize(ids.len(), 0);
         store.abbreviations(&ids, crate::revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
     }
-    // Git builtin/fetch.c:fetch_and_consume_refs unlocks its own packs
-    // before commit_ref_transaction invokes the reference hooks.
-    drop((installed, tag_pack));
     if write_head && !(opts.atomic && opts.append) {
         fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url, opts.append)?;
     }
+    // Protect the packs through FETCH_HEAD, but release before reference hooks as Git does.
+    drop((installed, tag_pack));
     if !(rejected && opts.atomic) {
         // The transaction owns all attempted edits, including failures,
         // for all hook phases. Never replay a rejected or uncertain batch.
@@ -1070,6 +1092,13 @@ fn fetch<H: HashKind>(
         let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode) {
             Ok(paths) => paths,
             Err(error) if opts.atomic => {
+                // REF_TRANSACTION_ERROR_NAME_CONFLICT aborts the entire atomic fetch.
+                if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '"))
+                {
+                    report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
+                    eprintln!("error: {error}");
+                    return Ok(ExitStatus::Code(254));
+                }
                 let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
                 vec![fori_refs::Rejection::Locked(path.clone())]
             }
@@ -1324,11 +1353,27 @@ fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error)
         }
         return Err(open);
     }
+    if matches!(error.reason(), fori_core::Reason::Io { action: "finish upload", .. }) {
+        eprintln!("error: {error}");
+        return Ok(ExitStatus::Failure);
+    }
     Err(error)
 }
 
 fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
     let file = effects::fetch_head::FetchHead::open(&ctx.repo.layout.git_dir, append)?;
+    // A concurrent immediate prune can retire loose tips while opening FETCH_HEAD.
+    let tips: Vec<_> = rows.iter().filter(|r| r.entry != Entry::Tracking && r.action != Action::Same).collect();
+    if !tips.is_empty() {
+        let ids: Vec<_> = tips.iter().map(|r| r.new).collect();
+        let mut present = Vec::new();
+        ctx.objects::<H>()?.probe(&ids, &mut present)?;
+        for (row, found) in tips.into_iter().zip(present) {
+            if !found && !row.virtual_tree(fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?) {
+                return Err(Error::invalid("fetched object disappeared before FETCH_HEAD publication"));
+            }
+        }
+    }
     let anonymous = transfer::anonymize(url);
     let url = display_url(&anonymous);
     let mut data = Vec::new();

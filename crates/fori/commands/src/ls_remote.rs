@@ -190,6 +190,11 @@ fn execute(
                 opts.version = match sort.strip_prefix(b"-").unwrap_or(sort) {
                     b"refname" => false,
                     b"version:refname" | b"v:refname" => true,
+                    b"authordate" if layout.is_none() => {
+                        return Err(Error::invalid(
+                            "not a git repository, but the field 'authordate' requires access to object data",
+                        ));
+                    }
                     _ => return Err(Error::unsupported("ls-remote sort key")),
                 };
             }
