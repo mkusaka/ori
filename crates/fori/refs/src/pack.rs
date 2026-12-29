@@ -101,7 +101,7 @@ impl<H: HashKind> Files<H> {
         auto: bool,
         prune_loose: bool,
         selected: impl Fn(&[u8]) -> bool,
-        peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
     ) -> Result<()> {
         if auto && !self.pack_required(&selected)? {
             return Ok(());
@@ -123,7 +123,17 @@ impl<H: HashKind> Files<H> {
                 continue;
             }
             if let Target::Direct(id, _) = target {
-                records.insert(name, (*id, Peel::Unknown));
+                // Validate before replacing an older packed value or scheduling loose pruning.
+                let state = match peel(*id) {
+                    Ok(Some(target)) => Peel::Peeled(target),
+                    Ok(None) => Peel::NotTag,
+                    Err(e) if matches!(e.reason(), Reason::Missing(hex) if *hex == id.to_string()) => {
+                        eprintln!("error: {} does not point to a valid object!", String::from_utf8_lossy(key));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                records.insert(name, (*id, state));
                 if prune_loose {
                     candidates.push((name, *id));
                 }

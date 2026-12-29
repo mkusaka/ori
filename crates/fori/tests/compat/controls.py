@@ -54,6 +54,15 @@ elif change == 'stat':
     body = index.read_bytes()[:-20]
     body = body[:12]+bytes(24)+body[36:]
     index.write_bytes(body+hashlib.sha1(body).digest())
+elif change in ('zero-size', 'missing-smudge') and args[0] == 'mv' and '-nf' not in args:
+    index = Path('.git/index')
+    body = bytearray(index.read_bytes()[:-20])
+    path, before, after = ((b'out/a', 2, 0) if change == 'zero-size' else (b'new/dir/sibling', 0, 7))
+    # SHA-1 v2: cached size, object ID and flags immediately precede the path.
+    offset = body.index(path + bytes(1)) - (4 + 20 + 2)
+    assert int.from_bytes(body[offset:offset+4], 'big') == before
+    body[offset:offset+4] = after.to_bytes(4, 'big')
+    index.write_bytes(body + hashlib.sha1(body).digest())
 elif change == 'lock':
     Path('.git/index.lock').touch()
 elif change == 'object':
@@ -91,6 +100,8 @@ def main():
     failed = False
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
                            ('table-log','reftable/'),('stat','stat'),('hook','events'),('lock','index.lock'),
+                           ('zero-size','metadata'),
+                           ('missing-smudge','metadata'),
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
                            ('unreachable','objects'),('orphan','pack-'),('symlink','repo/link'),
                            ('hook-env','events'),('unsupported-touch','identity'),('unlink','hardlinks'),
@@ -106,6 +117,8 @@ def main():
             wrapper.chmod(0o755)
             scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit',
                         'object':'add.seed','stat':'add.seed','child':'hook.pre-commit',
+                        'zero-size':'ordinary.batch-options',
+                        'missing-smudge':'nested.move-parent',
                         'diagnostic':'cat-file.unknown','quiet':'cat-file.unknown',
                         'summary':'commit.seed','no-summary':'commit.seed',
                         'tmp-extra':'index-pack.truncated','tmp-clean':'index-pack.truncated'

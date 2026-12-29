@@ -212,9 +212,13 @@ def move_modules(r):
 def move_parent(r):
     module_worktree(r)
     r.setup('submodule', 'absorbgitdirs', 'dir/sub')
-    r.write('dir/sibling', b'staged\n')
+    # Keep the same-size edit racily clean across a clock tick: mv must smudge it.
+    r.setup('config', 'core.trustctime', 'false')
+    stamp = (1700000000,) * 2
+    os.utime(r.write('dir/sibling', b'staged\n'), stamp)
     r.setup('add', 'dir/sibling')
-    r.write('dir/sibling', b'edited\n')
+    os.utime(r.cwd / '.git/index', stamp)
+    os.utime(r.write('dir/sibling', b'edited\n'), stamp)
     (r.cwd / 'new').mkdir()
     yield step('mv', 'dir', 'new')
     yield step('-C', 'new/dir/sub', 'status', '--porcelain')

@@ -91,29 +91,13 @@ WRAP(close)(int fd) {
     return result;
 }
 RECORD(close)
-WRAP(renameat)(int x,const char *a,int y,const char *b) {
-    if (event("rename",b)) return -1;
-    return REAL(renameat)(x,a,y,b);
-}
-RECORD(renameat)
 #ifdef __APPLE__
 WRAP(renamex_np)(const char *a,const char *b,unsigned int flags) {
     if (event("rename",b)) return -1;
     return REAL(renamex_np)(a,b,flags);
 }
 RECORD(renamex_np)
-#define RENAME_FLAGS renameatx_np
-#else
-#define RENAME_FLAGS renameat2
 #endif
-#define EXTENDED(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
-    if (event("rename",b)) return -1; return REAL(f)(x,a,y,b,flags); } RECORD(f)
-EXTENDED(RENAME_FLAGS)
-WRAP(unlinkat)(int dir,const char *path,int flags) {
-    if (getenv("OV_IO_UNLINK") && event("unlink",path)) return -1;
-    return REAL(unlinkat)(dir,path,flags);
-}
-RECORD(unlinkat)
 BYTES(send)(int fd,const void *data,size_t n,int flags) {
     if (getenv("OV_IO_SEND") && event("send","socket")) return -1;
     return REAL(send)(fd,data,n,flags);

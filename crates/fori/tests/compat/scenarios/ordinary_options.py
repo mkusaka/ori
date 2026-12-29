@@ -108,6 +108,8 @@ def batch_options(r):
         r.write(name, name.encode() + b'\n')
     r.setup('add', '.')
     r.setup('commit', '-qm', 'paths')
+    # Force a refresh of the clean source even if rename stays in the cached ctime second.
+    os.utime(r.cwd / 'a', (1700000000,) * 2)
     r.write('b', b'local edit\n')
     yield step('mv', '-nf', 'a', 'b', 'out')
     yield step('mv', '-vf', 'a', 'b', 'out')

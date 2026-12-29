@@ -219,6 +219,32 @@ def alternating(r):
         r.setup('tag', 'checkpoint-' + str(index), 'HEAD')
 
 
+def pack_missing_tip(r):
+    seed(r)
+    if (r.cwd / '.git/reftable').is_dir():
+        return
+    r.setup('branch', 'valid')
+    missing = b'1' * len(r.setup('rev-parse', 'HEAD').strip()) + b'\n'
+    tip = r.write('.git/refs/heads/missing', missing)
+    yield step('pack-refs', '--all', '--prune')
+    packed = (r.cwd / '.git/packed-refs').read_bytes()
+    assert tip.read_bytes() == missing and b' refs/heads/missing\n' not in packed
+    assert b' refs/heads/valid\n' in packed
+
+
+def expire_lock(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    ref = 'refs/heads/topic'
+    locks = ['reftable/tables.list'] if (r.cwd / '.git/reftable').is_dir() else [ref, 'logs/' + ref]
+    for path in locks:
+        lock = r.write('.git/' + path + '.lock', b'held')
+        yield step('reflog', 'expire', '--expire=all', ref)
+        assert lock.read_bytes() == b'held'
+        lock.unlink()
+    yield step('reflog', 'expire', '--expire=all', ref)
+
+
 def maintenance_lock(r):
     seed(r)
     lock = r.write('.git/objects/maintenance.lock', b'held')
@@ -1352,6 +1378,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-writers': ref_uri_writers,
          'names.ref-uri-readers': ref_uri_readers,
          'names.ref-uri-verify': ref_uri_verify,
+         'names.pack-missing-tip': pack_missing_tip,
+         'names.expire-lock': expire_lock,
          'names.maintenance-lock': maintenance_lock,
          'names.worktree-config-lock': worktree_config_lock,
          'names.ref-uri-add': ref_uri_add,

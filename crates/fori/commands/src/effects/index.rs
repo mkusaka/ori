@@ -444,6 +444,8 @@ impl Reservation {
     }
 }
 
+pub(crate) const STALE_PLAN: &str = "index changed during preflight";
+
 impl<H: HashKind> LockedIndex<H> {
     pub(crate) fn take(ctx: &Context<'_>) -> Result<Self> {
         let lock = lock_index(ctx)?;
@@ -454,7 +456,7 @@ impl<H: HashKind> LockedIndex<H> {
     pub(crate) fn reserve(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Reservation> {
         let lock = lock_index(ctx)?;
         if !base.unchanged(&ctx.repo.layout.index_file) {
-            return Err(Error::invalid("index changed during add preflight"));
+            return Err(Error::invalid(STALE_PLAN));
         }
         Ok(Reservation { lock, image: base.identity() })
     }
@@ -765,7 +767,7 @@ impl<H: HashKind> CheckedIndex<H> {
 pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>);
 impl Held {
     pub(crate) fn path(&self) -> &std::path::Path {
-        self.0.path()
+        self.0.editable_path()
     }
     pub(super) fn publish(self) -> Result<()> {
         self.0.commit()?;

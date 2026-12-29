@@ -6,7 +6,7 @@ use signal_hook::{
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -64,9 +64,34 @@ impl FileMode {
 }
 
 // Hold this mutex across creation and publication, never across writes or child calls.
-static LIVE: Mutex<Vec<Arc<Path>>> = Mutex::new(Vec::new());
+static LIVE: Mutex<Vec<OwnedFile>> = Mutex::new(Vec::new());
 
-fn live() -> MutexGuard<'static, Vec<Arc<Path>>> {
+struct OwnedFile {
+    path: Arc<Path>,
+    dev: u64,
+    ino: u64,
+    editable: bool,
+}
+
+impl OwnedFile {
+    fn unlink(&self) -> io::Result<()> {
+        let stat = self.path.symlink_metadata()?;
+        if !self.editable && (stat.dev(), stat.ino()) != (self.dev, self.ino) {
+            return Err(io::Error::other("file was replaced; leaving it in place"));
+        }
+        fs::remove_file(&self.path)
+    }
+
+    fn cleanup(&self) {
+        if let Err(e) = self.unlink()
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            let _ = writeln!(io::stderr(), "warning: unable to remove '{}': {e}", self.path.display());
+        }
+    }
+}
+
+fn live() -> MutexGuard<'static, Vec<OwnedFile>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -76,8 +101,8 @@ pub fn broken_pipe() -> ! {
 
 fn terminate(sig: i32) -> ! {
     let files = live();
-    for path in files.iter().rev() {
-        let _ = fs::remove_file(path);
+    for file in files.iter().rev() {
+        file.cleanup();
     }
     let _ = low_level::emulate_default_handler(sig);
     low_level::exit(128i32.saturating_add(sig));
@@ -120,7 +145,7 @@ fn listen() -> Result<()> {
         .map_err(|e| Error::io("start signal listener", "", io::Error::other(e.to_string())))
 }
 
-// We own the name, not the inode: a hook can atomically replace the candidate index.
+// Publication can accept a hook's replacement index; cleanup must not unlink a replacement.
 #[derive(Debug)]
 pub struct Guard(Arc<Path>);
 
@@ -131,19 +156,24 @@ impl Guard {
 
     pub fn keep(self) {
         check_interrupt();
-        live().retain(|file| !Arc::ptr_eq(file, &self.0));
+        live().retain(|file| !Arc::ptr_eq(&file.path, &self.0));
     }
 
     fn publish(&self, to: &Path, new: bool) -> Result<()> {
         check_interrupt();
         let mut files = live();
+        let slot = files
+            .iter()
+            .position(|f| Arc::ptr_eq(&f.path, &self.0))
+            .ok_or_else(|| Error::invalid("unregistered temporary file"))?;
         if new {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
-            fs::remove_file(&self.0).map_err(|e| Error::io("unlink", &self.0, e))?;
+            // The caller reports this failure; Drop must not retry against a different file.
+            files.swap_remove(slot).unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         } else {
             fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
+            files.swap_remove(slot);
         }
-        files.retain(|f| !Arc::ptr_eq(f, &self.0));
         Ok(())
     }
 }
@@ -151,9 +181,8 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut files = live();
-        if let Some(i) = files.iter().position(|f| Arc::ptr_eq(f, &self.0)) {
-            files.swap_remove(i);
-            let _ = fs::remove_file(&self.0);
+        if let Some(i) = files.iter().position(|f| Arc::ptr_eq(&f.path, &self.0)) {
+            files.swap_remove(i).cleanup();
         }
     }
 }
@@ -204,8 +233,9 @@ impl TempFile {
             .mode(mode.bits())
             .open(&path)
             .map_err(|e| Error::io("create", &path, e))?;
+        let stat = file.metadata().map_err(|e| Error::io("stat newly created file", &path, e))?;
         let guard = Guard(path.into());
-        files.push(guard.0.clone());
+        files.push(OwnedFile { path: guard.0.clone(), dev: stat.dev(), ino: stat.ino(), editable: false });
         Ok(Self { guard, file })
     }
 
@@ -337,10 +367,19 @@ impl ClosedLock {
         &self.guard.0
     }
 
+    /// The path to hand to a hook that may atomically replace this private index.
+    /// The replacement is then ours to publish or remove.
+    pub fn editable_path(&self) -> &Path {
+        if let Some(file) = live().iter_mut().find(|f| Arc::ptr_eq(&f.path, &self.guard.0)) {
+            file.editable = true;
+        }
+        self.path()
+    }
+
     /// The containing registration was removed with its lock. The same path
     /// may already belong to a different registration.
     pub fn parent_removed(self) {
-        live().retain(|path| !Arc::ptr_eq(path, &self.guard.0));
+        live().retain(|file| !Arc::ptr_eq(&file.path, &self.guard.0));
     }
 
     pub fn commit(self) -> Result<()> {

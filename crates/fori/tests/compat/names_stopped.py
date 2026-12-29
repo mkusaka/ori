@@ -1,8 +1,25 @@
 """A branch decision must survive a competing checkout or tip change."""
+import errno
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from overlap import FORI, Repo, build_trace, check, require_dynamic
+
+
+def cleanup_error(base):
+    base.mkdir()
+    trace = build_trace(base, io_errors=True)
+    r = Repo(base, FORI, trace, False)
+    lock = r.dot / 'refs/heads/main.lock'
+    log, hit = base / 'log', base / 'hit'
+    log.touch()
+    r.env.update(trace, OV_IO_LOG=str(log), OV_IO_OP='unlink', OV_IO_LEAF=str(lock), OV_IO_NTH='1',
+                 OV_IO_UNLINK='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
+    result = r.run(f'update-ref refs/heads/main {r.a} {r.a}', exe=FORI)
+    check(hit.is_dir() and lock.is_file() and result.returncode == 128, result)
+    check(result.stderr.count(os.fsencode(lock)) == 1 and b'warning:' in result.stderr, result.stderr)
+    check(b'but expected' in result.stderr and r.oid() == r.b, 'lost original failure or tip')
 
 
 def branch_races(base, trace, table, algorithm):
@@ -36,6 +53,7 @@ def branch_races(base, trace, table, algorithm):
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        cleanup_error(root / 'cleanup')
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):

@@ -153,9 +153,8 @@ WRAP(unlink)(const char *p) {
     return r;
 }
 RECORD(unlink)
-#ifndef IO_ERRORS
-// The errno tracer supplies its own descriptor-relative wrappers.
 WRAP(unlinkat)(int fd, const char *p, int flags) {
+    if (getenv("OV_IO_UNLINK") && event("unlink",p)) return -1;
     const char *dir = getenv("OV_DELETE_DIR");
     int saved = errno;
     struct stat st;
@@ -168,6 +167,7 @@ WRAP(unlinkat)(int fd, const char *p, int flags) {
 }
 RECORD(unlinkat)
 WRAP(rmdir)(const char *p) {
+    if (getenv("OV_IO_UNLINK") && event("rmdir",p)) return -1;
     const char *dir = getenv("OV_MOVE_DIR");
     if (dir) deletion(dir,"rmdir-before",p);
     int r = REAL(rmdir)(p);
@@ -176,6 +176,7 @@ WRAP(rmdir)(const char *p) {
 }
 RECORD(rmdir)
 WRAP(renameat)(int x,const char *a,int y,const char *b) {
+    if (event("rename",b)) return -1;
     boundary("rename","rename-before",b);
     int r = REAL(renameat)(x,a,y,b);
     if (!r) boundary("rename","rename-after",b);
@@ -188,16 +189,10 @@ RECORD(renameat)
 #define EXCLUSIVE renameat2
 #endif
 #define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
+    if (event("rename",b)) return -1; \
     boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
     if (!r) boundary("rename","rename-after",b); return r; } RECORD(f)
 MOVE(EXCLUSIVE)
-#else
-WRAP(rmdir)(const char *p) {
-    if (getenv("OV_IO_UNLINK") && event("rmdir",p)) return -1;
-    return REAL(rmdir)(p);
-}
-RECORD(rmdir)
-#endif
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
 FOPEN(fopen)

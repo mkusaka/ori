@@ -633,7 +633,7 @@ fn record<H: HashKind>(
     let layout = &ctx.repo.layout;
     let index = temporary
         .as_ref()
-        .map(fori_core::ClosedLock::path)
+        .map(fori_core::ClosedLock::editable_path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
     let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };

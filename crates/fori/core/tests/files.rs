@@ -59,6 +59,19 @@ fn closed_private_name_is_retained_without_rename() -> Test {
 }
 
 #[test]
+fn replaced_lock_is_not_cleaned_up() -> Test {
+    let target = std::env::temp_dir().join(format!("fori-replaced-{}", std::process::id()));
+    let old = Lock::take(&target, FileMode::Normal)?.close()?;
+    fs::rename(old.path(), &target)?;
+    let mut peer = Lock::take(&target, FileMode::Normal)?;
+    peer.write_all(b"peer")?;
+    drop(old);
+    assert_eq!(fs::read(peer.path())?, b"peer");
+    fs::remove_file(target)?;
+    Ok(())
+}
+
+#[test]
 fn removed_registration_does_not_unlink_a_new_lock() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-registration-{}", std::process::id()));
     let target = dir.join("gitdir");

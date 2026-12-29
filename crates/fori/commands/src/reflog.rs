@@ -327,10 +327,31 @@ fn prune<H: HashKind>(
             }
         }
         if !dry_run {
-            if update {
-                refs.prune_log_update(name, cut, rewrite)?;
-            } else {
-                refs.prune_log(name, cut, rewrite)?;
+            let result =
+                if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
+            if let Err(e) = result {
+                let fori_core::Reason::Locked(path) = e.reason() else { return Err(e) };
+                if mode != Prune::Expire {
+                    return Err(e);
+                }
+                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+                    // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
+                    return Ok(ExitStatus::Code(251));
+                }
+                let (private, shared) = ctx.repo.layout.ref_dirs();
+                let prefix = if path.starts_with(shared.join("logs")) || path.starts_with(private.join("logs")) {
+                    String::new()
+                } else {
+                    format!("cannot lock ref '{}': ", String::from_utf8_lossy(name.as_bytes()))
+                };
+                eprintln!(
+                    "error: {prefix}Unable to create '{}': File exists.\n\n{}",
+                    path.display(),
+                    crate::lock_holder(path).as_deref().unwrap_or(
+                        "Another git process seems to be running in this repository, or the lock file may be stale"
+                    )
+                );
+                status = ExitStatus::Negative;
             }
         }
     }

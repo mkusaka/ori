@@ -592,6 +592,11 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 _ => Err(Error::unsupported("alternate shallow file")),
             };
         }
-        driver(&mut ctx, &args)
+        driver(&mut ctx, &args).map_err(|error| match error.reason() {
+            fori_core::Reason::Invalid(msg) if msg == crate::effects::index::STALE_PLAN => {
+                Error::invalid(format!("index changed during {} preflight", String::from_utf8_lossy(name)))
+            }
+            _ => error,
+        })
     })
 }
