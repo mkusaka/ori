@@ -1,6 +1,8 @@
 //! Revisions, commit-graph, reachability.
 #![forbid(unsafe_code)]
 
+mod bitmap;
+pub use bitmap::Bitmap;
 mod graph;
 mod parse;
 mod peel;

@@ -24,7 +24,7 @@ pub enum Order {
     Topo,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub order: Order,
     pub first_parent: bool,
@@ -37,6 +37,9 @@ pub struct Options {
     /// Literal paths from the repository root, including directories.
     pub paths: Vec<Vec<u8>>,
     pub full_history: bool,
+    pub rewrite_parents: bool,
+    pub maximal_only: bool,
+    pub exclude_first_parent: bool,
     pub simplify_merges: bool,
     pub ancestry_path: bool,
 }
@@ -58,6 +61,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     saved: Vec<u8>,
     saved_id: Option<Id<H>>,
     missing: Option<Vec<Id<H>>>,
+    child_edges: Option<Vec<(Id<H>, Id<H>)>>,
 }
 
 impl<'a, H: HashKind> History<'a, H> {
@@ -78,7 +82,43 @@ impl<'a, H: HashKind> History<'a, H> {
         if options.simplify_merges && options.order == Order::Default {
             options.order = Order::Topo;
         }
-        let mut seen = self.ancestors(negative, None)?;
+        let mut seen = if options.exclude_first_parent {
+            let mut excluded = HashSet::new();
+            for &id in negative {
+                let mut pos = self.position(id)?;
+                while excluded.insert(pos) {
+                    let Some(&parent) = self.get(pos)?.parents.first() else { break };
+                    pos = parent;
+                }
+            }
+            excluded
+        } else {
+            self.ancestors(negative, None)?
+        };
+        if options.maximal_only {
+            // Only positive tips can be maximal. Exclude the ancestry of each
+            // tip's parents, stopping at the existing negative boundary.
+            let mut stack = Vec::new();
+            for &id in tips {
+                let pos = self.position(id)?;
+                if !seen.contains(&pos) {
+                    stack.extend(self.get(pos)?.parents.iter().copied().take(if options.first_parent {
+                        1
+                    } else {
+                        usize::MAX
+                    }));
+                }
+            }
+            while let Some(pos) = stack.pop() {
+                if seen.insert(pos) {
+                    stack.extend(self.get(pos)?.parents.iter().copied().take(if options.first_parent {
+                        1
+                    } else {
+                        usize::MAX
+                    }));
+                }
+            }
+        }
         let mut paths = Paths::new(&options, &seen, negative, self)?;
         paths.rewrite(self, tips, negative, &mut seen, &options)?;
         let mut walk = Walk {
@@ -98,6 +138,7 @@ impl<'a, H: HashKind> History<'a, H> {
             saved: Vec::new(),
             saved_id: None,
             missing: None,
+            child_edges: None,
         };
         for &id in tips {
             let pos = walk.history.position(id)?;
@@ -118,11 +159,18 @@ impl<H: HashKind> Walk<'_, '_, H> {
     /// the original bytes displayed by raw formats or used by diffs.
     pub fn rewritten_parents(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<bool> {
         out.clear();
-        if self.paths.rewritten.is_empty() {
-            return Ok(false);
-        }
         let pos = self.history.position(id)?;
-        let Some(range) = self.paths.rewritten.get(&pos) else { return Ok(false) };
+        let Some(range) = self.paths.rewritten.get(&pos) else {
+            if !self.options.rewrite_parents {
+                return Ok(false);
+            }
+            for i in 0..self.history.get(pos)?.parents.len() {
+                if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
+                    out.push(self.history.id(parent)?);
+                }
+            }
+            return Ok(true);
+        };
         for &parent in self.paths.edges.get(range.clone()).ok_or_else(|| Error::corrupt("invalid parent range"))? {
             out.push(self.history.id(parent)?);
         }
@@ -142,6 +190,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
 
     pub fn missing_parents(&self) -> &[Id<H>] {
         self.missing.as_deref().unwrap_or_default()
+    }
+
+    /// Record direct child edges, including commits hidden by a path filter.
+    pub fn child_edges(&mut self) -> &mut Vec<(Id<H>, Id<H>)> {
+        self.child_edges.get_or_insert_with(Vec::new)
     }
 
     pub fn bloom_skips(&self) -> usize {
@@ -282,6 +335,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     break;
                 }
                 if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
+                    if let Some(edges) = &mut self.child_edges {
+                        edges.push((self.history.id(parent)?, self.history.id(pos)?));
+                    }
                     if self.children.is_empty() {
                         self.enqueue(parent)?;
                         continue;

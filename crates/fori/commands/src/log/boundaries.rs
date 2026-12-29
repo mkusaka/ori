@@ -5,7 +5,7 @@ use fori_history::Commit;
 use fori_odb::ObjectStore;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn sort<H: HashKind>(
+pub(crate) fn sort<H: HashKind>(
     store: &ObjectStore<H>,
     edges: &mut Vec<Id<H>>,
     shown: &HashSet<Id<H>>,

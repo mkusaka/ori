@@ -17,7 +17,7 @@ fn collect<H: HashKind>(refs: &dyn RefStore<H>, rules: &[&[u8]], ids: &mut Vec<I
     })
 }
 
-pub(super) fn alternate_refs<H: HashKind>(
+pub(crate) fn alternate_refs<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
     target: &mut Vec<Id<H>>,

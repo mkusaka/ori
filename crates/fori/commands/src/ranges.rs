@@ -157,6 +157,7 @@ fn refs<H: HashKind>(
     glob: Option<&[u8]>,
     access: Access,
     exclusions: &groups::Exclusions,
+    mut labels: Option<&mut std::collections::HashMap<Id<H>, Vec<u8>>>,
 ) -> Result<Vec<Id<H>>> {
     let pattern = glob.map(|g| groups::pattern(prefix, g));
     let refs = access.refs::<H>(ctx)?;
@@ -170,6 +171,9 @@ fn refs<H: HashKind>(
             }
             let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
             if let Some(commit) = peel(store, id, &mut buf)? {
+                if let Some(labels) = &mut labels {
+                    labels.entry(commit).or_insert_with(|| row.name.strip_prefix(prefix).unwrap_or(row.name).to_vec());
+                }
                 tips.push(commit);
             }
         }
@@ -199,7 +203,7 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
         if text.iter().any(|b| b"!^$.*[\\".contains(b)) {
             return Err(Error::unsupported("revision message pattern"));
         }
-        let tips = refs(ctx, store, b"refs/", None, Access::Strict, &groups::Exclusions::default())?;
+        let tips = refs(ctx, store, b"refs/", None, Access::Strict, &groups::Exclusions::default(), None)?;
         let mut history = history(ctx, store)?;
         let mut walk = history.walk(&tips, Default::default())?;
         let mut page = fori_history::Page::default();
@@ -287,6 +291,7 @@ pub(crate) struct Range<H: HashKind> {
     pub tips: Vec<Id<H>>,
     pub negative: Vec<Id<H>>,
     pub left: Vec<Id<H>>,
+    pub labels: Option<std::collections::HashMap<Id<H>, Vec<u8>>>,
     inverted: bool,
     pub(crate) exclusions: groups::Exclusions,
 }
@@ -356,6 +361,17 @@ impl<H: HashKind> Range<H> {
                 self.inverted = !self.inverted;
                 return Ok(());
             }
+            b"--alternate-refs" if glob.is_none() => {
+                let mut ids = Vec::new();
+                crate::rev_list::alternate_refs(ctx, store, &mut ids)?;
+                let mut buf = Vec::new();
+                for id in ids {
+                    if let Some(commit) = peel(store, id, &mut buf)? {
+                        self.side(false).push(commit);
+                    }
+                }
+                return Ok(());
+            }
             b"--reflog" if glob.is_none() => {
                 if ctx.repo.layout.common_dir.join("worktrees").is_dir() {
                     return Err(Error::unsupported("reflog tips across linked worktrees"));
@@ -389,7 +405,7 @@ impl<H: HashKind> Range<H> {
             _ => b"",
         };
         if !prefix.is_empty() {
-            let tips = refs(ctx, store, prefix, glob, self.access, &self.exclusions)?;
+            let tips = refs(ctx, store, prefix, glob, self.access, &self.exclusions, self.labels.as_mut())?;
             self.exclusions = groups::Exclusions::default();
             self.side(false).extend(tips);
         } else if let Some(i) = arg.windows(2).position(|w| w == b"..") {

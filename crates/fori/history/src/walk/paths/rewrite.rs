@@ -47,9 +47,9 @@ impl<H: HashKind> Paths<H> {
         excluded: &mut HashSet<Position>,
         options: &Options,
     ) -> Result<()> {
-        let simplify = options.simplify_merges
+        let rewrite = (options.simplify_merges || options.rewrite_parents)
             && (history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty());
-        if !simplify && !options.ancestry_path {
+        if !rewrite && !options.ancestry_path {
             return Ok(());
         }
         if options.ancestry_path && negative.is_empty() {
@@ -71,10 +71,11 @@ impl<H: HashKind> Paths<H> {
                 }
             }
         }
-        if !simplify {
+        if !rewrite {
             return Ok(());
         }
         let mut representatives = HashMap::new();
+        let mut empty = HashSet::new();
         let mut parents = Vec::new();
         let mut retained = Vec::new();
         for pos in order {
@@ -83,13 +84,21 @@ impl<H: HashKind> Paths<H> {
             }
             let mut choice = self.choose(history, options, pos)?;
             parents.clear();
-            for &p in history.get(pos)?.parents.iter().take(choice.follow.len()) {
+            for &p in history
+                .get(pos)?
+                .parents
+                .get(choice.follow.clone())
+                .ok_or_else(|| Error::corrupt("invalid parent range"))?
+            {
+                if empty.contains(&p) {
+                    continue;
+                }
                 let parent = representatives.get(&p).copied().unwrap_or(p);
                 if !parents.contains(&parent) {
                     parents.push(parent);
                 }
             }
-            if parents.len() > 1 {
+            if options.simplify_merges && parents.len() > 1 {
                 self.reduce(history, options, pos, &parents, &mut retained)?;
                 std::mem::swap(&mut parents, &mut retained);
             }
@@ -101,7 +110,16 @@ impl<H: HashKind> Paths<H> {
                 [only] if self.irrelevant.contains(only) && !options.ancestry_path => Some(*only),
                 _ => relevant.next(),
             };
-            if let Some(parent) = parent {
+            if !options.simplify_merges {
+                if choice.follow.len() > 1 && options.full_history {
+                    choice.show = true;
+                }
+                if !choice.show
+                    && let Some(&p) = parents.first()
+                {
+                    representatives.insert(pos, p);
+                }
+            } else if let Some(parent) = parent {
                 if relevant.next().is_some() {
                     choice.show = true;
                 } else {
@@ -110,6 +128,9 @@ impl<H: HashKind> Paths<H> {
                         representatives.insert(pos, parent);
                     }
                 }
+            }
+            if !choice.show && parents.is_empty() {
+                empty.insert(pos);
             }
             let start = self.edges.len();
             self.edges.extend_from_slice(&parents);

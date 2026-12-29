@@ -4,6 +4,7 @@ mod ignore;
 mod render;
 mod spans;
 mod trace;
+pub(crate) use trace::{lookup, renamed};
 pub(crate) mod usage;
 
 use crate::{Context, ExitStatus, output_error, ranges, revision::number, stage::Snapshot};
@@ -377,7 +378,7 @@ fn fields(range: &[u8]) -> Result<(&[u8], &[u8])> {
         }
     }
     if pattern {
-        return Err(Error::invalid("unfinished range pattern"));
+        return Err(Error::invalid("line range argument not 'start,end:file': unfinished pattern"));
     }
     Ok((range, b""))
 }
@@ -410,7 +411,7 @@ fn find_line(
             return Ok(i);
         }
     }
-    Err(Error::invalid("blame range pattern not found"))
+    Err(Error::invalid("no match for line range pattern"))
 }
 
 fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<Vec<u8>> {
@@ -440,6 +441,38 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Optio
         cleaner.read(path, &stat, &mut bytes)?;
     }
     Ok(bytes)
+}
+
+pub(crate) fn line_ranges<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    path: &[u8],
+    ranges: Vec<Vec<u8>>,
+    data: &[u8],
+) -> Result<Vec<std::ops::Range<usize>>> {
+    let opts = Options { path: path.to_vec(), ranges, ..Default::default() };
+    Ok(select(ctx, store, &opts, data)?.into_iter().map(|s| s.source).collect())
+}
+
+fn select<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options, data: &[u8]) -> Result<Vec<Span>> {
+    let mut drivers = fori_diff::text::Drivers::default();
+    let finder = if opts.ranges.iter().any(|r| r.starts_with(b":") || r.starts_with(b"^:")) {
+        let index = Snapshot::<H>::read_for_diff(&ctx.repo.layout.index_file)?.index;
+        let mut attrs = Cleaner::with_blobs(&ctx.repo, &index, |id: &Id<H>, data| {
+            if store.read(id, data)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected attribute blob"));
+            }
+            Ok(())
+        })?;
+        let driver = match attrs.attributes(&opts.path, false)?.get(b"diff") {
+            fori_repo::Attribute::Value(name) => name,
+            _ => b"default",
+        };
+        Some(crate::grep::functions(&ctx.repo.config, driver, &mut drivers)?)
+    } else {
+        None
+    };
+    opts.selected(data, finder)
 }
 
 fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
@@ -539,24 +572,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         }
     };
     let final_data = data.as_slice();
-    let mut drivers = fori_diff::text::Drivers::default();
-    let finder = if opts.ranges.iter().any(|r| r.starts_with(b":") || r.starts_with(b"^:")) {
-        let index = Snapshot::<H>::read_for_diff(&ctx.repo.layout.index_file)?.index;
-        let mut attrs = Cleaner::with_blobs(&ctx.repo, &index, |id: &Id<H>, data| {
-            if store.read(id, data)? != ObjectKind::Blob {
-                return Err(Error::corrupt("expected attribute blob"));
-            }
-            Ok(())
-        })?;
-        let driver = match attrs.attributes(&opts.path, false)?.get(b"diff") {
-            fori_repo::Attribute::Value(name) => name,
-            _ => b"default",
-        };
-        Some(crate::grep::functions(&ctx.repo.config, driver, &mut drivers)?)
-    } else {
-        None
-    };
-    let lines = opts.selected(final_data, finder)?;
+    let lines = select(ctx, &store, &opts, final_data)?;
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
     let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
     let sources = match staged_index {

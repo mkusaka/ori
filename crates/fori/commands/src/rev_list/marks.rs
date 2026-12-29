@@ -1,0 +1,105 @@
+use super::{Context, ExitStatus, Listing, output_error, ranges, revision};
+use crate::patch_id::Upstream;
+use fori_core::{HashKind, Id, Result};
+use fori_history::{Commit, History};
+use fori_odb::ObjectStore;
+use std::collections::HashSet;
+
+pub(super) fn show<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    mut list: Listing<'_>,
+    range: &ranges::Range<H>,
+    left: &HashSet<Id<H>>,
+) -> Result<ExitStatus> {
+    let skip = std::mem::take(&mut list.walk.skip);
+    let limit = list.walk.max_count.take().unwrap_or(usize::MAX);
+    let reverse = std::mem::take(&mut list.walk.reverse);
+    let first = list.walk.first_parent;
+    let mut entries = Vec::new();
+    let mut comparison = if (list.cherry_pick || list.cherry_mark) && !range.left.is_empty() {
+        let [a, b] = range.tips.as_slice() else { return Err(fori_core::Error::unsupported("multiple cherry ranges")) };
+        Some((Upstream::collect(store, history, *a, *b)?, Upstream::collect(store, history, *b, *a)?))
+    } else {
+        None
+    };
+    let mut raw = Vec::new();
+    let mut scratch = Vec::new();
+    for id in history.excluding(&range.tips, &range.negative, list.walk)? {
+        let id = id?;
+        let side = left.contains(&id);
+        if list.only_left.is_some_and(|wanted| side != wanted) {
+            continue;
+        }
+        let mut same = false;
+        if let Some((a, b)) = &mut comparison {
+            store.read(&id, &mut raw)?;
+            let commit = Commit::<H>::parse(&raw)?;
+            if commit.parents().nth(1).is_none() {
+                let base = commit.parents().next().map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+                same = if side { b } else { a }.contains(store, base, commit.tree)?;
+            }
+        }
+        if !same || !list.cherry_pick {
+            entries.push((id, side, same));
+        }
+    }
+    let mut rows = Vec::new();
+    let mut edges = Vec::new();
+    let mut shown = HashSet::new();
+    let mut equal = 0;
+    let mut lhs = 0;
+    for (id, side, same) in entries.into_iter().skip(skip).take(limit) {
+        let mark = if same {
+            equal += 1;
+            b'='
+        } else if list.sides {
+            if side {
+                lhs += 1;
+                b'<'
+            } else {
+                b'>'
+            }
+        } else if list.cherry_mark {
+            b'+'
+        } else {
+            0
+        };
+        rows.push((id, mark));
+        if list.boundary {
+            shown.insert(id);
+            store.read(&id, &mut raw)?;
+            edges.extend(Commit::<H>::parse(&raw)?.parents().take(if first { 1 } else { usize::MAX }));
+        }
+    }
+    if list.boundary {
+        crate::log::boundaries::sort(store, &mut edges, &shown, first)?;
+        rows.extend(edges.into_iter().map(|id| (id, b'-')));
+    }
+    if list.count {
+        if list.sides {
+            write!(ctx.out, "{lhs}\t").map_err(output_error)?;
+        }
+        write!(ctx.out, "{}", rows.len().saturating_sub(equal + lhs)).map_err(output_error)?;
+        if list.cherry_mark {
+            write!(ctx.out, "\t{equal}").map_err(output_error)?;
+        }
+        writeln!(ctx.out).map_err(output_error)?;
+    } else {
+        if reverse {
+            rows.reverse();
+        }
+        for (id, mark) in rows {
+            if mark != 0 && !list.nul {
+                ctx.out.write_all(&[mark]).map_err(output_error)?;
+            }
+            ctx.out.write_all(id.hex().as_bytes()).map_err(output_error)?;
+            ctx.out.write_all(if list.nul { b"\0" } else { b"\n" }).map_err(output_error)?;
+            if list.nul && mark == b'-' {
+                ctx.out.write_all(b"boundary=yes\0").map_err(output_error)?;
+            }
+        }
+    }
+    Ok(ExitStatus::Success)
+}

@@ -97,7 +97,7 @@ fn blob<'s, H: HashKind>(
     }
 }
 
-pub(super) fn lookup<H: HashKind>(
+pub(crate) fn lookup<H: HashKind>(
     store: &mut Reader<'_, H>,
     mut tree: Id<H>,
     path: &[u8],
@@ -149,11 +149,12 @@ pub(super) fn start<'s, H: HashKind>(
 
 type Renamed<H> = (Rc<[u8]>, Id<H>);
 
-fn renamed<H: HashKind>(
+pub(crate) fn renamed<H: HashKind>(
     store: &ObjectStore<H>,
     old: Id<H>,
     new: Id<H>,
-    target: &Origin<H>,
+    path: &[u8],
+    blob: Id<H>,
     data: &[u8],
 ) -> Result<Option<Renamed<H>>> {
     let mut deleted = Vec::new();
@@ -165,7 +166,7 @@ fn renamed<H: HashKind>(
         }
         Ok(())
     })?;
-    select_rename(store, &deleted, &target.path, target.blob, data)
+    select_rename(store, &deleted, path, blob, data)
 }
 
 fn select_rename<H: HashKind>(
@@ -294,7 +295,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             }
         }
         for (position, old) in missing {
-            if let Some((path, blob)) = renamed(self.store, old, tree, origin, data)? {
+            if let Some((path, blob)) = renamed(self.store, old, tree, &origin.path, origin.blob, data)? {
                 let next = Origin { position, path, blob, mode: origin.mode };
                 if blob == origin.blob {
                     return Ok((false, vec![next]));

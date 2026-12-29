@@ -35,12 +35,33 @@ struct Pending<H: HashKind> {
     depth: usize,
 }
 
+pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>) -> Result<Vec<fori_odb::PackIndex<H>>> {
+    let mut indexes = Vec::new();
+    for dir in store.dirs() {
+        let pack = dir.join("pack");
+        let entries = match std::fs::read_dir(&pack) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("list", &pack, e)),
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| Error::io("list", &pack, e))?.path();
+            if path.extension().is_some_and(|ext| ext == "idx") && path.with_extension("pack").is_file() {
+                let bytes = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+                indexes.push(fori_odb::PackIndex::parse(path.with_extension("pack"), bytes)?);
+            }
+        }
+    }
+    Ok(indexes)
+}
+
 pub(super) struct Objects<H: HashKind> {
     max_depth: usize,
     selection: Option<Filter>,
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
     seen: HashMap<Id<H>, ObjectKind>,
+    pub(super) packs: Vec<fori_odb::PackIndex<H>>,
     pub(super) roots: Vec<Id<H>>,
     tags: Vec<Id<H>>,
     direct: Vec<(Id<H>, ObjectKind, Vec<u8>)>,
@@ -52,8 +73,10 @@ pub(super) struct Objects<H: HashKind> {
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
     bytes: Vec<u8>,
     names: bool,
+    nul: bool,
     count: bool,
     total: usize,
+    pub(super) ids: Option<Vec<Id<H>>>,
 }
 impl<H: HashKind> Objects<H> {
     pub(super) fn prepare(
@@ -84,12 +107,54 @@ impl<H: HashKind> Objects<H> {
             patterns: list.patterns.clone(),
             bytes: Vec::new(),
             names: !list.no_names,
+            packs: Vec::new(),
+            nul: list.nul,
             count: true,
             total: 0,
+            ids: None,
         };
         let mut buf = Vec::new();
         let mut inverted = false;
         for &arg in &list.revs {
+            if arg == b"--indexed-objects" {
+                let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
+                let mut indexed = Vec::new();
+                for slot in index.slots() {
+                    let entry = index.entry(slot)?;
+                    if entry.mode == 0o160000 {
+                        continue;
+                    }
+                    let kind = if entry.mode == 0o040000 { ObjectKind::Tree } else { ObjectKind::Blob };
+                    indexed.push((entry.id, kind, entry.path.to_vec()));
+                }
+                let mut stack = Vec::new();
+                if let Some(root) = index.cache_tree()? {
+                    stack.push((root, Vec::new()));
+                }
+                while let Some((node, mut path)) = stack.pop() {
+                    if !path.is_empty() {
+                        path.push(b'/');
+                    }
+                    path.extend_from_slice(node.name);
+                    if let Some((_, id)) = node.valid {
+                        indexed.push((id, ObjectKind::Tree, path));
+                    } else {
+                        stack.extend(node.children.into_iter().rev().map(|child| (child, path.clone())));
+                    }
+                }
+                if inverted {
+                    for (id, kind, _) in indexed {
+                        if kind == ObjectKind::Tree {
+                            result.tree(store, id, &mut buf)?;
+                        } else {
+                            result.visit(id, kind)?;
+                        }
+                    }
+                } else {
+                    result.direct.extend(indexed);
+                }
+                continue;
+            }
             // A revision naming a tree or blob belongs to the pending
             // object list, never the commit queue. Process exclusions
             // first, regardless of the order in which tips were given.
@@ -284,19 +349,52 @@ impl<H: HashKind> Objects<H> {
         info.extend_from_slice(b" type=");
         info.extend_from_slice(kind.name().as_bytes());
     }
-    fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) {
+    pub(super) fn verify(&self, store: &ObjectStore<H>) -> Result<()> {
+        let mut data = Vec::new();
+        let mut objects: Vec<_> = self.seen.iter().collect();
+        objects.sort_unstable_by_key(|&(id, _)| *id);
+        for (id, &kind) in objects {
+            if store.read(id, &mut data)? != kind || fori_core::hash_object::<H>(kind, &data)? != *id {
+                return Err(Error::corrupt(format!("hash mismatch for object {id}")));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commits_only(&self) -> bool {
+        self.direct.is_empty() && self.tags.is_empty()
+    }
+
+    fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) -> Result<()> {
+        for index in &self.packs {
+            if index.find(&id)?.is_some() {
+                return Ok(());
+            }
+        }
         if self.selection.is_some_and(|filter| filter.excludes(kind, size)) {
-            return;
+            return Ok(());
         }
         self.total = self.total.saturating_add(1);
-        if !self.count {
+        if let Some(ids) = &mut self.ids {
+            ids.push(id);
+        } else if !self.count {
             self.bytes.extend_from_slice(id.hex().as_bytes());
+            if self.nul {
+                self.bytes.push(0);
+                if self.names && !self.path.is_empty() {
+                    self.bytes.extend_from_slice(b"path=");
+                    self.bytes.extend_from_slice(&self.path);
+                    self.bytes.push(0);
+                }
+                return Ok(());
+            }
             if self.names {
                 self.bytes.push(b' ');
                 self.bytes.extend_from_slice(self.path.split(|&b| b == b'\n').next().unwrap_or_default());
             }
             self.bytes.push(b'\n');
         }
+        Ok(())
     }
     fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
         if !self.visit(id, ObjectKind::Tree)? {
@@ -309,7 +407,7 @@ impl<H: HashKind> Objects<H> {
             self.absent(id, ObjectKind::Tree);
             return Ok(());
         }
-        self.record(id, ObjectKind::Tree, 0);
+        self.record(id, ObjectKind::Tree, 0)?;
         if store.read(&id, buf)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
@@ -383,13 +481,13 @@ impl<H: HashKind> Objects<H> {
                     }
                     _ => 0,
                 };
-                self.record(e.item.id, ObjectKind::Blob, size);
+                self.record(e.item.id, ObjectKind::Blob, size)?;
             }
             self.path.truncate(base);
         }
         Ok(())
     }
-    pub(super) fn finish(mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
+    pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
             while !self.seen.contains_key(&id) {
@@ -405,7 +503,7 @@ impl<H: HashKind> Objects<H> {
                 store.read(&id, &mut buf)?;
                 let tag = Tag::<H>::parse(&buf)?;
                 self.path.extend_from_slice(tag.name);
-                self.record(id, ObjectKind::Tag, 0);
+                self.record(id, ObjectKind::Tag, 0)?;
                 self.path.clear();
                 id = tag.target;
                 if self.missing != Missing::Error && !present(store, &id)? {
@@ -420,7 +518,7 @@ impl<H: HashKind> Objects<H> {
                 self.tree_at_path(store, id, &mut buf)?;
             } else if self.visit(id, kind)? {
                 let size = if self.selection.is_some() { store.header(&id)?.1 } else { 0 };
-                self.record(id, kind, size);
+                self.record(id, kind, size)?;
             }
         }
         for root in std::mem::take(&mut self.roots) {
@@ -430,7 +528,7 @@ impl<H: HashKind> Objects<H> {
             self.bytes.clear();
         }
         if matches!(self.missing, Missing::Print | Missing::Info) {
-            for (id, info) in self.absent {
+            for (id, info) in std::mem::take(&mut self.absent) {
                 if !self.missing_only {
                     self.bytes.push(b'?');
                 }
@@ -440,6 +538,7 @@ impl<H: HashKind> Objects<H> {
             }
         }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;
+        self.bytes.clear();
         Ok(self.total)
     }
 }

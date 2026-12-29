@@ -1,6 +1,8 @@
 mod bisection;
 mod connectivity;
+mod marks;
 pub(crate) use connectivity::FetchCheck;
+pub(super) use connectivity::alternate_refs;
 mod incremental;
 pub(crate) mod input;
 mod objects;
@@ -26,10 +28,21 @@ pub(crate) struct Listing<'a> {
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
+    nul: bool,
+    in_order: bool,
+    verify: bool,
+    unpacked: bool,
+    cherry_pick: bool,
+    cherry_mark: bool,
+    only_left: Option<bool>,
+    boundary: bool,
     selection: Option<Filter>,
     missing: objects::Missing,
     missing_only: bool,
     no_names: bool,
+    bitmap: bool,
+    test_bitmap: bool,
+    disk_usage: bool,
     quiet: bool,
     header: Option<crate::log::Encoding>,
     parents: bool,
@@ -111,6 +124,8 @@ impl<'a> Listing<'a> {
                 b"--date-order" => opts.order = Order::Date,
                 b"--author-date-order" => opts.order = Order::AuthorDate,
                 b"--first-parent" => opts.first_parent = true,
+                b"--exclude-first-parent-only" => opts.exclude_first_parent = true,
+                b"--maximal-only" => opts.maximal_only = true,
                 b"--full-history" => opts.full_history = true,
                 b"--simplify-merges" => opts.simplify_merges = true,
                 b"--ancestry-path" => opts.ancestry_path = true,
@@ -333,14 +348,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
         };
     }
-    // A bitmap is optional for counts. For listings it can change both
-    // traversal order and whether object names appear.
     let bitmap = flags.clone().any(|a| a == "--use-bitmap-index");
-    if bitmap && !flags.clone().any(|a| a == "--count") {
-        return Err(Error::unsupported("bitmap traversal output"));
-    }
-    if let Some(arg) = flags.clone().find(|a| matches!(a.as_bytes(), b"--maximal-only" | b"--default")) {
-        return Err(Error::refused_option("rev-list", arg.as_bytes()));
+    let test_bitmap = flags.clone().any(|a| a == "--test-bitmap");
+    let disk_usage = flags.clone().any(|a| a == "--disk-usage");
+    let mut fallback = None;
+    let mut modes = Listing::default();
+    if flags.clone().any(|a| a == "--boundary") && flags.clone().any(|a| a == "--maximal-only") {
+        return Err(Error::invalid("options '--boundary' and '--maximal-only' cannot be used together"));
     }
     let mut quiet = false;
     let mut stdin = false;
@@ -366,7 +380,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut abbrev_commit = false;
     let mut abbrev = None;
-    let special = bitmap
+    let special = flags.clone().any(|arg| {
+        matches!(
+            arg.as_bytes(),
+            b"--default"
+                | b"-z"
+                | b"--in-commit-order"
+                | b"--verify-objects"
+                | b"--unpacked"
+                | b"--cherry"
+                | b"--cherry-mark"
+                | b"--cherry-pick"
+                | b"--left-only"
+                | b"--right-only"
+                | b"--boundary"
+        )
+    }) || bitmap
+        || test_bitmap
+        || disk_usage
         || header
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--abbrev") || a.as_bytes().starts_with(b"--no-abbrev"))
         || children
@@ -377,8 +408,29 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--missing="))
         || flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
     let args = if special {
-        for arg in flags.clone() {
+        let mut words = flags.clone();
+        while let Some(arg) = words.next() {
             match arg.as_bytes() {
+                b"-z" => modes.nul = true,
+                b"--in-commit-order" => modes.in_order = true,
+                b"--verify-objects" => modes.verify = true,
+                b"--unpacked" => modes.unpacked = true,
+                b"--boundary" => modes.boundary = true,
+                b"--cherry-pick" => modes.cherry_pick = true,
+                b"--cherry-mark" => modes.cherry_mark = true,
+                b"--left-only" | b"--right-only" | b"--cherry" => {
+                    let left = arg == "--left-only";
+                    if modes.only_left.replace(left).is_some_and(|prior| prior != left) {
+                        return Err(Error::invalid("incompatible side selection"));
+                    }
+                    if arg == "--cherry" {
+                        modes.cherry_mark = true;
+                        expanded.push("--no-merges".into());
+                    }
+                }
+                b"--default" => {
+                    fallback = Some(words.next().ok_or_else(|| Error::invalid("missing default revision"))?.as_bytes())
+                }
                 b"--stdin" => {
                     if stdin {
                         return Err(Error::invalid("duplicate --stdin"));
@@ -386,7 +438,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     stdin = true;
                     input_paths = input::read(ctx, &mut expanded)?;
                 }
-                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" | b"--use-bitmap-index" => (),
+                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
+                b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" => (),
                 b"--abbrev-commit" => abbrev_commit = true,
                 b"--no-abbrev-commit" => abbrev_commit = false,
                 b"--no-abbrev" => abbrev = Some(usize::MAX),
@@ -430,6 +483,72 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     let mut list = Listing::parse(ctx, args)?;
+    if list.revs.is_empty()
+        && let Some(name) = fallback
+    {
+        list.revs.push(name);
+    }
+    list.verify = modes.verify;
+    list.objects |= list.verify;
+    list.unpacked = modes.unpacked;
+    if list.unpacked && (list.walk.max_count.is_some() || list.walk.skip != 0 || children || list.no_walk.is_some()) {
+        return Err(Error::unsupported("limited unpacked revision walk"));
+    }
+    if list.verify && (bitmap || test_bitmap || missing != objects::Missing::Error || filtered) {
+        return Err(Error::unsupported("filtered object verification"));
+    }
+    list.nul = modes.nul;
+    list.in_order = modes.in_order && list.objects && !list.count;
+    list.boundary = modes.boundary;
+    list.cherry_pick = modes.cherry_pick;
+    list.cherry_mark = modes.cherry_mark;
+    list.only_left = modes.only_left;
+    if list.cherry_mark && list.cherry_pick {
+        return Err(Error::invalid("incompatible cherry options"));
+    }
+    if (list.cherry_mark || list.cherry_pick || list.only_left.is_some() || list.boundary)
+        && (list.objects
+            || list.unpacked
+            || parents
+            || children
+            || header
+            || quiet
+            || abbrev_commit
+            || disk_usage
+            || test_bitmap
+            || list.no_walk.is_some())
+    {
+        return Err(Error::unsupported("marked revision output with modified walk"));
+    }
+    if (list.cherry_pick || list.cherry_mark) && list.has_paths() {
+        return Err(Error::unsupported("path-limited patch equivalence"));
+    }
+    if list.nul && (header || children || bitmap || list.sides || list.cherry_mark) {
+        return Err(Error::invalid("incompatible NUL-delimited revision output"));
+    }
+    if test_bitmap && (list.revs.len() != 1 || list.has_paths()) {
+        return Err(Error::invalid("you must specify exactly one commit to test"));
+    }
+    if disk_usage && list.count {
+        return Err(Error::invalid("--disk-usage and --count cannot be combined"));
+    }
+    list.test_bitmap = test_bitmap;
+    list.objects |= test_bitmap;
+    list.disk_usage = disk_usage;
+    list.bitmap = bitmap
+        && !list.count
+        && !disk_usage
+        && !list.sides
+        && !list.has_paths()
+        && list.walk == Options::default()
+        && !list.in_order
+        && !list.unpacked
+        && list.no_walk.is_none();
+    if (list.bitmap || disk_usage || test_bitmap)
+        && (header || parents || children || missing != objects::Missing::Error || list.sides || abbrev_commit || quiet)
+    {
+        return Err(Error::unsupported("modified bitmap or disk usage walk"));
+    }
     if list.revs.contains(&b"--ignore-missing".as_slice()) {
         if list.objects || incremental || checking || stdin {
             return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
@@ -441,23 +560,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if (header || parents) && (list.objects || incremental) {
         return Err(Error::refused("rev-list --header or --parents with object traversal"));
     }
-    if parents
-        && (list.has_paths()
-            || list.walk.simplify_merges
-            || ctx.repo.layout.common_dir.join("shallow").exists()
-            || ctx.repo.layout.common_dir.join("info/grafts").exists())
-    {
-        return Err(Error::refused("rev-list --parents with rewritten ancestry"));
+    if children && list.walk.simplify_merges {
+        return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
+    list.walk.rewrite_parents = parents;
     if children
-        && (list.has_paths()
-            || list.objects
+        && (list.objects
             || checking
             || list.sides
             || header
             || list.walk.reverse
             || list.walk.skip != 0
-            || list.walk.simplify_merges
             || list.walk.first_parent
             || list.no_walk.is_some()
             || missing != objects::Missing::Error)
@@ -541,6 +654,9 @@ fn show<H: HashKind>(
     } else {
         let mut ignore_missing = false;
         for &arg in &list.revs {
+            if arg == b"--indexed-objects" {
+                continue;
+            }
             if arg == b"--ignore-missing" {
                 ignore_missing = true;
                 continue;
@@ -555,30 +671,70 @@ fn show<H: HashKind>(
                     continue;
                 }
             }
-            if arg == b"--alternate-refs" {
-                let mut ids = Vec::new();
-                connectivity::alternate_refs(ctx, &store, &mut ids)?;
-                let mut buf = Vec::new();
-                for id in ids {
-                    if let Some(commit) = ranges::peel(&store, id, &mut buf)? {
-                        range.side(false).push(commit);
-                    }
-                }
-                continue;
-            }
             if range.exclusions.incompatible(arg) {
                 return Ok(ExitStatus::Usage);
             }
             if list.patterns.is_some() || list.quiet {
                 range.add(ctx, &store, &mut history, arg)?;
             } else {
-                range.add_display_tip(ctx, &store, &mut history, arg)?;
+                if let Err(err) = range.add_display_tip(ctx, &store, &mut history, arg) {
+                    // An unpeeled tree or blob from --stdin is not a commit root.
+                    if let Some(id) = fori_core::Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg))
+                        && ranges::peel(&store, id, &mut Vec::new())?.is_none()
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
         None
     };
+    let index = if list.bitmap || list.test_bitmap {
+        let test = if list.test_bitmap {
+            let [tip] = range.tips.as_slice() else { return Err(Error::invalid("expected one commit")) };
+            Some(*tip)
+        } else {
+            None
+        };
+        let direct = match range.tips.as_slice() {
+            [id] if range.negative.is_empty()
+                && list.selection.is_none()
+                && objects.as_ref().is_none_or(|o| o.commits_only()) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        };
+        let index =
+            fori_history::Bitmap::open(&store, test.or(direct), ctx.repo.config.boolean("core.multipackindex", true)?)?;
+        if let Some(index) = &index {
+            if let Some(tip) = test {
+                if !index.indexed() {
+                    return Err(Error::invalid(format!("commit '{tip}' doesn't have an indexed bitmap")));
+                }
+            } else if index.indexed() {
+                for id in index.reachable(list.objects)? {
+                    ctx.line(id.hex().as_bytes())?;
+                }
+                return Ok(ExitStatus::Success);
+            }
+        }
+        if test.is_some() && index.is_none() {
+            return Err(Error::invalid("failed to load bitmap indexes"));
+        }
+        index
+    } else {
+        None
+    };
+    let collect = index.is_some() || list.disk_usage;
+    let mut ids = Vec::new();
+    if collect && let Some(o) = &mut objects {
+        o.ids = Some(Vec::new());
+    }
     let mut left = HashSet::new();
-    if list.sides && !range.left.is_empty() {
+    let marked = list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary;
+    if (marked || list.sides) && !range.left.is_empty() {
         for id in history.excluding(
             &range.left,
             &range.negative,
@@ -590,6 +746,9 @@ fn show<H: HashKind>(
     let mut total = 0usize;
     let mut left_count = 0usize;
     list.filter(&mut history, &store);
+    if marked {
+        return marks::show(ctx, &store, &mut history, list, &range, &left);
+    }
     let minimum = if list.abbrev_commit {
         match list.abbrev {
             Some(width) => width,
@@ -603,14 +762,17 @@ fn show<H: HashKind>(
         // A later tip may add another child to an already visited parent.
         // Retain only IDs and link indices, not a vector per commit. Git
         // prepends children, so traverse each linked list newest link first.
-        let order = walk.collect::<Result<Vec<_>>>()?;
+        let mut order = Vec::new();
         let mut heads = std::collections::HashMap::new();
         let mut edges = Vec::new();
-        for (index, &id) in order.iter().enumerate() {
-            let pos = history.position(id)?;
-            for &parent in history.get(pos)?.parents {
-                edges.push((index, heads.insert(parent, edges.len())));
+        walk.child_edges();
+        loop {
+            let next = walk.next().transpose()?;
+            for (parent, child) in walk.child_edges().drain(..) {
+                edges.push((child, heads.insert(parent, edges.len())));
             }
+            let Some(id) = next else { break };
+            order.push(id);
         }
         let mut line = Vec::new();
         for &id in &order {
@@ -621,10 +783,9 @@ fn show<H: HashKind>(
             } else {
                 line.extend_from_slice(hex.as_bytes());
             }
-            let mut next = heads.get(&history.position(id)?).copied();
+            let mut next = heads.get(&id).copied();
             while let Some(cursor) = next {
-                let &(index, prior) = edges.get(cursor).ok_or_else(|| Error::corrupt("child link"))?;
-                let child = order.get(index).ok_or_else(|| Error::corrupt("child position"))?;
+                let &(child, prior) = edges.get(cursor).ok_or_else(|| Error::corrupt("child link"))?;
                 line.push(b' ');
                 line.extend_from_slice(child.hex().as_bytes());
                 next = prior;
@@ -645,19 +806,47 @@ fn show<H: HashKind>(
     let mut abbreviations = store.abbreviation_reader();
     let mut widths = Vec::new();
     let mut bytes = Vec::new();
-    let mut limit = if list.count { 256 } else { 1 };
+    let mut packs = if list.unpacked { objects::packs(&store)? } else { Vec::new() };
+    if let Some(o) = &mut objects {
+        o.packs = std::mem::take(&mut packs);
+    }
+    let mut limit = if list.count && !list.unpacked { 256 } else { 1 };
+    let mut rewritten = Vec::new();
     let verbose = list.header.is_some() || list.parents;
     let need = if list.objects || verbose { fori_history::Need::Bodies } else { fori_history::Need::Ids };
     let mut converted = Vec::new();
     let omit_commits = list.selection.is_some_and(|f| f.excludes(fori_core::ObjectKind::Commit, 0));
     while walk.read_page(need, limit, &mut page)? {
+        if list.unpacked
+            && let Some(id) = page.ids().first()
+        {
+            let mut packed = false;
+            for index in objects.as_ref().map_or(&packs, |o| &o.packs) {
+                if index.find(id)?.is_some() {
+                    packed = true;
+                    break;
+                }
+            }
+            if packed {
+                continue;
+            }
+        }
         if let Some(o) = &mut objects {
-            for (_, raw) in page.bodies() {
+            for (id, raw) in page.bodies() {
+                if list.verify && fori_core::hash_object(fori_core::ObjectKind::Commit, raw)? != id {
+                    return Err(Error::corrupt(format!("hash mismatch for commit {id}")));
+                }
                 o.roots.push(fori_history::Commit::<H>::parse(raw)?.tree);
             }
         }
-        limit = 256;
+        if !list.in_order && !list.unpacked {
+            limit = 256;
+        }
         if list.quiet || omit_commits {
+            continue;
+        }
+        if collect {
+            ids.extend_from_slice(page.ids());
             continue;
         }
         if list.count {
@@ -682,18 +871,19 @@ fn show<H: HashKind>(
             let width = widths.get(index).copied().unwrap_or(raw.len());
             bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             if !verbose {
-                bytes.push(b'\n');
+                bytes.push(if list.nul { 0 } else { b'\n' });
                 continue;
             }
             let (_, raw) = bodies.next().ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
             let commit = fori_history::Commit::<H>::parse(raw)?;
             if list.parents {
-                for parent in commit.parents() {
+                walk.rewritten_parents(*id, &mut rewritten)?;
+                for parent in &rewritten {
                     bytes.push(b' ');
                     bytes.extend_from_slice(parent.hex().as_bytes());
                 }
             }
-            bytes.push(b'\n');
+            bytes.push(if list.nul { 0 } else { b'\n' });
             if let Some(encoding) = &list.header {
                 let raw = encoding.convert(commit.encoding(), raw, &mut converted)?;
                 let (headers, message) = raw.split_at(memchr::memmem::find(raw, b"\n\n").unwrap_or(raw.len()));
@@ -715,17 +905,43 @@ fn show<H: HashKind>(
             }
         }
         ctx.out.write_all(&bytes).map_err(output_error)?;
+        if list.in_order
+            && let Some(o) = &mut objects
+        {
+            o.finish(&store, ctx)?;
+        }
     }
     if let Some(mut o) = objects {
         for &id in walk.missing_parents() {
             o.absent(id, fori_core::ObjectKind::Commit);
         }
         let count = o.finish(&store, ctx)?;
+        if list.verify {
+            o.verify(&store)?;
+        }
+        if let Some(extra) = o.ids {
+            ids.extend(extra);
+        }
         if !list.quiet {
             total = total.saturating_add(count);
         }
     }
-    if list.count {
+    if let Some(index) = index {
+        index.finish(&mut ids, &store)?;
+        if list.test_bitmap {
+            eprintln!("OK!");
+        } else {
+            for id in ids {
+                ctx.line(id.hex().as_bytes())?;
+            }
+        }
+    } else if list.disk_usage {
+        let mut size = 0u64;
+        for id in ids {
+            size = size.checked_add(store.storage(&id)?.0).ok_or_else(|| Error::corrupt("disk usage overflow"))?;
+        }
+        writeln!(ctx.out, "{size}").map_err(output_error)?;
+    } else if list.count {
         if list.sides {
             write!(ctx.out, "{left_count}\t").map_err(output_error)?;
         }
