@@ -303,13 +303,25 @@ def migration_state(r):
 def migration_errors(trace, keys):
     # Match strace's per-syscall numbering, including calls outside the store.
     counts = Counter()
+    writable = set()
     for line in trace.splitlines():
         match = re.match(r'(\w+)\(', line)
         if not match:
             continue
         op = match[1]
         counts[op] += 1
-        if ' = -1 ' in line or '.git' not in line:
+        if op in ('open', 'openat', 'openat2', 'creat'):
+            opened = re.search(r' = (\d+)(?:<|$)', line)
+            if opened:
+                writable.discard(opened[1])
+                if op == 'creat' or re.search(r'\bO_(WRONLY|RDWR)\b', line):
+                    writable.add(opened[1])
+        elif op == 'close':
+            fd = re.match(r'close\((\d+)', line)[1]
+            if fd not in writable:
+                continue
+            writable.remove(fd)
+        if '.git' not in line or (' = -1 ' in line and '(INJECTED)' not in line):
             continue
         site = (op, counts[op])
         yield (site,), None
@@ -317,6 +329,20 @@ def migration_errors(trace, keys):
             # The first reverse move follows the two exchange probes and installs.
             for i, key in enumerate(reversed(keys), 1):
                 yield (site, ('renameat2', counts['renameat2'] + i)), key
+
+
+def migration_close_control():
+    trace = '''openat(AT_FDCWD, ".git/refs", O_RDONLY|O_DIRECTORY) = 3</repo/.git/refs>
+fsync(3</repo/.git/refs>) = 0
+close(3</repo/.git/refs>) = 0
+openat(AT_FDCWD, ".git/config.lock", O_WRONLY|O_CREAT, 0666) = 3</repo/.git/config.lock>
+close(3</repo/.git/config.lock>) = 0
+openat(AT_FDCWD, ".git/config", O_RDONLY) = 3</repo/.git/config>
+close(3</repo/.git/config>) = 0
+openat(AT_FDCWD, ".git/HEAD.lock", O_RDWR|O_CREAT, 0666) = 4</repo/.git/HEAD.lock>
+close(4</repo/.git/HEAD.lock>) = 0'''
+    assert [ops[0] for ops, _ in migration_errors(trace, []) if ops[0][0] != 'openat'] == [
+        ('fsync', 1), ('close', 2), ('close', 4)]
 
 
 def mac_migration_error(r, args, key):
@@ -412,14 +438,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 initial.setup('commit', '-qm', name)
             initial.a, initial.b = initial.setup('rev-parse', 'HEAD^', 'HEAD').decode().splitlines()
         r = overlap.Repo(base, opts.upstream if oracle else opts.fori, {}, False, seed=initial)
-        cmd, data = stack.enter_context(writers.fixture(r, writer))
-        if writer == 'pull':
-            # Racy entries add content opens before the fast-forward's lock sites.
+        if writer in ('pull', 'merge-one-file'):
+            # Avoid racy content opens; refresh before installing an unmerged stage.
             for name in ('one', 'two'):
                 os.utime(r.root / name, (1000000000,) * 2)
             r.git('update-index --refresh')
             index_time = (r.dot / 'index').stat().st_mtime_ns
             assert all((r.root / name).stat().st_mtime_ns < index_time for name in ('one', 'two'))
+        cmd, data = stack.enter_context(writers.fixture(r, writer))
         tip = r.oid()
         if writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
             original_index = (r.dot/'index').read_bytes()
@@ -463,6 +489,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 r.env['GIT_EDITOR'] = shlex.join(prefix) + ' ' + r.env['GIT_EDITOR']
             else:
                 args = prefix + args
+        if io and writer == 'send-pack':
+            # Keep the receiver's unrelated background collector out of the sender trace.
+            r.git('-C ../source config receive.autoGC false')
         env = r.env.copy()
         if writer == 'backfill':
             # Only the writer may fetch. Recovery must not heal missing objects.
@@ -477,6 +506,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 shim.write_text('#!/bin/sh\nexec ' + invoke + ' "$@"\n')
                 shim.chmod(0o755)
                 env.update(GIT_EXEC_PATH=str(base), PATH=helpers + os.pathsep + env['PATH'], OV_PARENT_ONLY='1')
+            if sys.platform == 'darwin' and (editor or (writer == 'difftool' and not oracle)
+                                              or (writer == 'clone-claimed' and oracle)):
+                # Keep system shell tools uninstrumented. io_errors.run reinjects the editor.
+                env['OV_PARENT_ONLY'] = '1'
             if oracle and writer == 'push' and sys.platform == 'darwin':
                 # Git starts receive-pack via a system shell that drops DYLD variables.
                 receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
@@ -525,6 +558,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         elif fault:
             if not mac and trace.count('(INJECTED)') != len(fault[0]):
                 raise RuntimeError(('missed operation error', fault, p.stderr))
+            if not mac and any(op == 'close' for op, _ in fault[0]) and fault not in migration_errors(trace, keys):
+                raise RuntimeError(('close shifted off writable descriptor', fault))
             check_migration_error(r, cmd, p, before, keys, fault[1], original)
         elif site is None:
             if writer != 'merge-images' and p.returncode:
@@ -534,7 +569,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if writer == 'backfill':
                 r.git('cat-file -e ' + r.missing)
         else:
-            if ('+++ killed by SIGKILL +++' not in trace or
+            shifted = writer == 'merge-one-file' and site[0] == 'openat' and site not in write_sites(trace)
+            if (shifted or '+++ killed by SIGKILL +++' not in trace or
                     (not editor and p.returncode != -signal.SIGKILL) or (editor and not p.returncode)):
                 raise RuntimeError(('missed kill', site, p.returncode, trace[-150:]))
             stale = sorted(r.base.rglob('*.lock'))
@@ -652,6 +688,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 errors = [((), key) for key in [None, *keys, 'cleanup', 'rollback-cleanup']]
             else:
                 errors = list(migration_errors(trace, keys))
+                closes = sum(ops[0][0] == 'close' for ops, _ in errors)
+                if not closes:
+                    raise RuntimeError('no writable migration close to inject')
+                print(kind, closes, 'writable close sites')
                 if not sites or not any(key for _, key in errors):
                     raise RuntimeError('missing migration kill or rollback sites')
             print(kind, len(errors), 'operation error sites')
@@ -664,6 +704,7 @@ def effects(opts):
     os.environ['FORI_GIT'] = str(opts.upstream)
     if opts.io_errors:
         return io_errors.effects(opts, effect_trial)
+    migration_close_control()
     failures = planned = recovered = 0
     trials = [(w, k) for w in opts.effects for k in (KINDS if w == 'refs-migrate' else [None])]
     for writer, kind in trials:
@@ -680,12 +721,22 @@ def effects(opts):
             print('FAIL', label, 'baseline', repr(exc))
             continue
         planned += len(sites)
-        for site in sites:
+        for index, site in enumerate(sites):
             try:
                 if isinstance(site[0], tuple):
                     effect_trial(opts, writer, kind=kind, fault=site)
                 else:
-                    effect_trial(opts, writer, site, kind=kind)
+                    try:
+                        effect_trial(opts, writer, site, kind=kind)
+                    except RuntimeError as exc:
+                        if writer != 'merge-one-file' or site[0] != 'openat' or exc.args[0][0] != 'missed kill':
+                            raise
+                        fresh = effect_trial(opts, writer)
+                        if [op for op, _ in fresh] != [op for op, _ in sites]:
+                            raise RuntimeError(('write sites changed', sites, fresh)) from exc
+                        replacement = fresh[index]
+                        print(label, 'missed kill', site, 'new baseline', replacement)
+                        effect_trial(opts, writer, replacement)
                 recovered += 1
             except Exception as exc:
                 failures += 1

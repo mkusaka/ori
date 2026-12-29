@@ -33,7 +33,7 @@ Check each [hash and reference combination](tests/compat/run.py). See [BUILD.md]
 
 Start with [finished jobs and their commits](STATUS.md#finished-ci-evidence). Check each job, not just the overall run. Match the commit, system, repository format, seed and test selection before comparing results.
 
-- [Mixed writers](../../.github/workflows/fori-mixed.yml): compare the Linux SHA-256/reftable result from `bafc5c0a` (run `52519403205`) with a macOS repeat of seed 2002. Check receipts, object connectivity and the forced stash overlap.
+- [Mixed writers](../../.github/workflows/fori-mixed.yml): use `21692056` (run `52529389179`) as the complete comparison for seeds 2002 and 2001. Check receipts, object connectivity and the forced stash overlap. Check that both seed archives exist: macOS job `162586056659` on `cb29f51a` ran out of time during the second seed.
 - [Writer injection](tests/compat/writers.py): use `a0bbd82d` (run `52507757289`) for the failing migration and pull sites. Repeat with `baacacf7` or later and require each injected failure to be observed.
 - [Integration](../../.github/workflows/fori-branches.yml) and [upstream tests](../../.github/workflows/fori-official.yml): check the [repaired cases](STATUS.md#safety-repairs) together and compare native calls on matching parts. Keep random series and performance results separate from safety checks.
 

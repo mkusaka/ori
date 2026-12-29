@@ -15,11 +15,16 @@ runs:
   steps:
     - shell: bash
       run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+    # The installed Git embeds its absolute helper and template directories.
+    - if: inputs.mode != 'lint'
+      id: git-prefix
+      shell: bash
+      run: echo "key=$(printf '%s' "$HOME" | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
     - if: inputs.mode != 'lint'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ~/fori-work/upstream-install
-        key: fori-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh', 'crates/fori/ci/upstream.sh') }}
+        key: fori-git-${{ runner.os }}-${{ runner.arch }}-${{ steps.git-prefix.outputs.key }}-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh', 'crates/fori/ci/upstream.sh') }}
     - if: inputs.mode != 'lint'
       shell: bash
       run: bash crates/fori/ci/upstream.sh

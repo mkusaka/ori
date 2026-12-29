@@ -100,6 +100,9 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
+    if not site and not p.returncode and writer == 'clone-claimed' and not any(
+            op == 'link' and path.endswith('.pack') for op, _, path in events):
+        raise RuntimeError('missing clone pack link')
     if site and (not hit.is_dir() or len(events) < nth or events[nth-1] != site[:3]):
         raise RuntimeError(('missed or shifted injection', site, events[nth-1:nth], p.stderr[:160]))
     if p.returncode < 0 or p.returncode == 125:
@@ -322,6 +325,9 @@ def effects(opts, trial):
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 trials = list(replays(writer, candidate))
+                ops = {event[0] for event, _, _ in trials}
+                if 'close' not in ops and ops != {'unlink'}:
+                    raise RuntimeError('no writable close to inject')
                 if writer == 'multi-pick' and sum(
                         op == 'rename' and path == '.git/sequencer/todo' for op, _, path in candidate) != 2:
                     raise RuntimeError('missing initial or advanced sequencer todo')
