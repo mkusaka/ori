@@ -1,0 +1,77 @@
+# Runner outages
+
+A failed job with no failed step is **not** a passing comparison. Keep the
+run red until all required results have been collected. Do not retry a test
+failure merely because another job lost contact.
+
+## Check the existing evidence first
+
+Use one complete Actions jobs response per run and attempt. Reuse saved
+responses when possible. For a run with at most 100 jobs, one request is
+enough (`RUN_ID` is the numeric run ID):
+
+```sh
+gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/jobs?per_page=100" > "$RUN_ID.json"
+python3 crates/fori/ci/runner_status.py "$RUN_ID.json"
+```
+
+Pass multiple files together to correlate different workflows. Don't mix
+snapshots of the same run. The tool rejects duplicate jobs and partial pages.
+For larger runs, combine all pages into one `jobs` array with the original
+`total_count`. It reads files only; it never retries or changes jobs.
+
+- `interrupted?` means an assigned job failed with a step still open and no
+  failed step. Check the runner annotation, last log entry and artifacts.
+  A completed trial followed by a lost upload can still lack required results.
+- `failed-step` takes precedence, even if cleanup also lost contact. Inspect
+  the failure, including any aggregate reporting missing prerequisites.
+- `unexplained` needs investigation. A missing log alone is not a diagnosis.
+- `unassigned` means there is no runner ID. Queued jobs can already contain
+  a start timestamp. Look for new assignments **and completed steps** on
+  each affected platform before assuming recovery.
+
+Exit 1 requests review of non-successful jobs or an empty selection. Skipped
+jobs do not count as executions. The peak and minutes use only closed,
+assigned job intervals, not live machine counts or billing. A disconnect can
+leave an interval open long after execution stopped. Check actual memory and
+disk diagnostics before attributing a loss to resource exhaustion.
+
+## Move new work to hosted runners
+
+A repository administrator can temporarily **delete** the affected Actions
+variables without editing workflows. Record the original values first.
+
+| Variable to remove | Effect when unset |
+| --- | --- |
+| `FORI_LINUX_X64` | Use the fallback matrix, normally ARM for primary Linux and hosted x64 for x64-only jobs. |
+| `FORI_LINUX_ARM` | Use `ubuntu-24.04-arm` for ARM jobs. |
+| `FORI_MACOS` | Use `macos-26` for Mac jobs. |
+
+Remove all three for the default hosted layout. Do not substitute hosted
+labels as variable values: a nonempty x64 variable also selects the larger
+x64 matrix, ARM repeat and concurrency settings. Record the resulting change
+in coverage. Keep timing jobs on their prescribed machines. Already queued
+jobs do not move. Check labels on new jobs and on each rerun attempt.
+
+A hosted success does not prove the original pool recovered. Look for a
+fresh assignment with a successful step on each original label. If no work
+remains there, coordinate a controlled probe with the administrator. Check
+architecture, native build and interposition in `fori-ci/runner-smoke*`.
+Restore only verified pools and confirm the next jobs use the intended labels.
+
+## Recover only missing evidence
+
+Wait for the run to finish. Save the original job IDs, attempt, commit and
+artifacts. Check architecture-specific dependencies first. For example,
+Proofs shares require the matching `proof-tools` cache for the new runner
+architecture and tool script hash. A failed-only rerun skips a successful
+planning job, so it cannot warm a missing cache. Check for a compatible
+entry from another plan before retrying those shares.
+
+If every failed job was an infrastructure loss or a dependent
+missing-result check, an authorized operator can rerun failed jobs once.
+For mixed failures, select only the interrupted job IDs in Actions; rerunning
+a producer may also rerun its dependents. Never retry the whole run to get a
+green status. Verify the new attempt's labels, original workload IDs, logs,
+artifacts and aggregate checks. If a dependency is unavailable or a real
+failure remains, report it separately rather than counting a retry as proof.
