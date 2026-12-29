@@ -1,5 +1,5 @@
 //! A pack with no known object count yet. Only its owner can read it.
-use super::{Output, PackOptions, Prepared, Request, Window, compress, deflate, invalid};
+use super::{Output, PackOptions, Prepared, Request, Window, compress, invalid};
 use crate::{
     ObjectStore, ReceiveOptions, ReceivedPack, delta,
     loose::Decoder,
@@ -120,10 +120,9 @@ impl<H: HashKind> OpenPack<'_, H> {
         if self.contains(&id) {
             return Ok(id);
         }
-        let mut whole = Vec::new();
-        deflate(&mut self.z, &data, &mut whole)?;
+        // Let the shared window pick a delta before compressing the full object.
         let req = Request { id, kind, size: data.len() as u64, external: false, data: None };
-        let ready = Prepared { data, whole, reuse: None, copied: false };
+        let ready = Prepared { data, whole: Vec::new(), reuse: None, copied: false };
         let offset = self.begin()?;
         self.window.append(req, ready, &self.options, &mut self.out)?;
         self.record(id, offset);

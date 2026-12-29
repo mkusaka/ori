@@ -1,5 +1,6 @@
 //! Resolve paths from the superproject index, not from an untrusted manifest.
 mod absorb;
+mod add;
 pub(crate) mod children;
 mod deinit;
 mod edit;
@@ -8,6 +9,7 @@ mod mapping;
 mod remote;
 mod selection;
 mod status;
+mod summary;
 mod sync;
 mod update;
 use selection::Selection;
@@ -38,6 +40,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         {
             return edit::run(ctx, rest, action == "set-url", true);
         }
+        [action, rest @ ..] if action == "add" => return add::run(ctx, rest),
+        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "add" => {
+            return add::run(ctx, rest);
+        }
+        [action, rest @ ..] if action == "summary" => return summary::run(ctx, rest),
         [action, rest @ ..] if action == "absorbgitdirs" => return absorb::run(ctx, rest),
         [action, rest @ ..] if action == "deinit" => return deinit::run(ctx, rest, false),
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "deinit" => {
@@ -142,7 +149,9 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         return foreach::run(ctx, rest, false, true);
     }
     if args.first().is_some_and(|a| {
-        a == "absorbgitdirs"
+        a == "add"
+            || a == "summary"
+            || a == "absorbgitdirs"
             || a == "deinit"
             || a == "init"
             || a == "status"

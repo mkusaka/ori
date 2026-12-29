@@ -376,7 +376,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
     {
         return Err(Error::unsupported("repack layout settings"));
     }
-    if ctx.repo.layout.precious_objects && opts.delete || ctx.repo.layout.partial_clone.is_some() {
+    if ctx.repo.layout.precious_objects && opts.delete || crate::fsck::has_promisor(ctx)? {
         return Err(Error::unsupported("protected object store"));
     }
     let mut store = ctx.objects::<H>()?;
@@ -448,7 +448,11 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut old = Vec::new();
     let mut skip = HashSet::new();
     let mut ages = cruft::Ages::<H>::default();
-    let mut packs = catalogs::<H>(&dir)?;
+    let mut packs = if retire && opts.selection == Selection::All {
+        prune_packed::repack_catalogs::<H>(&dir)?
+    } else {
+        catalogs::<H>(&dir)?
+    };
     let bases = opts.bases.select(&packs)?;
     let mut seen = HashSet::new();
     // Move one mandatory check before the walk. One lookup in the largest
@@ -702,7 +706,7 @@ pub(super) fn loose_objects<H: HashKind>(
     };
     if ctx.storage()?.shared_repository != 0
         || ctx.repo.layout.precious_objects
-        || ctx.repo.layout.partial_clone.is_some()
+        || crate::fsck::has_promisor(ctx)?
         || cfg.get("pack.packsizelimit").is_some()
     {
         return Err(Error::unsupported("loose-object layout"));

@@ -16,6 +16,14 @@ use std::{
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
 pub(super) fn load<H: HashKind>(ctx: &Context<'_>, image: &Snapshot<H>) -> Result<Config> {
+    load_from(Some(ctx.root()?), image, || ctx.objects::<H>())
+}
+
+pub(super) fn load_from<H: HashKind>(
+    root: Option<&Path>,
+    image: &Snapshot<H>,
+    objects: impl FnOnce() -> Result<fori_odb::ObjectStore<H>>,
+) -> Result<Config> {
     let mut cursor = image.index.cursor();
     let entry = cursor.get(b".gitmodules", 0)?;
     if entry.is_some_and(|e| e.mode & 0o170000 != 0o100000) {
@@ -28,11 +36,13 @@ pub(super) fn load<H: HashKind>(ctx: &Context<'_>, image: &Snapshot<H>) -> Resul
             }
         }
     }
-    if let Some(config) = read(ctx.root()?)? {
+    if let Some(root) = root
+        && let Some(config) = read(root)?
+    {
         return Ok(config);
     }
     let Some(entry) = entry else { return Ok(Config::default()) };
-    let store = ctx.objects::<H>()?;
+    let store = objects()?;
     let (kind, size) = store.header(&entry.id)?;
     if kind != ObjectKind::Blob || size > MAX_SIZE {
         return Err(Error::invalid("invalid .gitmodules blob"));

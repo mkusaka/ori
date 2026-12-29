@@ -39,6 +39,27 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         Some((verb, rest)) if !verb.as_bytes().starts_with(b"-") => (verb.as_bytes(), rest),
         _ => (b"push".as_slice(), args),
     };
+    let op = if op == b"save"
+        && args
+            .iter()
+            .all(|a| matches!(a.as_bytes(), b"-p" | b"--patch" | b"--no-keep-index" | b"--keep-index" | b"-k"))
+    {
+        b"push".as_slice()
+    } else {
+        op
+    };
+    if matches!(op, b"push" | b"create") {
+        // Stash commits can be made before the user has configured an
+        // identity. Role-specific config and environment still take priority.
+        // Only augment this top-level command, never an enclosing rebase.
+        for (key, fallback) in
+            [("user.name", b"[user]\nname = git stash\n".as_slice()), ("user.email", b"[user]\nemail = git@stash\n")]
+        {
+            if ctx.repo.config.raw(key).is_none() {
+                ctx.repo.config.parse(fori_repo::Source { scope: fori_repo::Scope::Command, file: None }, fallback)?;
+            }
+        }
+    }
     let store = refs::store::<H>(ctx)?;
     let name = RefName::new(STASH)?;
     if matches!(op, b"apply" | b"pop" | b"drop" | b"show") {
@@ -244,23 +265,35 @@ pub(crate) fn create<H: HashKind>(
     let mut include = None;
     let mut staged = false;
     let mut patch = false;
+    let mut unstage = false;
     let mut settings = crate::add::patch::Settings::default();
     let mut paths = Vec::new();
     let mut message = Vec::new();
     if push {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            match arg.as_bytes() {
+            let bytes = arg.as_bytes();
+            if let Some(msg) =
+                bytes.strip_prefix(b"--message=").or_else(|| bytes.strip_prefix(b"-m").filter(|s| !s.is_empty()))
+            {
+                message = msg.to_vec();
+                continue;
+            }
+            match bytes {
                 b"-m" | b"--message" => {
                     let Some(msg) = args.next() else { return Ok(ExitStatus::Usage) };
                     message = msg.as_bytes().to_vec();
                 }
-                [b'-', b'm', msg @ ..] | [b'-', b'-', b'm', b'e', b's', b's', b'a', b'g', b'e', b'=', msg @ ..] => {
-                    message = msg.to_vec();
-                }
                 b"-p" | b"--patch" => patch = true,
                 option if settings.option(option, &mut args)? => (),
-                b"-k" | b"--keep-index" => keep = true,
+                b"-k" | b"--keep-index" => {
+                    keep = true;
+                    unstage = false;
+                }
+                b"--no-keep-index" => {
+                    keep = false;
+                    unstage = true;
+                }
                 b"-S" | b"--staged" => staged = true,
                 b"-u" | b"--include-untracked" => include = Some(fori_work::Untracked::All),
                 b"-a" | b"--all" => include = Some(fori_work::Untracked::Unfiltered),
@@ -365,18 +398,28 @@ pub(crate) fn create<H: HashKind>(
     }
     let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree));
     if patch {
-        if !exact && !fori_diff::merge::staged_paths(&Store(&objects), base.tree, index)?.is_empty() {
-            return Err(Error::unsupported("interactive stash with staged changes"));
-        }
         let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
         settings.apply(&mut unified);
-        return crate::restore::patch::stash(ctx, &objects, snapshot, spec, unified, |ctx, work_tree| {
-            let index_message = [b"index on ".as_slice(), &label, b"\n"].concat();
-            let saved = commit(&objects, base.tree, &[id], &ident, &index_message)?;
-            let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
-            save(ctx, store, stash, &summary)?;
-            ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())
-        });
+        return crate::restore::patch::stash(
+            ctx,
+            &objects,
+            snapshot,
+            spec,
+            unified,
+            base.tree,
+            |ctx, work_tree, index_tree| {
+                let index_message = [b"index on ".as_slice(), &label, b"\n"].concat();
+                let saved = commit(&objects, index_tree, &[id], &ident, &index_message)?;
+                let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
+                save(ctx, store, stash, &summary)?;
+                ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
+                Ok(unstage.then(|| {
+                    let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
+                    args.extend(paths);
+                    args
+                }))
+            },
+        );
     }
     if push && !exact {
         crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;

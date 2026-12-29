@@ -65,7 +65,7 @@ pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 mod parse;
-mod space;
+pub(crate) mod space;
 mod stats;
 mod three;
 use fori_diff::text::merge::{Favor, Style};
@@ -413,6 +413,16 @@ impl Plan {
                     )
                     .map_err(crate::output_error)?;
                 }
+                if !opts.quiet
+                    && let Some((leading, trailing)) = image.reduced
+                {
+                    writeln!(
+                        self.notes,
+                        "Context reduced to ({leading}/{trailing}) to apply fragment at {}",
+                        image.position + 1
+                    )
+                    .map_err(crate::output_error)?;
+                }
                 continue;
             }
             if verbose {
@@ -456,6 +466,20 @@ impl Plan {
             }
         }
         if !opts.quiet && opts.rules.whitespace != Whitespace::Ignore {
+            for &(line, crlf) in image.violations.iter().take(5usize.saturating_sub(self.errors)) {
+                let message = opts.rules.style.describe(line, crlf);
+                if message.is_empty() {
+                    continue;
+                }
+                // Count actual newlines only for the bounded set of diagnostics.
+                let offset = line.as_ptr().addr().saturating_sub(p.input.as_ptr().addr());
+                let prefix = p.input.get(..offset).unwrap_or_default();
+                let number = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+                self.notes.extend_from_slice(p.source);
+                writeln!(self.notes, ":{number}: {message}.").map_err(crate::output_error)?;
+                self.notes.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+                self.notes.push(b'\n');
+            }
             if image.blank_eof {
                 writeln!(self.notes, "{path}: new blank line at EOF.").map_err(crate::output_error)?;
             }
@@ -517,10 +541,22 @@ impl Plan {
         }
         io::stderr().write_all(&self.notes).map_err(crate::output_error)?;
         if self.errors != 0 && opts.rules.whitespace != Whitespace::Ignore && !opts.quiet {
-            eprintln!("warning: {} whitespace errors", self.errors);
+            let count = self.errors;
+            if count > 5 {
+                let plural = if count == 6 { "" } else { "s" };
+                eprintln!("warning: squelched {} whitespace error{plural}", count - 5);
+            }
+            let plural = if count == 1 { "" } else { "s" };
+            if opts.rules.whitespace == Whitespace::Fix && write {
+                eprintln!("warning: {count} line{plural} applied after fixing whitespace errors.");
+            } else {
+                let verb = if count == 1 { "adds" } else { "add" };
+                let level = if opts.rules.whitespace == Whitespace::Error { "error" } else { "warning" };
+                eprintln!("{level}: {count} line{plural} {verb} whitespace errors.");
+            }
         }
         if self.errors != 0 && opts.rules.whitespace == Whitespace::Error {
-            return Err(Error::invalid("patch has whitespace errors"));
+            return Ok(ExitStatus::Fatal);
         }
         if write {
             publish(&self.changes)?;

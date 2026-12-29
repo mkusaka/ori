@@ -82,7 +82,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn has_promisor(ctx: &Context<'_>) -> Result<bool> {
+pub(super) fn has_promisor(ctx: &Context<'_>) -> Result<bool> {
     let mut configured = ctx.repo.layout.partial_clone.is_some();
     for (_, key, value) in ctx.repo.config.entries() {
         let Some(remote) = key.strip_prefix(b"remote.") else { continue };
@@ -171,7 +171,34 @@ pub(super) enum IndexSource<'a> {
     CacheTree,
 }
 
+// Expanding a sparse index recomputes the cache tree. Recognize those
+// trees if stored, without creating new objects in fsck or a dry run.
+struct SparseTrees<'a, H: HashKind> {
+    source: crate::stage::Store<'a, H>,
+    built: std::cell::RefCell<Vec<Id<H>>>,
+}
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for SparseTrees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.source.read_tree(id, out)
+    }
+}
+
+impl<H: HashKind> fori_diff::PublishTrees<H> for SparseTrees<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        self.source.verify(ids)
+    }
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
+        let id = fori_core::hash_object::<H>(ObjectKind::Tree, data)?;
+        if self.source.0.contains(&id)? {
+            self.built.try_borrow_mut().map_err(|_| Error::invalid("nested sparse tree visit"))?.push(id);
+        }
+        Ok(id)
+    }
+}
+
 pub(super) fn index_roots<H: HashKind>(
+    store: &ObjectStore<H>,
     dir: &Path,
     path: &Path,
     mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>),
@@ -196,6 +223,18 @@ pub(super) fn index_roots<H: HashKind>(
             {
                 visit(id, kind, IndexSource::Undo(stage, row.path));
             }
+        }
+    }
+    if image.extension(b"sdir").is_some() && image.conflicts().len() == 0 {
+        let trees = SparseTrees { source: crate::stage::Store(store), built: Default::default() };
+        match fori_diff::trees_from_index(&trees, &image) {
+            Ok(_) => (),
+            // Missing leaves are already reported by the normal index walk.
+            Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => (),
+            Err(err) => return Err(err),
+        }
+        for id in trees.built.into_inner() {
+            visit(id, ObjectKind::Tree, IndexSource::CacheTree);
         }
     }
     let mut stack = Vec::new();
@@ -806,7 +845,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             } else {
                 index.strip_prefix(&ctx.cwd).unwrap_or(&index).as_os_str().as_bytes()
             };
-            index_roots::<H>(dir, &index, |id, expected, source| {
+            index_roots::<H>(&store, dir, &index, |id, expected, source| {
                 if let Some(labels) = &mut inventory.labels {
                     labels.index(id, prefix, source);
                 }

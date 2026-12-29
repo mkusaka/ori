@@ -45,7 +45,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    run_as(ctx, args, &action(b"fetch", args))
+    execute(ctx, args, &action(b"fetch", args), false)
 }
 
 pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
@@ -87,6 +87,10 @@ pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) ->
 }
 
 pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
+    execute(ctx, args, action, true)
+}
+
+fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: bool) -> Result<ExitStatus> {
     let mut recurse = None;
     let mut opts = Options::default();
     let mut all = None;
@@ -165,8 +169,14 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
                 recurse = Some(fori_repo::config_boolean(Some(value))?);
             }
-            b"--quiet" | b"-q" => opts.quiet = true,
-            b"--verbose" | b"-v" => opts.verbose = true,
+            b"--quiet" | b"-q" => {
+                opts.quiet = true;
+                opts.verbose = false;
+            }
+            b"--verbose" | b"-v" => {
+                opts.verbose = true;
+                opts.quiet = false;
+            }
             _ => return Err(Error::unsupported("fetch option")),
         }
     }
@@ -240,7 +250,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
         } else {
             let names: Vec<OsString> =
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
-            return multiple(ctx, &opts, &names);
+            return multiple(ctx, &opts, &names, inherited.then_some(action));
         }
     }
     let mut rest = positional.into_iter();
@@ -256,14 +266,16 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     if opts.filter.is_some() && !promisor && !config::names(config).contains(remote.name) {
         return Err(Error::unsupported("filtered fetch without named remote"));
     }
-    opts.existing_promises = opts.no_filter && (promisor || layout.partial_clone.is_some());
     opts.register = opts.filter.is_some() && (!promisor || configured_filter.is_none());
+    if opts.register && !promisor && !opts.dry_run {
+        receive::check_upgrade(config)?;
+    }
     if promisor {
         opts.filter = opts.filter.or(configured_filter);
     }
-    if layout.partial_clone.is_some() && opts.filter.is_none() && !opts.no_filter {
-        return Err(Error::unsupported("partial fetch without blob:none"));
-    }
+    // A secondary promisor can have no default filter. A normal fetch
+    // from it must still accept previously promised, unchanged blobs.
+    opts.existing_promises = opts.filter.is_none() && (promisor || layout.partial_clone.is_some());
     if opts.prune_tags.is_none() {
         let default = config.boolean("fetch.prunetags", false)?;
         opts.prune_tags = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
@@ -346,7 +358,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     Ok(status)
 }
 
-fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString]) -> Result<ExitStatus> {
+fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
     if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
@@ -388,7 +400,11 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString]) -> Result
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
         }
         child.push(name.clone());
-        match run(ctx, &child) {
+        let status_for_remote = match inherited {
+            Some(action) => run_as(ctx, &child, action),
+            None => run(ctx, &child),
+        };
+        match status_for_remote {
             Ok(ExitStatus::Success) => (),
             other => {
                 if let Err(error) = other {

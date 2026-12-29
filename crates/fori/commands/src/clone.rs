@@ -42,11 +42,15 @@ struct Options<'a> {
     no_tags: bool,
     local: Option<bool>,
     copy: bool,
+    shared: bool,
+    references: Vec<(&'a Path, bool)>,
+    alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
     upload: Option<&'a OsStr>,
 }
 
 mod modules;
+mod reference;
 
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
@@ -113,6 +117,9 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"-o" | b"--origin" => opts.origin = Some(required()?),
             b"-b" | b"--branch" => opts.branch = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
+            b"--reference" | b"--reference-if-able" => {
+                opts.references.push((path(required()?), key == b"--reference-if-able"))
+            }
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => opts.filter = Some(receive::blob_filter(required()?)?),
             b"--depth" => {
@@ -143,6 +150,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--reject-shallow" => opts.reject_shallow = true,
             b"--no-reject-shallow" => opts.reject_shallow = false,
             b"--no-hardlinks" => opts.copy = true,
+            b"-s" | b"--shared" => opts.shared = true,
+            b"--no-shared" => opts.shared = false,
             _ => return Err(Error::unsupported("clone option")),
         }
     }
@@ -245,33 +254,15 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                     Repository::resolve_git_dir(cwd, &dir)?.ok_or_else(|| Error::invalid("not a local repository"))?
                 }
             };
-            // Discovery is rooted at the source administration directory,
-            // but safe.directory=. means the caller's working directory.
-            // Reapply only the caller's protected settings after a reset,
-            // so changing the discovery root cannot expand trust.
-            let mut source_args = overrides.to_vec();
-            source_args.push("safe.directory=".into());
-            for (_, key, value) in config.entries() {
-                if key == b"safe.directory" {
-                    let mut setting = OsString::from("safe.directory=");
-                    setting.push(match value {
-                        Some(b".") => cwd.as_os_str(),
-                        other => OsStr::from_bytes(other.unwrap_or_default()),
-                    });
-                    source_args.push(setting);
-                }
-            }
+            let source_args = reference::protected(cwd, config, overrides);
             let repo = Repository::discover(&source, &source_args)?;
             let layout = &repo.layout;
             let root = source.canonicalize().map_err(|e| Error::io("resolve", &source, e))?;
             if layout.git_dir != root {
                 return Err(Error::invalid("not a local repository"));
             }
-            if layout.partial_clone.is_some()
-                || !layout.alternates.is_empty()
-                || layout.objects_dir.join("info/alternates").exists()
-            {
-                return Err(Error::unsupported("local clone of partial or alternate database"));
+            if layout.partial_clone.is_some() || !layout.alternates.is_empty() {
+                return Err(Error::unsupported("local clone of partial or environment alternate database"));
             }
             // Git builtin/clone.c: non-default stores must transfer through
             // the service, never hardlink the discovery marker directory.
@@ -290,6 +281,16 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             } else {
                 opts.depth = None;
                 local = Some(layout.objects_dir.clone());
+                for &(reference, optional) in &opts.references {
+                    if let Some(dir) = reference::resolve(cwd, &source_args, reference, optional, layout.format)? {
+                        opts.alternates.push(dir);
+                    }
+                }
+                if opts.shared {
+                    opts.alternates.push(layout.objects_dir.clone());
+                } else {
+                    reference::inherited(&layout.objects_dir, &mut opts.alternates)?;
+                }
                 // No service process is necessary for an ordinary local
                 // copy. Leave filtered advertisements and custom protocol
                 // or upload-pack behavior to the requested service.
@@ -308,6 +309,9 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                 }
             }
         }
+    }
+    if !opts.references.is_empty() && local.is_none() {
+        return Err(Error::unsupported("references for non-local clones"));
     }
     let remote = Remote::new(name, url);
     if !opts.init.quiet {
@@ -353,10 +357,14 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
             (listing, Some(session))
         }
     };
-    if let Some(transfer::source::Download::Bundle(source)) = &session {
-        if !source.header.prerequisites.is_empty() {
-            return Err(Error::invalid("Repository lacks these prerequisite commits"));
-        }
+    if let Some(transfer::source::Download::Bundle(source)) = &session
+        && !source.header.prerequisites.is_empty()
+    {
+        return Err(Error::invalid("Repository lacks these prerequisite commits"));
+    }
+    // Git guess_remote_head: bundles and detached server HEADs can both
+    // lack a symref even though a branch names the advertised commit.
+    if listing.head.is_none() {
         let remote_head = listing.advertised().find_map(|(name, id)| (name == b"HEAD").then_some(id));
         if let Some(id) = remote_head {
             let default = [b"refs/heads/".as_slice(), &init::default_branch(config)].concat();
@@ -445,6 +453,9 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     if ctx.repo.layout.git_dir != git {
         return Err(Error::invalid("unexpected clone repository"));
     }
+    if !opts.alternates.is_empty() {
+        local::borrow_objects(&opts.alternates, &ctx.repo.layout.objects_dir)?;
+    }
     let refs = refs::store::<H>(&ctx)?;
     let store = ctx.objects::<H>()?;
     let mut tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
@@ -477,7 +488,9 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         if let Some(session) = session {
             session.finish().map_err(transfer::transport_error)?;
         }
-        local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
+        if !opts.shared {
+            local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
+        }
         if !init.quiet {
             eprintln!("done.");
         }

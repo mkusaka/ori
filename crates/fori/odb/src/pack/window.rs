@@ -5,16 +5,12 @@ use zlib_rs::Inflate;
 
 /// The window belongs to one reader, not to the file descriptor. A nearby
 /// request can start anywhere in the last pread, even before the last cursor.
+#[derive(Default)]
 pub(super) struct Window<H: HashKind> {
     pack: Option<Id<H>>,
     start: u64,
     used: usize,
     bytes: Vec<u8>,
-}
-impl<H: HashKind> Default for Window<H> {
-    fn default() -> Self {
-        Self { pack: None, start: 0, used: 0, bytes: vec![0; 65536] }
-    }
 }
 #[derive(Default)]
 pub(super) struct Scratch<H: HashKind> {
@@ -46,6 +42,11 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         let skip = pos.wrapping_sub(w.start);
         if skip < w.used as u64 {
             return Ok(&w.bytes[skip as usize..w.used]);
+        }
+        // A header probe or a single tip usually fits in one page. Once a
+        // reader needs another window, keep the larger read-ahead for scans.
+        if w.bytes.len() < 65536 {
+            w.bytes.resize(if w.bytes.is_empty() { 4096 } else { 65536 }, 0);
         }
         w.used = 0;
         let mut source = Region { file: self.region.file, pos, end: self.region.end };

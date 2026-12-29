@@ -14,6 +14,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut enabled = false;
     let mut format = false;
+    let mut root = ctx.repo.config.boolean("log.showroot", true)?;
     let mut forwarded = vec![OsString::from("--no-merges")];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -31,8 +32,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 enabled = false;
                 continue;
             }
+            b"--root" => root = true,
+            b"--no-root" => root = false,
             b"-p"
             | b"--patch"
+            | b"--patch-with-stat"
+            | b"--patch-with-raw"
             | b"-s"
             | b"--no-patch"
             | b"--raw"
@@ -60,6 +65,11 @@ If you need a replacement:\n\n\
 - Send an email to <git@vger.kernel.org> asking for help, only if\n  suggestions by others do not work for you.\n"
         );
         return Err(Error::invalid("refusing to run without --i-still-use-this"));
+    }
+    // Unlike log, whatchanged suppresses the heading too when there is
+    // no root comparison. Exclude the entry before applying count limits.
+    if !root {
+        forwarded.insert(0, OsString::from("--min-parents=1"));
     }
     if !format {
         forwarded.insert(0, OsString::from("--raw"));

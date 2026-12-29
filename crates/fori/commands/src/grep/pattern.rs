@@ -193,6 +193,13 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
                             "xdigit" => "A-Fa-f0-9",
                             _ => return Err(Error::unsupported("unknown bracket class")),
                         });
+                    } else if inner == '\\'
+                        && chars.peek().is_some_and(char::is_ascii_alphanumeric)
+                        && !out.ends_with('-')
+                    {
+                        // POSIX bracket expressions include the backslash as
+                        // a member. Rust would interpret e.g. \d as digits.
+                        out.push_str(r"\\");
                     } else if "[\\&~|".contains(inner) {
                         return Err(Error::unsupported("complex bracket expression"));
                     } else {
@@ -285,6 +292,19 @@ fn longest_at_first_position() -> Result<()> {
     let suffix = Pattern::compile(b".*needle$", settings)?;
     assert!(!suffix.possible(b"haystack"));
     assert_eq!(suffix.find(b"the needle", 0)?, Some(0..10));
+    Ok(())
+}
+
+#[test]
+fn posix_class_backslash_is_literal() -> Result<()> {
+    for syntax in [Syntax::Basic, Syntax::Extended] {
+        let settings = Settings { syntax, ..Default::default() };
+        let class = Pattern::compile(br"[\d]", settings)?;
+        assert_eq!(class.find(br"123d", 0)?, Some(3..4));
+        assert_eq!(class.find(br"\", 0)?, Some(0..1));
+        assert!(Pattern::compile(br"[a-\d]", settings).is_err());
+        assert!(Pattern::compile(br"[\]]", settings).is_err());
+    }
     Ok(())
 }
 

@@ -1,0 +1,86 @@
+//! On-demand object retrieval for explicit readers and checkout. Do not
+//! update refs, FETCH_HEAD, or the configured filter for a lazy request.
+use super::{config, open_at_depth, receive, transport_error};
+use crate::{Context, effects::refs};
+use fori_core::{Error, HashKind, Id, Reason, Result};
+use fori_odb::ObjectStore;
+use std::os::unix::ffi::OsStrExt;
+
+/// `false` means no pack was installed. All IDs in a successful request
+/// are verified before installation. A secondary remote can supply an
+/// object absent from the original clone remote, which Git tries last.
+pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, mut ids: Vec<Id<H>>) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut present = Vec::new();
+    store.probe(&ids, &mut present)?;
+    let mut present = present.into_iter();
+    ids.retain(|_| !present.next().unwrap_or(false));
+    let Some(&first) = ids.first() else { return Ok(false) };
+    if std::env::var_os("GIT_NO_LAZY_FETCH").is_some_and(|v| !matches!(v.as_bytes(), b"0" | b"false" | b"no" | b"off"))
+    {
+        return Err(Reason::Missing(first.to_string()).into());
+    }
+    if ids.len() > 50_000 {
+        return Err(Error::unsupported("multiple lazy fetch batches"));
+    }
+    let config = &ctx.repo.config;
+    let layout = &ctx.repo.layout;
+    let primary = layout.partial_clone.as_deref();
+    let mut remotes = Vec::new();
+    for name in config::ordered_names(config) {
+        if Some(name) == primary {
+            continue;
+        }
+        let Ok(key) = std::str::from_utf8(name) else { continue };
+        if config.boolean(&format!("remote.{key}.promisor"), false)? {
+            remotes.push(name);
+        }
+    }
+    remotes.extend(primary);
+    if remotes.is_empty() {
+        return Err(Reason::Missing(first.to_string()).into());
+    }
+    let refs = refs::store::<H>(ctx)?;
+    let mut opts = receive::options::<H>(ctx, false)?;
+    opts.missing_blobs();
+    let depth = std::env::var_os("GIT_INTERNAL_LAZY_FETCH_DEPTH")
+        .map_or(0, |s| s.to_str().and_then(|s| s.parse::<u8>().ok()).unwrap_or(u8::MAX));
+    if depth >= 5 {
+        eprintln!(
+            "warning: too many nested lazy fetches ({depth}); is a promisor remote pointing at the repository itself?"
+        );
+        return Err(Reason::Missing(first.to_string()).into());
+    }
+    let mut last = None;
+    for name in remotes {
+        if name.is_empty() || name.starts_with(b"-") {
+            return Err(Error::invalid("invalid promisor remote name"));
+        }
+        let remote = config::fetch_remote(config, Some(layout), Some(name))?;
+        let attempt = || {
+            let upload = remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes);
+            let peer = open_at_depth(
+                config,
+                layout.worktree.as_deref().unwrap_or(&ctx.cwd),
+                &remote.url,
+                upload,
+                None,
+                Some(depth + 1),
+            )?;
+            let session = peer.list::<H>(|_| Ok(())).map_err(transport_error)?;
+            receive::fetch(&opts, session, None, &*refs, store, ids.iter().copied())
+        };
+        match attempt() {
+            Ok(pack) => return Ok(pack.is_some()),
+            Err(error) if matches!(error.reason(), Reason::Unsupported(_)) => return Err(error),
+            Err(error) => last = Some((name, error)),
+        }
+    }
+    let Some((name, error)) = last else { return Ok(false) };
+    eprintln!("fatal: {error}");
+    Err(Error::invalid(format!("could not fetch {first} from promisor remote '{}'", String::from_utf8_lossy(name))))
+}

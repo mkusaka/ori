@@ -127,3 +127,16 @@ shown as a dash. The macOS call total is Unix plus Mach, not the sum of libc
 calls. Tiny/debug timings are for validation only. `--counts-only` skips output
 comparison and timing. On Darwin it invokes just one interposed process per
 command and binary (no retired instruction or loader passes).
+
+`fori-ci/profile-start-floor-*` also measures empty `cc -O2` and
+`rustc -O -Cpanic=abort` binaries alongside `git --version` and `fori --version`
+on each runner. `startup.py --floor` reports wait4 minor and major faults,
+peak RSS, `floor.json` samples and ELF or Mach-O metadata in `images.json`.
+Faults are not distinct pages touched. The GNU jobs additionally compare a
+separate static PIE (`--static PATH`), built with an explicit target to leave
+host tools unaffected. They do not change the production build. Static malloc
+counts are unavailable; Memcheck interposition would give misleading results.
+`checks.json` exercises `~user` in `core.hooksPath`, literal grep under C and
+UTF-8, and a separate Rust localhost resolver linked with the same settings.
+Those probes cannot establish support for remote NSS providers such as LDAP.
+For local runs export `RUSTC=$(rustup which rustc)` before changing `HOME`.

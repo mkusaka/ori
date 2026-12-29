@@ -79,9 +79,9 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
     Ok(())
 }
 
-fn roots<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<Id<H>>> {
+fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
-    let mut roots = plan_roots(ctx, false, &mut operations)?;
+    let mut roots = plan_roots(ctx, store, false, &mut operations)?;
     roots.extend(operations);
     Ok(roots)
 }
@@ -98,14 +98,19 @@ pub(super) fn mark_for_pack<H: HashKind>(
     verified: Option<&fori_odb::PackIndex<H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
-    let ids = expand(store, plan_roots(ctx, expire_logs, &mut operations)?, seen, verified)?;
+    let ids = expand(store, plan_roots(ctx, store, expire_logs, &mut operations)?, seen, verified)?;
     for id in expand(store, operations, seen, verified)? {
         seen.remove(&id);
     }
     Ok(ids)
 }
 
-fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool, operations: &mut Vec<Id<H>>) -> Result<Vec<Id<H>>> {
+fn plan_roots<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    expire_logs: bool,
+    operations: &mut Vec<Id<H>>,
+) -> Result<Vec<Id<H>>> {
     let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
     let mut roots = Vec::new();
     let layout = &ctx.repo.layout;
@@ -142,9 +147,9 @@ fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool, operations: &mu
             }
         }
         let index = dir.join("index");
-        fsck::index_roots(&dir, &index, |id, _, _| roots.push(id))?;
+        fsck::index_roots(store, &dir, &index, |id, _, _| roots.push(id))?;
         if dir == layout.git_dir && layout.index_file != index {
-            fsck::index_roots(&dir, &layout.index_file, |id, _, _| roots.push(id))?;
+            fsck::index_roots(store, &dir, &layout.index_file, |id, _, _| roots.push(id))?;
         }
     }
     Ok(roots)
@@ -241,8 +246,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--verbose" => opts.verbose = true,
             b"--no-verbose" => opts.verbose = false,
             b"--progress" | b"--no-progress" => (),
+            // The layout preflight rejects partial stores for either value.
+            // In a complete store there are no promised links to exclude.
+            b"--exclude-promisor-objects" | b"--no-exclude-promisor-objects" => (),
+            b"--no-expire" => opts.expiry = 0,
             b"--expire" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = args.next() else {
+                    eprintln!("error: option `expire' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
                 opts.expiry = expiry(value.as_bytes())?;
             }
             value if value.starts_with(b"--expire=") => {
@@ -273,7 +285,7 @@ pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {
     if layout.precious_objects {
         return Err(Error::invalid("cannot prune in a precious-objects repo"));
     }
-    if layout.partial_clone.is_some()
+    if fsck::has_promisor(ctx)?
         || ctx.repo.config.get("gc.recentobjectshook").is_some()
         || Stamp::get(&layout.common_dir.join("shallow"))?.is_some()
     {
@@ -337,7 +349,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
-    let mut pending = roots::<H>(ctx)?;
+    let mut pending = roots(ctx, &store)?;
     if opts.expiry == 0 && opts.tips.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
@@ -374,6 +386,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             for entry in fs::read_dir(&pack_dir).map_err(|e| Error::io("list packs", &pack_dir, e))? {
                 let file = entry.map_err(|e| Error::io("read pack directory", &pack_dir, e))?.path();
                 if file.extension().is_some_and(|e| e == "pack") && !known.contains(&file) {
+                    // Repack already published its replacements and pruned
+                    // verified duplicates. Keep every loose copy if an
+                    // unindexed pack could still depend on one of them.
+                    if horizon.is_some() {
+                        return Ok(ExitStatus::Success);
+                    }
                     return Err(Error::invalid("unindexed pack during prune"));
                 }
             }
@@ -415,7 +433,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.
     check_layout(ctx).map_err(|_| Error::invalid("reachability changed during prune"))?;
-    mark(&store, roots::<H>(ctx)?, &mut live)?;
+    mark(&store, roots(ctx, &store)?, &mut live)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
     // Keep Git's enumeration order for reporting, independent of unlink order.

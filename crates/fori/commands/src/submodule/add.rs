@@ -1,0 +1,228 @@
+//! Register an existing working repository. The index splice is prepared
+//! before publishing either configuration file or the new manifest blob.
+use super::{foreach, mapping, sync, url};
+use crate::{
+    Context, ExitStatus,
+    config::{self, Matcher, Outcome, Request},
+    effects::index::{self, Action, LockedIndex, Updates},
+    output_error, revision,
+    stage::Snapshot,
+};
+use fori_core::{Error, FileMode, Format, HashKind, Lock, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
+use fori_repo::{Hooks, Ignore, Repository};
+use fori_work::{Cleaner, checkout::Worktree};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+};
+
+struct Add<'a> {
+    path: &'a [u8],
+    name: &'a [u8],
+    url: &'a [u8],
+    branch: Option<&'a [u8]>,
+    force: bool,
+}
+
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
+    let (mut name, mut branch, mut force) = (None, None, false);
+    while let Some(&arg) = iter.peek() {
+        match arg {
+            b"--" => {
+                iter.next();
+                break;
+            }
+            b"-q" | b"--quiet" => (),
+            b"-f" | b"--force" => force = true,
+            b"-b" | b"--branch" | b"--name" => {
+                iter.next();
+                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
+                if arg == b"--name" {
+                    name = Some(value)
+                } else {
+                    branch = Some(value)
+                }
+                continue;
+            }
+            a if a.starts_with(b"--name=") => name = a.strip_prefix(b"--name="),
+            a if a.starts_with(b"--branch=") => branch = a.strip_prefix(b"--branch="),
+            a if a.starts_with(b"-") => return Err(Error::unsupported("submodule add option")),
+            _ => break,
+        }
+        iter.next();
+    }
+    let Some(url) = iter.next() else { return Err(Error::unsupported("submodule add usage")) };
+    let path = iter.next().unwrap_or_else(|| {
+        let tail = url.rsplit(|c| *c == b'/').next().unwrap_or_default();
+        tail.strip_suffix(b".git").unwrap_or(tail)
+    });
+    if iter.next().is_some()
+        || !ctx.repo.layout.prefix.is_empty()
+        || path.starts_with(b"./")
+        || path.starts_with(b"/")
+        || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':'))
+    {
+        return Err(Error::unsupported("submodule add path syntax"));
+    }
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    let name = name.unwrap_or(path);
+    mapping::validate(name)?;
+    mapping::validate(path)?;
+    let opts = Add { path, name, url, branch, force };
+    match ctx.repo.layout.format {
+        Format::Sha1 => opts.execute::<Sha1>(ctx),
+        Format::Sha256 => opts.execute::<Sha256>(ctx),
+    }
+}
+
+fn pair(bytes: &mut Vec<u8>, name: &str, field: &str, value: &[u8]) -> Result<()> {
+    let key = format!("submodule.{name}.{field}");
+    let req =
+        Request::Pair { key: key.as_bytes(), value: Some(value), matcher: Matcher::Any, all: false, append: false };
+    let mut next = Vec::new();
+    if config::edit::rewrite(bytes, req, &mut next)? != Outcome::Changed {
+        return Err(Error::unsupported("existing submodule configuration"));
+    }
+    *bytes = next;
+    Ok(())
+}
+
+impl Add<'_> {
+    fn execute<H: HashKind>(&self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
+        let root = ctx.root()?;
+        let name = std::str::from_utf8(self.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
+        let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? else {
+            return Err(Error::unsupported("clone a new submodule"));
+        };
+        let child = Repository::discover_child(&dir, &ctx.overrides)?;
+        if child.layout.format != H::FORMAT
+            || child.layout.worktree.as_ref() != Some(&dir)
+            || child.layout.common_dir != child.layout.git_dir
+            || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&child.layout.git_dir)
+        {
+            return Err(Error::unsupported("submodule add layout"));
+        }
+        let head = revision::head::<H>(&child.layout)?.id.ok_or_else(|| {
+            Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
+        })?;
+        let cfg = &ctx.repo.config;
+        let hooks = Hooks::new(&ctx.repo)?;
+        if cfg.boolean("core.sparsecheckout", false)?
+            || cfg.raw("submodule.active").is_some()
+            || hooks.find("post-index-change").is_some()
+            || hooks.configured("post-index-change")?.next().is_some()
+        {
+            return Err(Error::unsupported("submodule add configuration"));
+        }
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let original = mapping::contents(root)?;
+        let mut manifest = original.as_ref().map(|(data, _)| data.clone()).unwrap_or_default();
+        let current = mapping::parse(&manifest)?;
+        let modules = mapping::by_path(&current)?;
+        if modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name) {
+            return Err(Error::unsupported("existing submodule mapping"));
+        }
+        let mut tracked = false;
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
+                return Err(Error::unsupported("submodule add with special index entries"));
+            }
+            if entry.path == b".gitmodules" {
+                tracked = true;
+                if entry.mode != 0o100644
+                    || original.is_none()
+                    || entry.id != hash_object::<H>(ObjectKind::Blob, &manifest)?
+                {
+                    return Err(Error::unsupported("modified .gitmodules"));
+                }
+            }
+            if entry.path == self.path
+                || entry.path.strip_prefix(self.path).is_some_and(|s| s.starts_with(b"/"))
+                || self.path.strip_prefix(entry.path).is_some_and(|s| s.starts_with(b"/"))
+            {
+                return Err(Error::unsupported("submodule add index overlap"));
+            }
+        }
+        if !tracked && original.is_some() {
+            return Err(Error::unsupported("untracked .gitmodules"));
+        }
+        let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+        if cleaner.would_convert(b".gitmodules")? {
+            return Err(Error::unsupported("converted .gitmodules"));
+        }
+        index::preflight_racy(&base, &mut cleaner)?;
+        if !self.force {
+            let mut rules = Ignore::open(&ctx.repo)?;
+            let mut data = Vec::new();
+            let mut parent = b"".as_slice();
+            for end in
+                self.path.iter().enumerate().filter_map(|(n, b)| (*b == b'/').then_some(n)).chain([self.path.len()])
+            {
+                let sub = self.path.get(..end).ok_or_else(|| Error::invalid("submodule path"))?;
+                let file = if parent.is_empty() { b".gitignore".to_vec() } else { [parent, b"/.gitignore"].concat() };
+                if cleaner.read_raw(&file, &mut data)? {
+                    rules.push(parent, OsStr::from_bytes(&file).into(), &data);
+                }
+                if rules.check(sub, true).is_some_and(|m| m.ignored) {
+                    return Err(Error::unsupported("ignored submodule path"));
+                }
+                parent = sub;
+            }
+        }
+        drop(cleaner);
+        pair(&mut manifest, name, "path", self.path)?;
+        pair(&mut manifest, name, "url", self.url)?;
+        if let Some(branch) = self.branch {
+            pair(&mut manifest, name, "branch", branch)?;
+        }
+        let parsed = mapping::parse(&manifest)?;
+        let checked = mapping::by_path(&parsed)?;
+        if checked.get(self.path).is_none_or(|m| m.name != self.name || m.url != Some(self.url)) {
+            return Err(Error::invalid("invalid submodule registration"));
+        }
+        let config = ctx.repo.layout.common_dir.join("config");
+        let (saved, mode) = sync::read(&config)?;
+        let mut local = saved.clone();
+        pair(&mut local, name, "url", &url::resolve(ctx, self.url)?)?;
+        pair(&mut local, name, "active", b"true")?;
+        let store = ctx.objects::<H>()?;
+        let blob = hash_object::<H>(ObjectKind::Blob, &manifest)?;
+        let tree = Worktree::open(root, cfg)?;
+        let stat =
+            tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing submodule directory"))?;
+        let mut edits = Updates::for_image(&base);
+        edits.push(b".gitmodules", Action::Stage(0, blob, 0o100644, Default::default(), Default::default()));
+        edits.push(self.path, Action::Stage(0, head, 0o160000, stat.stat, Default::default()));
+        let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
+        let file = root.join(".gitmodules");
+        let mut config_lock = Lock::take(&config, FileMode::Normal)?;
+        let mut file_lock = Lock::take(&file, FileMode::Normal)?;
+        if mapping::contents(root)? != original
+            || sync::read(&config)? != (saved, mode.clone())
+            || revision::head::<H>(&child.layout)?.id != Some(head)
+        {
+            return Err(Error::invalid("submodule changed during registration"));
+        }
+        config_lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &config, e))?;
+        if let Some((_, permissions)) = original {
+            file_lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
+        }
+        config_lock.write_all(&local).map_err(|e| Error::io("write", &config, e))?;
+        file_lock.write_all(&manifest).map_err(|e| Error::io("write", &file, e))?;
+        checked.publish_move(ctx, b".gitmodules", || {
+            store.write(ObjectKind::Blob, &manifest)?;
+            config_lock.commit()?;
+            file_lock.commit()?;
+            Ok(tree.stat(RepoPath::new(b".gitmodules")?)?.map(|s| s.stat))
+        })?;
+        ctx.out
+            .write_all(b"Adding existing repo at '")
+            .and_then(|()| ctx.out.write_all(self.path))
+            .and_then(|()| ctx.out.write_all(b"' to the index\n"))
+            .map_err(output_error)?;
+        Ok(ExitStatus::Success)
+    }
+}

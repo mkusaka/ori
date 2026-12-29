@@ -42,4 +42,34 @@ def manual(r):
     yield step('notes', 'show')
 
 
-cases = {'notes.merge': merge, 'notes.fanout': fanout, 'notes.manual': manual}
+def clean(r):
+    seed(r)
+    r.setup('notes', 'add', '-m', 'base')
+    r.setup('update-ref', 'refs/notes/other', 'refs/notes/commits')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('notes', 'add', '-m', 'local')
+    r.setup('notes', '--ref=other', 'append', '-m', 'remote', 'HEAD^')
+    yield step('notes', 'merge', 'other')
+    yield step('notes', 'show', 'HEAD^')
+    yield step('notes', 'show', 'HEAD')
+    r.setup('notes', '--ref=other', 'add', '-m', 'conflict')
+    yield step('-c', 'notes.mergeStrategy=theirs', '-c', 'notes.commits.mergeStrategy=union',
+               'notes', 'merge', 'other')
+    yield step('notes', 'show')
+
+
+def linked(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked', 'HEAD')
+    r.setup('notes', 'add', '-m', 'local')
+    r.setup('notes', '--ref=other', 'add', '-m', 'remote')
+    r.setup('notes', '--ref=parallel', 'add', '-m', 'another local')
+    yield step('-C', '../linked', 'notes', 'merge', 'other')
+    yield step('notes', '--ref=parallel', 'merge', 'other')
+    yield step('-C', '../linked', 'notes', 'merge', '--abort')
+    yield step('notes', 'merge', '--abort')
+    yield step('notes', 'merge', '--strategy=ours', 'other')
+
+
+cases = {'notes.merge': merge, 'notes.fanout': fanout, 'notes.manual': manual,
+         'notes.clean': clean, 'notes.linked': linked}

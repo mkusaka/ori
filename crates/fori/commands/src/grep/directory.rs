@@ -32,7 +32,15 @@ struct Listing {
 }
 
 impl Listing {
-    fn walk(&mut self, fd: &OwnedFd, path: &mut Vec<u8>, opts: &Options, paths: &Pathspec, depth: usize) -> Result<()> {
+    fn walk(
+        &mut self,
+        fd: &OwnedFd,
+        path: &mut Vec<u8>,
+        opts: &Options,
+        paths: &Pathspec,
+        depth: usize,
+        prefix: usize,
+    ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep grep directory"));
         }
@@ -61,9 +69,14 @@ impl Listing {
                     }
                     let Some(child) = open(fd, name, true)? else { continue };
                     path.push(b'/');
-                    self.walk(&child, path, opts, paths, depth.saturating_add(1))?;
+                    self.walk(&child, path, opts, paths, depth.saturating_add(1), prefix)?;
                 }
-                FileType::RegularFile if paths.matches(path, None)? && opts.within_depth(path)? => {
+                FileType::RegularFile
+                    if paths.matches(path, None)?
+                        && opts.within_depth(
+                            path.get(prefix..).ok_or_else(|| Error::invalid("invalid grep prefix"))?,
+                        )? =>
+                {
                     let start = self.names.len();
                     self.names.extend_from_slice(path);
                     self.spans.push(start..self.names.len());
@@ -72,6 +85,21 @@ impl Listing {
             }
         }
         Ok(())
+    }
+}
+
+// --no-index sees nested repositories as ordinary directories. An
+// untracked scan would instead return a collapsed "child/" marker.
+impl<H: fori_core::HashKind> super::Search<'_, H> {
+    pub(super) fn directory(&self, cwd: &std::path::Path, out: &mut Matches) -> Result<()> {
+        let root =
+            fs::open(cwd, flags() | OFlags::DIRECTORY, Mode::empty()).map_err(|e| Error::io("open", cwd, e.into()))?;
+        let mut listing = Listing::default();
+        listing.walk(&root, &mut self.prefix.to_vec(), self.opts, self.paths, 0, self.prefix.len())?;
+        let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
+        paths.sort_unstable();
+        let image = fori_index::Image::empty();
+        self.opts.parallel(&paths, out, |_, chunk, result| self.files(&image, chunk, result))
     }
 }
 
@@ -129,7 +157,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     let root = fs::open(&ctx.cwd, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open", &ctx.cwd, e.into()))?;
     let mut listing = Listing::default();
-    listing.walk(&root, &mut Vec::new(), &opts, &paths, 0)?;
+    listing.walk(&root, &mut Vec::new(), &opts, &paths, 0, 0)?;
     let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
     paths.sort_unstable();
     let mut result = Matches::default();

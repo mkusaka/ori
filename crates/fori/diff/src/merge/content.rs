@@ -247,6 +247,9 @@ impl<H: HashKind> Plan<H> {
             let ancestor = base.filter(|v| v.mode == 0o160000).map(|v| v.id);
             let (selected, kind) = super::submodule::merge(store.submodule(path)?, ancestor, a.id, b.id, virtual_base)?;
             self.message(path, kind);
+            if let Some(id) = selected {
+                self.gitlink_forwards.insert(path.to_vec(), id);
+            }
             conflict |= selected.is_none();
             if virtual_base && selected.is_none() {
                 return Ok(base);

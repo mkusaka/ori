@@ -246,6 +246,34 @@ def attribution(r):
         yield step('blame', '--root', '-C', mode, 'combined')
 
 
+def promised(r):
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    r.write('file', b'base\n')
+    r.write('other', b'unrelated\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    body = b'base\n'
+    for i in range(5):
+        body += f'append {i}\n'.encode()
+        r.write('file', body)
+        r.setup('commit', '-qm', f'append {i}', 'file')
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    other = b'?' + r.setup('rev-parse', 'HEAD:other').strip()
+    for dest in ('warm', 'cold'):
+        r.setup('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+                '--filter=blob:none', '--no-checkout', '.', '../'+dest)
+        at = ['-C', '../'+dest]
+        if dest == 'warm':
+            for rev in ('HEAD', 'HEAD~5'):
+                r.setup(*at, 'cat-file', '-p', rev+':file')
+        yield step(*at, 'blame', 'HEAD', '--', 'file')
+        objects = r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD')
+        assert [line for line in objects.splitlines() if line.startswith(b'?')] == [other]
+        assert not (r.base/dest/'.git/FETCH_HEAD').exists()
+        r.setup(*at, 'fsck', '--full', '--strict')
+
+
 def random_blame(r):
     rng = random.Random(7361)
     values = [str(i) for i in range(25)]
@@ -285,6 +313,7 @@ cases['search.directory'] = directory
 cases['search.drivers'] = drivers
 cases['search.functions'] = functions
 cases['search.attribution'] = attribution
+cases['search.promised'] = promised
 if os.getenv('FORI_SEARCH_PCRE'):
     cases['search.perl'] = perl
 if os.getenv('FORI_SEARCH_STRESS'):

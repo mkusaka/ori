@@ -301,8 +301,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
-        let mut cleaner =
-            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+        let mut cleaner = None;
         let mut data = Vec::new();
         let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
         let mut disk = |entry: Option<Entry<'_, H>>, file: Option<fori_work::FileStat>| -> Result<Disk> {
@@ -313,7 +312,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             }
             if e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) && e.mode != 0o160000 {
                 data.clear();
-                cleaner.read(e.path, &file, &mut data)?;
+                let reader = match &mut cleaner {
+                    Some(reader) => reader,
+                    None => cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                        objects.read(id, buf).map(|_| ())
+                    })?),
+                };
+                reader.read(e.path, &file, &mut data)?;
                 if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
                     return Ok(Disk::Modified);
                 }
@@ -389,7 +394,6 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
     let summary = if opts.count {
-        let n = plan.files.len();
         let source = if let Some(id) = root {
             let hex = id.hex();
             String::from_utf8_lossy(revision::abbreviated(
@@ -402,20 +406,21 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         } else {
             "the index".to_owned()
         };
-        Some(format!("Updated {n} path{} from {source}", if n == 1 { "" } else { "s" }))
+        Some(source)
     } else {
         None
     };
     let (lock, stats) = if let Some(tree) = tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
         let lock = LockedIndex::reserve(ctx, base)?;
-        (lock, checkout_index::materialize(ctx, &objects, prepared, &tree, &plan)?)
+        let Some(stats) = checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref())?
+        else {
+            return Ok(ExitStatus::Failure);
+        };
+        (lock, stats)
     } else {
         (LockedIndex::reserve(ctx, base)?, Vec::new())
     };
-    if let Some(message) = summary {
-        eprintln!("{message}");
-    }
     if opts.staged || root.is_none() {
         let mut updates = Updates::for_image(base);
         updates.force_write = true;

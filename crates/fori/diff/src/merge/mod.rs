@@ -105,6 +105,9 @@ pub struct Plan<H: HashKind> {
     pub blobs: BTreeMap<Id<H>, Vec<u8>>,
     pub conflicts: BTreeMap<Vec<u8>, Stages<H>>,
     pub messages: Vec<Message>,
+    /// Fast-forward notes also name the selected commit when it is ours
+    /// and therefore absent from the checkout delta.
+    pub gitlink_forwards: BTreeMap<Vec<u8>, Id<H>>,
     pub needed_rename_limit: usize,
     /// Relative to ours. A directory item replaces the entire subtree;
     /// None removes a file or subtree. The empty path denotes the root.

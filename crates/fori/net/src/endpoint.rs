@@ -154,6 +154,30 @@ impl Endpoint {
     }
 
     fn connect(&self, cwd: &Path, ssh: &Ssh, service: Service<'_>) -> io::Result<Negotiated> {
+        self.connect_at_depth(cwd, ssh, service, None)
+    }
+
+    /// Propagate the recursion bound to local promisor servers without
+    /// changing the environment of this process or unrelated operations.
+    pub fn open_lazy(
+        &self,
+        cwd: &Path,
+        ssh: &Ssh,
+        version: Version,
+        upload: Option<&OsStr>,
+        depth: u8,
+    ) -> io::Result<Negotiated> {
+        let service = upload.map_or(Service::Fetch(version), |program| Service::Custom(version, program));
+        self.connect_at_depth(cwd, ssh, service, Some(depth))
+    }
+
+    fn connect_at_depth(
+        &self,
+        cwd: &Path,
+        ssh: &Ssh,
+        service: Service<'_>,
+        depth: Option<u8>,
+    ) -> io::Result<Negotiated> {
         let upload = match self {
             Self::Local(path) | Self::File(path) => {
                 let mut command = if let Service::Custom(_, program) = service {
@@ -167,6 +191,9 @@ impl Endpoint {
                 };
                 fori_core::child::prepare_path(&mut command);
                 command.current_dir(cwd);
+                if let Some(depth) = depth {
+                    command.env("GIT_INTERNAL_LAZY_FETCH_DEPTH", depth.to_string());
+                }
                 Upload::local_version(command, path, service.version())?
             }
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,

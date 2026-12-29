@@ -9,6 +9,11 @@ use fori_index::{Comparison, StatOptions};
 use fori_repo::Repository;
 use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
 
+pub(super) struct Plans<H: HashKind> {
+    pub parent: Option<Refresh<H>>,
+    pub children: Vec<super::gitlinks::ChildRefresh<H>>,
+}
+
 pub(super) struct Refresh<H: HashKind> {
     pub base: stage::Snapshot<H>,
     pub updates: working::Updates<H>,
@@ -24,13 +29,15 @@ pub(super) fn compare<H: HashKind>(
     command: Command,
     tree: Option<Id<H>>,
     refresh: bool,
-) -> Result<Option<Refresh<H>>> {
+) -> Result<Plans<H>> {
+    let mut plans = Plans { parent: None, children: Vec::new() };
     let base = crate::ls_files::snapshot(repo)?;
     let watch = crate::monitor::query(repo, &base)?;
     if watch.reuse && tree.is_none() {
-        return Ok(None);
+        return Ok(plans);
     }
     let auto = command == Command::Diff && repo.config.boolean("diff.autorefreshindex", true)?;
+    let sparse = repo.config.boolean("core.sparsecheckout", false)?;
     let mut updates = working::Updates::for_image(&base);
     let mut outside = Vec::new();
     let mut delta = Queue::default();
@@ -192,7 +199,10 @@ pub(super) fn compare<H: HashKind>(
                     continue;
                 }
             }
-            let after = if e.flags.skip_worktree || e.flags.assume_valid {
+            // In a sparse checkout a present file is logically unskipped.
+            // Keep a manually set skip bit authoritative in ordinary repos.
+            let skipped = e.flags.skip_worktree && (!sparse || matches!(obs, Observation::Missing));
+            let after = if skipped || e.flags.assume_valid {
                 Some(Item { mode: e.mode, id: e.id })
             } else if let (Observation::Present(f), Some((cmp, clean))) = (obs, comparison) {
                 if clean {
@@ -201,7 +211,7 @@ pub(super) fn compare<H: HashKind>(
                     let tip = if e.mode == 0o160000
                         && let Some(links) = &output.links
                     {
-                        links.inspect::<H>(path, ignore)?.map(|(id, state)| {
+                        links.inspect::<H>(path, ignore, &mut plans.children)?.map(|(id, state)| {
                             dirty = state;
                             id
                         })
@@ -273,7 +283,7 @@ pub(super) fn compare<H: HashKind>(
         })?;
     }
     if updates.is_empty() || base.index.extension(b"link").is_some() || base.index.extension(b"sdir").is_some() {
-        return Ok(None);
+        return Ok(plans);
     }
     for (slot, file) in outside {
         let entry = base.index.entry(slot)?;
@@ -287,5 +297,6 @@ pub(super) fn compare<H: HashKind>(
     }
     working::preflight_racy(&base, &mut cleaner)?;
     drop(cleaner);
-    Ok(Some(Refresh { base, updates }))
+    plans.parent = Some(Refresh { base, updates });
+    Ok(plans)
 }

@@ -12,6 +12,46 @@ pub(super) struct Source<H: HashKind> {
     pub parent: Id<H>,
 }
 
+// Git recognizes only a run of carets or one trailing ~[0-9]*, and
+// only if the remaining spelling names an existing local branch.
+fn ancestor_title<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let (base, early) = if name.ends_with(b"^") {
+        let end = name.iter().rposition(|&b| b != b'^').map_or(0, |i| i + 1);
+        (name.get(..end).unwrap_or_default(), true)
+    } else if let Some(pos) = name.iter().rposition(|&b| b == b'~') {
+        let (base, suffix) = name.split_at(pos);
+        let digits = suffix.strip_prefix(b"~").unwrap_or_default();
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return Ok(None);
+        }
+        (base, digits.is_empty() || digits.iter().any(|&d| d != b'0'))
+    } else {
+        return Ok(None);
+    };
+    let full = [b"refs/heads/".as_slice(), base].concat();
+    let Ok(branch) = fori_refs::RefName::new(&full) else { return Ok(None) };
+    if revision::refs::<H>(&ctx.repo.layout)?.resolve(branch)?.id.is_none() {
+        return Ok(None);
+    }
+    let suffix = if early { b"' (early part)".as_slice() } else { b"'" };
+    Ok(Some([b"Merge branch '".as_slice(), base, suffix].concat()))
+}
+
+pub(super) fn throwaway<H: HashKind>(
+    store: &dyn fori_refs::RefStore<H>,
+    objects: &ObjectStore<H>,
+    id: Id<H>,
+) -> Result<bool> {
+    let mut raw = Vec::new();
+    if objects.read(&id, &mut raw)? != ObjectKind::Tag {
+        return Ok(false);
+    }
+    let tag = Tag::<H>::parse(&raw)?;
+    let full = [b"refs/tags/".as_slice(), tag.name].concat();
+    let Ok(name) = fori_refs::RefName::new(&full) else { return Ok(true) };
+    Ok(store.resolve(name)?.id != Some(id))
+}
+
 pub(super) fn describe<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -19,8 +59,8 @@ pub(super) fn describe<H: HashKind>(
     branch: &[u8],
     before: Id<H>,
     next: Id<H>,
+    source: revision::Revision<H>,
 ) -> Result<(Source<H>, Vec<u8>)> {
-    let source = revision::resolve::<H>(ctx, opts.name)?;
     let kind = match source.name.as_deref() {
         Some(s) if s.starts_with(b"refs/heads/") => b"branch".as_slice(),
         Some(s) if s.starts_with(b"refs/remotes/") => b"remote-tracking branch",
@@ -32,7 +72,16 @@ pub(super) fn describe<H: HashKind>(
         msg.clone()
     } else {
         let mut title = if let Some(description) = &opts.fetched {
-            [b"Merge ".as_slice(), description].concat()
+            // FETCH_HEAD names the local repository too, but fmt-merge-msg
+            // omits the source suffix when merging a branch from `.`.
+            let label = if description.starts_with(b"branch '") && description.ends_with(b"' of .") {
+                description.strip_suffix(b" of .").unwrap_or(description)
+            } else {
+                description.as_slice()
+            };
+            [b"Merge ".as_slice(), label].concat()
+        } else if let Some(title) = ancestor_title::<H>(ctx, opts.name)? {
+            title
         } else {
             let name = if revision::upstream_selector(opts.name) {
                 source

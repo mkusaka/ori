@@ -163,6 +163,18 @@ class Measurement(unittest.TestCase):
             print("peak bytes:", small, large)
             self.assertGreater(large - small, 48 << 20)
 
+    def test_faults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = bench.launcher(Path(tmp))
+            command = [sys.executable, "-c", "print('ok')"]
+            sample = bench.measure(
+                exe, command, Path(os.devnull), 1, False, faults=True
+            )
+            self.assertGreater(sample["minor_faults"], 0)
+            self.assertGreaterEqual(sample["major_faults"], 0)
+            row = bench.measure(exe, command, Path(os.devnull), 1, False)
+            self.assertEqual(set(row), {"wall_ns", "cpu_s", "rss_bytes"})
+
     def test_diagnostics(self):
         rows = []
         for state, exit_code in [("invalid", 0), ("not supported", 3)]:

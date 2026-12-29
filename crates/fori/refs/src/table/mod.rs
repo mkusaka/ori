@@ -278,6 +278,9 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         self.reflog(name)
     }
+    fn resolve_for_display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
+        self.display(name)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         if name.is_pseudo() {
             let root = self.dir.parent().ok_or_else(|| Error::invalid("missing git directory"))?;

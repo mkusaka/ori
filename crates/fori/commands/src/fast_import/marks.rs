@@ -1,15 +1,20 @@
+mod spill;
 use super::input::decimal;
 use fori_core::{Error, FileMode, HashKind, Id, Lock, Result};
 use fori_odb::ObjectStore;
+use spill::Run;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A normal export assigns consecutive marks. Keep that prefix compact,
 /// but never allocate a gap based on a producer-supplied mark number.
 #[derive(Default)]
 pub(super) struct Marks<H: HashKind> {
+    dir: PathBuf,
+    runs: Vec<Run>,
+    base: u64,
     dense: Vec<Id<H>>,
     sparse: BTreeMap<u64, Id<H>>,
 }
@@ -28,9 +33,43 @@ fn number(token: &[u8]) -> Result<u64> {
 }
 
 impl<H: HashKind> Marks<H> {
+    pub(super) fn new(dir: &Path) -> Self {
+        Self { dir: dir.to_owned(), ..Default::default() }
+    }
+    fn rows(&self) -> impl Iterator<Item = (u64, Id<H>)> + '_ {
+        self.sparse
+            .range(..=self.base)
+            .map(|(&key, &id)| (key, id))
+            .chain(self.dense.iter().enumerate().map(|(i, &id)| (self.base + i as u64 + 1, id)))
+            .chain(
+                self.sparse
+                    .range((std::ops::Bound::Excluded(self.base), std::ops::Bound::Unbounded))
+                    .map(|(&key, &id)| (key, id)),
+            )
+    }
+    fn spill(&mut self, all: bool) -> Result<()> {
+        let run = if !self.dense.is_empty() || !self.sparse.is_empty() {
+            let run = Run::write(&self.dir, self.rows())?;
+            self.base =
+                self.base.checked_add(self.dense.len() as u64).ok_or_else(|| Error::invalid("too many marks"))?;
+            self.dense.clear();
+            self.sparse.clear();
+            run
+        } else if let Some(run) = self.runs.pop() {
+            run
+        } else {
+            return Ok(());
+        };
+        let merged = run.compact::<H>(&self.dir, &mut self.runs, all)?;
+        self.runs.push(merged);
+        Ok(())
+    }
     pub(super) fn define(&mut self, token: &[u8], id: Id<H>) -> Result<()> {
         let n = number(token)?;
-        if let Ok(index) = usize::try_from(n - 1) {
+        if self.dense.len() + self.sparse.len() >= 1 << 18 {
+            self.spill(false)?;
+        }
+        if let Some(index) = (n - 1).checked_sub(self.base).and_then(|v| usize::try_from(v).ok()) {
             if let Some(previous) = self.dense.get_mut(index) {
                 *previous = id;
                 return Ok(());
@@ -46,12 +85,20 @@ impl<H: HashKind> Marks<H> {
     }
     pub(super) fn get(&self, token: &[u8]) -> Result<Id<H>> {
         let n = number(token)?;
-        usize::try_from(n - 1)
-            .ok()
+        if let Some(id) = (n - 1)
+            .checked_sub(self.base)
+            .and_then(|v| usize::try_from(v).ok())
             .and_then(|i| self.dense.get(i))
             .or_else(|| self.sparse.get(&n))
-            .copied()
-            .ok_or_else(|| Error::invalid(format!("mark :{n} not declared")))
+        {
+            return Ok(*id);
+        }
+        for run in self.runs.iter().rev() {
+            if let Some(id) = run.find(n)? {
+                return Ok(id);
+            }
+        }
+        Err(Error::invalid(format!("mark :{n} not declared")))
     }
     pub(super) fn load(&mut self, store: &ObjectStore<H>, path: &Path, optional: bool) -> Result<()> {
         let file = match File::open(path) {
@@ -75,7 +122,10 @@ impl<H: HashKind> Marks<H> {
             self.define(mark, id)?;
         }
     }
-    pub(super) fn save(&self, path: &Path) -> Result<()> {
+    pub(super) fn save(&mut self, path: &Path) -> Result<()> {
+        if !self.runs.is_empty() {
+            self.spill(true)?;
+        }
         let fail = |e| Error::io("write marks", path, e);
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(fail)?;
@@ -83,14 +133,54 @@ impl<H: HashKind> Marks<H> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
         {
             let mut writer = BufWriter::new(&mut lock);
-            for (index, id) in self.dense.iter().enumerate() {
-                writeln!(writer, ":{} {id}", index + 1).map_err(fail)?;
-            }
-            for (mark, id) in &self.sparse {
-                writeln!(writer, ":{mark} {id}").map_err(fail)?;
+            if let Some(run) = self.runs.last_mut() {
+                for row in run.iter::<H>()? {
+                    let (mark, id) = row?;
+                    writeln!(writer, ":{mark} {id}").map_err(fail)?;
+                }
+            } else {
+                for (mark, id) in self.rows() {
+                    writeln!(writer, ":{mark} {id}").map_err(fail)?;
+                }
             }
             writer.flush().map_err(fail)?;
         }
         lock.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fori_core::{ObjectKind, Sha1, Sha256, hash_object};
+
+    fn check<H: HashKind>() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let mut marks = Marks::<H>::new(&dir);
+        let a = hash_object(ObjectKind::Blob, b"a")?;
+        let b = hash_object(ObjectKind::Blob, b"b")?;
+        let max = b":18446744073709551615";
+        marks.define(b":1", a)?;
+        marks.define(b":3", a)?;
+        marks.define(max, a)?;
+        marks.spill(false)?;
+        assert_eq!(marks.get(max)?, a);
+        assert!(marks.get(b":2").is_err());
+        marks.define(b":2", b)?;
+        marks.define(b":3", b)?;
+        marks.spill(false)?;
+        marks.define(b":1", b)?;
+        marks.define(max, b)?;
+        marks.spill(true)?;
+        assert_eq!(marks.get(b":1")?, b);
+        let run = marks.runs.last_mut().ok_or_else(|| Error::invalid("missing marks run"))?;
+        let rows = run.iter::<H>()?.collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows, vec![(1, b), (2, b), (3, b), (u64::MAX, b)]);
+        Ok(())
+    }
+    #[test]
+    fn spilled_marks() -> Result<()> {
+        check::<Sha1>()?;
+        check::<Sha256>()
     }
 }

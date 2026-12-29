@@ -165,6 +165,20 @@ def filtered(r, ssh=False):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
+def partial_upgrade(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--no-local', '--depth=1', '--ref-format=files', '.', '../upgrade')
+    r.setup('-C', '../upgrade', 'remote', 'set-url', 'origin', '../repo')
+    if r.algo == 'sha1':
+        r.setup('-C', '../upgrade', 'config', 'extensions.nonsense', 'true')
+        yield step('-C', '../upgrade', 'fetch', '--unshallow', '--filter=blob:none')
+        assert r.setup('-C', '../upgrade', 'config', 'core.repositoryformatversion').strip() == b'0'
+    else:
+        yield step('-C', '../upgrade', 'fetch', '-q', '--filter=blob:none')
+    r.setup('-C', '../upgrade', 'fsck', '--full', '--strict')
+
+
 def refetch(r, full=False):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -183,6 +197,11 @@ def refetch(r, full=False):
     r.setup('commit', '-qm', 'next')
     if full:
         yield step('-C', dest, 'fetch', '-q', '--no-filter', 'origin')
+        assert missing() == before
+        r.setup('-C', dest, 'remote', 'add', 'secondary', '../repo')
+        r.setup('-C', dest, 'config', 'remote.secondary.promisor', 'true')
+        r.setup('-C', dest, 'config', 'extensions.partialclone', 'origin')
+        yield step('-C', dest, 'fetch', '-q', 'secondary')
         assert missing() == before
     else:
         yield step('-C', dest, 'fetch', '-q', 'origin')
@@ -214,7 +233,41 @@ def blob_limit(r):
         yield step('-C', dest, 'fetch', '-q', 'origin')
 
 
-def promisor_ids(r, ssh=False):
+def manual_wants(r):
+    # upload-pack pipes raw wants followed by --not and negotiated haves.
+    # A partial client may have a commit but none of its referenced blobs.
+    seed(r)
+    blob = r.setup('rev-parse', 'HEAD:a')
+    for negative in ('HEAD', 'HEAD^{tree}', 'HEAD:a'):
+        yield step('pack-objects', '--revs', '--stdout', '--delta-base-offset',
+                   data=blob+b'--not\n'+r.setup('rev-parse', negative)+b'\n')
+
+
+def lazy_diff(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+            '--filter=blob:none', '.', '../lazy')
+    r.setup('-C', '../lazy', 'remote', 'set-url', 'origin', '../repo')
+    r.write('a', b'another version\n')
+    r.write('skip', b'not selected\n')
+    r.setup('add', 'a', 'skip')
+    r.setup('commit', '-qm', 'changed both')
+    r.setup('-C', '../lazy', 'fetch', '-q', 'origin')
+    def absent():
+        return [s for s in r.setup('-C', '../lazy', 'rev-list', '--missing=print', '--objects',
+                                    'origin/main').splitlines() if s.startswith(b'?')]
+    assert len(absent()) == 2
+    yield step('-C', '../lazy', 'diff', '--name-only', 'main..origin/main', '--', 'a')
+    assert len(absent()) == 2
+    yield step('-C', '../lazy', 'diff', 'main..origin/main', '--', 'a')
+    assert absent() == [b'?'+r.setup('rev-parse', 'HEAD:skip').strip()]
+    r.setup('-C', '../lazy', 'fsck', '--full', '--strict')
+
+
+def promisor_ids(r, ssh=False, lazy=False):
     seed(r)
     r.write('b', b'second blob\n')
     r.setup('add', 'b')
@@ -227,10 +280,16 @@ def promisor_ids(r, ssh=False):
         ssh_script(r)
     r.setup('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
             '--filter=blob:none', '--no-checkout', 'fixture:../repo' if ssh else '.', '../lazy')
-    # Git promisor-remote.c:fetch_objects uses this exact argument order.
-    yield step('-C', '../lazy', '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', 'origin',
-               '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
-               '--filter=blob:none', '--stdin', data=ids)
+    if lazy:
+        first, second = ids.decode().splitlines()
+        yield step('-C', '../lazy', 'cat-file', '-p', first)
+        yield step('-C', '../lazy', 'cat-file', '-e', second)
+        yield step('-C', '../lazy', 'cat-file', '-p', second)
+    else:
+        # Git promisor-remote.c:fetch_objects uses this exact argument order.
+        yield step('-C', '../lazy', '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', 'origin',
+                   '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
+                   '--filter=blob:none', '--stdin', data=ids)
     assert not (r.base/'lazy/.git/FETCH_HEAD').exists()
     for oid in ids.decode().splitlines():
         r.setup('-C', '../lazy', '--no-lazy-fetch', 'cat-file', '-e', oid)
@@ -691,6 +750,31 @@ cat >> phases
     r.setup('fsck', '--full', '--strict')
 
 
+def clone_detached_source(r):
+    seed(r)
+    r.setup('branch', 'aaa')
+    r.setup('checkout', '-q', '--detach')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    for dst, flags in [('../inferred', []), ('../partial', ['--no-local', '--filter=blob:none'])]:
+        yield step('-c', 'init.defaultBranch=main', 'clone', '-q', '--template=', '--ref-format='+refs,
+                   *flags, '.', dst)
+        assert r.setup('-C', dst, 'symbolic-ref', 'HEAD').strip() == b'refs/heads/main'
+        r.setup('-C', dst, 'fsck', '--full', '--strict')
+
+
+def clone_shared(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    for flag, dst in [('-s', '../shared'), ('--shared', '../borrow')]:
+        yield step('clone', '-q', flag, '--ref-format='+refs, '--template=', str(r.root), dst)
+        objects = r.root/dst/'.git/objects'
+        assert (objects/'info/alternates').read_text().strip() == str(r.root/'.git/objects')
+        assert {p.name for p in objects.iterdir()} == {'info', 'pack'}
+        r.setup('-C', dst, 'fsck', '--full', '--strict')
+
+
 def clone_attributes(r):
     seed(r)
     r.write('src/f.txt', b'actual\n')
@@ -966,6 +1050,20 @@ def initial_obstruction(r, ignored=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def push_alternates(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--bare', '--no-local', '--ref-format='+refs, '.', '../base')
+    r.setup('-C', '../base', 'remote', 'remove', 'origin')
+    r.setup('init', '-q', '--bare', '--ref-format='+refs, '--object-format='+r.algo, '../receiver')
+    r.write('../receiver/objects/info/alternates', b'../../base/objects\n')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    yield step('push', '--porcelain', '../receiver', 'main')
+    r.setup('commit', '-qm', 'again', '--allow-empty')
+    yield step('push', '--porcelain', '../receiver', 'main')
+    r.setup('-C', '../receiver', 'fsck', '--full', '--strict')
+
+
 def pull_current(r, dirty=False):
     seed(r)
     r.setup('checkout', '-qb', 'second')
@@ -977,6 +1075,22 @@ def pull_current(r, dirty=False):
     yield step('pull', '.', 'second:main')
     assert r.setup('rev-parse', 'main') == r.setup('rev-parse', 'second')
     assert (r.root/'a').read_bytes() == (b'conflict\n' if dirty else b'updated\n')
+
+
+def pull_multi(r):
+    seed(r)
+    r.setup('clone', '--bare', '-q', '.', '../parent')
+    r.setup('-C', '../parent', 'remote', 'remove', 'origin')
+    for name, dst in [('one', 'mirror'), ('two', 'origin')]:
+        r.setup('config', 'remote.'+name+'.url', '../parent')
+        r.setup('config', 'remote.'+name+'.fetch', 'refs/heads/main:refs/heads/'+dst)
+    r.setup('config', 'branch.main.remote', 'two')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    yield step('pull', '--no-rebase', 'two')
+    r.setup('commit', '-qm', 'ahead', '--allow-empty')
+    r.setup('branch', '-f', 'origin')
+    yield step('pull', '--no-rebase', '--all', '--force')
+    assert len([line for line in (r.root/'.git/FETCH_HEAD').read_bytes().splitlines() if b'\t\t' in line]) == 1
 
 
 def pull_missing(r):
@@ -1364,7 +1478,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
-         'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
+         'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
@@ -1375,9 +1489,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
-         'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
+         'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
+         'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.current': pull_current, 'pull.current-dirty': lambda r: pull_current(r, dirty=True),
-         'pull.missing': pull_missing, 'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
+         'pull.multi': pull_multi, 'pull.missing': pull_missing, 'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
          'pull.rewritten': pull_rewritten, 'pull.rewritten-ssh': lambda r: pull_rewritten(r, ssh=True),
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
          'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
@@ -1392,5 +1507,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),
          'ls-remote.refspec': refspec_config, 'fetch.oid': raw_oid, 'fetch.oid-ssh': lambda r: raw_oid(r, ssh=True),
          'fetch.auto-tags': auto_tags, 'fetch.auto-tags-ssh': lambda r: auto_tags(r, ssh=True),
-         'fetch.refetch': refetch, 'fetch.no-filter': lambda r: refetch(r, full=True),
+         'fetch.manual-wants': manual_wants, 'fetch.lazy-diff': lazy_diff, 'fetch.lazy-read': lambda r: promisor_ids(r, lazy=True),
+         'fetch.lazy-read-ssh': lambda r: promisor_ids(r, ssh=True, lazy=True),
+         'fetch.partial-upgrade': partial_upgrade, 'fetch.refetch': refetch, 'fetch.no-filter': lambda r: refetch(r, full=True),
          'fetch.directory-conflict': fetch_directory_conflict, 'fetch.conflicts': fetch_conflicts, 'fetch.prune-display': prune_display, 'fetch.prune-order': prune_order, 'fetch.mapping': mapped, 'fetch.mapping-ssh': lambda r: mapped(r, ssh=True)}

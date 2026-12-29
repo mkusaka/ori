@@ -32,6 +32,9 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     };
     let defaults = options::branch(ctx, &branch)?;
     let opts = options::parse(ctx, &defaults, args)?;
+    if opts.verify_signatures {
+        crate::signature::check_verification(ctx)?;
+    }
     if opts.commit
         && (ctx.repo.config.boolean("commit.gpgsign", false)? || ctx.repo.config.get("i18n.commitencoding").is_some())
     {
@@ -92,6 +95,28 @@ fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<(Id<H>, Vec<u8>)> {
         }
     }
     selected.ok_or_else(|| Error::invalid("no merge head in FETCH_HEAD"))
+}
+
+fn unknown<H: HashKind>(store: &dyn fori_refs::RefStore<H>, name: &[u8]) -> Result<ExitStatus> {
+    let mut suggestions = Vec::new();
+    ranges::ref_pages(store, b"refs/remotes/", |page| {
+        for row in page.rows() {
+            if row.name.rsplit(|&c| c == b'/').next() == Some(name) {
+                suggestions.push(crate::update_ref::shorten(store, row.name)?.to_vec());
+            }
+        }
+        Ok(())
+    })?;
+    eprintln!("merge: {} - not something we can merge", String::from_utf8_lossy(name));
+    match suggestions.len() {
+        0 => (),
+        1 => eprintln!("\nDid you mean this?"),
+        _ => eprintln!("\nDid you mean one of these?"),
+    }
+    for suggestion in suggestions {
+        eprintln!("\t{}", String::from_utf8_lossy(&suggestion));
+    }
+    Ok(ExitStatus::Failure)
 }
 
 fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, before: Id<H>) -> Result<()> {
@@ -187,7 +212,26 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             return Err(Error::invalid("Non-fast-forward commit does not make sense into an empty head"));
         }
     }
-    let next = ranges::commit(ctx, &objects, name)?;
+    // Pin both the unpeeled tag and its commit once. Reading a moving ref
+    // again could put a different object into MERGE_HEAD than we verified.
+    let resolved_source = if name.starts_with(b":/") {
+        ranges::commit(ctx, &objects, name).map(|id| revision::Revision { id, name: None, mode: None })
+    } else {
+        revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)
+    };
+    let source = match resolved_source {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
+            return unknown(&*store, name);
+        }
+        result => result?,
+    };
+    let (next, kind) = fori_history::peel(&objects, source.id, fori_history::Peel::Tags, &mut Vec::new())?;
+    if kind != fori_core::ObjectKind::Commit {
+        return Err(Error::invalid("expected commit"));
+    }
+    if opts.verify_signatures {
+        crate::signature::check_verification(ctx)?;
+    }
     let snapshot = check_index::<H>(ctx, action.is_some())?;
     let Some(before) = resolved.id else {
         // builtin/merge.c:read_empty uses read-tree -m -u from the empty
@@ -197,6 +241,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         let mut plan = fori_diff::merge::Plan::default();
         plan.trees.insert(empty, Vec::new());
         super::preflight::target(ctx, &objects, empty, tree, Some(&plan))?;
+        super::verify::tip(ctx, &objects, &opts, next)?;
         if !switch::transition(
             ctx,
             &objects,
@@ -226,6 +271,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         sequence::finish_merge(ctx, &*store)?;
         return Ok(ExitStatus::Success);
     }
+    if source.id != next && opts.ff != FastForward::Only && super::describe::throwaway(&*store, &objects, source.id)? {
+        opts.ff = FastForward::Never;
+    }
     let mut scratch = Vec::new();
     let old = revision::tree(&objects, before, &mut scratch)?;
     let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, next)).transpose()?;
@@ -233,10 +281,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     if opts.ff == FastForward::Never || !graph.is_ancestor(before, next)? {
         let bases = graph.merge_bases(before, &[next])?;
         if !opts.unrelated && bases.is_empty() {
+            super::verify::tip(ctx, &objects, &opts, next)?;
             original(ctx, &*store, before)?;
             return Err(Error::invalid("refusing to merge unrelated histories"));
         }
         if opts.ff == FastForward::Only {
+            super::verify::tip(ctx, &objects, &opts, next)?;
             original(ctx, &*store, before)?;
             if ctx.repo.config.boolean("advice.diverging", true)? {
                 eprintln!(
@@ -245,7 +295,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             }
             return Err(Error::invalid("Not possible to fast-forward, aborting."));
         }
-        let (source, mut message) = super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next)?;
+        let (source, mut message) =
+            super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next, source)?;
         let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
         let (merged, label) = if opts.ours {
             if !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
@@ -256,6 +307,32 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy)?
         };
         let clean = merged.plan.clean();
+        if !opts.squash && (!clean || !opts.commit) {
+            message.push(b'\n');
+        }
+        if !merged.plan.conflicts.is_empty() {
+            let prefix = crate::config::editor::comment(ctx)?;
+            message.push(b'\n');
+            if ctx.repo.config.get("commit.cleanup") == Some(b"scissors") {
+                for line in [
+                    b" ------------------------ >8 ------------------------\n".as_slice(),
+                    b" Do not modify or remove the line above.\n",
+                    b" Everything below it will be ignored.\n",
+                    b"\n",
+                ] {
+                    message.extend_from_slice(prefix);
+                    message.extend_from_slice(line);
+                }
+            }
+            message.extend_from_slice(prefix);
+            message.extend_from_slice(b" Conflicts:\n");
+            for path in merged.plan.conflicts.keys() {
+                message.extend_from_slice(prefix);
+                message.push(b'\t');
+                message.extend_from_slice(path);
+                message.push(b'\n');
+            }
+        }
         if clean
             && opts.commit
             && (ctx.repo.config.boolean("commit.gpgsign", false)?
@@ -284,6 +361,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
                 }
             }
         }
+        super::verify::tip(ctx, &objects, &opts, next)?;
         let mut backup = None;
         let refresh = if autostash {
             None
@@ -311,17 +389,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         } else {
             Vec::new()
         };
-        if !opts.squash && (!clean || !opts.commit) {
-            message.push(b'\n');
-        }
-        if !merged.plan.conflicts.is_empty() {
-            message.extend_from_slice(b"\n# Conflicts:\n");
-            for path in merged.plan.conflicts.keys() {
-                message.extend_from_slice(b"#\t");
-                message.extend_from_slice(path);
-                message.push(b'\n');
-            }
-        }
         original(ctx, &*store, before)?;
         let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
         let refresh = match refresh {
@@ -387,6 +454,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     } else {
         Vec::new()
     };
+    super::verify::tip(ctx, &objects, &opts, next)?;
     original(ctx, &*store, before)?;
     if !opts.quiet {
         let (a, b) = (before.hex(), next.hex());

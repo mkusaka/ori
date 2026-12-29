@@ -780,6 +780,13 @@ fn install<H: HashKind>(
             .cache_tree()?
             .and_then(|root| root.valid)
             .is_some_and(|(n, id)| n == base.index.len() && (Some(id) == from || discard));
+    // A missing subtree is diagnosed by unpack-trees, not by the later blob checkout.
+    let tree_error = |error: Error| match error.reason() {
+        fori_core::Reason::Missing(id) if branch.is_some() && id.as_bytes() != to.hex().as_bytes() => {
+            Error::invalid(format!("unable to read tree ({id})"))
+        }
+        _ => error,
+    };
     let (old, target) = if incremental {
         let mut old = Leaves::default();
         let mut target = Leaves::default();
@@ -800,14 +807,15 @@ fn install<H: HashKind>(
                 target.push(change.path, item);
             }
             Ok(())
-        })?;
+        })
+        .map_err(tree_error)?;
         (old, target)
     } else {
         (
             Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?,
             match &overlay {
                 Some(overlay) => overlay.target(objects, destination)?,
-                None => Leaves::read(&Store(objects), destination)?,
+                None => Leaves::read(&Store(objects), destination).map_err(tree_error)?,
             },
         )
     };
@@ -820,14 +828,24 @@ fn install<H: HashKind>(
     };
     let mode = if discard { Mode::Discard } else { Mode::Protect { overwrite_ignored: !preserve_ignored } };
     let policy = crate::effects::index::policy(ctx)?;
-    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
-        if objects.read(id, buf)? != ObjectKind::Blob {
-            return Err(Error::corrupt("expected blob"));
-        }
-        Ok(())
-    })?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut data = Vec::new();
+    let mut cleaner = None;
+    // Clean, stat-matching checkouts do not need a second attribute stack.
+    let mut content_id = |path: &[u8], file: &fori_work::FileStat| -> Result<Id<H>> {
+        let reader = match &mut cleaner {
+            Some(reader) => reader,
+            None => cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                if objects.read(id, buf)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected blob"));
+                }
+                Ok(())
+            })?),
+        };
+        data.clear();
+        reader.read(path, file, &mut data)?;
+        hash_object::<H>(ObjectKind::Blob, &data)
+    };
     let mut slots = base.index.slots();
     let mut current = slots.next();
     let mut cached = current.map(|slot| base.index.entry(slot)).transpose()?;
@@ -900,6 +918,34 @@ fn install<H: HashKind>(
         let mut state =
             PathState { path: RepoPath::checked(path, hfs, ntfs)?, trees, index, target: next, disk: Disk::Missing };
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
+            // A staged addition survives a two-tree checkout. If an incoming
+            // file would replace its parent, the directory cannot be vacated.
+            // Refuse before deleting any of the other tracked children.
+            if index.is_some()
+                && next.is_none()
+                && path.iter().enumerate().any(|(pos, byte)| {
+                    *byte == b'/'
+                        && path.get(..pos).is_some_and(|dir| {
+                            paths
+                                .binary_search_by(|item: &PathState<'_, H>| item.path.as_bytes().cmp(dir))
+                                .ok()
+                                .and_then(|i| paths.get(i))
+                                .is_some_and(|item| item.target.is_some())
+                        })
+                })
+            {
+                if let Some(retry) = retry {
+                    *retry = true;
+                } else {
+                    report(
+                        &[(state.path, Refusal::Modified)],
+                        operation == Operation::Integrate,
+                        &directories,
+                        &parents,
+                    );
+                }
+                return Ok(false);
+            }
             // Only paths left in place can differ after checkout. Compare
             // these before locking so conversion failures are still harmless.
             if let Some(out) = changes.as_deref_mut() {
@@ -913,13 +959,7 @@ fn install<H: HashKind>(
                             let clean = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false)
                                 == Comparison::Clean
                                 && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds);
-                            let id = if clean {
-                                e.id
-                            } else {
-                                data.clear();
-                                cleaner.read(path, &f, &mut data)?;
-                                hash_object::<H>(ObjectKind::Blob, &data)?
-                            };
+                            let id = if clean { e.id } else { content_id(path, &f)? };
                             Some(Item { mode, id })
                         }
                     }
@@ -1050,10 +1090,9 @@ fn install<H: HashKind>(
                     Comparison::Clean | Comparison::CheckContent
                         if comparison == Comparison::Clean || (!discard && !unrefreshed) =>
                     {
-                        data.clear();
-                        cleaner.read(path, &file, &mut data)?;
+                        let actual = content_id(path, &file)?;
                         updates.compared(position.ok_or_else(|| Error::corrupt("missing checkout slot"))?);
-                        if hash_object::<H>(ObjectKind::Blob, &data)? == e.id { Disk::Clean } else { Disk::Modified }
+                        if actual == e.id { Disk::Clean } else { Disk::Modified }
                     }
                     _ => Disk::Modified,
                 }
@@ -1082,6 +1121,7 @@ fn install<H: HashKind>(
         paths.push(state);
     }
     let mut removing = std::collections::HashMap::new();
+    drop(cleaner);
     if !blocked.is_empty() && ignore_case {
         for candidate in &paths {
             if candidate.index.is_some()
@@ -1110,7 +1150,7 @@ fn install<H: HashKind>(
         if force && leaf {
             continue;
         }
-        if discard {
+        if discard || operation == Operation::ReadTree {
             let label = String::from_utf8_lossy(parent.as_bytes());
             if directories.contains(parent.as_bytes()) {
                 eprintln!("error: Updating '{label}' would lose untracked files in it");
@@ -1131,7 +1171,8 @@ fn install<H: HashKind>(
             if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
                 eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path.as_bytes()));
             } else if let Some(retry) = retry
-                && !reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
+                && (!reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
+                    || changes.as_ref().is_some_and(|out| !out.is_empty()))
             {
                 *retry = true;
             } else {
@@ -1141,6 +1182,16 @@ fn install<H: HashKind>(
         }
     };
     plan.displace(&displaced)?;
+    // A filtered clone may have trees but no checkout blobs. Do not
+    // discover this after removing paths or creating the first file.
+    let mut refreshed = None;
+    if crate::submodule::children::partial(&ctx.repo) {
+        let ids = plan.files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id).collect();
+        if crate::transfer::promisor::ensure(ctx, objects, ids)? {
+            refreshed = Some(ctx.objects::<H>()?);
+        }
+    }
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let payload =
         if prime && incremental { Some(checkout_cache(&Store(objects), &base.index, &plan, to)?) } else { None };
     // An overlay always walks the complete target. Keep clean cache rows

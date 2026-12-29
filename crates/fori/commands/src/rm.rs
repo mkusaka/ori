@@ -17,7 +17,12 @@ struct Options {
     quiet: bool,
     recursive: bool,
     ignore: bool,
-    specs: Vec<(Vec<u8>, bool)>,
+    specs: Vec<Spec>,
+}
+
+enum Spec {
+    Literal { path: Vec<u8>, directory: bool },
+    Pattern(fori_repo::Pathspec),
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -63,7 +68,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
     add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
     for word in words {
-        opts.specs.push((add::normalize(&ctx.repo.layout.prefix, word)?, word.ends_with(b"/")));
+        if word.is_empty() {
+            return Err(Error::invalid(
+                "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+            ));
+        }
+        let prefix = &ctx.repo.layout.prefix;
+        if !word.starts_with(b":") && word.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+            // Under literal pathspec policy a wildcard-looking directory
+            // still needs -r. Never let a pattern bypass that protection.
+            if !opts.recursive
+                && (std::env::var_os("GIT_LITERAL_PATHSPECS").is_some()
+                    || std::env::var_os("GIT_NOGLOB_PATHSPECS").is_some()
+                    || word.split(|&b| b == b'/').any(|part| part == b".."))
+            {
+                return Err(Error::unsupported("rm pattern with literal policy or parent traversal"));
+            }
+            let arg = std::ffi::OsStr::from_bytes(word).to_owned();
+            opts.specs.push(Spec::Pattern(fori_repo::Pathspec::parse(prefix, &[arg])?));
+        } else {
+            opts.specs.push(Spec::Literal { path: add::normalize(prefix, word)?, directory: word.ends_with(b"/") });
+        }
     }
     if opts.specs.is_empty() {
         return Ok(ExitStatus::Usage);
@@ -84,34 +109,43 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
-    let mut files = Vec::new();
+    let mut files: Vec<(fori_index::Entry<'_, H>, Option<fori_work::FileStat>, bool)> = Vec::new();
     let mut seen = vec![false; opts.specs.len()];
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
         let mut selected = false;
-        for ((spec, directory), matched) in opts.specs.iter().zip(&mut seen) {
-            // Normalization drops the trailing slash. Never let that turn
-            // a directory-only request into an unlink of a regular file.
-            if *directory && spec == entry.path && entry.mode != 0o160000 {
-                continue;
-            }
-            if add::matches(spec, entry.path) {
-                if !opts.recursive && spec != entry.path {
-                    return Err(Error::invalid("not removing recursively without -r"));
+        for (spec, matched) in opts.specs.iter().zip(&mut seen) {
+            match spec {
+                Spec::Literal { path, directory } => {
+                    // Normalization drops the trailing slash. Never let that turn
+                    // a directory-only request into an unlink of a regular file.
+                    if *directory && path == entry.path && entry.mode != 0o160000 || !add::matches(path, entry.path) {
+                        continue;
+                    }
+                    if !opts.recursive && path != entry.path {
+                        return Err(Error::invalid("not removing recursively without -r"));
+                    }
                 }
-                *matched = true;
-                selected = true;
+                Spec::Pattern(pattern) if !pattern.matches(entry.path, None)? => continue,
+                Spec::Pattern(_) => (),
             }
+            *matched = true;
+            selected = true;
         }
         if !selected {
             continue;
         }
-        if entry.stage != 0
-            || entry.flags.skip_worktree
+        if entry.flags.skip_worktree
             || entry.mode == 0o160000
-            || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+            || (entry.stage != 0 && actual.is_some())
+            || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
-            return Err(Error::unsupported("rm unmerged, sparse, directory or submodule path"));
+            return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
+        }
+        // A missing conflicted file is resolved by one removal, not one
+        // edit per stage. Splice records the displaced stages in REUC.
+        if entry.stage != 0 && files.last().is_some_and(|(prior, _, _)| prior.path == entry.path) {
+            continue;
         }
         if !opts.force && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
             cleaner.preflight(entry.path)?;
@@ -146,6 +180,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     for (entry, actual, staged) in files {
         if !opts.force
             && let Some(file) = actual
+            // A directory replacing a tracked file is never a blob to hash.
+            // The worktree phase uses unlinkat without REMOVEDIR, so a
+            // directory fails safely without deleting anything inside it.
+            && file.mode & 0o170000 != 0o040000
             && (!opts.cached || staged)
         {
             let read = cleaner.read(entry.path, &file, &mut data)?;
@@ -214,8 +252,19 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
                     if let Some(file) = actual {
                         let name = names.get(range).ok_or_else(|| Error::corrupt("removal path"))?;
                         let removed = crate::work_path::remove(&root, name, file, &ctx.repo.layout.prefix);
-                        if i == 0 {
-                            removed?;
+                        if i == 0
+                            && let Err(err) = removed
+                        {
+                            if let fori_core::Reason::Io { action: "remove", source, .. } = err.reason() {
+                                let message = source.to_string();
+                                let reason =
+                                    message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                                return Err(Error::invalid(format!(
+                                    "git rm: '{}': {reason}",
+                                    String::from_utf8_lossy(name)
+                                )));
+                            }
+                            return Err(err);
                         }
                     }
                 }

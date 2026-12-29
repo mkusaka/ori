@@ -83,8 +83,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     // output buffering. Unborn HEAD still needs DWIM and path diagnostics.
     if matches!(args,[name] if name == "HEAD") || matches!(args,[verify,name] if verify=="--verify" && name=="HEAD") {
         let head = match ctx.repo.layout.format {
-            Format::Sha1 => revision::head::<Sha1>(&ctx.repo.layout)?.id.map(|id| id.hex()),
-            Format::Sha256 => revision::head::<Sha256>(&ctx.repo.layout)?.id.map(|id| id.hex()),
+            Format::Sha1 => {
+                revision::initial_head(ctx, &*revision::refs::<Sha1>(&ctx.repo.layout)?)?.id.map(|id| id.hex())
+            }
+            Format::Sha256 => {
+                revision::initial_head(ctx, &*revision::refs::<Sha256>(&ctx.repo.layout)?)?.id.map(|id| id.hex())
+            }
         };
         if let Some(hex) = head {
             ctx.line(hex.as_bytes())?;
@@ -96,6 +100,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         output.extend_from_slice(value);
         output.push(b'\n');
     };
+    // A single tree:path query is also used to check for an optional
+    // gitlink. With --revs-only, a missing path contributes no output.
+    let revs_only = matches!(args, [flag, spec] if flag == "--revs-only" && !spec.as_bytes().starts_with(b"-") && spec.as_bytes().contains(&b':'));
     let mut verify = false;
     let mut names = Names::Id;
     let mut quiet = false;
@@ -132,6 +139,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
                 return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
             }
+            b"--revs-only" if revs_only => (),
             b"--verify" => verify = true,
             b"--end-of-options" => {
                 end = true;
@@ -372,6 +380,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         if !verify
                             && matches!(e.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") =>
                     {
+                        if revs_only {
+                            continue;
+                        }
                         if separator {
                             return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
                         }

@@ -1,7 +1,9 @@
 """Collector schedules and post-mortem evidence for concurrent_mixed.py."""
 import json
 import shutil
+import subprocess
 import sys
+from time import monotonic, sleep
 
 
 COLLECTORS = {'gc', 'repack', 'prune-packed', 'maintenance'}
@@ -12,6 +14,73 @@ def prepare(shared):
     shared.setup('repack', '-ad')
     if not inventory(shared):
         raise RuntimeError('missing initial pack')
+
+
+def foreign_publication(repo, tool):
+    """Stop upstream repack after pack-objects closes its files, before rename."""
+    from scenarios import seed
+    seed(repo)
+    repo.setup('repack', '-adn')
+    repo.write('a', b'next\n')
+    repo.setup('commit', '-qam', 'next')
+    directory = repo.root / '.git/objects/pack'
+
+    def ids():
+        return set(repo.setup('cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+
+    def collect():
+        code, out, err = repo.call(tool, ['repack', '-adn'])
+        assert code == 0, (code, out, err)
+
+    expected = ids()
+    shim = repo.base / 'git'
+    shim.write_text('''#!/bin/sh
+if test "$1" != pack-objects; then exec "$REAL" "$@"; fi
+"$REAL" "$@" || exit 1
+: > "$HOME/stopped"
+while ! test -f "$HOME/go"; do sleep 0.01; done
+''')
+    shim.chmod(0o755)
+    env = dict(repo.env, GIT_EXEC_PATH=str(repo.base), REAL=str(repo.git))
+    with subprocess.Popen([repo.git, 'repack', '-adn'], cwd=repo.root, env=env, stderr=subprocess.PIPE) as git:
+        try:
+            end = monotonic() + 30
+            while not (repo.base / 'stopped').exists():
+                assert git.poll() is None and monotonic() < end, 'foreign repack never reached publication'
+                sleep(.01)
+            paused = {k: v for k, v in inventory(repo).items() if k.startswith('.tmp-') and '-pack-' in k}
+            assert {'.idx', '.pack'} <= {('.' + name.rsplit('.', 1)[-1]) for name in paused}, paused
+            collect()
+            after = inventory(repo)
+            assert all(after.get(k) == v for k, v in paused.items()), (paused, after)
+            assert ids() == expected
+        finally:
+            (repo.base / 'go').touch()
+            _, err = git.communicate(timeout=30)
+        assert git.returncode == 0, err
+    assert ids() == expected
+    repo.setup('fsck', '--full')
+
+    # A standalone completed pack with a decimal prefix is different from
+    # the publishing pair. Unknown names, marked and partial pairs stay.
+    head = repo.setup('rev-parse', 'HEAD')
+    for prefix in ('.tmp-1234', '.tmp-1235', '.tmp-1236', '.tmp-other', '.tmp-1237-pack'):
+        digest = repo.setup('pack-objects', '.git/objects/pack/' + prefix, data=head).strip().decode()
+        path = directory / f'{prefix}-{digest}.pack'
+        if prefix == '.tmp-1235':
+            path.with_suffix('.keep').write_bytes(b'foreign\n')
+        elif prefix == '.tmp-1236':
+            path.with_suffix('.idx').unlink()
+    before = inventory(repo)
+    collect()
+    after = inventory(repo)
+    for name, stamp in before.items():
+        if name.startswith('.tmp-1234-'):
+            assert name not in after, name
+        elif name.startswith('.tmp-'):
+            assert after.get(name) == stamp, name
+    assert ids() == expected
+    repo.setup('fsck', '--full')
 
 
 def collectors(shared, opts, epoch):

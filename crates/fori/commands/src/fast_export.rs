@@ -6,7 +6,11 @@ use fori_diff::{Item, quote_path, tree_to_tree};
 use fori_history::{Commit, Order, Tag};
 use fori_odb::{ObjectStore, Reader};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+mod marks;
+mod signatures;
+use signatures::Mode;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -19,13 +23,18 @@ struct Options<'a> {
     no_data: bool,
     reference: bool,
     mark_tags: bool,
+    tags: Mode,
+    commits: Mode,
+    import: Option<(PathBuf, bool)>,
+    export: Option<PathBuf>,
     keep_encoding: bool,
     quote: bool,
     args: Vec<&'a [u8]>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options { quote: ctx.repo.config.boolean("core.quotepath", true)?, ..Default::default() };
+    let mut opts =
+        Options { commits: Mode::Strip, quote: ctx.repo.config.boolean("core.quotepath", true)?, ..Default::default() };
     for arg in args {
         match arg.as_bytes() {
             b"--show-original-ids" => opts.original = true,
@@ -34,9 +43,29 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-data" => opts.no_data = true,
             b"--reference-excluded-parents" => opts.reference = true,
             b"--mark-tags" => opts.mark_tags = true,
+            flag if flag.starts_with(b"--export-marks=") => {
+                let name = flag.strip_prefix(b"--export-marks=").ok_or_else(invalid)?;
+                opts.export = Some(ctx.cwd.join(OsStr::from_bytes(name)));
+            }
+            flag if flag.starts_with(b"--import-marks=") || flag.starts_with(b"--import-marks-if-exists=") => {
+                let optional = flag.starts_with(b"--import-marks-if-exists=");
+                let name = flag.splitn(2, |&b| b == b'=').nth(1).ok_or_else(invalid)?;
+                if opts.import.as_ref().is_some_and(|(_, prior)| *prior != optional) {
+                    return Err(Error::invalid(
+                        "options '--import-marks' and '--import-marks-if-exists' cannot be used together",
+                    ));
+                }
+                opts.import = Some((ctx.cwd.join(OsStr::from_bytes(name)), optional));
+            }
             b"--reencode=no" => opts.keep_encoding = true,
             b"--reencode=abort" => opts.keep_encoding = false,
-            b"--signed-commits=strip" | b"--signed-tags=abort" | b"--no-renames" => (),
+            flag if flag.starts_with(b"--signed-commits=") => {
+                opts.commits = Mode::parse(flag.strip_prefix(b"--signed-commits=").ok_or_else(invalid)?)?
+            }
+            flag if flag.starts_with(b"--signed-tags=") => {
+                opts.tags = Mode::parse(flag.strip_prefix(b"--signed-tags=").ok_or_else(invalid)?)?
+            }
+            b"--no-renames" => (),
             name @ (b"--all" | b"--branches" | b"--tags" | b"--remotes") => opts.args.push(name),
             flag if flag.starts_with(b"-") => return Err(Error::unsupported("fast-export option or pathspec")),
             arg => opts.args.push(arg),
@@ -143,6 +172,15 @@ impl<H: HashKind> Sources<H> {
 fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut sources = Sources::gather(ctx, &store, &opts)?;
+    let mut marks = HashMap::new();
+    let mut table = opts.export.as_ref().map(|_| marks::Table::default());
+    let initial = if let Some((path, optional)) = &opts.import {
+        let highest = marks::load(&store, path, *optional, &mut marks, table.as_mut())?;
+        sources.excluded.extend(marks.keys().copied());
+        highest
+    } else {
+        0
+    };
     let mut history = ranges::history(ctx, &store)?;
     let order = fori_history::Options { order: Order::Topo, ..Default::default() };
     let commits = history.excluding(&sources.tips, &sources.excluded, order)?.collect::<Result<Vec<_>>>()?;
@@ -165,8 +203,9 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         reader: store.reader(),
         out: BufWriter::with_capacity(65536, &mut *ctx.out),
         opts,
-        marks: HashMap::new(),
-        next: 0,
+        marks,
+        table,
+        next: initial,
         paths: Vec::new(),
         changes: Vec::new(),
         quoted: Vec::new(),
@@ -221,6 +260,11 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         stream.send(b"done\n")?;
     }
     stream.out.flush().map_err(output_error)?;
+    if initial != stream.next
+        && let (Some(path), Some(table)) = (&stream.opts.export, &stream.table)
+    {
+        table.save(path)?;
+    }
     Ok(ExitStatus::Success)
 }
 
@@ -230,6 +274,7 @@ struct Stream<'a, H: HashKind> {
     out: BufWriter<&'a mut dyn Write>,
     opts: Options<'a>,
     marks: HashMap<Id<H>, u32>,
+    table: Option<marks::Table<H>>,
     next: u32,
     paths: Vec<u8>,
     changes: Vec<(Range<usize>, Option<Item<H>>)>,
@@ -239,9 +284,12 @@ impl<H: HashKind> Stream<'_, H> {
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes).map_err(output_error)
     }
-    fn mark(&mut self, id: Id<H>) -> Result<()> {
+    fn mark(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
         self.next = self.next.checked_add(1).ok_or_else(|| Error::invalid("too many export marks"))?;
         self.marks.insert(id, self.next);
+        if let Some(table) = &mut self.table {
+            table.add(id, self.next, kind == ObjectKind::Commit)?;
+        }
         writeln!(self.out, "mark :{}", self.next).map_err(output_error)
     }
     fn original(&mut self, id: Id<H>) -> Result<()> {
@@ -255,7 +303,7 @@ impl<H: HashKind> Stream<'_, H> {
             return Ok(());
         }
         self.send(b"blob\n")?;
-        self.mark(id)?;
+        self.mark(id, ObjectKind::Blob)?;
         self.original(id)?;
         self.reader.display(&id, &mut self.out, |out, kind, size| {
             if kind != ObjectKind::Blob {
@@ -291,9 +339,12 @@ impl<H: HashKind> Stream<'_, H> {
         self.send(b"commit ")?;
         self.send(name)?;
         self.send(b"\n")?;
-        self.mark(id)?;
+        self.mark(id, ObjectKind::Commit)?;
         self.original(id)?;
         for key in [b"author".as_slice(), b"committer", b"encoding"] {
+            if key == b"encoding" {
+                self.signatures(id, commit)?;
+            }
             if let Some(value) = commit.headers().find_map(|h| h.value(key)) {
                 self.send(key)?;
                 self.send(b" ")?;
@@ -358,9 +409,7 @@ impl<H: HashKind> Stream<'_, H> {
     }
     fn tag(&mut self, id: Id<H>, name: &[u8], raw: &[u8]) -> Result<()> {
         let tag = Tag::<H>::parse(raw)?;
-        if tag.signatures().next().is_some() {
-            return Err(Error::invalid("encountered signed tag"));
-        }
+        let msg = self.opts.tags.message(&tag, id, raw)?;
         let target = self.marks.get(&tag.target).copied().ok_or_else(|| Error::invalid("tag target not exported"))?;
         if tag.kind == ObjectKind::Tag {
             self.send(b"reset ")?;
@@ -371,7 +420,7 @@ impl<H: HashKind> Stream<'_, H> {
         self.send(name.strip_prefix(b"refs/tags/").unwrap_or(name))?;
         self.send(b"\n")?;
         if self.opts.mark_tags {
-            self.mark(id)?;
+            self.mark(id, ObjectKind::Tag)?;
         }
         writeln!(self.out, "from :{target}").map_err(output_error)?;
         self.original(id)?;
@@ -381,7 +430,6 @@ impl<H: HashKind> Stream<'_, H> {
             self.send(tagger)?;
             self.send(b"\n")?;
         }
-        let msg = tag.message();
         writeln!(self.out, "data {}", msg.len()).map_err(output_error)?;
         self.send(msg)?;
         self.send(b"\n")

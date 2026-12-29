@@ -157,6 +157,29 @@ pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut 
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
     let (opts, revs, paths) = Options::parse(ctx, args, command)?;
+    if command == Command::Diff && revs.len() >= 3 {
+        let [result, left, right] = revs.as_slice() else {
+            return Err(Error::unsupported("octopus combined diff"));
+        };
+        if opts.cached
+            || opts.reverse
+            || opts.exit
+            || opts.summary()
+            || opts.pickaxe.is_some()
+            || opts.words.is_some()
+            || opts.colour.enabled()
+            || opts.source.is_some()
+            || opts.destination.is_some()
+            || opts.prefixes.is_some()
+        {
+            return Err(Error::unsupported("combined diff options"));
+        }
+        let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
+        return match ctx.repo.layout.format {
+            Format::Sha1 => diff.three::<Sha1>(ctx, [result, left, right]),
+            Format::Sha256 => diff.three::<Sha256>(ctx, [result, left, right]),
+        };
+    }
     // A later child can refuse. Keep recursive output private and skip the
     // optional index refresh until every nested comparison has succeeded.
     let mut buffered = (opts.patch && opts.submodule == options::Submodule::Diff).then(Vec::new);
@@ -359,8 +382,43 @@ fn compare<H: HashKind>(
     } else {
         None
     };
-    let refresh = command == Command::Diff && destination.is_none();
-    let mut pending = None;
+    let standalone = destination.is_none();
+    // A standalone two-tree patch needs only the selected changed blobs.
+    // Finish pathspec validation before asking a promisor for the batch;
+    // status previews and inline submodule diffs must stay read-only.
+    let mut fetched = false;
+    if standalone
+        && command == Command::Diff
+        && opts.patch
+        && opts.recursive
+        && before.is_some()
+        && after.is_some()
+        && crate::submodule::children::partial(&ctx.repo)
+    {
+        let mut ids = Vec::new();
+        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |change| {
+            if paths.matches(change.path, None)? && change.before.map(|i| i.id) != change.after.map(|i| i.id) {
+                for item in [change.before, change.after].into_iter().flatten() {
+                    if item.mode == 0o160000 {
+                        return Err(Error::unsupported("partial diff with gitlinks"));
+                    }
+                    ids.push(item.id);
+                }
+            }
+            Ok(())
+        })?;
+        fetched = crate::transfer::promisor::ensure(ctx, &store, ids)?;
+    }
+    let after_fetch = |err: Error| {
+        if fetched && matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
+            Error::invalid(err.to_string())
+        } else {
+            err
+        }
+    };
+    let store = if fetched { ctx.objects::<H>().map_err(after_fetch)? } else { store };
+    let refresh = command == Command::Diff && standalone;
+    let mut pending = worktree::Plans { parent: None, children: Vec::new() };
     let mut output = Output {
         store: &store,
         opts,
@@ -386,16 +444,22 @@ fn compare<H: HashKind>(
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
         staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
     } else if opts.recursive {
-        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |c| output.push(c))?;
+        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |c| output.push(c))
+            .map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
-    output.flush()?;
+    output.flush().map_err(after_fetch)?;
     let changed = output.changed;
     drop(output);
     // A status preview uses the same renderer but must not refresh. Only
     // publish a validated stat plan after all diff drivers have succeeded.
-    if let Some(plan) = pending
+    if standalone {
+        for child in pending.children {
+            child.publish(&ctx.overrides)?;
+        }
+    }
+    if let Some(plan) = pending.parent
         && crate::working::check_write_config(ctx).is_ok()
         // Unlike status, diff attempts the refresh even with GIT_OPTIONAL_LOCKS=0.
         && let Ok(locked) = crate::working::LockedIndex::after_preflight(ctx, plan.base)
@@ -411,6 +475,10 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
+    pub(crate) fn child_patches(&self) -> bool {
+        self.opts.patch && self.opts.submodule != options::Submodule::Short
+    }
+
     pub(crate) fn stat_patch(&self) -> bool {
         self.opts.stat && self.opts.patch
     }
@@ -431,7 +499,21 @@ impl LogDiff {
         tree: Id<H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.render_follow(store, minimum, parent, tree, out, None).map(|_| ())
+        self.render_follow(None, store, minimum, (parent, tree), out, None).map(|_| ())
+    }
+    fn three<H: HashKind>(&self, ctx: &mut Context<'_>, [result, left, right]: [&[u8]; 3]) -> Result<ExitStatus> {
+        let store = ctx.objects::<H>()?;
+        let minimum = match self.opts.abbrev {
+            Some(n) if n != 0 => n,
+            _ => revision::minimum(&ctx.repo.config, &store)?,
+        };
+        let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
+        let parents = [resolve(left)?, resolve(right)?];
+        let tree = revision::tree(&store, resolve(result)?, &mut Vec::new())?;
+        let mut patch = Vec::new();
+        self.combined(&store, minimum, tree, || parents.into_iter(), &mut patch)?;
+        ctx.out.write_all(&patch).map_err(output_error)?;
+        Ok(ExitStatus::Success)
     }
     /// A combined diff includes only paths changed against every parent.
     /// The stat, unlike the patch, is always relative to the first parent.
@@ -442,45 +524,44 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.combined(store, minimum, commit.tree, || commit.parents(), out)
+    }
+    fn combined<H: HashKind, I: Iterator<Item = Id<H>>>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        tree: Id<H>,
+        parents: impl Fn() -> I,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let mut candidates = Queue::default();
         let mut second = Vec::new();
         let mut data = Vec::new();
         if self.opts.patch || self.opts.names != Names::None {
-            for (ordinal, parent) in commit.parents().enumerate() {
+            for (ordinal, parent) in parents().enumerate() {
                 let base = revision::tree(store, parent, &mut data)?;
                 if ordinal == 0 {
-                    tree_to_tree_with_limit(
-                        &stage::Store(store),
-                        Some(base),
-                        Some(commit.tree),
-                        self.opts.max_depth,
-                        |c| {
-                            if self.paths.matches(c.path, None)? {
-                                candidates.add(c, false);
-                            }
-                            Ok(())
-                        },
-                    )?;
+                    tree_to_tree_with_limit(&stage::Store(store), Some(base), Some(tree), self.opts.max_depth, |c| {
+                        if self.paths.matches(c.path, None)? {
+                            candidates.add(c, false);
+                        }
+                        Ok(())
+                    })?;
                     candidates.pairs.sort_unstable_by(|a, b| {
                         candidates.paths.get(a.path.clone()).cmp(&candidates.paths.get(b.path.clone()))
                     });
                 } else {
                     let mut common = vec![None; candidates.pairs.len()];
-                    tree_to_tree_with_limit(
-                        &stage::Store(store),
-                        Some(base),
-                        Some(commit.tree),
-                        self.opts.max_depth,
-                        |c| {
-                            if let Ok(i) = candidates.pairs.binary_search_by(|p| {
-                                candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path)
-                            }) && let Some(flag) = common.get_mut(i)
-                            {
-                                *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
-                            }
-                            Ok(())
-                        },
-                    )?;
+                    tree_to_tree_with_limit(&stage::Store(store), Some(base), Some(tree), self.opts.max_depth, |c| {
+                        if let Ok(i) = candidates
+                            .pairs
+                            .binary_search_by(|p| candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path))
+                            && let Some(flag) = common.get_mut(i)
+                        {
+                            *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
+                        }
+                        Ok(())
+                    })?;
                     second.clear();
                     let mut common = common.into_iter();
                     candidates.pairs.retain(|_| {
@@ -496,7 +577,7 @@ impl LogDiff {
                     break;
                 }
             }
-            if !candidates.pairs.is_empty() && commit.parents().count() > 2 {
+            if !candidates.pairs.is_empty() && parents().count() > 2 {
                 return Err(Error::unsupported("octopus combined patch"));
             }
         }
@@ -506,11 +587,14 @@ impl LogDiff {
                 names: Names::None,
                 pickaxe: None,
                 words: None,
+                whitespace: None,
+                source: None,
+                destination: None,
                 colour: self.opts.colour.clone(),
                 submodule_prefix: self.opts.submodule_prefix.clone(),
                 ..self.opts
             };
-            let base = commit.parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
+            let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output {
                 store,
                 opts: &opts,
@@ -523,9 +607,7 @@ impl LogDiff {
                 header: None,
                 changed: false,
             };
-            tree_to_tree_with_limit(&stage::Store(store), base, Some(commit.tree), self.opts.max_depth, |c| {
-                output.push(c)
-            })?;
+            tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| output.push(c))?;
             output.flush()?;
         }
         if !out.is_empty() && !candidates.pairs.is_empty() {
@@ -540,10 +622,10 @@ impl LogDiff {
     }
     pub(crate) fn render_follow<H: HashKind>(
         &self,
+        ctx: Option<&Context<'_>>,
         store: &ObjectStore<H>,
         minimum: usize,
-        parent: Option<Id<H>>,
-        tree: Id<H>,
+        (parent, tree): (Option<Id<H>>, Id<H>),
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
@@ -553,7 +635,7 @@ impl LogDiff {
             opts: &self.opts,
             paths: &self.paths,
             batches: Batches::new(store, minimum, false, self.high),
-            links: None,
+            links: ctx.map(|ctx| gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Log)),
             queue: Queue::default(),
             render: Render::default(),
             out,

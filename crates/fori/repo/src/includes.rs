@@ -78,10 +78,11 @@ fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<
 }
 #[derive(Default)]
 pub(crate) struct Includes<'a> {
+    pub(crate) selection: crate::config::Selection<'a>,
     worktree: Option<&'a Path>,
     files: HashMap<PathBuf, Option<Rc<Config>>>,
     branch: Option<Option<Vec<u8>>>,
-    head: Vec<u8>,
+    head: &'a [u8],
     table: Option<fori_core::Format>,
     local_dot_git: bool,
     logical: Option<Option<PathBuf>>,
@@ -90,7 +91,7 @@ impl<'a> Includes<'a> {
     pub(crate) fn set_worktree(&mut self, worktree: Option<&'a Path>) {
         self.worktree = worktree;
     }
-    pub(crate) fn set_head(&mut self, head: Vec<u8>, table: Option<fori_core::Format>, local_dot_git: bool) {
+    pub(crate) fn set_head(&mut self, head: &'a [u8], table: Option<fori_core::Format>, local_dot_git: bool) {
         self.local_dot_git = local_dot_git;
         self.head = head;
         self.table = table;
@@ -109,7 +110,7 @@ impl<'a> Includes<'a> {
         let mut literal = 0;
         let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
             if self.branch.is_none() {
-                self.branch = Some(branch(git, &self.head, self.table)?)
+                self.branch = Some(branch(git, self.head, self.table)?)
             }
             let Some(Some(branch)) = &self.branch else { return Ok(false) };
             (p.to_vec(), branch.as_slice(), false)
@@ -186,9 +187,10 @@ impl<'a> Includes<'a> {
         Ok(out)
     }
     pub(crate) fn expand(&mut self, c: &mut Config, git: Option<&Path>, late: bool) -> Result<()> {
-        if !c
-            .entries()
-            .any(|(_, k, _)| if late { k.starts_with(URL) } else { k == b"include.path" || condition(k).is_some() })
+        if !c.includes
+            || !c
+                .entries()
+                .any(|(_, k, _)| if late { k.starts_with(URL) } else { k == b"include.path" || condition(k).is_some() })
         {
             return Ok(());
         }
@@ -250,7 +252,11 @@ impl<'a> Includes<'a> {
                 let child = match fs::read(&file) {
                     Ok(bytes) => {
                         let mut child = Config::default();
-                        child.parse(Source { scope: origin, file: Some(file.clone()) }, &bytes)?;
+                        child.parse_selected(
+                            Source { scope: origin, file: Some(file.clone()) },
+                            &bytes,
+                            self.selection,
+                        )?;
                         Some(Rc::new(child))
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

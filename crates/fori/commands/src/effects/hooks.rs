@@ -24,7 +24,7 @@ pub(crate) enum Hook<'a> {
     PrepareMergeMessage(&'a OsStr, bool),
     MergeMessage(&'a OsStr, bool),
     Rewrite(&'a [u8]),
-    PreRebase(&'a OsStr),
+    PreRebase(&'a OsStr, Option<&'a OsStr>),
     Rebased(&'a [u8]),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,8 @@ impl Context<'_> {
             }
             Hook::MergeMessage(m, _) => ("commit-msg", &[m], merge_index, None, true),
             Hook::Rewrite(data) => ("post-rewrite", &[OsStr::new("amend")], None, Some(data), false),
-            Hook::PreRebase(base) => ("pre-rebase", &[base], None, None, true),
+            Hook::PreRebase(base, None) => ("pre-rebase", &[base], None, None, true),
+            Hook::PreRebase(base, Some(branch)) => ("pre-rebase", &[base, branch], None, None, true),
             Hook::Rebased(data) => ("post-rewrite", &[OsStr::new("rebase")], None, Some(data), false),
             Hook::PostIndex(work, skip) => ("post-index-change", &[flag(work), flag(skip)], None, None, false),
             Hook::PostCheckout(old, new, branch) => {

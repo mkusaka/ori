@@ -884,6 +884,63 @@ def future_graph(kind):
     return run
 
 
+def other_branch(mode):
+    def run(r):
+        divergence(r, mode == 'conflict')
+        r.setup('branch', 'base', 'main~')
+        if mode != 'current':
+            r.setup('switch', '-qc', 'here', 'base')
+        for hook in ('pre-rebase', 'post-checkout'):
+            path = '.git/hooks/' + hook
+            r.write(path, b'#!/bin/sh\necho ' + hook.encode() + b' "$@" >&2\n')
+            (r.root / path).chmod(0o755)
+        upstream, target = {'same': ('base', 'main'), 'ff': ('main', 'base'),
+                            'detached': ('topic', 'main^0')}.get(mode, ('topic', 'main'))
+        yield step('rebase', '--merge', upstream, target)
+        if mode == 'conflict':
+            assert (r.root / '.git/rebase-merge/head-name').read_bytes() == b'refs/heads/main\n'
+            yield step('rebase', '--abort')
+        if mode != 'detached':
+            assert r.setup('symbolic-ref', 'HEAD').strip() == b'refs/heads/' + target.encode()
+    return run
+
+
+def upstream_advanced(r):
+    divergence(r, False)
+    old = r.setup('reflog', '--format=%H %gs')
+    for backend in ('--merge', '--apply'):
+        for fork in ('--fork-point', '--no-fork-point'):
+            yield step('rebase', backend, fork, '--onto', 'topic...', 'topic')
+            assert r.setup('reflog', '--format=%H %gs') == old
+
+
+def tracked_rebase(kind):
+    def run(r):
+        divergence(r, False)
+        args = []
+        if kind == 'missing':
+            yield step('rebase')
+            r.setup('switch', '-q', '--detach')
+            yield step('rebase')
+            return
+        if kind == 'remote':
+            r.setup('remote', 'add', 'origin', '.')
+            r.setup('update-ref', 'refs/remotes/origin/topic', 'topic')
+            r.setup('branch', '--set-upstream-to=origin/topic')
+        else:
+            r.setup('branch', '--set-upstream-to=topic')
+            if kind == 'deleted':
+                r.setup('branch', '-D', 'topic')
+            if kind == 'keep':
+                args.append('--keep-base')
+            if kind == 'explicit':
+                args.append('--no-fork-point')
+        yield step('rebase', *args)
+        if kind not in ('keep', 'deleted'):
+            assert r.setup('rev-parse', 'HEAD~') == r.setup('rev-parse', 'topic')
+    return run
+
+
 def noop_range(r):
     divergence(r, False)
     r.setup('checkout', '-qb', 'other', 'main~')
@@ -1447,6 +1504,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-autostash': rebase_autostash(False),
          'sequence.rebase-autostash-abort': rebase_autostash(True),
          'sequence.rebase-attached-abort': attached_abort, 'sequence.rebase-noop': noop_range,
+         **{'sequence.rebase-track-' + kind: tracked_rebase(kind) for kind in ('missing', 'remote', 'local', 'deleted', 'keep', 'explicit')},
+         'sequence.rebase-upstream-advanced': upstream_advanced,
+         **{'sequence.rebase-other-' + key: other_branch(key) for key in ('same', 'ff', 'clean', 'conflict', 'detached', 'current')},
          **{'sequence.rebase-future-' + kind: future_graph(kind) for kind in ('merge', 'reset', 'update')},
          'sequence.rebase-detached-abort': detached_abort, 'sequence.rebase-exec': rebase_exec, 'sequence.rebase-exec-dirty': rebase_exec_dirty,
          'sequence.rebase-interactive': rebase_interactive,

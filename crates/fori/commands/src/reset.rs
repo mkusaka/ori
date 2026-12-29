@@ -146,11 +146,40 @@ fn checked<H: HashKind>(
     replay: Option<(Id<H>, Option<&[u8]>)>,
     scanned: Option<switch::Scanned<H>>,
 ) -> Result<ExitStatus> {
+    // parse-options permits flags after the revision. Keep the normal
+    // borrowed path, and never reinterpret a dash-prefixed path after `--`.
+    let mut reordered;
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let (before, after) = args.split_at(end);
+    let flag = |arg: &OsString| arg.as_bytes().starts_with(b"-");
+    let args = if before.iter().skip_while(|arg| flag(arg)).any(flag) {
+        reordered = Vec::with_capacity(args.len());
+        reordered.extend(before.iter().filter(|arg| flag(arg)).cloned());
+        reordered.extend(before.iter().filter(|arg| !flag(arg)).cloned());
+        reordered.extend_from_slice(after);
+        &reordered
+    } else {
+        args
+    };
     let opts = parse::<H>(ctx, args)?;
     let git = &ctx.repo.layout.git_dir;
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
     let old = store.resolve(head)?.id;
+    // Implicit HEAD (or HEAD followed by the revision/path separator) can
+    // mean the empty tree. A bare HEAD operand must actually resolve.
+    let mut operands = args.iter().skip_while(|arg| flag(arg) && *arg != "--");
+    if old.is_none()
+        && operands.next().is_some_and(|arg| arg == "HEAD")
+        && !operands.next().is_some_and(|arg| arg == "--")
+    {
+        if ctx.cwd.join("HEAD").symlink_metadata().is_ok() {
+            return Err(Error::unsupported("unborn reset with HEAD filename"));
+        }
+        return Err(Error::invalid(
+            "ambiguous argument 'HEAD': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+        ));
+    }
     if replay.is_some_and(|(expected, _)| old != Some(expected)) {
         return Err(Error::invalid("HEAD changed during replay"));
     }
@@ -173,19 +202,30 @@ fn checked<H: HashKind>(
     {
         return Err(Error::invalid("Cannot reset in the middle of a merge."));
     }
-    if !paths
-        && replay.is_none()
-        && ["MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"]
-            .iter()
-            .any(|file| git.join(file).exists())
-    {
-        return Err(Error::unsupported("reset during operation"));
+    let mut cancel = Vec::new();
+    let mut finished = false;
+    if !paths && replay.is_none() {
+        if git.join("MERGE_AUTOSTASH").exists() {
+            return Err(Error::unsupported("reset with merge autostash"));
+        }
+        for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
+            if store.resolve(RefName::new(name)?)?.id.is_some() {
+                cancel.push(name);
+            }
+        }
+        if !cancel.is_empty() {
+            finished = last_pick(git)?;
+        }
     }
     match opts.kind {
         Kind::Soft => (),
         Kind::Mixed => mixed(ctx, &objects, tree, &opts)?,
         kind => {
-            let tree = tree.ok_or_else(|| Error::unsupported("unborn worktree reset"))?;
+            let tree = match tree {
+                Some(id) => id,
+                None if kind == Kind::Hard => hash_object::<H>(ObjectKind::Tree, b"")?,
+                None => return Err(Error::unsupported("unborn merge or keep reset")),
+            };
             let from = if kind == Kind::Keep {
                 old.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?
             } else {
@@ -260,8 +300,41 @@ fn checked<H: HashKind>(
     if let Some((_, Some(name))) = replay {
         crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
     }
+    for name in cancel {
+        crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
+    }
+    if finished {
+        crate::effects::sequence::forget(ctx)?;
+    }
     switch::clear_state(ctx, &*store, &committer)?;
     Ok(status)
+}
+
+// Git sequencer.c:have_finished_the_last_pick retains the sequencer for
+// --abort when another line remains. Never clean an unfamiliar journal.
+fn last_pick(git: &std::path::Path) -> Result<bool> {
+    let dir = git.join("sequencer");
+    if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
+        return Ok(false);
+    }
+    if !dir.symlink_metadata().map_err(|e| Error::io("inspect", &dir, e))?.is_dir() {
+        return Err(Error::unsupported("non-directory sequencer"));
+    }
+    for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+        let entry = entry.map_err(|e| Error::io("read", &dir, e))?;
+        if !matches!(entry.file_name().as_bytes(), b"head" | b"todo" | b"opts" | b"abort-safety")
+            || !entry.file_type().map_err(|e| Error::io("inspect", entry.path(), e))?.is_file()
+        {
+            return Err(Error::unsupported("unrecognized sequencer state"));
+        }
+    }
+    let todo = dir.join("todo");
+    let meta = todo.symlink_metadata().map_err(|e| Error::io("inspect", &todo, e))?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err(Error::unsupported("large or nonregular sequencer todo"));
+    }
+    let data = std::fs::read(&todo).map_err(|e| Error::io("read", &todo, e))?;
+    Ok(!data.strip_suffix(b"\n").unwrap_or(&data).contains(&b'\n'))
 }
 
 fn mixed<H: HashKind>(
@@ -294,12 +367,7 @@ fn mixed<H: HashKind>(
     updates.force_write = true;
     updates.updated_skipworktree = true;
     let policy = index::policy(ctx)?;
-    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
-        if objects.read(id, buf)? != ObjectKind::Blob {
-            return Err(Error::corrupt("expected blob"));
-        }
-        Ok(())
-    })?;
+    let mut cleaner = None;
     let mut data = Vec::new();
     let mut report = Vec::new();
     let mut slots = base.index.slots();
@@ -337,25 +405,37 @@ fn mixed<H: HashKind>(
             cached.is_some_and(|e| e.stage == 0 && e.id == item.id && e.mode == item.mode && !e.flags.intent_to_add);
         let mut stat = StatData::default();
         if let Some(scan) = &scan {
-            let actual = match position {
-                Some(slot) => *scan.tracked.get(slot.index()).ok_or_else(|| Error::invalid("missing reset stat"))?,
-                None => cleaner.stat(path)?,
+            let observed = position
+                .map(|slot| scan.tracked.get(slot.index()).copied().ok_or_else(|| Error::invalid("missing reset stat")))
+                .transpose()?;
+            if same
+                && let (Some(e), Some(Some(file))) = (cached, observed)
+                && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
+                && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+            {
+                continue;
+            }
+            let reader = match &mut cleaner {
+                Some(reader) => reader,
+                None => cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                    if objects.read(id, buf)? != ObjectKind::Blob {
+                        return Err(Error::corrupt("expected blob"));
+                    }
+                    Ok(())
+                })?),
+            };
+            let actual = match observed {
+                Some(file) => file,
+                None => reader.stat(path)?,
             };
             let change = if let Some(file) = actual {
-                if same
-                    && let Some(e) = cached
-                    && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
-                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
-                {
-                    continue;
-                }
                 if file.mode & 0o170000 == 0o040000 {
                     Some(b'D')
                 } else if index::mode(&file, Some(item.mode), policy)? != item.mode {
                     Some(b'M')
                 } else {
                     data.clear();
-                    let cleaned = cleaner.read(path, &file, &mut data)?;
+                    let cleaned = reader.read(path, &file, &mut data)?;
                     if let Some(slot) = position {
                         // A replacement already has a fresh stat or an empty
                         // one. Never re-run its clean filter on the old row.

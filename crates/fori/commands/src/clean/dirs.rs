@@ -30,6 +30,20 @@ pub(super) fn unreadable(root: &Path, name: &[u8]) -> Result<Option<Directory>> 
         inode: stat.st_ino,
     }))
 }
+// -C changes the command prefix, not the invoking process's directory.
+// Compare identities rather than lexical paths (symlinks, case folding).
+pub(super) fn protect_cwd(dirs: &mut Vec<Directory>) -> Result<bool> {
+    if dirs.is_empty() {
+        return Ok(false);
+    }
+    let cwd = fs::stat(".").map_err(|e| Error::io("stat current directory", ".", e.into()))?;
+    let Some(here) = dirs.iter().find(|dir| dir.device == i128::from(cwd.st_dev) && dir.inode == cwd.st_ino) else {
+        return Ok(false);
+    };
+    let path = here.name.clone();
+    dirs.retain(|dir| !crate::add::matches(&dir.name, &path));
+    Ok(true)
+}
 impl Directory {
     pub(super) fn remove(&self, root: &Path) -> Result<()> {
         let p = work_path::parent(root, &self.name)?;

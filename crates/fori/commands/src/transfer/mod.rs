@@ -3,6 +3,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod local;
 pub(crate) mod map;
 mod negotiate;
+pub(crate) mod promisor;
 pub(crate) mod receive;
 pub(crate) mod refspec;
 pub(crate) mod send;
@@ -109,6 +110,17 @@ pub(crate) fn open_upload(
     upload: Option<&OsStr>,
     family: Option<Family>,
 ) -> Result<Peer> {
+    open_at_depth(config, cwd, url, upload, family, None)
+}
+
+fn open_at_depth(
+    config: &Config,
+    cwd: &Path,
+    url: &[u8],
+    upload: Option<&OsStr>,
+    family: Option<Family>,
+    depth: Option<u8>,
+) -> Result<Peer> {
     let (endpoint, mut ssh) = connection(config, url)?;
     ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
@@ -125,9 +137,10 @@ pub(crate) fn open_upload(
         Some(Some(b"2")) | None => Version::V2,
         _ => return Err(Error::invalid("invalid protocol version")),
     };
-    match upload {
-        Some(program) => endpoint.open_upload(cwd, &ssh, version, program),
-        None => endpoint.open(cwd, &ssh, version),
+    match (upload, depth) {
+        (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
+        (Some(program), None) => endpoint.open_upload(cwd, &ssh, version, program),
+        (None,None) => endpoint.open(cwd, &ssh, version),
     }
     .map(Peer::Wire)
     .map_err(|error| {

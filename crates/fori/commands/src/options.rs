@@ -76,6 +76,30 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     result
 }
 
+// Include object/checkout policies, tracking and sort-dependent fields,
+// not just the keys consumed directly by the top-level listing command.
+fn ref_config(key: &[u8]) -> bool {
+    matches!(
+        key.split(|b| *b == b'.').next(),
+        Some(
+            b"core"
+                | b"reftable"
+                | b"pack"
+                | b"filter"
+                | b"branch"
+                | b"remote"
+                | b"tag"
+                | b"column"
+                | b"color"
+                | b"versionsort"
+                | b"i18n"
+                | b"mailmap"
+                | b"log"
+                | b"advice"
+        )
+    )
+}
+
 fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsString, Vec<u8>)>) -> Result<ExitStatus> {
     // Consumers parse these streams. Refuse before discovery rather than
     // silently running a command with a missing or partial trace. GIT_TRACE_BARE
@@ -333,6 +357,30 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
         worktree: worktree.as_deref(),
         overrides: &overrides,
     };
+    // Only exact, read-only forms can use a projection. All options, writes,
+    // aliases that expand to a different shape, and non-ASCII keys subject
+    // to worktree precomposition keep full configuration.
+    let discover = || {
+        let pager = |k: &[u8]| k == b"core.pager" || k.starts_with(b"pager.");
+        match (name, args.as_slice()) {
+            (b"config", [op, key])
+                if op == "--get" && key.as_bytes().is_ascii() && !key.as_bytes().starts_with(b"-") =>
+            {
+                let key = key.as_bytes();
+                if key.iter().any(u8::is_ascii_uppercase) {
+                    return Repository::discover_with(&cwd, &options);
+                }
+                Repository::discover_for_query(&cwd, &options, &|k| k == key || pager(k))
+            }
+            (b"rev-parse" | b"symbolic-ref", [arg]) if arg == "HEAD" => {
+                Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
+            }
+            (b"branch" | b"tag" | b"show-ref" | b"for-each-ref", []) => {
+                Repository::discover_for_query(&cwd, &options, &|k| pager(k) || ref_config(k))
+            }
+            _ => Repository::discover_with(&cwd, &options),
+        }
+    };
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
             if !init && (git_dir.is_some() || worktree.is_some()) {
@@ -340,8 +388,8 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             }
             return standalone(run, out);
         }
-        Needs::Repository(run) => (run, Repository::discover_with(&cwd, &options)?),
-        Needs::RepositoryIfThere(run, fallback) => match Repository::discover_with(&cwd, &options) {
+        Needs::Repository(run) => (run, discover()?),
+        Needs::RepositoryIfThere(run, fallback) => match discover() {
             Ok(repo) => (run, repo),
             Err(error)
                 if name == b"config"

@@ -41,13 +41,42 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             opt.names.push(arg);
             continue;
         }
+        // A value-taking short option consumes the entire suffix, including
+        // '=' and spaces. Do this before splitting long options at '='.
+        if let Some(mut flags) = arg.strip_prefix(b"-").filter(|s| !s.starts_with(b"-")) {
+            while let [flag @ (b'a' | b'f'), tail @ ..] = flags {
+                if *flag == b'a' {
+                    opt.annotate = true;
+                } else {
+                    opt.force = true;
+                }
+                flags = tail;
+            }
+            match flags {
+                [] if arg != b"-" => continue,
+                [flag @ (b'm' | b'F'), tail @ ..] => {
+                    let value = if tail.is_empty() {
+                        args.next().ok_or_else(|| Error::invalid("missing tag argument"))?
+                    } else {
+                        tail
+                    };
+                    if *flag == b'm' {
+                        opt.messages.push(value);
+                    } else {
+                        opt.file = Some(value);
+                    }
+                    continue;
+                }
+                _ => (),
+            }
+        }
         let mut pair = arg.splitn(2, |&c| c == b'=');
         let key = pair.next().unwrap_or_default();
         let value = pair.next();
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing tag argument"));
         match key {
-            b"-m" | b"--message" => opt.messages.push(required()?),
-            b"-F" | b"--file" => opt.file = Some(required()?),
+            b"--message" => opt.messages.push(required()?),
+            b"--file" => opt.file = Some(required()?),
             b"--cleanup" => opt.cleanup = Some(required()?),
             [b'-', b'u', _, ..] => {
                 opt.signing_key = arg.strip_prefix(b"-u");
@@ -80,7 +109,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
-            b"-a" | b"--annotate" => opt.annotate = true,
+            b"--annotate" => opt.annotate = true,
             b"-s" | b"--sign" => opt.sign = Some(true),
             b"--no-sign" => opt.sign = Some(false),
             b"-v" | b"--verify" => opt.verify = true,
@@ -91,7 +120,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opt.list = true;
                 opt.lines = if count.is_empty() { 1 } else { revision::number(count)? };
             }
-            b"-f" | b"--force" => opt.force = true,
+            b"--force" => opt.force = true,
             b"--create-reflog" => opt.log = true,
             _ => return Err(Error::unsupported("tag option")),
         }

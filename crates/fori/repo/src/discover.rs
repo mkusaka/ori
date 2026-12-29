@@ -1,4 +1,4 @@
-use crate::{Config, Scope, Source};
+use crate::{Config, Scope, Source, config::Selection};
 use fori_core::{Error, Format, Result};
 use std::{
     env,
@@ -34,6 +34,7 @@ pub struct Repository {
     pub config: Config,
     pub optional_locks: bool,
     dot_git_here: bool,
+    discovered_head: Vec<u8>,
     pub(crate) policies: std::sync::OnceLock<crate::Policies>,
     pub(crate) nested: bool,
     pub(crate) child_git_dir: Option<PathBuf>,
@@ -79,14 +80,15 @@ fn bounded(file: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 pub(crate) fn head_bytes(head: &Path) -> Result<Vec<u8>> {
-    if head.is_symlink() {
+    let Ok(meta) = head.symlink_metadata() else { return Ok(Vec::new()) };
+    if meta.is_symlink() {
         let target = fs::read_link(head).map_err(|e| Error::io("readlink", head, e))?;
         let raw = target.as_os_str().as_bytes();
         if raw.starts_with(b"refs/") {
             return Ok([b"ref: ".as_slice(), raw].concat());
         }
     }
-    if !head.is_file() {
+    if !meta.is_file() && !(meta.is_symlink() && head.is_file()) {
         return Ok(Vec::new());
     }
     bounded(head, 255)
@@ -212,11 +214,19 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
         if root != cwd && ceilings.iter().any(|p| p == root) {
             break;
         }
-        if !across {
-            let d = root.metadata().map_err(|e| Error::io("stat", root, e))?.dev();
-            if device.replace(d).is_some_and(|old| old != d) {
+        // No boundary can have been crossed before the first probe. Only
+        // stat the starting device if we actually need to ascend.
+        if !across && root != cwd {
+            let dev = |p: &Path| p.metadata().map(|m| m.dev()).map_err(|e| Error::io("stat", p, e));
+            let previous = match device {
+                Some(d) => d,
+                None => dev(cwd)?,
+            };
+            let current = dev(root)?;
+            if previous != current {
                 break;
             }
+            device = Some(current);
         }
         let candidate = root.join(".git");
         if let Some(f) = probe(cwd, &candidate, Some(root))? {
@@ -297,34 +307,56 @@ fn alternates(base: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn load(c: &mut Config, scope: Scope, p: PathBuf) -> Result<()> {
-    if let Some(b) = optional(&p)? {
-        c.parse(Source { scope, file: Some(p) }, &b)?
+fn load(c: &mut Config, scope: Scope, p: PathBuf, selection: Selection<'_>) -> Result<()> {
+    let mut file = match fs::File::open(&p) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", p, e)),
+    };
+    // Read small configs without a size stat or a heap copy. Short reads
+    // need not be EOF (including when the source is a pipe).
+    let mut buf = [0; 4096];
+    let mut used = 0;
+    while let Some(rest) = buf.get_mut(used..).filter(|s| !s.is_empty()) {
+        match file.read(rest) {
+            Ok(0) => {
+                return c.parse_selected(
+                    Source { scope, file: Some(p) },
+                    buf.get(..used).unwrap_or_default(),
+                    selection,
+                );
+            }
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::io("read", p, e)),
+        }
     }
-    Ok(())
+    let mut data = buf.to_vec();
+    file.read_to_end(&mut data).map_err(|e| Error::io("read", &p, e))?;
+    c.parse_selected(Source { scope, file: Some(p) }, &data, selection)
 }
 impl Config {
     /// Read system, global and command configuration without repository discovery.
     pub fn standalone(cwd: &Path, overrides: &[OsString]) -> Result<Self> {
-        let (mut config, command) = Self::base(&real(cwd)?, overrides)?;
+        let (mut config, command) = Self::base(&real(cwd)?, overrides, Selection::default())?;
         config.append(command);
         let mut includes = crate::includes::Includes::default();
         includes.expand(&mut config, None, false)?;
         includes.expand(&mut config, None, true)?;
         Ok(config)
     }
-    fn base(cwd: &Path, args: &[OsString]) -> Result<(Self, Self)> {
+    fn base(cwd: &Path, args: &[OsString], selection: Selection<'_>) -> Result<(Self, Self)> {
         let mut c = Config::default();
         if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
             let file = env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into());
             if !file.is_empty() {
-                load(&mut c, Scope::System, cwd.join(file))?
+                load(&mut c, Scope::System, cwd.join(file), selection)?
             }
         }
         if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL") {
             // An explicitly empty override suppresses both default sources.
             if !p.is_empty() {
-                load(&mut c, Scope::Global, cwd.join(p))?
+                load(&mut c, Scope::Global, cwd.join(p), selection)?
             }
         } else {
             let home = setting(cwd, "HOME");
@@ -333,10 +365,10 @@ impl Config {
                 .map(|p| cwd.join(p))
                 .or_else(|| home.as_ref().map(|h| h.join(".config")))
             {
-                load(&mut c, Scope::Global, xdg.join("git/config"))?;
+                load(&mut c, Scope::Global, xdg.join("git/config"), selection)?;
             }
             if let Some(home) = home {
-                load(&mut c, Scope::Global, home.join(".gitconfig"))?
+                load(&mut c, Scope::Global, home.join(".gitconfig"), selection)?
             }
         }
         Ok((c, crate::parameters::command(args)?))
@@ -429,6 +461,12 @@ impl Repository {
         Ok(probe_from(None, &cwd.join(".git"), Some(cwd))?.map(|f| f.git))
     }
 
+    /// Initial files HEAD for read-only queries. Never use this snapshot to
+    /// validate a write. A full discovery buffer may be truncated.
+    pub fn discovered_head(&self) -> Option<&[u8]> {
+        (self.layout.ref_storage == RefStorage::Files && self.discovered_head.len() < 255)
+            .then_some(&self.discovered_head)
+    }
     /// The local .git directory retains its spelling for rev-parse, even
     /// when the directory is reached through a symlink.
     pub fn dot_git_here(&self) -> bool {
@@ -440,15 +478,47 @@ impl Repository {
     /// A submodule has its own .git or gitfile. Never search its parents or
     /// borrow the superproject's paths, even when supplied via environment.
     pub fn discover_child(cwd: &Path, args: &[OsString]) -> Result<Self> {
-        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true)
+        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true, Selection::default())
+    }
+    /// Read a retained child gitdir after its checkout has gone away. The
+    /// caller supplies a validated absolute directory below `modules`.
+    pub fn discover_absorbed(dir: &Path, args: &[OsString]) -> Result<Self> {
+        Self::open(
+            dir,
+            &DiscoverOptions { git_dir: Some(dir), overrides: args, ..Default::default() },
+            true,
+            Selection::default(),
+        )
     }
     pub fn discover_with(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
-        Self::open(cwd, options, false)
+        Self::open(cwd, options, false, Selection::default())
     }
-    fn open(cwd: &Path, options: &DiscoverOptions<'_>, nested: bool) -> Result<Self> {
+    /// For read-only commands with a known configuration dependency set.
+    /// `cwd` must be physical, from current_dir or canonicalized after -C.
+    /// Never use the resulting partial configuration for mutations.
+    pub fn discover_for_query(cwd: &Path, options: &DiscoverOptions<'_>, keep: &dyn Fn(&[u8]) -> bool) -> Result<Self> {
+        Self::open(cwd, options, false, Selection(Some(keep)))
+    }
+    fn open(cwd: &Path, options: &DiscoverOptions<'_>, nested: bool, selection: Selection<'_>) -> Result<Self> {
         let args = options.overrides;
-        let cwd = real(cwd)?;
-        let (f, explicit) = if nested {
+        let cwd = if selection.0.is_some() && cwd.is_absolute() { cwd.to_owned() } else { real(cwd)? };
+        let absorbed = nested && options.git_dir.is_some();
+        let (f, explicit) = if absorbed {
+            if options.git_dir != Some(cwd.as_path()) || !cwd.is_dir() {
+                return Err(Error::invalid("unexpected retained submodule directory"));
+            }
+            let common = cwd.join("commondir");
+            match common.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("inspect", common, e)),
+                Ok(_) => return Err(Error::invalid("redirected retained submodule")),
+            }
+            let child = probe_from(None, &cwd, None)?.ok_or_else(|| Error::invalid("invalid retained submodule"))?;
+            if child.git != cwd || child.common != cwd || child.link.is_some() {
+                return Err(Error::invalid("redirected retained submodule"));
+            }
+            (child, false)
+        } else if nested {
             let child = probe_from(None, &cwd.join(".git"), Some(&cwd))?
                 .ok_or_else(|| Error::invalid("invalid submodule repository"))?;
             (child, false)
@@ -456,8 +526,9 @@ impl Repository {
             find(&cwd, options.git_dir)?
         };
         let dot_git_here = f.root.as_ref() == Some(&cwd) && f.link.is_none();
-        let (mut c, command) = Config::base(&cwd, args)?;
+        let (mut c, command) = Config::base(&cwd, args, selection)?;
         let mut includes = crate::includes::Includes::default();
+        includes.selection = selection;
         let trusted = explicit || owned(&f)?;
         if !trusted || (!explicit && f.root.is_none()) {
             let protected = includes.protected(&c, &command)?;
@@ -478,7 +549,7 @@ impl Repository {
             }
         }
         let mut local = Config::default();
-        load(&mut local, Scope::Local, f.common.join("config"))?;
+        load(&mut local, Scope::Local, f.common.join("config"), selection)?;
         let version = local.integer("core.repositoryformatversion", 0)?;
         if version > 1 {
             return Err(Error::unsupported("repository format version"));
@@ -486,42 +557,44 @@ impl Repository {
         let mut format = Format::Sha1;
         let mut ref_storage = RefStorage::Files;
         let mut payload = None;
-        for (_, key, v) in local.entries() {
-            if let Some(ext) = key.strip_prefix(b"extensions.") {
-                match ext {
-                    b"noop" | b"worktreeconfig" | b"preciousobjects" => (),
-                    b"partialclone" if v.is_some() => (),
-                    b"partialclone" => return Err(Error::invalid("missing partial clone remote")),
-                    b"objectformat" if version == 1 => {
-                        format = Format::from_name(v.unwrap_or_default())
-                            .ok_or_else(|| Error::unsupported("object format"))?
-                    }
-                    b"refstorage" => {
-                        ref_storage = reference_backend(v.unwrap_or_default())?;
-                        if version == 0 {
+        if local.extensions {
+            for (_, key, v) in local.entries() {
+                if let Some(ext) = key.strip_prefix(b"extensions.") {
+                    match ext {
+                        b"noop" | b"worktreeconfig" | b"preciousobjects" => (),
+                        b"partialclone" if v.is_some() => (),
+                        b"partialclone" => return Err(Error::invalid("missing partial clone remote")),
+                        b"objectformat" if version == 1 => {
+                            format = Format::from_name(v.unwrap_or_default())
+                                .ok_or_else(|| Error::unsupported("object format"))?
+                        }
+                        b"refstorage" => {
+                            ref_storage = reference_backend(v.unwrap_or_default())?;
+                            if version == 0 {
+                                return Err(Error::invalid("extension requires version 1"));
+                            }
+                        }
+                        b"noop-v1" if version == 1 => (),
+                        b"relativeworktrees" if version == 1 => {
+                            crate::config::boolean(v)?;
+                        }
+                        b"submodulepathconfig" if version == 1 && !crate::config::boolean(v)? => (),
+                        b"objectstorage" if version == 1 => {
+                            payload = Self::object_payload(v.unwrap_or_default())?.map(Path::to_owned);
+                        }
+                        b"noop-v1"
+                        | b"objectformat"
+                        | b"objectstorage"
+                        | b"compatobjectformat"
+                        | b"relativeworktrees"
+                        | b"submodulepathconfig"
+                            if version == 0 =>
+                        {
                             return Err(Error::invalid("extension requires version 1"));
                         }
+                        _ if version == 0 => (),
+                        _ => return Err(Error::unsupported("repository extension")),
                     }
-                    b"noop-v1" if version == 1 => (),
-                    b"relativeworktrees" if version == 1 => {
-                        crate::config::boolean(v)?;
-                    }
-                    b"submodulepathconfig" if version == 1 && !crate::config::boolean(v)? => (),
-                    b"objectstorage" if version == 1 => {
-                        payload = Self::object_payload(v.unwrap_or_default())?.map(Path::to_owned);
-                    }
-                    b"noop-v1"
-                    | b"objectformat"
-                    | b"objectstorage"
-                    | b"compatobjectformat"
-                    | b"relativeworktrees"
-                    | b"submodulepathconfig"
-                        if version == 0 =>
-                    {
-                        return Err(Error::invalid("extension requires version 1"));
-                    }
-                    _ if version == 0 => (),
-                    _ => return Err(Error::unsupported("repository extension")),
                 }
             }
         }
@@ -536,7 +609,7 @@ impl Repository {
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);
         let per_tree = local.boolean("extensions.worktreeconfig", false)?;
         if per_tree {
-            load(&mut local, Scope::Worktree, f.git.join("config.worktree"))?
+            load(&mut local, Scope::Worktree, f.git.join("config.worktree"), selection)?
         }
         // setup.c takes layout only from repository format files, before
         // includes, -c and the rest of the command's configuration.
@@ -544,7 +617,9 @@ impl Repository {
         let env_path = |base: &Path, key: &str| if nested { None } else { setting(base, key) };
         let requested_tree = options.worktree.map(|p| cwd.join(p)).or_else(|| env_path(&cwd, "GIT_WORK_TREE"));
         let child_worktree = requested_tree.is_some();
-        let worktree = if let Some(p) = requested_tree {
+        let worktree = if absorbed {
+            None
+        } else if let Some(p) = requested_tree {
             Some(worktree_path(&p)?)
         } else if use_local && local.boolean("core.bare", false)? {
             None
@@ -566,7 +641,7 @@ impl Repository {
         c.append(local);
         c.append(command);
         includes.set_worktree(worktree.as_deref());
-        includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
+        includes.set_head(&f.head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
         includes.expand(&mut c, Some(&f.git), false)?;
         includes.expand(&mut c, Some(&f.git), true)?;
         #[cfg(target_os = "macos")]
@@ -598,7 +673,9 @@ impl Repository {
             f.common.join("objects")
         };
         let alternates = if nested { Vec::new() } else { alternates(base)? };
-        let child_git_dir = if nested && f.link.is_none() {
+        let child_git_dir = if absorbed {
+            Some(f.git.clone())
+        } else if nested && f.link.is_none() {
             Some(PathBuf::from(".git"))
         } else if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {
             let original = options.git_dir.map(Path::to_path_buf).or_else(|| env::var_os("GIT_DIR").map(PathBuf::from));
@@ -611,8 +688,9 @@ impl Repository {
             None
         };
         Ok(Self {
-            optional_locks: true,
+            optional_locks: !absorbed,
             dot_git_here,
+            discovered_head: f.head,
             policies: Default::default(),
             nested,
             child_git_dir,

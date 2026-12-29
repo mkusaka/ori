@@ -625,6 +625,7 @@ pub(super) fn refresh<H: HashKind>(
 // (or a submodule's filters) while holding the superproject index lock.
 pub(super) enum Refresh {
     Status(Untracked, Option<Ignore>),
+    Commit,
     Really,
 }
 
@@ -646,8 +647,8 @@ pub(super) fn refresh_after<H: HashKind, T>(
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
-    let sparse =
-        matches!(refresh, Some(Refresh::Status(..))) && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let sparse = matches!(refresh, Some(Refresh::Status(..) | Refresh::Commit))
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {

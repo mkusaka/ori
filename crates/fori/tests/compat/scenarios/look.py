@@ -223,6 +223,24 @@ def embedded(r):
     yield step('diff-files', '--name-only', '-z')
 
 
+def racy_submodule(r):
+    import os
+    import struct
+    # Same-size edit within one filesystem tick. A child status must
+    # invalidate the cached size, unless optional locks are disabled.
+    setup = dirty_submodules(r)
+    for _ in range(6):
+        next(setup)
+    r.setup('-C', 'sub', 'config', 'core.trustctime', 'false')
+    index = r.root/'sub/.git/index'
+    sec, ns = struct.unpack_from('>II', index.read_bytes(), 20)
+    stamp = sec * 10**9 + ns
+    for path in [r.root/'sub/f', index]:
+        os.utime(path, ns=(stamp, stamp))
+    yield step('--no-optional-locks', 'diff', '-p')
+    yield step('diff', '-p')
+
+
 def dirty_submodules(r):
     r.setup('init', '-q', '--object-format='+r.algo, 'sub')
     r.write('sub/f', b'one\n')
@@ -845,7 +863,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

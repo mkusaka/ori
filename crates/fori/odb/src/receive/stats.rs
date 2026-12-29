@@ -1,3 +1,4 @@
+mod parallel;
 use super::{Batch, Entry, Resolver, Verified, invalid, scan};
 use crate::{PackIndex, index::PackStamp, pack::Region};
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
@@ -18,7 +19,8 @@ impl<H: HashKind> PackStat<H> {
     /// Standalone verification has no local object database for collision checks.
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
-        let batch = index.scan_file(&index.open_for_scan()?)?;
+        // Diagnostics need the physical scan even if the index is corrupt.
+        let batch = index.scan_file(&index.open_for_scan()?, false)?;
         let result = batch.verify_index(index);
         if result.is_err()
             && let Some(out) = diagnostic
@@ -55,7 +57,7 @@ impl<H: HashKind> PackIndex<H> {
         if reuse && self.verified.get().is_some_and(|(stamp, _)| *stamp == before) {
             return Ok(());
         }
-        let batch = self.scan_file(file)?;
+        let batch = self.scan_file(file, true)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
         batch.check_index(self, Some(&mut blobs))?;
         if before != stamp()? {
@@ -65,9 +67,13 @@ impl<H: HashKind> PackIndex<H> {
         Ok(())
     }
 
-    fn scan_file(&self, file: &File) -> Result<Batch<H>> {
+    fn scan_file(&self, file: &File, indexed: bool) -> Result<Batch<H>> {
         let end = file.metadata().map_err(|e| Error::io("stat", &self.path, e))?.len();
-        let mut batch = scan::<H>(Region { file, pos: 0, end }, std::io::sink(), false)?;
+        let mut batch = if indexed && let Some(batch) = parallel::scan(self, file, end)? {
+            batch
+        } else {
+            scan::<H>(Region { file, pos: 0, end }, std::io::sink(), false)?
+        };
         let mut resolver = Resolver {
             file,
             offsets: Default::default(),

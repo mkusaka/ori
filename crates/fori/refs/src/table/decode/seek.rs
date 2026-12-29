@@ -1,11 +1,7 @@
 //! A pinned table and a lending cursor. A lookup never inflates the log section.
 use super::{Input, Peel, RefName, Target, bad};
 use fori_core::{Error, HashKind, Result};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::PathBuf,
-};
+use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
 
 pub(in crate::table) struct Table {
     path: PathBuf,
@@ -19,10 +15,7 @@ pub(in crate::table) struct Table {
 }
 impl Table {
     fn read(&self, pos: u64, out: &mut [u8]) -> Result<()> {
-        let mut file = &self.file;
-        file.seek(SeekFrom::Start(pos))
-            .and_then(|_| file.read_exact(out))
-            .map_err(|e| Error::io("read reftable block", &self.path, e))
+        self.file.read_exact_at(out, pos).map_err(|e| Error::io("read reftable block", &self.path, e))
     }
     pub(in crate::table) fn open<H: HashKind>(path: PathBuf, file: File) -> Result<Self> {
         let len = file.metadata().map_err(|e| Error::io("inspect table", &path, e))?.len();

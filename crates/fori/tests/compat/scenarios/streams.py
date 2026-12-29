@@ -171,6 +171,11 @@ def bisect(r):
     yield step('bisect', 'good')
     yield step('bisect', 'log')
     yield step('bisect', 'reset')
+    yield step('bisect', 'start', '--no-checkout')
+    yield step('bisect', 'good', 'c1', 'c2')
+    yield step('bisect', 'bad', 'c7')
+    yield step('bisect', 'next')
+    yield step('bisect', 'reset')
 
 
 def branches(r):
@@ -183,7 +188,9 @@ def branches(r):
     for args in [(), ('--list',), ('branch2',), ('--more=1', 'branch10'),
                  ('--color=always', 'branch1', 'branch10'),
                  ('--merge-base', 'branch1', 'branch2', 'branch10'),
-                 ('--no-name', 'branch1', 'branch2')]:
+                 ('--no-name', 'branch1', 'branch2'),
+                 ('--independent', 'branch2', 'base', 'branch1', 'branch10'),
+                 ('--current', 'branch2'), ('--current', '--list', 'branch1', 'branch10')]:
         yield step('show-branch', *args)
 
 
@@ -202,6 +209,22 @@ def export(r):
                  ('--full-tree', 'HEAD'), ('HEAD^..HEAD',),
                  ('--reference-excluded-parents', 'HEAD^..HEAD')]:
         yield step('fast-export', *args)
+    yield step('fast-export', '--import-marks-if-exists=.git/exported',
+               '--export-marks=.git/exported', 'HEAD')
+    yield step('fast-export', '--import-marks=.git/exported', 'HEAD')
+    r.write('file', b'change after checkpoint\n')
+    r.setup('commit', '-qam', 'tip')
+    yield step('fast-export', '--import-marks=.git/exported', '--export-marks=.git/exported', 'HEAD')
+    sig = b'-----BEGIN SSH SIGNATURE-----\nexample\n-----END SSH SIGNATURE-----\n'
+    identity = b'A <a@example.com> 1234567800 +0000\n'
+    yield step('fast-import', '--quiet', data=(
+        b'commit refs/heads/signed\nmark :1\ncommitter ' + identity +
+        b'gpgsig sha1 ssh\ndata %d\n%s\n' % (len(sig), sig) +
+        b'gpgsig sha256 ssh\ndata %d\n%s\n' % (len(sig), sig) +
+        b'data 4\ntip\n\ntag signed-tag\nfrom :1\ntagger ' + identity +
+        b'data %d\ntag\n%s\ndone\n' % (len(sig) + 4, sig)))
+    for mode in ['strip', 'verbatim', 'warn-strip', 'warn-verbatim']:
+        yield step('fast-export', '--signed-commits=' + mode, '--signed-tags=' + mode, 'signed-tag')
 
 
 def pairs(r):

@@ -3,7 +3,7 @@
 use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Options, Order};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -12,6 +12,8 @@ use std::os::unix::ffi::OsStrExt;
 struct Display {
     list: bool,
     bases: bool,
+    independent: bool,
+    current: bool,
     color: bool,
     sparse: bool,
     topics: bool,
@@ -33,6 +35,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg {
             b"--list" => show.list = true,
             b"--merge-base" => show.bases = true,
+            b"--independent" => show.independent = true,
+            b"--current" => show.current = true,
             b"--color" | b"--color=always" => show.color = true,
             b"--no-color" | b"--color=never" => show.color = false,
             b"--sparse" => show.sparse = true,
@@ -59,8 +63,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => show.names.push(arg.to_vec()),
         }
     }
-    if show.list && show.bases {
-        return Err(Error::invalid("--list and --merge-base cannot be used together"));
+    if (show.list || show.more != 0) && (show.bases || show.independent) {
+        return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => show.render::<Sha1>(ctx),
@@ -130,6 +134,9 @@ impl Display {
                 names.sort_by(|a, b| natural(a, b));
             }
         }
+        if self.current && head.id.is_some() && !self.names.iter().any(|name| short(name) == short(&head.name)) {
+            self.names.push(short(&head.name).to_vec());
+        }
         if self.names.is_empty() {
             writeln!(std::io::stderr(), "No revs to be shown.").map_err(output_error)?;
             return Ok(ExitStatus::Success);
@@ -146,6 +153,30 @@ impl Display {
             }
             for id in ids {
                 ctx.line(id.hex().as_bytes())?;
+            }
+            return Ok(ExitStatus::Success);
+        }
+        if self.independent {
+            // Each non-root of the selected subgraph has at least one child.
+            // In child-first order, a tip reached through that child is redundant.
+            let mut unseen = tips.iter().copied().collect::<HashSet<_>>();
+            let mut raw_for_parents = Vec::new();
+            let mut roots = unseen.clone();
+            for next in history.walk(&tips, Options { order: Order::Topo, ..Default::default() })? {
+                let id = next?;
+                unseen.remove(&id);
+                if unseen.is_empty() {
+                    break;
+                }
+                store.read(&id, &mut raw_for_parents)?;
+                for parent in Commit::<H>::parse(&raw_for_parents)?.parents() {
+                    roots.remove(&parent);
+                }
+            }
+            for id in tips {
+                if roots.remove(&id) {
+                    ctx.line(id.hex().as_bytes())?;
+                }
             }
             return Ok(ExitStatus::Success);
         }

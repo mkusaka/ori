@@ -64,6 +64,24 @@ impl<H: HashKind> Graph<H> {
         self.layers.iter().any(|layer| !layer.chunks.filters.is_empty())
     }
 
+    /// Load a split base from the writer's snapshot. The caller can resolve
+    /// layers in alternates and record the identity of each file it reads.
+    pub fn open_split_for_write(chain: &[u8], mut read: impl FnMut(Id<H>) -> Result<Vec<u8>>) -> Result<Self> {
+        let mut layers = Vec::new();
+        for line in chain.strip_suffix(b"\n").unwrap_or(chain).split(|&b| b == b'\n') {
+            if layers.len() >= 256 {
+                return Err(invalid());
+            }
+            let id = Id::<H>::from_hex(line).ok_or_else(invalid)?;
+            let layer = Layer::parse(read(id)?, &layers).ok_or_else(invalid)?;
+            if id != layer.checksum || !layer.checksum_matches() {
+                return Err(invalid());
+            }
+            layers.push(layer);
+        }
+        Self::from_layers(layers).ok_or_else(invalid)
+    }
+
     pub fn tip_count(&self) -> usize {
         self.layers.last().map_or(0, |layer| layer.end - layer.start)
     }
@@ -557,6 +575,8 @@ pub struct GraphImage<H: HashKind> {
 }
 
 pub struct GraphCheck {
+    pub checked_commits: usize,
+    pub chain_warning: Option<String>,
     pub complete: bool,
     pub checksums_match: bool,
     pub problem: Option<Error>,
@@ -625,6 +645,31 @@ fn check_header<H: HashKind>(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn extended_base<H: HashKind>(bytes: &[u8], id: Id<H>) -> Option<GraphCheck> {
+    let terminal = 8 + 12 * usize::from(*bytes.get(6)?);
+    let end = usize::try_from(super::wide(bytes.get(terminal + 4..)?, 0)?).ok()?;
+    let (body, trailer) = bytes.split_at_checked(bytes.len().checked_sub(H::LEN)?)?;
+    if end >= body.len() || trailer == id.as_bytes() {
+        return None;
+    }
+    let layer = Layer::<H>::parse(bytes.get(..end.checked_add(H::LEN)?)?.to_vec(), &[])?;
+    if layer.checksum != id || !layer.checksum_matches() {
+        return None;
+    }
+    let mut digest = H::File::default();
+    digest.update(body);
+    Some(GraphCheck {
+        checked_commits: layer.end,
+        chain_warning: Some(
+            "warning: commit-graph chain does not match\nwarning: unable to find all commit-graph files".to_owned(),
+        ),
+        complete: false,
+        checksums_match: digest.finish().as_bytes() == trailer,
+        problem: None,
+        invalid_parent: None,
+    })
+}
+
 // A corrupt whole graph must never become a walk source. Inspect its rows
 // directly for diagnostics when the normal checked parser rejected it.
 fn rejected<H: HashKind>(store: &ObjectStore<H>, data: &[u8]) -> Result<GraphCheck> {
@@ -634,6 +679,8 @@ fn rejected<H: HashKind>(store: &ObjectStore<H>, data: &[u8]) -> Result<GraphChe
     let mut digest = H::File::default();
     digest.update(body);
     let mut result = GraphCheck {
+        checked_commits: 0,
+        chain_warning: None,
         complete: true,
         checksums_match: digest.finish().as_bytes() == trailer,
         problem: None,
@@ -706,7 +753,7 @@ impl<H: HashKind> Graph<H> {
     pub fn check_files(store: &ObjectStore<H>, objects: &Path, shallow: bool) -> Result<GraphCheck> {
         let info = objects.join("info");
         let single = info.join("commit-graph");
-        let mut complete = true;
+        let mut chain_warning = None;
         let graph = if single.try_exists().map_err(|e| Error::io("stat", &single, e))? {
             let data = fs::read(&single).map_err(|e| Error::io("read", &single, e))?;
             check_header::<H>(&data)?;
@@ -718,7 +765,14 @@ impl<H: HashKind> Graph<H> {
             parsed
         } else {
             let chain = info.join("commit-graphs/commit-graph-chain");
-            let absent = GraphCheck { complete: true, checksums_match: true, problem: None, invalid_parent: None };
+            let absent = GraphCheck {
+                checked_commits: 0,
+                chain_warning: None,
+                complete: true,
+                checksums_match: true,
+                problem: None,
+                invalid_parent: None,
+            };
             match fs::metadata(&chain) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(absent),
                 Err(e) => return Err(Error::io("stat", &chain, e)),
@@ -728,27 +782,87 @@ impl<H: HashKind> Graph<H> {
             }
             let data = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
             let mut layers = Vec::new();
-            let mut lines = data.strip_suffix(b"\n").unwrap_or(&data).split(|&b| b == b'\n');
+            let mut lines = data.strip_suffix(b"\n").unwrap_or(&data).split(|&b| b == b'\n').peekable();
+            let missing = "warning: unable to find all commit-graph files";
+            let mismatch = "warning: commit-graph chain does not match";
             while let Some(line) = lines.next() {
-                let id = Id::<H>::from_hex(line).ok_or_else(invalid)?;
+                let Some(id) = Id::<H>::from_hex(line) else {
+                    chain_warning = Some(format!(
+                        "warning: invalid commit-graph chain: line '{}' not a hash",
+                        String::from_utf8_lossy(line)
+                    ));
+                    break;
+                };
                 let name = format!("info/commit-graphs/graph-{id}.graph");
-                let Some(layer) = store.dirs().find_map(|dir| Layer::parse(fs::read(dir.join(&name)).ok()?, &layers))
-                else {
-                    complete = false;
+                let mut issue = None;
+                let mut damaged = None;
+                let layer = store.dirs().find_map(|dir| {
+                    let path = dir.join(&name);
+                    // Shallow verification needs the base headers and those
+                    // parent rows referenced by the tip, not a full row scan.
+                    if shallow
+                        && lines.peek().is_some()
+                        && let Some(pages) = super::pages::Pages::open(&path)
+                        && let Some(layer) = Layer::load(super::Image::Paged(pages), &layers)
+                    {
+                        return Some(layer);
+                    }
+                    let bytes = fs::read(&path).ok()?;
+                    if let Err(err) = check_header::<H>(&bytes) {
+                        issue = Some(format!("error: {err}"));
+                        // Git can read the declared chunks even if a stray
+                        // write extended the file beyond its original trailer.
+                        // Diagnose only; never pass a shortened image to walks.
+                        if layers.is_empty() && lines.peek().is_some() {
+                            damaged = extended_base::<H>(&bytes, id);
+                        }
+                        return None;
+                    }
+                    let layer = Layer::parse(bytes, &layers);
+                    if layer.is_none() && layers.is_empty() {
+                        // Full row validation can fail before the verifier
+                        // reports a bad checksum or invalid parent position.
+                        let bytes = fs::read(&path).ok()?;
+                        check_header::<H>(&bytes).ok()?;
+                        damaged = rejected(store, &bytes).ok().filter(|r| !r.checksums_match);
+                    }
+                    if layer.is_none() && !layers.is_empty() {
+                        issue = Some(mismatch.to_owned());
+                    }
+                    layer
+                });
+                let Some(layer) = layer else {
+                    if let Some(report) = damaged {
+                        return Ok(report);
+                    }
+                    chain_warning = Some(issue.map_or_else(|| missing.to_owned(), |s| format!("{s}\n{missing}")));
                     break;
                 };
                 let matches = layer.checksum == id;
                 layers.push(layer);
                 if !matches {
-                    complete = lines.next().is_none() && !layers.last().is_some_and(Layer::checksum_matches);
+                    if lines.peek().is_some() || layers.last().is_some_and(Layer::checksum_matches) {
+                        chain_warning = Some(format!("{mismatch}\n{missing}"));
+                    }
                     break;
                 }
             }
-            Self::from_layers(layers).ok_or_else(invalid)?
+            let Some(graph) = Self::from_layers(layers) else {
+                return Ok(GraphCheck { complete: false, chain_warning, ..absent });
+            };
+            graph
         };
         let checksums_match = graph.verify_layer_checksums(shallow);
         let problem = graph.verify_commits(store, shallow).err();
-        Ok(GraphCheck { complete, checksums_match, problem, invalid_parent: None })
+        let checked_commits = if shallow { graph.tip_count() } else { graph.layers.last().map_or(0, |l| l.end) };
+        Ok(GraphCheck {
+            checked_commits,
+            complete: chain_warning.is_none(),
+            chain_warning,
+            checksums_match,
+            problem,
+            invalid_parent: None,
+        })
     }
 
     pub fn verify_layer_checksums(&self, shallow: bool) -> bool {

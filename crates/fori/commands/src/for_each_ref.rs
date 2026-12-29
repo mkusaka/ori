@@ -295,19 +295,32 @@ fn list<H: HashKind>(
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
-    // A plain listing never needs HEAD. In particular, do not reopen HEAD
-    // and follow its branch before enumerating the same refs a second time.
-    let head = if branches.is_some() || q.format.has(b"HEAD") || q.sorts.iter().any(|s| s.atom.key == b"HEAD") {
-        Some(refs.resolve(RefName::new(b"HEAD")?)?)
-    } else {
-        None
-    };
+    let prefix = branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix);
     let mut pages = Vec::new();
-    ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+    ranges::ref_pages(refs.as_ref(), prefix, |page| {
         pages.push(std::mem::take(page));
         Ok(())
     })?;
     let names: Vec<_> = pages.iter().flat_map(RefPage::rows).collect();
+    // Reuse the already enumerated direct branch for the checkout marker.
+    // Unborn, indirect and detached heads retain normal resolution rules.
+    let head = if branches.is_some() || q.format.has(b"HEAD") || q.sorts.iter().any(|s| s.atom.key == b"HEAD") {
+        let listed = ctx.repo.discovered_head().and_then(|raw| {
+            let name = raw.strip_prefix(b"ref:")?.trim_ascii();
+            let row = names.get(names.binary_search_by(|r| r.name.cmp(name)).ok()?)?;
+            row.symbolic.is_none().then(|| fori_refs::Resolved {
+                name: name.to_vec(),
+                id: Some(row.id),
+                peel: row.peel,
+            })
+        });
+        Some(match listed {
+            Some(row) => row,
+            None => revision::initial_head(ctx, &*refs)?,
+        })
+    } else {
+        None
+    };
     // Computing the default abbreviation opens every pack index. A plain
     // branch listing and the default full-id ref format never use it.
     let abbreviated = q

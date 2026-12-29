@@ -7,14 +7,35 @@ pub(crate) fn submodule_advice<H: HashKind>(plan: &Plan<H>, config: &fori_repo::
     let mut paths = plan
         .messages
         .iter()
-        .filter(|m| m.kind == Kind::SubmoduleNotInitialized)
-        .filter_map(|m| m.paths.first())
+        .filter(|m| {
+            matches!(
+                m.kind,
+                Kind::SubmoduleNotInitialized
+                    | Kind::SubmoduleMissingHistory
+                    | Kind::SubmoduleNoBase
+                    | Kind::SubmoduleRewind
+                    | Kind::SubmoduleConflict
+            )
+        })
+        .filter_map(|m| m.paths.first().map(|path| (path, m.kind)))
         .peekable();
     if paths.peek().is_none() || !config.boolean("advice.submodulemergeconflict", true)? {
         return Ok(());
     }
-    let mut text=b"hint: Recursive merging with submodules currently only supports trivial cases.\nhint: Please manually handle the merging of each conflicted submodule.\nhint: This can be accomplished with the following steps:\nhint:  - come back to superproject and run:\nhint:\nhint:       git add".to_vec();
-    for path in paths {
+    let mut text=b"hint: Recursive merging with submodules currently only supports trivial cases.\nhint: Please manually handle the merging of each conflicted submodule.\nhint: This can be accomplished with the following steps:\n".to_vec();
+    for (path, kind) in paths.clone() {
+        if !matches!(kind, Kind::SubmoduleNotInitialized | Kind::SubmoduleMissingHistory)
+            && let Some([_, _, Some(theirs)]) = plan.conflicts.get(path)
+        {
+            text.extend_from_slice(b"hint:  - go to submodule (");
+            text.extend_from_slice(path);
+            text.extend_from_slice(b"), and either merge commit ");
+            text.extend(theirs.id.hex().as_bytes().iter().take(7));
+            text.extend_from_slice(b"\nhint:    or update to an existing commit which has merged those changes\n");
+        }
+    }
+    text.extend_from_slice(b"hint:  - come back to superproject and run:\nhint:\nhint:       git add");
+    for (path, _) in paths {
         text.push(b' ');
         text.extend_from_slice(path);
     }
@@ -48,6 +69,11 @@ pub(crate) fn display<H: HashKind>(
             Kind::FileDirectory => "CONFLICT (file/directory)",
             Kind::DistinctModes => "CONFLICT (distinct modes)",
             Kind::SubmoduleNotInitialized => "CONFLICT (submodule not initialized)",
+            Kind::SubmoduleFastForward => "Fast forwarding submodule",
+            Kind::SubmoduleMissingHistory => "CONFLICT (submodule history not available)",
+            Kind::SubmoduleNoBase => "CONFLICT (submodule lacks merge base)",
+            Kind::SubmoduleRewind => "CONFLICT (submodule may have rewinds)",
+            Kind::SubmoduleConflict => "CONFLICT (submodule)",
             _ => return Err(Error::unsupported("merge message kind")),
         };
         if nul {
@@ -63,6 +89,11 @@ pub(crate) fn display<H: HashKind>(
             (Kind::AutoMerging, _) => &[b"Auto-merging ", path],
             (Kind::Binary, _) => &[b"warning: Cannot merge binary files: ", path, b" (", ours, b" vs. ", theirs, b")"],
             (Kind::SubmoduleNotInitialized, _) => &[b"Failed to merge submodule ", path, b" (not checked out)"],
+            (Kind::SubmoduleFastForward, _) => &[b"Note: Fast-forwarding submodule ", path],
+            (Kind::SubmoduleMissingHistory, _) => &[b"Failed to merge submodule ", path, b" (commits not present)"],
+            (Kind::SubmoduleNoBase, _) => &[b"Failed to merge submodule ", path, b" (no merge base)"],
+            (Kind::SubmoduleRewind, _) => &[b"Failed to merge submodule ", path, b" (commits don't follow merge-base)"],
+            (Kind::SubmoduleConflict, _) => &[b"Failed to merge submodule ", path],
             (Kind::Contents, _) => &[
                 b"CONFLICT (",
                 if stages.is_some_and(|s| s.iter().flatten().any(|item| item.mode == 0o160000)) {
@@ -132,6 +163,11 @@ pub(crate) fn display<H: HashKind>(
         };
         for part in pieces {
             out.extend_from_slice(part);
+        }
+        if msg.kind == Kind::SubmoduleFastForward {
+            let target = plan.gitlink_forwards.get(path).ok_or_else(|| Error::invalid("missing gitlink target"))?;
+            out.extend_from_slice(b" to ");
+            out.extend_from_slice(target.hex().as_bytes());
         }
         out.push(b'\n');
         if nul {

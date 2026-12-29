@@ -143,7 +143,16 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         if !base.unchanged(&ctx.repo.layout.index_file) {
             return Err(Error::invalid("index changed during clean"));
         }
-        dir.remove(&root)?;
+        let mut one = vec![dir];
+        if dirs::protect_cwd(&mut one)? {
+            if !opts.quiet {
+                ctx.out.write_all(b"Refusing to remove current working directory\n").map_err(output_error)?;
+            }
+            return Ok(ExitStatus::Success);
+        }
+        for dir in one {
+            dir.remove(&root)?;
+        }
         if !opts.quiet {
             let mut line = b"Removing ".to_vec();
             fori_diff::quote_path(&mut line, &[name.as_slice(), b"/"].concat(), quote);
@@ -211,7 +220,8 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         }
         plan.push((name, file));
     }
-    let dirs = dirs::plan(ctx, opts, &base, &plan, &rules)?;
+    let mut dirs = dirs::plan(ctx, opts, &base, &plan, &rules)?;
+    let protected = dirs::protect_cwd(&mut dirs)?;
     let mut reports: Vec<_> =
         plan.iter().map(|(path, _)| (*path, false)).chain(dirs.iter().map(|d| (d.name.as_slice(), true))).collect();
     reports.sort_unstable();
@@ -227,6 +237,15 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         }
     }
     if !opts.quiet {
+        if protected {
+            ctx.out
+                .write_all(if opts.dry {
+                    b"Would refuse to remove current working directory\n"
+                } else {
+                    b"Refusing to remove current working directory\n"
+                })
+                .map_err(output_error)?;
+        }
         let mut line = Vec::new();
         let mut reported = None;
         for (name, directory) in reports {

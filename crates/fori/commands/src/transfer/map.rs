@@ -60,6 +60,10 @@ impl<H: HashKind> Listing<H> {
     }
 
     pub(crate) fn read(peer: Peer) -> Result<(Self, Download<H>)> {
+        Self::read_with_haves(peer, None)
+    }
+
+    pub(crate) fn read_with_haves(peer: Peer, mut extra: Option<&mut Vec<Id<H>>>) -> Result<(Self, Download<H>)> {
         let mut list = Self::default();
         let session = peer
             .list::<H>(|item| {
@@ -73,6 +77,15 @@ impl<H: HashKind> Listing<H> {
                     {
                         tip.peeled = Some(id);
                     }
+                    return Ok(());
+                }
+                // receive-pack advertises alternates as repeated .have
+                // pseudo-refs. They can be thin bases, never push targets.
+                if item.name == b".have"
+                    && !id.is_null()
+                    && let Some(bases) = extra.as_deref_mut()
+                {
+                    bases.push(id);
                     return Ok(());
                 }
                 if id.is_null() || RefName::new(item.name).is_err() {
@@ -307,7 +320,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 }
                 let merge = !explicit.is_empty()
                     || merges.iter().any(|target| target.name == tip.name)
-                    || (i == 0 && !spec.wildcard() && remote.merge.is_empty());
+                    || (i == 0 && !spec.wildcard() && !remote.has_merge);
                 if !excluded(specs, tip.name) {
                     plan.add(spec, tip.name, tip.id, if merge { Entry::Merge } else { Entry::Other })?;
                 }

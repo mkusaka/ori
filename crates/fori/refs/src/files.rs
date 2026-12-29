@@ -95,7 +95,14 @@ fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
     {
         match reader.read(rest) {
             Ok(0) => break,
-            Ok(n) => used = used.saturating_add(n),
+            Ok(n) => {
+                used = used.saturating_add(n);
+                // A direct ID is fully delimited once its first separator
+                // arrives. Symbolic targets still require the entire file.
+                if used > H::LEN * 2 && !buf.starts_with(b"ref:") {
+                    break;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(err(e)),
         }
@@ -355,7 +362,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         if name.split_scope().0 != Scope::Shared {
             return Ok(None);
         }
-        Ok(PackedRefs::parse_in(&self.packed()?, Some(&self.common))?.get(name).map(|r| Target::Direct(r.id, r.peel)))
+        Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))
     }
 }
 

@@ -10,11 +10,13 @@ use fori_repo::{Attribute, Config};
 use std::cell::RefCell;
 
 pub(super) mod checkout;
+mod children;
 mod commit;
 mod describe;
 pub(crate) mod restore;
 mod squash;
 pub(crate) mod stat;
+mod verify;
 pub(crate) use checkout::Overlay;
 mod forward;
 mod options;
@@ -71,12 +73,13 @@ pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
     Ok(Options { style, renames, max_depth, ..Options::default() })
 }
 
-struct Source<'a, H: HashKind, F> {
+struct Source<'a, 'out, H: HashKind, F> {
     objects: &'a ObjectStore<H>,
     pending: Option<&'a merge::Plan<H>>,
+    children: Option<children::Children<'a, 'out, H>>,
     attrs: RefCell<F>,
 }
-impl<H: HashKind, F> ReadTrees<H> for Source<'_, H, F> {
+impl<H: HashKind, F> ReadTrees<H> for Source<'_, '_, H, F> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if let Some(data) = self.pending.and_then(|p| p.trees.get(&id)) {
             out.clear();
@@ -86,7 +89,7 @@ impl<H: HashKind, F> ReadTrees<H> for Source<'_, H, F> {
         stage::Store(self.objects).read_tree(id, out)
     }
 }
-impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects<H> for Source<'_, H, F> {
+impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects<H> for Source<'_, '_, H, F> {
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if let Some(data) = self.pending.and_then(|p| p.blobs.get(&id)) {
             out.clear();
@@ -94,6 +97,12 @@ impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects
             return Ok(());
         }
         read_blob(self.objects, id, out)
+    }
+    fn submodule(&self, path: &[u8]) -> Result<Option<&dyn merge::Submodule<H>>> {
+        match &self.children {
+            Some(children) => children.get(path),
+            None => Ok(None),
+        }
     }
     fn attributes(&self, path: &[u8], _: bool) -> Result<Attributes<'_>> {
         self.attrs.borrow_mut()(path)
@@ -198,6 +207,7 @@ pub(super) fn integrate<H: HashKind>(
     let source = Source {
         objects,
         pending: None,
+        children: Some(children::Children::new(ctx)),
         attrs: RefCell::new(|path: &[u8]| {
             let attrs = match (&mut cleaner, &mut bare) {
                 // The merged path can live only in a tree, including a
@@ -275,6 +285,7 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
         let source = Source {
             objects,
             pending: Some(pending),
+            children: None,
             attrs: RefCell::new(|path: &[u8]| {
                 // Bare replay has no worktree cursor or disk tree. Honor
                 // the repository attribute stack just as integrate does.

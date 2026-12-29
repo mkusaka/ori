@@ -43,7 +43,17 @@ impl Delayed {
 
     /// Poll each process once per round in command order. Even after the
     /// last path is retrieved Git waits for an explicit empty response.
-    pub fn finish(mut self, mut retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>) -> Result<()> {
+    pub fn finish(self, retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>) -> Result<()> {
+        if self.finish_counted(retry)? != 0 {
+            return Err(Error::invalid("filter did not return all delayed blobs"));
+        }
+        Ok(())
+    }
+
+    /// Return the number of omitted paths after draining all processes. The
+    /// checkout summary excludes these paths and must not publish their stats.
+    pub fn finish_counted(mut self, mut retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>) -> Result<usize> {
+        let mut missing = 0usize;
         while !self.pending.is_empty() {
             let mut next = BTreeMap::new();
             for (cmd, mut paths) in self.pending {
@@ -59,7 +69,7 @@ impl Delayed {
                         for name in paths.keys() {
                             eprintln!("error: '{}' was not filtered properly", String::from_utf8_lossy(name));
                         }
-                        return Err(Error::invalid("filter did not return all delayed blobs"));
+                        missing = missing.saturating_add(paths.len());
                     }
                     continue;
                 }
@@ -78,6 +88,6 @@ impl Delayed {
             }
             self.pending = next;
         }
-        Ok(())
+        Ok(missing)
     }
 }

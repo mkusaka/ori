@@ -24,12 +24,38 @@ struct Entry {
     next: usize,
     value: Option<Range<usize>>,
 }
+type KeyFilter<'a> = &'a dyn Fn(&[u8]) -> bool;
+
+/// A read-only query still needs repository layout, trust and include
+/// dependencies. Validate every line even when its value is not retained.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Selection<'a>(pub Option<KeyFilter<'a>>);
+impl Selection<'_> {
+    fn wants(self, key: &[u8]) -> bool {
+        let Some(keep) = self.0 else { return true };
+        matches!(
+            key,
+            b"core.repositoryformatversion"
+                | b"core.bare"
+                | b"core.worktree"
+                | b"core.precomposeunicode"
+                | b"include.path"
+        ) || key.starts_with(b"extensions.")
+            || key.starts_with(b"safe.")
+            || key.starts_with(b"includeif.")
+            || (key.starts_with(b"remote.") && key.ends_with(b".url"))
+            || keep(key)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Config {
     sources: Vec<Source>,
     data: Vec<u8>,
     entries: Vec<Entry>,
     last: HashMap<u64, usize>,
+    pub(crate) includes: bool,
+    pub(crate) extensions: bool,
 }
 impl Config {
     pub(crate) fn append(&mut self, other: Self) {
@@ -52,9 +78,14 @@ impl Config {
         id
     }
     pub fn parse(&mut self, source: Source, bytes: &[u8]) -> Result<()> {
+        self.parse_selected(source, bytes, Selection::default())
+    }
+    pub(crate) fn parse_selected(&mut self, source: Source, bytes: &[u8], select: Selection<'_>) -> Result<()> {
         let id = self.source(source);
         super::parse::located(bytes, |line, k, v| {
-            self.push_at(id, line, k, v);
+            if select.wants(k) {
+                self.push_at(id, line, k, v);
+            }
             Ok(())
         })
         .map_err(|error| match &self.sources[id].file {
@@ -64,8 +95,7 @@ impl Config {
     }
     /// Physical line of the last value for a normalized key. Overrides have no file line.
     pub fn line(&self, key: &[u8]) -> Option<usize> {
-        let hash = self.last.hasher().hash_one(key);
-        let index = self.find(*self.last.get(&hash)?, key)?;
+        let index = self.last_index(key)?;
         self.entry_line(index)
     }
     pub fn entry_line(&self, index: usize) -> Option<usize> {
@@ -82,9 +112,26 @@ impl Config {
     }
     pub(crate) fn push_at(&mut self, source: usize, line: usize, key: &[u8], value: Option<&[u8]>) {
         let i = self.entries.len();
-        let hash = self.last.hasher().hash_one(key);
-        let head = self.last.insert(hash, i).unwrap_or(usize::MAX);
-        let (key, collision, next) = if let Some(j) = self.find(head, key) {
+        self.includes |= key == b"include.path" || key.starts_with(b"includeif.");
+        self.extensions |= key.starts_with(b"extensions.");
+        // The usual single core section fits in a few cache lines. Avoid
+        // building a hash table for it; promote once, keeping value rings.
+        const SMALL: usize = 8;
+        if i == SMALL {
+            self.last.reserve(SMALL * 2);
+            for (pos, entry) in self.entries.iter_mut().enumerate() {
+                let hash = self.last.hasher().hash_one(&self.data[entry.key.clone()]);
+                entry.collision = self.last.insert(hash, pos).unwrap_or(usize::MAX);
+            }
+        }
+        let (head, previous) = if i < SMALL {
+            (usize::MAX, self.last_index(key))
+        } else {
+            let hash = self.last.hasher().hash_one(key);
+            let head = self.last.insert(hash, i).unwrap_or(usize::MAX);
+            (head, self.find(head, key))
+        };
+        let (key, collision, next) = if let Some(j) = previous {
             let old = &mut self.entries[j];
             let next = std::mem::replace(&mut old.next, i);
             (old.key.clone(), if j == head { old.collision } else { head }, next)
@@ -109,10 +156,15 @@ impl Config {
         }
         None
     }
+    fn last_index(&self, key: &[u8]) -> Option<usize> {
+        if self.last.is_empty() {
+            return self.entries.iter().rposition(|e| &self.data[e.key.clone()] == key);
+        }
+        let hash = self.last.hasher().hash_one(key);
+        self.find(*self.last.get(&hash)?, key)
+    }
     fn lookup(&self, key: &str) -> Option<usize> {
-        let key = canonical(key.as_bytes());
-        let hash = self.last.hasher().hash_one(key.as_ref());
-        self.find(*self.last.get(&hash)?, &key)
+        self.last_index(&canonical(key.as_bytes()))
     }
     pub fn all<'a>(&'a self, key: &str) -> impl Iterator<Item = Option<&'a [u8]>> + use<'a> {
         let last = self.lookup(key);
@@ -162,6 +214,36 @@ fn physical_lines_survive_merge_and_syntax_errors() -> Result<()> {
 }
 
 #[test]
+fn selective_parse_validates_skipped_values_and_retains_dependencies() -> Result<()> {
+    let source = || Source { scope: Scope::Local, file: None };
+    let mut c = Config::default();
+    let selection = Selection(Some(&|k| k == b"x.keep"));
+    c.parse_selected(source(), b"[x]\ndrop=1\nkeep=a\nkeep=b\n[remote \"r\"]url=x\n[include]path=file\n[safe]directory=*\n[extensions]objectformat=sha256\n", selection)?;
+    assert_eq!(c.entries().count(), 6);
+    assert_eq!(c.line(b"x.keep"), Some(4));
+    assert_eq!(c.get("x.drop"), None);
+    assert!(c.parse_selected(source(), b"[x]\ndrop=\\q\n", selection).is_err());
+    Ok(())
+}
+
+#[test]
+fn small_config_promotes_without_losing_order_or_lines() -> Result<()> {
+    let mut c = Config::default();
+    let source = || Source { scope: Scope::Local, file: None };
+    c.parse(source(), b"[A \"Sub\"]\nx=one\nx\nx=two\n")?;
+    assert!(c.last.is_empty());
+    for _ in 0..2 {
+        assert_eq!(c.get("A.Sub.X"), Some(b"two".as_slice()));
+        assert_eq!(c.get("a.sub.x"), None);
+        assert_eq!(c.line(b"a.Sub.x"), Some(4));
+        assert_eq!(c.all("a.Sub.x").collect::<Vec<_>>(), [Some(b"one".as_slice()), None, Some(b"two")]);
+        c.parse(source(), b"[b]\na\nb\nc\nd\ne\nf\n")?;
+    }
+    assert!(!c.last.is_empty());
+    Ok(())
+}
+
+#[test]
 fn unqueried_entries_share_key_and_value_storage() {
     let mut config = Config::default();
     let input = b"[demo]\nunused=unchanged\n".repeat(4096);
@@ -177,6 +259,9 @@ fn unqueried_entries_share_key_and_value_storage() {
 }
 
 fn canonical(key: &[u8]) -> Cow<'_, [u8]> {
+    if !key.iter().any(u8::is_ascii_uppercase) {
+        return Cow::Borrowed(key);
+    }
     let first = memchr::memchr(b'.', key).unwrap_or(key.len());
     let last = memchr::memrchr(b'.', key).unwrap_or(first);
     let mut normalized = Cow::Borrowed(key);

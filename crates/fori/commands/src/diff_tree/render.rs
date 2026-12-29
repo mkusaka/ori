@@ -46,12 +46,12 @@ impl<H: HashKind> File<'_, H> {
         if opts.names == Names::Raw {
             let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
-            oid(out, if p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
+            oid(out, if opts.filesystem || p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
             if opts.ellipsis && left < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
             out.push(b' ');
-            oid(out, if p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
+            oid(out, if opts.filesystem || p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
             if opts.ellipsis && right < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
@@ -127,6 +127,10 @@ impl Render {
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
         let stat = if unchanged_blob && fori_diff::text::is_binary(file.old) {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
+        } else if opts.patch
+            && let Some(words) = &opts.words
+        {
+            words.unified(&mut self.text, &file, opts.unified, &mut self.hunks)?
         } else if opts.patch {
             self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
         } else if opts.bodies() {
@@ -175,7 +179,13 @@ impl Render {
                     if let Some(words) = &opts.words {
                         words.render(&mut self.words, &opts.colour, file.path, &self.scratch, &mut self.patch)?;
                     } else {
-                        super::colour::patch(&opts.colour, &self.scratch, &mut self.patch);
+                        let style = opts
+                            .whitespace
+                            .as_ref()
+                            .map(|rules| rules.style(file.path))
+                            .transpose()?
+                            .unwrap_or_default();
+                        super::colour::file(&opts.colour, &self.scratch, &mut self.patch, style, &file);
                     }
                 }
             }
@@ -210,6 +220,7 @@ impl Render {
         let p = file.pair;
         let out = &mut self.patch;
         let (a, b) = opts.prefixes.unwrap_or((b"a/", b"b/"));
+        let (a, b) = (opts.source.as_deref().unwrap_or(a), opts.destination.as_deref().unwrap_or(b));
         let (a, b) = if opts.reverse { (b, a) } else { (a, b) };
         label(&mut self.a, &mut self.scratch, a, &opts.submodule_prefix, file.from.unwrap_or(file.path), file.high);
         label(&mut self.b, &mut self.scratch, b, &opts.submodule_prefix, file.path, file.high);

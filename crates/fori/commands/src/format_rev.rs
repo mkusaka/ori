@@ -1,6 +1,6 @@
 //! Format one revision per record, or interpolate full lowercase commit IDs
 //! in text. Text mode deliberately leaves annotated tags untouched.
-use crate::{Context, ExitStatus, output_error, pretty, ranges, revision};
+use crate::{Context, ExitStatus, log::notes, output_error, pretty, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_history::{Commit, Overrides, Peel, peel};
 use fori_odb::ObjectStore;
@@ -14,6 +14,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|a| a.as_bytes());
     let (mut input, mut output) = (b'\n', b'\n');
     let (mut style, mut mode) = (None, None);
+    let mut selection = notes::Selection::default();
     while let Some(arg) = args.next() {
         match arg {
             b"-z" | b"--null" => {
@@ -24,6 +25,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-null-input" => input = b'\n',
             b"--null-output" => output = 0,
             b"--no-null-output" => output = b'\n',
+            b"--no-notes" => selection = notes::Selection::default(),
+            b"--notes" => {
+                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
+                selection.add(name);
+            }
+            a if a.starts_with(b"--notes=") => selection.add(a.strip_prefix(b"--notes=").unwrap_or_default()),
             b"--format" => style = args.next(),
             b"--stdin-mode" => mode = args.next(),
             a if a.starts_with(b"--format=") => style = a.strip_prefix(b"--format="),
@@ -39,9 +46,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         _ => return Err(Error::invalid("invalid stdin mode")),
     };
     let fmt = checked_format(style)?;
+    selection.enabled = Some(fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
     match ctx.repo.layout.format {
-        Format::Sha1 => stream::<Sha1>(ctx, fmt, text, input, output),
-        Format::Sha256 => stream::<Sha256>(ctx, fmt, text, input, output),
+        Format::Sha1 => stream::<Sha1>(ctx, fmt, selection, text, input, output),
+        Format::Sha256 => stream::<Sha256>(ctx, fmt, selection, text, input, output),
     }
 }
 
@@ -63,7 +71,7 @@ fn checked_format(style: &[u8]) -> Result<pretty::Format> {
                 rest = match token {
                     [
                         b'%',
-                        b'%' | b'H' | b'h' | b'T' | b't' | b'P' | b'p' | b's' | b'f' | b'b' | b'B' | b'n',
+                        b'%' | b'H' | b'h' | b'T' | b't' | b'P' | b'p' | b's' | b'f' | b'b' | b'B' | b'n' | b'N',
                         tail @ ..,
                     ] => tail,
                     [b'%', b'a' | b'c', b'n' | b'e' | b't' | b'i' | b'I' | b's', tail @ ..] => tail,
@@ -84,6 +92,8 @@ struct Renderer<H: HashKind> {
     minimum: usize,
     raw: Vec<u8>,
     scratch: Vec<u8>,
+    sources: Vec<notes::Source<H>>,
+    note: Vec<u8>,
 }
 
 impl<H: HashKind> Renderer<H> {
@@ -91,6 +101,10 @@ impl<H: HashKind> Renderer<H> {
         let actual = self.replacements.resolve(id)?;
         self.store.read(&actual, &mut self.raw)?;
         let commit = Commit::<H>::parse(&self.raw)?;
+        self.note.clear();
+        for source in &mut self.sources {
+            source.append(&self.store, id, true, &mut self.scratch, &mut self.note)?;
+        }
         self.scratch.clear();
         let entry = pretty::Entry {
             id,
@@ -101,7 +115,7 @@ impl<H: HashKind> Renderer<H> {
             minimum: self.minimum,
             width: None,
             refs: &[],
-            notes: &[],
+            notes: &self.note,
         };
         entry.render(&self.fmt, &mut self.scratch)?;
         out.extend_from_slice(self.scratch.split(|&b| b == 0).next().unwrap_or_default());
@@ -157,6 +171,7 @@ fn lower_hex(b: u8) -> bool {
 fn stream<H: HashKind>(
     ctx: &mut Context<'_>,
     fmt: pretty::Format,
+    selection: notes::Selection,
     text: bool,
     input: u8,
     output: u8,
@@ -164,7 +179,9 @@ fn stream<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let replacements = ranges::replacements(ctx)?;
-    let mut renderer = Renderer { store, replacements, fmt, minimum, raw: Vec::new(), scratch: Vec::new() };
+    let sources = selection.resolve(ctx, &store)?;
+    let mut renderer =
+        Renderer { store, replacements, fmt, minimum, raw: Vec::new(), scratch: Vec::new(), sources, note: Vec::new() };
     let mut line = Vec::new();
     let mut out = Vec::new();
     let mut stdin = io::stdin().lock();
@@ -184,6 +201,9 @@ fn stream<H: HashKind>(
         }
         out.push(output);
         ctx.out.write_all(&out).and_then(|_| ctx.out.flush()).map_err(output_error)?;
+    }
+    for source in renderer.sources {
+        source.publish(&renderer.store)?;
     }
     Ok(ExitStatus::Success)
 }

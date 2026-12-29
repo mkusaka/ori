@@ -355,7 +355,9 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
-        let mut wanted: HashSet<_> = ids.iter().copied().collect();
+        // Keep a pointer per selection bucket, not a second copy of
+        // every name. The caller holds the input slice until we finish.
+        let mut wanted: HashSet<_> = ids.iter().collect();
         let count = wanted.len();
         let catalog = self.indexes(false)?;
         let mut sources = Vec::new();

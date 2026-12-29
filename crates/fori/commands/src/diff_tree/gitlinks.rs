@@ -5,6 +5,46 @@ use fori_repo::{Config, Repository, Scope, Source};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
+pub(super) struct ChildRefresh<H: HashKind> {
+    repo: Repository,
+    cwd: std::path::PathBuf,
+    base: crate::stage::Snapshot<H>,
+    updates: crate::working::Updates<H>,
+}
+
+impl<H: HashKind> ChildRefresh<H> {
+    pub(super) fn publish(self, overrides: &[OsString]) -> Result<()> {
+        let mut sink = std::io::sink();
+        let mut ctx = child_context(self.repo, self.cwd, overrides, &mut sink);
+        ctx.optional_locks = true;
+        ctx.repo.optional_locks = true;
+        if let Some(lock) = crate::working::LockedIndex::optional(&ctx, self.base) {
+            lock.check(&ctx, self.updates)?.refresh(&ctx)?;
+        }
+        Ok(())
+    }
+}
+
+fn child_context<'a>(
+    mut repo: Repository,
+    cwd: std::path::PathBuf,
+    overrides: &[OsString],
+    sink: &'a mut std::io::Sink,
+) -> crate::Context<'a> {
+    repo.optional_locks = false;
+    crate::Context {
+        repo,
+        cwd,
+        overrides: overrides.to_vec(),
+        optional_locks: false,
+        git_dir: None,
+        out: sink,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    }
+}
+
 pub(super) struct Links<'a> {
     repo: &'a Repository,
     overrides: &'a [OsString],
@@ -71,28 +111,25 @@ impl<'a> Links<'a> {
         if cwd.components().count() > 128 {
             return Err(Error::unsupported("submodule depth"));
         }
-        let mut repo = Repository::discover_child(&cwd, self.overrides)?;
+        let repo = Repository::discover_child(&cwd, self.overrides)?;
         if repo.layout.format != self.repo.layout.format || repo.layout.worktree.as_ref() != Some(&cwd) {
             return Err(Error::unsupported("submodule layout"));
         }
-        repo.optional_locks = false;
-        Ok(Some(crate::Context {
-            repo,
-            cwd,
-            overrides: self.overrides.to_vec(),
-            optional_locks: false,
-            git_dir: None,
-            out: sink,
-            storage: Default::default(),
-            author_env: None,
-            paging: false,
-        }))
+        Ok(Some(child_context(repo, cwd, self.overrides, sink)))
     }
 
-    pub(super) fn inspect<H: HashKind>(&self, path: &[u8], ignore: Ignore) -> Result<Option<(Id<H>, [u8; 2])>> {
+    pub(super) fn inspect<H: HashKind>(
+        &self,
+        path: &[u8],
+        ignore: Ignore,
+        pending: &mut Vec<ChildRefresh<H>>,
+    ) -> Result<Option<(Id<H>, [u8; 2])>> {
         use fori_work::Untracked;
         let mut sink = std::io::sink();
         let Some(ctx) = self.child(path, &mut sink)? else { return Ok(None) };
+        if self.repo.optional_locks && ignore != Ignore::Dirty {
+            crate::submodule::children::check_refresh(self.repo, &ctx.repo, path)?;
+        }
         let Some(head) = crate::revision::head::<H>(&ctx.repo.layout)?.id else { return Ok(None) };
         if ignore == Ignore::Dirty {
             return Ok(Some((head, *b"..")));
@@ -111,8 +148,13 @@ impl<'a> Links<'a> {
         } else {
             fori_work::scan(&ctx.repo, &base.index, listing)?
         };
-        crate::status::refresh(&ctx, &base, &store, &scan, listing, |_, _, _, _| modified = b'M')?;
+        let updates = crate::status::refresh(&ctx, &base, &store, &scan, listing, |_, _, _, _| modified = b'M')?;
         let untracked = if scan.untracked.iter().next().is_some() { b'U' } else { b'.' };
+        // The child status invoked by diff also refreshes its index, including
+        // marking stat-identical dirty files racy. Do not lock during inspection.
+        if self.repo.optional_locks && !updates.is_empty() && crate::working::check_write_config(&ctx).is_ok() {
+            pending.push(ChildRefresh { repo: ctx.repo, cwd: ctx.cwd, base, updates });
+        }
         Ok(Some((head, [modified, untracked])))
     }
 
@@ -125,7 +167,23 @@ impl<'a> Links<'a> {
     ) -> Result<()> {
         let inline = opts.submodule == super::options::Submodule::Diff;
         let mut sink = std::io::sink();
-        let child = self.child(path, &mut sink)?;
+        let mut retained_out = std::io::sink();
+        let child = match self.child(path, &mut sink)? {
+            Some(child) => Some(child),
+            None => {
+                crate::submodule::children::retained::<H>(self.repo, path, self.overrides)?.map(|repo| crate::Context {
+                    cwd: repo.layout.git_dir.clone(),
+                    repo,
+                    overrides: self.overrides.to_vec(),
+                    optional_locks: false,
+                    git_dir: None,
+                    out: &mut retained_out,
+                    storage: Default::default(),
+                    author_env: None,
+                    paging: false,
+                })
+            }
+        };
         let available = self.header(path, pair, inline, child.as_ref(), out)?;
         if !inline || !available || pair.old.id == pair.new.id && !pair.dirty.contains(&b'M') {
             return Ok(());

@@ -81,6 +81,26 @@ impl Options<'_> {
 
 mod promises;
 
+// Version zero ignores unknown extensions. Enabling version one would
+// make that same repository unreadable on the very next invocation.
+pub(crate) fn check_upgrade(config: &fori_repo::Config) -> Result<()> {
+    if config.integer("core.repositoryformatversion", 0)? == 0 {
+        for (src, key, _) in config.entries() {
+            if src.scope == fori_repo::Scope::Local
+                && let Some(name) = key.strip_prefix(b"extensions.")
+                && !matches!(name, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig")
+            {
+                eprintln!(
+                    "error: cannot upgrade repository format: unknown extension {}",
+                    String::from_utf8_lossy(name)
+                );
+                return Err(Error::invalid("unable to upgrade repository format to support partial clone"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
     if value == b"blob:none" {
         return Ok(BlobFilter::Omit);

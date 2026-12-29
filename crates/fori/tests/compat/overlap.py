@@ -31,6 +31,8 @@ TRACE = r'''
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +53,22 @@ TRACE = r'''
 #endif
 static void gate(const char *kind, const char *path) {
     int saved = errno;
+    const char *fd = getenv("OV_TRACE_FD");
     const char *op = getenv("OV_OP"), *tail = getenv("OV_PATH");
+    if (fd) {
+        // faults.py counts each kind independently in a fresh process. Record
+        // the selected occurrence before signalling at this exact boundary.
+        static _Atomic unsigned int count;
+        if (!op || !*op || (!strcmp(op,kind) &&
+                atomic_fetch_add(&count,1)+1 == strtoul(getenv("OV_NTH"),NULL,10))) {
+            char line[64];
+            int n = snprintf(line,sizeof line,"%s\n",kind);
+            if (n <= 0 || n >= sizeof line || write(atoi(fd),line,n) != n) _exit(125);
+            if (op && *op) kill(getpid(),SIGKILL);
+        }
+        errno = saved;
+        return;
+    }
     if (op && tail && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&
         strlen(path) >= strlen(tail) &&
         (tail[0] != '.' || strstr(path,"pack/pack-")) &&
@@ -83,7 +100,7 @@ FOPEN(fopen)
     if (flags & O_CREAT) { \
         va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
         gate("create",p); r = REAL(f)(p,flags,mode); if (r >= 0) gate("after-create",p); \
-    } else r = REAL(f)(p,flags); \
+    } else { if (getenv("OV_TRACE_FD")) gate("open",p); r = REAL(f)(p,flags); } \
     if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)
 OPEN(open)
 #ifndef __APPLE__

@@ -40,8 +40,11 @@ impl<H: HashKind> Snapshot<H> {
         if !file.metadata().is_ok_and(|m| same(before, &m)) {
             return false;
         }
-        let mut buf = [0; 16384];
-        for chunk in self.index.original_bytes().chunks(buf.len()) {
+        // Revalidate every byte under the lock, but do not issue hundreds
+        // of small reads for a large index. Keep the scratch off the stack.
+        let original = self.index.original_bytes();
+        let mut buf = vec![0; original.len().clamp(1, 256 * 1024)];
+        for chunk in original.chunks(buf.len()) {
             let Some(out) = buf.get_mut(..chunk.len()) else {
                 return false;
             };
@@ -75,9 +78,13 @@ impl<H: HashKind> Snapshot<H> {
             if !before.is_file() {
                 return Err(Error::invalid("index is not a regular file"));
             }
+            // We already have the size and recheck it below. A bounded read
+            // avoids another fstat and EOF probe as well as following growth.
+            let len = usize::try_from(before.len()).map_err(|_| Error::invalid("index too large"))?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(err)?;
-            if !same(&before, &file.metadata().map_err(err)?) {
+            bytes.try_reserve_exact(len).map_err(|_| Error::invalid("index too large"))?;
+            (&mut file).take(before.len()).read_to_end(&mut bytes).map_err(err)?;
+            if bytes.len() != len || !same(&before, &file.metadata().map_err(err)?) {
                 continue;
             }
             let index = open(bytes, &before)?;

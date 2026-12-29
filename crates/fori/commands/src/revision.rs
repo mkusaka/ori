@@ -27,6 +27,18 @@ pub(super) fn head<H: HashKind>(layout: &Layout) -> Result<Resolved<H>> {
     refs(layout)?.resolve(RefName::new(b"HEAD")?)
 }
 
+/// Read-only commands can reuse discovery's complete HEAD. Writers must
+/// continue to resolve from the live store and validate under lock.
+pub(super) fn initial_head<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<Resolved<H>> {
+    let head = RefName::new(b"HEAD")?;
+    if let Some(raw) = ctx.repo.discovered_head()
+        && let Ok(first) = fori_refs::parse_loose(raw)
+    {
+        return Resolved::follow(head, Some(first), |name| store.read(name));
+    }
+    store.resolve_for_display(head)
+}
+
 pub(super) struct Revision<H: HashKind> {
     pub id: Id<H>,
     pub name: Option<Vec<u8>>,

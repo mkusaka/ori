@@ -189,6 +189,14 @@ def check_cruft(repo, tool):
 
 def check_retention(repo, tool):
     seed(repo)
+    # A staging process has prepared its destination but has not linked
+    # the object yet. The fanout must still be the same directory later.
+    root = repo.root / '.git/objects'
+    dest = next(root / f'{n:02x}' for n in range(256) if not (root / f'{n:02x}').exists())
+    dest.mkdir()
+    prior = dest.stat()
+    candidate(repo, tool, 'prune-packed')
+    assert dest.stat().st_ino == prior.st_ino
     # An unpublished commit can be very recent even when a sibling in
     # the same cruft pack is old. Only explicit -ad discards both.
     tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
@@ -360,6 +368,63 @@ def blocked_gc(repo, tool, git, go):
         os.close(read)
 
 
+def check_borrowed_layers(repo, tool):
+    seed(repo)
+    write = ['commit-graph', 'write', '--reachable']
+    for value in (b'second', b'third'):
+        repo.write('a', value)
+        repo.setup('commit', '-qam', value.decode())
+        repo.setup(*write, '--split=no-merge')
+    directory = repo.root / '.git/objects/info/commit-graphs'
+    chain = 'commit-graph-chain'
+    base = (directory / chain).read_bytes()
+    assert len(base.splitlines()) == 2
+    original = {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in directory.iterdir()}
+    repo.setup('clone', '--shared', '.', '../fork')
+    fork = repo.base / 'fork'
+    prefix = ['-C', '../fork']
+    local = fork / '.git/objects/info/commit-graphs'
+    for i in range(2):
+        repo.setup(*prefix, 'commit', '--allow-empty', '-qm', f'child {i}')
+        candidate(repo, tool, *prefix, *write, '--split')
+        lines = (local / chain).read_bytes()
+        assert lines.startswith(base) and len(lines.splitlines()) == 3, lines
+        assert len(list(local.glob('graph-*.graph'))) == 1
+        assert original == {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in directory.iterdir()}
+        repo.setup(*prefix, 'commit-graph', 'verify')
+        candidate(repo, tool, *prefix, 'commit-graph', 'verify')
+        expected = repo.setup(*prefix, '-c', 'core.commitGraph=false', 'rev-list', 'HEAD')
+        assert repo.setup(*prefix, '-c', 'core.commitGraph=true', 'rev-list', 'HEAD') == expected
+        repo.setup(*prefix, 'fsck', '--full')
+
+
+def check_sparse_roots(repo, tool):
+    repo.write('a/file', b'one\n')
+    repo.write('b/file', b'other\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    repo.setup('sparse-checkout', 'set', '--sparse-index', 'a')
+    repo.write('a/file', b'two\n')
+    repo.setup('add', 'a')
+    index = repo.root / '.git/index'
+    saved = index.read_bytes()
+    assert b'sdir' in saved
+    before = objects(repo)
+    candidate(repo, tool, 'fsck')
+    assert objects(repo) == before and index.read_bytes() == saved
+    # Keep a staged tree in the store but invalidate the TREE extension.
+    tree = repo.setup('write-tree').strip().decode()
+    index.write_bytes(saved)
+    expected = objects(repo)
+    assert tree.encode() in expected - before
+    for args in [('fsck',), ('prune', '--expire=now'), ('repack', '-adf')]:
+        code, out, err = repo.call(tool, args)
+        assert code == 0 and not out, (args, code, out, err)
+        assert index.read_bytes() == saved and objects(repo) == expected
+    repo.setup('cat-file', '-e', tree)
+    assert not repo.setup('fsck', '--full')
+
+
 def check_gc_trace(repo, tool):
     seed(repo)
     path = repo.root / 'trace.out'
@@ -392,6 +457,14 @@ def check_filter_preflight(repo, tool):
     code, out, err = repo.call(tool, args)
     assert code and not out and b'not supported by fori yet: filtered gc repack' in err, (code, out, err)
     assert repo.state(raw=True) == before
+    # A promisor configured only via remote.* (without the extension) is
+    # sufficient. Never run destructive maintenance on an incomplete walk.
+    for setting in ('remote.origin.promisor=true', 'remote.cache.partialclonefilter=blob:none'):
+        for command in (['prune', '--expire', '2.weeks.ago', '--exclude-promisor-objects'],
+                        ['prune', '--expire=now'], ['repack', '-ad'], ['gc', '--no-detach']):
+            code, out, err = repo.call(tool, ['-c', setting, *command])
+            assert code and not out and b'not supported by fori yet' in err, (setting, command, code, out, err)
+            assert repo.state(raw=True) == before
 
 
 def check_empty_midx(repo, tool):
@@ -603,7 +676,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -614,6 +687,13 @@ def main():
                 check_named_bases(repo, args.fori.resolve())
             elif case == 'bases':
                 check_bases(repo, args.fori.resolve())
+            elif case == 'borrowed-layers':
+                check_borrowed_layers(repo, args.fori.resolve())
+            elif case == 'foreign-publication':
+                from pack_race import foreign_publication
+                foreign_publication(repo, args.fori.resolve())
+            elif case == 'sparse-roots':
+                check_sparse_roots(repo, args.fori.resolve())
             elif case == 'gc-trace':
                 check_gc_trace(repo, args.fori.resolve())
             elif case == 'filter-preflight':

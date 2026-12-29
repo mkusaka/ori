@@ -20,6 +20,9 @@ def readers(r):
     yield step('diff', '--submodule=diff')
     yield step('-c', 'diff.submodule=diff', 'diff')
     yield step('grep', '--recurse-submodules', 'needle')
+    yield step('grep', '--no-index', '--recurse-submodules', 'needle')
+    yield step('grep', '-G', '--recurse-submodules', r'[\d]')
+    yield step('grep', '-E', '--recurse-submodules', r'[\d]')
     yield step('-c', 'submodule.recurse=true', 'grep', '--cached', 'needle')
     yield step('-c', 'submodule.recurse=true', 'grep', '--no-recurse-submodules', 'needle')
     yield step('grep', '--recurse-submodules', 'needle', 'HEAD', '--', 'sub/*/leaf')
@@ -29,6 +32,51 @@ def readers(r):
     r.setup('config', 'submodule.child.active', 'false')
     yield step('ls-files', '--recurse-submodules')
     yield step('grep', '--recurse-submodules', 'needle')
+
+
+def retained(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('.gitmodules', b'[submodule "stored"]\n path = sub\n url = ./sub\n')
+    for text in ('first', 'second'):
+        r.write('sub/file', text.encode() + b'\n')
+        r.setup('-C', 'sub', 'add', 'file')
+        r.setup('-C', 'sub', 'commit', '-qm', text)
+        r.setup('add', '.gitmodules', 'sub')
+        r.setup('commit', '-qm', text)
+    r.setup('submodule', 'absorbgitdirs', 'sub')
+    (r.base / 'repo/sub').rename(r.base / 'detached')
+    yield step('ls-files', 'sub/')
+    yield step('ls-files', '-sz', '--error-unmatch', './sub/.', 'sub//')
+    yield step('ls-files', 's*/', '.gitmodules/')
+    yield step('rev-parse', '--revs-only', 'HEAD:sub')
+    yield step('rev-parse', '--revs-only', 'HEAD:missing')
+    yield step('diff', '--submodule=log', 'HEAD^', 'HEAD')
+    yield step('diff', '--submodule=diff', 'HEAD^', 'HEAD')
+    yield step('log', '-1', '--format=', '-p', '--submodule=log')
+    yield step('-c', 'diff.submodule=diff', 'log', '-1', '--format=', '-p')
+
+
+def external_gitdir(r):
+    (r.base / 'external').mkdir()
+    r.setup('init', '-q', '--object-format=' + r.algo, '--separate-git-dir=../external/.git', 'sub')
+    r.write('sub/f', b'one\n')
+    r.setup('-C', 'sub', 'add', 'f')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.setup('add', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.write('sub/f', b'two\n')
+    yield step('--no-optional-locks', 'diff', '-p')
+    yield step('diff', '-p')
+
+
+def promised(r):
+    r.write('a', b'promised\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'source')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--filter=blob:none', '--no-checkout',
+            (r.base / 'repo').as_uri(), '../partial')
+    yield step('-C', '../partial', 'checkout', '-q', '-f', 'HEAD')
 
 
 def path_checkout(r):
@@ -50,7 +98,26 @@ def path_checkout(r):
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
 
 
-def directory_collision(r):
+def merge_links(r, no_base=False):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('base', b'parent\n')
+    r.setup('add', 'base')
+    for text in ('base', 'side', 'ours'):
+        r.write('sub/f', text.encode() + b'\n')
+        r.setup('-C', 'sub', 'add', 'f')
+        r.setup('-C', 'sub', 'commit', '-qm', text)
+        if not no_base or text != 'base':
+            r.setup('add', 'sub')
+        r.setup('commit', '-qm', text)
+        if text == 'side':
+            r.setup('branch', 'side')
+            r.setup('reset', '--mixed', 'HEAD^')
+    yield step('merge', '--no-edit', 'side')
+    yield step('ls-files', '-s', 'sub')
+    yield step('-C', 'sub', 'rev-parse', 'HEAD')
+
+
+def directory_collision(r, merge=None):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('sub/f', b'child contents\n')
     r.setup('-C', 'sub', 'add', 'f')
@@ -67,9 +134,10 @@ def directory_collision(r):
     r.setup('branch', 'after', commit)
     r.setup('read-tree', 'HEAD')
     r.setup('update-index', '--refresh')
-    yield step('merge', '--ff-only', 'after')
-    yield step('merge', '--no-ff', '--no-edit', 'after')
-    yield step('switch', 'after')
+    if merge:
+        yield step('merge', merge, '--no-edit', 'after')
+    else:
+        yield step('switch', 'after')
     yield step('diff-files', '--raw')
 
 
@@ -91,5 +159,8 @@ def transfer_overrides(r):
     yield step('-C', '../copy/sub', 'rev-parse', 'HEAD')
 
 
-cases = {'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
-         'nested.directory-collision': directory_collision}
+cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
+         'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
+         'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),
+         'nested.merge-ff': lambda r: directory_collision(r, '--ff-only'),
+         'nested.merge-no-ff': lambda r: directory_collision(r, '--no-ff')}

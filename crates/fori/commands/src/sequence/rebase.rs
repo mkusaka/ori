@@ -29,6 +29,7 @@ pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> R
 #[derive(Default)]
 struct Request<'a> {
     root: bool,
+    apply: bool,
     keep_base: bool,
     fork_point: bool,
     no_verify: bool,
@@ -39,6 +40,7 @@ struct Request<'a> {
     autosquash: bool,
     exec: Vec<&'a [u8]>,
     upstream: &'a [u8],
+    other: Option<&'a [u8]>,
     onto: &'a [u8],
     action: &'a [u8],
     signoff: bool,
@@ -74,6 +76,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
     let mut args = args.iter().map(|s| s.as_bytes());
     let mut onto = None;
     let mut upstream = None;
+    let mut other = None;
     let mut signoff = false;
     let mut author_date = false;
     let mut quiet = false;
@@ -82,8 +85,9 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
     let mut discard_empty = false;
     let mut force = false;
     let mut root = false;
+    let mut apply = false;
     let mut keep_base = false;
-    let mut fork_point = false;
+    let mut fork_point = None;
     let mut no_verify = false;
     let mut interactive = false;
     let mut exec = Vec::new();
@@ -122,13 +126,14 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
             b"-f" | b"--force-rebase" | b"--no-ff" => force = true,
             b"-q" | b"--quiet" => quiet = true,
             b"--merge" | b"-m" => {}
+            b"--apply" => apply = true,
             b"--interactive" | b"-i" => interactive = true,
             b"-x" | b"--exec" => exec.push(args.next().ok_or_else(|| Error::invalid("missing exec command"))?),
             _ if arg.starts_with(b"--exec=") => exec.push(arg.strip_prefix(b"--exec=").unwrap_or_default()),
             b"--root" => root = true,
             b"--keep-base" => keep_base = true,
-            b"--fork-point" => fork_point = true,
-            b"--no-fork-point" => fork_point = false,
+            b"--fork-point" => fork_point = Some(true),
+            b"--no-fork-point" => fork_point = Some(false),
             b"--no-autostash" => autostash = false,
             b"--autostash" => autostash = true,
             b"--update-refs" => update_refs = true,
@@ -141,9 +146,30 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
             b"--verify" => no_verify = false,
             _ if arg.starts_with(b"--onto=") => onto = arg.strip_prefix(b"--onto="),
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("rebase option")),
-            _ if upstream.is_some() => return Err(Error::unsupported("rebase other branch")),
+            _ if other.is_some() => return Err(Error::invalid("too many rebase arguments")),
+            _ if upstream.is_some() => other = Some(arg),
             _ => upstream = Some(arg),
         }
+    }
+    if apply
+        && (root
+            || interactive
+            || merges
+            || update_refs
+            || !exec.is_empty()
+            || force
+            || autostash
+            || signoff
+            || author_date
+            || reapply
+            || empty.is_some()
+            || discard_empty
+            || autosquash == Some(true))
+    {
+        return Err(Error::unsupported("apply backend rebase"));
+    }
+    if other.is_some() && (autostash || update_refs || root) {
+        return Err(Error::unsupported("combined rebase branch options"));
     }
     // An editor may turn any pick into a reword or squash. Check the
     // commit template before opening the journal or running that editor.
@@ -156,19 +182,24 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
     if autostash {
         crate::pull::autostash::check(ctx)?;
     }
+    let fork_point = fork_point
+        .unwrap_or(!root && !keep_base && upstream.is_none() && ctx.repo.config.boolean("rebase.forkpoint", true)?);
     if keep_base && (onto.is_some() || root) || root && fork_point {
         return Err(Error::invalid("incompatible rebase base options"));
     }
     if root && (upstream.is_some() || (onto.is_none() && (force || author_date || signoff))) {
         return Err(Error::unsupported("root rebase options"));
     }
-    let upstream =
-        if root { b"".as_slice() } else { upstream.ok_or_else(|| Error::unsupported("implicit rebase upstream"))? };
+    if upstream == Some(b"") {
+        return Err(Error::invalid("invalid upstream ''"));
+    }
+    let upstream = upstream.unwrap_or_default();
     Ok(Request {
         checkout_hook: has_hook(ctx, "post-checkout")?,
         detach_first: false,
         commit_hook: has_hook(ctx, "post-commit")?,
         root,
+        apply,
         keep_base,
         fork_point,
         no_verify,
@@ -187,6 +218,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
         autosquash: autosquash.unwrap_or(interactive && ctx.repo.config.boolean("rebase.autosquash", false)?),
         exec,
         upstream,
+        other,
         onto: onto.unwrap_or(upstream),
         action: b"rebase",
         signoff,
@@ -222,7 +254,10 @@ struct Pick<H: HashKind> {
     commit: Outcome<H>,
 }
 struct Original<'a, H: HashKind> {
-    before: Ready<H>,
+    // HEAD can be on a different branch when the user names a second
+    // argument. Only the selected branch's old tip belongs in ORIG_HEAD.
+    original: Id<H>,
+    checkout: Ready<H>,
     branch: &'a [u8],
     updates: updates::Updates<H>,
     labels: topology::Labels<H>,
@@ -370,7 +405,9 @@ fn prepare<H: HashKind>(
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
-    parse(ctx, args, false)?;
+    if parse(ctx, args, false)?.apply {
+        return Err(Error::unsupported("apply backend rebase"));
+    }
     check_operation(ctx, false)?;
     crate::rerere::enabled(ctx)?;
     merge::settings(&ctx.repo.config)?;
@@ -410,6 +447,36 @@ fn check_operation(ctx: &Context<'_>, pull: bool) -> Result<()> {
     }
     Ok(())
 }
+fn tracking(ctx: &mut Context<'_>, branch: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    if let Some(short) = branch
+        && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+            .into_iter()
+            .find(|t| t.branch == short && !t.target.is_empty())
+    {
+        return Ok(Some(record.target));
+    }
+    // Git builtin/rebase.c:error_on_missing_default_upstream prints on stdout.
+    ctx.line(if branch.is_some() {
+        b"There is no tracking information for the current branch."
+    } else {
+        b"You are not currently on a branch."
+    })?;
+    ctx.line(b"Please specify which branch you want to rebase against.\nSee git-rebase(1) for details.\n\n    git rebase '<branch>'\n")?;
+    if let Some(short) = branch {
+        let key = [b"branch.".as_slice(), short, b".remote"].concat();
+        let remote = ctx
+            .repo
+            .config
+            .entries()
+            .rev()
+            .find_map(|(_, k, v)| (k == key).then_some(v).flatten())
+            .unwrap_or(b"<remote>");
+        let advice = [b"If you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=".as_slice(), remote, b"/<branch> ", short, b"\n"].concat();
+        ctx.line(&advice)?;
+    }
+    Ok(None)
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(
@@ -427,9 +494,36 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     let refs = refs::store::<H>(ctx)?;
     let objects = ctx.objects::<H>()?;
     let resolved = refs.resolve(RefName::new(b"HEAD")?)?;
-    let before = resolved.id.ok_or_else(|| Error::invalid("cannot rebase unborn HEAD"))?;
-    let branch = if resolved.name == b"HEAD" { b"detached HEAD".as_slice() } else { &resolved.name };
+    let current = resolved.id.ok_or_else(|| Error::invalid("cannot rebase unborn HEAD"))?;
+    let local;
+    let (before, branch) = if let Some(name) = request.other {
+        local = [b"refs/heads/".as_slice(), name].concat();
+        if let Ok(reference) = RefName::new(&local)
+            && let Some(id) = refs.resolve(reference)?.id
+        {
+            if local != resolved.name && crate::branch::change::in_use(ctx, &*refs, &local)?.is_some() {
+                return Err(Error::invalid("cannot rebase a branch checked out in another worktree"));
+            }
+            (id, local.as_slice())
+        } else {
+            (ranges::commit(ctx, &objects, name)?, b"detached HEAD".as_slice())
+        }
+    } else {
+        (current, if resolved.name == b"HEAD" { b"detached HEAD".as_slice() } else { &resolved.name })
+    };
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD");
+    let tracked;
+    if !request.root && request.upstream.is_empty() {
+        let Some(name) = tracking(ctx, branch.strip_prefix(b"refs/heads/"))? else { return Ok(ExitStatus::Failure) };
+        tracked = name;
+        if refs.resolve(RefName::new(&tracked)?)?.id.is_none() {
+            return Err(Error::invalid(format!("invalid upstream '{}'", String::from_utf8_lossy(&tracked))));
+        }
+        request.upstream = &tracked;
+        if request.onto.is_empty() {
+            request.onto = &tracked;
+        }
+    }
     let upstream = (!request.root).then(|| ranges::commit(ctx, &objects, request.upstream)).transpose()?;
     let mut graph = ranges::history(ctx, &objects)?;
     let mut synthetic = None;
@@ -464,9 +558,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         if image.index.conflicts().len() != 0 {
             return Err(Error::invalid("unmerged files"));
         }
-        revision::tree(&objects, before, &mut Vec::new())?
+        revision::tree(&objects, current, &mut Vec::new())?
     } else {
-        let plan::Start::Ready(old, _) = plan::start(ctx, &machine, before, &image.index)? else {
+        let plan::Start::Ready(old, _) = plan::start(ctx, &machine, current, &image.index)? else {
             eprintln!(
                 "error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them."
             );
@@ -489,6 +583,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         let [base] = bases.as_slice() else { return Err(Error::invalid("need exactly one merge base")) };
         onto = *base;
     }
+    let mut restriction = None;
     if request.fork_point {
         let reference = revision::resolve::<H>(ctx, request.upstream)?;
         let name = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
@@ -506,7 +601,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
                 }
             }
         }
-        exclude.extend(graph.fork_point(before, reference.id, &candidates)?);
+        restriction = graph.fork_point(before, reference.id, &candidates)?;
+        exclude.extend(restriction);
     }
     let mut walk = graph.excluding(&[before], &exclude, Default::default())?;
     let mut page = Page::default();
@@ -539,14 +635,48 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         && !request.interactive
         && !request.autosquash
         && request.exec.is_empty()
-        && (request.keep_base || upstream == Some(onto) && graph.is_ancestor(onto, before)?)
+        && restriction.is_none_or(|base| base == onto)
+        && let Some(upstream) = upstream
+        // An explicit --onto can be the unique base even when the
+        // upstream branch itself advanced after the fork.
+        && (request.keep_base || if upstream == onto {
+            graph.is_ancestor(onto, before)?
+        } else {
+            graph.merge_bases(before, &[upstream])?.as_slice() == [onto]
+        })
     {
+        if let Some(name) = request.other {
+            let target = revision::tree(&objects, before, &mut Vec::new())?;
+            merge::preflight::target(ctx, &objects, old, target, None)?;
+            if !switch::transition(
+                ctx,
+                &objects,
+                Some(old),
+                target,
+                (switch::Operation::Switch, switch::Ignored::Overwrite),
+                true,
+            )? {
+                return Ok(ExitStatus::Failure);
+            }
+            let change =
+                if branch == b"detached HEAD" { Change::Set(before) } else { Change::Symbolic(RefName::new(branch)?) };
+            let log = [request.action, b": checkout ", name].concat();
+            update(ctx, &*refs, b"HEAD", Expected::Id(current), change, &log)?;
+            if request.checkout_hook {
+                let _ = ctx.hook(Hook::PostCheckout(current.hex().as_str(), before.hex().as_str(), true))?;
+            }
+        }
         if !request.quiet {
             ctx.line(&[b"Current branch ".as_slice(), short, b" is up to date."].concat())?;
         }
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
         return Ok(ExitStatus::Success);
+    }
+    // The up-to-date exit above is backend independent. Never start
+    // an apply session using the merge sequencer's journal.
+    if request.apply {
+        return Err(Error::unsupported("apply backend rebase"));
     }
     ids.reverse();
     if !request.merges {
@@ -573,7 +703,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     request.detach_first = merge::preflight::detach(ctx, &objects, old, chain.start.tree, &chain.pending)?;
     merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
     let hook_arg = if request.root { b"--root".as_slice() } else { request.upstream };
-    if !request.no_verify && ctx.hook(Hook::PreRebase(std::ffi::OsStr::from_bytes(hook_arg)))? == HookOutcome::Veto {
+    if !request.no_verify
+        && ctx.hook(Hook::PreRebase(
+            std::ffi::OsStr::from_bytes(hook_arg),
+            request.other.map(std::ffi::OsStr::from_bytes),
+        ))? == HookOutcome::Veto
+    {
         eprintln!("error: The pre-rebase hook refused to rebase.");
         return Ok(ExitStatus::Failure);
     }
@@ -642,8 +777,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
         }
     }
-    let original =
-        Original { before: Ready { tip: before, tree: old }, branch, updates, labels: topology::Labels::new() };
+    let original = Original {
+        original: before,
+        checkout: Ready { tip: current, tree: old },
+        branch,
+        updates,
+        labels: topology::Labels::new(),
+    };
     chain.publish(ctx, &machine, &request, original, journal, None)
 }
 
@@ -731,7 +871,7 @@ impl<H: HashKind> Chain<H> {
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let Original { before, branch, mut updates, mut labels } = original;
+        let Original { original, checkout, branch, mut updates, mut labels } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         let observed = journal.observed()
             || journal.edits_merge()
@@ -782,7 +922,7 @@ impl<H: HashKind> Chain<H> {
             && !switch::transition(
                 ctx,
                 objects,
-                Some(before.tree),
+                Some(checkout.tree),
                 visible,
                 (operation, switch::Ignored::Overwrite),
                 true,
@@ -794,7 +934,7 @@ impl<H: HashKind> Chain<H> {
                 {
                     // No HEAD update took place. Restore against the original
                     // tree, retaining the journal until the changes are safe.
-                    let restore = merge::restore::Restore::plan(ctx, objects, id, before.tree)?;
+                    let restore = merge::restore::Restore::plan(ctx, objects, id, checkout.tree)?;
                     restore.apply(ctx, objects, refs)?;
                 }
                 if request.interactive || request.autostash {
@@ -822,7 +962,7 @@ impl<H: HashKind> Chain<H> {
             (saved.onto, saved.completed)
         } else {
             if !request.interactive && !request.autostash {
-                journal.open(ctx, branch, before.tip, self.start.tip, request)?;
+                journal.open(ctx, branch, original, self.start.tip, request)?;
             }
             updates.save(ctx)?;
             journal.advance(ctx, 0)?;
@@ -832,16 +972,16 @@ impl<H: HashKind> Chain<H> {
                 refs,
                 b"ORIG_HEAD",
                 previous.map_or(Expected::Any, Expected::Id),
-                Change::Set(before.tip),
+                Change::Set(original),
                 b"rebase: updating ORIG_HEAD",
             )?;
             let hex = self.start.tip.hex();
             let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
             let start = [request.action, b" (start): checkout ", target].concat();
-            update(ctx, refs, b"HEAD", Expected::Id(before.tip), Change::Set(initial), &start)?;
+            update(ctx, refs, b"HEAD", Expected::Id(checkout.tip), Change::Set(initial), &start)?;
             if request.checkout_hook {
                 // The hook sees the detached start tree and todo, before progress or any picks.
-                let _ = ctx.hook(Hook::PostCheckout(before.tip.hex().as_str(), initial.hex().as_str(), true))?;
+                let _ = ctx.hook(Hook::PostCheckout(checkout.tip.hex().as_str(), initial.hex().as_str(), true))?;
             }
             journal.begin(ctx)?;
             (self.start.tip, skipped)
@@ -1112,7 +1252,7 @@ impl<H: HashKind> Chain<H> {
         }
         if branch != b"detached HEAD" {
             let log = [request.action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
-            update(ctx, refs, branch, Expected::Id(before.tip), Change::Set(head), &log)?;
+            update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
             let log = [request.action, b" (finish): returning to ", branch].concat();
             update(ctx, refs, b"HEAD", Expected::Any, Change::Symbolic(RefName::new(branch)?), &log)?;
         }

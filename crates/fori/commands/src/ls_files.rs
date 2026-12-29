@@ -16,6 +16,8 @@ struct Options {
     deleted: bool,
     modified: bool,
     others: bool,
+    directory: bool,
+    no_empty_directory: bool,
     exclude: bool,
     exclude_files: Vec<OsString>,
     stage: bool,
@@ -48,6 +50,10 @@ impl Options {
                 b"--deleted" => opts.deleted = true,
                 b"--modified" => opts.modified = true,
                 b"--others" => opts.others = true,
+                b"--directory" => opts.directory = true,
+                b"--no-directory" => opts.directory = false,
+                b"--no-empty-directory" => opts.no_empty_directory = true,
+                b"--empty-directory" => opts.no_empty_directory = false,
                 b"--stage" => opts.stage = true,
                 b"--unmerged" => opts.unmerged = true,
                 b"--exclude-standard" => opts.exclude = true,
@@ -283,6 +289,29 @@ pub(super) fn within<'a>(root: &std::path::Path, path: &'a std::path::Path) -> R
     Err(Error::invalid("path outside repository"))
 }
 
+// A trailing slash normally requires a descendant. A gitlink instead
+// names the directory itself, even when it isn't checked out. Do not
+// relax the pathspec for ordinary files or wildcard matches.
+fn gitlink_paths<H: HashKind>(prefix: &[u8], base: &Snapshot<H>, args: &mut [OsString]) -> Result<()> {
+    let mut cursor = base.index.cursor();
+    for arg in args {
+        let raw = arg.as_bytes();
+        if raw.starts_with(b":") || !(raw.ends_with(b"/") || raw.ends_with(b"/.")) {
+            continue;
+        }
+        let path = revision::prefix_path(prefix, raw)?;
+        if path.is_empty() || !cursor.get(&path, 0)?.is_some_and(|e| e.mode == 0o160000) {
+            continue;
+        }
+        let mut name = raw;
+        while let Some(shorter) = name.strip_suffix(b"/").or_else(|| name.strip_suffix(b"/.")) {
+            name = shorter;
+        }
+        *arg = std::ffi::OsStr::from_bytes(name).to_owned();
+    }
+    Ok(())
+}
+
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
     let mut base = snapshot::<H>(&ctx.repo)?;
     let collapsed = base.index.extension(b"sdir").is_some();
@@ -314,12 +343,14 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let store = ctx.objects::<H>()?;
     let prefix = &ctx.repo.layout.prefix;
     let mut normalized = Vec::new();
-    let path_args = if opts.paths.iter().any(|arg| arg.as_bytes().starts_with(b"/")) {
-        let root = ctx.root()?;
+    let path_args = if opts.paths.iter().any(|arg| {
+        let raw = arg.as_bytes();
+        raw.starts_with(b"/") || raw.ends_with(b"/") || raw.ends_with(b"/.")
+    }) {
         for arg in &opts.paths {
             let path = std::path::Path::new(arg);
             if path.is_absolute() {
-                let rel = within(root, path)?;
+                let rel = within(ctx.root()?, path)?;
                 let mut local = OsString::new();
                 for _ in prefix.iter().filter(|&&c| c == b'/') {
                     local.push("../");
@@ -331,6 +362,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 normalized.push(arg.clone());
             }
         }
+        gitlink_paths(prefix, &base, &mut normalized)?;
         &normalized
     } else {
         &opts.paths

@@ -58,13 +58,41 @@ pub trait RefStore<H: HashKind> {
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
 
     fn resolve(&self, name: RefName<'_>) -> Result<Resolved<H>> {
-        let mut current = name.as_bytes().to_vec();
-        // Git counts the final direct read towards SYMREF_MAXDEPTH.
-        for _ in 0..5 {
-            match self.read(RefName::new(&current)?)? {
-                Some(Target::Symbolic(next)) => current = next,
-                Some(Target::Direct(id, peel)) => return Ok(Resolved { name: current, id: Some(id), peel }),
-                None => return Ok(Resolved { name: current, id: None, peel: Peel::Unknown }),
+        Resolved::follow(name, self.read(name)?, |next| self.read(next))
+    }
+
+    /// A single read-only query. Table stores can pin a stack and seek the
+    /// relevant reference blocks rather than decoding its reflog history.
+    fn resolve_for_display(&self, name: RefName<'_>) -> Result<Resolved<H>> {
+        self.resolve(name)
+    }
+}
+
+impl<H: HashKind> Resolved<H> {
+    /// Continue from an already observed first record, counting that read
+    /// towards SYMREF_MAXDEPTH. Keep the symbolic target as the owned name.
+    pub fn follow(
+        name: RefName<'_>,
+        mut target: Option<Target<H>>,
+        mut read: impl FnMut(RefName<'_>) -> Result<Option<Target<H>>>,
+    ) -> Result<Self> {
+        let mut current = None;
+        for depth in 1..=5 {
+            match target {
+                Some(Target::Symbolic(next)) => {
+                    if depth == 5 {
+                        break;
+                    }
+                    target = read(RefName::new(&next)?)?;
+                    current = Some(next);
+                }
+                terminal => {
+                    let (id, peel) = match terminal {
+                        Some(Target::Direct(id, peel)) => (Some(id), peel),
+                        _ => (None, Peel::Unknown),
+                    };
+                    return Ok(Self { name: current.unwrap_or_else(|| name.as_bytes().to_vec()), id, peel });
+                }
             }
         }
         Err(Error::corrupt("too many symbolic reference levels"))

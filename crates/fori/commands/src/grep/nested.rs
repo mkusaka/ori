@@ -1,11 +1,10 @@
 use super::{Context, Error, HashKind, Id, Matches, Result, Search, Snapshot, Source, revision};
 use crate::submodule::children::Children;
-use fori_index::Image;
 
 impl<H: HashKind> Search<'_, H> {
     pub(super) fn work(&self, ctx: &Context<'_>, out: &mut Matches) -> Result<()> {
         if self.opts.source == Source::Directory {
-            return self.index(&Image::empty(), std::iter::empty(), out);
+            return self.directory(&ctx.cwd, out);
         }
         let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
         let image = &snapshot.index;

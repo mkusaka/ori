@@ -20,6 +20,7 @@ pub(super) struct Options<'a> {
     pub preserve_ignored: bool,
     pub edit: bool,
     pub verify: bool,
+    pub verify_signatures: bool,
     pub quiet: bool,
     pub stat: bool,
     pub log: usize,
@@ -77,12 +78,18 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         _ if config.boolean("merge.log", false)? => 20,
         _ => 0,
     };
-    let mut ff = match config.get("merge.ff") {
-        None => FastForward::Allow,
-        Some(b"only") => FastForward::Only,
-        _ if config.boolean("merge.ff", true)? => FastForward::Allow,
-        _ => FastForward::Never,
-    };
+    // A future fast-forward mode leaves the preceding setting intact.
+    let mut ff = FastForward::Allow;
+    for value in config.all("merge.ff") {
+        match value {
+            Some(b"only") => ff = FastForward::Only,
+            _ => {
+                if let Ok(enabled) = fori_repo::config_boolean(value) {
+                    ff = if enabled { FastForward::Allow } else { FastForward::Never };
+                }
+            }
+        }
+    }
     let mut autostash = config.boolean("merge.autostash", false)?;
     let mut preserve_ignored = false;
     if config.get("pull.twohead").is_some() {
@@ -94,6 +101,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let mut squash = false;
     let mut edit = None;
     let mut verify = true;
+    let mut verify_signatures = config.boolean("merge.verifysignatures", false)?;
     let mut unrelated = false;
     let mut into = None;
     let mut message: Option<Vec<u8>> = None;
@@ -133,6 +141,9 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             b"--edit" | b"-e" => edit = Some(true),
             b"--no-verify" => verify = false,
             b"--verify" => verify = true,
+            b"--verify-signatures" => verify_signatures = true,
+            b"--no-verify-signatures" => verify_signatures = false,
+            b"-v" | b"--verbose" => quiet = false,
             b"--into-name" => into = Some(next()?),
             b"-m" | b"--message" => {
                 let text = message.get_or_insert_with(Vec::new);
@@ -212,6 +223,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         preserve_ignored,
         edit,
         verify,
+        verify_signatures,
         quiet,
         stat,
         log,

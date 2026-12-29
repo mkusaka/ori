@@ -97,6 +97,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
             b"--exit-code" => (),
             b"--quiet" => opts.quiet = true,
             b"-R" => opts.reverse = true,
+            b"--raw" => opts.names = Names::Raw,
             b"--name-only" => opts.names = Names::Only,
             b"--name-status" => opts.names = Names::Status,
             b"--stat" => opts.stat = true,
@@ -339,9 +340,11 @@ fn run<H: HashKind>(
     cwd: &Path,
     config: &Config,
     out: &mut dyn Write,
-    opts: Options,
+    mut opts: Options,
     paths: &[OsString],
 ) -> Result<ExitStatus> {
+    // Raw output precedes content hashing, even when a patch follows it.
+    opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };
     let mut left = Side::new(cwd, a)?;
     let mut right = Side::new(cwd, b)?;

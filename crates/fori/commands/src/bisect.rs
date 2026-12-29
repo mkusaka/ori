@@ -221,15 +221,17 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus
     if matches!(command, b"bad" | b"good") && marks.is_empty() {
         marks.push(head.ok_or_else(unsupported)?);
     }
-    let mut changes = BTreeMap::new();
+    let mut changes = Vec::new();
     for (i, &id) in marks.iter().enumerate() {
         let term = if (start && i == 0) || command == b"bad" {
             bad = Some(id);
-            changes.insert(b"refs/bisect/bad".to_vec(), id);
+            changes.push((b"refs/bisect/bad".to_vec(), id));
             "bad"
         } else {
-            good.push(id);
-            changes.insert(format!("refs/bisect/good-{id}").into_bytes(), id);
+            if !good.contains(&id) {
+                good.push(id);
+                changes.push((format!("refs/bisect/good-{id}").into_bytes(), id));
+            }
             "good"
         };
         write!(log, "# {term}: ").map_err(output_error)?;
@@ -263,23 +265,31 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus
             next = Some(candidate);
         }
     } else {
-        if command == b"next" || !good.is_empty() {
+        if command == b"next" {
             return Err(unsupported());
         }
-        out.extend_from_slice(if bad.is_some() {
-            b"status: waiting for 'good' commit(s), 'bad' commit known\n"
+        if bad.is_some() {
+            out.extend_from_slice(b"status: waiting for 'good' commit(s), 'bad' commit known\n");
+        } else if !good.is_empty() {
+            writeln!(
+                out,
+                "status: waiting for 'bad' commit, {} 'good' commit{} known",
+                good.len(),
+                if good.len() == 1 { "" } else { "s" }
+            )
+            .map_err(output_error)?;
         } else {
-            b"status: waiting for both 'good' and 'bad' commits\n"
-        });
+            out.extend_from_slice(b"status: waiting for both 'good' and 'bad' commits\n");
+        }
         log.extend_from_slice(b"# ");
         log.extend_from_slice(&out);
     }
     let mut edits = Vec::new();
-    for (name, &id) in &changes {
+    for (name, id) in &changes {
         edits.push(Edit {
             name: RefName::new(name)?,
             expected: old.get(name).copied().map_or(Expected::Missing, Expected::Id),
-            change: Change::Set(id),
+            change: Change::Set(*id),
             follow: Follow::NoDeref,
             message: b"",
         });

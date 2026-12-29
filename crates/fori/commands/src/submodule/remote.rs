@@ -40,11 +40,18 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if child.layout.worktree.as_deref() != Some(&dir) {
         return Err(missing());
     }
+    let name = name(ctx, &child, module.url)?;
+    ctx.out.write_all(name).map_err(output_error)?;
+    ctx.out.write_all(b"\n").map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+pub(super) fn name<'a>(ctx: &Context<'_>, child: &'a Repository, raw_url: Option<&[u8]>) -> Result<&'a [u8]> {
     if child.config.entries().any(|(_, key, _)| key.starts_with(b"url.") && key.ends_with(b".insteadof")) {
         return Err(Error::unsupported("submodule remote URL rewriting"));
     }
     let mut remote = None;
-    if let Some(raw) = module.url {
+    if let Some(raw) = raw_url {
         let resolved = url::resolve(ctx, raw)?;
         for (_, key, value) in child.config.entries() {
             if value == Some(resolved.as_ref())
@@ -55,11 +62,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
     }
-    let name = match remote {
-        Some(name) => name,
-        None => url::default_remote(&child)?,
-    };
-    ctx.out.write_all(name).map_err(output_error)?;
-    ctx.out.write_all(b"\n").map_err(output_error)?;
-    Ok(ExitStatus::Success)
+    match remote {
+        Some(name) => Ok(name),
+        None => url::default_remote(child),
+    }
 }

@@ -73,12 +73,13 @@ pub(crate) struct Remote<'a> {
     pub name: &'a [u8],
     pub url: Vec<u8>,
     pub merge: Vec<&'a [u8]>,
+    pub has_merge: bool,
     legacy: Option<legacy::Legacy>,
 }
 
 impl<'r> Remote<'r> {
     pub(crate) fn new(name: &'r [u8], url: Vec<u8>) -> Self {
-        Self { name, url, merge: Vec::new(), legacy: None }
+        Self { name, url, merge: Vec::new(), has_merge: false, legacy: None }
     }
 
     pub(crate) fn push_urls(&self, config: &Config) -> Result<Vec<Vec<u8>>> {
@@ -119,6 +120,7 @@ pub(crate) fn fetch_remote<'a>(
 ) -> Result<Remote<'a>> {
     let mut branch_remote = None;
     let mut merge = Vec::new();
+    let mut has_merge = false;
     if let Some(layout) = layout {
         let head = match layout.format {
             Format::Sha1 => revision::head::<Sha1>(layout)?.name,
@@ -128,10 +130,13 @@ pub(crate) fn fetch_remote<'a>(
             let key = [b"branch.", branch, b".remote"].concat();
             if let Some((_, _, value)) = config.entries().rev().find(|(_, k, _)| *k == key) {
                 branch_remote = Some(value.ok_or_else(|| Error::invalid("branch remote without a value"))?);
-                if requested.is_none() || requested == branch_remote {
-                    let key = [b"branch.", branch, b".merge"].concat();
-                    for (_, k, v) in config.entries() {
-                        if k == key {
+                // A tracking branch suppresses the implicit first-refspec
+                // merge candidate even when fetching a different remote.
+                let key = [b"branch.", branch, b".merge"].concat();
+                for (_, k, v) in config.entries() {
+                    if k == key {
+                        has_merge = true;
+                        if requested.is_none() || requested == branch_remote {
                             merge.push(v.ok_or_else(|| Error::invalid("branch merge without a value"))?);
                         }
                     }
@@ -163,11 +168,11 @@ pub(crate) fn fetch_remote<'a>(
         && let Some(raw) = legacy.urls.first()
     {
         let url = rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.clone());
-        return Ok(Remote { name: remote, url, merge, legacy: Some(legacy) });
+        return Ok(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) });
     }
     let url = urls(config, remote, false, name.is_some())?
         .into_iter()
         .next()
         .ok_or_else(|| Error::invalid("no remote configured"))?;
-    Ok(Remote { name: remote, url, merge, legacy: None })
+    Ok(Remote { name: remote, url, merge, has_merge, legacy: None })
 }

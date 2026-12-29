@@ -56,11 +56,18 @@ pub(crate) fn switch_with_local<H: HashKind>(
     let edit =
         Edit { name, expected: Expected::Missing, follow: Follow::NoDeref, change: Change::Set(id), message: b"" };
     refs::publish(ctx, store, &[edit], false)?;
-    if !transition(ctx, objects, None, old, (Operation::Discard, Ignored::Overwrite), true)?
-        || !transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?
-    {
+    if !transition(ctx, objects, None, old, (Operation::Discard, Ignored::Overwrite), true)? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }
+    let switched = transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?;
+    // An untracked obstruction can survive the retry. HEAD did not move:
+    // reapply to the original tree, never publish the refused target.
+    let (target, result) = if switched {
+        (target, result)
+    } else {
+        let (restore, _) = merge::integrate(ctx, objects, merge::Input::Trees([old, old, saved]), &options)?;
+        (old, restore)
+    };
     let clean = merge::checkout::publish(ctx, objects, target, &result, labels)? && result.plan.clean();
     if clean {
         apply::unstage(ctx, &Store(objects), target)?;
@@ -75,5 +82,5 @@ pub(crate) fn switch_with_local<H: HashKind>(
         &[Edit { name, expected: Expected::Id(id), follow: Follow::NoDeref, change: Change::Delete, message: b"" }],
         false,
     )?;
-    Ok(Some(!clean))
+    Ok(switched.then_some(!clean))
 }

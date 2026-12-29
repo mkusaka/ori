@@ -4,6 +4,28 @@ import random
 from . import seed, step
 
 
+def startup_queries(r):
+    seed(r)
+    r.setup('tag', 'marker')
+    r.setup('pack-refs', '--all')
+    r.write('.git/query-extra', b'[query]\nanswer = included\n')
+    with (r.cwd / '.git/config').open('ab') as config:
+        config.write(b'[unused]\n' + b'field = ignored\n' * 300)
+        config.write(b'[includeIf "onbranch:main"]\npath = query-extra\n')
+    yield step('rev-parse', 'HEAD')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('branch')
+    yield step('for-each-ref')
+    yield step('show-ref')
+    yield step('tag')
+    yield step('config', '--get', 'query.answer')
+    yield step('config', '--get', 'unused.field')
+    r.setup('checkout', '--detach', '-q')
+    yield step('config', '--get', 'query.answer')
+    yield step('rev-parse', 'HEAD')
+    yield step('symbolic-ref', '-q', 'HEAD')
+
+
 def configuration(r):
     seed(r)
     yield step('config', 'set', 'demo.Flag', 'yes')
@@ -765,7 +787,7 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

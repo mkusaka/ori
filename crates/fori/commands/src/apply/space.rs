@@ -19,7 +19,7 @@ const NAMES: &[(&[u8], u8)] = &[
     (b"incomplete-line", INCOMPLETE),
 ];
 #[derive(Clone, Copy)]
-pub(super) struct Style {
+pub(crate) struct Style {
     mask: u8,
     width: usize,
 }
@@ -29,7 +29,7 @@ impl Default for Style {
     }
 }
 impl Style {
-    pub(super) fn parse(input: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(input: &[u8]) -> Result<Self> {
         let mut style = Self::default();
         for word in input.split(|&b| b == b',').map(<[u8]>::trim_ascii_start).filter(|s| !s.is_empty()) {
             let key = word.strip_prefix(b"-").unwrap_or(word);
@@ -56,7 +56,7 @@ impl Style {
         }
         Ok(style)
     }
-    pub(super) fn resolve(self, value: Attribute<'_>) -> Result<Self> {
+    pub(crate) fn resolve(self, value: Attribute<'_>) -> Result<Self> {
         match value {
             Attribute::Set => Ok(Self { mask: EOL | EOF | SPACE | INDENT | INCOMPLETE, ..self }),
             Attribute::Unset => Ok(Self { mask: 0, ..self }),
@@ -67,7 +67,54 @@ impl Style {
     fn has(self, flag: u8) -> bool {
         self.mask & flag != 0
     }
-    pub(super) fn eof(self) -> bool {
+    pub(crate) fn highlights(self, line: &[u8]) -> (usize, usize, bool) {
+        let body = if self.has(CR) { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+        let content = if self.has(EOL) { body.trim_ascii_end() } else { body };
+        let mut spaces = 0usize;
+        let mut bad = 0usize;
+        for (at, byte) in content.iter().enumerate() {
+            match byte {
+                b' ' => {
+                    spaces = spaces.saturating_add(1);
+                    if self.has(INDENT) && spaces >= self.width {
+                        bad = at.saturating_add(1);
+                    }
+                }
+                b'\t' => {
+                    if self.has(TAB) {
+                        bad = at.saturating_add(1);
+                    } else if self.has(SPACE) && spaces != 0 {
+                        bad = at;
+                    }
+                    spaces = 0;
+                }
+                _ => break,
+            }
+        }
+        (bad, content.len(), body.len() != line.len())
+    }
+    pub(super) fn describe(self, line: &[u8], crlf: bool) -> String {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let body = if crlf || self.has(CR) { body.strip_suffix(b"\r").unwrap_or(body) } else { body };
+        let trimmed = if self.has(EOL) { body.trim_ascii_end() } else { body };
+        let n = trimmed.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        let (prefix, _) = trimmed.split_at(n);
+        let mut errors = Vec::new();
+        if body.len() != trimmed.len() {
+            errors.push("trailing whitespace");
+        }
+        if self.has(SPACE) && prefix.windows(2).any(|p| p == b" \t") {
+            errors.push("space before tab in indent");
+        }
+        if self.has(INDENT) && prefix.split(|&b| b == b'\t').any(|s| s.len() >= self.width) {
+            errors.push("indent with spaces");
+        }
+        if self.has(TAB) && prefix.contains(&b'\t') {
+            errors.push("tab in indent");
+        }
+        errors.join(", ")
+    }
+    pub(crate) fn eof(self) -> bool {
         self.has(EOF)
     }
     pub(super) fn clean(self, line: &[u8], crlf: bool) -> Cow<'_, [u8]> {

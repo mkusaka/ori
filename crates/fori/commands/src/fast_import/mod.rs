@@ -80,7 +80,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
     let store = ctx.objects::<H>()?;
     refs::log_policy(ctx)?;
     refs::store::<H>(ctx)?;
-    let mut marks = Marks::default();
+    let mut marks = Marks::new(&ctx.repo.layout.git_dir);
     if let Some((path, optional)) = &opts.import {
         marks.load(&store, path, *optional)?;
     }

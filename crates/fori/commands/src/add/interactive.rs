@@ -369,7 +369,8 @@ pub(crate) fn plan<H: HashKind>(
     } else {
         let mut watch = crate::monitor::query(&ctx.repo, &base)?;
         watch.reuse = false;
-        let (held, updates, status) = super::plan(ctx, &base, &super::Options::default(), &paths, Some(scan), watch)?;
+        let (held, updates, status) =
+            super::plan(ctx, &base, &super::Options::default(), &paths, Some(scan), watch, None)?;
         if status != crate::ExitStatus::Success {
             return Err(Error::invalid("interactive update failed"));
         }

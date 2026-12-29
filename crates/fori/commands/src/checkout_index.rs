@@ -331,9 +331,13 @@ pub(super) fn prepare_paths<H: HashKind>(
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;
     let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(id, buf);
-    let mut attrs = match source {
-        Some(id) => SnapshotAttributes::from_tree(&ctx.repo, id, read)?,
-        None => SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?,
+    // A worktree-backed Cleaner already falls back to index attributes.
+    // Opening the tree resolver too would read the root tree and rule files
+    // again without ever querying them.
+    let mut attrs = match (local.is_some(), source) {
+        (true, _) => None,
+        (false, Some(id)) => Some(SnapshotAttributes::from_tree(&ctx.repo, id, read)?),
+        (false, None) => Some(SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?),
     };
     let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
     let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
@@ -344,9 +348,10 @@ pub(super) fn prepare_paths<H: HashKind>(
             return Err(Error::unsupported("checkout file mode"));
         }
         let recipe = if item.mode & 0o170000 == 0o100000 {
-            let resolved = match &mut local {
-                Some(cleaner) => cleaner.checkout_attributes(path.as_bytes())?,
-                None => attrs.query(path.as_bytes(), false)?,
+            let resolved = match (&mut local, &mut attrs) {
+                (Some(cleaner), _) => cleaner.checkout_attributes(path.as_bytes())?,
+                (_, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
+                _ => return Err(Error::invalid("missing attribute source")),
             };
             let driver = match resolved.get(b"filter") {
                 fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
@@ -368,6 +373,21 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
+    materialize_paths(ctx, store, prepared, tree, plan, None)?
+        .ok_or_else(|| Error::invalid("filter did not return all delayed blobs"))
+}
+
+/// A path checkout reports successful entries even after a missing blob or
+/// an omitted filter response. A partial result never carries index stats.
+pub(super) fn materialize_paths<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    prepared: Prepared<H>,
+    tree: &Worktree,
+    plan: &Plan<'_, H>,
+    summary: Option<&str>,
+) -> Result<Option<Vec<StatData>>> {
+    let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay } = prepared;
     let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
@@ -388,16 +408,35 @@ pub(super) fn materialize<H: HashKind>(
             let mut data = if item.mode == 0o160000 {
                 Cow::Borrowed(b"".as_slice())
             } else {
-                match objects.next().ok_or_else(|| Error::corrupt("checkout batch"))?? {
-                    Body::Bytes(ObjectKind::Blob, bytes) => Cow::Borrowed(bytes),
-                    Body::Stream(id) => {
-                        let mut data = Vec::new();
-                        if reader.read(&id, &mut data)? != ObjectKind::Blob {
-                            return Err(Error::corrupt("expected blob"));
+                let body =
+                    objects.next().ok_or_else(|| Error::corrupt("checkout batch"))?.and_then(|body| match body {
+                        Body::Bytes(ObjectKind::Blob, bytes) => Ok(Cow::Borrowed(bytes)),
+                        Body::Stream(id) => {
+                            let mut data = Vec::new();
+                            if reader.read(&id, &mut data)? != ObjectKind::Blob {
+                                return Err(Error::corrupt("expected blob"));
+                            }
+                            Ok(Cow::Owned(data))
                         }
-                        Cow::Owned(data)
+                        _ => Err(Error::corrupt("expected blob")),
+                    });
+                match body {
+                    Ok(data) => data,
+                    Err(err) if summary.is_some() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
+                        let name = String::from_utf8_lossy(path.as_bytes());
+                        eprintln!(
+                            "error: unable to read sha1 file of {name} ({})",
+                            String::from_utf8_lossy(item.id.hex().as_bytes())
+                        );
+                        // Skip just this slot, as for a deferred write, but
+                        // never offer its path to the filter for retry.
+                        delayed.push(bodies.len());
+                        bodies.push(Cow::Borrowed(b"".as_slice()));
+                        failed = failed.saturating_add(1);
+                        slot += 1;
+                        continue;
                     }
-                    _ => return Err(Error::corrupt("expected blob")),
+                    Err(err) => return Err(err),
                 }
             };
             let (recipe, driver) = recipes.get(slot).ok_or_else(|| Error::invalid("missing checkout recipe"))?;
@@ -433,7 +472,7 @@ pub(super) fn materialize<H: HashKind>(
         }
         writer.write_ready(&bodies, &delayed)
     })?;
-    pending.finish(|filters, slot| {
+    let omitted = pending.finish_counted(|filters, slot| {
         let invalid = || Error::invalid("invalid delayed filter slot");
         let &(path, item) = plan.files.get(slot).ok_or_else(invalid)?;
         let driver = recipes.get(slot).and_then(|r| r.1.as_deref()).ok_or_else(invalid)?;
@@ -448,5 +487,10 @@ pub(super) fn materialize<H: HashKind>(
         *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
         Ok(())
     })?;
-    Ok(stats)
+    let failures = failed.saturating_add(omitted);
+    if let Some(source) = summary {
+        let n = plan.files.len().saturating_sub(failures);
+        eprintln!("Updated {n} path{} from {source}", if n == 1 { "" } else { "s" });
+    }
+    Ok((failures == 0).then_some(stats))
 }

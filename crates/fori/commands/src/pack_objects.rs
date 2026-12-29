@@ -227,6 +227,23 @@ fn select<H: HashKind>(
     if let Some(mut history) = history {
         selection.ids.extend(range.tips);
         selection.bases.extend(range.negative);
+        // With only explicit tree/blob wants there is no positive commit
+        // walk. A negotiated common commit says nothing about which blobs
+        // a partial client has. Explicit negative trees/blobs still prune.
+        if !selection.bases.is_empty() && !selection.ids.is_empty() {
+            let mut reader = store.reader();
+            let mut direct = true;
+            for id in &selection.ids {
+                if !matches!(reader.header(id)?.0, ObjectKind::Blob | ObjectKind::Tree) {
+                    direct = false;
+                    break;
+                }
+            }
+            if direct {
+                // Keep unreadable IDs for the normal walk to diagnose.
+                selection.bases.retain(|id| !matches!(reader.header(id), Ok((ObjectKind::Commit, _))));
+            }
+        }
         let mut seen = HashSet::new();
         selection.bases = walk(
             store,

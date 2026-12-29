@@ -56,30 +56,7 @@ impl<'a> Request<'a> {
         if self.mode == Mode::Colour {
             options.colour = options.colour.clone().force(true);
         }
-        let mut attrs = Attributes::open(&ctx.repo)?;
-        if let Some(root) = &ctx.repo.layout.worktree {
-            let path = root.join(".gitattributes");
-            let flags = rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::NOFOLLOW;
-            match rustix::fs::open(&path, flags, rustix::fs::Mode::empty()) {
-                Ok(fd) => {
-                    use std::io::Read;
-                    let mut bytes = Vec::new();
-                    std::fs::File::from(fd)
-                        .take(1 << 24)
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| Error::io("read", &path, e))?;
-                    if bytes.len() >= 1 << 24 {
-                        return Err(Error::unsupported("large attributes file"));
-                    }
-                    attrs.push(b"", &bytes);
-                }
-                Err(rustix::io::Errno::NOENT) => attrs.push(b"", b""),
-                Err(e) => return Err(Error::io("open", &path, e.into())),
-            }
-        }
+        let attrs = attributes(ctx)?;
         let mut drivers = Vec::new();
         for (_, key, value) in ctx.repo.config.entries() {
             if let Some(name) = key.strip_prefix(b"diff.").and_then(|k| k.strip_suffix(b".wordregex"))
@@ -103,6 +80,34 @@ impl<'a> Request<'a> {
         }));
         Ok(())
     }
+}
+
+pub(super) fn attributes(ctx: &Context<'_>) -> Result<Attributes> {
+    let mut attrs = Attributes::open(&ctx.repo)?;
+    if let Some(root) = &ctx.repo.layout.worktree {
+        let path = root.join(".gitattributes");
+        let flags = rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW;
+        match rustix::fs::open(&path, flags, rustix::fs::Mode::empty()) {
+            Ok(fd) => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::from(fd)
+                    .take(1 << 24)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| Error::io("read", &path, e))?;
+                if bytes.len() >= 1 << 24 {
+                    return Err(Error::unsupported("large attributes file"));
+                }
+                attrs.push(b"", &bytes);
+            }
+            Err(rustix::io::Errno::NOENT) => attrs.push(b"", b""),
+            Err(e) => return Err(Error::io("open", &path, e.into())),
+        }
+    }
+    Ok(attrs)
 }
 
 pub(super) struct Words {
@@ -270,9 +275,12 @@ impl Output<'_> {
         if self.mode == Mode::Porcelain {
             self.out.push(b' ');
         }
-        self.out.extend_from_slice(self.palette.slot("context", b""));
-        self.out.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
-        self.out.extend_from_slice(self.palette.reset());
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        if !text.is_empty() {
+            self.out.extend_from_slice(self.palette.slot("context", b""));
+            self.out.extend_from_slice(text);
+            self.out.extend_from_slice(self.palette.reset());
+        }
         self.out.push(b'\n');
         if self.mode == Mode::Porcelain {
             self.out.extend_from_slice(b"~\n");
@@ -307,6 +315,23 @@ impl Buffer {
     }
 }
 impl Words {
+    pub(super) fn unified<H: fori_core::HashKind>(
+        &self,
+        text: &mut Workspace,
+        file: &super::render::File<'_, H>,
+        options: fori_diff::text::Unified<'static>,
+        out: &mut Vec<u8>,
+    ) -> Result<fori_diff::text::Stat> {
+        let mut attrs = self.attrs.borrow_mut();
+        if let Attribute::Value(name) = attrs.query(file.path, false).get(b"diff")
+            && builtin::expression(name).is_some()
+            && let Ok(driver) = std::str::from_utf8(name)
+        {
+            let opts = fori_diff::text::Unified { driver, ..options };
+            return text.unified(file.old, file.new, opts, out);
+        }
+        text.unified(file.old, file.new, options, out)
+    }
     pub(super) fn render(
         &self,
         buffer: &mut Buffer,

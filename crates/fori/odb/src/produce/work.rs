@@ -1,6 +1,6 @@
 //! Parallelize both matching and compression. Each job writes a standalone
 //! run: OFS distances are relative, so concatenation needs no backpatching.
-use super::{ObjectStore, Output, PackOptions, Request, Window, families::Family, invalid, prepare};
+use super::{ObjectStore, Output, PackOptions, Reader, Request, Window, families::Family, invalid, prepare};
 use fori_core::{Error, HashKind, Id, Result};
 use std::{
     collections::HashMap,
@@ -10,24 +10,23 @@ use std::{
 };
 
 fn encode<H: HashKind>(
-    store: &ObjectStore<H>,
+    window: &mut Window<H>,
+    reader: &mut Reader<'_, H>,
     plan: &[Request<'_, H>],
     families: &HashMap<Id<H>, Family<H>>,
     options: &PackOptions,
     out: &mut Output<H, impl Write>,
 ) -> Result<()> {
-    let mut window = Window::new(options);
-    let mut reader = store.reader();
     for &req in plan {
-        let ready = prepare(&mut reader, req, options, std::mem::take(&mut window.spare))?;
+        let ready = prepare(reader, req, options, std::mem::take(&mut window.spare))?;
         if let Some(family) = families.get(&req.id) {
             let start = out.pos;
             let mut root = options.clone();
             root.depth = options.depth.checked_sub(family.height).ok_or_else(invalid)?;
-            window.append_with(req, ready, &root, out, Some(&mut reader))?;
+            window.append_with(req, ready, &root, out, Some(reader))?;
             family.emit(req.id, start, options, out)?;
         } else {
-            window.append_with(req, ready, options, out, Some(&mut reader))?;
+            window.append_with(req, ready, options, out, Some(reader))?;
         }
     }
     Ok(())
@@ -42,49 +41,72 @@ pub(super) fn write<H: HashKind>(
     out: &mut Output<H, impl Write>,
 ) -> Result<()> {
     let workers = fori_core::threads(plan.len() / 64).min(if options.threads == 0 { 4 } else { options.threads });
+    let mut serial = || encode(&mut Window::new(options), &mut store.reader(), plan, families, options, out);
     // A preferred base must not land in a different window from its
     // descendants. Large single objects should never be buffered twice.
     if workers < 2 || options.preserve_order || plan.iter().any(|r| r.external || r.size > 1 << 20) {
-        return encode(store, plan, families, options, out);
+        return serial();
     }
     let mut jobs = Vec::new();
-    let mut results = Vec::new();
     let mut rest = plan;
     let target = plan.len().div_ceil(workers * 4).clamp(64, 512);
     while !rest.is_empty() {
-        let mut size = 0;
+        let mut size = 0u64;
         let mut previous = None;
         let mut count = 0;
         for req in rest {
             let name = names.get(&req.id).filter(|&&h| h != 0);
-            if size + req.size > 1 << 20 || count >= target && (name.is_none() || name != previous) {
+            if (size.saturating_add(req.size) > 1 << 20 || count >= target) && (name.is_none() || name != previous) {
                 break;
             }
             previous = name;
-            size += req.size;
+            size = size.saturating_add(req.size);
             count += 1;
         }
         let (chunk, next) = rest.split_at(count);
-        let (tx, rx) = mpsc::sync_channel(0);
-        jobs.push((chunk, tx));
-        results.push(rx);
+        // Never cut a name run at the buffer limit: every cut can
+        // force a second full-size base. Stream these jobs on the writer.
+        jobs.push((chunk, size > 1 << 20));
         rest = next;
     }
-    if jobs.len() == 1 {
-        return encode(store, plan, families, options, out);
+    let direct = jobs.iter().filter(|(_, stream)| *stream).count();
+    if jobs.len() == 1 || direct == jobs.len() {
+        return serial();
     }
     // Workers take the next unstarted run as they finish. Rendezvous limits
     // outstanding output to one run per worker, even if the first is slow.
     let indexed = out.rows.is_some();
-    let queue = Mutex::new(jobs.into_iter());
+    let workers = (workers - usize::from(direct != 0)).min(jobs.len() - direct);
+    let queue = Mutex::new(jobs.iter().filter_map(|&(chunk, stream)| (!stream).then_some(chunk)));
     thread::scope(|scope| {
         let mut handles = Vec::new();
-        for _ in 0..workers.min(results.len()) {
-            let worker = || -> Result<()> {
+        let mut results = Vec::new();
+        let (order, next) = mpsc::sync_channel(workers);
+        for slot in 0..workers {
+            let order = order.clone();
+            let queue = &queue;
+            let (tx, rx) = mpsc::sync_channel(0);
+            results.push(rx);
+            let worker = move || -> Result<()> {
+                let mut window = Window::new(options);
+                let mut reader = store.reader();
                 loop {
-                    let Some((chunk, tx)) = queue.lock().map_err(|_| invalid())?.next() else { break };
+                    // Announce the worker in claim order. Each worker has
+                    // only one outstanding result, so this fits even when
+                    // the writer is busy. No channel per planned run.
+                    let mut pending = queue.lock().map_err(|_| invalid())?;
+                    let Some(chunk) = pending.next() else { break };
+                    if order.send(slot).is_err() {
+                        break;
+                    }
+                    drop(pending);
                     let mut part = Output::segment(indexed);
-                    let result = encode(store, chunk, families, options, &mut part).map(|()| part);
+                    let result = encode(&mut window, &mut reader, chunk, families, options, &mut part).map(|()| part);
+                    // Retain the codecs and scratch space, never the bases
+                    // or offsets: each run starts at a new origin.
+                    window.bases.clear();
+                    window.bytes = 0;
+                    window.written.clear();
                     if tx.send(result).is_err() {
                         break;
                     }
@@ -97,7 +119,14 @@ pub(super) fn write<H: HashKind>(
                     .map_err(|e| Error::io("start compressor", "pack", e))?,
             );
         }
-        for result in results {
+        drop(order);
+        for &(chunk, stream) in &jobs {
+            if stream {
+                encode(&mut Window::new(options), &mut store.reader(), chunk, families, options, out)?;
+                continue;
+            }
+            let slot = next.recv().map_err(|_| invalid())?;
+            let result = results.get(slot).ok_or_else(invalid)?;
             out.join(result.recv().map_err(|_| invalid())??)?;
         }
         for handle in handles {

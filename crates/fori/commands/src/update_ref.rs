@@ -123,7 +123,7 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
 }
 
 fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    if ctx.repo.config.boolean("core.prefersymlinkrefs", false)? {
+    if opts.stdin && ctx.repo.config.boolean("core.prefersymlinkrefs", false)? {
         return Err(Error::unsupported("symbolic link references"));
     }
     if opts.stdin {
@@ -202,7 +202,20 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         }
         Change::Symbolic(RefName::new(target)?)
     } else {
-        let Some(Target::Symbolic(first)) = refs.read(reference)? else {
+        let dest = if opts.delete || opts.immediate {
+            match refs.read(reference)? {
+                Some(Target::Symbolic(first)) => Some(first),
+                _ => None,
+            }
+        } else {
+            let resolved = if name == b"HEAD" {
+                crate::revision::initial_head(ctx, &*refs)?
+            } else {
+                refs.resolve_for_display(reference)?
+            };
+            (resolved.name != name).then_some(resolved.name)
+        };
+        let Some(dest) = dest else {
             let label = String::from_utf8_lossy(name);
             if opts.delete {
                 return Err(Error::invalid(format!("Cannot delete {label}, not a symbolic ref")));
@@ -213,7 +226,6 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
             return Err(Error::invalid(format!("ref {label} is not a symbolic ref")));
         };
         if !opts.delete {
-            let dest = if opts.immediate { first } else { refs.resolve(reference)?.name };
             ctx.line(if opts.short { shorten(&*refs, &dest)? } else { &dest })?;
             return Ok(ExitStatus::Success);
         }
@@ -234,7 +246,7 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
 }
 
 // Non-strict shortening checks only names that would win DWIM resolution.
-fn shorten<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
+pub(crate) fn shorten<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
     let rules: [(&[u8], &[u8]); 6] = [
         (b"", b""),
         (b"refs/", b""),

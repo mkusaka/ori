@@ -177,7 +177,7 @@ fn verify_commit<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool, 
     signature::verify_status(ctx, &payload, &armor, commit.time, raw_status, &mut io::stderr())
 }
 
-fn split_commit<H: HashKind>(
+pub(crate) fn split_commit<H: HashKind>(
     commit: &Commit<'_, H>,
     raw: &[u8],
     payload: &mut Vec<u8>,

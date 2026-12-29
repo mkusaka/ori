@@ -31,7 +31,7 @@ struct Written {
 impl<'a, H: HashKind> Source<'a, H> {
     // A pinned descriptor and v2 CRCs bind each range to this index, even
     // if a simultaneous repack removes the file before writing starts.
-    pub(super) fn select(index: &'a PackIndex<H>, wanted: &mut HashSet<Id<H>>) -> Result<Option<Self>> {
+    pub(super) fn select(index: &'a PackIndex<H>, wanted: &mut HashSet<&Id<H>>) -> Result<Option<Self>> {
         if index.count() == 0 || wanted.is_empty() || index.crc(0)?.is_none() {
             return Ok(None);
         }
@@ -44,7 +44,7 @@ impl<'a, H: HashKind> Source<'a, H> {
             // The sort below restores physical order before any emission.
             #[allow(clippy::iter_over_hash_type)]
             for &id in wanted.iter() {
-                if let Some(pos) = index.find(&id)? {
+                if let Some(pos) = index.find(id)? {
                     selected.push(pos);
                 }
             }

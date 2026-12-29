@@ -225,10 +225,30 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
 fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8], name: &[u8]) -> Result<ExitStatus> {
     let logical = revision::resolve::<H>(ctx, name)?.id;
     if op == b"-e" {
-        return Ok(if store.contains(&logical)? { ExitStatus::Success } else { ExitStatus::Failure });
+        if store.contains(&logical)? {
+            return Ok(ExitStatus::Success);
+        }
+        if crate::submodule::children::partial(&ctx.repo) {
+            match crate::transfer::promisor::ensure(ctx, store, vec![logical]) {
+                Ok(true) => return Ok(ExitStatus::Success),
+                Err(e) if !matches!(e.reason(), fori_core::Reason::Missing(_)) => return Err(e),
+                _ => (),
+            }
+        }
+        return Ok(ExitStatus::Failure);
     }
     let replacements = crate::ranges::replacements(ctx)?;
     let mut id = replacements.resolve(logical)?;
+    let refreshed;
+    let store = if op == b"-p"
+        && crate::submodule::children::partial(&ctx.repo)
+        && crate::transfer::promisor::ensure(ctx, store, vec![id])?
+    {
+        refreshed = ctx.objects::<H>()?;
+        &refreshed
+    } else {
+        store
+    };
     match op {
         b"-t" => ctx.line(store.header(&id)?.0.name().as_bytes())?,
         b"-s" => ctx.line(store.header(&id)?.1.to_string().as_bytes())?,

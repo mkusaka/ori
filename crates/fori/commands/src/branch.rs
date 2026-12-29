@@ -28,6 +28,16 @@ pub(crate) struct List {
 }
 
 impl List {
+    /// The built-in non-verbose format never asks for an ambiguous short
+    /// refname, so it need not enumerate unrelated tags or remote branches.
+    pub(crate) fn plain_prefix(&self) -> &'static [u8] {
+        match (self.custom, self.verbose, self.scope) {
+            (false, 0, Scope::Local) => b"refs/heads/",
+            (false, 0, Scope::Remote) => b"refs/remotes/",
+            _ => b"refs/",
+        }
+    }
+
     pub(crate) fn accepts(&self, name: &[u8]) -> bool {
         let short = if let Some(branch) = name.strip_prefix(b"refs/heads/") {
             if self.scope == Scope::Remote {

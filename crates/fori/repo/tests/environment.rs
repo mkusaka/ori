@@ -17,6 +17,20 @@ fn layouts() {
             assert_eq!(child.layout.objects_dir, cwd.join(".git/objects"));
             assert!(child.layout.alternates.is_empty());
             assert!(Repository::discover_child(&cwd.join("a"), &[]).is_err());
+            let modules = cwd.join(".git/modules");
+            let admin = modules.join("retained");
+            let retained = Repository::discover_absorbed(&admin, &[]).unwrap();
+            assert_eq!(retained.layout.worktree, None);
+            assert_eq!(retained.layout.git_dir, admin);
+            assert_eq!(retained.layout.common_dir, admin);
+            assert_eq!(retained.layout.index_file, admin.join("index"));
+            assert_eq!(retained.layout.objects_dir, admin.join("objects"));
+            assert!(retained.layout.alternates.is_empty());
+            assert_eq!(retained.local_env("GIT_DIR"), None);
+            assert!(!retained.optional_locks);
+            for invalid in ["retained/objects", "link", "redirect", "shared"] {
+                assert!(Repository::discover_absorbed(&modules.join(invalid), &[]).is_err(), "{invalid}");
+            }
             let mut command = Command::new(&git);
             child.child_env(&mut command);
             for key in [
@@ -32,6 +46,7 @@ fn layouts() {
             ] {
                 assert!(env::var_os(key).is_some());
                 assert_eq!(child.local_env(key), None);
+                assert_eq!(retained.local_env(key), None);
                 assert!(command.get_envs().any(|(name, value)| name == key && value.is_none()), "{key}");
             }
             let output = command.args(["rev-parse", "--show-toplevel"]).output().unwrap();
@@ -106,6 +121,16 @@ fn layouts() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr))
     };
     run(&["init", "normal"]);
+    let modules = root.join("normal/.git/modules");
+    fs::create_dir(&modules).unwrap();
+    run(&["init", "--separate-git-dir=normal/.git/modules/retained", "gone"]);
+    run(&["-C", "gone", "config", "core.worktree", "../../../gone"]);
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    std::os::unix::fs::symlink("retained", modules.join("link")).unwrap();
+    fs::write(modules.join("redirect"), b"gitdir: retained\n").unwrap();
+    fs::create_dir(modules.join("shared")).unwrap();
+    fs::copy(modules.join("retained/HEAD"), modules.join("shared/HEAD")).unwrap();
+    fs::write(modules.join("shared/commondir"), b"../retained\n").unwrap();
     run(&["init", "--bare", "bare"]);
     run(&["init", "--bare", "other"]);
     for dir in ["normal/a/b", "normal/.git/alt:one", "normal/.git/alt2", "normal/.git/store", "separate"] {

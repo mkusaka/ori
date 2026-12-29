@@ -125,17 +125,27 @@ fn directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
+enum Names {
+    Standard,
+    FullRepack,
+    MultiIndex,
+}
+
 pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
-    inventory(dir, Vec::new(), false)
+    inventory(dir, Vec::new(), Names::Standard)
+}
+
+pub(super) fn repack_catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
+    inventory(dir, Vec::new(), Names::FullRepack)
 }
 
 /// pack-objects accepts a caller-selected basename. MIDX indexes those
 /// packs too; ordinary loose pruning retains its narrower allow-list.
 pub(super) fn midx_catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
-    inventory(dir, Vec::new(), true)
+    inventory(dir, Vec::new(), Names::MultiIndex)
 }
 
-fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_names: bool) -> Result<Vec<Pack<H>>> {
+fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Names) -> Result<Vec<Pack<H>>> {
     let mut packs = Vec::new();
     if !directory(dir) {
         return Ok(packs);
@@ -145,6 +155,28 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_nam
         if idx.extension().is_none_or(|ext| ext != "idx") {
             continue;
         }
+        let Some(stem) = idx.file_stem().map(OsStrExt::as_bytes) else { continue };
+        let name = if let Some(tmp) = stem.strip_prefix(b".tmp-") {
+            // A foreign repack publishes .tmp-PID-pack-<digest>. Never use
+            // those files, even if its PID is absent in our namespace.
+            let mut parts = tmp.splitn(2, |&b| b == b'-');
+            let (Some(pid), Some(hash)) = (parts.next(), parts.next()) else { continue };
+            if !matches!(names, Names::FullRepack)
+                || pid.is_empty()
+                || pid.starts_with(b"0")
+                || !pid.iter().all(u8::is_ascii_digit)
+                || std::str::from_utf8(pid).ok().and_then(|s| s.parse::<i32>().ok()).is_none()
+                || hash.len() != 2 * H::LEN
+                || !hash.iter().all(u8::is_ascii_hexdigit)
+            {
+                continue;
+            }
+            Some(hash)
+        } else if matches!(names, Names::MultiIndex) {
+            stem.rsplit(|&b| b == b'-').next()
+        } else {
+            stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
+        };
         let path = idx.with_extension("pack");
         let Some(pack) = Stamp::get(&path)? else { continue };
         let Some(index) = Stamp::get(&idx)? else { continue };
@@ -159,12 +191,6 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_nam
         let bytes = fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
         let catalog = PackIndex::<H>::parse(path.clone(), bytes)?;
         catalog.verify_checksum()?;
-        let Some(stem) = idx.file_stem().map(OsStrExt::as_bytes) else { continue };
-        let name = if custom_names {
-            stem.rsplit(|&b| b == b'-').next()
-        } else {
-            stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
-        };
         if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
@@ -203,7 +229,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     let pack_dir = root.join("pack");
-    let mut packs = inventory(&pack_dir, replacements, false)?;
+    let mut packs = inventory(&pack_dir, replacements, Names::Standard)?;
     let mut candidates = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
@@ -263,15 +289,8 @@ pub(super) fn duplicates_with<H: HashKind>(
             eprintln!("warning: cannot remove {}: {err}", path.display());
         }
     }
-    if dry {
-        return Ok(ExitStatus::Success);
-    }
-    for prefix in 0..=255 {
-        let dir = root.join(format!("{prefix:02x}"));
-        if directory(&dir) {
-            let _ = fs::remove_dir(dir);
-        }
-    }
+    // Keep empty fanout directories. A writer may already have checked
+    // one before migrating its first loose object into it.
     Ok(ExitStatus::Success)
 }
 

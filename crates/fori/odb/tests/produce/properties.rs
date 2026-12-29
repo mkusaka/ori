@@ -57,6 +57,13 @@ fn round_trip<H: HashKind>() -> Test {
         let mut pack = Vec::new();
         let sum = store.pack_new(&objects, &opts, &mut pack)?;
         validate(&pack, sum, &ids, opts.depth)?;
+        if threads == 2 {
+            // Reject the first run after accepting the PACK header. Other
+            // workers may already be waiting to deliver their results.
+            let mut header = [0; 12];
+            assert!(store.pack_new(&objects, &opts, &mut header[..]).is_err());
+            assert_eq!(Some(header.as_slice()), pack.get(..12));
+        }
     }
     Ok(())
 }
@@ -136,10 +143,27 @@ fn named_pairs<H: HashKind>() -> Test {
             names.insert(id, name);
         }
     }
+    // An oversized name run in between smaller jobs should keep a
+    // single shared base, without buffering the whole run on a worker.
+    let mut seed = 1741u32;
+    let mut body: Vec<_> = (0..16384)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    for version in 0..66u8 {
+        *body.get_mut(8211).ok_or("short fixture")? = version;
+        let id = store.write(ObjectKind::Blob, &body)?;
+        ids.push(id);
+        names.insert(id, 40);
+    }
     let options = PackOptions { threads: 2, depth: 1, window: 1, delta_base_offset: true, ..Default::default() };
     let mut pack = Vec::new();
     let (sum, stats) = store.write_named_pack_stats(&ids, &[], &names, &options, &mut pack)?;
-    assert_eq!(stats.deltas, 80);
+    assert_eq!(stats.deltas, 80 + 65);
     validate(&pack, sum, &ids, 1)?;
     // Installation also concatenates runs, rebasing both offsets and
     // the reverse index's order numbers rather than the OFS payloads.

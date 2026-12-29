@@ -409,8 +409,11 @@ impl<H: HashKind> ObjectStore<H> {
                         };
                         let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
                         let buf = &mut scratch.output;
-                        if buf.is_empty() {
-                            buf.resize(131072, 0);
+                        // Small commits need not zero the whole streaming buffer.
+                        // Still validate objects up to 128 KiB before writing.
+                        let capacity = if size <= 4096 { 4096 } else { 131072 };
+                        if buf.len() < capacity {
+                            buf.resize(capacity, 0);
                         }
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;

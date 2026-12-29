@@ -1,0 +1,108 @@
+//! Resolve references before initializing the destination. Like the local
+//! source, references are repositories, not arbitrary object directory names.
+use super::{Config, Error, Format, OsStr, OsStrExt, OsString, Path, PathBuf, Repository, Result, fs};
+
+pub(super) fn protected(cwd: &Path, config: &Config, overrides: &[OsString]) -> Vec<OsString> {
+    // Changing the discovery root must not grant safe.directory=. to the
+    // source. Preserve only the caller's protected settings after a reset.
+    let mut args = overrides.to_vec();
+    args.push("safe.directory=".into());
+    for (_, key, value) in config.entries() {
+        if key == b"safe.directory" {
+            let mut setting = OsString::from("safe.directory=");
+            setting.push(match value {
+                Some(b".") => cwd.as_os_str(),
+                other => OsStr::from_bytes(other.unwrap_or_default()),
+            });
+            args.push(setting);
+        }
+    }
+    args
+}
+
+pub(super) fn resolve(
+    cwd: &Path,
+    args: &[OsString],
+    name: &Path,
+    optional: bool,
+    format: Format,
+) -> Result<Option<PathBuf>> {
+    let dir = cwd.join(name);
+    let git = if dir.is_dir() { Repository::resolve_git_dir(cwd, &dir.join(".git"))? } else { None };
+    let git = match git {
+        Some(path) => Some(path),
+        None => Repository::resolve_git_dir(cwd, &dir)?,
+    };
+    let Some(git) = git else {
+        if optional {
+            eprintln!(
+                "info: Could not add alternate for '{}': reference repository '{}' is not a local repository.",
+                name.display(),
+                name.display()
+            );
+            return Ok(None);
+        }
+        return Err(Error::invalid(format!("reference repository '{}' is not a local repository.", name.display())));
+    };
+    let root = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
+    let layout = Repository::discover(&root, args)?.layout;
+    if layout.git_dir != root
+        || layout.format != format
+        || layout.partial_clone.is_some()
+        || layout.objects_dir != layout.common_dir.join("objects")
+        || layout.common_dir.join("shallow").exists()
+        || layout.common_dir.join("info/grafts").exists()
+    {
+        return Err(Error::unsupported("nonstandard, shallow or incompatible clone reference"));
+    }
+    check(&layout.objects_dir)?;
+    Ok(Some(layout.objects_dir))
+}
+
+fn check(dir: &Path) -> Result<()> {
+    if !dir.is_absolute()
+        || dir.as_os_str().as_bytes().iter().any(|b| matches!(b, b'\r' | b'\n'))
+        || !dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?.is_dir()
+    {
+        return Err(Error::invalid("invalid alternate object directory"));
+    }
+    Ok(())
+}
+
+pub(super) fn inherited(src: &Path, dest: &mut Vec<PathBuf>) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    check(src)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = open(src, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|e| Error::io("open", src, e.into()))?;
+    let info = match openat(&dir, "info", flags | OFlags::DIRECTORY, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(Error::io("open", src.join("info"), e.into())),
+    };
+    let path = src.join("info/alternates");
+    let file = match openat(&info, "alternates", flags | OFlags::NONBLOCK, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(Error::io("open", &path, e.into())),
+    };
+    let mut data = Vec::new();
+    if !file.metadata().map_err(|e| Error::io("stat", &path, e))?.is_file()
+        || file.take(1048577).read_to_end(&mut data).map_err(|e| Error::io("read", &path, e))? > 1048576
+    {
+        return Err(Error::unsupported("nonregular or large alternates file"));
+    }
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        if line.starts_with(b"\"") {
+            return Err(Error::unsupported("quoted local alternate"));
+        }
+        let name = src.join(OsStr::from_bytes(line));
+        let dir = name.canonicalize().map_err(|e| Error::io("resolve", &name, e))?;
+        check(&dir)?;
+        dest.push(dir);
+    }
+    Ok(())
+}

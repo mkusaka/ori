@@ -245,6 +245,25 @@ def backfill(r):
     yield step('backfill', '--no-sparse')
 
 
+def repo_structure(r):
+    yield step('repo', 'structure')
+    yield step('repo', 'structure', '--format=lines')
+    seed(r)
+    r.setup('tag', '-a', 'annotated', '-m', 'tag')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('update-ref', 'refs/custom/testing', 'HEAD')
+    r.write('d/b', b'x' * 3400)
+    r.write('duplicate', b'first\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'second commit')
+    r.setup('hash-object', '-w', '--stdin', data=b'unreachable')
+    yield step('repo', 'structure', '--no-progress')
+    yield step('repo', 'structure', '--format=lines')
+    yield step('repo', 'structure', '--format=table', '-z')
+    r.setup('repack', '-adq')
+    yield step('repo', 'structure', '--format=nul')
+
+
 def repo_info(r):
     yield step('repo', 'info', '--keys')
     yield step('repo', 'info', '-z', '--keys')
@@ -350,6 +369,11 @@ def format_rev(r):
     r.setup('commit', '--allow-empty', '-qm', 'second')
     tip, tree, tag = (r.setup('rev-parse', arg).strip() for arg in ('HEAD', 'HEAD^{tree}', 'version'))
     text = b'fixed in ' + tip + b', not ' + tree + b'.\n' + tip + b' ' + tip + b'\n' + tag + b'\n'
+    r.setup('notes', 'add', '-m', 'default')
+    r.setup('notes', '--ref=review', 'add', '-m', 'custom')
+    yield step('format-rev', '--stdin-mode=revs', '--format=tformat:%N', data=b'HEAD\nHEAD~\n')
+    yield step('format-rev', '--stdin-mode=revs', '--format=%N', '--notes=review', data=b'HEAD\n')
+    yield step('format-rev', '--stdin-mode=text', '--format=%s:%N', '--notes=*', data=text)
     yield step('format-rev', '--stdin-mode=text', '--format=reference', data=text)
     yield step('format-rev', '--stdin-mode=text', '--format=%s', '-z', data=text.replace(b'\n', b'\0'))
     yield step('format-rev', '--stdin-mode=revs', '--format=%h %s %aI', data=b'HEAD\nHEAD~\nversion')
@@ -598,6 +622,67 @@ def submodule_foreach(r):
     yield step('submodule', 'foreach', '--recursive', show)
 
 
+def submodule_add(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    for path in ('lib/one', 'two'):
+        r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, path)
+        r.write(path + '/file', b'child\n')
+        r.setup('-C', path, 'add', 'file')
+        r.setup('-C', path, '-c', 'maintenance.auto=false', 'commit', '-qm', path)
+    yield step('submodule', 'add', '--name', 'first', '-b', 'main', 'https://example.org/first', 'lib/one')
+    assert r.setup('config', 'submodule.first.url') == b'https://example.org/first\n'
+    assert r.setup('config', 'submodule.first.active') == b'true\n'
+    assert r.setup('show', ':.gitmodules') == (r.root / '.gitmodules').read_bytes()
+    yield step('submodule', '--quiet', 'add', 'https://example.org/two.git')
+    assert r.setup('config', 'submodule.two.url') == b'https://example.org/two.git\n'
+    assert r.setup('show', ':.gitmodules') == (r.root / '.gitmodules').read_bytes()
+    yield step('submodule', 'status')
+
+
+def submodule_summary(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, 'lib/one')
+    def change(name):
+        r.write('lib/one/tracked', name.encode() + b'\n')
+        r.setup('-C', 'lib/one', 'add', 'tracked')
+        r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qm', name)
+    change('start')
+    change('second')
+    r.setup('add', 'lib/one')
+    yield step('submodule', 'summary')
+    yield step('-C', 'lib', 'submodule', 'summary', 'one')
+    r.setup('commit', '-qm', 'gitlink')
+    change('next')
+    change('last')
+    yield step('submodule', 'summary', '--files')
+    yield step('submodule', 'summary', '--summary-limit=1')
+    r.setup('add', 'lib/one')
+    yield step('submodule', 'summary', '--cached')
+    r.setup('-C', 'lib/one', 'reset', '--hard', 'HEAD~2')
+    yield step('submodule', 'summary', '--files', '-n', '1')
+    yield step('submodule', 'summary', 'HEAD^')
+    yield step('submodule', 'summary', '--files', '--cached')
+    change('diverged')
+    yield step('submodule', 'summary', '--files')
+    yield step('submodule', 'summary', '--files', '-n', '2')
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'blob\n').strip().decode('ascii')
+    r.setup('update-index', '--add', '--cacheinfo', '100644', blob, 'lib/one')
+    yield step('submodule', 'summary', '--files')
+    yield step('submodule', 'summary', '--cached')
+    yield step('submodule', 'summary', '--for-status')
+    (r.root / 'lib/one').rename(r.root / 'saved')
+    r.write('lib/one', b'blob\n')
+    yield step('submodule', 'summary')
+    r.setup('commit', '-qm', 'replace with blob')
+    (r.root / 'lib/one').unlink()
+    (r.root / 'saved').rename(r.root / 'lib/one')
+    r.setup('update-index', '--remove', '--force-remove', 'lib/one')
+    r.setup('add', 'lib/one')
+    yield step('submodule', 'summary', '--cached')
+
+
 def submodule_deinit(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
@@ -648,6 +733,15 @@ def submodule_update(r):
     r.write('lib/one/tracked', b'changed\n')
     yield step('-C', 'lib', 'submodule', 'update', '--force', 'one')
     assert (r.root / 'lib/one/tracked').read_bytes() == b'base\n'
+    r.setup('-C', 'lib/one', 'remote', 'add', 'source', 'https://example.org/child')
+    r.setup('-C', 'lib/one', 'update-ref', 'refs/remotes/source/main', 'main')
+    r.setup('-C', 'lib/one', 'symbolic-ref', 'refs/remotes/source/HEAD', 'refs/remotes/source/main')
+    yield step('submodule', 'update', '--remote', '--no-fetch')
+    assert (r.root / 'lib/one/tracked').read_bytes() == b'next\n'
+    r.setup('config', 'submodule.child.branch', '.')
+    yield step('submodule', 'update', '--remote', '-N', 'lib/one')
+    r.setup('config', 'submodule.child.branch', 'missing')
+    yield step('submodule', 'update', '--remote', '-N')
     r.setup('config', 'submodule.child.update', 'none')
     yield step('submodule', 'update')
     yield step('submodule', '--quiet', 'update', '--checkout')
@@ -828,9 +922,9 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.history-fixup': history_fixup, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.history-fixup': history_fixup, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
-         'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info,
+         'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,
          'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive, 'rest.merge-resolve': merge_resolve, 'rest.merge-octopus': merge_octopus,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,

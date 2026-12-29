@@ -19,6 +19,10 @@ def searches(r):
     r.write('a', b'first\nend\n')
     yield step('diff', '-G^end', '--name-only')
     yield step('diff', '-Ssecond', '--stat')
+    yield step('-c', 'diff.srcPrefix=x/', 'diff', '--dst-prefix=y/')
+    yield step('-c', 'diff.dstPrefix=y/', 'diff', '--default-prefix')
+    yield step('-c', 'log.showRoot=false', 'log', '-p', '--format=%s')
+    yield step('-c', 'log.showRoot=false', 'log', '-p', '--root', '--format=%s')
 
 
 def distribution(r):
@@ -41,6 +45,7 @@ def no_index(r):
     r.write('two/c/d', b'new\n')
     yield step('diff', '--no-index', 'one/a', 'two/a')
     yield step('diff', '--no-index', '--numstat', 'one/a', 'two/a')
+    yield step('diff', '--no-index', '--raw', '-p', 'one/a', 'two/a')
     yield step('diff', '--no-index', '--name-status', 'one', 'two', ':!a')
     yield step('diff', '--no-index', '-R', 'one/a', 'two')
     yield step('diff', '--no-index', 'one/b', 'two/b')
@@ -60,5 +65,44 @@ def words(r):
     yield step('diff', '--no-index', '--word-diff-regex=[0-9]+', 'before', 'after')
 
 
-cases = {'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
+def local_description(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.write('other', b'side\n')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'side')
+    r.setup('checkout', '-q', '-')
+    r.write('ours', b'main\n')
+    r.setup('add', 'ours')
+    r.setup('commit', '-qm', 'ours')
+    yield step('pull', '-q', '-s', 'ours', '--no-edit', '--no-rebase', '.', 'side')
+    yield step('show', '-s', '--format=%s')
+    yield step('show', '--first-parent', '--format=%s')
+    yield step('log', '--diff-merges=first-parent', '-p', '--format=%s')
+    yield step('diff', 'HEAD', 'HEAD^', 'side')
+    r.write('series', b'resolution\n')
+    r.setup('add', 'series')
+    r.setup('commit', '-qm', 'resolution')
+    yield step('diff', 'HEAD', 'HEAD^^', 'side')
+    yield step('whatchanged', '--i-still-use-this', '--patch-with-stat', '-1')
+    yield step('-c', 'log.showRoot=false', 'whatchanged', '--i-still-use-this', '--patch-with-stat')
+
+
+def ranges(r):
+    seed(r)
+    r.setup('branch', 'base')
+    for side in ('first', 'second'):
+        r.setup('checkout', '-qb', side, 'base')
+        r.write('series', b'content\n')
+        r.setup('add', 'series')
+        r.setup('commit', '-qm', 'change ' + side)
+        r.setup('notes', 'add', '-m', side)
+        r.setup('notes', '--ref=extra', 'add', '-m', 'extra ' + side)
+    yield step('range-diff', '--no-color', 'first^!', 'second^-1')
+    yield step('range-diff', '--no-notes', 'first^!', 'second^-')
+    yield step('range-diff', '--notes=extra', 'base..first', 'base..second')
+    yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
+
+
+cases = {'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

@@ -224,11 +224,10 @@ impl<H: HashKind> Search<'_, H> {
             return self.cached(image, &paths, &ids, out);
         }
         let scan;
-        if matches!(self.opts.source, Source::Untracked | Source::Directory) {
-            let how = if self.opts.source == Source::Directory { Untracked::Unfiltered } else { Untracked::All };
-            scan = fori_work::scan(self.repo, image, how)?;
+        if self.opts.source == Source::Untracked {
+            scan = fori_work::scan(self.repo, image, Untracked::All)?;
             for path in scan.untracked.iter() {
-                if self.selected(path, &mut scratch)? {
+                if !path.ends_with(b"/") && self.selected(path, &mut scratch)? {
                     paths.push(path);
                 }
             }

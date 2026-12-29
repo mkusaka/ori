@@ -8,6 +8,7 @@ use fori_odb::ObjectStore;
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 struct Settings {
+    notes: crate::log::notes::Selection,
     abbrev: Option<usize>,
     factor: usize,
     context: usize,
@@ -33,14 +34,46 @@ impl Patch {
 fn span(base: &[u8], tip: &[u8]) -> Vec<u8> {
     [base, b"..", tip].concat()
 }
+fn series(arg: &[u8]) -> Result<Vec<u8>> {
+    // A message-search expression may itself contain two dots.
+    let revision = arg.windows(3).position(|w| w == b"^{/").and_then(|at| arg.get(..at)).unwrap_or(arg);
+    if revision.windows(2).any(|w| w == b"..") || arg.ends_with(b"^!") {
+        return Ok(arg.to_vec());
+    }
+    if let Some(at) = arg.windows(2).rposition(|w| w == b"^-") {
+        let (tip, suffix) = arg.split_at(at);
+        let n = suffix.strip_prefix(b"^-").unwrap_or_default();
+        if !tip.is_empty() && n.iter().all(u8::is_ascii_digit) && n != b"0" {
+            let parent = if n.is_empty() { b"1".as_slice() } else { n };
+            return Ok([tip, b"^", parent, b"..", tip].concat());
+        }
+    }
+    Err(Error::invalid(format!("not a commit range: '{}'", String::from_utf8_lossy(arg))))
+}
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Settings { abbrev: None, factor: 60, context: 3, summary: false, left: true, right: true };
+    let mut opts = Settings {
+        notes: crate::log::notes::Selection { enabled: Some(true), ..Default::default() },
+        abbrev: None,
+        factor: 60,
+        context: 3,
+        summary: false,
+        left: true,
+        right: true,
+    };
     let mut names = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--no-color" | b"--no-dual-color" => (),
+            // Submodule display affects the outer diff only. The series reader
+            // always requests short gitlink patches, independent of user config.
+            b"--no-color" | b"--no-dual-color" | b"--submodule=short" | b"--submodule=log" => (),
             b"-s" | b"--no-patch" => opts.summary = true,
+            b"--no-notes" => opts.notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
+            b"--notes" => {
+                opts.notes.enabled = Some(true);
+                opts.notes.defaults = true;
+            }
+            _ if let Some(name) = arg.strip_prefix(b"--notes=") => opts.notes.add(name),
             b"--left-only" => opts.right = false,
             b"--right-only" => opts.left = false,
             b"--" if args.len() == 0 => break,
@@ -60,7 +93,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let (a, b) = match names.as_slice() {
         [base, first, second] => (span(base, first), span(base, second)),
-        [a, b] if [a, b].iter().all(|s| s.windows(2).any(|w| w == b"..")) => (a.to_vec(), b.to_vec()),
+        [a, b] => (series(a)?, series(b)?),
         [both] if let Some(i) = both.windows(3).position(|s| s == b"...") => {
             let (a, b) = both.split_at(i);
             let b = b.strip_prefix(b"...").unwrap_or_default();
@@ -73,11 +106,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha256 => compare::<Sha256>(ctx, &a, &b, opts),
     }
 }
-fn read<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, range: &[u8], minimum: usize) -> Result<Vec<Patch>> {
+fn read<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    range: &[u8],
+    minimum: usize,
+    notes: &mut [crate::log::notes::Source<H>],
+) -> Result<Vec<Patch>> {
     let mut history = ranges::history(ctx, store)?;
     let mut selection = ranges::Range::default();
     selection.add(ctx, store, &mut history, range)?;
-    let diff = LogDiff::parse(ctx, &["-p".into(), "--no-color".into()])?;
+    let diff = LogDiff::parse(
+        ctx,
+        &["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into()],
+    )?;
     let mut opts = Options { reverse: true, ..Default::default() };
     opts.parents.max = Some(1);
     let mut walk = history.excluding(&selection.tips, &selection.negative, opts)?;
@@ -114,6 +156,9 @@ fn read<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, range: &[u8], mi
                 }
                 full.extend_from_slice(line);
                 full.push(b'\n');
+            }
+            for source in notes.iter_mut() {
+                source.range_section(store, id, &mut scratch, &mut full)?;
             }
             let parent = commit.parents().next().map(|id| revision::tree(store, id, &mut scratch)).transpose()?;
             body.clear();
@@ -213,8 +258,9 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, a: &[u8], b: &[u8], settings: Set
         None => revision::minimum(&ctx.repo.config, &store)?,
         Some(n) => n.clamp(4, H::LEN * 2),
     };
-    let mut left = read(ctx, &store, a, minimum)?;
-    let mut right = read(ctx, &store, b, minimum)?;
+    let mut notes = settings.notes.resolve(ctx, &store)?;
+    let mut left = read(ctx, &store, a, minimum, &mut notes)?;
+    let mut right = read(ctx, &store, b, minimum, &mut notes)?;
     matching::pair(&mut left, &mut right, settings.factor)?;
     let width = (left.len().max(right.len()) + 1).to_string().len();
     let mut out = Output { settings, width, buf: Vec::new(), workspace: Workspace::default(), dashes: Vec::new() };

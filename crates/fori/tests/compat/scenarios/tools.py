@@ -5,6 +5,9 @@ def browser(r):
     r.setup('config', 'browser.capture.cmd', 'printf "%s\\n" >urls')
     r.setup('config', 'web.browser', 'capture')
     yield step('web--browse', 'https://example.invalid/?a&b', 'a; b', '$(false)')
+    r.setup('config', 'help.htmlpath', 'https://example.invalid/docs')
+    r.setup('config', 'help.browser', 'capture')
+    yield step('help', '--web', 'status')
     r.setup('config', 'browser.capture.cmd', 'exit 17; :')
     yield step('web--browse', '--browser=capture', 'url')
 
@@ -61,6 +64,10 @@ def diff_paths(r):
             '"$GIT_EXTERNAL_DIFF" "$GIT_WORK_TREE" "$GIT_DIFFTOOL_NO_PROMPT" "$GIT_DIFFTOOL_TRUST_EXIT_CODE" >seen; '
             'env | grep -E "^(LOCAL|BASE|MERGED|REMOTE)=" >>seen; cat "$LOCAL" "$REMOTE" >>seen')
     yield step('difftool', '-y', '-t', 'probe')
+    r.setup('config', 'diff.tool', 'probe')
+    r.setup('config', 'difftool.prompt', 'false')
+    yield step('difftool--helper', 'dir/with spaces.txt', 'dir/with spaces.txt', '0', '100644',
+               'dir/with spaces.txt', '0', '100644')
     r.write('a', b'new a\n')
     r.write('z', b'new z\n')
     r.setup('add', 'a', 'z', 'dir')

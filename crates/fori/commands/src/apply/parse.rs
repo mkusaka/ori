@@ -7,6 +7,8 @@ use fori_core::{Error, RepoPath, Result};
 
 #[derive(Default)]
 pub(super) struct Patch<'a> {
+    pub source: &'a [u8],
+    pub input: &'a [u8],
     pub old: Option<Vec<u8>>,
     pub new: Option<Vec<u8>>,
     pub before: Option<u32>,
@@ -184,7 +186,7 @@ fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()
 pub(super) fn parse<'a>(input: &'a [u8], opts: &Options) -> Result<Vec<Patch<'a>>> {
     named(input, opts, b"<stdin>")
 }
-pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &[u8]) -> Result<Vec<Patch<'a>>> {
+pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -> Result<Vec<Patch<'a>>> {
     let original = input;
     // Compute line numbers on the error path only. All slices here are
     // unconsumed suffixes of this particular input, not patch line counts.
@@ -208,7 +210,7 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &[u8]) -> R
             input = rest;
             continue;
         }
-        let mut p = Patch::default();
+        let mut p = Patch { source, input: original, ..Patch::default() };
         if header.is_some() {
             input = rest;
             while !input.is_empty() {

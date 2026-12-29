@@ -27,7 +27,17 @@ pub(crate) fn objects<H: HashKind>(
         return Ok(plan);
     }
     let mut seen = HashSet::new();
-    let bases = crate::pack_objects::closure(store, history, bases, &mut seen)?;
+    // A receive-pack .have may name a locally present commit whose tree
+    // or parents we never fetched. Its closure is only an optimization:
+    // discard the partial exclusion set and require the full positive walk.
+    let bases = match crate::pack_objects::closure(store, history, bases, &mut seen) {
+        Ok(bases) => bases,
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+            seen.clear();
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
     let ids = crate::pack_objects::closure(store, history, tips, &mut seen)?;
     Ok(Objects { ids, bases })
 }

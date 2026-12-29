@@ -87,8 +87,16 @@ impl Read for Timed<'_> {
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.stream.set_read_timeout(Some(left))?;
-        let n = self.stream.read(buf)?;
+        let n = match self.stream.set_read_timeout(Some(left)) {
+            Ok(()) => self.stream.read(buf)?,
+            // Darwin rejects SO_RCVTIMEO after the peer closes, even if
+            // the last pkt-line is queued. Never block without the timer.
+            #[cfg(target_os = "macos")]
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                rustix::net::recv(self.stream, buf, rustix::net::RecvFlags::DONTWAIT)?.0
+            }
+            Err(e) => return Err(e),
+        };
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -240,6 +248,18 @@ pub fn hook(command: std::process::Command, limit: usize) -> io::Result<Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_frame_survives_peer_close() -> io::Result<()> {
+        let (mut a, b) = UnixStream::pair()?;
+        a.write_all(b"FW01")?;
+        let mut input = Timed { stream: &b, deadline: Instant::now() + Duration::from_secs(60) };
+        assert_eq!(fixed::<2>(&mut input)?, *b"FW");
+        drop(a);
+        assert_eq!(fixed::<2>(&mut input)?, *b"01");
+        assert_eq!(fixed::<1>(&mut input).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
 
     #[test]
     fn late_fragment_is_not_coverage() -> io::Result<()> {

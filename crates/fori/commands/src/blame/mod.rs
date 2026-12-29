@@ -436,7 +436,13 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
     let tree = history.get(position)?.tree;
     let mut reader = store.reader();
-    let mut bases: Vec<_> = trace::start(&mut reader, position, tree, &opts.path)?.into_iter().collect();
+    let ignored = ignore::resolve(ctx, &store, &opts)?;
+    // Pattern ranges, copy sources and worktree filters can still refuse.
+    // Do not publish a promisor pack before those checks.
+    let lazy =
+        (opts.revision.is_some() && opts.contents.is_none() && opts.ranges.is_empty() && opts.move_score.is_none())
+            .then_some((&*ctx, &store));
+    let mut bases: Vec<_> = trace::start(&mut reader, lazy, position, tree, &opts.path)?.into_iter().collect();
     if opts.revision.is_none() && !opts.first {
         let path = ctx.repo.layout.git_dir.join("MERGE_HEAD");
         let raw = match std::fs::read(&path) {
@@ -447,7 +453,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         for line in raw.split_inclusive(|&b| b == b'\n') {
             let id = Id::<H>::from_hex(line.trim_ascii_end()).ok_or_else(|| Error::invalid("invalid MERGE_HEAD"))?;
             let parent = history.position(id)?;
-            if let Some(base) = trace::start(&mut reader, parent, history.get(parent)?.tree, &opts.path)? {
+            if let Some(base) = trace::start(&mut reader, None, parent, history.get(parent)?.tree, &opts.path)? {
                 bases.push(base);
             }
         }
@@ -464,7 +470,6 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             return Err(Error::unsupported("blame copies for newly staged path"));
         }
     }
-    let ignored = ignore::resolve(ctx, &store, &opts)?;
     let modified = if let Some(source) = &opts.contents {
         if source == "-" {
             let mut buf = Vec::new();
@@ -507,7 +512,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let lines = opts.selected(final_data, finder)?;
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
     let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
-    let credits = trace.run(bases, final_data, lines, image.as_ref())?;
+    let credits = trace.run(lazy, bases, final_data, lines, image.as_ref())?;
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
     ctx.out.write_all(&output).map_err(output_error)?;
     Ok(ExitStatus::Success)

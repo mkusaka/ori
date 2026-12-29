@@ -177,7 +177,15 @@ impl<H: HashKind> Search<'_, H> {
         for chunk in ids.chunks(512) {
             for result in reader.read_into(chunk, &mut page) {
                 let path = paths.next().ok_or_else(|| Error::corrupt("missing grep path"))?;
-                let data = match result? {
+                let data = match result.map_err(|e| {
+                    if matches!(e.reason(), fori_core::Reason::Missing(_))
+                        && crate::submodule::children::partial(self.repo)
+                    {
+                        Error::unsupported("grep requires promised blobs")
+                    } else {
+                        e
+                    }
+                })? {
                     Body::Bytes(ObjectKind::Blob, bytes) => bytes,
                     Body::Stream(id) if reader.read(&id, &mut large)? == ObjectKind::Blob => large.as_slice(),
                     _ => return Err(Error::corrupt("expected grep blob")),

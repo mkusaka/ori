@@ -62,7 +62,18 @@ def writers(repo, fori, seconds):
             if i < 4:
                 prefix = ['-C', f'../worker-{i}']
                 repo.write(f'../worker-{i}/a', content)
-                repo.setup(*prefix, 'add', 'a')
+                # A concurrent collector can remove an empty fanout while
+                # Git is moving staged data into it. Retry only this setup
+                # race, with identical bytes and before issuing the commit.
+                for attempt in range(3):
+                    status, _, err = repo.call(repo.git, [*prefix, 'add', 'a'])
+                    if not status:
+                        break
+                    if (attempt == 2 or b'unable to migrate temporary objects' not in err
+                            or b'No such file or directory' not in err):
+                        raise AssertionError((name, 'add', status, err))
+                    print('retry staging', name, err[:500], flush=True)
+                    sleep(0.1)
                 cmd = [*prefix, 'commit', '-qm', name]
                 rev = f'worker-{i}'
             elif i < 8:

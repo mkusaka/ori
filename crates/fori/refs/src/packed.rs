@@ -27,6 +27,20 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
     }
 
     pub(crate) fn parse_in(input: &'a [u8], common: Option<&std::path::Path>) -> Result<Self> {
+        Self::select(input, common, None)
+    }
+
+    /// Point queries on sorted images retain only the requested row. Still
+    /// validate every record, ordering and peel before returning the answer.
+    pub(crate) fn lookup(
+        input: &'a [u8],
+        common: &std::path::Path,
+        name: RefName<'_>,
+    ) -> Result<Option<PackedRef<'a, H>>> {
+        Ok(Self::select(input, Some(common), Some(name))?.get(name))
+    }
+
+    fn select(input: &'a [u8], common: Option<&std::path::Path>, wanted: Option<RefName<'_>>) -> Result<Self> {
         let bad_line = |reason: &str, line: &[u8]| {
             let Some(common) = common else { return malformed() };
             let path = common.join("packed-refs");
@@ -56,6 +70,7 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
             }
         }
         let mut records = Vec::new();
+        let mut previous = None;
         while let Some(line) = lines.next() {
             let unexpected = || bad_line("unexpected", line);
             let (hex, rest) =
@@ -69,13 +84,21 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
             } else {
                 Peel::Unknown
             };
+            if sorted {
+                if previous.replace(name).is_some_and(|old| old >= name) {
+                    return Err(malformed());
+                }
+                if wanted.is_some_and(|key| key != name) {
+                    continue;
+                }
+            }
             records.push(PackedRef { name, id, peel });
         }
         if !sorted {
             records.sort_unstable_by_key(|record| record.name);
-        }
-        if !records.is_sorted_by(|a, b| a.name < b.name) {
-            return Err(malformed());
+            if !records.is_sorted_by(|a, b| a.name < b.name) {
+                return Err(malformed());
+            }
         }
         Ok(Self(records))
     }

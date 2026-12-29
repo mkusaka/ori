@@ -91,6 +91,13 @@ def apply_text(r):
     yield step('apply', data=patch)
     yield step('apply', '-R', data=patch)
     yield step('apply', '--reject', data=patch.replace(b'-three', b'-bad'))
+    r.write('f', b'other\ntwo\nthree\nfour\nfive\n')
+    yield step('apply', '-C1', data=b'--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n one\n two\n-three\n+new\n four\n five\n')
+    yield step('apply', '--recount', '-p2', data=b'--- a/sub/f\n+++ b/sub/f\n@@ -2,9 +2,9 @@\n two\n-new\n+three\n four\n')
+    yield step('apply', '--unidiff-zero', data=b'--- a/f\n+++ b/f\n@@ -3 +3 @@\n-three\n+edited\n')
+    dirty = b'--- a/f\n+++ b/f\n@@ -2,3 +2,3 @@\n two\n-edited\n+new  \n four\n'
+    yield step('apply', '--whitespace=error', data=dirty)
+    yield step('apply', '--whitespace=fix', data=dirty)
 
 
 def apply_multiple(r):

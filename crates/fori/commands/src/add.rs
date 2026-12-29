@@ -323,7 +323,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         None
     };
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, preview, watch)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, preview, watch, None)?;
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         locked.check(ctx, updates)?.publish(ctx)?;
@@ -387,7 +387,7 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch, None)?;
     if !opts.dry && !updates.is_empty() {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
@@ -448,10 +448,20 @@ pub(super) fn selected<H: HashKind>(
     specs: &[Vec<u8>],
     removed: &[Vec<u8>],
 ) -> Result<(working::LockedIndex<H>, Updates<H>)> {
+    selected_with_blobs(ctx, base, specs, removed, None)
+}
+
+pub(super) fn selected_with_blobs<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+    specs: &[Vec<u8>],
+    removed: &[Vec<u8>],
+    blobs: Option<&mut crate::commit::summary::Blobs<H>>,
+) -> Result<(working::LockedIndex<H>, Updates<H>)> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= removed.is_empty();
     let opts = Options { update: true, removed, ..Options::default() };
-    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch, blobs)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("cannot stage selected paths"));
     }
@@ -469,7 +479,7 @@ pub(super) fn update_paths<H: HashKind>(
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
     let opts = Options { update: !add, update_index: true, force: add, chmod, ..Default::default() };
-    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
+    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None)?;
     updates.updated_skipworktree = true;
     for path in skip_removals {
         updates.push(path, Action::Remove);
@@ -503,6 +513,7 @@ fn plan<H: HashKind>(
     specs: &[Vec<u8>],
     preview: Option<fori_work::Scan>,
     watch: crate::monitor::Observation,
+    mut blobs: Option<&mut crate::commit::summary::Blobs<H>>,
 ) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {
     if watch.reuse && specs.is_empty() {
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
@@ -895,7 +906,13 @@ fn plan<H: HashKind>(
         let id = if opts.dry || opts.refresh {
             hash_object(ObjectKind::Blob, &data)?
         } else {
-            transaction.write(ObjectKind::Blob, &data)?
+            let id = transaction.write(ObjectKind::Blob, &data)?;
+            if id != entry.id
+                && let Some(cache) = blobs.as_deref_mut()
+            {
+                cache.remember(id, &data);
+            }
+            id
         };
         if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
             // add_to_index() treats a racy stat match as dirty, replacing

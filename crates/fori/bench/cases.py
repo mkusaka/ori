@@ -11,6 +11,7 @@ import tempfile
 EXTRA = [
     ("Looking", "diff", "diff", "hundred", 1),
     ("Looking", "diff-commits", "diff HEAD~24 HEAD", "history", 1),
+    ("Looking", "log-1", "log -1", "history", 5),
     ("Looking", "log-20", "log -20", "history", 2),
     ("Looking", "log", "log", "history", 1),
     ("Looking", "log-path", "log -- bench-history", "history", 1),
@@ -19,6 +20,10 @@ EXTRA = [
     ("Looking", "blame", "blame -- bench-history", "history", 1),
     ("Asked by tools", "rev-list-count", "rev-list --count HEAD", "history", 2),
     ("Asked by tools", "branch", "branch", "", 5),
+    ("Asked by tools", "tag", "tag", "", 5),
+    ("Asked by tools", "symbolic-ref", "symbolic-ref HEAD", "", 5),
+    ("Asked by tools", "show-ref", "show-ref", "", 5),
+    ("Asked by tools", "config-get", "config --get core.bare", "", 5),
     ("Asked by tools", "for-each-ref", "for-each-ref", "", 5),
     ("Asked by tools", "ls-files", "ls-files -z", "", 2),
     ("Asked by tools", "merge-base", "merge-base HEAD HEAD~24", "history", 5),

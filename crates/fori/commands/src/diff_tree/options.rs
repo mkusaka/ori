@@ -33,6 +33,7 @@ pub(super) enum Submodule {
 pub(super) struct Options {
     pub colour: crate::colour::Palette,
     pub names: Names,
+    pub filesystem: bool,
     pub patch: bool,
     pub stat: bool,
     pub stat_width: usize,
@@ -44,6 +45,7 @@ pub(super) struct Options {
     pub dirstat: Option<super::dirstat::Settings>,
     pub pickaxe: Option<super::pickaxe::Search>,
     pub words: Option<Box<super::words::Words>>,
+    pub whitespace: Option<Box<super::colour::Rules>>,
     pub z: bool,
     pub exit: bool,
     pub quiet: bool,
@@ -59,6 +61,8 @@ pub(super) struct Options {
     pub abbrev: Option<usize>,
     pub full_index: bool,
     pub prefixes: Option<(&'static [u8], &'static [u8])>,
+    pub source: Option<Vec<u8>>,
+    pub destination: Option<Vec<u8>>,
     pub ellipsis: bool,
     pub detection: Detection,
     pub threshold: u16,
@@ -163,6 +167,10 @@ impl Options {
         }
         let mut no_prefix = porcelain && config.boolean("diff.noprefix", false)?;
         let mut mnemonic = command == Command::Diff && config.boolean("diff.mnemonicprefix", false)?;
+        if porcelain && !no_prefix && !mnemonic {
+            options.source = config.get("diff.srcprefix").map(<[u8]>::to_vec);
+            options.destination = config.get("diff.dstprefix").map(<[u8]>::to_vec);
+        }
         let mut revs = Vec::new();
         let explicit = args.iter().any(|a| a == "--");
         let mut directories = super::dirstat::Settings::default();
@@ -194,11 +202,14 @@ impl Options {
                 b"--pickaxe-regex" => search.regex = true,
                 b"--regexp-ignore-case" | b"-i" if command == Command::Log => search.fold = true,
                 b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
-                b"--no-prefix" => no_prefix = true,
-                b"--default-prefix" => {
-                    no_prefix = false;
+                b"--no-prefix" | b"--default-prefix" => {
+                    no_prefix = arg == b"--no-prefix";
                     mnemonic = false;
+                    options.source = None;
+                    options.destination = None;
                 }
+                _ if let Some(value) = arg.strip_prefix(b"--src-prefix=") => options.source = Some(value.to_vec()),
+                _ if let Some(value) = arg.strip_prefix(b"--dst-prefix=") => options.destination = Some(value.to_vec()),
                 b"--raw" => options.names = Names::Raw,
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
@@ -382,6 +393,12 @@ impl Options {
         };
         if let Some(details) = warning {
             eprintln!("warning: Found errors in 'diff.dirstat' config variable: {details}");
+        }
+        if options.submodule == Submodule::Diff && (options.source.is_some() || options.destination.is_some()) {
+            return Err(Error::unsupported("custom prefixes with inline submodule diff"));
+        }
+        if options.patch && options.colour.enabled() && options.words.is_none() {
+            options.whitespace = Some(Box::new(super::colour::Rules::new(ctx)?));
         }
         Ok((options, revs, paths))
     }

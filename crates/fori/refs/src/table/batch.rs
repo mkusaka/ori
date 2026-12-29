@@ -36,8 +36,7 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
 }
 
 impl<H: HashKind> Reftable<H> {
-    pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        page.clear();
+    fn pinned(&self) -> Result<Vec<Member>> {
         let mut tables = Vec::new();
         if let Some(shared) = &self.common {
             pin::<H>(&shared.dir, Some(false), &mut tables)?;
@@ -45,8 +44,12 @@ impl<H: HashKind> Reftable<H> {
         } else {
             pin::<H>(&self.dir, None, &mut tables)?;
         }
+        Ok(tables)
+    }
+
+    fn lookup<'a>(&'a self, tables: &'a [Member]) -> impl FnMut(RefName<'_>) -> Result<Option<crate::Target<H>>> + 'a {
         let mut scratch = Cursor::<H>::default();
-        let mut lookup = |name: RefName<'_>| {
+        move |name: RefName<'_>| {
             let (scope, bare) = name.split_scope();
             if name.is_pseudo() || matches!(scope, Scope::Linked(_)) {
                 return self.read(name);
@@ -60,7 +63,19 @@ impl<H: HashKind> Reftable<H> {
                 }
             }
             Ok(None)
-        };
+        }
+    }
+
+    pub(super) fn display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
+        let tables = self.pinned()?;
+        let mut lookup = self.lookup(&tables);
+        crate::Resolved::follow(name, lookup(name)?, lookup)
+    }
+
+    pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        page.clear();
+        let tables = self.pinned()?;
+        let mut lookup = self.lookup(&tables);
         let (prefix, after) = match query {
             Query::Candidates(names) => return page.candidates(names, lookup),
             Query::Prefix { prefix, after } => (prefix, after),

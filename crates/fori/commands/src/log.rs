@@ -1,5 +1,5 @@
 mod encoding;
-mod notes;
+pub(crate) mod notes;
 mod reflog;
 mod search;
 use crate::{
@@ -119,6 +119,30 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         .unwrap_or(b"UTF-8");
     let mut minimum = None;
     let mut notes = notes::Selection::default();
+    if let Some(value) = ctx.repo.config.get("log.diffmerges")
+        && !matches!(
+            value,
+            b"off"
+                | b"none"
+                | b"1"
+                | b"first-parent"
+                | b"separate"
+                | b"c"
+                | b"combined"
+                | b"cc"
+                | b"dense-combined"
+                | b"r"
+                | b"remerge"
+                | b"m"
+                | b"on"
+        )
+    {
+        return Err(Error::invalid("bad config variable 'log.diffmerges'"));
+    }
+    let mut root = ctx.repo.config.boolean("log.showroot", true)?;
+    let mut merge_diff = None;
+    let mut decorate_all = ctx.repo.config.get("log.initialdecorationset") == Some(b"all")
+        || ctx.repo.config.all("log.excludedecoration").next().is_some();
     let mut no_patch = false;
     let mut follow = None;
     let mut output = false;
@@ -203,6 +227,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             b"--abbrev-commit" => fmt.abbrev = true,
             b"--no-abbrev-commit" => fmt.abbrev = false,
+            b"--clear-decorations" => decorate_all = true,
             b"--no-decorate" | b"--decorate=no" => fmt.decorate = false,
             b"--decorate=auto" => fmt.decorate = auto,
             b"--decorate" | b"--decorate=short" | b"--decorate=full" => {
@@ -233,9 +258,22 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 zero = true;
                 diff.push(a.clone());
             }
+            b"--submodule" | b"--submodule=log" | b"--submodule=short" | b"--submodule=diff" => diff.push(a.clone()),
+            b"--no-diff-merges" | b"--diff-merges=off" | b"--diff-merges=none" => merge_diff = Some(MergeDiff::Off),
+            b"--dd" | b"--diff-merges=1" | b"--diff-merges=first-parent" => {
+                merge_diff = Some(MergeDiff::First);
+                if arg == b"--dd" {
+                    output = true;
+                    diff.push("-p".into());
+                }
+            }
+            b"--root" => root = true,
+            b"--no-root" => root = false,
             b"-s" | b"--no-patch" => no_patch = true,
             b"-p"
             | b"--patch"
+            | b"--patch-with-stat"
+            | b"--patch-with-raw"
             | b"--stat"
             | b"--summary"
             | b"--numstat"
@@ -258,8 +296,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             | b"--textconv"
             | b"--no-textconv"
             | b"--no-renames"
+            | b"--no-prefix"
+            | b"--default-prefix"
             | b"--full-index"
             | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
+            _ if arg.starts_with(b"--src-prefix=") || arg.starts_with(b"--dst-prefix=") => diff.push(a.clone()),
             _ if arg.starts_with(b"--inter-hunk-context=")
                 || arg.starts_with(b"--stat-")
                 || arg.starts_with(b"--dirstat=")
@@ -360,7 +401,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
         }
     }
-    let diff = if pickaxe || !no_patch && (output || show) {
+    // An explicit --diff-merges selects a patch for merges even without -p.
+    // It does not request patches for the intervening ordinary commits.
+    let merge_only = !show && !output && !no_patch && merge_diff == Some(MergeDiff::First);
+    let diff = if pickaxe || merge_only || !no_patch && (output || show) {
         Some(LogDiff::parse(ctx, &diff)?)
     } else if follow {
         Some(LogDiff::parse(ctx, &["--name-only".into(), "--quiet".into()])?)
@@ -372,6 +416,16 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         .enabled
         .get_or_insert_with(|| fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
     let opts = Options {
+        merge_only,
+        merge_diff: merge_diff.unwrap_or(if list.walk.first_parent {
+            MergeDiff::First
+        } else if show {
+            MergeDiff::Combined
+        } else {
+            MergeDiff::Off
+        }),
+        decorate_all,
+        root,
         filter,
         pickaxe,
         follow,
@@ -388,7 +442,18 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         fori_core::Format::Sha256 => print::<Sha256>(ctx, list, opts),
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum MergeDiff {
+    Off,
+    First,
+    Combined,
+}
+
 struct Options {
+    merge_only: bool,
+    merge_diff: MergeDiff,
+    decorate_all: bool,
+    root: bool,
     filter: Option<search::Filter>,
     pickaxe: bool,
     follow: bool,
@@ -405,6 +470,7 @@ fn decorations<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     fmt: &Format,
+    all: bool,
 ) -> Result<HashMap<Id<H>, Vec<u8>>> {
     let mut map = HashMap::<Id<H>, Vec<u8>>::new();
     if !fmt.decorations() {
@@ -422,6 +488,15 @@ fn decorations<H: HashKind>(
     ranges::ref_pages(&*refs, b"refs/", |page| {
         for row in page.rows() {
             let tag = row.name.starts_with(b"refs/tags/");
+            if !all
+                && !tag
+                && row.name != b"refs/stash"
+                && !row.name.starts_with(b"refs/heads/")
+                && !row.name.starts_with(b"refs/remotes/")
+                && !row.name.starts_with(b"refs/replace/")
+            {
+                continue;
+            }
             let short = if fmt.full {
                 row.name
             } else {
@@ -496,7 +571,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
     };
-    let names = decorations(ctx, &store, &opts.fmt)?;
+    let names = decorations(ctx, &store, &opts.fmt, opts.decorate_all)?;
     let mut notes = opts.notes.resolve(ctx, &store)?;
     let mut note_buf = Vec::new();
     if list.revs.is_empty() {
@@ -554,6 +629,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     let abbreviate = opts.fmt.abbrev
         || opts.fmt.style == b"reference"
         || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
+    // Nested patch generation can refuse a later child. Do not emit an
+    // earlier page in that case; keep the normal history walk streaming.
+    let defer = opts.diff.as_ref().is_some_and(LogDiff::child_patches);
     while remaining != 0 {
         if let Some(walk) = &mut walk
             && !walk.read_page(Need::Bodies, limit, &mut page)?
@@ -562,7 +640,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
         }
         let initial = first;
         limit = 32;
-        out.clear();
+        if !defer {
+            out.clear();
+        }
         if abbreviate {
             widths.resize(page.ids().len(), 0);
             store.abbreviations(page.ids(), minimum, &mut widths)?;
@@ -585,7 +665,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 && let Some(diff) = &opts.diff
             {
                 patch.clear();
-                if merge || !diff.render_follow(&store, minimum, parent, commit.tree, &mut patch, None)? {
+                if merge || !diff.render_follow(Some(ctx), &store, minimum, (parent, commit.tree), &mut patch, None)? {
                     continue;
                 }
             }
@@ -593,7 +673,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 && let Some(diff) = &opts.diff
             {
                 patch.clear();
-                if merge || !diff.render_follow(&store, minimum, parent, commit.tree, &mut patch, Some(path))? {
+                if merge
+                    || !diff.render_follow(Some(ctx), &store, minimum, (parent, commit.tree), &mut patch, Some(path))?
+                {
                     continue;
                 }
             }
@@ -635,19 +717,22 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 }
             }
             if let Some(diff) = &opts.diff
-                && (!merge || opts.show)
+                && (merge || !opts.merge_only)
+                && (parent.is_some() || opts.root)
+                && (!merge || opts.merge_diff != MergeDiff::Off)
             {
-                if opts.show && merge {
+                let combined = merge && opts.merge_diff == MergeDiff::Combined;
+                if combined {
                     patch.clear();
                     diff.merge(&store, minimum, &entry.commit, &mut patch)?;
                 } else if follow.is_none() && !opts.pickaxe {
                     patch.clear();
-                    diff.render(&store, minimum, parent, entry.commit.tree, &mut patch)?;
+                    diff.render_follow(Some(ctx), &store, minimum, (parent, entry.commit.tree), &mut patch, None)?;
                 }
-                if !patch.is_empty() || opts.show && merge {
-                    if heading && !merge && opts.fmt.style != b"oneline" && diff.stat_patch() {
+                if !patch.is_empty() || combined {
+                    if heading && !combined && opts.fmt.style != b"oneline" && diff.stat_patch() {
                         out.extend_from_slice(b"---\n");
-                    } else if heading && (opts.fmt.style != b"oneline" || merge) {
+                    } else if heading && (opts.fmt.style != b"oneline" || combined) {
                         out.push(b'\n');
                     }
                     out.extend_from_slice(&patch);
@@ -659,13 +744,18 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 break;
             }
         }
-        ctx.out.write_all(&out).map_err(output_error)?;
-        if initial {
-            ctx.out.flush().map_err(output_error)?;
+        if !defer {
+            ctx.out.write_all(&out).map_err(output_error)?;
+            if initial {
+                ctx.out.flush().map_err(output_error)?;
+            }
         }
         if single {
             break;
         }
+    }
+    if defer {
+        ctx.out.write_all(&out).map_err(output_error)?;
     }
     for source in notes {
         source.publish(&store)?;

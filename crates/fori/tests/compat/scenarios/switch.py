@@ -189,6 +189,29 @@ def patch_hunks(r, command):
         yield step('show', 'stash^2:a')
 
 
+def stash_patch_index(r, mode):
+    for name in ('a', 'b'):
+        r.write(name, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('a', 'b'):
+        r.write(name, b'index\n')
+    r.setup('add', '.')
+    for name in ('a', 'b'):
+        r.write(name, b'work\n')
+    args = ['push' if mode == 'path' else 'save', '-p']
+    if mode != 'keep':
+        args.append('--no-keep-index')
+    if mode == 'path':
+        args.extend(['--', 'a'])
+    with (r.root / 'a').open('rb'):
+        yield step('stash', *args, data=b'y\nn\n')
+    for name in ('a', 'b'):
+        for source in ('stash', 'stash^2', ''):
+            yield step('show', source + ':' + name)
+    yield step('status', '--porcelain=v2', '-z')
+
+
 def patch_repeated_context(r, command):
     r.write('a', b'line\n' * 7)
     r.setup('add', 'a')
@@ -972,6 +995,17 @@ def checkout_paths(r):
     yield step('checkout', 'HEAD', '--', 'nested')
 
 
+def reset_option_order(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.write('--hard', b'literal\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'second')
+    yield step('reset', 'HEAD~1', '--', '--hard')
+    yield step('reset', 'HEAD~1', '--hard')
+    yield step('rev-parse', 'HEAD', 'ORIG_HEAD')
+
+
 def reset_filter(r):
     r.write('.gitattributes', b'*.txt filter=count\n')
     r.setup('config', 'filter.count.clean', 'echo %f >> seen; cat')
@@ -1561,6 +1595,8 @@ def worktrees(r):
     yield step('worktree', 'list', '--porcelain', '-z')
     yield step('switch', 'busy')
     yield step('worktree', 'lock', '--reason', '  a\nb  ', 'linked')
+    yield step('worktree', 'list')
+    yield step('worktree', 'list', '-v')
     yield step('worktree', 'list', '--porcelain', '-z')
     yield step('worktree', 'list', '--porcelain')
     yield step('worktree', 'lock', 'linked')
@@ -1606,6 +1642,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.overlay-shape': checkout_overlay_shape,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'stash.patch': lambda r: patch_hunks(r, 'stash'),
+         'stash.patch-keep': lambda r: stash_patch_index(r, 'keep'),
+         'stash.patch-unstage': lambda r: stash_patch_index(r, 'unstage'),
+         'stash.patch-path': lambda r: stash_patch_index(r, 'path'),
          'stash.patch-context': lambda r: patch_repeated_context(r, 'stash'),
          'checkout.patch-context': lambda r: patch_repeated_context(r, 'checkout'),
          'reset.patch-context': lambda r: patch_repeated_context(r, 'reset'),
@@ -1618,7 +1657,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
-         'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
+         'reset.hooks': reset_hooks, 'reset.option-order': reset_option_order,
+         'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,

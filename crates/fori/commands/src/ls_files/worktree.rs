@@ -48,7 +48,22 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
         excludes.push(b"", path, &data);
     }
     if opts.others {
-        let mode = if opts.exclude { Untracked::All } else { Untracked::Unfiltered };
+        let mode = if opts.directory {
+            // Normal collapses wholly untracked directories only after seeing a
+            // non-ignored entry. A selective pathspec needs a finer traversal.
+            if !opts.no_empty_directory
+                || !opts.exclude
+                || !opts.exclude_files.is_empty()
+                || opts.paths.iter().any(|p| !matches!(p.as_bytes(), b":/*" | b"*" | b"?*"))
+            {
+                return Err(Error::unsupported("ls-files directory with empty, unfiltered or selective paths"));
+            }
+            Untracked::Normal
+        } else if opts.exclude {
+            Untracked::All
+        } else {
+            Untracked::Unfiltered
+        };
         scan_pages(&ctx.repo, &base.index, Selection::All(mode), |page| {
             for path in page.untracked() {
                 if !opts.exclude_files.is_empty() && excludes.check(path, false).is_some_and(|hit| hit.ignored) {

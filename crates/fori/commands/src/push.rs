@@ -292,7 +292,8 @@ fn push<'a, H: HashKind>(
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
     let peer = transfer::open_push(config, &ctx.cwd, url)?;
-    let (listing, session) = Listing::<H>::read(transfer::source::Peer::Wire(peer))?;
+    let mut bases = Vec::new();
+    let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
     let session = session.wire()?;
     if !push_options.is_empty() && !session.supports_push_options() {
         session.finish().map_err(transfer::transport_error)?;
@@ -356,7 +357,7 @@ fn push<'a, H: HashKind>(
         }
         return Ok(ExitStatus::Failure);
     }
-    let mut bases: Vec<_> = listing.advertised().map(|(_, id)| id).collect();
+    bases.extend(listing.advertised().map(|(_, id)| id));
     bases.sort_unstable();
     bases.dedup();
     let mut present = Vec::new();

@@ -187,10 +187,40 @@ pub(crate) fn verify_status(
     raw: bool,
     diagnostics: &mut dyn Write,
 ) -> Result<bool> {
-    let minimum = Trust::minimum(ctx)?;
+    Ok(matches!(inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, raw, diagnostics)?, Verdict::Good(_)))
+}
+
+pub(crate) enum Verdict {
+    Good(Vec<u8>),
+    Untrusted(Vec<u8>),
+    Bad(Vec<u8>),
+    Missing,
+}
+
+pub(crate) fn merge_check(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<Verdict> {
+    // Git requires at least marginal trust for merges unless the user
+    // explicitly selected a minimum (including `undefined`).
+    let minimum =
+        if ctx.repo.config.raw("gpg.mintrustlevel").is_none() { Trust::Marginal } else { Trust::minimum(ctx)? };
+    inspect(ctx, payload, armor, time, minimum, false, &mut io::sink())
+}
+
+fn inspect(
+    ctx: &Context<'_>,
+    payload: &[u8],
+    armor: &[u8],
+    time: u64,
+    minimum: Trust,
+    raw: bool,
+    diagnostics: &mut dyn Write,
+) -> Result<Verdict> {
     let signature = temporary(ctx, armor)?;
     if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
-        return Ok(ssh_verify(ctx, payload, signature.path(), time, diagnostics)? && minimum <= Trust::Fully);
+        return Ok(match ssh_verify(ctx, payload, signature.path(), time, diagnostics)? {
+            Some(principal) if minimum <= Trust::Fully => Verdict::Good(principal),
+            Some(principal) => Verdict::Untrusted(principal),
+            None => Verdict::Missing,
+        });
     }
     let provider =
         if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") { Provider::X509 } else { Provider::OpenPgp };
@@ -203,26 +233,32 @@ pub(crate) fn verify_status(
     diagnostics
         .write_all(if raw { &output.stdout } else { &output.stderr })
         .map_err(|e| Error::io("write", "signature diagnostics", e))?;
-    let mut good = false;
+    let mut signer = None;
     let mut trust = Trust::Undefined;
     for line in output.stdout.split(|&b| b == b'\n') {
         let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { continue };
-        match status.split(|&b| b == b' ').next() {
-            Some(b"GOODSIG") if !good => good = true,
+        let mut fields = status.splitn(3, |&b| b == b' ');
+        match fields.next() {
+            Some(b"GOODSIG") if signer.is_none() => signer = Some(fields.nth(1).unwrap_or_default()),
+            Some(b"BADSIG") => return Ok(Verdict::Bad(fields.nth(1).unwrap_or_default().to_vec())),
             Some(level) if level.starts_with(b"TRUST_") => {
-                let Some(level) = level.strip_prefix(b"TRUST_").and_then(Trust::parse) else { return Ok(false) };
+                let Some(level) = level.strip_prefix(b"TRUST_").and_then(Trust::parse) else {
+                    return Ok(Verdict::Missing);
+                };
                 if level == Trust::Never {
-                    return Ok(false);
+                    return Ok(Verdict::Untrusted(signer.unwrap_or_default().to_vec()));
                 }
                 trust = level;
             }
-            Some(b"GOODSIG" | b"BADSIG" | b"ERRSIG" | b"EXPSIG" | b"EXPKEYSIG" | b"REVKEYSIG" | b"TRUST_NEVER") => {
-                return Ok(false);
-            }
+            Some(b"GOODSIG" | b"ERRSIG" | b"EXPSIG" | b"EXPKEYSIG" | b"REVKEYSIG") => return Ok(Verdict::Missing),
             _ => (),
         }
     }
-    Ok(good && output.status.success() && trust >= minimum)
+    Ok(match signer {
+        Some(name) if output.status.success() && trust >= minimum => Verdict::Good(name.to_vec()),
+        Some(name) => Verdict::Untrusted(name.to_vec()),
+        None => Verdict::Missing,
+    })
 }
 
 fn ssh_verify(
@@ -231,7 +267,7 @@ fn ssh_verify(
     signature: &Path,
     time: u64,
     diagnostics: &mut dyn Write,
-) -> Result<bool> {
+) -> Result<Option<Vec<u8>>> {
     let config = &ctx.repo.config;
     let allowed = interpolate(
         config
@@ -255,7 +291,7 @@ fn ssh_verify(
         for bytes in [&result.stdout, &output.stderr, &result.stderr] {
             diagnostics.write_all(bytes).map_err(|e| Error::io("write", "signature diagnostics", e))?;
         }
-        return Ok(false);
+        return Ok(None);
     }
     for principal in output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
         let mut command = Provider::Ssh.command(ctx);
@@ -274,8 +310,8 @@ fn ssh_verify(
         let result = child::capture(command, payload)?;
         if result.status.success() && result.stdout.starts_with(b"Good \"git\" signature for ") {
             diagnostics.write_all(&result.stdout).map_err(|e| Error::io("write", "signature diagnostics", e))?;
-            return Ok(true);
+            return Ok(Some(principal.to_vec()));
         }
     }
-    Ok(false)
+    Ok(None)
 }

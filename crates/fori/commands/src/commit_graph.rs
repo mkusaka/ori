@@ -246,6 +246,45 @@ pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<boo
     Graph::needs_layer(&store, &tips, graph.as_ref(), limit)
 }
 
+#[derive(Default)]
+struct ChainFiles<H: HashKind> {
+    local: Vec<(Id<H>, PathBuf, Stamp)>,
+    borrowed: Vec<(PathBuf, Stamp)>,
+    fixed_layers: usize,
+}
+
+impl<H: HashKind> ChainFiles<H> {
+    fn load(&mut self, store: &ObjectStore<H>, dir: &Path, path: &Path) -> Result<Graph<H>> {
+        let stamp = Stamp::get(path)?.ok_or_else(changed_graph)?;
+        if stamp.len > 256 * 66 {
+            return Err(Error::corrupt("oversized commit-graph chain"));
+        }
+        let list = fs::read(path).map_err(|e| Error::io("read graph chain", path, e))?;
+        let graph = Graph::open_split_for_write(&list, |id| {
+            for root in std::iter::once(dir).chain(store.dirs().filter(|root| *root != dir)) {
+                let file = layer_path(&root.join("info/commit-graphs"), id);
+                let Some(prior) = Stamp::get(&file)? else { continue };
+                let data = fs::read(&file).map_err(|e| Error::io("read graph layer", &file, e))?;
+                if root == dir {
+                    self.local.push((id, file, prior));
+                } else {
+                    self.borrowed.push((file, prior));
+                    self.fixed_layers = self.local.len() + self.borrowed.len();
+                }
+                return Ok(data);
+            }
+            Err(changed_graph())
+        })?;
+        if !stamp.matches(path) {
+            return Err(changed_graph());
+        }
+        if path.parent() != Some(dir.join("info/commit-graphs").as_path()) {
+            self.borrowed.push((path.to_owned(), stamp));
+        }
+        Ok(graph)
+    }
+}
+
 fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|d| d == dir) {
@@ -258,6 +297,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let layout = &ctx.repo.layout;
     let refs = crate::revision::refs::<H>(layout)?;
     if !cfg.boolean("core.commitgraph", true)? {
+        eprintln!("warning: attempting to write a commit-graph, but 'core.commitGraph' is disabled");
         return Ok(ExitStatus::Success);
     }
     for name in ["shallow", "info/grafts"] {
@@ -345,7 +385,10 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     // A whole rewrite derives its closure from the objects, not from the
     // old cache. Never reuse corrupt rows for --append or a chain update.
     let rebuild = old_single.is_some() && !split && !opts.append;
-    let mut base = if old_single.is_some() || old_chain.is_some() {
+    let mut files = ChainFiles::default();
+    let mut base = if old_chain.is_some() {
+        Some(files.load(&store, dir, &chain)?)
+    } else if old_single.is_some() {
         match Graph::<H>::open(dir) {
             Some(graph) if graph.verify_checksums() => Some(graph),
             Some(_) if rebuild => None,
@@ -358,13 +401,27 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             Some(_) => return Err(Error::corrupt("invalid prior commit-graph checksum")),
             None => return Err(Error::corrupt("invalid commit-graph")),
         }
+    } else if matches!(opts.shape, Shape::Split | Shape::KeepLayers) && store.dirs().next() == Some(dir) {
+        // Whole graphs have no stable layer name. Only a published chain
+        // can be the prefix of a fork's first local incremental graph.
+        let mut inherited = None;
+        for alternate in store.dirs().skip(1) {
+            let path = alternate.join("info/commit-graphs/commit-graph-chain");
+            if Stamp::get(&path)?.is_some() {
+                inherited = Some(files.load(&store, dir, &path)?);
+                break;
+            }
+        }
+        inherited
     } else {
         None
     };
     let read = cfg.boolean("commitgraph.readchangedpaths", true)?;
     let version = cfg.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })?;
     if !(-1..=2).contains(&version) {
-        eprintln!("warning: commitGraph.changedPathsVersion ({version}) is not supported");
+        eprintln!(
+            "warning: attempting to write a commit-graph, but 'commitGraph.changedPathsVersion' ({version}) is not supported"
+        );
         return Ok(ExitStatus::Success);
     }
     // Config false leaves existing filters alone. Only --no-changed-paths drops them.
@@ -388,16 +445,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     {
         tips.extend(graph.commit_ids());
     }
-    let mut previous = Vec::new();
-    if let Some(graph) = &base
-        && old_chain.is_some()
-    {
-        for id in graph.layer_ids() {
-            let path = layer_path(&split_dir, id);
-            let stamp = Stamp::get(&path)?.ok_or_else(changed_graph)?;
-            previous.push((id, path, stamp));
-        }
-    }
+    let previous = files.local;
     // A prior expiration grace period may have left unreferenced layers.
     // Snapshot them before publication, never sweep entries created later.
     let mut stale = Vec::new();
@@ -445,6 +493,9 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     if opts.shape == Shape::Split {
         let mut count = layer.count;
         while let Some(graph) = base.as_ref() {
+            if graph.layer_count() <= files.fixed_layers {
+                break;
+            }
             let prior = graph.tip_count();
             if prior > count.saturating_mul(opts.multiple) && (opts.max_commits == 0 || count <= opts.max_commits) {
                 break;
@@ -485,6 +536,11 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         || retiring.is_some_and(|(path, _)| marked(path))
     {
         return Err(changed_graph());
+    }
+    for (path, stamp) in &files.borrowed {
+        if !stamp.matches(path) {
+            return Err(changed_graph());
+        }
     }
     for (_, path, stamp) in &previous {
         if Stamp::get(path)? != Some(*stamp) {
@@ -548,7 +604,12 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             None
         };
         let expected = base.iter().flat_map(Graph::layer_ids).chain([layer.checksum]);
-        if Graph::<H>::open(dir).is_some_and(|g| g.layer_ids().eq(expected) && g.verify_checksums()) {
+        let published = if split && !files.borrowed.is_empty() {
+            ChainFiles::<H>::default().load(&store, dir, &chain).is_ok_and(|g| g.layer_ids().eq(expected))
+        } else {
+            Graph::<H>::open(dir).is_some_and(|g| g.layer_ids().eq(expected) && g.verify_checksums())
+        };
+        if published {
             for (id, path, stamp) in previous {
                 if (split && id == layer.checksum)
                     || base.as_ref().is_some_and(|g| g.layer_ids().any(|base| base == id))
@@ -637,6 +698,14 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
     if !store.dirs().any(|d| d == dir) {
         return Err(Error::invalid("unknown object directory"));
     }
+    if matches!(check, Check::Command { .. }) && !dir.join("info/commit-graph").exists() {
+        let chain = dir.join("info/commit-graphs/commit-graph-chain");
+        if chain.metadata().is_ok_and(|stat| stat.len() > 0 && stat.len() < (2 * H::LEN) as u64) {
+            eprintln!("warning: commit-graph chain file too small");
+            eprintln!("fatal: could not open commit-graph chain '{}': Invalid argument", chain.display());
+            return Ok(ExitStatus::Fatal);
+        }
+    }
     let report = match Graph::<H>::check_files(store, dir, shallow) {
         Ok(report) => report,
         Err(err) => {
@@ -644,24 +713,16 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
             return Ok(ExitStatus::Failure);
         }
     };
-    if matches!(check, Check::Command { progress: true, .. } | Check::Fsck { progress: true })
-        && dir.join("info/commit-graph").is_file()
-    {
-        eprintln!("Verifying commits in commit graph: done.");
-    }
-    if !report.complete {
+    if let Some(warning) = &report.chain_warning {
         // fsck loads the graph for its walk and again for verification.
-        // Reuse a single read without dropping either diagnostic.
-        let warn = || {
-            if !report.checksums_match {
-                eprintln!("warning: commit-graph chain does not match");
-            }
-            eprintln!("warning: unable to find all commit-graph files");
-        };
         if matches!(check, Check::Fsck { .. }) {
-            warn();
+            eprintln!("{warning}");
         }
-        warn();
+        eprintln!("{warning}");
+    }
+    let count = report.checked_commits;
+    if matches!(check, Check::Command { progress: true, .. } | Check::Fsck { progress: true }) && count != 0 {
+        eprintln!("Verifying commits in commit graph: 100% ({count}/{count}), done.");
     }
     if !report.checksums_match {
         eprintln!("the commit-graph file has incorrect checksum and is likely corrupt");
@@ -674,7 +735,7 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
         eprintln!("{problem}");
         return Ok(ExitStatus::Failure);
     }
-    if !report.complete {
+    if !report.complete && count != 0 {
         eprintln!("error: one or more commit-graph chain files could not be loaded");
     }
     let code = u8::from(!report.complete) | (u8::from(!report.checksums_match) << 1);

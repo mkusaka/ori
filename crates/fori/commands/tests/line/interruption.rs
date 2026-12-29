@@ -43,7 +43,26 @@ impl Fixture {
         let clean = self.driver(&["clean", "-fdx"])?;
         assert_eq!(clean.stdout, b"Removing empty/\n");
         assert!(!self.dir.join("empty").exists());
+        // -C changes the selection root but must not let clean remove
+        // the caller's directory or its otherwise empty ancestors.
+        let cwd = self.dir.join("parent/cwd");
+        fs::create_dir_all(&cwd)?;
+        self.write("parent/cwd/untracked", b"data")?;
+        let clean = self.command(true)?.current_dir(&cwd).args(["-C", "../..", "clean", "-fd", "."]).output()?;
+        assert!(clean.status.success(), "{clean:?}");
+        assert!(clean.stdout.starts_with(b"Refusing to remove current working directory\n"));
+        assert!(cwd.is_dir());
+        assert!(!cwd.join("untracked").exists());
         assert!(self.dir.join("b").exists());
+        self.write("replaced", b"tracked")?;
+        self.setup(&["add", "replaced"])?;
+        fs::remove_file(self.dir.join("replaced"))?;
+        fs::create_dir(self.dir.join("replaced"))?;
+        self.write("replaced/file", b"preserve")?;
+        self.compare(&["rm", "replaced"])?;
+        assert_eq!(fs::read(self.dir.join("replaced/file"))?, b"preserve");
+        self.setup(&["rev-parse", "--verify", ":replaced"])?;
+        self.setup(&["rm", "--cached", "-f", "replaced"])?;
         self.install("post-index-change", r#"test ! -e .git/index.lock && test ! -e b && test -z "$("$FORI_GIT" ls-files)" && echo ok >.git/rm-order"#)?;
         self.driver(&["rm", "-f", "b"])?;
         assert_eq!(fs::read(self.dir.join(".git/rm-order"))?, b"ok\n");
@@ -69,6 +88,13 @@ printf '%s' "$GIT_INDEX_FILE" >extra
         assert!(self.setup(&["show", "HEAD:extra"])?.stdout.ends_with(b"/.git/index.lock"));
         assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"all\n");
         assert_eq!(self.setup(&["diff", "--cached", "--name-only"])?.stdout, b"");
+        fs::remove_file(self.dir.join(".git/hooks/pre-commit"))?;
+        // Summary bytes must follow the hook's final object, not the
+        // pre-hook content staged for the same path by -a.
+        self.write("a", b"all\ncached\n")?;
+        self.install("pre-commit", r#"printf 'all\nreplacement\nlines\n' >a && "$FORI_GIT" add a"#)?;
+        let result = self.driver(&["commit", "-am", "hook summary"])?;
+        assert!(result.stdout.ends_with(b" 1 file changed, 2 insertions(+)\n"), "{result:?}");
         fs::remove_file(self.dir.join(".git/hooks/pre-commit"))?;
         self.install(
             "reference-transaction",

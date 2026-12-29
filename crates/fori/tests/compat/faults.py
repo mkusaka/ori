@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Crash a writer in a disposable fixture and check upstream recovery."""
 import argparse
+from contextlib import nullcontext
 from collections import Counter
 import os
 from pathlib import Path
@@ -133,30 +134,47 @@ def attempt(opts,site=None,delay=None):
             args = [opts.fori, *EXTRA[opts.command]]
         foreign = r.write('.git/info/exclude.lock', b'held by peer')
         identity = foreign.stat()
-        if delay is None:
+        trace = base/'trace'
+        interpose = getattr(opts, 'trace_env', None)
+        if delay is None and not interpose:
             traced = '%file,%desc' if opts.sample or opts.site else TRACE
             prefix = ['strace','-o',str(base/'trace'),'-e','trace='+traced]
             if site:
                 prefix += ['-e',f'inject={site[0]}:signal=SIGKILL:when={site[1]}']
             args = prefix+args
-        with subprocess.Popen(args,cwd=cwd,env=r.env,start_new_session=True,
-                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
-            if delay is not None:
-                time.sleep(delay)
-                if proc.poll() is None:
+        with (trace.open('wb') if interpose else nullcontext()) as log:
+            env, fds = r.env, ()
+            if log:
+                op, nth = site or ('', 0)
+                fds = (log.fileno(),)
+                env = dict(env, **interpose, OV_TRACE_FD=str(log.fileno()), OV_OP=op, OV_NTH=str(nth))
+            with subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True, pass_fds=fds,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                if delay is not None:
+                    time.sleep(delay)
+                    if proc.poll() is None:
+                        os.killpg(proc.pid,signal.SIGKILL)
+                try:
+                    out,err = proc.communicate(stdin,timeout=60)
+                except subprocess.TimeoutExpired:
                     os.killpg(proc.pid,signal.SIGKILL)
-            try:
-                out,err = proc.communicate(stdin,timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid,signal.SIGKILL)
-                raise
+                    raise
         if not os.path.samestat(identity, foreign.stat()) or foreign.read_bytes() != b'held by peer':
             raise RuntimeError('interrupted writer changed a foreign lock')
         foreign.unlink()  # the simulated peer releases its own lock
         if site is None and delay is None:
             if proc.returncode and (not opts.recipe or proc.returncode < 0 or b'not supported by fori yet' in err):
                 raise RuntimeError((args,out,err))
-            trace = (base/'trace').read_text(errors='replace')
+            trace = trace.read_text(errors='replace')
+            if interpose:
+                counts = Counter()
+                points = []
+                for op in trace.splitlines():
+                    counts[op] += 1
+                    points.append((op, counts[op]))
+                if not points:
+                    raise RuntimeError(('no interposed file calls', args))
+                return points, [point for point in points if point[0] != 'open']
             mutations = list(sites(trace))
             return (list(sites(trace, True)), mutations) if opts.sample else mutations
         if proc.returncode != -signal.SIGKILL:
@@ -164,6 +182,8 @@ def attempt(opts,site=None,delay=None):
                 print('not injected', site or delay, 'exit', proc.returncode, flush=True)
                 return False
             raise RuntimeError((site,proc.returncode,out,err))
+        if interpose and trace.read_text().splitlines() != [site[0]]:
+            raise RuntimeError(('missing file checkpoint', site))
         # No writer remains in this isolated fixture. Report stale locks before
         # simulating the operator removing them; never remove published data.
         locks = list((r.root/'.git').rglob('*.lock'))
@@ -223,6 +243,7 @@ if __name__=='__main__':
     parser.add_argument('--command', choices=WRITERS)
     parser.add_argument('--controls', action='store_true')
     parser.add_argument('--recipe', help='exact mixed_steps command recipe, used with --sample or --site')
+    parser.add_argument('--interpose', action='store_true', help='sample file boundaries with the overlap tracer')
     parser.add_argument('--site', help='Linux: reproduce a particular syscall:occurrence')
     parser.add_argument('--sample', type=int, default=0, help='seeded kills across writers and file calls')
     parser.add_argument('--seed',type=int,default=42)
@@ -237,6 +258,8 @@ if __name__=='__main__':
     if options.site and (not sys.platform.startswith('linux') or options.sample or
                          not re.fullmatch(r'\w+:[1-9]\d*', options.site)):
         parser.error('--site requires Linux, syscall:occurrence and no --sample')
+    if options.interpose and not options.sample:
+        parser.error('--interpose requires --sample')
     if options.sample < 0:
         parser.error('--sample must be positive')
     print('fault target:',options.fori,target or ('mixed' if options.sample else 'add'),
@@ -252,34 +275,37 @@ if __name__=='__main__':
             raise SystemExit('not injected: 1; no syscall kill')
         sys.exit(0)
     if options.sample:
+        if options.interpose or sys.platform == 'darwin':
+            from overlap import build_trace
+            library = tempfile.TemporaryDirectory()
+            options.trace_env = build_trace(Path(library.name).resolve())
+            print('interposed file calls', flush=True)
         traces = {}
+        counts = Counter()
         missed = recovered = 0
         for i in range(options.sample):
             options.command = target or rng.choice(WRITERS+LINKED)
             options.recipe = None if options.command in WRITERS else options.command
             print('kill', i, options.command, flush=True)
-            if sys.platform.startswith('linux'):
-                if options.command not in traces:
-                    traces[options.command] = attempt(options)
-                # Keep any call eligible, but do not let startup reads drown
-                # out the much smaller set of publication boundaries.
-                all_sites, mutations = traces[options.command]
-                candidates = mutations if mutations and i%2 == 0 else all_sites
-            # The initial execve can be observed but not interrupted. Other
-            # call counts may change between the trace and a fresh fixture.
-            for _ in range(5):
-                if sys.platform.startswith('linux'):
-                    site = rng.choice(candidates)
-                    print('inject', site, flush=True)
-                    killed = attempt(options, site=site)
-                else:
-                    killed = attempt(options, delay=rng.uniform(0, .003))
-                if killed:
+            if options.command not in traces:
+                traces[options.command] = attempt(options)
+            # Keep any call eligible, but do not let startup reads drown
+            # out the much smaller set of publication boundaries.
+            all_sites, mutations = traces[options.command]
+            candidates = mutations if mutations and i%2 == 0 else all_sites
+            # Call counts may change between the trace and a fresh fixture.
+            for retry in range(10):
+                site = rng.choice(candidates if retry < 5 else all_sites)
+                print('inject', site, flush=True)
+                if attempt(options, site=site):
+                    counts[options.command, site] += 1
                     recovered += 1
                     break
                 missed += 1
             else:
                 raise SystemExit(f'not injected: {missed}; only {recovered}/{options.sample} kills')
+        for (command, site), count in sorted(counts.items()):
+            print('kill count', count, command, site)
         print('not injected:', missed)
         print('recovered', recovered, 'kills')
         sys.exit(0)

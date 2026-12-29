@@ -18,6 +18,8 @@ struct Options {
     checkout: bool,
     recursive: bool,
     init: bool,
+    remote: bool,
+    no_fetch: bool,
 }
 struct Move<H: HashKind> {
     repo: Repository,
@@ -46,7 +48,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--checkout" => opts.checkout = true,
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
-            b"--no-fetch" | b"-N" => (),
+            b"--remote" => opts.remote = true,
+            b"--no-fetch" | b"-N" => opts.no_fetch = true,
             a if a.starts_with(b"-") => return Err(Error::unsupported("submodule update option")),
             _ => break,
         }
@@ -192,7 +195,32 @@ impl<H: HashKind> Plan<H> {
                 return Err(Error::invalid("unexpected submodule repository"));
             }
             let head = revision::head::<H>(&repo.layout)?.id;
-            if self.opts.force || head != Some(entry.id) {
+            let target = if self.opts.remote {
+                if !self.opts.no_fetch {
+                    return Err(Error::unsupported("fetch remote submodule update"));
+                }
+                let branch_key = format!("{key}.branch");
+                let branch = config.get(&branch_key).or_else(|| cfg.get(&branch_key)).unwrap_or(b"HEAD");
+                let inherited;
+                let branch = if branch == b"." {
+                    inherited = revision::head::<H>(&ctx.repo.layout)?.name;
+                    inherited.strip_prefix(b"refs/heads/").ok_or_else(||Error::invalid(format!("Submodule ({name}) branch configured to inherit branch from superproject, but the superproject is not on any branch")))?
+                } else {
+                    branch
+                };
+                let remote = super::remote::name(ctx, &repo, module.url)?;
+                let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
+                revision::refs::<H>(&repo.layout)?.resolve(fori_refs::RefName::new(&full)?)?.id.ok_or_else(|| {
+                    Error::invalid(format!(
+                        "Unable to find {} revision in submodule path '{}'",
+                        String::from_utf8_lossy(&full),
+                        String::from_utf8_lossy(entry.path)
+                    ))
+                })?
+            } else {
+                entry.id
+            };
+            if self.opts.force || head != Some(target) {
                 if self.opts.recursive || self.change.is_some() {
                     return Err(Error::unsupported("multiple or recursive submodule transitions"));
                 }
@@ -208,7 +236,7 @@ impl<H: HashKind> Plan<H> {
                     author_env: None,
                     paging: false,
                 };
-                match child.objects::<H>()?.header(&entry.id) {
+                match child.objects::<H>()?.header(&target) {
                     Ok((ObjectKind::Commit, _)) => (),
                     Ok(_) => return Err(Error::invalid("submodule target is not a commit")),
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
@@ -216,7 +244,7 @@ impl<H: HashKind> Plan<H> {
                     }
                     Err(e) => return Err(e),
                 }
-                self.change = Some(Move { repo: child.repo, dir, target: entry.id, display });
+                self.change = Some(Move { repo: child.repo, dir, target, display });
             } else if self.opts.recursive {
                 let mut sink = io::sink();
                 let child = Context {

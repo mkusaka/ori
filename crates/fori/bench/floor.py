@@ -45,7 +45,13 @@ def describe(program, prefix):
             "codesign -dv --verbose=4",
         ]
     ):
-        path = prefix.with_suffix("." + tool.replace(" ", "_").replace("=", "_"))
+        # -L and -l must not collide on a case-insensitive volume.
+        label = (
+            "libraries"
+            if tool == "otool -L"
+            else tool.replace(" ", "_").replace("=", "_")
+        )
+        path = prefix.with_suffix("." + label)
         try:
             p = sp.run([*tool.split(), program], stdout=sp.PIPE, stderr=sp.STDOUT)
         except FileNotFoundError:
@@ -60,6 +66,10 @@ def describe(program, prefix):
                 relro="GNU_RELRO" in text,
                 now="BIND_NOW" in text or "Flags: NOW" in text,
             )
+        if tool == "otool -L":
+            info["needed"] = [
+                line.strip().split(" (")[0] for line in text.splitlines()[1:]
+            ]
         if tool == "otool -l":
             for command in ["LC_CODE_SIGNATURE", "LC_DYLD_CHAINED_FIXUPS"]:
                 m = re.search(

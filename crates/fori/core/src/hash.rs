@@ -144,10 +144,16 @@ impl<H: HashKind> Id<H> {
             return None;
         }
         let mut id = H::Bytes::default();
+        // Test the accumulated high bits once per name. Testing after
+        // shifting would lose the invalid marker on the high nibble.
+        let mut check = 0;
         for (byte, &[high, low]) in id.as_mut().iter_mut().zip(digits.as_chunks().0) {
-            *byte = digit(high)? << 4 | digit(low)?;
+            let hi = *HEX_VALUE.get(usize::from(high))?;
+            let lo = *HEX_VALUE.get(usize::from(low))?;
+            check |= hi | lo;
+            *byte = hi << 4 | lo;
         }
-        Some(Self(id))
+        (check < 16).then_some(Self(id))
     }
 
     pub fn parse(digits: &[u8]) -> Result<Self> {
@@ -173,14 +179,20 @@ impl<H: HashKind> Id<H> {
     }
 }
 
-fn digit(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
+const HEX_VALUE: [u8; 256] = {
+    let mut values = [u8::MAX; 256];
+    let mut i = 0;
+    while i < 256 {
+        values[i] = match i as u8 {
+            c @ b'0'..=b'9' => c - b'0',
+            c @ b'a'..=b'f' => c - b'a' + 10,
+            c @ b'A'..=b'F' => c - b'A' + 10,
+            _ => u8::MAX,
+        };
+        i += 1;
     }
-}
+    values
+};
 
 impl<H: HashKind> fmt::Display for Id<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -233,6 +245,26 @@ mod tests {
     fn hexadecimal_digits_and_back() {
         round_trip::<Sha1>();
         round_trip::<Sha256>();
+    }
+
+    #[test]
+    fn every_hex_position_rejects_non_digits() {
+        fn check<H: HashKind>() {
+            let mut digits = vec![b'0'; 2 * H::LEN];
+            for pos in 0..digits.len() {
+                for c in 0..=u8::MAX {
+                    digits[pos] = c;
+                    let id = Id::<H>::from_hex(&digits);
+                    assert_eq!(id.is_some(), c.is_ascii_hexdigit());
+                    if let Some(id) = id {
+                        assert_eq!(id.hex().as_bytes()[pos], c.to_ascii_lowercase());
+                    }
+                }
+                digits[pos] = b'0';
+            }
+        }
+        check::<Sha1>();
+        check::<Sha256>();
     }
 
     #[test]

@@ -58,7 +58,9 @@ def check(kind, git, fori):
         def reject_all():
             reject('init')
             reject('sync', '--recursive')
+            reject('summary', '--cached')
             reject('update', '--no-fetch', 'nested/sub')
+            reject('update', '--remote', '--no-fetch', 'nested/sub')
             reject('deinit', '--force', '--all')
             reject('absorbgitdirs')
             reject('set-branch', '-b', 'main', 'nested/sub')
@@ -81,7 +83,9 @@ def check(kind, git, fori):
         nested = root / 'nested'
         nested.symlink_to(other)
         reject_all()
+        reject('add', 'https://example.org/c', 'nested/sub')
         nested.unlink()
+        reject('add', '--name', '../outside', 'https://example.org/c', 'first')
         setup('init', *flags, 'first')
         child = root / 'first/.git/config'
         original = child.read_bytes()

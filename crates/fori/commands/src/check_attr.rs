@@ -81,7 +81,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // Cached attributes can be inside collapsed sparse directories. Read
+    // their logical entries without rewriting the physical index.
+    let base = if o.cached {
+        crate::sparse_checkout::read_expanded::<H>(ctx)?.0
+    } else {
+        Snapshot::<H>::read(&ctx.repo.layout.index_file)?
+    };
     let mut cursor = base.index.cursor();
     let repo = &ctx.repo;
     let high = repo.config.boolean("core.quotepath", true)?;

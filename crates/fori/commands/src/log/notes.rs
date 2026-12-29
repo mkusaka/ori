@@ -7,14 +7,14 @@ use std::os::unix::ffi::OsStrExt;
 const STANDARD: &[u8] = b"refs/notes/commits";
 
 #[derive(Default)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     pub enabled: Option<bool>,
     pub defaults: bool,
     pub extra: Vec<Vec<u8>>,
 }
 
 impl Selection {
-    pub(super) fn add(&mut self, arg: &[u8]) {
+    pub(crate) fn add(&mut self, arg: &[u8]) {
         let full = if arg.starts_with(b"refs/notes/") {
             arg.to_vec()
         } else if arg.starts_with(b"notes/") {
@@ -26,7 +26,7 @@ impl Selection {
         self.enabled = Some(true);
     }
 
-    pub(super) fn resolve<H: HashKind>(&self, ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Source<H>>> {
+    pub(crate) fn resolve<H: HashKind>(&self, ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Source<H>>> {
         let mut result = Vec::new();
         if self.enabled != Some(true) {
             return Ok(result);
@@ -82,7 +82,7 @@ impl Selection {
     }
 }
 
-pub(super) struct Source<H: HashKind> {
+pub(crate) struct Source<H: HashKind> {
     tree: Id<H>,
     name: Vec<u8>,
     combined: Vec<Vec<u8>>,
@@ -90,14 +90,45 @@ pub(super) struct Source<H: HashKind> {
 impl<H: HashKind> Source<H> {
     // Git creates a blob for each intermediate fanout concatenation, even
     // on display. Defer these rare writes until all rendering has succeeded.
-    pub(super) fn publish(self, store: &ObjectStore<H>) -> Result<()> {
+    pub(crate) fn publish(self, store: &ObjectStore<H>) -> Result<()> {
         for bytes in self.combined {
             store.write(fori_core::ObjectKind::Blob, &bytes)?;
         }
         Ok(())
     }
 
-    pub(super) fn append(
+    pub(crate) fn range_section(
+        &mut self,
+        store: &ObjectStore<H>,
+        id: Id<H>,
+        buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !crate::show::note(store, self.tree, id, buf, &mut self.combined)? {
+            return Ok(());
+        }
+        if !self.combined.is_empty() {
+            return Err(fori_core::Error::unsupported("range-diff with duplicate fanout notes"));
+        }
+        out.extend_from_slice(b"\n\n ## Notes");
+        if self.name != STANDARD {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(self.name.strip_prefix(b"refs/notes/").unwrap_or(&self.name));
+            out.push(b')');
+        }
+        out.extend_from_slice(b" ##\n");
+        for line in buf.split_inclusive(|&b| b == b'\n') {
+            let text = line.trim_ascii_end();
+            if !text.is_empty() {
+                out.extend_from_slice(b"    ");
+                out.extend_from_slice(text);
+            }
+            out.push(b'\n');
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(
         &mut self,
         store: &ObjectStore<H>,
         id: Id<H>,

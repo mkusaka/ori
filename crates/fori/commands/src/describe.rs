@@ -6,7 +6,7 @@ use fori_repo::Pattern;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -20,10 +20,15 @@ struct Options<'a> {
     matches: Vec<Pattern>,
     excludes: Vec<Pattern>,
     commits: Vec<&'a [u8]>,
+    suffix: &'a [u8],
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut o = Options { candidates: 10, ..Default::default() };
+    let (mut includes, mut excludes) = (Vec::new(), Vec::new());
+    let mut contains = false;
+    let mut dirty = None;
+    let mut broken = None;
     let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
@@ -34,12 +39,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--all" => o.all = true,
             b"--tags" => o.tags = true,
             b"--long" => o.long = true,
+            b"--no-long" => o.long = false,
+            b"--contains" => contains = true,
+            b"--no-contains" => contains = false,
+            b"--dirty" => dirty = Some(b"-dirty".as_slice()),
+            b"--broken" => broken = Some(b"-broken".as_slice()),
+            b"--no-dirty" => dirty = None,
+            b"--no-broken" => broken = None,
+            _ if arg.starts_with(b"--dirty=") => dirty = arg.strip_prefix(b"--dirty="),
+            _ if arg.starts_with(b"--broken=") => broken = arg.strip_prefix(b"--broken="),
             b"--always" => o.always = true,
             b"--first-parent" => o.first_parent = true,
             b"--exact-match" => o.candidates = 0,
             b"--no-exact-match" => o.candidates = 10,
-            b"--no-match" => o.matches.clear(),
-            b"--no-exclude" => o.excludes.clear(),
+            b"--no-match" => includes.clear(),
+            b"--no-exclude" => excludes.clear(),
             b"--abbrev" => o.abbrev = None,
             b"--no-abbrev" => o.abbrev = Some(usize::MAX),
             _ if arg.starts_with(b"--abbrev=") => {
@@ -56,8 +70,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let pattern =
                     arg.strip_prefix(b"--match=").or_else(|| arg.strip_prefix(b"--exclude=")).or_else(|| args.next());
                 let Some(pattern) = pattern else { return Ok(ExitStatus::Usage) };
-                let list = if arg.starts_with(b"--match") { &mut o.matches } else { &mut o.excludes };
-                list.push(Pattern::new(pattern, false, false));
+                let list = if arg.starts_with(b"--match") { &mut includes } else { &mut excludes };
+                list.push(pattern);
             }
             [b'-', ..] => return Err(Error::unsupported("describe option")),
             _ => o.commits.push(arg),
@@ -66,9 +80,57 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if o.abbrev == Some(0) && o.long {
         return Err(Error::invalid("--long conflicts with --abbrev=0"));
     }
-    if o.commits.is_empty() {
+    let implicit = o.commits.is_empty();
+    if implicit {
         o.commits.push(b"HEAD");
     }
+    if contains {
+        // As in builtin/describe.c, restrict each pattern to the eligible
+        // namespaces before asking the native name-rev walk for descendants.
+        let mut args = vec![OsString::from("--peel-tag"), "--name-only".into(), "--no-undefined".into()];
+        if o.always {
+            args.push("--always".into());
+        }
+        if !o.all {
+            args.push("--tags".into());
+        }
+        for prefix in
+            [b"refs/tags/".as_slice(), b"refs/heads/", b"refs/remotes/"].into_iter().take(if o.all { 3 } else { 1 })
+        {
+            for (option, patterns) in [(b"--refs=".as_slice(), &includes), (b"--exclude=", &excludes)] {
+                for &pattern in patterns {
+                    args.push(OsString::from_vec([option, prefix, pattern].concat()));
+                }
+            }
+        }
+        args.push("--".into());
+        args.extend(o.commits.into_iter().map(|c| OsString::from_vec(c.to_vec())));
+        return crate::name_rev::run(ctx, &args);
+    }
+    if dirty.is_some() || broken.is_some() {
+        if !implicit {
+            let flag = if dirty.is_some() { "--dirty" } else { "--broken" };
+            return Err(Error::invalid(format!("option '{flag}' and commit-ishes cannot be used together")));
+        }
+        let args = ["--quiet".into(), "HEAD".into(), "--".into()];
+        o.suffix = match crate::diff_tree::capture_diff(ctx, &args, &mut Vec::new()) {
+            Ok(ExitStatus::Success) => b"",
+            Ok(ExitStatus::Failure) => dirty.unwrap_or(b"-dirty"),
+            Ok(other) => return Ok(other),
+            Err(e)
+                if let Some(marker) = broken
+                    && matches!(
+                        e.reason(),
+                        fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) | fori_core::Reason::Corrupt(_)
+                    ) =>
+            {
+                marker
+            }
+            Err(e) => return Err(e),
+        };
+    }
+    o.matches = includes.into_iter().map(|p| Pattern::new(p, false, false)).collect();
+    o.excludes = excludes.into_iter().map(|p| Pattern::new(p, false, false)).collect();
     match ctx.repo.layout.format {
         Format::Sha1 => describe::<Sha1>(ctx, o),
         Format::Sha256 => describe::<Sha256>(ctx, o),
@@ -200,6 +262,7 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
         } else {
             return Err(Error::invalid("no tags can describe this commit"));
         }
+        line.extend_from_slice(o.suffix);
         ctx.line(&line)?;
     }
     Ok(ExitStatus::Success)

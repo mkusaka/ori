@@ -31,8 +31,12 @@ impl<H: HashKind> Rules<H> {
         path: &[u8],
         mut read: impl FnMut(&[u8], &mut Vec<u8>) -> Result<bool>,
     ) -> Result<Attributes<'static>> {
-        let store =
-            Source { objects, pending: Some(pending), attrs: RefCell::new(|_: &[u8]| Ok(Attributes::default())) };
+        let store = Source {
+            objects,
+            pending: Some(pending),
+            children: None,
+            attrs: RefCell::new(|_: &[u8]| Ok(Attributes::default())),
+        };
         let attrs = match &mut self.layers {
             Some(layers) => layers,
             None => self.layers.insert(fori_repo::Attributes::open(repo)?),

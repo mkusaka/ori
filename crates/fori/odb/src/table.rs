@@ -3,7 +3,7 @@
 use fori_core::{Error, Result};
 use std::{
     fs::File,
-    io,
+    io::{self, Read},
     ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -54,19 +54,28 @@ impl Table {
         };
         let len =
             usize::try_from(file.metadata().map_err(|e| Error::io("stat index", path, e))?.len()).map_err(|_| bad())?;
-        let mut table = Self {
+        if len <= SMALL {
+            // The descriptor is still private. Read straight into spare capacity
+            // instead of zeroing an entire index before overwriting it. Bound
+            // the read by the original size even if the file is growing.
+            let mut bytes = Vec::with_capacity(len.saturating_add(1));
+            file.take(len as u64).read_to_end(&mut bytes).map_err(|e| Error::io("read index", path, e))?;
+            if bytes.len() != len {
+                return Err(bad());
+            }
+            let table = Self::memory(bytes);
+            #[cfg(test)]
+            table.reads.store(len, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(table));
+        }
+        Ok(Some(Self {
             len,
             backing: Some(Backing { file, path: path.to_owned() }),
             full: OnceLock::new(),
             cache: Default::default(),
             #[cfg(test)]
             reads: Default::default(),
-        };
-        if len <= SMALL {
-            table.all()?;
-            table.backing = None;
-        }
-        Ok(Some(table))
+        }))
     }
     pub(super) fn resident(&self) -> bool {
         self.full.get().is_some()

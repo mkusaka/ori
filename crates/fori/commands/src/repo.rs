@@ -1,4 +1,5 @@
 //! Repository discovery has already resolved environment overrides and gitfiles.
+mod structure;
 use crate::{Context, ExitStatus, output_error, rev_parse};
 use fori_core::{Error, Format, Result};
 use fori_repo::RefStorage;
@@ -29,8 +30,10 @@ const USAGE:&[u8]=b"usage: git repo info [--format=(lines|nul) | -z] [--all | <k
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut args = args.iter().map(|a| a.as_bytes());
-    if args.next() != Some(b"info") {
-        return Err(Error::unsupported("repo subcommand"));
+    match args.next() {
+        Some(b"structure") => return structure::run(ctx, args),
+        Some(b"info") => (),
+        _ => return Err(Error::unsupported("repo subcommand")),
     }
     let mut all = false;
     let mut keys = false;

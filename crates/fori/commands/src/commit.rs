@@ -78,9 +78,18 @@ pub(crate) struct Candidate<H: HashKind> {
 }
 
 pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
+    prepare_with_blobs(ctx, objects, all, None)
+}
+
+fn prepare_with_blobs<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &ObjectStore<H>,
+    all: bool,
+    blobs: Option<&mut summary::Blobs<H>>,
+) -> Result<Candidate<H>> {
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let (locked, updates) = if all {
-        add::tracked(ctx, snapshot)?
+        add::selected_with_blobs(ctx, snapshot, &[], &[], blobs)?
     } else {
         let base = &snapshot;
         let mut previous = None;
@@ -107,7 +116,7 @@ pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<
             base,
             objects,
             &scan,
-            None,
+            Some(status::Refresh::Commit),
             |_, _, _, _| {},
             || working::LockedIndex::reserve(ctx, base),
         )?;
@@ -354,6 +363,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         Vec::new()
     };
+    let mut blobs = summary::Blobs::default();
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let selected = if opts.patch {
@@ -371,7 +381,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         };
         (candidate, None)
     } else if opts.paths.is_empty() && !opts.amend_only {
-        (prepare(ctx, &objects, opts.all)?, None)
+        (prepare_with_blobs(ctx, &objects, opts.all, (!opts.quiet).then_some(&mut blobs))?, None)
     } else {
         let Some(selected) = partial(ctx, &objects, opts, head.id)? else { return Ok(ExitStatus::Failure) };
         selected
@@ -568,9 +578,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             full = [title, identity.as_slice()].concat();
             &full
         };
-        summary::print_head(
+        summary::print_cached(
             ctx.out,
-            &objects,
+            (&objects, &mut blobs),
             (&head.name, head.id.is_none()),
             short,
             title,

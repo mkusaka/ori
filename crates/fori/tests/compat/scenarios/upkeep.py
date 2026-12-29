@@ -31,6 +31,9 @@ def prune(r):
     tree = r.setup('mktree', data=b'100644 blob ' + dep + b'\tf\n').strip().decode()
     tree_path = r.root / '.git/objects' / tree[:2] / tree[2:]
     os.utime(tree_path, (1900000000, 1900000000))
+    yield step('prune', '--expire')
+    yield step('prune', '--expire=now', '--no-expire')
+    yield step('prune', '--dry-run', '--expire', '2.weeks.ago', '--exclude-promisor-objects', outside, loose)
     yield step('prune', '--expire=2.weeks.ago', outside, loose)
     assert dep_path.exists() and tree_path.exists()
     yield step('prune', '-n', '--expire=never')
@@ -490,6 +493,9 @@ def graph_check(r):
     seed(r)
     yield step('commit-graph')
     yield step('commit-graph', 'unknown')
+    for setting in ('core.commitGraph=false', 'commitGraph.changedPathsVersion=5'):
+        yield step('-c', setting, 'commit-graph', 'write', '--split=no-merge', '--reachable')
+        assert not (r.root / '.git/objects/info/commit-graphs/commit-graph-chain').exists()
     yield step('commit-graph', 'write', '--stdin-commits', data=b'HEAD\n')
     yield step('commit-graph', 'write', '--stdin-packs', data=b'doesnotexist\n')
     yield step('commit-graph', 'verify')
@@ -529,10 +535,27 @@ def graph_check(r):
     yield step('commit-graph', 'verify', '--shallow')
     yield step('commit-graph', 'verify')
     directory = r.root / '.git/objects/info/commit-graphs'
-    base = (directory / 'commit-graph-chain').read_text().splitlines()[0]
+    chain = directory / 'commit-graph-chain'
+    original = chain.read_bytes()
+    base, tip = original.decode().splitlines()
+    chain.chmod(0o644)
+    for position in (1, len(base) + 2):
+        for value in (b'G', b'1' if original[position] == 48 else b'0'):
+            chain.write_bytes(original[:position] + value + original[position + 1:])
+            yield step('commit-graph', 'verify')
+    chain.write_bytes(original)
+    for digest in (base, tip):
+        layer = directory / ('graph-' + digest + '.graph')
+        contents = layer.read_bytes()
+        layer.chmod(0o644)
+        layer.write_bytes(b'garbage\n')
+        yield step('commit-graph', 'verify')
+        layer.write_bytes(contents)
     graph = directory / ('graph-' + base + '.graph')
     data = graph.read_bytes()
     graph.unlink()
+    graph.write_bytes(data + b'\0' * 50 + b'\1')
+    yield step('commit-graph', 'verify', '--shallow')
     graph.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     yield step('commit-graph', 'verify')
     yield step('fsck', '--full')

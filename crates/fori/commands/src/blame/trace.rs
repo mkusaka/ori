@@ -59,6 +59,31 @@ fn read<H: HashKind>(store: &mut Reader<'_, H>, id: Id<H>, kind: ObjectKind, dat
     Ok(())
 }
 
+// A historical blame needs only the blobs reached by live intervals. Fetch
+// on an actual miss, not for every path in a commit or every ancestor.
+type Promisor<'a, 'c, 's, H> = (&'a crate::Context<'c>, &'s ObjectStore<H>);
+
+fn blob<'s, H: HashKind>(
+    reader: &mut Reader<'s, H>,
+    lazy: Option<Promisor<'_, '_, 's, H>>,
+    id: Id<H>,
+    data: &mut Vec<u8>,
+) -> Result<()> {
+    match read(reader, id, ObjectKind::Blob, data) {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
+            let Some((ctx, store)) = lazy else { return Err(error) };
+            if !crate::submodule::children::partial(&ctx.repo)
+                || !crate::transfer::promisor::ensure(ctx, store, vec![id])?
+            {
+                return Err(error);
+            }
+            *reader = store.reader();
+            read(reader, id, ObjectKind::Blob, data)
+        }
+        result => result,
+    }
+}
+
 fn lookup<H: HashKind>(
     store: &mut Reader<'_, H>,
     mut tree: Id<H>,
@@ -94,16 +119,17 @@ pub(super) struct Base<H: HashKind> {
     pub data: Option<Vec<u8>>,
 }
 
-pub(super) fn start<H: HashKind>(
-    store: &mut Reader<'_, H>,
+pub(super) fn start<'s, H: HashKind>(
+    store: &mut Reader<'s, H>,
+    lazy: Option<Promisor<'_, '_, 's, H>>,
     position: Position,
     tree: Id<H>,
     path: &[u8],
 ) -> Result<Option<Base<H>>> {
     let mut data = Vec::new();
-    let Some(blob) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
-    read(store, blob, ObjectKind::Blob, &mut data)?;
-    Ok(Some(Base { position, blob, data: Some(data) }))
+    let Some(id) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
+    blob(store, lazy, id, &mut data)?;
+    Ok(Some(Base { position, blob: id, data: Some(data) }))
 }
 
 type Renamed<H> = (Rc<[u8]>, Id<H>);
@@ -195,7 +221,7 @@ pub(super) struct Trace<'a, H: HashKind> {
     pub opts: &'a Options,
 }
 
-impl<H: HashKind> Trace<'_, H> {
+impl<'s, H: HashKind> Trace<'s, H> {
     fn parents(&mut self, origin: &Origin<H>, data: &[u8], scratch: &mut Vec<u8>) -> Result<(bool, Vec<Origin<H>>)> {
         let commit = self.history.get(origin.position)?;
         if self.reverse.is_none() {
@@ -252,6 +278,7 @@ impl<H: HashKind> Trace<'_, H> {
 
     pub(super) fn run(
         &mut self,
+        lazy: Option<Promisor<'_, '_, 's, H>>,
         bases: Vec<Base<H>>,
         data: &[u8],
         mut lines: Vec<Span>,
@@ -316,7 +343,7 @@ impl<H: HashKind> Trace<'_, H> {
                     (std::mem::take(&mut job.lines), job.data.take())
                 } else {
                     let mut body = Vec::new();
-                    read(&mut self.reader, parent.blob, ObjectKind::Blob, &mut body)?;
+                    blob(&mut self.reader, lazy, parent.blob, &mut body)?;
                     let current = job.data.as_deref().unwrap_or(data);
                     let appended =
                         if self.opts.whitespace || !matches!(diff.algorithm, fori_diff::text::Algorithm::Myers) {

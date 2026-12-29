@@ -72,6 +72,8 @@ impl Options {
                 | b"--edit"
                 | b"--allow-unrelated-histories"
                 | b"--signoff"
+                | b"--verify-signatures"
+                | b"--no-verify-signatures"
                 | b"--no-verify" => opts.merge.push(arg.clone()),
                 b"--strategy" | b"-s" | b"-X" | b"--strategy-option" => {
                     opts.merge.push(arg.clone());
@@ -148,7 +150,36 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn target<H: HashKind>(ctx: &Context<'_>, opts: &Options, unborn: bool) -> Result<Option<Id<H>>> {
+fn divergent(colors: &crate::colour::Palette) -> Error {
+    let hint = String::from_utf8_lossy(colors.slot("hint", b"\x1b[33m"));
+    let reset = String::from_utf8_lossy(colors.reset());
+    // Git builtin/pull.c:show_advice_pull_non_ff + advice.c:vadvise.
+    for line in [
+        "You have divergent branches and need to specify how to reconcile them.",
+        "You can do so by running one of the following commands sometime before",
+        "your next pull:",
+        "",
+        "  git config pull.rebase false  # merge",
+        "  git config pull.rebase true   # rebase",
+        "  git config pull.ff only       # fast-forward only",
+        "",
+        "You can replace \"git config\" with \"git config --global\" to set a default",
+        "preference for all repositories. You can also pass --rebase, --no-rebase,",
+        "or --ff-only on the command line to override the configured default per",
+        "invocation.",
+    ] {
+        let space = if line.is_empty() { "" } else { " " };
+        eprintln!("{hint}hint:{space}{line}{reset}");
+    }
+    Error::invalid("Need to specify how to reconcile divergent branches.")
+}
+
+fn target<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options,
+    unborn: bool,
+    colors: &crate::colour::Palette,
+) -> Result<Option<Id<H>>> {
     let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
     let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
     let mut heads = data.split(|&b| b == b'\n').filter_map(|line| {
@@ -158,7 +189,21 @@ fn target<H: HashKind>(ctx: &Context<'_>, opts: &Options, unborn: bool) -> Resul
     });
     let Some(hex) = heads.next() else { return Ok(None) };
     let id = Id::from_hex(hex).ok_or_else(|| Error::invalid("invalid merge candidate in FETCH_HEAD"))?;
-    if heads.next().is_some() {
+    if let Some(second) = heads.next() {
+        if !unborn && opts.rebase.is_none() && opts.ff.is_none() {
+            let store = refs::store::<H>(ctx)?;
+            let before = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+            let objects = ctx.objects::<H>()?;
+            let mut graph = ranges::history(ctx, &objects)?;
+            for candidate in [hex, second].into_iter().chain(heads) {
+                let id =
+                    Id::from_hex(candidate).ok_or_else(|| Error::invalid("invalid merge candidate in FETCH_HEAD"))?;
+                let (tip, _) = fori_history::peel(&objects, id, fori_history::Peel::Tags, &mut Vec::new())?;
+                if !graph.is_ancestor(tip, before)? {
+                    return Err(divergent(colors));
+                }
+            }
+        }
         return Err(Error::invalid(if unborn {
             "Cannot merge multiple branches into empty head."
         } else if opts.rebase == Some(true) {
@@ -209,6 +254,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let mut opts = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))?;
     let action = fetch::action(b"pull", args);
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
+    let colors = ctx.colour("advice")?;
     merge::preflight_pull(ctx, &opts.merge)?;
     if !opts.dry {
         crate::submodule::children::require_unpopulated::<H>(ctx, "pull with populated submodule")?;
@@ -247,7 +293,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Ok(ExitStatus::Failure);
         }
     }
-    let Some(next) = target::<H>(ctx, &opts, head.id.is_none())? else {
+    let Some(next) = target::<H>(ctx, &opts, head.id.is_none(), &colors)? else {
         missing::explain(ctx, &opts, head.name.strip_prefix(b"refs/heads/"));
         return Ok(ExitStatus::Failure);
     };
@@ -300,6 +346,12 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     } else {
         before
     };
+    // FETCH_HEAD keeps the original annotated tag for merge's title and
+    // parent metadata. Only ancestry and rebase operate on peeled commits.
+    let (next, kind) = fori_history::peel(&objects, next, fori_history::Peel::Tags, &mut Vec::new())?;
+    if kind != fori_core::ObjectKind::Commit {
+        return Err(Error::invalid("expected commit"));
+    }
     let mut graph = ranges::history(ctx, &objects)?;
     let forward = graph.is_ancestor(before, next)?;
     if !forward && !graph.is_ancestor(next, before)? {
@@ -313,11 +365,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Err(Error::invalid("Not possible to fast-forward, aborting."));
         }
         if opts.ff.is_none() && opts.rebase.is_none() {
-            // Git builtin/pull.c:show_advice_pull_non_ff.
-            eprintln!(
-                "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint:\nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint:\nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation."
-            );
-            return Err(Error::invalid("Need to specify how to reconcile divergent branches."));
+            return Err(divergent(&colors));
         }
     }
     if opts.rebase == Some(true) && !forward {

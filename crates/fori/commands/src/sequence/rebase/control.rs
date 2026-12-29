@@ -223,7 +223,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx,
         &machine,
         &request,
-        super::Original { before: Ready { tip: original, tree: base }, branch, updates, labels },
+        super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels },
         journal,
         Some(Resume { onto, completed, skip, rewritten, resolved }),
     )

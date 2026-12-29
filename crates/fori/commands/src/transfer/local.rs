@@ -41,6 +41,38 @@ fn copy(src: &Path, dst: &Path, expected: &Metadata) -> Result<()> {
     temp.persist_new(dst)
 }
 
+/// A shared clone borrows the checked source database rather than copying
+/// its contents. Never append to a template-provided link or allow a path
+/// to introduce another alternates record.
+pub(crate) fn borrow_objects(sources: &[PathBuf], dst: &Path) -> Result<()> {
+    use std::io::Write;
+    let info = dst.join("info");
+    if !metadata(dst)?.is_dir() || !metadata(&info)?.is_dir() {
+        return Err(Error::invalid("invalid shared object directory"));
+    }
+    let temp = TempFile::new(&info, FileMode::Normal)?;
+    let mut seen = std::collections::HashSet::new();
+    for src in sources {
+        if !seen.insert(src) {
+            continue;
+        }
+        let bytes = src.as_os_str().as_bytes();
+        if !src.is_absolute()
+            || bytes.iter().any(|b| matches!(b, b'\r' | b'\n'))
+            || !metadata(src)?.is_dir()
+            || dst.starts_with(src)
+            || src.starts_with(dst)
+        {
+            return Err(Error::invalid("invalid shared object directory"));
+        }
+        temp.file()
+            .write_all(bytes)
+            .and_then(|()| temp.file().write_all(b"\n"))
+            .map_err(|e| Error::io("write alternate", &info, e))?;
+    }
+    temp.persist_new(&info.join("alternates"))
+}
+
 pub(crate) fn clone_objects(src: &Path, dst: &Path, mut link: bool, require_link: bool) -> Result<()> {
     if !metadata(src)?.is_dir() || !metadata(dst)?.is_dir() || dst.starts_with(src) || src.starts_with(dst) {
         return Err(Error::invalid("invalid local object directory"));
@@ -61,7 +93,9 @@ pub(crate) fn clone_objects(src: &Path, dst: &Path, mut link: bool, require_link
             if info.is_symlink() {
                 return Err(Error::invalid("symlink in local object database"));
             }
-            if name.as_bytes().starts_with(b".") {
+            // The clone planner resolved relative alternates against the
+            // source database before initialization. Never link its file.
+            if (rel == Path::new("info") && name == "alternates") || name.as_bytes().starts_with(b".") {
                 continue;
             }
             if info.is_dir() {

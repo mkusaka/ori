@@ -166,15 +166,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"list" => {
             let mut porcelain = false;
             let mut zero = false;
+            let mut verbose = false;
             for arg in args {
                 match arg.as_bytes() {
                     b"--porcelain" => porcelain = true,
                     b"-z" => zero = true,
+                    b"--verbose" | b"-v" => verbose = true,
                     _ => return Err(Error::unsupported("worktree list option")),
                 }
             }
+            if (!porcelain && zero) || (porcelain && verbose) {
+                return Err(Error::unsupported("worktree list option combination"));
+            }
             if !porcelain {
-                return Err(Error::unsupported("human worktree listing"));
+                return match ctx.repo.layout.format {
+                    Format::Sha1 => display::<Sha1>(ctx, verbose),
+                    Format::Sha256 => display::<Sha256>(ctx, verbose),
+                };
             }
             match ctx.repo.layout.format {
                 Format::Sha1 => list::<Sha1>(ctx, zero),
@@ -184,6 +192,71 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"lock" | b"unlock" => lock(ctx, args, cmd == "lock"),
         _ => Err(Error::unsupported("worktree subcommand")),
     }
+}
+
+fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {
+    let store = refs::store::<H>(ctx)?;
+    let objects = ctx.objects::<H>()?;
+    let min = crate::revision::minimum(&ctx.repo.config, &objects)?;
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let mut rows = Vec::new();
+    let (mut width, mut abbrev) = (0, 0);
+    for wt in registrations(ctx)? {
+        let mut path = Vec::new();
+        fori_diff::quote_path(&mut path, wt.root.as_os_str().as_bytes(), quote);
+        if !path.is_ascii() {
+            return Err(Error::unsupported("unquoted worktree display width"));
+        }
+        width = width.max(path.len());
+        let mut label = Vec::new();
+        let mut short = Vec::new();
+        if wt.bare {
+            label.extend_from_slice(b"(bare)");
+        } else {
+            let head = RefName::new(&wt.head)?;
+            let resolved = store.resolve(head)?;
+            let id = resolved.id.unwrap_or_else(Id::null);
+            short.extend_from_slice(crate::revision::abbreviated(&objects, id, &id.hex(), min)?);
+            abbrev = abbrev.max(short.len());
+            match store.read(head)? {
+                Some(Target::Symbolic(_)) => {
+                    label.push(b'[');
+                    label.extend_from_slice(crate::update_ref::shorten(&*store, &resolved.name)?);
+                    label.push(b']');
+                }
+                Some(Target::Direct(..)) => label.extend_from_slice(b"(detached HEAD)"),
+                None => label.extend_from_slice(b"(error)"),
+            }
+        }
+        if !wt.main {
+            if let Some(reason) = read(&wt.dir.join("locked"))? {
+                let reason = reason.trim_ascii();
+                if verbose && !reason.is_empty() {
+                    label.extend_from_slice(b"\n\tlocked: ");
+                    label.extend_from_slice(reason);
+                } else {
+                    label.extend_from_slice(b" locked");
+                }
+            } else if !wt.root.join(".git").try_exists().map_err(|e| Error::io("inspect worktree", &wt.root, e))? {
+                label.extend_from_slice(if verbose {
+                    b"\n\tprunable: gitdir file points to non-existent location"
+                } else {
+                    b" prunable"
+                });
+            }
+        }
+        rows.push((path, short, label));
+    }
+    for (mut path, short, label) in rows {
+        path.resize(width.saturating_add(1), b' ');
+        if !short.is_empty() {
+            path.extend_from_slice(&short);
+            path.resize(width.saturating_add(abbrev).saturating_add(2), b' ');
+        }
+        path.extend_from_slice(&label);
+        ctx.line(&path)?;
+    }
+    Ok(ExitStatus::Success)
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {

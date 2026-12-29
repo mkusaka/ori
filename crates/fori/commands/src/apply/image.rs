@@ -26,9 +26,11 @@ struct Row<'a> {
 pub(super) struct Image<'a> {
     rows: Vec<Row<'a>>,
     pub errors: usize,
+    pub violations: Vec<(&'a [u8], bool)>,
     pub blank_eof: bool,
     pub incomplete: bool,
     pub position: usize,
+    pub reduced: Option<(usize, usize)>,
 }
 fn fuzzy(mut a: &[u8], mut b: &[u8]) -> bool {
     fn trim(mut s: &[u8]) -> &[u8] {
@@ -117,9 +119,11 @@ impl<'a> Image<'a> {
                 .map(|bytes| Row { bytes: Cow::Borrowed(bytes), patched: false })
                 .collect(),
             errors: 0,
+            violations: Vec::new(),
             blank_eof: false,
             incomplete: false,
             position: 0,
+            reduced: None,
         }
     }
     pub(super) fn finish(self) -> Vec<u8> {
@@ -142,6 +146,7 @@ impl<'a> Image<'a> {
         loop {
             if let Some(range) = search.find(&self.rows, rules) {
                 self.position = range.start;
+                self.reduced = ((leading, trailing) != (hunk.leading, hunk.trailing)).then_some((leading, trailing));
                 self.replace(range, search.lines, rules, crlf)?;
                 return Ok(true);
             }
@@ -202,6 +207,9 @@ impl<'a> Image<'a> {
                     }
                     let fixed = rules.style.clean(line.bytes, crlf);
                     if fixed != line.bytes {
+                        if self.errors < 5 && rules.whitespace != Whitespace::Ignore {
+                            self.violations.push((line.bytes, crlf));
+                        }
                         self.incomplete |= !line.bytes.ends_with(b"\n") && fixed.ends_with(b"\n");
                         self.errors = self.errors.saturating_add(1);
                     }
