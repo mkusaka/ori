@@ -68,6 +68,13 @@ def verify_graph(repo, dropped_ids):
     return tuple(missing)
 
 
+def check_stash_log(repo, stashes):
+    history = repo.setup('reflog', 'show', '--format=%H %gs', STASH).splitlines()
+    expected = [oid+b' On shelf: '+data.rstrip(b'\n') for oid, data in reversed(stashes.items())]
+    if history != expected:
+        raise Loss(('stash reflog', expected, history))
+
+
 def controls():
     a, b, c = (bytes([digit])*40 for digit in b'abc')
     assert dropped(f'Dropped stash@{{0}} ({a.decode()})\n') == a.decode()
@@ -172,9 +179,7 @@ class Cuts:
                 raise Loss(('unexpected stash log after final drop', epoch))
             return
         refs[STASH] = next(reversed(self.stashes))
-        history = self.repo.setup('reflog', 'show', '--format=%H', STASH).splitlines()
-        if history != list(reversed(self.stashes)):
-            raise Loss(('stash reflog', epoch, list(self.stashes), history))
+        check_stash_log(self.repo, self.stashes)
         if saved and saved[0] in self.stashes:
             # A subsequent pop must not strand commits in an older commit
             # graph. Keep the objects reachable, but never repair refs/stash.

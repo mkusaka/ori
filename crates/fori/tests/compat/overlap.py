@@ -339,6 +339,50 @@ def case(name, table=False):
     return register
 
 
+@case('stash-pop-pack')
+@case('stash-pop-expire-table', True)
+def stash_pop(r):
+    r.git('worktree add -q -b restore ../restore')
+    (r.root / 'one').write_text('A\n')
+    r.git('stash push -qm A')
+    first = r.oid('refs/stash')
+    pop = '-C ../restore stash pop -q'
+    if r.name == 'stash-pop-pack':
+        (r.root / 'one').write_text('B\n')
+
+        def restore():
+            second = r.oid('refs/stash')
+            check(second != first, 'stash did not advance')
+            if r.exe != GIT:
+                check(f'{first} refs/stash\n'.encode() in (r.dot / 'packed-refs').read_bytes(), 'missing packed A')
+            r.git('pack-refs --all')
+            r.git(pop)
+            check(f'{second} refs/stash\n'.encode() in (r.dot / 'packed-refs').read_bytes(), 'missing packed B')
+            check(r.oid('refs/stash') == first, 'pop did not restore A')
+
+        # Compare against a fresh Git pack. The delayed candidate must not
+        # prune the restored A on the strength of its superseded packed file.
+        point = 'create ' if r.exe == GIT else 'after-unlink '
+        r.overlap('pack-refs --all', point + 'packed-refs.lock', 'stash push -qm B',
+                  pause_candidate=True, receipt=restore)
+        check(r.oid('refs/stash') == first and r.git('stash list --format=%H') == first.encode(), 'lost pop')
+        restored = b'B\n'
+    else:
+        # Git reads the stack after the pop; fori must revalidate its earlier listing.
+        point = 'open tables.list' if r.exe == GIT else 'create tables.list.lock'
+
+        def absent():
+            for cmd in ('show-ref --quiet --verify refs/stash', 'reflog exists refs/stash'):
+                check(r.run(cmd).returncode == 1, 'unexpected final stash: ' + cmd)
+
+        r.overlap('reflog expire --all --expire=never --expire-unreachable=never',
+                  point, pop, pause_candidate=True, receipt=absent)
+        absent()
+        restored = b'A\n'
+    check((r.base / 'restore/one').read_bytes() == restored, 'wrong popped worktree')
+    check(r.git('-C ../restore rev-parse :one') == r.git('rev-parse HEAD:one'), 'wrong popped index')
+
+
 @case('stash-last')
 @case('stash-last-table', True)
 @case('stash')

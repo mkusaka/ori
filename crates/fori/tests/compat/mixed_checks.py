@@ -11,6 +11,12 @@ class Loss(Exception):
     pass
 
 
+def check_head(repo, branch):
+    code, head, _ = repo.call(repo.git, ['symbolic-ref', '--no-recurse', 'HEAD'])
+    if code or head != f'refs/heads/{branch}\n'.encode():
+        raise Loss(('HEAD', branch, code, head))
+
+
 def check(repo, refs, staged, objects=(), worktree=None):
     locks = sorted(p.relative_to(repo.root) for p in (repo.root/'.git').rglob('*.lock'))
     if locks:
@@ -21,9 +27,7 @@ def check(repo, refs, staged, objects=(), worktree=None):
         if actual.get(name.encode()) != oid:
             raise Loss(('reference', name, oid, actual.get(name.encode())))
     if worktree is not None:
-        code, head, _ = repo.call(repo.git, ['symbolic-ref', '--no-recurse', 'HEAD'])
-        if code or head != b'refs/heads/main\n':
-            raise Loss(('HEAD', code, head))
+        check_head(repo, 'main')
         for name, data in worktree.items():
             path = repo.root/name
             if path.is_symlink() or not path.is_file() or path.read_bytes() != data:

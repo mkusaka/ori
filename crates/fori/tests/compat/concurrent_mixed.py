@@ -15,7 +15,7 @@ import time
 
 import mixed_cuts
 import pack_race
-from mixed_checks import check, controls, Loss
+from mixed_checks import check, check_head, controls, Loss
 from run import binary, KINDS, Repo
 from scenarios import seed
 
@@ -29,6 +29,44 @@ def worktree(repo, name):
     r.cwd = repo.base/name
     repo.setup('worktree', 'add', '-q', '-b', name, str(r.cwd), 'main')
     return r
+
+
+def nested_tag(repo):
+    repo.setup('tag', '-a', 'inner', '-m', 'inner', 'HEAD')
+    repo.setup('tag', '-a', 'outer', '-m', 'outer', 'inner')
+    inner, outer = oid(repo, 'refs/tags/inner'), oid(repo, 'refs/tags/outer')
+    repo.setup('tag', '-d', 'inner')  # Only the outer tag now protects the inner object.
+    return inner, outer
+
+
+def receipt_controls(repo):
+    seed(repo)
+    shelf = worktree(repo, 'shelf')
+    inner, outer = nested_tag(repo)
+    shelf.write('a', b'1\n')
+    shelf.setup('stash', 'push', '-m', '1')
+    tip = oid(repo, 'refs/stash')
+    log = {tip: b'1\n'}
+    refs = {'refs/tags/outer': outer}
+    check_head(shelf, 'shelf')
+    mixed_cuts.check_stash_log(repo, log)
+    check(repo, refs, {}, [inner, outer])
+    shelf.setup('update-ref', '--no-deref', 'HEAD', 'HEAD')
+    repo.setup('update-ref', '-d', 'refs/stash')
+    repo.setup('update-ref', '--create-reflog', '-m', 'wrong', 'refs/stash', tip.decode())
+    repo.setup('update-ref', 'refs/tags/outer', inner.decode())
+    repo.setup('fsck', '--full', '--strict')
+    for reason, verify, args in [('HEAD', check_head, (shelf, 'shelf')),
+                                 ('stash reflog', mixed_cuts.check_stash_log, (repo, log)),
+                                 ('reference', check, (repo, refs, {}, [inner, outer]))]:
+        try:
+            verify(*args)
+        except Loss as exc:
+            if exc.args[0][0] != reason:
+                raise
+        else:
+            raise AssertionError(('missed', reason))
+    print('caught detached linked HEAD, wrong stash message and shortened tag chain with clean fsck')
 
 
 def stash_tip(repo, tree, head, ident, token):
@@ -120,7 +158,9 @@ def exercise(opts, base, log, shared, peer):
     refs = {'refs/heads/'+name: initial for name in ('main', 'record', 'shelf', 'restore')}
     cuts = mixed_cuts.Cuts(shared, restore, refs)
     staged = {'a': oid(shared, ':a')}
-    fetched, objects = {}, set()
+    inner, outer = nested_tag(shared)
+    refs['refs/tags/outer'] = outer
+    fetched, objects = {}, {inner, outer}
     shared_files = {'a': b'first\n'}
     peer_index = {'a': oid(peer, ':a')}
     counts = {}
@@ -277,6 +317,8 @@ def exercise(opts, base, log, shared, peer):
         mixed_cuts.verify_graph(shared, cuts.removed)
         check(shared, refs, staged, sorted(objects), shared_files)
         check(peer, fetched, peer_index, worktree={'a': b'first\n', 'remote': remote_data})
+        for r in (record, shelf, restore):
+            check_head(r, r.cwd.name)
         for r, allowed in ((record, (content,)), (shelf, shelf_contents)):
             indexed = r.setup('show', ':a')
             if indexed not in allowed or (r.cwd/'a').read_bytes() != indexed:
@@ -307,6 +349,8 @@ if __name__ == '__main__':
     if opts.controls:
         mixed_cuts.controls()
         controls(opts, check)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_controls(Repo(Path(tmp).resolve(), opts.upstream, opts.kind))
     else:
         with tempfile.TemporaryDirectory() as tmp, opts.log.open('w') as log:
             base = Path(tmp).resolve()
