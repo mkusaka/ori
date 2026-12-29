@@ -4,6 +4,32 @@
 use super::{Action, Context, Error, HashKind, Id, Leaves, ObjectStore, RepoPath, Result, Store, Updates, Worktree};
 use fori_work::checkout::Plan;
 
+// The caller proved that the index already describes the requested tree.
+// Only explicit entries participate in a one-tree pattern change.
+pub(super) fn reapply<H: HashKind>(
+    ctx: &Context<'_>,
+    work: &Worktree,
+    base: &crate::stage::Snapshot<H>,
+    rules: &crate::sparse_checkout::Rules,
+) -> Result<Leaves<H>> {
+    crate::merge::preflight::sparse_merge(ctx, &base.index)?;
+    if ctx.repo.config.raw("core.fsmonitor").is_some() || !ctx.repo.config.boolean("core.sparsecheckoutcone", false)? {
+        return Err(Error::unsupported("sparse index edit with monitor or non-cone rules"));
+    }
+    let mut leaves = Leaves::default();
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if let Some(dir) = entry.path.strip_suffix(b"/") {
+            if rules.descend(entry.path) || work.stat(RepoPath::new(dir)?)?.is_some() {
+                return Err(Error::unsupported("read-tree opening a collapsed sparse directory"));
+            }
+        } else {
+            leaves.push(entry.path, fori_diff::Item { id: entry.id, mode: entry.mode });
+        }
+    }
+    Ok(leaves)
+}
+
 // Keep directory rows when both trees use the same sparse boundaries.
 // A new or removed boundary still needs the full checkout planner.
 pub(crate) fn target<H: HashKind>(

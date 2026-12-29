@@ -887,6 +887,25 @@ def monitor(r):
     yield step('restore', '-S', 'a')
 
 
+def restore_monitor_delta(r):
+    for name in ('a', 'b', 'c'):
+        os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked')
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    hook = r.write('.git/test-hook', b"#!/bin/sh\nprintf 'before\\000'\n")
+    hook.chmod(0o755)
+    r.setup('config', 'core.fsmonitor', '.git/test-hook')
+    r.setup('update-index', '--fsmonitor')
+    r.setup('update-index', '--fsmonitor-valid', 'a', 'b', 'c')
+    hook.write_bytes(b"#!/bin/sh\nprintf 'after\\000b\\000'\n")
+    yield step('restore', '--staged', 'a')
+    yield step('ls-files', '-f')
+    assert (r.root/'a').read_bytes() == b'staged\n'
+    assert r.setup('show', ':a') == b'tracked\n'
+
+
 def checkout_special(r):
     seed(r)
     r.setup('update-index', '--skip-worktree', 'a')
@@ -1559,6 +1578,17 @@ def read_three(r):
     r.write('a', b'side\n')
     r.setup('commit', '-qam', 'side')
     yield step('read-tree', '-mi', 'topic', 'side', 'main')
+
+
+def read_tree_unborn(r):
+    seed(r)
+    r.setup('config', 'core.ignorecase', 'false')
+    r.setup('checkout', '--orphan', 'new')
+    r.setup('rm', '-qf', 'a')
+    r.write('a', b'untracked\n')
+    yield step('merge', 'main')
+    assert (r.root/'a').read_bytes() == b'untracked\n'
+    assert not r.setup('ls-files', '-s')
 
 
 def read_update(kind):
@@ -3324,6 +3354,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
+         'read-tree.unborn-untracked': read_tree_unborn,
          'read-tree.update-forward': read_update('forward'),
          'read-tree.update-conflict': read_update('conflict'),
          'read-tree.update-delete': read_update('delete'),
@@ -3357,6 +3388,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'commit.resolved-preview': resolved_merge_preview, 'update-index.refresh-gitlink': refresh_gitlink,
          'rm.materialized-sparse': rm_materialized_sparse, 'add.many-files-index': many_files_index,
          'checkout.tag': checkout_tag, 'update-ref.no-log': no_create_log, 'restore.monitor': monitor,
+         'restore.monitor-delta': restore_monitor_delta,
          'checkout.special': checkout_special, 'checkout.unmerged': checkout_unmerged,
          'checkout.unresolved': checkout_unresolved,
          'switch.merging': switch_merging,

@@ -189,6 +189,26 @@ def detached_cleanup(base, trace):
     r.git('fsck --strict')
 
 
+def restore_monitor_peer(base):
+    r = Repo(base, FORI, {}, False)
+    index = r.dot/'index'
+    (r.root/'two').write_bytes(b'peer\n')
+    r.git('add two')
+    peer = index.read_bytes()
+    (r.dot/'peer-index').write_bytes(peer)
+    r.git('reset -q HEAD -- two')
+    (r.root/'one').write_bytes(b'staged\n')
+    r.git('add one')
+    hook = r.dot/'monitor'
+    hook.write_bytes(b"#!/bin/sh\nmv .git/peer-index .git/index || exit 1\nprintf 'after\\000/\\000'\n")
+    hook.chmod(0o755)
+    p = r.run('-c core.fsmonitor=.git/monitor restore --staged one', exe=FORI)
+    check(p.returncode == 128 and b'index changed during restore preflight' in p.stderr, p.stderr)
+    check(not (r.dot/'index.lock').exists() and index.read_bytes() == peer, 'lost peer index')
+    check(r.git('show :two') == b'peer' and (r.root/'one').read_bytes() == b'staged\n', 'lost edits')
+    r.git('fsck --strict')
+
+
 def racy_publication(base):
     for command in ('switch -q topic', 'restore -SW --source=topic three', 'checkout-index -u three'):
         for failure in ('encoding', 'clean', 'peer'):
@@ -318,6 +338,8 @@ if __name__ == '__main__':
             destination_close(root/f'destination-{linked}', trace, linked)
         detached_cleanup(root/'detached', trace)
         print('reftable checkout detected early and late verification close failures')
+        restore_monitor_peer(root/'monitor')
+        print('staged restore preserved the index replaced during a monitor query')
         racy_publication(root/'racy')
         print('racy index preparation and failed clean filter recovery passed')
         merge_addition(root/'addition', trace)
