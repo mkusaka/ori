@@ -157,6 +157,26 @@ fn removed_registration_does_not_unlink_a_new_lock() -> Test {
 }
 
 #[test]
+fn an_editable_lock_cannot_claim_a_replacement_after_the_parent_moves() -> Test {
+    let root = std::env::temp_dir().join(format!("fori-editable-move-{}", std::process::id()));
+    let old = root.join("old");
+    let moved = root.join("moved");
+    fs::create_dir(&root)?;
+    fs::create_dir(&old)?;
+    let lock = Lock::take(&old.join("index"), FileMode::Normal)?.close()?;
+    fs::rename(lock.editable_path(), old.join("saved"))?;
+    fs::write(lock.path(), b"replacement")?;
+    fs::rename(&old, &moved)?;
+    fs::create_dir(&old)?;
+    fs::write(lock.path(), b"peer")?;
+    assert!(lock.unlock().is_err());
+    assert_eq!(fs::read(moved.join("index.lock"))?, b"replacement");
+    assert_eq!(fs::read(old.join("index.lock"))?, b"peer");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn moved_locks_follow_the_open_directory_and_inode() -> Test {
     let root = std::env::temp_dir().join(format!("fori-moved-locks-{}", std::process::id()));
     let old = root.join("old");

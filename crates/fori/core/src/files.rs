@@ -1,3 +1,4 @@
+mod ownership;
 use crate::{Error, Reason, Result};
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM},
@@ -102,10 +103,9 @@ impl OwnedFile {
     }
 
     fn check_identity(&self) -> io::Result<()> {
-        let stat = match self.path.symlink_metadata() {
-            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => self.path.symlink_metadata()?,
-            result => result?,
-        };
+        let inspect = || self.path.symlink_metadata();
+        let stat =
+            ownership::inspect(inspect(), |e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()), inspect)?;
         if identity(stat) != self.id {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
@@ -131,13 +131,9 @@ impl OwnedFile {
         };
         let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing lock name"))?;
         let inspect = || statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
-        let stat = match inspect() {
-            Err(rustix::io::Errno::IO) => inspect()?,
-            result => result?,
-        };
-        if (i128::from(stat.st_dev), stat.st_ino) != (i128::from(self.id.0), self.id.1)
-            && (!self.editable || self.moved())
-        {
+        let stat = ownership::inspect(inspect(), |e| *e == rustix::io::Errno::IO, inspect)?;
+        let original = ownership::same(i128::from(stat.st_dev), stat.st_ino, self.id);
+        if !ownership::may_unlink(original, self.editable, || self.moved()) {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
         Ok(rustix::fs::unlinkat(dir, leaf, AtFlags::empty())?)
