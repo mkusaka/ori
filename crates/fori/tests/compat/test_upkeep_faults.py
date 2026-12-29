@@ -16,7 +16,9 @@ class RecoveryControls(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-upkeep.yml').read_text()
         job = workflow.split('\n  recovery:', 1)[1].split('\n  stress:', 1)[0]
         self.assertIn("&run-recovery ${{ !cancelled() && steps.oracle.outcome == 'success' }}", job)
-        steps = job.split('\n      - name: ')[1:]
+        *steps, expiry = job.split('\n      - name: ')[1:]
+        self.assertIn("if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}", expiry)
+        self.assertIn('upkeep_expiry.py" --kind \'${{ matrix.kind }}\'', expiry)
         self.assertCountEqual([step.splitlines()[0] for step in steps], faults.COMMANDS.keys())
         for step in steps:
             name = step.splitlines()[0]
