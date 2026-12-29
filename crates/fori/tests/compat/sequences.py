@@ -107,7 +107,7 @@ def pair_clock(repos, item):
     now = time.time_ns()
     second, fraction = divmod(now, 10**9)
     if (item['args'][:2] in (['stash', 'pop'], ['stash', 'push']) or
-            item['args'][0] in ('revert', 'cherry-pick', 'annotate', 'blame')):
+            item['args'][0] in ('revert', 'cherry-pick', 'merge-recursive-theirs', 'annotate', 'blame')):
         # A restored file and its new index can straddle a second on just
         # one side. Blame stamps uncommitted lines with the current second.
         # Start early; never alter the recorded stat or command output.
@@ -118,7 +118,8 @@ def pair_clock(repos, item):
     # After rebase, commit -a can stage conflict markers. If only one side
     # stages them in their mtime second, a later add can differ in REUC.
     rename = item['args'][:2] == ['mv', 'a']
-    if not rename and item['args'][:2] != ['commit', '-am']:
+    # A status refresh in a's mtime second can make a later stage invalidate TREE.
+    if not rename and item['args'][:2] != ['commit', '-am'] and item['args'][0] != 'status':
         return
     for repo in repos:
         try:

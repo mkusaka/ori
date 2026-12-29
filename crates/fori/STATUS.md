@@ -46,6 +46,10 @@ A row describes the named jobs only. A successful job does not certify the rest 
 
 | Commit and run | Observation |
 |---|---|
+| `579a13c9`, [52602318550](https://github.com/mkusaka/ori/actions/runs/52602318550) | Lint, workspace tests and controls passed on Linux x64 and macOS. The separate [sequence interruption run](https://github.com/mkusaka/ori/actions/runs/52602593411) has failing reftable jobs with both clients producing the interrupted state. |
+| `25996d9b`, [52591525152](https://github.com/mkusaka/ori/actions/runs/52591525152) | All 37 upstream comparison parts finished. Across 2,320 script and format combinations, 91,006 cases passed and 1,147 failed. Of the passes, 75,433 used fori alone and 5,086 included an explicit unsupported fallback. |
+| `1e3373ef`, [52593123140](https://github.com/mkusaka/ori/actions/runs/52593123140) | Linux x64 controls and workspace tests passed with the prefix-specific Git cache. The separate lint job failed on three large enum variants. |
+| `b5cea692`, [52589275187](https://github.com/mkusaka/ori/actions/runs/52589275187) | The four Linux x64 interruption jobs recovered 250 kills each across both hashes and both reference backends. These are not concurrent writer acknowledgments. |
 | `cb29f51a`, [52548926282](https://github.com/mkusaka/ori/actions/runs/52548926282) | All 24 executed upkeep jobs passed. This does not cover the separate macOS upkeep run or injected writer errors. |
 | `21692056`, [52529389179](https://github.com/mkusaka/ori/actions/runs/52529389179) | All 17 executed jobs passed. No loss in 56,733 acknowledged operations across eight concurrent jobs on Linux arm64 and macOS, both hashes and reference backends. Strict `fsck` passed. Eight interruption jobs separately recovered 2,000 kills. |
 | `bafc5c0a`, [52519403205](https://github.com/mkusaka/ori/actions/runs/52519403205/job/162485159947) | Concurrent Linux arm64 SHA-256/reftable passed seeds 2002 and 2001 (230 and 203 epochs). This is not the original macOS environment. |

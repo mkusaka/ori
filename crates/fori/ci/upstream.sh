@@ -5,9 +5,22 @@ set -euo pipefail
 # Not below the checkout: cargo would take the crate of upstream for a part of the workspace of ori.
 export ORI_WORK="$HOME/fori-work" ORI_GIT_SRC="$RUNNER_TEMP/git-src"
 FORI_GIT=$ORI_WORK/upstream-install/bin/git
-if [[ ${1:-} == --verify ]]; then
+verify() {
+  local helpers
   "$FORI_GIT" version --build-options
   [[ $("$FORI_GIT" version) == "git version ${tag#v}"* ]]
+  helpers=$("$FORI_GIT" --exec-path)
+  if [[ ! $helpers -ef $ORI_WORK/upstream-install/libexec/git-core || ! -x $helpers/git-submodule || ! -x $helpers/git-http-backend ]]; then
+    echo 'The Git helper directory does not match this installation.' >&2
+    exit 1
+  fi
+  if [[ ! -f $ORI_WORK/upstream-install/share/git-core/templates/info/exclude ]]; then
+    echo 'The Git installation is missing its info template.' >&2
+    exit 1
+  fi
+}
+if [[ ${1:-} == --verify ]]; then
+  verify
   exit
 fi
 if [[ $OSTYPE == darwin* ]]; then
@@ -25,10 +38,5 @@ if [[ ! -x $FORI_GIT ]]; then
   bash compat/upstream/build.sh
   make -C "$ORI_WORK/upstream" -j2 install
 fi
-"$FORI_GIT" version --build-options
-helpers=$("$FORI_GIT" --exec-path)
-if [[ ! $helpers -ef $ORI_WORK/upstream-install/libexec/git-core || ! -x $helpers/git-submodule || ! -x $helpers/git-http-backend ]]; then
-  echo 'The cached Git helper directory does not match this installation.' >&2
-  exit 1
-fi
+verify
 echo "FORI_GIT=$FORI_GIT" >>"$GITHUB_ENV"

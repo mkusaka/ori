@@ -2,6 +2,8 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
+At `579a13c9`, compare both recovery clients on the failed reftable interruptions in [run 52602593411](https://github.com/mkusaka/ori/actions/runs/52602593411). Check saved work, locks and final parents separately from differences in diagnostics. Verify Git helpers and templates on runners that download the tools.
+
 ## Now
 
 1. **Confirm the latest repairs.** Run concurrent writers, random upkeep, injected errors and the complete matrix at one commit that contains the shallow fetch repair (`925afb65`) and the journal lock close checks (`665866be`). See [open safety problems](STATUS.md#open-safety-problems).

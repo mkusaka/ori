@@ -107,6 +107,19 @@ def kill_parked(pid):
     return True
 
 
+def timed_kills(opts, rng):
+    delays = [rng.uniform(0, .003) for _ in range(opts.trials)]
+    killed = sum(attempt(opts, delay=d) for d in delays)
+    if delays and not killed:
+        # A fast add can finish before even the shortest sampled delay.
+        delay = min(delays) / 2
+        print('all timed kills missed; retrying once at', delay, flush=True)
+        killed = int(attempt(opts, delay=delay))
+    if not killed:
+        raise SystemExit('no timed kill; increase --trials')
+    return killed
+
+
 def attempt(opts,site=None,delay=None):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         base = Path(tmp).resolve()
@@ -264,6 +277,10 @@ LINKED = [*DIRTY, 'switch -c side%', 'merge --no-edit other', 'cherry-pick other
 EFFECT_CALLS = set(CALLS) | {'pwritev2', 'copy_file_range', 'sendfile', 'fallocate', 'fchmodat2',
                              'utime', 'utimes', 'futimesat', 'mknod', 'mknodat', 'fchown', 'fchownat'}
 EFFECT_TRACE = TRACE + ',pwritev2,copy_file_range,sendfile,fallocate,fchown'
+
+
+# An index refresh can add read-only opens before the next lock.
+RACY_OPENS = ('merge-one-file', 'sparse-set', 'multi-pick')
 
 
 def write_sites(trace, *, transport=False):
@@ -441,14 +458,23 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 initial.setup('commit', '-qm', name)
             initial.a, initial.b = initial.setup('rev-parse', 'HEAD^', 'HEAD').decode().splitlines()
         r = overlap.Repo(base, opts.upstream if oracle else opts.fori, {}, False, seed=initial)
-        if writer in ('pull', 'merge-one-file'):
-            # Avoid racy content opens; refresh before installing an unmerged stage.
-            for name in ('one', 'two'):
+
+        def refresh(*paths):
+            # Racy content opens change the ordinal of later lock acquisitions.
+            for name in paths:
                 os.utime(r.root / name, (1000000000,) * 2)
             r.git('update-index --refresh')
-            index_time = (r.dot / 'index').stat().st_mtime_ns
-            assert all((r.root / name).stat().st_mtime_ns < index_time for name in ('one', 'two'))
+            assert (r.dot / 'index').stat().st_mtime_ns > 1000000000 * 10**9
+            cached = r.git('ls-files --debug -- ' + ' '.join(paths))
+            assert cached.count(b'mtime: 1000000000:0') == len(paths), cached
+
+        if writer in ('pull', 'merge-one-file'):
+            refresh('one', 'two')  # Before installing an unmerged stage.
         cmd, data = stack.enter_context(writers.fixture(r, writer))
+        if writer == 'sparse-set':
+            refresh('one', 'two', 'outside/file')
+        elif writer in ('pop-untracked', 'pop-quiet', 'rebase-ff', 'multi-pick', 'merge-driver'):
+            refresh('one', 'two')
         tip = r.oid()
         if writer in writers.CHECKOUT_HEAD:
             r.checkout_log = r.git('reflog --format=%H%x20%gs HEAD')
@@ -636,7 +662,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if writer == 'backfill':
                 r.git('cat-file -e ' + r.missing)
         else:
-            shifted = writer == 'merge-one-file' and site[0] == 'openat' and site not in write_sites(trace)
+            shifted = writer in RACY_OPENS and site[0] == 'openat' and site not in write_sites(trace)
             if (shifted or '+++ killed by SIGKILL +++' not in trace or
                     (not editor and p.returncode != -signal.SIGKILL) or (editor and not p.returncode)):
                 raise RuntimeError(('missed kill', site, p.returncode, trace[-150:]))
@@ -887,7 +913,7 @@ def effects(opts):
                     try:
                         effect_trial(opts, writer, site, kind=kind)
                     except RuntimeError as exc:
-                        if writer != 'merge-one-file' or site[0] != 'openat' or exc.args[0][0] != 'missed kill':
+                        if writer not in RACY_OPENS or site[0] != 'openat' or exc.args[0][0] != 'missed kill':
                             raise
                         fresh = effect_trial(opts, writer)
                         if [op for op, _ in fresh] != [op for op, _ in sites]:
@@ -996,10 +1022,8 @@ if __name__=='__main__':
         print('not injected:', missed)
         print('recovered', recovered, 'kills')
         sys.exit(0)
-    kills = [attempt(options,delay=rng.uniform(0,.003)) for _ in range(options.trials)]
-    if not any(kills):
-        raise SystemExit('no timed kill; increase --trials')
-    print('timed kills recovered by upstream with strict fsck:',sum(kills),flush=True)
+    kills = timed_kills(options, rng)
+    print('timed kills recovered by upstream with strict fsck:', kills, flush=True)
     if sys.platform.startswith('linux'):
         steps = attempt(options)
         if not steps:

@@ -210,8 +210,9 @@ fn main() -> io::Result<()> {
     };
     // Editors and checkpoint tests signal the wrapper PID. Relay before
     // reaping so the PID cannot be reused or an importer left holding a pipe.
-    let signals =
-        matches!(cmd.as_bytes(), b"commit" | b"fast-import").then(|| Signals::new([SIGTERM, SIGCHLD])).transpose()?;
+    let signals = matches!(cmd.as_bytes(), b"commit" | b"fast-import" | b"merge")
+        .then(|| Signals::new([SIGTERM, SIGCHLD]))
+        .transpose()?;
     let mut child = Command::new(root.join("fori")).args(&args).stdout(stdout).stderr(err.try_clone()?).spawn()?;
     let mut terminated = false;
     let (output, status) = if let Some(mut signals) = signals {

@@ -57,7 +57,7 @@ exit 128
         mock.chmod(0o755)
         env = dict(PATH=str(dest)+':'+os.environ['PATH'], HOME=str(fixture),
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_EXEC_PATH=str(dest))
-        for args in [['commit', '-a'], ['fast-import']]:
+        for args in [['commit', '-a'], ['fast-import'], ['merge', '--no-ff', '--edit', 'topic']]:
             with subprocess.Popen(['git', *args], env=dict(env, MODE='term'), cwd=fixture,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
                 try:
