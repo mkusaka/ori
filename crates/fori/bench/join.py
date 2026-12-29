@@ -238,6 +238,17 @@ def design(commit):
         print(f"- {group}: {result}")
 
 
+def read_archive(path, member):
+    with zipfile.ZipFile(path) as archive:
+        if archive.namelist().count(member) != 1:
+            raise ValueError(f'expected one {member} per job archive')
+        with archive.open(member) as stream:
+            raw = stream.read(16 << 20)
+            if stream.read(1):
+                raise ValueError('sample archive exceeds 16 MiB')
+            return raw
+
+
 def load_jobs(files):
     jobs, seen, metadata = [], set(), {}
     for path in files:
@@ -246,16 +257,7 @@ def load_jobs(files):
         if identity in seen:
             raise ValueError('duplicate sample job')
         seen.add(identity)
-        if path.suffix == '.zip':
-            with zipfile.ZipFile(path) as archive:
-                if archive.namelist().count('samples.json') != 1:
-                    raise ValueError('expected one samples.json per job archive')
-                with archive.open('samples.json') as stream:
-                    raw = stream.read(16 << 20)
-                    if stream.read(1):
-                        raise ValueError('sample archive exceeds 16 MiB')
-        else:
-            raw = path.read_bytes()
+        raw = read_archive(path, 'samples.json') if path.suffix == '.zip' else path.read_bytes()
         job = {}
         for row in json.loads(raw):
             name = row['name']
@@ -344,6 +346,15 @@ def cold_report(jobs):
         print('\nUnavailable cold comparisons:\n' + '\n'.join(skipped))
 
 
+def closure_visits(row):
+    if 'closure_objects' not in row:
+        return '—'
+    visits = row['closure_objects']
+    if not isinstance(visits, list) or any(type(v) is not int or v < 0 for v in visits):
+        raise ValueError('invalid closure counts')
+    return ' + '.join(map(str, visits)) or 'no event'
+
+
 def service_report(jobs):
     printed = False
     for i, job in enumerate(jobs, 1):
@@ -361,12 +372,7 @@ def service_report(jobs):
                 print('|---|---|---:|---:|---:|---:|---|---:|---:|---|')
                 printed = True
             prefix = f'|{i}|{cell(name)}|{len(pairs)}|'
-            visits = row.get('closure_objects')
-            closure = '—'
-            if visits is not None:
-                if not isinstance(visits, list) or any(type(v) is not int or v < 0 for v in visits):
-                    raise ValueError(f'invalid closure counts for {name}')
-                closure = ' + '.join(map(str, visits)) or 'no event'
+            closure = closure_visits(row)
             if any(p[s].get('server_calls') != 1 or not 0 < p[s].get('server_ns', 0) <= p[s]['wall_ns']
                    for p in pairs for s in 'ab'):
                 print(prefix + f'—|—|—|requires one nested service per arm|—|—|{closure}|')

@@ -30,6 +30,8 @@ COMMANDS = {
     "branch": "branch",
     "tag": "tag",
 }
+DEFAULT_OPS = list(COMMANDS)
+COMMANDS.update({label: argv for _, label, argv, _, _ in bench.OPS if label in ('rev-list-count', 'log', 'log-path')})
 
 
 def config_opens(lines):
@@ -184,7 +186,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--a", type=Path, required=True)
     parser.add_argument("--b", type=Path, required=True)
-    parser.add_argument("--ops", nargs="+", choices=COMMANDS, default=list(COMMANDS))
+    parser.add_argument("--ops", nargs="+", choices=COMMANDS, default=DEFAULT_OPS)
     parser.add_argument("--out", type=Path, default=Path("startup"))
     parser.add_argument("--size", choices=("small", "go", "linux"), default="small")
     parser.add_argument(

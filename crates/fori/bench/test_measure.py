@@ -76,6 +76,143 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "found 19"):
                 count.stabilize_indexes("status-20")
 
+    def test_hour_comparison_inputs(self):
+        import hashlib
+        import hour_compare
+        import zipfile
+
+        platform = 'ubuntu-24.04-arm'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'artifacts.json'
+            items = []
+            ops = {label: (group, starts) for group, label, _, _, starts in bench.OPS}
+            for shard in shards.hour():
+                for i in range(1, 6):
+                    name = f"raw-{platform}-{i}-{shard['id']}"
+                    rows = []
+                    for op in shard['ops'].split():
+                        group, starts = ops[op]
+                        arm = dict(wall_ns=100, server_ns=20, server_calls=1)
+                        rows.append(dict(name=f"{shard['size']}/{op}/plain", group=group, starts=starts,
+                                         state='ok', cold=False, reference='plain', pairs=[dict(a=arm, b=arm)] * 20))
+                    path = root / (name + '.zip')
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('samples.json', json.dumps(rows))
+                    items.append(dict(name=name, id=len(items), workflow_run=dict(id=123, head_sha='a' * 40),
+                                      digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
+
+            def load(artifacts):
+                manifest.write_text(json.dumps(dict(artifacts=artifacts)))
+                return hour_compare.load(root, platform)
+
+            run, jobs = load(items[::-1])
+            self.assertEqual(run, (123, 'a' * 40))
+            self.assertEqual(len(jobs), 10)
+            for broken in [items[:-1], items + items[:1], [dict(items[0], digest=''), *items[1:]],
+                           [dict(items[0], id=1), *items[1:]],
+                           [dict(items[0], workflow_run=dict(id=123, head_sha='b' * 40)), *items[1:]]]:
+                with self.assertRaises(ValueError):
+                    load(broken)
+            rows[0]['pairs'].pop()
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('samples.json', json.dumps(rows))
+            items[-1]['digest'] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'invalid row'):
+                load(items)
+
+    def test_transfer_comparison(self):
+        import hour_compare
+        import transfer_profile
+
+        sizes = ('small', 'go', 'go-200')
+        data = {size: [dict(size=size, op=op, client=side, calls={'pread64': 7},
+                            full=[dict(wall_ns=1_000_000)] * 5)
+                       for op in transfer_profile.operations(size) for side in ('fori', 'git')]
+                for size in sizes}
+
+        def archive(size, member):
+            self.assertEqual(member, f'transfer-{size}.json')
+            return json.dumps(data[size])
+
+        with (
+            patch.object(hour_compare, 'archives', return_value=((1, 'a' * 40), sizes)),
+            patch.object(hour_compare.join, 'read_archive', side_effect=archive),
+        ):
+            _, old = hour_compare.load(None, 'transfer')
+            new = copy.deepcopy(old)
+            name = 'go/fetch-ssh-little'
+            new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
+                '.pack': dict(calls=2, bytes=100), '.idx': dict(calls=1, bytes=10),
+            }))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hour_compare.compare_transfer(old, new)
+            self.assertIn('|go/fetch-ssh-little|1.0000|0.5000|1.000 → 1.000|1.000 → 2.000|7 → 6|0 + 5|2/100|1/10|',
+                          out.getvalue())
+            data['go'].pop()
+            with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
+                hour_compare.load(None, 'transfer')
+
+    def test_hour_comparison_deltas(self):
+        import hour_compare
+
+        def jobs(wall):
+            pair = dict(a=dict(wall_ns=1_000_000), b=dict(wall_ns=wall))
+            return [{'example': dict(pairs=[pair] * 20)} for _ in range(5)]
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hour_compare.compare(jobs(1_000_000), jobs(2_000_000))
+        self.assertIn('|example|1.0000|0.5000|0.500–0.500|0.5000|0.500–0.500|', out.getvalue())
+        self.assertIn('|1.000 → 1.000|1.000 → 2.000|0.95 and 1.2|', out.getvalue())
+
+    def test_floor_order(self):
+        import floor
+
+        for n in (2, 3, 4, 5):
+            sides = list(range(n))
+            orders = list(floor.orders(sides, False))
+            self.assertEqual(len(orders), 24 if n in (3, 4) else 20)
+            for first, second in zip(orders[::2], orders[1::2]):
+                self.assertEqual(sorted(first), sides)
+                self.assertEqual(first[::-1], second)
+            for side in sides:
+                positions = [sum(o[i] == side for o in orders) for i in sides]
+                self.assertEqual(positions, [len(orders) // n] * n)
+        self.assertEqual(list(floor.orders(['a', 'b'], True)), [['a', 'b']])
+
+    def test_floor_paired_comparison(self):
+        import floor
+
+        def arm(times):
+            return dict(samples=[dict(wall_ns=t * 1000, cpu_s=t / 1e6, minor_faults=t, major_faults=0)
+                                 for t in times])
+
+        arms = dict(git=arm([20, 200, 90]), fori=arm([10, 100, 80]), variant=arm([5, 50, 100]))
+        row = floor.comparison(arms)
+        self.assertEqual(row['rounds'], 3)
+        self.assertEqual(row['git_over_fori'], 2)
+        self.assertEqual(row['git_over_variant'], 4)
+        self.assertEqual(row['fori_over_variant'], 2)
+        self.assertEqual(row['wall_us'], -5)
+        self.assertAlmostEqual(row['cpu_us'], -5)
+        self.assertEqual(row['minor_faults'], -5)
+        self.assertEqual(row['major_faults'], 0)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+            floor.report_variant({'log': arms}, Path(tmp))
+            self.assertEqual(json.loads((Path(tmp) / 'paired.json').read_bytes()), {'log': row})
+            self.assertIn('|log|3|2.000|4.000|2.000|-5.0|-5.0|', out.getvalue())
+        for bad in (arm([]), arm([1]), arm([5, 0, 1]), arm([1, float('nan'), 1])):
+            with self.assertRaises(ValueError):
+                floor.comparison(dict(arms, variant=bad))
+
+    def test_history_floor_commands(self):
+        import startup
+        import symbol_order
+
+        for name in ['rev-list-count', 'log', 'log-path', 'show']:
+            self.assertNotIn(name, symbol_order.TRAIN)
+            self.assertEqual(startup.COMMANDS[name], next(op[2] for op in bench.OPS if op[1] == name))
+
     def test_version_deltas(self):
         import floor
 

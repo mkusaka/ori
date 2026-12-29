@@ -49,12 +49,71 @@ pub struct Options {
     pub ancestry_anchors: Vec<Position>,
 }
 
+#[derive(Default)]
+struct Visited {
+    words: Vec<u64>,
+    dense: usize,
+    sparse: HashSet<Position>,
+}
+
+impl From<HashSet<Position>> for Visited {
+    fn from(sparse: HashSet<Position>) -> Self {
+        Self { sparse, ..Self::default() }
+    }
+}
+
+impl Visited {
+    fn insert(&mut self, pos: Position) -> bool {
+        // Fresh histories intern positions densely. Freeze the prefix at the first gap
+        // so a short walk in a reused history never allocates up to a distant tip.
+        let index = pos.0 as usize / 64;
+        if index == self.words.len() && self.sparse.is_empty() {
+            self.words.push(0);
+        }
+        let Some(word) = self.words.get_mut(index) else { return self.sparse.insert(pos) };
+        let bit = 1 << (pos.0 % 64);
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        self.dense += usize::from(fresh);
+        fresh
+    }
+
+    fn len(&self) -> usize {
+        self.dense + self.sparse.len()
+    }
+}
+
+#[test]
+fn dense_walk_marks_do_not_hash_or_allocate_across_gaps() {
+    let mut seen = Visited::default();
+    for i in 0..257 {
+        assert!(seen.insert(Position(i)));
+        assert!(!seen.insert(Position(i)));
+    }
+    assert_eq!(seen.words.len(), 5);
+    assert_eq!(seen.sparse.capacity(), 0);
+    assert!(seen.insert(Position(u32::MAX)));
+    assert!(seen.insert(Position(320)));
+    assert!(seen.insert(Position(319)));
+    for i in [0, 63, 64, 256, 319, 320, u32::MAX] {
+        assert!(!seen.insert(Position(i)));
+    }
+    assert_eq!(seen.words.len(), 5);
+    assert_eq!(seen.len(), 260);
+
+    let mut excluded = Visited::from(HashSet::from([Position(1), Position(64)]));
+    assert!(excluded.insert(Position(0)));
+    assert!(!excluded.insert(Position(1)));
+    assert!(!excluded.insert(Position(64)));
+    assert_eq!(excluded.len(), 3);
+}
+
 pub struct Walk<'h, 'a, H: HashKind> {
     history: &'h mut History<'a, H>,
     options: Options,
     tips_only: bool,
     paths: Paths<H>,
-    seen: HashSet<Position>,
+    seen: Visited,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
     children: HashMap<Position, usize>,
     pending: BinaryHeap<(u64, Position)>,
@@ -109,7 +168,7 @@ impl<'a, H: HashKind> History<'a, H> {
             paths,
             options,
             tips_only: false,
-            seen,
+            seen: seen.into(),
             queue: BinaryHeap::new(),
             children: HashMap::new(),
             pending: BinaryHeap::new(),
