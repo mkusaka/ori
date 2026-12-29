@@ -1,15 +1,13 @@
 //! Compare filesystem operands without loading the index or writing objects.
 //! The labels are the arguments, not paths relative to the worktree root.
-use super::{Command, Context, ExitStatus, Options, Render, queue::Pair, render::File};
+use super::{
+    Command, Context, ExitStatus, Options, Render,
+    queue::{Pair, Queue, name},
+    render::File,
+};
 use crate::{Standalone, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
-use fori_diff::{
-    Item,
-    text::{
-        is_binary,
-        rename::{MAX_SCORE, Signature},
-    },
-};
+use fori_diff::Item;
 use fori_repo::{Config, Pathspec};
 use std::{
     collections::BTreeSet,
@@ -39,6 +37,8 @@ fn split(args: &[OsString]) -> Arguments<'_> {
                 break;
             }
             b"--no-index" => explicit = true,
+            // Filesystem comparisons always report differences via the exit status.
+            b"--no-exit-code" => (),
             b"-I"
             | b"-S"
             | b"-G"
@@ -216,36 +216,9 @@ impl Side {
     }
 }
 
-// The object-backed rename queue cannot load arbitrary filesystem operands.
-// Keep one signature so a file/directory replacement with disjoint contents
-// can still be emitted. Refuse ambiguous sets before flushing any output.
-#[derive(Default)]
-struct Candidates {
-    first: Option<(bool, Signature, bool)>,
-    multiple: bool,
-    both: bool,
-}
-impl Candidates {
-    fn check(&mut self, addition: bool, data: &[u8]) -> Result<()> {
-        let signature = || Signature::new(data, is_binary(data));
-        let Some((first, previous, empty)) = &self.first else {
-            self.first = Some((addition, signature(), data.is_empty()));
-            return Ok(());
-        };
-        if *first == addition && !self.both {
-            self.multiple = true;
-            return Ok(());
-        }
-        if self.multiple || self.both || (*empty && data.is_empty()) || previous.score(&signature()) >= MAX_SCORE / 2 {
-            return Err(Error::unsupported("no-index directory rename detection"));
-        }
-        self.both = true;
-        Ok(())
-    }
-}
-
-struct Comparison {
-    candidates: Candidates,
+struct Comparison<H: HashKind> {
+    queue: Queue<H>,
+    budget: crate::bounded::Budget,
     summary: Vec<u8>,
     opts: Options,
     spec: Pathspec,
@@ -256,8 +229,8 @@ struct Comparison {
     old: Vec<u8>,
     new: Vec<u8>,
 }
-impl Comparison {
-    fn compare<H: HashKind>(&mut self, left: &Side, right: &Side, relative: &mut PathBuf, depth: usize) -> Result<()> {
+impl<H: HashKind> Comparison<H> {
+    fn compare(&mut self, left: &Side, right: &Side, relative: &mut PathBuf, depth: usize) -> Result<()> {
         let tree = left.kind == Kind::Tree || right.kind == Kind::Tree;
         let leaf = |kind| !matches!(kind, Kind::Tree | Kind::Missing);
         if (leaf(left.kind) || leaf(right.kind)) && self.spec.matches(relative.as_os_str().as_bytes(), None)? {
@@ -265,21 +238,22 @@ impl Comparison {
             let old = a.read::<H>(&mut self.old)?;
             let new = b.read::<H>(&mut self.new)?;
             if old.mode != new.mode || self.old != self.new {
-                if depth != 0 && self.opts.detection != super::Detection::Off {
-                    if old.mode == 0 {
-                        self.candidates.check(true, &self.new)?;
-                    } else if new.mode == 0 {
-                        self.candidates.check(false, &self.old)?;
+                if depth != 0 {
+                    for (item, data) in [(old, &self.old), (new, &self.new)] {
+                        if item.mode != 0 && self.queue.content(item.id).is_none() {
+                            self.budget.charge(data.len())?;
+                            self.queue.remember(item.id, data);
+                        }
                     }
                 }
                 let from = a.label.as_os_str().as_bytes();
                 let to = b.label.as_os_str().as_bytes();
                 if old.mode != 0 && new.mode != 0 && old.mode & 0o170000 != new.mode & 0o170000 {
                     let empty = Item { mode: 0, id: Id::null() };
-                    self.emit(old, empty, from, from)?;
-                    self.emit(empty, new, to, to)?;
+                    self.push(old, empty, from, from);
+                    self.push(empty, new, to, to);
                 } else {
-                    self.emit(old, new, if old.mode == 0 { to } else { from }, if new.mode == 0 { from } else { to })?;
+                    self.push(old, new, if old.mode == 0 { to } else { from }, if new.mode == 0 { from } else { to });
                 }
             }
         }
@@ -298,12 +272,12 @@ impl Comparison {
         }
         for name in names {
             relative.push(&name);
-            self.compare::<H>(&left.child(&name)?, &right.child(&name)?, relative, depth.saturating_add(1))?;
+            self.compare(&left.child(&name)?, &right.child(&name)?, relative, depth.saturating_add(1))?;
             relative.pop();
         }
         Ok(())
     }
-    fn emit<H: HashKind>(&mut self, old: Item<H>, new: Item<H>, from: &[u8], path: &[u8]) -> Result<()> {
+    fn push(&mut self, old: Item<H>, new: Item<H>, from: &[u8], path: &[u8]) {
         let status = if old.mode == 0 {
             b'A'
         } else if new.mode == 0 {
@@ -311,27 +285,49 @@ impl Comparison {
         } else {
             b'M'
         };
-        let pair = Pair { path: 0..0, from: None, old, new, status, score: 0, unknown: false, dirty: *b".." };
-        let file = File {
-            pair: &pair,
-            from: (from != path).then_some(from),
-            path,
-            old: if old.mode == 0 { b"" } else { &self.old },
-            new: if new.mode == 0 { b"" } else { &self.new },
-            widths: [self.width; 2],
-            high: self.high,
+        let mut save = |label: &[u8]| {
+            let start = self.queue.paths.len();
+            self.queue.paths.extend_from_slice(label);
+            start..self.queue.paths.len()
         };
-        let changed = self.render.file(&self.opts, file, false, None)?;
-        if changed
-            && let Some(quote) = self.opts.merge_summary
-            && old.mode != new.mode
-        {
-            let mut queue = super::queue::Queue::<H>::default();
-            queue.paths.extend_from_slice(path);
-            queue.pairs.push(Pair { path: 0..path.len(), ..pair });
-            crate::merge::stat::summary(&queue, &mut self.summary, quote)?;
+        let from = (from != path).then(|| save(from));
+        self.queue.pairs.push(Pair {
+            path: save(path),
+            from,
+            old,
+            new,
+            status,
+            score: 0,
+            unknown: false,
+            dirty: *b"..",
+        });
+    }
+    fn emit(&mut self, directories: bool) -> Result<()> {
+        let q = &mut self.queue;
+        self.opts.filesystem_renames =
+            directories && q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit)?;
+        q.filter(&self.opts);
+        for pair in &q.pairs {
+            let file = File {
+                pair,
+                from: pair.from.clone().map(|span| name(&q.paths, span)).transpose()?,
+                path: name(&q.paths, pair.path.clone())?,
+                old: if pair.old.mode == 0 { b"" } else { q.content(pair.old.id).unwrap_or(&self.old) },
+                new: if pair.new.mode == 0 { b"" } else { q.content(pair.new.id).unwrap_or(&self.new) },
+                widths: [self.width; 2],
+                high: self.high,
+            };
+            self.changed |= self.render.file(&self.opts, file, false, None)?;
         }
-        self.changed |= changed;
+        if let Some(quote) = self.opts.merge_summary {
+            // Different root labels alone do not make a modification a rename.
+            for pair in &mut q.pairs {
+                if pair.status == b'M' {
+                    pair.from = None;
+                }
+            }
+            crate::merge::stat::summary(q, &mut self.summary, quote)?;
+        }
         Ok(())
     }
 }
@@ -343,18 +339,33 @@ fn run<H: HashKind>(
     mut opts: Options,
     paths: &[OsString],
 ) -> Result<ExitStatus> {
-    // Raw output precedes content hashing, even when a patch follows it.
-    if opts.statuses.active() || opts.merge_base || opts.rotate.is_some() {
-        return Err(Error::unsupported("filter, merge base or rotation with --no-index"));
+    if opts.merge_base || opts.rotate.is_some() {
+        return Err(Error::unsupported("merge base or rotation with --no-index"));
     }
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };
-    let mut left = Side::new(cwd, a)?;
-    let mut right = Side::new(cwd, b)?;
+    let inaccessible = |label: &OsStr| {
+        eprintln!("error: Could not access '{}'", label.to_string_lossy());
+        ExitStatus::Failure
+    };
+    let operand = |label: &OsStr| match Side::new(cwd, label) {
+        Ok(side) => Ok(Some(side)),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Io { .. }) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(mut left) = operand(a)? else { return Ok(inaccessible(a)) };
+    let Some(mut right) = operand(b)? else { return Ok(inaccessible(b)) };
     if !rest.is_empty() && !(left.kind == Kind::Tree && right.kind == Kind::Tree) {
+        eprintln!("warning: Limiting comparison with pathspecs is only supported if both paths are directories.");
         return Ok(usage());
     }
+    if let Some(path) = rest.iter().find(|p| Path::new(p).is_absolute()) {
+        return Err(Error::invalid(format!("'{}' is outside the directory tree", path.to_string_lossy())));
+    }
     let spec = config.pathspec(b"", rest)?;
+    if left.kind == Kind::Stdin && right.kind == Kind::Stdin {
+        return Ok(ExitStatus::Success);
+    }
     if spec.needs_attributes() {
         return Err(Error::unsupported("attribute no-index pathspec"));
     }
@@ -363,11 +374,10 @@ fn run<H: HashKind>(
         match file.kind {
             Kind::Stdin => return Err(Error::invalid("cannot compare stdin to a directory")),
             Kind::Pipe => return Err(Error::invalid("cannot compare a named pipe to a directory")),
-            Kind::Missing => (),
             _ => {
                 *dir = dir.child(file.label.file_name().ok_or_else(|| Error::invalid("missing filename"))?)?;
                 if dir.kind == Kind::Missing {
-                    return Err(Error::invalid(format!("Could not access '{}'", dir.label.display())));
+                    return Ok(inaccessible(dir.label.as_os_str()));
                 }
             }
         }
@@ -380,14 +390,9 @@ fn run<H: HashKind>(
             Some(n) => revision::number(n)?.max(4),
         },
     };
-    if left.kind == Kind::Tree
-        && right.kind == Kind::Tree
-        && (opts.detection == super::Detection::Copies || opts.threshold != 0 && opts.threshold != MAX_SCORE / 2)
-    {
-        return Err(Error::unsupported("no-index directory rename settings"));
-    }
     let mut compare = Comparison {
-        candidates: Candidates::default(),
+        queue: Queue::<H>::default(),
+        budget: crate::bounded::Budget::new(128 << 20),
         summary: Vec::new(),
         opts,
         spec,
@@ -398,7 +403,8 @@ fn run<H: HashKind>(
         old: Vec::new(),
         new: Vec::new(),
     };
-    compare.compare::<H>(&left, &right, &mut PathBuf::new(), 0)?;
+    compare.compare(&left, &right, &mut PathBuf::new(), 0)?;
+    compare.emit(left.kind == Kind::Tree || right.kind == Kind::Tree)?;
     let render = &mut compare.render;
     if compare.opts.pickaxe_all && !render.picked {
         return Ok(ExitStatus::Success);

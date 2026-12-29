@@ -1,4 +1,4 @@
-//! Dense two-parent diffs. The result is the common coordinate system: each
+//! Combined diffs. The result is the common coordinate system: each
 //! parent contributes deleted lines at gaps and a bit for each added line.
 use super::{Names, Options};
 use crate::{output_error, revision};
@@ -32,6 +32,7 @@ impl<H: HashKind> Combined<'_, H> {
             return Ok(());
         }
         let c = self.result;
+        let items = self.parents.iter().copied().chain([c]);
         let oid = |id: Id<H>, out: &mut Vec<u8>| -> Result<()> {
             let hex = id.hex();
             let wide = if opts.names == Names::Raw { full } else { opts.full_index };
@@ -41,10 +42,10 @@ impl<H: HashKind> Combined<'_, H> {
         if opts.names != Names::None {
             if opts.names == Names::Raw {
                 out.extend(std::iter::repeat_n(b':', self.parents.len()));
-                for item in self.parents.iter().chain([&c]) {
+                for item in items.clone() {
                     write!(out, "{:06o} ", item.mode).map_err(output_error)?;
                 }
-                for id in self.parents.iter().chain([&c]).map(|i| i.id) {
+                for id in items.clone().map(|i| i.id) {
                     let start = out.len();
                     oid(id, out)?;
                     if opts.ellipsis && out.len() - start < H::LEN * 2 {
@@ -67,20 +68,17 @@ impl<H: HashKind> Combined<'_, H> {
                         b'M'
                     });
                 }
-                out.push(if opts.z { 0 } else { b'\t' });
-                for source in self.sources.iter().filter(|_| opts.combined_paths) {
-                    if opts.z {
-                        out.extend_from_slice(source);
-                    } else {
-                        quote_path(out, source, high);
-                    }
+            }
+            let sources = self.sources.iter().copied().filter(|_| opts.combined_paths && opts.names != Names::Only);
+            for path in sources.chain([self.path]) {
+                if opts.names != Names::Only {
                     out.push(if opts.z { 0 } else { b'\t' });
                 }
-            }
-            if opts.z {
-                out.extend_from_slice(self.path);
-            } else {
-                quote_path(out, self.path, high);
+                if opts.z {
+                    out.extend_from_slice(path);
+                } else {
+                    quote_path(out, path, high);
+                }
             }
             out.push(opts.term());
             return Ok(());
@@ -123,7 +121,6 @@ impl<H: HashKind> Combined<'_, H> {
             }
             out.push(b'\n');
         }
-        let items = self.parents.iter().copied().chain([c]);
         let ids: Vec<_> = items
             .clone()
             .filter(|item| item.mode != 0 && !item.id.is_null() && item.mode != 0o160000)

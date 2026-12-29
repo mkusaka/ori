@@ -571,6 +571,7 @@ fn record<H: HashKind>(
     }
     opts.override_author(&mut author)?;
     let identity = opts.summary_identity(&author, &committer)?;
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let old_tree = if opts.amend {
         parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?
     } else {
@@ -818,10 +819,10 @@ fn record<H: HashKind>(
             full = [title, identity.as_slice()].concat();
             &full
         };
-        summary::print_cached(
+        summary::print_configured(
             ctx.out,
             (&objects, &mut blobs),
-            (&head.name, head.id.is_none()),
+            (&head.name, head.id.is_none(), quote),
             short,
             title,
             old_tree,

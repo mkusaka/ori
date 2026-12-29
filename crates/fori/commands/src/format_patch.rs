@@ -495,8 +495,7 @@ fn series<H: HashKind>(
         && opts.multipart.is_none()
         && opts.stdout
         && !opts.signoff
-        && opts.comparison.cover != Some(true)
-        && !opts.comparison.auto_cover
+        && opts.comparison.list.as_deref().is_none_or(|list| list == b"shortlog")
         && opts.comparison.previous.is_none()
         && opts.comparison.interdiff.is_none()
     {

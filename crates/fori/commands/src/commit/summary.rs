@@ -59,8 +59,20 @@ pub(crate) fn print<H: HashKind>(
 // unborn. Only a first commit gets the root-commit label.
 pub(crate) fn print_cached<H: HashKind>(
     out: &mut dyn Write,
-    (objects, blobs): (&ObjectStore<H>, &mut Blobs<H>),
+    cache: (&ObjectStore<H>, &mut Blobs<H>),
     (branch, unborn): (&[u8], bool),
+    short: &[u8],
+    title: &[u8],
+    old: Option<Id<H>>,
+    tree: Id<H>,
+) -> Result<()> {
+    print_configured(out, cache, (branch, unborn, true), short, title, old, tree)
+}
+
+pub(super) fn print_configured<H: HashKind>(
+    out: &mut dyn Write,
+    (objects, blobs): (&ObjectStore<H>, &mut Blobs<H>),
+    (branch, unborn, quote): (&[u8], bool, bool),
     short: &[u8],
     title: &[u8],
     old: Option<Id<H>>,
@@ -137,7 +149,7 @@ pub(crate) fn print_cached<H: HashKind>(
             write!(line, ", {} deletion{}(-)", stat.deleted, plural(stat.deleted)).map_err(output_error)?;
         }
         line.push(b'\n');
-        crate::merge::stat::summary(&queue, &mut line, true)?;
+        crate::merge::stat::summary(&queue, &mut line, quote)?;
     }
     out.write_all(&line).map_err(output_error)
 }

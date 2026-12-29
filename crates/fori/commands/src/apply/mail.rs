@@ -245,7 +245,7 @@ impl<'a> MailPatch<'a> {
             if patch.copy {
                 return Err(Error::unsupported("am copy"));
             }
-            for name in patch.old.iter().chain(patch.new.iter().filter(|s| Some(*s) != patch.old.as_ref())) {
+            for name in patch.paths() {
                 for parent in super::obstructions::parents(name) {
                     if cursor.get(parent, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
                         return Err(Error::invalid("patch would enter a submodule"));
@@ -307,10 +307,7 @@ impl<'a> MailPatch<'a> {
                 }
             }
         }
-        super::preflight(ctx, &opts, &patches, &index, &store, after_skip)?;
-        if let Some(fallback) = &fallback {
-            super::preflight(ctx, fallback, &patches, &index, &store, after_skip)?;
-        }
+        super::preflight(ctx, fallback.as_ref().unwrap_or(&opts), &patches, &index, &store, after_skip)?;
         Ok(Self { opts, fallback, patches: Ok(patches) })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {

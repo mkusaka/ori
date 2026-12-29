@@ -399,8 +399,8 @@ fn process(
     if let (Some(ctx), Some(path)) = (ctx, &opts.ancestor) {
         let path = cwd.join(path);
         match ctx.repo.layout.format {
-            Format::Sha1 => index::ancestor::<Sha1>(ctx, &path, &series)?,
-            Format::Sha256 => index::ancestor::<Sha256>(ctx, &path, &series)?,
+            Format::Sha1 => index::ancestor::<Sha1>(ctx, Some(&path), &series)?,
+            Format::Sha256 => index::ancestor::<Sha256>(ctx, Some(&path), &series)?,
         }
     } else if !series.is_empty() {
         let patches = series;
@@ -414,7 +414,7 @@ fn process(
                 return Ok((status, report));
             }
             let styles = std::iter::repeat_n(opts.rules.style, patches.len());
-            let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated| {
+            let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated, _| {
                 Source::local(cwd, patch, vacated)
             })?;
             plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
@@ -422,7 +422,9 @@ fn process(
     }
     Ok((status, report))
 }
+#[derive(Default)]
 struct Change {
+    work: Option<Vec<u8>>,
     gitlink: bool,
     name: Vec<u8>,
     expected: Option<files::Identity>,
@@ -433,6 +435,7 @@ struct Change {
 struct Plan {
     changes: Vec<Change>,
     failed: bool,
+    rejected_base: bool,
     notes: Vec<u8>,
     results: Vec<u8>,
     missing: Vec<(Vec<u8>, Vec<u8>, u32)>,
@@ -446,6 +449,35 @@ impl Plan {
             self.notes.extend_from_slice(name);
             self.notes.extend_from_slice(b": patch does not apply\n");
         }
+    }
+    fn record(
+        &mut self,
+        p: &parse::Patch<'_>,
+        before: Option<files::Identity>,
+        body: Vec<u8>,
+        mode: u32,
+        sides: Option<three::Sides>,
+    ) -> Result<()> {
+        if !p.copy
+            && p.old != p.new
+            && let Some(old) = &p.old
+        {
+            self.changes.push(Change { name: old.clone(), expected: before, ..Change::default() });
+        }
+        if let Some(new) = &p.new {
+            if mode == 0o120000 && (body.is_empty() || body.contains(&0)) {
+                return Err(Error::invalid("invalid symbolic link target"));
+            }
+            let expected = if p.old == p.new || p.old.is_none() { before } else { None };
+            self.changes.push(Change {
+                name: new.clone(),
+                expected,
+                result: Some((body, mode)),
+                sides,
+                ..Change::default()
+            });
+        }
+        Ok(())
     }
     fn prepare<H: HashKind>(
         &mut self,
@@ -482,31 +514,16 @@ impl Plan {
         if add_add && opts.mail_subject.is_none() && p.after.is_some() && p.after != prior {
             return Err(Error::unsupported("three-way addition with different modes"));
         }
+        let mode = p.after.or(prior).unwrap_or(0o100644);
         if let Some(store) = store
             && (p.old.is_some() || add_add && opts.mail_subject.is_none())
-            && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts)?
+            && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts, self)?
         {
             self.errors = self.errors.saturating_add(merged.errors);
-            if p.old != p.new
-                && !p.copy
-                && let Some(old) = &p.old
-            {
-                self.changes.push(Change {
-                    gitlink: false,
-                    name: old.clone(),
-                    expected: before,
-                    result: None,
-                    sides: None,
-                });
-            }
-            let expected = if p.old == p.new || add_add { before } else { None };
-            self.changes.push(Change {
-                gitlink: false,
-                name: name.to_vec(),
-                expected,
-                result: Some((merged.data, p.after.or(prior).unwrap_or(0o100644))),
-                sides: Some(merged.sides),
-            });
+            return self.record(p, before, merged.data, mode, Some(merged.sides));
+        }
+        if self.rejected_base {
+            self.failed = true;
             return Ok(());
         }
         if opts.three && !opts.quiet && !add_add {
@@ -633,43 +650,13 @@ impl Plan {
             self.reject(name, opts);
             return Ok(());
         }
-        if !p.copy
-            && p.old != p.new
-            && let Some(old) = &p.old
+        self.record(p, before, body, mode, None)?;
+        if !rejects.is_empty()
+            && let Some(new) = &p.new
         {
-            self.changes.push(Change {
-                gitlink: false,
-                name: old.clone(),
-                expected: before,
-                result: None,
-                sides: None,
-            });
-        }
-        if let Some(new) = &p.new {
-            let expected = if p.old == p.new { before } else { None };
-            let mode = p.after.or(prior).unwrap_or(0o100644);
-            if mode == 0o120000 && (body.is_empty() || body.contains(&0)) {
-                return Err(Error::invalid("invalid symbolic link target"));
-            }
-            self.changes.push(Change {
-                gitlink: false,
-                name: new.clone(),
-                expected,
-                result: Some((body, mode)),
-                sides: None,
-            });
-            if !rejects.is_empty() {
-                let mut name = new.clone();
-                name.extend_from_slice(b".rej");
-                let expected = files::reject_target(root, &name)?;
-                self.changes.push(Change {
-                    gitlink: false,
-                    name,
-                    expected,
-                    result: Some((rejects, 0o100644)),
-                    sides: None,
-                });
-            }
+            let name = [new.as_slice(), b".rej"].concat();
+            let expected = files::reject_target(root, &name)?;
+            self.changes.push(Change { name, expected, result: Some((rejects, 0o100644)), ..Change::default() });
         }
         Ok(())
     }
@@ -734,9 +721,6 @@ impl Plan {
     }
 }
 fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
-    if ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false")) {
-        return Err(Error::unsupported("apply settings"));
-    }
     if opts.target != Target::Worktree || opts.intent {
         crate::working::check_write_config(ctx)?;
     }
@@ -745,7 +729,13 @@ fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
 #[derive(Default)]
 struct Attributes {
     styles: Vec<space::Style>,
-    text: HashMap<Vec<u8>, Option<(fori_work::checkout::Smudge, fori_work::CheckoutEol)>>,
+    text: HashMap<Vec<u8>, (fori_work::checkout::Smudge, fori_work::CheckoutEol)>,
+}
+fn check_filter(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
+    if !matches!(attrs.get(b"filter"), Attribute::Unspecified) {
+        return Err(Error::unsupported("apply filter"));
+    }
+    Ok(())
 }
 fn preflight<H: HashKind>(
     ctx: &Context<'_>,
@@ -778,7 +768,7 @@ fn preflight<H: HashKind>(
     }
     for patch in patches {
         let mut style = opts.rules.style;
-        for name in patch.old.iter().chain(patch.new.iter()) {
+        for name in patch.paths() {
             let attrs = match &mut cleaner {
                 Some(cleaner) => cleaner.checkout_attributes(name)?,
                 None => {
@@ -793,21 +783,11 @@ fn preflight<H: HashKind>(
             {
                 return Err(Error::unsupported("three-way attributes"));
             }
-            if [b"filter".as_slice(), b"ident", b"working-tree-encoding", b"eol", b"crlf"]
-                .iter()
-                .any(|k| !matches!(attrs.get(k), Attribute::Unspecified))
+            check_filter(&attrs)?;
+            if opts.target != Target::Cached
+                && let Some(recipe) = fori_work::checkout::Smudge::select(&attrs, &ctx.repo.policies()?.conversion)?
             {
-                return Err(Error::unsupported("apply attributes"));
-            }
-            match attrs.get(b"text") {
-                Attribute::Unspecified | Attribute::Unset => (),
-                Attribute::Value(b"auto")
-                    if opts.target == Target::Worktree && patch.old == patch.new && patch.binary.is_none() =>
-                {
-                    let recipe = fori_work::checkout::Smudge::select(&attrs, &ctx.repo.policies()?.conversion)?;
-                    result.text.insert(name.clone(), recipe);
-                }
-                _ => return Err(Error::unsupported("apply text conversion")),
+                result.text.insert(name.clone(), recipe);
             }
         }
         if patch.after.or(patch.before) == Some(0o120000) {
@@ -826,7 +806,7 @@ fn sparse_plan<H: HashKind>(
     let mut expand = false;
     if options.target != Target::Worktree && index.index.has_sparse_directories() {
         let mut cursor = index.index.cursor();
-        'paths: for path in patches.iter().flat_map(|patch| patch.old.iter().chain(&patch.new)) {
+        'paths: for path in patches.iter().flat_map(parse::Patch::paths) {
             for i in memchr::memchr_iter(b'/', path) {
                 if cursor.get(&path[..=i], 0)?.is_some_and(|entry| entry.mode == fori_diff::DIRECTORY) {
                     expand = true;
@@ -861,7 +841,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         {
             deleted_files.insert(path.as_slice());
         }
-        for path in patch.old.iter().chain(&patch.new) {
+        for path in patch.paths() {
             for parent in obstructions::parents(path) {
                 if cursor.get(parent, 0)?.is_some_and(|e| e.mode == 0o160000) {
                     return Err(Error::invalid("patch would enter a submodule"));
@@ -915,39 +895,46 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         return Ok(status);
     }
     let attrs = preflight(ctx, &options, patches, &index, &store, false)?;
-    let mail_merge = options.mail_subject.is_some();
-    let three = options.three;
-    let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated| {
-        let merge = mail_merge || (three && patch.old.is_none());
-        let mut source = Source::load(ctx, &index, &store, patch, target, vacated, merge)?;
-        if let Some(name) = &patch.old
-            && attrs.text.contains_key(name)
-            && let Some(data) = &mut source
-            && data.identity.is_some()
-            && !patch
-                .hunks
-                .iter()
-                .flat_map(|h| &h.lines)
-                .any(|l| l.kind != hunk::Kind::Add && l.bytes.ends_with(b"\r\n"))
-        {
-            // CRLF context describes the raw preimage. Otherwise match the
-            // same normalized bytes that diff would read from the worktree.
-            let mut cleaner = Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-            if !matches!(cleaner.attributes(name, false)?.get(b"filter"), Attribute::Unspecified) {
-                return Err(Error::unsupported("apply filter"));
+    let mut cleaner = (target != Target::Cached)
+        .then(|| Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ())))
+        .transpose()?;
+    let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated, opts| {
+        Source::load(ctx, &index, &store, patch, opts, vacated, |name, source| {
+            if source.identity.is_some()
+                && source.mode != Some(0o120000)
+                && let Some(cleaner) = &mut cleaner
+            {
+                check_filter(&cleaner.attributes(name, false)?)?;
+                cleaner.convert_input(name, &mut source.bytes)?;
             }
-            cleaner.convert_input(name, &mut data.bytes)?;
-        }
-        Ok(source)
+            Ok(())
+        })
     })?;
-    for change in &mut plan.changes {
-        if !change.gitlink
-            && let Some(Some((smudge, eol))) = attrs.text.get(&change.name)
-            && let Some((bytes, _)) = &mut change.result
-            && eol.convert(bytes)
-        {
-            smudge.apply(fori_core::Id::<H>::null(), bytes, &mut Vec::new(), true)?;
+    drop(cleaner);
+    let mut scratch = Vec::new();
+    let mut checkout = |name: &[u8], bytes: &mut Vec<u8>| -> Result<()> {
+        if let Some((smudge, eol)) = attrs.text.get(name) {
+            let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, bytes)?;
+            smudge.apply(id, bytes, &mut scratch, eol.convert(bytes))?;
         }
+        Ok(())
+    };
+    // Stage canonical bytes, including all conflict sides, never the checkout image.
+    for change in &mut plan.changes {
+        if let Some((bytes, 0o100644 | 0o100755)) = &change.result
+            && attrs.text.contains_key(&change.name)
+        {
+            checkout(&change.name, change.work.insert(bytes.clone()))?;
+        }
+    }
+    for (name, bytes, mode) in &mut plan.missing {
+        if *mode != 0o120000 {
+            checkout(name, bytes)?;
+        }
+    }
+    // A failed reconstruction leaves the original ancestor available to am --retry.
+    if plan.rejected_base {
+        index::ancestor::<H>(ctx, None, patches)?;
     }
     // Rerere needs both the published stages and worktree conflict markers.
     let rerere = target != Target::Cached
@@ -985,7 +972,7 @@ fn check_links(
     let mut links = HashMap::<&[u8], bool>::new();
     let mut removed = HashSet::new();
     for patch in patches {
-        for name in patch.old.iter().chain(patch.new.iter()) {
+        for name in patch.paths() {
             for (i, &b) in name.iter().enumerate() {
                 if b != b'/' {
                     continue;
@@ -1046,7 +1033,7 @@ fn prepare<H: HashKind>(
     options: &mut Options,
     patches: &[parse::Patch<'_>],
     styles: impl IntoIterator<Item = space::Style>,
-    mut load: impl FnMut(&parse::Patch<'_>, bool) -> Result<Option<Source>>,
+    mut load: impl FnMut(&parse::Patch<'_>, bool, &Options) -> Result<Option<Source>>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
     // Separate diffs in a concatenated patch see earlier results. Keep a
@@ -1080,13 +1067,7 @@ fn prepare<H: HashKind>(
                 earlier.result = result;
                 continue;
             }
-            plan.changes.push(Change {
-                gitlink: true,
-                name: patch.name()?.to_vec(),
-                expected: None,
-                result,
-                sides: None,
-            });
+            plan.changes.push(Change { gitlink: true, name: patch.name()?.to_vec(), result, ..Change::default() });
             continue;
         }
         // A copy within one diff reads the source before other edits to it.
@@ -1108,7 +1089,7 @@ fn prepare<H: HashKind>(
             earlier.result.take().map(|(bytes, mode)| Source { identity: earlier.expected, mode: Some(mode), bytes })
         } else {
             let vacated = cycle || target.is_some() || patch.new.as_deref().is_some_and(|name| removals.clears(name));
-            load(patch, vacated)?
+            load(patch, vacated, opts)?
         };
         let Some(source) = source else {
             if opts.target == Target::Worktree && prior.is_none() && patch.old == patch.new {

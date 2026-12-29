@@ -87,6 +87,7 @@ pub(super) struct Options {
     pub colour: crate::colour::Palette,
     pub names: Names,
     pub filesystem: bool,
+    pub filesystem_renames: bool,
     pub patch: bool,
     pub check: bool,
     pub functions: bool,

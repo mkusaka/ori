@@ -397,7 +397,8 @@ def apply_ancestor(r):
     r.write('f', b'one\n')
     r.setup('add', 'f')
     r.setup('commit', '-qm', 'base')
-    r.write('f', b'two\n')
+    # Keep the unrelated dirty file distinguishable even within one timestamp tick.
+    r.write('replacement', b'two\n').replace(r.cwd / 'f')
     patch = r.setup('diff')
     yield step('apply', '--build-fake-ancestor', 'ancestor', data=patch)
     oid = r.setup('rev-parse', 'HEAD').strip()
@@ -472,6 +473,7 @@ def remerge(r):
     yield step('diff', '-Sleft', '--output=pair', left + '^!')
     yield step('diff', '--find-object=HEAD:dir/file', left + '^!')
     yield step('diff', '--name-only', '--max-depth=1', left + '^!')
+    yield step('diff', '--name-only', '--max-depth=1', 'HEAD^!')
     yield step('diff-tree', '-r', '-t', '--name-status', left, result)
     yield step('diff-tree', '-t', '-c', '--name-status', result)
     yield step('show', '--patience', '--anchored=left', left)
@@ -711,6 +713,7 @@ def patch_range(r):
     r.setup('-c', 'i18n.commitEncoding=ISO8859-1', 'commit', '-qF', '-', data=b'caf\xe9\n\nbody\xe9\n')
     yield step('format-patch', '--encoding=UTF-8', '--stdout', '-1')
     yield step('format-patch', '--encoding=ISO8859-1', '--stdout', '-1')
+    yield step('format-patch', '--encoding=ISO8859-1', '--stdout', '--cover-letter', '-2', 'HEAD^')
 
 
 def diff_drivers(r):
@@ -943,6 +946,49 @@ def identities(r):
     yield step('shortlog', '-nse', data=r.setup('log'))
 
 
+def filesystem(r):
+    r.write('left/f', b'before\n')
+    r.write('right/f', b'after\n')
+    r.write('left/old', b'unchanged\n')
+    r.write('right/new', b'unchanged\n')
+    r.write('left/other', b'removed\n')
+    for flags in (['--exit-code'], ['--raw'], ['--summary'], ['--name-only'], ['--diff-filter=R']):
+        yield step('diff', '--no-index', *flags, 'left', 'right')
+    yield step('diff', '--no-index', '--quiet', 'missing', 'right/f')
+    yield step('diff', '--no-index', 'left/other', 'right')
+    yield step('diff', '--no-index', '/dev/null', 'right')
+    yield step('diff', '--no-index', '--exit-code', '-', '-', data=b'one\n')
+    yield step('diff', '--no-index', '--no-exit-code', '-', 'right/f', data=b'before\n')
+
+
+def builtin_attributes(r):
+    r.write('.gitattributes', b'f text eol=crlf ident\ng working-tree-encoding=UTF-16LE\n')
+
+    def write(first, last):
+        text = f'{first} café\n$Id$\n2\n3\n4\n5\n6\n{last}\n'
+        r.write('f', text.replace('\n', '\r\n').encode())
+        r.write('g', text.encode('utf-16le'))
+        r.setup('add', '.')
+        r.setup('commit', '-qm', first + last)
+
+    write('base', 'end')
+    write('next', 'end')
+    patch = r.setup('diff', 'HEAD^', 'HEAD')
+    letter = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('apply', '--index', data=patch)
+    yield step('ls-files', '-s')
+    r.setup('reset', '--hard')
+    write('base', 'other')
+    yield step('apply', '--3way', data=patch)
+    yield step('ls-files', '-s')
+    r.setup('reset', '--hard')
+    yield step('am', '-3', data=letter)
+    yield step('ls-files', '-s')
+    assert b'$Id: ' in (r.root / 'f').read_bytes()
+    assert (r.root / 'g').read_bytes().decode('utf-16le').endswith('other\n')
+
+
 def everyday(r):
     r.write('a', b'first\r\n')
     r.write('old', b'content\n' * 10)
@@ -960,7 +1006,15 @@ def everyday(r):
     yield step('format-patch', '--stdout', '--stat', '-C', '-1')
     mail = r.setup('format-patch', '--stdout', '-1')
     r.setup('reset', '--hard', 'HEAD^')
+    yield step('am', '-3', data=mail)
+    yield step('am', '--abort')
     yield step('am', '-b', '--keep-cr', data=mail)
+    (r.root / 'a').chmod(0o755)
+    patch = r.setup('diff')
+    r.setup('reset', '--hard')
+    yield step('apply', '--3way', data=patch)
+    r.setup('mv', 'new', 'café')
+    yield step('-c', 'core.quotePath=false', 'commit', '-m', 'rename')
 
 
 def staged_rename(r):
@@ -1121,6 +1175,8 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-paths': combined_paths,
          'patches.commit-trailers': commit_trailers,
          'patches.everyday': everyday,
+         'patches.filesystem': filesystem,
+         'patches.builtin-attributes': builtin_attributes,
          'patches.staged-rename': staged_rename,
          'patches.missing-blobs': missing_blobs,
          'patches.diff-sources': diff_sources,

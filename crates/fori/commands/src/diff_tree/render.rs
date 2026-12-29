@@ -53,12 +53,15 @@ impl<H: HashKind> File<'_, H> {
         if opts.names == Names::Raw {
             let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
-            oid(out, if opts.filesystem || p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
+            // Only rename candidates have been hashed before filesystem raw output.
+            let unscored = opts.filesystem && (!opts.filesystem_renames || p.status == b'M');
+            let copy_source = opts.filesystem_renames && opts.detection == super::Detection::Copies;
+            oid(out, if unscored && !copy_source || p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
             if opts.ellipsis && left < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
             out.push(b' ');
-            oid(out, if opts.filesystem || p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
+            oid(out, if unscored || p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
             if opts.ellipsis && right < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
@@ -90,7 +93,11 @@ impl<H: HashKind> File<'_, H> {
             }
             out.push(sep);
         }
-        path(out, self.path);
+        if opts.filesystem && opts.names == Names::Only && p.new.mode == 0 {
+            path(out, b"/dev/null");
+        } else {
+            path(out, self.path);
+        }
         out.push(opts.term());
         Ok(())
     }

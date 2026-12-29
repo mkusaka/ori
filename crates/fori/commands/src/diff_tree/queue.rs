@@ -70,6 +70,16 @@ impl<H: HashKind> Queue<H> {
         }
     }
 
+    pub(super) fn filter(&mut self, opts: &super::Options) {
+        if opts.statuses.all_or_none() {
+            if !self.pairs.iter().any(|p| opts.statuses.matches(p.status)) {
+                self.clear();
+            }
+        } else if opts.statuses.active() {
+            self.pairs.retain(|p| opts.statuses.matches(p.status));
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pairs.clear();
         self.paths.clear();
@@ -199,8 +209,18 @@ impl<H: HashKind> Queue<H> {
     }
 
     pub(crate) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
+        self.detect_with(Some(store), mode, minimum, limit).map(drop)
+    }
+    // Raw filesystem output includes IDs only when both candidate sets existed.
+    pub(super) fn detect_with(
+        &mut self,
+        store: Option<&ObjectStore<H>>,
+        mode: Detection,
+        minimum: u16,
+        limit: usize,
+    ) -> Result<bool> {
         if mode == Detection::Off {
-            return Ok(());
+            return Ok(false);
         }
         let mut src = Vec::new();
         let mut dst = Vec::new();
@@ -211,7 +231,8 @@ impl<H: HashKind> Queue<H> {
                 || mode == Detection::Copies && p.old.mode != 0 && matches!(p.status, b'M' | b'T' | b'=' | b'U')
             {
                 sources.push(i);
-                src.push(File { path: name(&self.paths, p.path.clone())?, id: p.old.id, mode: p.old.mode });
+                let path = p.from.as_ref().unwrap_or(&p.path);
+                src.push(File { path: name(&self.paths, path.clone())?, id: p.old.id, mode: p.old.mode });
             }
             if p.status == b'A' {
                 destinations.push(i);
@@ -219,7 +240,7 @@ impl<H: HashKind> Queue<H> {
             }
         }
         if src.is_empty() || dst.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Select exact moves without opening any blobs. The score callback
         // discovers candidates after exact matches and rename limits, so a
@@ -275,7 +296,10 @@ impl<H: HashKind> Queue<H> {
                     true
                 }
             });
-            let mut reader = store.reader();
+            if ids.is_empty() {
+                continue;
+            }
+            let mut reader = store.ok_or_else(|| Error::corrupt("missing rename input"))?.reader();
             let mut page = Batch::new(4 * 1024 * 1024);
             let mut buf = Vec::new();
             for group in ids.chunks(64) {
@@ -296,7 +320,7 @@ impl<H: HashKind> Queue<H> {
             let i = *sources.get(m.source).ok_or_else(bad)?;
             let j = *destinations.get(m.destination).ok_or_else(bad)?;
             let old = self.pairs.get_mut(i).ok_or_else(bad)?;
-            let (item, path, status) = (old.old, old.path.clone(), old.status);
+            let (item, path, status) = (old.old, old.from.as_ref().unwrap_or(&old.path).clone(), old.status);
             if status == b'D' {
                 old.status = 0;
             }
@@ -313,7 +337,7 @@ impl<H: HashKind> Queue<H> {
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
         }
         self.pairs.retain(|p| !matches!(p.status, 0 | b'='));
-        Ok(())
+        Ok(true)
     }
 }
 

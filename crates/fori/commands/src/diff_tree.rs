@@ -313,8 +313,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => parent_revisions::<Sha256>(ctx, command, arg)?,
         };
         revs = expanded.iter().map(String::as_bytes).collect();
-        if opts.tree_levels.is_some() && command == Command::Diff && revs.len() != 2 {
-            return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
+        if opts.tree_levels.is_some() && command == Command::Diff {
+            match revs.len() {
+                0 => return Err(Error::invalid("max-depth is not supported for worktree diffs")),
+                1 => return Err(Error::invalid("max-depth is not supported for index diffs")),
+                2 => (),
+                _ => return Err(Error::refused("--max-depth in a combined diff")),
+            }
         }
         if opts.prefixes == Some((b"c/", b"w/")) && revs.len() != 1 {
             opts.prefixes = revs.is_empty().then_some((b"i/", b"w/"));
@@ -595,17 +600,10 @@ impl<H: HashKind> Output<'_, H> {
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
         if opts.statuses.active() {
-            if opts.statuses.all_or_none() {
-                if !self.queue.pairs.iter().any(|p| opts.statuses.matches(p.status)) {
-                    self.queue.clear();
-                    return Ok(());
-                }
-            } else {
-                self.queue.pairs.retain(|p| opts.statuses.matches(p.status));
-                if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
-                    self.queue.clear();
-                    return Ok(());
-                }
+            self.queue.filter(opts);
+            if self.queue.pairs.is_empty() && (opts.statuses.all_or_none() || self.render.conflicts.is_empty()) {
+                self.queue.clear();
+                return Ok(());
             }
         }
         if !self.render.conflicts.is_empty() {
@@ -1001,6 +999,25 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
+    fn output<'a, H: HashKind>(
+        &'a self,
+        store: &'a ObjectStore<H>,
+        minimum: usize,
+        out: &'a mut dyn Write,
+    ) -> Output<'a, H> {
+        Output {
+            store,
+            opts: &self.opts,
+            paths: &self.paths,
+            batches: Batches::new(store, minimum, false, self.high),
+            links: None,
+            queue: Queue::default(),
+            render: Render::default(),
+            out,
+            header: None,
+            changed: false,
+        }
+    }
     pub(crate) fn find_object<H: HashKind>(&mut self, id: Id<H>) {
         self.opts.find_object = Some(id.as_bytes().to_vec());
     }
@@ -1037,18 +1054,7 @@ impl LogDiff {
         }
         let mut render = Render::default();
         render.clipped = Some(body);
-        let mut output = Output {
-            store,
-            opts: &self.opts,
-            paths: &self.paths,
-            batches: Batches::new(store, minimum, false, self.high),
-            links: None,
-            queue,
-            render,
-            out,
-            header: None,
-            changed: false,
-        };
+        let mut output = Output { queue, render, ..self.output(store, minimum, out) };
         output.flush()?;
         Ok(output.changed)
     }
@@ -1140,18 +1146,7 @@ impl LogDiff {
             changes.entry(c.path.to_vec()).and_modify(|(old, _)| *old = c.before).or_insert((c.before, c.after));
             Ok(())
         })?;
-        let mut output = Output {
-            store,
-            opts: &self.opts,
-            paths: &self.paths,
-            batches: Batches::new(store, minimum, false, self.high),
-            links: None,
-            queue: Queue::default(),
-            render: Render::default(),
-            out,
-            header: None,
-            changed: false,
-        };
+        let mut output = self.output(store, minimum, out);
         for (path, (before, after)) in changes {
             if before != after {
                 output.push(Change { path: &path, before, after, unmerged: false })?;
@@ -1251,18 +1246,7 @@ impl LogDiff {
                 ..self.opts
             };
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
-            let mut output = Output {
-                store,
-                opts: &opts,
-                paths: &self.paths,
-                batches: Batches::new(store, minimum, false, self.high),
-                links: None,
-                queue: Queue::default(),
-                render: Render::default(),
-                out,
-                header: None,
-                changed: false,
-            };
+            let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
             tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| output.push(c))?;
             output.flush()?;
         }
@@ -1328,18 +1312,8 @@ impl LogDiff {
     ) -> Result<bool> {
         let store = trees.store;
         let before = parent.map(|p| trees.parent_tree(p)).transpose()?;
-        let mut output = Output {
-            store,
-            opts: &self.opts,
-            paths: &self.paths,
-            batches: Batches::new(store, minimum, false, self.high),
-            links: ctx.map(|ctx| gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Log)),
-            queue: Queue::default(),
-            render: Render::default(),
-            out,
-            header: None,
-            changed: false,
-        };
+        let mut output = self.output(store, minimum, out);
+        output.links = ctx.map(|ctx| gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Log));
         output.batches.display_only = trees.display_only;
         let promisor = ctx.filter(|ctx| trees.display_only && crate::submodule::children::partial(&ctx.repo));
         output.batches.defer = promisor.is_some();

@@ -8,7 +8,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_odb::ObjectStore;
 use std::{io::Write, path::Path};
 
-pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: &Path, patches: &[Patch<'_>]) -> Result<()> {
+pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patches: &[Patch<'_>]) -> Result<()> {
     use fori_index::{Edit, Entry, Index};
     let store = ctx.objects::<H>()?;
     let mut entries = std::collections::BTreeMap::new();
@@ -53,11 +53,25 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: &Path, patches: &[P
         }
     }
     let edits = entries.into_values().collect::<Vec<_>>();
+    let Some(path) = path else { return save_mail_index(ctx, &store, &edits) };
     let mut bytes = Vec::new();
     Index::<H>::empty().splice(&edits, &Default::default())?.write(None, &mut bytes)?;
     let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
     lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
     lock.commit()
+}
+
+fn save_mail_index<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    edits: &[fori_index::Edit<'_, H>],
+) -> Result<()> {
+    let index = fori_index::Index::empty();
+    let plan = index.splice(edits, &Default::default())?;
+    let (_, cache) = crate::stage::build_trees(store, &plan)?;
+    let mut encoded = Vec::new();
+    plan.write(Some(&cache), &mut encoded)?;
+    crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &encoded)
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -92,13 +106,26 @@ impl Source {
         index: &Snapshot<H>,
         store: &ObjectStore<H>,
         patch: &Patch<'_>,
-        target: Target,
+        opts: &Options,
         vacated: bool,
-        three: bool,
+        mut clean: impl FnMut(&[u8], &mut Self) -> Result<()>,
     ) -> Result<Option<Self>> {
+        let target = opts.target;
+        let three = opts.mail_subject.is_some() || (opts.three && patch.old.is_none());
         let root = if target == Target::Cached { &ctx.cwd } else { ctx.root()? };
         if target == Target::Worktree {
-            return Self::local(root, patch, vacated);
+            let mut source = Self::local(root, patch, vacated)?;
+            // A patch with CRLF context describes the raw worktree preimage.
+            if let (Some(name), Some(data)) = (&patch.old, &mut source)
+                && !patch
+                    .hunks
+                    .iter()
+                    .flat_map(|h| &h.lines)
+                    .any(|l| l.kind != super::hunk::Kind::Add && l.bytes.ends_with(b"\r\n"))
+            {
+                clean(name, data)?;
+            }
+            return Ok(source);
         }
         let mut cursor = index.index.cursor();
         // An add/add merge still requires a clean indexed side.
@@ -149,6 +176,7 @@ impl Source {
                 return Err(Error::corrupt("expected patch blob"));
             }
         } else {
+            clean(name, &mut source)?;
             let policy = working::policy(ctx)?;
             let Some(id) = source.identity else { return Ok(None) };
             if !entry.stat.matches(&id.stat, policy)
@@ -216,7 +244,7 @@ pub(super) fn worktree(
             root,
             &change.name,
             change.expected,
-            change.result.as_ref().map(|(body, mode)| (body.as_slice(), *mode)),
+            change.result.as_ref().map(|(body, mode)| (change.work.as_deref().unwrap_or(body), *mode)),
         )?;
         if refresh
             && let Some(stat) = stat
@@ -492,12 +520,7 @@ pub(super) fn publish<H: HashKind>(
         tx.commit()?;
         if let Some(subject) = fallback {
             use crate::effects::sequence;
-            let index = fori_index::Index::empty();
-            let incoming = index.splice(&incoming_edits, &Default::default())?;
-            let (_, cache) = crate::stage::build_trees(store, &incoming)?;
-            let mut encoded = Vec::new();
-            incoming.write(Some(&cache), &mut encoded)?;
-            sequence::Apply::save(ctx, "patch-merge-index", &encoded)?;
+            save_mail_index(ctx, store, &incoming_edits)?;
             let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
             let merged = base.index.splice(&merged_edits, &Default::default())?;
             let (root, _) = crate::stage::build_trees(store, &merged)?;

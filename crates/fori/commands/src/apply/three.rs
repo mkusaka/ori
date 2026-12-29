@@ -20,17 +20,26 @@ pub(super) fn attempt<H: HashKind>(
     patch: &Patch<'_>,
     ours: Option<&[u8]>,
     opts: &Options,
+    plan: &mut super::Plan,
 ) -> Result<Option<Merged>> {
-    if !opts.three || patch.new.is_none() || patch.hunks.is_empty() && patch.binary.is_none() {
+    use std::io::Write;
+    let notes = &mut plan.notes;
+    if !opts.three
+        || patch.new.is_none()
+        || patch.old != patch.new && !patch.copy && patch.hunks.is_empty() && patch.binary.is_none()
+    {
         return Ok(None);
     }
     let mut base = Vec::new();
     if patch.old.is_some() {
-        let Some((prefix, _)) = patch.index else { return Ok(None) };
-        if prefix.len() < 4 || prefix.len() > 2 * H::LEN {
+        let prefix = patch.index.map_or(&[][..], |(prefix, _)| prefix);
+        let found = if (4..=2 * H::LEN).contains(&prefix.len()) { store.find_prefix(prefix)? } else { Prefix::None };
+        let Prefix::One(id) = found else {
+            if !opts.quiet {
+                notes.extend_from_slice(b"error: repository lacks the necessary blob to perform 3-way merge.\n");
+            }
             return Ok(None);
-        }
-        let Prefix::One(id) = store.find_prefix(prefix)? else { return Ok(None) };
+        };
         if store.read(&id, &mut base)? != ObjectKind::Blob {
             return Err(Error::invalid("three-way base is not a blob"));
         }
@@ -42,6 +51,15 @@ pub(super) fn attempt<H: HashKind>(
         let mut image = Image::new(&base);
         for h in &patch.hunks {
             if !image.apply(h, &opts.rules)? {
+                if opts.mail_subject.is_some() {
+                    plan.rejected_base = true;
+                    let path = String::from_utf8_lossy(patch.name()?);
+                    writeln!(notes, "error: patch failed: {path}:{}\nerror: {path}: patch does not apply", h.old)
+                        .map_err(crate::output_error)?;
+                    notes.extend_from_slice(
+                        b"error: Did you hand edit your patch?\nIt does not apply to blobs recorded in its index.\n",
+                    );
+                }
                 return Ok(None);
             }
         }
@@ -76,7 +94,7 @@ pub(super) fn attempt<H: HashKind>(
     if !opts.quiet {
         let name = String::from_utf8_lossy(patch.name()?);
         let status = if conflict.is_some() { "with conflicts" } else { "cleanly" };
-        eprintln!("Applied patch to '{name}' {status}.");
+        writeln!(notes, "Applied patch to '{name}' {status}.").map_err(crate::output_error)?;
     }
     Ok(Some(Merged { data: result.data, sides: Sides { incoming, addition: patch.old.is_none(), conflict }, errors }))
 }

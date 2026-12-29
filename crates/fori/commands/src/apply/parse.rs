@@ -22,6 +22,9 @@ pub(super) struct Patch<'a> {
     pub binary: Option<super::binary::Binary>,
 }
 impl Patch<'_> {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.old.iter().chain(self.new.iter().filter(|_| self.old != self.new))
+    }
     pub(super) fn gitlink(&self) -> bool {
         self.before == Some(0o160000) || self.after == Some(0o160000)
     }
