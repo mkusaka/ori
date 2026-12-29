@@ -15,6 +15,7 @@ pub struct Hooks<'a> {
     commands: Vec<(&'a [u8], &'a OsStr)>,
     events: Vec<(&'a [u8], &'a [u8], Scope)>,
     jobs: HashMap<&'a [u8], usize>,
+    parallel: HashSet<&'a [u8]>,
 }
 // Event names from Git Documentation/githooks.adoc.
 fn event_name(name: &[u8]) -> bool {
@@ -135,7 +136,11 @@ impl<'a> Hooks<'a> {
                     Ok(false) => {
                         parallel.remove(name);
                     }
-                    Err(_) => (),
+                    Err(_) => {
+                        let name = String::from_utf8_lossy(name);
+                        let value = String::from_utf8_lossy(v.unwrap_or_default());
+                        eprintln!("warning: hook.{name}.parallel must be a boolean, ignoring: '{value}'");
+                    }
                 },
                 _ => (),
             }
@@ -149,9 +154,9 @@ impl<'a> Hooks<'a> {
                 );
             }
         }
-        let mut hooks = Self { directory, repo, disabled, commands: Vec::new(), jobs, events };
+        let mut hooks = Self { directory, repo, disabled, commands: Vec::new(), jobs, events, parallel };
         for &(name, event, _) in &hooks.events {
-            if !parallel.contains(name) {
+            if !hooks.parallel.contains(name) {
                 hooks.jobs.insert(event, 1);
             }
             let disabled = hooks.disabled.contains(name);
@@ -182,7 +187,27 @@ impl<'a> Hooks<'a> {
         if !serial && self.jobs(event) > 1 && self.commands.iter().any(|(e, _)| *e == event.as_bytes()) {
             return Err(Error::unsupported("parallel hook execution"));
         }
-        Ok(self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd)))
+        Ok(self.explicit_commands(event))
+    }
+    /// Only an explicit `hook run -j` may override the serial default.
+    pub fn explicit_jobs(&self, event: &str, requested: usize) -> usize {
+        if requested == 0 {
+            return self.jobs(event);
+        }
+        if requested > 1 {
+            for (name, _) in self.names(event) {
+                if !self.parallel.contains(name) {
+                    let name = String::from_utf8_lossy(name);
+                    eprintln!(
+                        "warning: hook '{name}' is not marked as parallel=true, running in parallel anyway due to -j{requested}"
+                    );
+                }
+            }
+        }
+        requested
+    }
+    pub fn explicit_commands<'s>(&'s self, event: &'s str) -> impl Iterator<Item = &'a OsStr> + 's {
+        self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd))
     }
     /// Includes disabled entries, in the same order used for execution.
     pub fn names<'s>(&'s self, event: &'s str) -> impl Iterator<Item = (&'a [u8], Scope)> + 's {

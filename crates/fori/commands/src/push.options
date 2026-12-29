@@ -15,7 +15,7 @@
 --receive-pack=<program> --exec=<program>|select the receiving service
 -o --push-option=<value> --no-push-option|send or reset server options
 --no-verify|skip the pre-push hook
---no-signed --signed=false|disable push certificates; signing is unsupported
+--signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
 -n --dry-run|preview without updating refs
 --porcelain|print machine-readable results
 --progress --no-progress|control pack progress

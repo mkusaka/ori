@@ -195,6 +195,15 @@ def remote_prune_mirror(r):
     yield step('-C', '../mirror', 'for-each-ref', '--format=%(refname)')
 
 
+def remote_push_ties(r):
+    seed(r)
+    r.setup('remote', 'add', 'peer', '.')
+    for spec in ('main:z', '+main:a', 'main:middle'):
+        r.setup('config', '--add', 'remote.peer.push', spec)
+    yield step('remote', 'show', '-n', 'peer')
+    yield step('remote', 'show', 'peer')
+
+
 def remote_push_rows(r):
     seed(r)
     r.setup('branch', 'side')
@@ -3014,6 +3023,106 @@ def merge_hook_action(r):
     assert (r.root/'observed').read_bytes() == b'merge topic:0\n'
 
 
+def hook_parallel(r):
+    # The first command cannot finish until the third replaces the second.
+    r.write('gate', b'''#!/bin/sh
+printf '%s\\n' "$1" >first
+cat >>first
+echo beginning
+i=0
+while ! test -f released && test "$i" -lt 200; do
+    sleep 0.02
+    i=$((i+1))
+done
+test -f released || exit 64
+echo end >&2
+exit 2
+''').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'''#!/bin/sh
+cat >last
+touch released
+exit 4
+''').chmod(0o755)
+    for name, command in [('hold', './gate'), ('next', 'echo middle >&2; cat >second; exit 8')]:
+        r.setup('config', f'hook.{name}.event', 'pre-push')
+        r.setup('config', f'hook.{name}.command', command)
+    data = b'one\0two\n'
+    r.write('feed', data)
+    yield step('hook', 'run', '-j2', '--to-stdin=feed', 'pre-push', '--', 'two words')
+    assert (r.root / 'first').read_bytes() == b'two words\n' + data
+    for path in ('second', 'last'):
+        assert (r.root / path).read_bytes() == data
+
+
+def hook_config_jobs(r):
+    r.setup('config', 'hook.jobs', '1')
+    r.setup('config', 'hook.pre-push.jobs', '2')
+    r.setup('config', 'hook.detect.event', 'pre-push')
+    r.setup('config', 'hook.detect.command', './detect')
+    r.setup('config', 'hook.detect.parallel', 'true')
+    r.write('detect', b'#!/bin/sh\necho first >>order\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho last >>order\n').chmod(0o755)
+    yield step('hook', 'run', '--jobs', '1', 'pre-push')
+    assert (r.root / 'order').read_bytes() == b'first\nlast\n'
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch ready\n').chmod(0o755)
+    r.write('detect', b'''#!/bin/sh
+i=0
+while ! test -f ready && test "$i" -lt 200; do
+    sleep 0.02
+    i=$((i+1))
+done
+test -f ready && touch concurrent
+''').chmod(0o755)
+    yield step('hook', 'run', '-j0', 'pre-push')
+    assert (r.root / 'concurrent').exists()
+
+
+def hook_job_options(r):
+    r.setup('config', 'hook.check.event', 'pre-push')
+    r.setup('config', 'hook.check.command', 'echo ran >>seen')
+    r.setup('config', 'hook.check.parallel', 'true')
+    for option in ('-j-2', '--jobs=bad', '--jobs=', '--jobs=2147483648'):
+        yield step('hook', 'run', option, 'pre-push')
+        assert not (r.root / 'seen').exists()
+    yield step('-c', 'hook.check.parallel=invalid', 'hook', 'list', 'pre-push')
+    for options in (('-j-1',), ('--jobs=2', '--no-jobs'), ('-j', '2'), ('--jobs=+2',)):
+        yield step('hook', 'run', *options, 'pre-push')
+    assert (r.root / 'seen').read_bytes() == b'ran\n' * 4
+
+
+def hook_exec_failure(r):
+    for name, command in [('started', 'echo ran >>started; exit 4'),
+                          ('broken', './missing-hook'), ('late', 'touch unwanted')]:
+        r.setup('config', f'hook.{name}.event', 'pre-push')
+        r.setup('config', f'hook.{name}.command', command)
+        r.setup('config', f'hook.{name}.parallel', 'true')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unwanted\n').chmod(0o755)
+    for jobs in ('-j1', '-j2'):
+        yield step('hook', 'run', jobs, 'pre-push')
+        assert not (r.root / 'unwanted').exists()
+    assert (r.root / 'started').read_bytes() == b'ran\nran\n'
+
+
+def hook_subdir_input(r):
+    r.write('input', b'root\0data')
+    r.write('nested/input', b'nested')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >>observed\n').chmod(0o755)
+    for jobs in ('-j1', '-j2'):
+        yield step('-C', 'nested', 'hook', 'run', jobs, '--to-stdin=input', 'pre-push')
+    assert (r.root / 'observed').read_bytes() == b'root\0data' * 2
+
+
+def hook_parallel_disabled(r):
+    r.setup('config', 'hook.jobs', '2')
+    r.setup('config', 'hook.skip.event', 'pre-push')
+    r.setup('config', 'hook.skip.command', 'touch unwanted')
+    r.setup('config', 'hook.skip.enabled', 'false')
+    yield step('hook', 'run', '--jobs=2', 'pre-push')
+    yield step('hook', 'run', '-j2', 'post-merge')
+    yield step('hook', 'run', '-j2', '--ignore-missing', 'post-merge')
+    assert not (r.root / 'unwanted').exists()
+
+
 def ignored_hook(r):
     seed(r)
     r.write('.git/hooks/reference-transaction', b'#!/bin/sh\nexit 1\n').chmod(0o644)
@@ -3106,6 +3215,119 @@ def push_colour(r):
     r.env['GIT_ADVICE'] = '0'
     yield step('push', 'origin', 'main')
     yield step('push', 'origin', 'HEAD:a:dst')
+
+
+def push_relative_peers(r):
+    seed(r)
+    bare_peer(r)
+    bare_peer(r, 'peer')
+    r.setup('remote', 'add', 'origin', '../peer')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    (r.root/'dir').mkdir()
+
+
+def push_from_subdir(r):
+    push_relative_peers(r)
+    r.setup('config', 'push.negotiate', 'true')
+    yield step('-C', 'dir', 'push', 'origin', 'main')
+    tip = r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == tip
+    assert r.setup('rev-parse', 'origin/main') == tip
+    assert r.setup('-C', 'peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def send_from_subdir(r):
+    push_relative_peers(r)
+    yield step('-C', 'dir', 'send-pack', '../peer', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', 'peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def ssh_push_peer(r):
+    import os
+    seed(r)
+    bare_peer(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('config', 'gpg.format', 'ssh')
+    r.setup('config', 'gpg.ssh.program', './decline')
+    r.setup('config', 'gpg.ssh.defaultKeyCommand', "'./pick key' 'two words' '$HOME'")
+    r.setup('-C', '../peer', 'config', 'receive.certNonceSeed', 'fixture')
+    r.env['PATH'] = str(r.root/'bin') + os.pathsep + r.env['PATH']
+    r.write('pick key', b'''#!/bin/sh
+set -e
+test "$#" = 2 && test "$1" = 'two words' && test "$2" = '$HOME' || exit 1
+if read input; then exit 1; fi
+echo select >>calls
+cat choices
+''').chmod(0o755)
+    r.write('bin/ssh-keygen', b'''#!/bin/sh
+set -e
+test "$*" = '-lf -'
+test "$(cat)" = 'ssh-ed25519 first'
+echo fingerprint >>calls
+echo '256 SHA256:fixture comment'
+''').chmod(0o755)
+    # Stop before publication, but only after checking what the signer received.
+    r.write('decline', b'''#!/bin/sh
+set -e
+test "$1 $2 $3 $4 $5" = '-Y sign -n git -f'
+test "$7" = -U
+test "$(cat "$6")" = 'ssh-ed25519 first'
+grep '^pusher SHA256:fixture ' "$8" >/dev/null
+grep '^nonce ' "$8" >/dev/null
+grep ' refs/heads/main$' "$8" >/dev/null
+echo sign >>calls
+exit 1
+''').chmod(0o755)
+    r.write('choices', b'key::ssh-ed25519 first\nssh-ed25519 second\n')
+
+
+def push_ssh_selector(r):
+    ssh_push_peer(r)
+    yield step('push', '--signed', '../peer', 'main')
+    assert (r.root/'calls').read_bytes() == b'select\nfingerprint\nselect\nsign\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def send_ssh_selector(r):
+    ssh_push_peer(r)
+    r.write('choices', b'ssh-ed25519 first')
+    yield step('send-pack', '--signed=if-asked', '../peer', 'main')
+    assert (r.root/'calls').read_bytes() == b'select\nfingerprint\nselect\nsign\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def push_ssh_precedence(r):
+    ssh_push_peer(r)
+    yield step('push', '--dry-run', '--signed', '../peer', 'main')
+    assert not (r.root/'calls').exists()
+    yield step('-c', 'user.signingKey=key::ssh-ed25519 first', 'push', '--signed', '../peer', 'main')
+    assert (r.root/'calls').read_bytes() == b'fingerprint\nsign\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def push_ssh_malformed(r):
+    ssh_push_peer(r)
+    r.setup('config', 'gpg.ssh.defaultKeyCommand', "'./pick key' 'unfinished")
+    yield step('push', '--signed', '../peer', 'main')
+    assert not (r.root/'calls').exists()
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def push_ssh_optional(r):
+    ssh_push_peer(r)
+    r.setup('-C', '../peer', 'config', '--unset', 'receive.certNonceSeed')
+    yield step('push', '--signed=if-asked', '../peer', 'main')
+    assert not (r.root/'calls').exists()
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_ssh_veto(r):
+    ssh_push_peer(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    yield step('-c', 'push.gpgSign=true', 'push', '../peer', 'main')
+    assert not (r.root/'calls').exists()
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
 
 
 def push_signing(r):
@@ -3711,6 +3933,99 @@ def push_selection(r):
     yield step('push', '--porcelain', '../sink', ':')
 
 
+def upstream_peer(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', 'origin', '../peer')
+
+
+def push_upstream_receipts(r):
+    upstream_peer(r)
+    yield step('push', '-u', '--porcelain', '--dry-run', 'origin', 'HEAD:other')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('push', '-u', '--porcelain', 'origin', 'HEAD:other')
+    yield step('push', '-u', '--porcelain', 'origin', 'HEAD:other')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
+
+
+def push_tracking_veto(r):
+    upstream_peer(r)
+    hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntest "$1" != prepared\n')
+    hook.chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    tip = r.setup('rev-parse', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == tip
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    hook.unlink()
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    assert r.setup('rev-parse', 'origin/topic') == tip
+
+
+def push_quiet_receipts(r):
+    upstream_peer(r)
+    yield step('push', '-q', '--porcelain', '-u', 'origin', 'main')
+    assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '-q', '--porcelain', 'origin', 'main')
+    r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/reject\n').chmod(0o755)
+    yield step('push', '-q', '--porcelain', 'origin', 'main:accept', 'main:reject')
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes/origin') == (
+        b'refs/remotes/origin/accept\nrefs/remotes/origin/main\n')
+
+
+def push_upstream_partial(r):
+    upstream_peer(r)
+    r.setup('branch', 'other')
+    r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/main\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', 'origin', 'main', 'other')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    assert r.setup('config', 'branch.other.merge') == b'refs/heads/other\n'
+
+
+def push_upstream_rebase(r):
+    upstream_peer(r)
+    for mode in ('never', 'local', 'remote', 'always'):
+        r.setup('checkout', '-qb', mode)
+        r.setup('config', 'branch.autoSetupRebase', mode)
+        yield step('push', '--porcelain', '-u', 'origin', mode)
+        config = r.setup('config', '--local', '--list')
+        assert (f'branch.{mode}.rebase=true'.encode() in config) == (mode in ('remote', 'always'))
+    r.setup('checkout', '-qb', 'auto')
+    yield step('-c', 'push.autoSetupRemote=true', 'push', '--porcelain')
+    assert r.setup('config', 'branch.auto.rebase') == b'true\n'
+
+
+def push_multiple_merges(r):
+    upstream_peer(r)
+    r.setup('config', 'branch.main.remote', 'other')
+    for branch in ('one', 'two'):
+        r.setup('config', '--add', 'branch.main.merge', 'refs/heads/'+branch)
+    yield step('push', '--porcelain', '-u', 'origin', 'main:topic')
+    assert r.setup('config', '--get-all', 'branch.main.merge').splitlines() == [
+        b'refs/heads/one', b'refs/heads/two', b'refs/heads/topic']
+
+
+def push_invalid_rebase(r):
+    upstream_peer(r)
+    r.write('receive', b'#!/bin/sh\ntouch contacted\nexec git-receive-pack "$@"\n').chmod(0o755)
+    for value in ('branch.autoSetupRebase=Remote', 'branch.autoSetupRebase'):
+        yield step('-c', value, 'push', '-u', '--receive-pack=./receive', 'origin', 'main')
+        assert not (r.root/'contacted').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        assert b'branch.main.' not in r.setup('config', '--local', '--list')
+
+
+def push_symbolic_source(r):
+    upstream_peer(r)
+    r.setup('symbolic-ref', 'refs/heads/pointer', 'refs/heads/main')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n').chmod(0o755)
+    for src, dst in [('pointer', 'main'), ('refs/heads/pointer:topic', 'topic')]:
+        yield step('push', '--porcelain', '-u', 'origin', src)
+        fields = (r.root/'updates').read_bytes().split()
+        assert fields[0] == b'refs/heads/pointer' and fields[2] == b'refs/heads/' + dst.encode()
+        assert r.setup('config', 'branch.main.merge').strip() == fields[2]
+        assert b'branch.pointer.' not in r.setup('config', '--local', '--list')
+
+
 def push_upstream(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
@@ -3802,6 +4117,18 @@ send(b'ok ' + name, b'option refname refs/heads/first', b'option new-oid '''+fir
     assert r.setup('rev-parse', 'origin/first').strip() == first
     assert r.setup('rev-parse', 'origin/second') == r.setup('rev-parse', 'HEAD')
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
+def push_rewrite_upstream(r):
+    fixture = push_rewrites(r)
+    args, _ = next(fixture)
+    yield step('push', '-u', *args[1:])
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    r.setup('-C', '../peer', 'config', 'receive.procReceiveRefs', 'refs/heads/')
+    yield step('push', '-u', '--porcelain', 'origin', 'HEAD:refs/heads/topic')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/topic\n'
+    assert r.setup('rev-parse', 'origin/first') == r.setup('rev-parse', 'HEAD^')
+    assert r.setup('rev-parse', 'origin/second') == r.setup('rev-parse', 'HEAD')
 
 
 def remote_diagnostics(r, ssh=False):
@@ -4109,6 +4436,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'remote.remove-mirror': remote_remove_mirror,
          'remote.prune-mirror': remote_prune_mirror,
          'remote.push-rows': remote_push_rows,
+         'remote.push-ties': remote_push_ties,
          'remote.legacy-migrate': legacy_migrate,
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
@@ -4121,6 +4449,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.snapshot': push_snapshot,
          'merge.hook-action': merge_hook_action,
          'transfer.ignored-hook': ignored_hook,
+         'hook.parallel': hook_parallel,
+         'hook.config-jobs': hook_config_jobs,
+         'hook.job-options': hook_job_options,
+         'hook.parallel-disabled': hook_parallel_disabled,
+         'hook.exec-failure': hook_exec_failure,
+         'hook.subdir-input': hook_subdir_input,
          'transfer.bare': bare_transfer,
          'fetch.prune-width': prune_width,
          'fetch.prune-preview': prune_preview,
@@ -4131,6 +4465,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.signal': push_signal,
          'push.colour': push_colour,
          'push.signing': push_signing,
+         'push.from-subdir': push_from_subdir,
+         'push.send-from-subdir': send_from_subdir,
+         'push.ssh-selector': push_ssh_selector,
+         'push.send-ssh-selector': send_ssh_selector,
+         'push.ssh-precedence': push_ssh_precedence,
+         'push.ssh-malformed': push_ssh_malformed,
+         'push.ssh-optional': push_ssh_optional,
+         'push.ssh-veto': push_ssh_veto,
          'transfer.missing-parent': missing_parent,
          'push.rejection-advice': push_rejection_advice,
          'push.default-errors': push_default_errors,
@@ -4145,6 +4487,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'bundle.tree-import': bundle_tree_import,
          'push.auto-upstream': auto_upstream,
          'push.upstream': push_upstream,
+         'push.upstream-receipts': push_upstream_receipts,
+         'push.quiet-receipts': push_quiet_receipts,
+         'push.tracking-veto': push_tracking_veto,
+         'push.upstream-partial': push_upstream_partial,
+         'push.upstream-rebase': push_upstream_rebase,
+         'push.invalid-rebase': push_invalid_rebase,
+         'push.multiple-merges': push_multiple_merges,
+         'push.symbolic-source': push_symbolic_source,
+         'push.rewrite-upstream': push_rewrite_upstream,
          'pull.rebase-verify': pull_rebase_verify,
          'pull.options': pull_options,
          'pull.nonlinear': pull_nonlinear,

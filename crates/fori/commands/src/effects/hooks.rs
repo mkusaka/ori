@@ -159,18 +159,44 @@ struct Dispatch<'a> {
 impl Dispatch<'_> {
     fn run(self, root: &Path, hooks: Hooks<'_>, prepare: impl Fn(&mut Command)) -> Result<(Outcome, u8)> {
         let Self { name, args, input, veto, event } = self;
-        let parallel = hooks.jobs(name) > 1;
-        if matches!(event, Hook::Explicit(..)) && parallel {
-            return Err(fori_core::Error::unsupported("parallel hook run"));
+        let jobs = match event {
+            Hook::Explicit(ev, ..) => hooks.explicit_jobs(name, ev.jobs),
+            _ => hooks.jobs(name),
+        };
+        let parallel = jobs > 1;
+        let prepare_command = |mut cmd: Command| {
+            prepare(&mut cmd);
+            cmd.args(args).current_dir(root);
+            cmd
+        };
+        if let Hook::Explicit(_, _, file) = event
+            && parallel
+        {
+            let traditional = hooks.find(name);
+            let count = hooks.explicit_commands(name).count() + usize::from(traditional.is_some());
+            if count.min(jobs) > 32 {
+                return Err(fori_core::Error::unsupported("more than 32 concurrent hooks"));
+            }
+            if count == 0 {
+                return Ok((explicit_missing(&hooks, name), 0));
+            }
+            let configured = hooks.explicit_commands(name).map(|program| (program, true));
+            let path = traditional.as_deref().map(|path| (path.strip_prefix(root).unwrap_or(path).as_os_str(), false));
+            let commands = configured.chain(path).map(|(program, shell)| {
+                let cmd = if shell { child::shell(program, !args.is_empty()) } else { Command::new(program) };
+                (prepare_command(cmd), program, shell)
+            });
+            let _region = fori_core::trace::region_detail("hook", name, Some(fori_core::trace::Detail::Number(jobs)));
+            let status = child::parallel_hooks(name, jobs, commands, file)?;
+            return Ok((if status == 0 { Outcome::Passed } else { Outcome::Veto }, status));
         }
         let mut outcome = Outcome::Absent;
         let mut status = 0u8;
         let mut region = None;
-        let mut run = |mut cmd: Command, program: &OsStr, shell: bool| -> Result<()> {
+        let mut run = |cmd: Command, program: &OsStr, shell: bool| -> Result<bool> {
             region.get_or_insert_with(|| fori_core::trace::region("hook", name));
             let class = fori_core::trace::ChildClass::Hook { name, shell };
-            prepare(&mut cmd);
-            cmd.args(args).current_dir(root);
+            let mut cmd = prepare_command(cmd);
             let result = if let Hook::Explicit(_, _, Some(file)) = event {
                 // Each hook reads the entire file independently, including when
                 // its predecessor closed stdin early. Do not buffer the file.
@@ -194,12 +220,10 @@ impl Dispatch<'_> {
                 }
                 Err(e) if matches!(event, Hook::Explicit(..)) => {
                     let fori_core::Reason::Io { action: "run", path, source } = e.reason() else { return Err(e) };
-                    if source.kind() == std::io::ErrorKind::NotFound {
-                        eprintln!("fatal: cannot exec '{}': No such file or directory", path.display());
-                    } else {
-                        eprintln!("error: cannot exec '{}': {source}", path.display());
-                    }
-                    1
+                    child::hook_exec_error(path, source);
+                    status |= 1;
+                    outcome = Outcome::Veto;
+                    return Ok(false);
                 }
                 Err(e) => return Err(e),
             };
@@ -210,24 +234,36 @@ impl Dispatch<'_> {
             } else if outcome == Outcome::Absent {
                 outcome = Outcome::Passed;
             }
-            Ok(())
+            Ok(true)
         };
-        // Git runs the entire list, preserving a refusal across later successes.
-        for command in hooks.configured(name)? {
-            run(child::shell(command, !args.is_empty()), command, true)?;
+        // A non-zero exit continues the list; a failure to start stops it.
+        if matches!(event, Hook::Explicit(..)) {
+            for command in hooks.explicit_commands(name) {
+                if !run(child::shell(command, !args.is_empty()), command, true)? {
+                    return Ok((outcome, status));
+                }
+            }
+        } else {
+            for command in hooks.configured(name)? {
+                run(child::shell(command, !args.is_empty()), command, true)?;
+            }
         }
         if let Some(path) = hooks.find(name) {
             let program = path.strip_prefix(root).unwrap_or(&path).as_os_str();
             run(Command::new(program), program, false)?;
         }
-        // Explicit invocation distinguishes a disabled hook from no hook.
-        if matches!(event, Hook::Explicit(..))
-            && outcome == Outcome::Absent
-            && (hooks.names(name).next().is_some() || hooks.traditional(name).is_some())
-        {
-            outcome = Outcome::Passed;
+        if matches!(event, Hook::Explicit(..)) && outcome == Outcome::Absent {
+            outcome = explicit_missing(&hooks, name);
         }
         Ok((outcome, status))
+    }
+}
+
+fn explicit_missing(hooks: &Hooks<'_>, name: &str) -> Outcome {
+    if hooks.names(name).next().is_some() || hooks.traditional(name).is_some() {
+        Outcome::Passed
+    } else {
+        Outcome::Absent
     }
 }
 

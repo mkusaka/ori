@@ -156,7 +156,7 @@ pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>,
     let layout = &ctx.repo.layout;
     let remote = super::config::fetch_remote(config, Some(layout), remote)?;
     let mut output = Vec::new();
-    for id in probe_at::<H>(ctx, super::setup_dir(layout, &ctx.cwd), &remote, tips, &[], &[])? {
+    for id in probe::<H>(ctx, super::setup_dir(layout, &ctx.cwd), &remote, tips, &[], &[])? {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -219,17 +219,6 @@ pub(crate) fn resolve<'a, H: HashKind>(
 }
 
 pub(crate) fn probe<H: HashKind>(
-    ctx: &crate::Context<'_>,
-    remote: &super::config::Remote<'_>,
-    tips: &[&[u8]],
-    include: &[&[u8]],
-    outgoing: &[Id<H>],
-) -> Result<std::collections::BTreeSet<Id<H>>> {
-    // The negotiation and subsequent push must contact the same endpoint.
-    probe_at(ctx, &ctx.cwd, remote, tips, include, outgoing)
-}
-
-fn probe_at<H: HashKind>(
     ctx: &crate::Context<'_>,
     cwd: &std::path::Path,
     remote: &super::config::Remote<'_>,

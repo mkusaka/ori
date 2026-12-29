@@ -71,16 +71,89 @@ fn default_identity(ctx: &Context<'_>) -> Result<Vec<u8>> {
     Ok(identity)
 }
 
-/// The certificate identifies an SSH key by fingerprint, never by its local path.
-pub(crate) fn signing_key_id(ctx: &Context<'_>) -> Result<Vec<u8>> {
-    let key = ctx.repo.config.get("user.signingkey");
-    if Provider::configured(ctx)? != Provider::Ssh {
-        return key.map_or_else(|| default_identity(ctx), |key| Ok(key.to_vec()));
+fn ssh_literal(key: &[u8]) -> Option<&[u8]> {
+    key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key))
+}
+
+fn selected_key(output: &[u8]) -> Result<&[u8]> {
+    let line = output.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    // Selector output must never be interpreted as a filename or a second command.
+    if line.contains(&0) || ssh_literal(line).is_none_or(|key| key.is_empty()) {
+        return Err(Error::invalid("gpg.ssh.defaultKeyCommand returned no public key"));
     }
-    let key = key.ok_or_else(|| Error::invalid("user.signingKey needs to be set for ssh signing"))?;
-    let literal = key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key));
+    Ok(line)
+}
+
+#[test]
+fn selector_uses_only_the_first_literal_key() -> Result<()> {
+    for line in [b"ssh-ed25519 first".as_slice(), b"key::ssh-ed25519 first", b"key::ecdsa-sha2-nistp256 first"] {
+        assert_eq!(selected_key(line)?, line);
+        for suffix in [b"\nssh-ed25519 second".as_slice(), b"\r\nignored"] {
+            assert_eq!(selected_key(&[line, suffix].concat())?, line);
+        }
+    }
+    for invalid in [
+        b"".as_slice(),
+        b"key::",
+        b"\nssh-ed25519 second",
+        b"file.pub\nssh-ed25519 second",
+        b"ssh-ed25519 first\0extra",
+    ] {
+        assert!(selected_key(invalid).is_err());
+    }
+    Ok(())
+}
+
+fn default_ssh_key(ctx: &Context<'_>) -> Result<Vec<u8>> {
+    let value =
+        ctx.repo.config.get("gpg.ssh.defaultkeycommand").ok_or_else(|| {
+            Error::invalid("either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured")
+        })?;
+    let argv =
+        crate::alias::split(value).map_err(|e| Error::invalid(format!("malformed gpg.ssh.defaultKeyCommand: {e}")))?;
+    let Some((program, args)) = argv.split_first().filter(|(p, _)| !p.is_empty()) else {
+        return Err(Error::invalid("empty gpg.ssh.defaultKeyCommand"));
+    };
+    let mut command = Command::new(program);
+    command.args(args).current_dir(crate::push::push_dir(ctx));
+    ctx.repo.child_env(&mut command);
+    let output = child::capture(command, b"")?;
+    if !output.status.success() {
+        child::report_signal(program, output.status);
+        return Err(Error::invalid("gpg.ssh.defaultKeyCommand failed"));
+    }
+    Ok(selected_key(&output.stdout)?.to_vec())
+}
+
+/// A push identifies the key before selecting it for signing (send-pack.c).
+/// Never sign a certificate naming a different key if the agent list changed.
+pub(crate) fn push_key(ctx: &Context<'_>) -> Result<(Vec<u8>, Vec<u8>)> {
+    let configured = ctx.repo.config.get("user.signingkey");
+    if Provider::configured(ctx)? != Provider::Ssh {
+        let key = configured.map_or_else(|| default_identity(ctx), |key| Ok(key.to_vec()))?;
+        return Ok((key.clone(), key));
+    }
+    if let Some(key) = configured {
+        if key.is_empty() {
+            return Err(Error::invalid("empty SSH signing key"));
+        }
+        return Ok((ssh_fingerprint(ctx, key)?, key.to_vec()));
+    }
+    let first = default_ssh_key(ctx)?;
+    let id = ssh_fingerprint(ctx, &first)?;
+    let key = default_ssh_key(ctx)?;
+    if ssh_literal(&first) != ssh_literal(&key) && ssh_fingerprint(ctx, &key)? != id {
+        return Err(Error::invalid("SSH signing key changed during push"));
+    }
+    Ok((id, key))
+}
+
+fn ssh_fingerprint(ctx: &Context<'_>, key: &[u8]) -> Result<Vec<u8>> {
+    let literal = ssh_literal(key);
     let mut command = Command::new("ssh-keygen");
     command.current_dir(ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.repo.layout.git_dir));
+    ctx.repo.child_env(&mut command);
     command.arg("-lf").arg(if literal.is_some() { PathBuf::from("-") } else { interpolate(key)? });
     let output = child::capture(command, literal.unwrap_or_default())?;
     output
@@ -137,7 +210,7 @@ pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Res
 fn ssh_sign(ctx: &Context<'_>, payload: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     let mut command = Provider::Ssh.command(ctx)?;
     command.args(["-Y", "sign", "-n", "git", "-f"]);
-    let literal = key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key));
+    let literal = ssh_literal(key);
     let file;
     if let Some(public) = literal {
         file = temporary(ctx, public)?;

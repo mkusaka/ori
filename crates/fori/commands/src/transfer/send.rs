@@ -115,6 +115,8 @@ impl<'a> Patterns<'a> {
 #[derive(Default)]
 pub(crate) struct Plan<H: HashKind> {
     names: Vec<u8>,
+    // Hooks and status show the submitted name. Branch setup follows its target.
+    pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
     pub errors: Vec<String>,
 }
@@ -254,10 +256,15 @@ impl<H: HashKind> Plan<H> {
         refs: &dyn RefStore<H>,
         src: &[u8],
     ) -> Result<Option<revision::Revision<H>>> {
+        let mut symbolic = None;
         if !src.starts_with(b"refs/") && RefName::qualified(&[b"refs/heads/", src].concat()).is_ok() {
             let mut found = false;
             for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/"] {
-                if refs.read(RefName::qualified(&[prefix, src].concat())?)?.is_some() {
+                let name = [prefix, src].concat();
+                if let Some(target) = refs.read(RefName::qualified(&name)?)? {
+                    if matches!(target, fori_refs::Target::Symbolic(_)) {
+                        symbolic = Some(name);
+                    }
                     if found {
                         self.errors.push(format!("src refspec {} matches more than one", String::from_utf8_lossy(src)));
                         return Ok(None);
@@ -267,7 +274,17 @@ impl<H: HashKind> Plan<H> {
             }
         }
         match revision::resolve::<H>(ctx, src) {
-            Ok(revision) => Ok(Some(revision)),
+            Ok(mut revision) => {
+                if let Some(resolved) = &mut revision.name {
+                    if src.starts_with(b"refs/") && resolved != src && RefName::qualified(src).is_ok() {
+                        symbolic = Some(src.to_vec());
+                    }
+                    if let Some(name) = symbolic {
+                        self.symbolic.insert(name.clone(), std::mem::replace(resolved, name));
+                    }
+                }
+                Ok(Some(revision))
+            }
             Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
                 self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
                 Ok(None)
@@ -352,8 +369,10 @@ impl<H: HashKind> Plan<H> {
             let Some(resolved) = self.source(ctx, refs, src)? else { return Ok(()) };
             (resolved.id, resolved.name)
         };
-        let base = full.as_deref().unwrap_or(src);
-        let source = if src == b"HEAD" { src } else { base };
+        let name = full.as_deref().unwrap_or(src);
+        let source = if matches!(src, b"HEAD" | b"@") { b"HEAD" } else { name };
+        let terminal = self.symbolic.get(name).cloned();
+        let base = terminal.as_deref().unwrap_or(name);
         let dst = dst.unwrap_or(base);
         if dst.starts_with(b"refs/") {
             return self.add(source, dst, id, force);

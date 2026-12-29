@@ -25,6 +25,7 @@ use std::{
 
 mod certificate;
 mod children;
+mod upstream;
 use certificate::Signing;
 use children::{Recursion, parse as push_recursion};
 
@@ -32,6 +33,7 @@ use children::{Recursion, parse as push_recursion};
 struct Options<'a> {
     signed: Signing,
     set_upstream: bool,
+    multiple: bool,
     recursion: Recursion,
     preview: bool,
     depth: usize,
@@ -210,9 +212,10 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let status = match ctx.repo.layout.format {
         Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
         Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
-    }?;
+    };
+    // A later local error must not discard the receiver's porcelain rows.
     ctx.out.write_all(&output).map_err(crate::output_error)?;
-    Ok(status)
+    status
 }
 
 fn signing(value: Option<&[u8]>) -> Result<Signing> {
@@ -230,6 +233,12 @@ fn signing_policy_never_downgrades_a_certificate_request() -> Result<()> {
     assert_eq!(signing(Some(b"false"))?, Signing::Off);
     assert!(signing(Some(b"sometimes")).is_err());
     Ok(())
+}
+
+// RUN_SETUP moves to the worktree root only when invoked inside it. Use
+// the same base for discovery, negotiation and the receiving service.
+pub(super) fn push_dir<'a>(ctx: &'a Context<'_>) -> &'a std::path::Path {
+    transfer::setup_dir(&ctx.repo.layout, &ctx.cwd)
 }
 
 fn push_targets<'a, H: HashKind>(
@@ -262,7 +271,7 @@ fn push_targets<'a, H: HashKind>(
             let names = config::names(&ctx.repo.config);
             names.contains(prefix) && !names.contains(name)
         }
-        && !ctx.cwd.join(OsStr::from_bytes(name)).exists()
+        && !push_dir(ctx).join(OsStr::from_bytes(name)).exists()
         && send::advice(ctx, "advice.pushrepolookslikeref")?
     {
         let mut text = format!(
@@ -332,7 +341,7 @@ fn push_many<'a, 'b>(
             out.push(b'\n');
         }
         let status = match check {
-            Ok(ExitStatus::Success) => send(name, opts.clone(), out),
+            Ok(ExitStatus::Success) => send(name, Options { multiple: true, ..opts.clone() }, out),
             other => other,
         };
         match status {
@@ -522,7 +531,7 @@ fn push_url<H: HashKind>(
     let configured = remote.field(config, b".push")?;
     let explicit = !specs.is_empty() && !opts.plumbing;
     let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
-    let mut plan = Plan::default();
+    let rebase = upstream::rebase(config)?;
     let mut setup = opts.set_upstream;
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
@@ -574,6 +583,7 @@ fn push_url<H: HashKind>(
     }
     // A custom receiver may have effects even before it advertises refs.
     if receive.is_some() && !opts.delete && !opts.plumbing {
+        let mut plan = Plan::default();
         let mut sources = singles.iter().copied();
         while let Some(spec) = sources.next() {
             let tag;
@@ -597,6 +607,7 @@ fn push_url<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
+    let mut plan = Plan::default();
     let upstream;
     let default_spec = if !opts.mirror && specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
@@ -693,7 +704,7 @@ fn push_url<H: HashKind>(
         atomic: opts.atomic,
         depth: None,
     };
-    let peer = transfer::open_push(config, &ctx.cwd, (remote.name, url), receive, controls, &layout.objects_dir)?;
+    let peer = transfer::open_push(config, push_dir(ctx), (remote.name, url), receive, controls, &layout.objects_dir)?;
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, mut session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
@@ -1023,6 +1034,7 @@ fn push_url<H: HashKind>(
         rows.retain(|row| matches!(row.decision, Decision::Reject(_)));
     }
     let reports;
+    let mut rewrites = None;
     let mut exit_failed = false;
     if let Some(send::Objects { ids, bases, names }) = selected {
         let store = refreshed.as_ref().unwrap_or(&store);
@@ -1091,46 +1103,24 @@ fn push_url<H: HashKind>(
                 Status::Rejected(reason) | Status::UnpackFailed(reason) => Some(Refusal::Rejected(reason)),
             };
         }
-        rows = rewritten(rows, &reports.rewrites)?;
+        rewrites = Some(&reports.rewrites);
     } else {
         session.finish().map_err(transfer::transport_error)?;
     }
-    if setup {
-        for row in &rows {
-            if row.refusal.is_some() || matches!(row.decision, Decision::Reject(_)) || row.change.new.is_null() {
-                continue;
-            }
-            let local = if row.source == b"HEAD" { head } else { row.source };
-            let Some(branch) = local.strip_prefix(b"refs/heads/") else { continue };
-            let Some(target) = row.change.name.strip_prefix(b"refs/heads/") else { continue };
-            if opts.dry {
-                if !opts.quiet {
-                    out.extend_from_slice(
-                        &[
-                            b"Would set upstream of '".as_slice(),
-                            branch,
-                            b"' to '",
-                            target,
-                            b"' of '",
-                            remote.name,
-                            b"'\n",
-                        ]
-                        .concat(),
-                    );
-                }
-            } else {
-                crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
-                crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.change.name))?;
-                if !opts.quiet {
-                    out.extend_from_slice(
-                        &[b"branch '".as_slice(), branch, b"' set up to track '", remote.name, b"/", target, b"'.\n"]
-                            .concat(),
-                    );
-                }
-            }
-        }
+    let branches = setup.then(|| upstream::branches(&rows, head, &plan));
+    if let Some(rewrites) = rewrites {
+        rows = rewritten(rows, rewrites)?;
     }
-    let mut tracked = Vec::new();
+    if opts.helper_status {
+        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
+        return Ok(if exit_failed { ExitStatus::Failure } else { status });
+    }
+    // A local lock failure cannot undo a remote receipt. Keep the status
+    // rows, but withhold Done until local bookkeeping succeeds.
+    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed);
+    if let Some(branches) = branches {
+        upstream::install(ctx, &opts, remote.name, &branches, rebase, out)?;
+    }
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
@@ -1149,19 +1139,12 @@ fn push_url<H: HashKind>(
                 };
                 transfer::updates::publish_tracking(ctx, &*refs, &[edit], &[])?;
                 if opts.verbosity > 0 {
-                    tracked.push(name.as_bytes().to_vec());
+                    eprintln!("updating local tracking ref '{}'", String::from_utf8_lossy(name.as_bytes()));
                 }
             }
         }
     }
-    if opts.helper_status {
-        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
-        return Ok(if exit_failed { ExitStatus::Failure } else { status });
-    }
-    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)?;
-    for name in tracked {
-        eprintln!("updating local tracking ref '{}'", String::from_utf8_lossy(&name));
-    }
+    let result = result?;
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
     if opts.porcelain && !exit_failed {
@@ -1254,7 +1237,7 @@ fn negotiate_push<H: HashKind>(
     let outgoing = if tips.is_empty() { outgoing } else { &[] };
     let include = remote.field(config, b".negotiationinclude")?;
     // Probe the actual push endpoint, not the fetch URL of a split remote.
-    transfer::negotiate::probe(ctx, &config::Remote::new(url, url.to_vec()), &tips, &include, outgoing)
+    transfer::negotiate::probe(ctx, push_dir(ctx), &config::Remote::new(url, url.to_vec()), &tips, &include, outgoing)
 }
 
 fn selection_failure(error: Error, partial: bool) -> Result<ExitStatus> {
@@ -1343,7 +1326,9 @@ fn report<H: HashKind>(
     exit_failed: bool,
 ) -> Result<ExitStatus> {
     let failed = |row: &Row<'_, H>| row.refusal.is_some() || matches!(row.decision, Decision::Reject(_));
-    let failure = exit_failed || rows.iter().any(failed);
+    let rejected = rows.iter().any(failed);
+    let failure = exit_failed || rejected;
+    let quiet = opts.quiet && !opts.plumbing && !rejected;
     let width = 2 * minimum.min(2 * H::LEN) + 3;
     let mut header = false;
     let mut data = Vec::new();
@@ -1356,8 +1341,10 @@ fn report<H: HashKind>(
             } else {
                 1
             };
-            if group != category
-                || !opts.porcelain && (category == 0 && opts.verbosity == 0 || opts.quiet && category == 1)
+            if quiet
+                || group != category
+                || !opts.porcelain
+                    && (category == 0 && opts.verbosity == 0 || opts.plumbing && opts.quiet && category == 1)
             {
                 continue;
             }
