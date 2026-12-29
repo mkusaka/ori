@@ -32,6 +32,8 @@ pub struct Options {
     pub max_count: Option<usize>,
     pub skip: usize,
     pub since: Option<u64>,
+    /// Reject older rows after queuing parents, even across clock skew.
+    pub since_as_filter: Option<u64>,
     pub until: Option<u64>,
     pub parents: Parents,
     /// Literal paths from the repository root, including directories.
@@ -343,6 +345,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
             if !choice.show
                 || self.options.maximal_only && !self.maximal.remove(&pos)
+                || self.options.since_as_filter.is_some_and(|min| time < min)
                 || self.options.until.is_some_and(|max| time > max)
             {
                 continue;

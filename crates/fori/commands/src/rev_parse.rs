@@ -133,6 +133,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut negate = false;
     let mut short = None;
     let mut pending = None;
+    let mut fallback = None;
     let (mut sha1_index, mut sha256_index) = (None, None);
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
@@ -149,6 +150,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match if end && arg != "--" { b"".as_slice() } else { arg.as_bytes() } {
             b"--" => {
                 if !verify {
+                    if let Some(spec) = fallback.take() {
+                        emit_default(ctx, spec, short, names, negate, &mut line)?;
+                    }
                     line(b"--");
                     for path in args {
                         line(&filename(path.as_bytes()));
@@ -166,6 +170,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--revs-only" if revs_only => (),
             b"--verify" => verify = true,
+            b"--default" => {
+                fallback =
+                    Some(args.next().ok_or_else(|| Error::invalid("--default requires an argument"))?.as_bytes());
+            }
             b"--end-of-options" => {
                 end = true;
                 if !verify {
@@ -184,6 +192,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             .iter()
                             .any(|k| group.starts_with(k))) =>
             {
+                fallback = None;
                 if exclusions.incompatible(group) {
                     return Ok(ExitStatus::Negative);
                 }
@@ -387,9 +396,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .or_else(|| value.strip_prefix(b"--until="))
                     .or_else(|| value.strip_prefix(b"--before=")) =>
             {
-                let stamp = fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| Error::invalid("date"))?)
-                    .map_err(|_| Error::unsupported("revision date"))?;
-                let (seconds, _) = stamp.split_once(' ').ok_or_else(|| Error::invalid("date"))?;
+                let seconds = if raw.ends_with(b".ago") || raw.ends_with(b" ago") {
+                    crate::rev_list::time(raw)?
+                } else {
+                    let stamp = fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| Error::invalid("date"))?)
+                        .map_err(|_| Error::unsupported("revision date"))?;
+                    stamp.split_once(' ').and_then(|(s, _)| s.parse().ok()).ok_or_else(|| Error::invalid("date"))?
+                };
                 let key = if value.starts_with(b"--since=") || value.starts_with(b"--after=") {
                     "max-age"
                 } else {
@@ -436,6 +449,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     && let Some(i) = spec.windows(2).position(|w| w == b"..")
                 {
                     let (left, tail) = spec.split_at(i);
+                    fallback = None;
                     let right = tail.strip_prefix(b"..").unwrap_or_default();
                     let symmetric = right.starts_with(b".");
                     let right = right.strip_prefix(b".").unwrap_or(right);
@@ -474,6 +488,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         }
                         let exclude = !spec.ends_with(b"^@");
                         let mut emit = |name: &[u8], negative: bool| -> Result<()> {
+                            fallback = None;
                             let mut value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
                             if !value.is_empty() {
                                 if negative != negate {
@@ -539,6 +554,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         }
                         let path = filename(spec);
                         if is_path(ctx, &path, output_prefix.is_some()) {
+                            if let Some(spec) = fallback.take() {
+                                emit_default(ctx, spec, short, names, negate, &mut line)?;
+                            }
                             paths = true;
                             line(&path);
                             continue;
@@ -570,6 +588,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     Err(e) => return Err(e),
                 };
+                fallback = None;
                 if !value.is_empty() && negate != spec.starts_with(b"^") {
                     value.insert(0, b'^');
                 }
@@ -586,6 +605,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
     }
+    if pending.is_none()
+        && let Some(spec) = fallback
+    {
+        emit_default(ctx, spec, short, names, negate, &mut |value| {
+            if verify {
+                pending = Some(value.to_vec());
+            } else {
+                line(value);
+            }
+        })?;
+    }
     if verify {
         if quiet && pending.is_none() {
             return Ok(ExitStatus::Failure);
@@ -597,6 +627,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(ExitStatus::Success)
+}
+
+fn emit_default(
+    ctx: &Context<'_>,
+    spec: &[u8],
+    short: Option<Option<usize>>,
+    names: Names,
+    negate: bool,
+    line: &mut impl FnMut(&[u8]),
+) -> Result<()> {
+    match resolve(ctx, spec, short, names, Hint::Any, false) {
+        Ok(mut value) => {
+            if negate {
+                value.insert(0, b'^');
+            }
+            line(&value);
+        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => (),
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 fn group_refs<H: HashKind>(

@@ -16,30 +16,28 @@ impl Selector {
             return Ok(if n >= 100_000_000 { Self::Time(n as u64) } else { Self::Index(n) });
         }
         let value = std::str::from_utf8(raw).map_err(|_| missing())?;
-        let now = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .map_err(|_| missing())
-        };
+        let now = || u64::try_from(crate::for_each_ref::object::date_now()).map_err(|_| missing());
         if value.eq_ignore_ascii_case("now") {
             return Ok(Self::Time(now()?));
         }
         if value.eq_ignore_ascii_case("yesterday") {
             return Ok(Self::Time(now()?.saturating_sub(86400)));
         }
-        if let Some(text) = value.strip_suffix(" ago").or_else(|| value.strip_suffix(".ago"))
-            && let Some((count, unit)) = text.split_once([' ', '.'])
+        if let Some(n) = raw.strip_prefix(b"-")
+            && n.iter().all(u8::is_ascii_digit)
         {
-            let scale = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes())
-                .ok_or_else(|| Error::unsupported("relative reflog date"))?;
-            let delta = count.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).ok_or_else(missing)?;
-            return Ok(Self::Time(now()?.saturating_sub(delta)));
+            // Previous checkout is only valid as a standalone base, handled by revision::base.
+            return Err(missing());
+        }
+        if value.ends_with(" ago") || value.ends_with(".ago") {
+            return crate::rev_list::time(raw).map(Self::Time);
         }
         let stamp = if value.contains(':') {
             fori_repo::parse_date(value)
         } else {
-            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+            let now = jiff::Timestamp::from_second(crate::for_each_ref::object::date_now())
+                .map_err(|_| missing())?
+                .to_zoned_datetime(jiff::tz::TimeZone::system());
             let clock = now.strftime("%H:%M:%S");
             fori_repo::parse_date(&format!("{value} {clock}"))
         }
@@ -53,6 +51,7 @@ impl Selector {
         tip: Id<H>,
         name: &[u8],
         reference: RefName<'_>,
+        report: bool,
     ) -> Result<Id<H>> {
         if !refs.reflog_exists(reference)? {
             return Err(missing());
@@ -94,12 +93,14 @@ impl Selector {
             return Err(Error::invalid(format!("log for '{label}' only has {count} entries")));
         }
         let oldest = log.entries().next().ok_or_else(missing)?;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "warning: log for '{}' only goes back to {}",
-            String::from_utf8_lossy(if name.is_empty() { full } else { name }),
-            date(&oldest)?
-        );
+        if report {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "warning: log for '{}' only goes back to {}",
+                String::from_utf8_lossy(if name.is_empty() { full } else { name }),
+                date(&oldest)?
+            );
+        }
         Ok(if oldest.old.is_null() { oldest.new } else { oldest.old })
     }
 }

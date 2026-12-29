@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
 };
 
@@ -315,6 +315,14 @@ impl Options {
             }
             None => 0,
         };
+        if let Some(pattern) = &opts.author
+            && !pattern.as_bytes().contains(&b'>')
+        {
+            opts.author = Some(match ctx.repo.layout.format {
+                fori_core::Format::Sha1 => find_author::<fori_core::Sha1>(ctx, pattern)?,
+                fori_core::Format::Sha256 => find_author::<fori_core::Sha256>(ctx, pattern)?,
+            });
+        }
         if opts.dry {
             if opts.verbose > 0 {
                 opts.status.push(if opts.verbose > 1 { "-vv" } else { "-v" }.into());
@@ -391,7 +399,7 @@ impl Options {
             let value = value.as_bytes().trim_ascii();
             let mut parts = value.splitn(2, |&b| b == b'<');
             let name = parts.next().unwrap_or_default();
-            let mail = parts.next().ok_or_else(|| Error::unsupported("author lookup by pattern"))?;
+            let mail = parts.next().ok_or_else(|| Error::invalid("invalid author"))?;
             let mail = mail.strip_suffix(b">").ok_or_else(|| Error::invalid("invalid author"))?;
             if name.trim_ascii().is_empty() || value.contains(&b'\n') || mail.iter().any(|b| matches!(b, b'<' | b'>')) {
                 return Err(Error::invalid("invalid author"));
@@ -483,6 +491,36 @@ impl Options {
         }
         Ok(bytes)
     }
+}
+
+// Search all reachable commits by mapped identity, newest first.
+fn find_author<H: fori_core::HashKind>(ctx: &Context<'_>, pattern: &OsStr) -> Result<OsString> {
+    let mut query = crate::log::MessageQuery::default();
+    let term = [b"--author=".as_slice(), pattern.as_bytes()].concat();
+    query.option(b"-i");
+    query.option(&term);
+    let filter = query.compile(ctx, false)?.ok_or_else(|| Error::invalid("missing author pattern"))?;
+    let mut fmt = crate::pretty::Format { use_map: true, ..Default::default() };
+    fmt.map.load(ctx)?;
+    let store = ctx.objects::<H>()?;
+    let mut history = crate::ranges::history(ctx, &store)?;
+    let mut range = crate::ranges::Range::default();
+    range.add(ctx, &store, &mut history, b"--all")?;
+    let mut walk = history.walk(&range.tips, Default::default())?;
+    let mut page = fori_history::Page::default();
+    let mut scratch = Vec::new();
+    while walk.read_page(fori_history::Need::Bodies, 1, &mut page)? {
+        for (_, raw) in page.bodies() {
+            if filter.matches(raw, b"", &fmt, &mut scratch)? {
+                let person = fmt.map.apply(crate::pretty::Person::parse(raw, b"author "));
+                return Ok(OsString::from_vec([person.name, b" <", person.email, b">"].concat()));
+            }
+        }
+    }
+    Err(Error::invalid(format!(
+        "--author '{}' is not 'Name <email>' and matches no existing author",
+        pattern.to_string_lossy()
+    )))
 }
 
 // Unlike GIT_AUTHOR_DATE, --date accepts informal time words. Leave

@@ -3,7 +3,7 @@ use crate::{output_error, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Tag};
 use fori_odb::ObjectStore;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 pub(crate) fn message_lines(msg: &[u8], count: usize, out: &mut Vec<u8>) {
     for (i, part) in msg.split_inclusive(|&b| b == b'\n').take(count).enumerate() {
@@ -218,13 +218,13 @@ fn identity(
                 }
             }
             b"date" => {
+                let arg = date_mode(arg);
                 let mode = arg.strip_suffix(b"-local").unwrap_or(arg);
                 match mode {
                     b"unix" => return date_value(date.trim_ascii(), b"unix", out),
                     b"default" | b"relative" | b"raw" | b"rfc" | b"rfc2822" | b"iso-strict" | b"iso8601-strict"
                     | b"short" | b"iso8601" | b"iso" | b"human" => (),
                     _ if arg == b"local" || arg.starts_with(b"format:") || arg.starts_with(b"format-local:") => (),
-                    _ if arg.starts_with(b"auto:") => return Err(Error::unsupported("automatic date mode")),
                     _ => {
                         let message = if arg.starts_with(b"format") {
                             "date format missing colon separator:"
@@ -267,8 +267,20 @@ fn ref_field_diagnostics() {
     assert!(render(b"taggerdate:bad").is_ok());
 }
 
-fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
-    let now = std::env::var_os("GIT_TEST_DATE_NOW").map_or_else(
+fn date_mode(arg: &[u8]) -> &[u8] {
+    let Some(mode) = arg.strip_prefix(b"auto:") else { return arg };
+    if std::io::stdout().is_terminal()
+        || std::env::var_os("GIT_PAGER_IN_USE")
+            .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false))
+    {
+        mode
+    } else {
+        b"default"
+    }
+}
+
+pub(crate) fn date_now() -> i64 {
+    std::env::var_os("GIT_TEST_DATE_NOW").map_or_else(
         || jiff::Timestamp::now().as_second(),
         |value| {
             let value = value.as_encoded_bytes().trim_ascii_start();
@@ -283,8 +295,11 @@ fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
                 .fold(0i64, |n, b| n.saturating_mul(10).saturating_add(i64::from(b - b'0')))
                 .saturating_mul(sign)
         },
-    );
-    let age = now.saturating_sub(stamp);
+    )
+}
+
+fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
+    let age = date_now().saturating_sub(stamp);
     if age < 0 {
         out.extend_from_slice(b"in the future");
         return Ok(());
@@ -317,11 +332,12 @@ fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
 }
 
 pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let arg = date_mode(arg);
     let mut parts = raw.split(|&b| b == b' ');
     let seconds = parts.next().unwrap_or_default();
     match arg {
         b"raw" => out.extend_from_slice(raw),
-        b"unix" => out.extend_from_slice(seconds),
+        b"unix" | b"unix-local" => out.extend_from_slice(seconds),
         _ => {
             let invalid = || Error::invalid("invalid reference date");
             let stamp = std::str::from_utf8(seconds).ok().and_then(|s| s.parse::<i64>().ok()).ok_or_else(invalid)?;
@@ -346,25 +362,30 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 }
                 Err(_) => return Err(invalid()),
             };
-            if arg == b"human" && year_shift == 0 {
-                let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
-                let date = local.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            if matches!(arg, b"human" | b"human-local") && year_shift == 0 {
+                let system = jiff::tz::TimeZone::system();
+                let now = jiff::Timestamp::new(date_now(), 0).map_err(|_| invalid())?.to_zoned_datetime(system.clone());
+                let date = if arg == b"human-local" {
+                    jiff::Timestamp::new(stamp, 0).map_err(|_| invalid())?.to_zoned_datetime(system)
+                } else {
+                    local.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                };
                 if date.year() != now.year() {
-                    return write!(out, "{}", local.strftime("%b %-d %Y")).map_err(output_error);
+                    return write!(out, "{}", date.strftime("%b %-d %Y")).map_err(output_error);
                 }
                 if date.date() == now.date() {
                     return relative(stamp, out);
                 }
                 let days = now.day().saturating_sub(date.day());
                 if now.month() == date.month() && (1..=4).contains(&days) {
-                    write!(out, "{}", local.strftime("%a %H:%M")).map_err(output_error)?;
-                    if i64::from(now.offset().seconds()) != offset {
+                    write!(out, "{}", date.strftime("%a %H:%M")).map_err(output_error)?;
+                    if arg == b"human" && i64::from(now.offset().seconds()) != offset {
                         out.push(b' ');
                         out.extend_from_slice(zone);
                     }
                     return Ok(());
                 }
-                return write!(out, "{}", local.strftime("%a %b %-d %H:%M")).map_err(output_error);
+                return write!(out, "{}", date.strftime("%a %b %-d %H:%M")).map_err(output_error);
             }
             if let Some(pattern) = arg.strip_prefix(b"format:") {
                 let tz = jiff::tz::Offset::from_seconds(i32::try_from(offset).map_err(|_| invalid())?)

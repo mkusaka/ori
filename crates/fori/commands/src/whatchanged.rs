@@ -80,5 +80,8 @@ If you need a replacement:\n\n\
     if !format {
         forwarded.insert(0, OsString::from("--raw"));
     }
-    log::run(ctx, &forwarded)
+    if forwarded.iter().take_while(|s| *s != "--").any(|s| s == "-g" || s == "--walk-reflogs") {
+        return log::run(ctx, &forwarded);
+    }
+    log::dispatch(ctx, &forwarded, log::Mode::WhatChanged)
 }

@@ -23,6 +23,7 @@ pub(super) fn verify<H: HashKind>(
         || list.walk.max_count.is_some()
         || list.walk.skip != 0
         || list.walk.since.is_some()
+        || list.walk.since_as_filter.is_some()
         || list.walk.until.is_some()
         || list.walk.ancestry_path
         || list.walk.parents != Default::default()

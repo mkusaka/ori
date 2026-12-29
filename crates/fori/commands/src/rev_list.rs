@@ -81,13 +81,29 @@ pub(crate) fn time(value: &[u8]) -> Result<u64> {
     if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
         return stamp.as_second().try_into().map_err(|_| invalid());
     }
-    let now = jiff::Timestamp::now();
+    let now = jiff::Timestamp::from_second(crate::for_each_ref::object::date_now()).map_err(|_| invalid())?;
     if text == "now" {
         return now.as_second().try_into().map_err(|_| invalid());
     }
     let mut words = text.split(['.', ' ']);
     if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
-        let seconds = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes()).ok_or_else(invalid)?;
+        let unit = unit.trim_end_matches('s');
+        if matches!(unit, "month" | "year") {
+            let n = amount.parse::<u32>().map_err(|_| invalid())?;
+            let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+            let local = now.to_zoned_datetime(zone.clone()).datetime();
+            // Normalize overflow like mktime (March 31 minus a month can land in March).
+            let months = i64::from(n) * if unit == "year" { 12 } else { 1 };
+            let span = jiff::Span::new().try_months(months).map_err(|_| invalid())?;
+            let first = local.with().day(1).build().map_err(|_| invalid())?;
+            let then = first
+                .checked_sub(span)
+                .and_then(|day| day.checked_add(jiff::Span::new().days(local.day() - 1)))
+                .and_then(|date| date.to_zoned_datetime(zone))
+                .map_err(|_| invalid())?;
+            return then.timestamp().as_second().try_into().map_err(|_| invalid());
+        }
+        let seconds = fori_repo::unit_seconds(unit.as_bytes()).ok_or_else(invalid)?;
         let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
         return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
     }
@@ -170,6 +186,7 @@ impl<'a> Listing<'a> {
                         b"--min-parents" => opts.parents.min = limit(value)?.unwrap_or_default(),
                         b"--max-parents" => opts.parents.max = limit(value)?,
                         b"--since" | b"--after" => opts.since = Some(time(value)?),
+                        b"--since-as-filter" => opts.since_as_filter = Some(time(value)?),
                         b"--until" | b"--before" => opts.until = Some(time(value)?),
                         b"--max-age" => opts.since = Some(number(value)? as u64),
                         b"--min-age" => opts.until = Some(number(value)? as u64),
@@ -362,6 +379,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
+    // Share log's graph renderer only for explicit revisions and display flags.
+    if flags.clone().any(|a| a == "--oneline")
+        && flags.clone().any(|a| a == "--graph")
+        && args.iter().any(|a| !a.as_bytes().starts_with(b"-"))
+        && args.iter().all(|a| matches!(a.as_bytes(), b"--graph" | b"--oneline") || !a.as_bytes().starts_with(b"-"))
+    {
+        let mut display =
+            vec!["--no-decorate".into(), "--no-notes".into(), "--no-show-signature".into(), "--no-color".into()];
+        display.extend_from_slice(args);
+        return crate::log::run(ctx, &display);
+    }
     if flags.clone().any(|arg| matches!(arg.as_bytes(), b"--bisect" | b"--bisect-all" | b"--bisect-vars")) {
         return match ctx.repo.layout.format {
             Format::Sha1 => bisection::run::<Sha1>(ctx, args),
@@ -438,12 +466,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
     let mut abbrev_commit = false;
+    let mut date = None;
     let mut colour = None;
     let mut abbrev = None;
     let mut query = crate::log::MessageQuery::default();
     let special = flags.clone().any(|arg| {
         let key = arg.as_bytes().split(|&b| b == b'=').next().unwrap_or_default();
-        if matches!(key, b"--pretty" | b"--format" | b"--grep" | b"--author" | b"--committer") {
+        if matches!(key, b"--oneline" | b"--pretty" | b"--format" | b"--grep" | b"--author" | b"--committer") {
             return true;
         }
         matches!(
@@ -494,7 +523,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     modes.pretty = Some(format);
                 }
+                value if let Some(mode) = value.strip_prefix(b"--date=") => date = Some(mode),
                 b"-z" => modes.nul = true,
+                b"--oneline" => {
+                    abbrev_commit = true;
+                    modes.pretty = Some(crate::pretty::Format { style: b"oneline".to_vec(), ..Default::default() });
+                }
                 b"--in-commit-order" => modes.in_order = true,
                 b"--verify-objects" => modes.verify = true,
                 b"--unpacked" => modes.unpacked = true,
@@ -572,12 +606,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.pretty = modes.pretty;
     if let Some(fmt) = &mut list.pretty {
         fmt.abbrev = abbrev_commit;
+        fmt.date = date.unwrap_or_default().to_vec();
         fmt.show_parents = parents;
         list.no_commit_header = modes.no_commit_header || fmt.custom().is_none();
         if let Some(enabled) = colour {
             fmt.colour = ctx.colour("diff")?.force(enabled);
         }
-    } else if modes.no_commit_header || colour.is_some() {
+    } else if modes.no_commit_header || colour.is_some() || date.is_some() {
         return Err(Error::unsupported("rev-list formatting without pretty"));
     }
     if (list.search.is_some() || list.pretty.is_some())

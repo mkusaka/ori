@@ -61,10 +61,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         };
     }
-    dispatch(ctx, args, false)
+    dispatch(ctx, args, Mode::Log)
 }
 pub(crate) fn show(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(ctx, args, true)
+    dispatch(ctx, args, Mode::Show)
 }
 // Without an explicit separator, a top-level path can also be a
 // commit-message search. Test the path relative to the repository root.
@@ -184,7 +184,14 @@ fn merge_selection<H: HashKind>(ctx: &Context<'_>, list: &mut Listing<'_>) -> Re
     Err(Error::invalid("--merge requires an ongoing merge, cherry-pick, revert or rebase"))
 }
 
-fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<ExitStatus> {
+pub(super) enum Mode {
+    Log,
+    Show,
+    WhatChanged,
+}
+
+pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> Result<ExitStatus> {
+    let show = matches!(mode, Mode::Show);
     let mut walk = Vec::new();
     let mut stdin = None;
     let mut end_options = false;
@@ -196,6 +203,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut fmt =
         Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
     fmt.abbrev = ctx.repo.config.boolean("log.abbrevcommit", false)?;
+    fmt.date = ctx.repo.config.get("log.date").unwrap_or_default().to_vec();
     if let Some(setting) = ctx.repo.config.all("log.decorate").last() {
         let value = setting.unwrap_or(b"true");
         fmt.decorate = match value {
@@ -262,6 +270,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut destination = None;
     let mut zero = false;
     let mut fallback = None;
+    let mut children = false;
     let mut grep = search::Query::default();
     let mut graph =
         graph::Settings { no_indent: !ctx.repo.config.boolean("log.graphindent", true)?, ..Default::default() };
@@ -404,6 +413,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 fmt.tabs = Some(width);
             }
             b"--parents" => fmt.show_parents = true,
+            b"--children" => children = true,
             b"--abbrev-commit" | b"--no-abbrev-commit" => {
                 explicit_abbrev = true;
                 fmt.abbrev = arg == b"--abbrev-commit";
@@ -737,8 +747,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     {
         fmt.map.load(ctx)?;
     }
-    if list.count || list.sides && !graph.enabled || list.objects {
-        return Err(Error::unsupported("log count or sides"));
+    if children && (fmt.custom().is_none() || fmt.show_parents || list.walk.simplify_merges) {
+        return Err(Error::unsupported("log child headers"));
+    }
+    if list.count || list.objects {
+        return Err(Error::unsupported("log count or objects"));
     }
     if follow && list.has_paths() {
         for arg in &walk {
@@ -791,8 +804,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     if objects_only && graph.enabled {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
-    let show_paths = objects_only && list.has_paths();
-    if pickaxe || show_paths && no_patch {
+    let require_change =
+        objects_only && list.has_paths() || matches!(mode, Mode::WhatChanged) && !follow && line_specs.is_empty();
+    if pickaxe || require_change && no_patch {
         if fold && pickaxe {
             diff.insert(0, "-i".into());
         }
@@ -821,7 +835,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             return Err(Error::unsupported("line history with modified traversal"));
         }
     }
-    let diff = if !line_specs.is_empty() || pickaxe || show_paths || merge_only || !no_patch && (output || show) {
+    let diff = if !line_specs.is_empty() || pickaxe || require_change || merge_only || !no_patch && (output || show) {
         let parsed = LogDiff::parse(ctx, &diff)?.non_dense(non_dense);
         if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
             return Err(Error::invalid("-L does not yet support the requested diff format"));
@@ -866,7 +880,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         root,
         filter,
         pickaxe,
-        show_paths,
+        require_change,
         ignore_missing,
         follow,
         follow_merges,
@@ -907,7 +921,7 @@ struct Options {
     root: bool,
     filter: Option<search::Filter>,
     pickaxe: bool,
-    show_paths: bool,
+    require_change: bool,
     ignore_missing: bool,
     follow: bool,
     follow_merges: bool,
@@ -1107,6 +1121,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && !multiple
         && list.walk.skip == 0
         && list.walk.since.is_none()
+        && list.walk.since_as_filter.is_none()
         && list.walk.until.is_none()
         && list.walk.parents == Default::default()
         && !list.walk.ancestry_path;
@@ -1312,7 +1327,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         }
         Some(trace)
     };
-    if opts.filter.is_some() || opts.pickaxe || lines.is_some() {
+    if opts.filter.is_some() || opts.pickaxe || opts.require_change || lines.is_some() {
         skip = std::mem::take(&mut list.walk.skip);
         remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
     }
@@ -1502,7 +1517,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 continue;
             }
-            let preselect = opts.pickaxe || opts.show_paths && !merge;
+            let preselect = opts.pickaxe || opts.require_change && !merge;
             if preselect && let Some(diff) = &opts.diff {
                 patch.clear();
                 let matched = if merge {
@@ -1630,8 +1645,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     out.push(opts.term);
                 }
             }
+            opts.fmt.mark = if graph.is_some() && opts.fmt.custom().is_none() {
+                None
+            } else if boundary {
+                Some(b'-')
+            } else if list.sides {
+                Some(if left.contains(&id) { b'<' } else { b'>' })
+            } else {
+                None
+            };
             if let Some(pattern) = opts.fmt.custom()
-                && pattern.windows(2).any(|p| p == b"%G")
+                && pattern.windows(3).any(|p| matches!(p, [b'%', b'G', b'?' | b'T' | b'G' | b'S' | b'K' | b'F' | b'P']))
             {
                 opts.fmt.signature =
                     Some(signatures::Details::read::<H>(ctx, signed_bytes, pattern.windows(3).any(|p| p == b"%GG"))?);

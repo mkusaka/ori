@@ -16,6 +16,13 @@ def verify_options(r):
     r.setup('update-ref', 'refs/heads/-tricky', 'HEAD')
     yield step('rev-parse', '--verify', '--end-of-options', '-tricky')
     yield step('rev-parse', '--quiet', '--verify', 'HEAD', 'main')
+    yield step('rev-parse', '--verify', '--default', 'main')
+    yield step('rev-parse', '--default', 'missing', '--verify', 'HEAD')
+    yield step('rev-parse', '--default', 'HEAD', '--', 'a')
+    yield step('rev-parse', '-q', '--verify', 'HEAD@{1.year.ago}')
+    yield step('rev-parse', '--verify', 'HEAD@{-1}')
+    r.env['GIT_TEST_DATE_NOW'] = '1711886400'  # March 31, 2024 at noon UTC
+    yield step('rev-parse', '--since=1.month.ago', '--until=1.year.ago')
 
 
 def ancestry(r):
@@ -36,11 +43,46 @@ def selectors(r):
     r.setup('checkout', '-qb', 'topic', '--track', 'main')
     r.setup('commit', '--allow-empty', '-qm', 'topic')
     yield step('rev-parse', '@@{u}')
+    yield step('log', '-1', '-g', 'topic@{u}@{now}')
     r.setup('checkout', '-q', 'main')
     yield step('rev-parse', '@{-1}@{1}', '@{-1}@{u}', '@{-1}@{u}@{0}')
     yield step('rev-list', 'HEAD^{/f.*}')
     r.setup('reflog', 'expire', '--expire=all', 'refs/heads/topic')
     yield step('rev-parse', 'topic@{0}')
+
+
+def graph_tracking(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'upstream')
+    r.setup('checkout', '-q', 'topic')
+    r.setup('branch', '--set-upstream-to=main')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    yield step('status', '--porcelain=v2', '--branch', '--ahead-behind')
+    yield step('branch', '-vv')
+    yield step('log', '--format=%m %ct', '--left-right', '--boundary', 'main...topic')
+    yield step('log', '--oneline', '--left-right', '--boundary', 'main...topic')
+    yield step('rev-list', '--oneline', '--graph', 'main', 'topic')
+    yield step('log', '--format=%s', '--since-as-filter=2000-01-01', '--', 'a')
+
+
+def display_modes(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '--allow-empty-message', '-qm', '', '--author=Known Author <known@example.org>')
+    yield step('rev-list', '--oneline', 'HEAD')
+    yield step('whatchanged', '--i-still-use-this', '-1', '--format=%s')
+    yield step('whatchanged', '--i-still-use-this', '-s', '--format=%s')
+    yield step('log', '-1', '--format=%GX %G %G? %Q %(unknown) %Cfoo %G')
+    yield step('-c', 'log.date=short', 'log', '-1', '--format=%ad')
+    yield step('-c', 'log.date=short', 'log', '-1', '-g', '--format=%gd/%ad')
+    yield step('rev-list', '--date=local', '--format=%ad', 'HEAD')
+    r.env['GIT_TEST_DATE_NOW'] = str(int(r.setup('log', '-1', '--format=%at')) + 3600)
+    for mode in ('human', 'auto:short', 'local', 'human-local'):
+        yield step('log', '--date=' + mode, '--format=%ad')
+        yield step('for-each-ref', '--format=%(authordate:' + mode + ')')
+    yield step('commit', '--allow-empty', '-qm', 'pattern', '--author=known author')
+    yield step('log', '-1', '--format=%an <%ae>')
 
 
 def counts(r):
@@ -322,6 +364,8 @@ cases = {
     'revision.kept': kept,
     'revision.reflog-patches': reflog_patches,
     'revision.pretty-headers': pretty_headers,
+    'revision.graph-tracking': graph_tracking,
+    'revision.display-modes': display_modes,
     'revision.bitmap-damage': bitmap_damage,
     'revision.pseudo-count': pseudo_count,
     'revision.separate-common': separate_common,

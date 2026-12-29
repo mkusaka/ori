@@ -12,6 +12,7 @@ pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
     pub(crate) source: Vec<u8>,
     pub(crate) graph_margin: usize,
+    pub(crate) mark: Option<u8>,
     pub(crate) description: Option<Vec<u8>>,
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
@@ -377,7 +378,7 @@ impl<H: HashKind> Entry<'_, H> {
                         let person = if matches!(code, b'N' | b'E' | b'L') { fmt.map.apply(person) } else { person };
                         person.field(code, &fmt.date, out)?;
                     }
-                    b'm' => out.push(b'>'),
+                    b'm' => out.push(fmt.mark.unwrap_or(b'>')),
                     b'f' => filename(title, out),
                     b'(' if tail.starts_with(b"describe)") || tail.starts_with(b"describe:") => {
                         let (_, next) = layout::arguments(rest)?;
@@ -401,6 +402,7 @@ impl<H: HashKind> Entry<'_, H> {
                         self.decorate(auto.then_some(&fmt.colour), out);
                         pattern = tail.strip_prefix(b"decorate)").unwrap_or_default();
                     }
+                    b'C' if tail.starts_with(b"(") && !tail.contains(&b')') => out.extend_from_slice(b"%C"),
                     b'C' => {
                         if let Some(rest) = tail.strip_prefix(b"(") {
                             let end = rest
@@ -417,17 +419,21 @@ impl<H: HashKind> Entry<'_, H> {
                                 out.extend_from_slice(&crate::colour::parse(name)?);
                             }
                             pattern = next.strip_prefix(b")").unwrap_or_default();
-                        } else {
+                        } else if let Some((name, next)) = [b"red".as_slice(), b"blue", b"green", b"reset"]
+                            .iter()
+                            .find_map(|&word| tail.strip_prefix(word).map(|next| (word, next)))
+                        {
                             auto = false;
-                            let (name, next) = [b"red".as_slice(), b"blue", b"green", b"reset"]
-                                .iter()
-                                .find_map(|&word| tail.strip_prefix(word).map(|next| (word, next)))
-                                .ok_or_else(|| Error::unsupported("color placeholder"))?;
                             if fmt.colour.enabled() {
                                 out.extend_from_slice(&crate::colour::parse(name)?);
                             }
                             pattern = next;
+                        } else {
+                            out.extend_from_slice(b"%C");
                         }
+                    }
+                    b'G' if !matches!(tail.first(), Some(b'?' | b'T' | b'G' | b'S' | b'K' | b'F' | b'P')) => {
+                        out.extend_from_slice(b"%G")
                     }
                     b'G' if let Some(info) = &fmt.signature => {
                         let (&code, next) =
@@ -463,7 +469,7 @@ impl<H: HashKind> Entry<'_, H> {
                         );
                         pattern = next;
                     }
-                    b'G' | b'(' => return Err(Error::unsupported("pretty placeholder")),
+                    b'G' => return Err(Error::unsupported("pretty placeholder")),
                     _ => out.extend_from_slice(&[b'%', c]),
                 }
                 if let Some(pad) = padding.take() {
@@ -527,6 +533,9 @@ impl<H: HashKind> Entry<'_, H> {
         out.extend_from_slice(commit_colour);
         if style != b"oneline" {
             out.extend_from_slice(b"commit ");
+        }
+        if let Some(mark) = fmt.mark {
+            out.extend_from_slice(&[mark, b' ']);
         }
         self.oid(self.id, fmt.abbrev, out)?;
         if fmt.show_parents {

@@ -179,8 +179,9 @@ pub(crate) fn show<H: HashKind>(
     let reflog_filter = messages.compile(ctx, false)?;
     let filter = grep.compile(ctx, false)?;
     let mut identity = Vec::new();
-    let fields = compile(template, date)?;
-    let mut standard = pretty::Format { abbrev: abbreviate, date: date.to_vec(), ..Default::default() };
+    let commit_date = if date.is_empty() { ctx.repo.config.get("log.date").unwrap_or_default() } else { date };
+    let fields = compile(template, commit_date)?;
+    let mut standard = pretty::Format { abbrev: abbreviate, date: commit_date.to_vec(), ..Default::default() };
     if let Some(style) = multiline {
         standard.style = style.to_vec();
     }
@@ -232,6 +233,20 @@ pub(crate) fn show<H: HashKind>(
             let input = if input.starts_with(b"@{-") {
                 previous = crate::refs::branch_name(ctx, input)?;
                 previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
+            } else {
+                input
+            };
+            let expanded;
+            let input = if let Some(end) = input.iter().position(|&c| c == b'}').map(|i| i + 1)
+                && revision::upstream_selector(&input[..end])
+            {
+                let name = revision::resolve::<H>(ctx, &input[..end])?
+                    .name
+                    .ok_or_else(|| Error::invalid("missing upstream"))?;
+                let short =
+                    name.strip_prefix(b"refs/heads/").or_else(|| name.strip_prefix(b"refs/remotes/")).unwrap_or(&name);
+                expanded = [short, &input[end..]].concat();
+                &expanded
             } else {
                 input
             };
