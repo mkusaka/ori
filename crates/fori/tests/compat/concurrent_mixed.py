@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Parallel writers with independently predictable, persistent receipts."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import tempfile
+import threading
+import time
+
+from mixed_checks import check, controls, Loss
+from run import binary, KINDS, Repo
+from scenarios import seed
+
+
+def oid(r, name):
+    return r.setup('rev-parse', '--verify', name).strip()
+
+
+def worktree(repo, name):
+    r = copy(repo)
+    r.cwd = repo.base/name
+    repo.setup('worktree', 'add', '-q', '-b', name, str(r.cwd), 'main')
+    return r
+
+
+def exercise(opts, base, log):
+    rng = random.Random(opts.seed)
+    shared, peer = [Repo(base/side, opts.upstream, opts.kind) for side in ('shared', 'peer')]
+    for r in (shared, peer):
+        seed(r)
+    log_lock = threading.Lock()
+    record, shelf = [worktree(shared, name) for name in ('record', 'shelf')]
+    initial = oid(shared, 'HEAD')
+    refs = {'refs/heads/'+name: initial for name in ('main', 'record', 'shelf')}
+    fetched, staged, objects, stashes = {}, {}, set(), []
+    counts = {}
+    planned, succeeded = set(), set()
+    deadline = time.monotonic()+opts.seconds
+    epoch = 0
+    while epoch == 0 or time.monotonic() < deadline:
+        epoch += 1
+        token = str(epoch)
+        jobs = []
+
+        def job(repo, *args, receipt=None):
+            tool = opts.fori if (len(jobs)+epoch)%2 else opts.upstream
+            jobs.append((repo, tool, args, receipt))
+
+        for i in range(2):
+            name = f'entry-{epoch}-{i}'
+            content = name.encode()+b'\n'
+            shared.write(name, content)
+            blob = shared.setup('hash-object', '--stdin', data=content).strip()
+            job(shared, 'add', '--', name, receipt=('stage', name, blob))
+        # Force a clean-but-stat-dirty refresh against the same index as both adds.
+        os.utime(shared.root/'a', (1000000000+epoch,)*2)
+        job(shared, 'status', '--porcelain=v2', '-z')
+        for r in (record, shelf):
+            r.write('a', token.encode()+b'\n')
+            r.setup('add', 'a')
+        tree = record.setup('write-tree').strip()
+        parent = refs['refs/heads/record']
+        # Freeze the prior tip for the fetch, which races the next commit.
+        # A new peer tip ensures even later pushes really transfer objects.
+        source = 'refs/heads/export'+token
+        shared.setup('update-ref', source, parent.decode())
+        refs[source] = parent
+        peer.write('remote', b'from peer '+token.encode())
+        peer.setup('add', 'remote')
+        peer.setup('commit', '-qm', 'peer '+token)
+        remote = oid(peer, 'HEAD')
+        fetched['refs/heads/main'] = remote
+        # Compute the expected hash without writing the commit to the shared ODB.
+        ident = record.setup('var', 'GIT_AUTHOR_IDENT').strip()
+        data = (b'tree '+tree+b'\nparent '+parent+b'\nauthor '+ident+b'\ncommitter '+ident+
+                b'\n\n'+token.encode()+b'\n')
+        commit = record.setup('hash-object', '-t', 'commit', '--stdin', data=data).strip()
+        job(record, 'commit', '-m', token, receipt=('ref', 'refs/heads/record', commit))
+        job(shelf, 'stash', 'push', '-m', token, receipt=('stash', 'refs/stash', tree))
+        job(shared, 'branch', 'b'+token, 'main', receipt=('ref', 'refs/heads/b'+token, initial))
+        destination = 'refs/heads/in'+token
+        job(peer, 'push', str(shared.root), 'main:'+destination, receipt=('ref', destination, remote))
+        destination = 'refs/heads/out'+token
+        job(peer, 'fetch', str(shared.root), source+':'+destination,
+            receipt=('fetch', destination, parent))
+        job(shared, 'pack-refs', '--all')
+        job(shared, 'reflog', 'expire', '--expire=now', 'refs/heads/main')
+        job(shared, 'gc', '--quiet')
+        job(shared, 'repack', '-ad')
+        gate = threading.Barrier(len(jobs))
+        rng.shuffle(jobs)
+        pause = rng.choice(['openat', 'write', 'renameat', 'linkat', 'unlinkat'])
+
+        def run(task):
+            i, (r, tool, args, receipt) = task
+            command = [tool, *args]
+            if sys.platform.startswith('linux') and i < 3:
+                command = ['strace', '-qq', '-o', str(base/f'trace-{i}'), '-e',
+                           f'inject={pause}:delay_enter=20000:when=1', *command]
+            gate.wait(timeout=60)
+            start = time.monotonic_ns()
+            code, out, err = r.call(command[0], command[1:])
+            result = dict(epoch=epoch, start=start, end=time.monotonic_ns(), command=command,
+                          cwd=str(r.cwd.relative_to(base)), code=code, out=out.decode(errors='replace'),
+                          err=err.decode(errors='replace'), receipt=None)
+            if receipt and not code:
+                result['receipt'] = [*receipt[:2], receipt[2].decode()]
+            # Preserve every completed job even when a sibling times out.
+            with log_lock:
+                print(json.dumps(result), file=log, flush=True)
+            return result
+
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            results = list(pool.map(run, enumerate(jobs)))
+        stashed = False
+        for result, (_, tool, args, receipt) in zip(results, jobs):
+            code = result['code']
+            key = (Path(tool).name, args[0], code)
+            counts[key] = counts.get(key, 0)+1
+            planned.add(key[:2])
+            if code:
+                if code < 0 or 'strace:' in result['err'] or 'panicked' in result['err']:
+                    raise RuntimeError(result)
+                continue
+            succeeded.add(key[:2])
+            if not receipt:
+                continue
+            kind, name, value = receipt
+            if kind == 'stash':
+                if oid(shared, name+'^{tree}') != value or oid(shared, name+'^2^{tree}') != value:
+                    raise Loss(('stash', token, value))
+                value = oid(shared, name)
+                stashes.append(value)
+                stashed = True
+            {'stage': staged, 'fetch': fetched}.get(kind, refs)[name] = value
+            objects.add(value)
+        check(shared, refs, staged, sorted(objects))
+        check(peer, fetched, {})
+        if stashes:
+            history = shared.setup('reflog', 'show', '--format=%H', 'refs/stash').splitlines()
+            if history != stashes[::-1]:
+                raise Loss(('stash reflog', epoch, stashes, history))
+        content = token.encode()+b'\n'
+        for r, expected in ((record, content), (shelf, b'first\n' if stashed else content)):
+            if r.setup('show', ':a') != expected or (r.cwd/'a').read_bytes() != expected:
+                raise Loss(('linked index or worktree', r.cwd.name, epoch))
+    print('epochs', epoch, 'results', sorted(counts.items()), flush=True)
+    if epoch >= 4 and planned-succeeded:
+        raise RuntimeError(('no successful execution', sorted(planned-succeeded)))
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--upstream', type=binary, required=True)
+    p.add_argument('--fori', type=binary, required=True)
+    p.add_argument('--kind', choices=KINDS, default=KINDS[0])
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--seconds', type=int, default=30)
+    p.add_argument('--log', type=Path, required=True)
+    p.add_argument('--controls', action='store_true')
+    opts = p.parse_args()
+    if opts.controls:
+        controls(opts, check)
+    else:
+        with tempfile.TemporaryDirectory() as tmp, opts.log.open('w') as log:
+            exercise(opts, Path(tmp).resolve(), log)

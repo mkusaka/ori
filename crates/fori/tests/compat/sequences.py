@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Compare a seeded mixed schedule with an all-upstream replay after each step."""
+import argparse
+from collections import Counter
+import json
+import os
+import time
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+from mixed_checks import check, controls, Loss
+from mixed_steps import coverage, fixture, INPUT, series
+from run import binary, difference, KINDS, Repo
+
+
+def edit(root, action, n):
+    op, name = action
+    path = root/name
+    if op == 'rename':
+        if path.is_file():
+            path.rename(root/f'moved {n}')
+        return
+    if op == 'mode' and path.is_file():
+        path.chmod(path.stat().st_mode ^ 0o111)
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    if op == 'delete':
+        return
+    if op == 'directory':
+        path /= 'nested'
+    path.parent.mkdir(exist_ok=True, parents=True)
+    if op == 'link':
+        path.symlink_to('a' if n%2 else '日本語')
+    else:
+        path.write_bytes({'ignore': b'*.tmp\n', 'attr': b'a text eol=lf\n',
+                          'binary': b'\x00\xff'+bytes([n%256])}.get(op, f'edit {n}\n'.encode()))
+        if op == 'mode':
+            path.chmod(0o755)
+
+
+def perform(r, inputs, item, mixed, refused):
+    r.cwd = r.base/item['tree']
+    n, args = item['n'], item['args']
+    for role in ('AUTHOR', 'COMMITTER'):
+        r.env[f'GIT_{role}_DATE'] = f'{1700000000+n} +0000'
+    if item['edit']:
+        edit(r.cwd, item['edit'], n)
+    cmd = args[0]
+    # Cruft packs retain loose-object mtimes. Supply identical input times
+    # without changing the worktree/index timestamps used by refresh.
+    if cmd in ('gc', 'repack', 'maintenance'):
+        for obj in (r.root/'.git/objects').glob('[0-9a-f][0-9a-f]/*'):
+            os.utime(obj, (r.object_time, r.object_time))
+    data = inputs.get(cmd, INPUT.get(cmd, '').encode())
+    if mixed and item['fori']:
+        before = r.state(raw=True)
+        code, out, err = r.call(mixed, args, data)
+        if code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ', err, re.M):
+            delta = difference(before, r.state(raw=True))
+            if out or delta:
+                return {'refusal changed state': delta or repr(out[:100])}
+            refused[cmd] += 1
+            code, out, err = r.call(r.git, args, data)
+    else:
+        code, out, err = r.call(r.git, args, data)
+    if cmd == 'unpack-file' and not code:
+        # The command returns a temporary pathname. Compare the extracted bytes.
+        path = r.cwd/out.rstrip(b'\n').decode()
+        if path.parent != r.cwd or not path.name.startswith('.merge_file_'):
+            raise ValueError(('unexpected unpack-file output', out))
+        path.rename(r.cwd/f'extracted-{n}')
+        out = b''
+    if cmd in ('help', 'version'):
+        # Human manuals list different sets of installed commands.
+        out = bool(out)
+    elif cmd in ('commit', 'merge', 'cherry-pick', 'revert', 'stash', 'reset', 'pull'):
+        out = b''  # human summaries
+    code, out = r.normalize((code, out))
+    return {'state': r.state(), 'status': code, 'stdout': out}
+
+
+def replay(opts, steps, refused):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        repos = [Repo(base/side, opts.upstream, opts.kind) for side in ('oracle', 'mixed')]
+        object_time = int(time.time())-3600
+        for r in repos:
+            r.object_time = object_time
+        inputs = [fixture(r, opts.kind) for r in repos]
+        failure = None
+        for item in steps:
+            left, right = [perform(r, data, item, i and opts.fori, refused)
+                           for i, (r, data) in enumerate(zip(repos, inputs))]
+            for field in ('refusal changed state', 'state', 'status', 'stdout'):
+                delta = difference(left.get(field), right.get(field))
+                if delta:
+                    failure = item['n'], field, delta
+                    break
+            if failure:
+                break
+        for r in repos:
+            r.cwd = r.root
+            try:
+                check(r, {}, {})
+                r.setup('-C', '../origin', 'fsck', '--full', '--strict')
+            except (RuntimeError, Loss) as exc:
+                failure = item['n'], 'fsck '+r.base.name, str(exc)
+    return failure
+
+
+def minimize(opts, steps, failure):
+    # Keep the failing invocation and its timestamp. Start with just that step,
+    # then remove chunks down to single steps until no deletion reproduces it.
+    size = len(steps)-1
+    while size:
+        for i in range(0, len(steps)-1, size):
+            shorter = steps[:i]+steps[min(i+size, len(steps)-1):]
+            result = replay(opts, shorter, Counter())
+            if result and result[:2] == failure[:2]:
+                steps, failure = shorter, result
+                size = min(size, len(steps)-1)
+                break
+        else:
+            size //= 2
+    return steps, failure
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--upstream', required=True, type=binary)
+    p.add_argument('--fori', required=True, type=binary)
+    p.add_argument('--kind', choices=KINDS, default=KINDS[0])
+    p.add_argument('--seed', type=int, default=41)
+    p.add_argument('--steps', type=int, default=100)
+    p.add_argument('--count', type=int, default=1)
+    p.add_argument('--artifacts', type=Path, default=Path('mixed-failures'))
+    p.add_argument('--replay', type=Path)
+    p.add_argument('--controls', action='store_true')
+    opts = p.parse_args()
+    if opts.controls:
+        coverage()
+        controls(opts, check, difference)
+        return
+    if min(opts.count, opts.steps) < 1:
+        p.error('count and steps must be positive')
+    failures = 0
+    for seed in range(opts.seed, opts.seed+opts.count):
+        if opts.replay:
+            saved = json.loads(opts.replay.read_text())
+            opts.kind, steps, seed = saved['kind'], saved['steps'], saved['seed']
+        else:
+            steps = series(seed, opts.steps)
+        refused = Counter()
+        failure = replay(opts, steps, refused)
+        print(opts.kind, seed, 'refused', dict(refused), failure or 'equal', flush=True)
+        if opts.replay:
+            return bool(failure)
+        if not failure:
+            continue
+        failures += 1
+        opts.artifacts.mkdir(parents=True, exist_ok=True)
+        path = opts.artifacts/f'{opts.kind}-{seed}.json'
+        steps = steps[:failure[0]]
+        for dest in (path.with_suffix('.full.json'), path):
+            if dest == path:
+                steps, failure = minimize(opts, steps, failure)
+            dest.write_text(json.dumps(dict(kind=opts.kind, seed=seed, steps=steps, failure=failure),
+                                       indent=2, ensure_ascii=False)+'\n')
+        print('replay with --replay', path, flush=True)
+    return bool(failures)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

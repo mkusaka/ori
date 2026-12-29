@@ -1,8 +1,8 @@
-# GitHub ANDs branch and path filters, so unfiltered branch pushes need a caller.
+# GitHub ANDs branch and path filters, so unfiltered branch pushes need a caller. The other branches fori-ci/ have workflows of their own.
 name: fori branch
 on:
   push:
-    branches: ['fori-ci/**', '!fori-ci/bench**', '!fori-ci/profile**', '!fori-ci/official**', '!fori-ci/search**', '!fori-ci/watch**']
+    branches: ['fori-ci/check**']
 permissions:
   contents: read
   actions: read

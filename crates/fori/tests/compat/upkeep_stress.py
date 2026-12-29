@@ -45,18 +45,23 @@ def writers(repo, fori, seconds):
         configure(source)
         sources[i] = source
     end = monotonic() + seconds
+    # Preserve every acknowledged result even if the writer later raises.
+    acknowledged = [set() for _ in range(10)]
 
     def writer(i):
         tool = tools[i % 2]
-        successful = set()
+        successful = acknowledged[i]
+        prepared = None
         count = 0
         retry = Counter()
         start.wait()
         while monotonic() < end and not stop.is_set():
             name = f'w{i}-{count}'
+            # Adjacent edits must differ in size even on coarse timestamps.
+            content = name.encode() + (b'\n\n' if count % 2 else b'')
             if i < 4:
                 prefix = ['-C', f'../worker-{i}']
-                repo.write(f'../worker-{i}/a', name.encode())
+                repo.write(f'../worker-{i}/a', content)
                 repo.setup(*prefix, 'add', 'a')
                 cmd = [*prefix, 'commit', '-qm', name]
                 rev = f'worker-{i}'
@@ -65,13 +70,19 @@ def writers(repo, fori, seconds):
                 cmd = ['branch', rev, f'worker-{i-4}']
             else:
                 source = sources[i]
-                source.write('a', name.encode())
-                source.setup('commit', '-qam', name)
+                # Retry a contended fetch against the same source commit.
+                # Recommitting the same bytes would fail with a clean tree.
+                if prepared != name:
+                    source.write('a', content)
+                    source.setup('commit', '-qam', name)
+                    prepared = name
                 rev = f'refs/remotes/source-{i}/main'
                 cmd = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
                        str(source.root), f'refs/heads/main:{rev}']
             status, _, err = repo.call(tool, cmd)
             if status:
+                if not retry:
+                    print('first retry', name, status, err[:500], flush=True)
                 if b'not supported by fori' in err or sum(retry.values()) >= 20 + count:
                     raise AssertionError((tool, cmd, status, err))
                 retry[status] += 1
@@ -82,7 +93,7 @@ def writers(repo, fori, seconds):
                 successful.add(oid)
                 count += 1
             sleep(0.1)
-        return i, count, retry, successful
+        return i, count, retry
 
     failures = []
     commands = [('gc', '--no-detach'), ('repack', '-Ad'), ('prune', '--expire=2.weeks.ago')]
@@ -105,10 +116,10 @@ def writers(repo, fori, seconds):
                 sleep(0.25)
         finally:
             stop.set()
-    for job in jobs:
+    for job, ids in zip(jobs, acknowledged, strict=True):
+        required.update(ids)
         if not job.exception():
-            i, count, retry, ids = job.result()
-            required.update(ids)
+            i, count, retry = job.result()
             print('writer', i, count, 'retries', retry, flush=True)
     print('collector', runs, 'errors', len(failures), failures[:3], flush=True)
     check(repo, required)
@@ -131,6 +142,15 @@ def kill(repo, fori):
     repo.setup('commit', '-qam', 'new')
     repo.setup('hash-object', '-w', '--stdin', data=b'recent loose object')
     repo.setup('pack-objects', '--all', '.git/objects/pack/pack')
+    # A kill in the middle of pruning an expired chain must never leave
+    # a surviving commit or tree pointing at an already deleted object.
+    blob = repo.setup('hash-object', '-w', '--stdin', data=b'expired').strip()
+    tree = repo.setup('mktree', data=b'100644 blob ' + blob + b'\told\n').strip()
+    commit = repo.setup('commit-tree', tree.decode(), '-m', 'old').strip()
+    expired = {blob, tree, commit}
+    for oid in expired:
+        path = repo.root / '.git/objects' / oid[:2].decode() / oid[2:].decode()
+        os.utime(path, (1000000000, 1000000000))
     initial = objects(repo)
     saved = repo.base / 'saved'
     shutil.copytree(repo.root, saved)
@@ -140,11 +160,15 @@ def kill(repo, fori):
              ('prune', '--expire=2.weeks.ago'), ('multi-pack-index', 'write', '--bitmap'),
              ('commit-graph', 'write', '--reachable', '--split', '--changed-paths')]
     for cmd in cases:
+        required = initial - expired if cmd[0] in ('gc', 'prune') else initial
+
         def run(extra):
             shutil.rmtree(repo.root)
             shutil.copytree(saved, repo.root)
             status, _, err = repo.call('strace', [*trace, *extra, str(fori), *cmd])
-            check(repo, initial)
+            check(repo, required)
+            if not extra:
+                assert objects(repo) == required, cmd
             return status, err
         status, err = run([])
         assert status == 0, (cmd, status, err)
