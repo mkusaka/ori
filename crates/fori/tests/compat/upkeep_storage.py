@@ -1820,6 +1820,92 @@ def check_lazy_catalog(repo, tool):
         assert code == 128 and b'ignoring index' in err, (code, err)
 
 
+def check_alternate_entries(repo, tool):
+    root = repo.root / '.git/objects'
+    # A physical newline inside a quoted name must not select a second store.
+    names = ['first\nsecond', 'second"', 'space name', '"broken', 'after']
+    ids = []
+    for name in names:
+        directory = root / name
+        directory.mkdir()
+        data = name.encode()
+        oid = repo.setup('hash-object', '--stdin', data=data).strip().decode()
+        loose = directory / oid[:2] / oid[2:]
+        loose.parent.mkdir()
+        loose.write_bytes(zlib.compress(b'blob %d\0' % len(data) + data))
+        ids.append(oid)
+    listing = root / 'info/alternates'
+    listing.write_bytes(b'# comment\n\n"first\nsecond"\n"space\\040name"\n""\n"broken\nafter')
+    for index, oid in enumerate(ids):
+        args = ['cat-file', 'blob', oid]
+        result = repo.call(tool, args)
+        assert (result[0] == 0) == (index != 1), (index, result)
+        if index != 1:
+            assert result[1] == names[index].encode(), result
+    for entries in (listing.read_bytes(), b'after\0\nsecond"\n', b'"first\\nsecond"\nafter\n'):
+        listing.write_bytes(entries)
+        args = ['count-objects', '-v']
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and not expected[2], expected
+        assert repo.call(tool, args) == expected, entries
+
+
+def check_alternate_depth(repo, tool):
+    root = repo.root / '.git/objects'
+    chain = [root] + [repo.base / f'store-{i}' for i in range(1, 8)]
+    for directory in chain[1:]:
+        (directory / 'info').mkdir(parents=True)
+    for parent, child in zip(chain, chain[1:]):
+        (parent / 'info/alternates').write_bytes(os.fsencode(os.path.relpath(child, parent)) + b'\n')
+    boundary = chain[6] / 'info/alternates'
+    args = ['count-objects', '-v']
+    for entry in (boundary.read_bytes(), b'# only comments\n\n', b'""\n'):
+        boundary.write_bytes(entry)
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and expected[1].count(b'alternate: ') == 6, expected
+        assert (b'nesting too deep' in expected[2]) == entry.startswith(b'..'), expected
+        actual = repo.call(tool, args)
+        assert actual == expected, (actual, expected)
+    # A previously truncated child can still be found through another root link.
+    boundary.write_bytes(b'../store-7\n')
+    (root / 'info/alternates').write_bytes(os.fsencode(chain[1]) + b'\n' + os.fsencode(chain[7]))
+    (chain[7] / 'info/alternates').write_bytes(os.fsencode(root))
+    expected = repo.call(repo.git, args)
+    assert expected[1].count(b'alternate: ') == 7, expected
+    assert repo.call(tool, args) == expected
+
+
+def check_alternate_order(repo, tool):
+    root = repo.root / '.git/objects'
+    env, shared, local = [repo.base / name for name in ('env:store', 'shared', 'local')]
+    for directory in (env, shared, local):
+        (directory / 'info').mkdir(parents=True)
+    (env / 'info/alternates').write_bytes(b'../shared\n')
+    (shared / 'info/alternates').write_bytes(os.fsencode(root))
+    (local / 'info/alternates').write_bytes(b'../shared\n')
+    (root / 'info/alternates').write_bytes(os.fsencode(local) + b'\n' + os.fsencode(shared))
+    repo.env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = '"../env:store":../shared'
+    args = ['count-objects', '-v']
+    expected = repo.call(repo.git, args)
+    assert expected[0] == 0 and not expected[2], expected
+    rows = [line for line in expected[1].splitlines() if line.startswith(b'alternate: ')]
+    assert [line.rstrip(b'"').split(b'/')[-1] for line in rows] == [b'env:store', b'shared', b'local'], rows
+    assert repo.call(tool, args) == expected
+
+
+def check_alternate_diagnostics(repo, tool):
+    root = repo.root / '.git/objects'
+    (root / 'not-directory').touch()
+    (root / 'valid').mkdir()
+    (root / 'info/alternates').write_bytes(b'missing\nnot-directory\nmissing/child\nvalid\n./valid\n')
+    args = ['count-objects', '-v']
+    expected = repo.call(repo.git, args)
+    assert expected[0] == 0 and expected[1].count(b'alternate: ') == 1, expected
+    assert expected[2].count(b'does not exist') == 2 and b'unable to normalize' in expected[2], expected
+    actual = repo.call(tool, args)
+    assert actual == expected, (actual, expected)
+
+
 def check_borrowed_geometry(repo, tool):
     git = repo.setup
     git('init', '-q', '--object-format=' + repo.algo, '../alternate')
@@ -2545,6 +2631,35 @@ def check_pack_window(repo, tool):
     assert pack('pack.compression=0') == pack('pack.compression=9', '--compression=0')
     code, out, _ = repo.call(tool, ['-c', 'pack.windowMemory=bad', 'pack-objects', '--all', '--stdout'])
     assert code == 128 and not out
+
+
+def check_cruft_windows(repo, tool):
+    # Use similar loose pairs in each class so no existing delta can be reused.
+    git = repo.setup
+    groups = {False: set(), True: set()}
+    for i in range(2):
+        live = hashlib.shake_256(b'live').digest(4096) + bytes([i])
+        dead = hashlib.shake_256(b'unreachable').digest(4096) + bytes([i])
+        repo.write(f'file{i}', live)
+        groups[False].add(git('hash-object', '--stdin', data=live).strip())
+        groups[True].add(git('hash-object', '-w', '--stdin', data=dead).strip())
+    git('add', '.')
+    git('commit', '-qm', 'seed')
+    for default, window, override in [(0, 0, 2), (2, 3, 0), (0, 3, None), (2, 0, None)]:
+        trial = repo.base / f'trial-{default}-{window}'
+        shutil.copytree(repo.root, trial)
+        args = ['-C', str(trial), '-c', f'pack.window={default}']
+        if override is not None:
+            args.extend(['-c', f'repack.cruftWindow={override}'])
+        candidate(repo, tool, *args, 'repack', '-d', '--cruft', f'--window={window}')
+        deltas = {}
+        for idx in (trial / '.git/objects/pack').glob('*.idx'):
+            cruft = idx.with_suffix('.mtimes').exists()
+            rows = [line.split() for line in git('verify-pack', '-v', str(idx)).splitlines() if b' blob ' in line]
+            assert {row[0] for row in rows} == groups[cruft], rows
+            deltas[cruft] = any(len(row) == 7 for row in rows)
+        assert deltas == {False: bool(window), True: bool(window if override is None else override)}, (args, deltas)
+        git('-C', str(trial), 'fsck', '--full', '--strict')
 
 
 def check_cruft_tuning(repo, tool):
@@ -3442,6 +3557,7 @@ def main():
                   'bitmap-walk',
                   'repack-walk',
                   'pack-loose',
+                  'cruft-windows',
                   'cruft-tuning',
                   'pack-window',
                   'midx-retune',
@@ -3497,6 +3613,10 @@ def main():
                   'gc-task-lock',
                   'graph-task-lock',
                   'outer-lock',
+                  'alternate-entries',
+                  'alternate-depth',
+                  'alternate-order',
+                  'alternate-diagnostics',
                   'borrowed-geometry',
                   'lazy-catalog',
                   'extra-bitmap',
@@ -3573,6 +3693,14 @@ def main():
                 check_outer_lock(repo, args.fori.resolve())
             elif case == 'lazy-catalog':
                 check_lazy_catalog(repo, args.fori.resolve())
+            elif case == 'alternate-entries':
+                check_alternate_entries(repo, args.fori.resolve())
+            elif case == 'alternate-depth':
+                check_alternate_depth(repo, args.fori.resolve())
+            elif case == 'alternate-order':
+                check_alternate_order(repo, args.fori.resolve())
+            elif case == 'alternate-diagnostics':
+                check_alternate_diagnostics(repo, args.fori.resolve())
             elif case == 'borrowed-geometry':
                 check_borrowed_geometry(repo, args.fori.resolve())
             elif case == 'fsck-type':
@@ -3667,6 +3795,8 @@ def main():
                 check_repack_walk(repo, args.fori.resolve())
             elif case == 'pack-window':
                 check_pack_window(repo, args.fori.resolve())
+            elif case == 'cruft-windows':
+                check_cruft_windows(repo, args.fori.resolve())
             elif case == 'cruft-tuning':
                 check_cruft_tuning(repo, args.fori.resolve())
             elif case == 'stale-pack-bitmap':
