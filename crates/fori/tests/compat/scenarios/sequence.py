@@ -1167,6 +1167,12 @@ def rebase_bases(r):
     yield step('rebase', '--root')
 
 
+def rebase_root_apply(r):
+    args, data = next(rebase_root_onto(r))
+    yield ('rebase', '--apply', *args[1:]), data
+    assert r.setup('rev-parse', 'HEAD~2') == r.setup('rev-parse', 'new-base')
+
+
 def rebase_root_onto(r):
     divergence(r, False)
     r.setup('switch', '--orphan', 'new-base')
@@ -2666,6 +2672,139 @@ def merge_octopus_progress(r):
     assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 4
 
 
+def revert_to_empty(r):
+    for name in ('one', 'two'):
+        r.write(name, b'x\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    yield step('revert', '--no-edit', 'HEAD', 'HEAD~')
+    assert not r.setup('ls-tree', 'HEAD')
+    r.setup('fsck', '--full', '--strict')
+
+
+def am_stale_next(r):
+    r.write('second', b'base\n')
+    r.setup('add', 'second')
+    r.setup('commit', '-qm', 'base')
+    r.write('first', b'resolved\n')
+    r.setup('add', 'first')
+    r.setup('commit', '-qm', 'first')
+    r.write('second', b'incoming\n')
+    r.setup('commit', '-qam', 'second')
+    letters = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '--hard', 'HEAD~2')
+    r.write('second', b'local\n')
+    r.setup('commit', '-qam', 'local')
+    # Stop with the first mail staged but HEAD not yet published.
+    hook = r.write('.git/hooks/pre-applypatch', b'#!/bin/sh\nexit 1\n')
+    hook.chmod(0o755)
+    assert r.call(r.git, ('am', '-3'), letters)[0] == 1
+    hook.unlink()
+    (r.root / 'second').unlink()
+    r.write('second', b'local\n')
+    yield step('am', '--continue')
+    assert r.setup('show', 'HEAD:first') == b'resolved\n'
+    assert r.setup('show', ':3:second') == b'incoming\n'
+
+
+def octopus_pending(mode):
+    def run(r):
+        next(merge_octopus_progress(r))
+        target = 'other'
+        if mode in ('later', 'no-ff'):
+            target = 'later'
+            r.setup('switch', '-qc', target)
+            r.write('extra', b'extra\n')
+            r.setup('add', 'extra')
+            r.setup('commit', '-qm', 'descendant')
+            r.setup('switch', '-q', 'main')
+        before = r.setup('rev-parse', 'HEAD').strip()
+        yield step('merge', '--no-commit', *(['--no-ff'] if mode == 'no-ff' else []), 'topic', target)
+        parents = r.setup('rev-parse', 'topic', target).split()
+        assert (r.root / '.git/MERGE_HEAD').read_bytes().splitlines() == parents
+        yield step('commit', '-m', 'joined') if mode == 'commit' else step('merge', '--continue')
+        assert r.setup('rev-list', '--parents', '-1', 'HEAD').split()[1:] == ([] if mode == 'later' else [before]) + parents
+    return run
+
+
+def octopus_add_add(r):
+    next(merge_octopus_progress(r))
+    for branch, text in [('main', 'ours'), ('other', 'theirs')]:
+        r.setup('switch', '-q', branch)
+        r.write('shared', text.encode() + b'\n')
+        r.setup('add', 'shared')
+        r.setup('commit', '-qm', text)
+    r.setup('switch', '-q', 'main')
+    yield step('merge', '--no-edit', 'topic', 'other')
+    assert r.setup('show', ':2:shared') == b'ours\n' and r.setup('show', ':3:shared') == b'theirs\n'
+    r.write('shared', b'both\n')
+    yield step('add', 'shared')
+    yield step('merge', '--continue')
+    assert r.setup('rev-parse', 'HEAD^2', 'HEAD^3') == r.setup('rev-parse', 'topic', 'other')
+
+
+def octopus_content(mode):
+    def run(r):
+        data = b'one\n2\n3\n4\n5\n6\n7\n8\nend\n'
+        def record(path, body, subject):
+            r.write(path, body)
+            r.setup('add', path)
+            r.setup('commit', '-qm', subject)
+        record('file', data, 'base')
+        r.setup('branch', 'base')
+        record('file', data.replace(b'one', b'first'), 'main')
+        r.setup('switch', '-qc', 'topic', 'base')
+        record('topic', b'topic\n', 'topic')
+        r.setup('switch', '-qc', 'other', 'base')
+        record('file', data.replace(b'end', b'last') if mode == 'auto' else b'other\n', 'other')
+        r.setup('switch', '-q', 'main')
+        if mode == 'resolve':
+            interrupted(r, 'merge', 'topic', 'other')
+            r.write('file', b'resolved\n')
+            yield step('add', 'file')
+            yield step('merge', '--continue')
+            assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 4
+        elif mode == 'early':
+            yield step('merge', '--no-edit', 'other', 'topic')
+            assert not (r.root / '.git/MERGE_HEAD').exists() and not r.setup('status', '--porcelain')
+        else:
+            yield step('merge', '--no-edit', 'topic', 'other')
+            assert r.setup('ls-files', '--resolve-undo') and r.setup('show', 'HEAD:file') == data.replace(b'one', b'first').replace(b'end', b'last')
+    return run
+
+
+def rebase_failed_editor(verb):
+    def run(r):
+        divergence(r, False)
+        r.write('q', b'q\n')
+        r.setup('add', 'q')
+        r.setup('commit', '-qm', 'q')
+        r.env['GIT_SEQUENCE_EDITOR'] = 'sed "2s/^pick/' + verb + '/" "$1" >tmp && mv tmp "$1"; :'
+        r.env['GIT_EDITOR'] = 'false'
+        yield step('rebase', '-i', 'HEAD~2')
+        assert (r.root / '.git/rebase-merge/stopped-sha').read_bytes() == r.setup('rev-parse', 'REBASE_HEAD')
+        yield step('status')
+        r.env['GIT_EDITOR'] = ':'
+        yield step('rebase', '--continue')
+    return run
+
+
+def rebase_merge_status(r):
+    next(reschedule_merge(r))
+    interrupted(r, 'rebase', '-i', 'D', 'D')
+    yield step('status')
+
+
+def rebase_force_base(root):
+    def run(r):
+        divergence(r, False)
+        if root:
+            yield step('rebase', '--root', '--force-rebase', '--stat')
+        else:
+            yield step('rebase', '--keep-base', '--signoff', 'topic')
+    return run
+
+
 def merge_tags(r):
     next(merge_octopus_progress(r))
     r.setup('tag', '-am', 'first message', 'one', 'topic')
@@ -3492,6 +3631,22 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-cousin': rebase_cousin,
          'sequence.rebase-shared-fork': lambda r: rebase_cousin(r, True),
          'sequence.merge-octopus-progress': merge_octopus_progress,
+         'sequence.revert-to-empty': revert_to_empty,
+         'sequence.am-stale-next': am_stale_next,
+         'sequence.octopus-continue': octopus_pending('continue'),
+         'sequence.octopus-commit': octopus_pending('commit'),
+         'sequence.octopus-later': octopus_pending('later'),
+         'sequence.octopus-no-ff': octopus_pending('no-ff'),
+         'sequence.octopus-auto': octopus_content('auto'),
+         'sequence.octopus-add-add': octopus_add_add,
+         'sequence.octopus-resolve': octopus_content('resolve'),
+         'sequence.octopus-early': octopus_content('early'),
+         'sequence.rebase-editor-reword': rebase_failed_editor('reword'),
+         'sequence.rebase-editor-squash': rebase_failed_editor('squash'),
+         'sequence.rebase-merge-status': rebase_merge_status,
+         'sequence.rebase-force-root': rebase_force_base(True),
+         'sequence.rebase-root-apply': rebase_root_apply,
+         'sequence.rebase-force-base': rebase_force_base(False),
          'sequence.merge-reduced-heads': merge_reduced_heads,
          'sequence.merge-tags': merge_tags,
          'sequence.merge-fetch-group': merge_fetch_group,

@@ -1,7 +1,8 @@
 """FORI_GIT=... FORI=... python3 sequence_interrupt.py sha1-files [--case rebase]
 
 One JSON row per injection. GF/FG identify the producer; controls always list
-Git then fori. A timeout, untested phase, shifted write or difference is red.
+Git then fori. Preserve raw deltas; fail unclassified differences, loss,
+false completion, timeouts, untested phases and shifted writes.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ import io_errors
 import overlap
 from run import Repo, difference
 from scenarios.sequence import divergence
-from state import snapshot
+from state import snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
 CASES = (
@@ -68,6 +69,7 @@ def phases(r, name, producer):
     if name in ('cherry-pick', 'am', 'rebase'):
         # A killed writer's lock is foreign, even when the staged file is clean.
         lock = r.root/'.git/index.lock'
+        classifier_controls(r.state())
         with lock.open('xb') as out:
             out.write(b'foreign')
         before = r.state()
@@ -133,19 +135,197 @@ def check_completion(state):
         assert state['repo/'+path][1] == data, path
 
 
+INDEX = 'repo/.git/index'
+AUTO = 'repo/.git/AUTO_MERGE'
+
+
+def logical_index(state):
+    mode, image = state[INDEX]
+    assert image['checksum']
+    result = {}
+    for slot, entry in image.items():
+        if isinstance(slot, int):
+            # A copied worktree has different inodes. Keep every staged field.
+            result[slot] = {k: v for k, v in entry.items() if k != 'stat'}
+        elif isinstance(slot, tuple) and slot[2] == b'TREE':
+            rows, raw = entry
+            # These fixtures contain only root-level files.
+            if rows == ((b'', -1, 0, ''),) and raw == b'\0-1 0\n':
+                continue
+            if len(rows) == 1:
+                name, count, children, oid = rows[0]
+                if (not name and not children and raw == b'\0%d 0\n' % count + bytes.fromhex(oid)
+                        and verified_subtree(image, b'', count, oid, state['objects'])):
+                    continue
+            result[slot] = entry
+        else:
+            result[slot] = entry
+    return mode, result
+
+
+def protected(state):
+    # A refusal must preserve all refs (including operation refs), logs,
+    # recovery files, worktree bytes and staged entries, not just HEAD.
+    files = {k: v for k, v in state.items() if k.startswith('repo/') and k != INDEX}
+    return state['references'], files, logical_index(state)
+
+
+def lifetime(state, before, action):
+    result = state.copy()
+    result[INDEX] = logical_index(state)
+    refs = result['references'] = state['references'].copy()
+    objects = result['objects'] = state['objects'].copy()
+    # A retained AUTO_MERGE must still name the original, readable tree.
+    auto = refs.get(b'AUTO_MERGE')
+    if auto and auto == before['references'].get(b'AUTO_MERGE') and objects.get(auto[1], (None,))[0] == b'tree':
+        del refs[b'AUTO_MERGE']
+        if result.get(AUTO) == before.get(AUTO):
+            result.pop(AUTO, None)
+    # Only redundant, same-tip reset entries can differ in lifetime. Never
+    # discard a prior log entry or a transition between distinct commits.
+    if action in ('skip', 'abort'):
+        for path in ('repo/.git/logs/HEAD', 'repo/.git/logs/refs/heads/main', 'repo/.git/logs/refs/heads/topic'):
+            if path not in before or path not in state:
+                continue
+            old, new = before[path][1], state[path][1]
+            extra = new.removeprefix(old)
+            tip = before['references'].get(os.fsencode(path.split('/logs/')[1]))
+            if tip and new.startswith(old) and extra.startswith(tip[1]+b' ') and re.fullmatch(
+                    rb'([0-9a-f]{40}|[0-9a-f]{64}) \1 [^\n]+\t(?:reset: moving to \1|am --abort)\n', extra):
+                result[path] = state[path][0], old
+    return result
+
+
+def classify(before, left, right, action, g, f, err):
+    locks = {k: v for k, v in before.items() if k.startswith('repo/.git/') and k.endswith('.lock')}
+    if any(right.get(k) != v for k, v in locks.items()):
+        return None
+    if 'error' in right['objects'] or 'error' in right['references']:
+        return None
+    if f and protected(before) == protected(right) and before['objects'].items() <= right['objects'].items():
+        if b'Before retrying' in err and any(os.fsencode(k[5:]) in err for k in locks):
+            return 'foreign-lock'
+        if action == 'continue' and any(reason in err for reason in (
+                b'cannot verify the pending pick', b'index matches the', b'unfinished pick', b'incomplete rebase todo')):
+            if not g:
+                try:
+                    check_completion(left)
+                except (AssertionError, KeyError, StopIteration):
+                    pass
+                else:
+                    return None
+            return 'unverified-progress'
+        if b'branch changed during rebase' in err and before['references'][b'HEAD'][0]:
+            return 'attached-branch'
+        if b'am after moving HEAD' in err:
+            saved = before.get('repo/.git/rebase-apply/abort-safety')
+            if saved and saved[1].strip() != before['references'][b'HEAD'][1]:
+                return 'moved-branch'
+        if g and b'invalid rebase head-name' in err and 'repo/.git/rebase-apply/head-name' not in before:
+            return 'missing-head-name'
+        if b'Needed a single revision' in err and 'repo/.git/rebase-apply/applying' in before:
+            last = before.get('repo/.git/rebase-apply/last', (None, b''))[1].strip()
+            if not last and action in ('abort', 'quit', 'skip'):
+                return 'incomplete-mail-count'
+        if g and b'malformed object name' in err:
+            if before.get('repo/.git/sequencer/abort-safety', (None, None))[1] == b'':
+                return 'incomplete-abort-safety'
+    if g != f or b'not supported by fori' in err:
+        return None
+    if (b'AUTO_MERGE' in left['references'] and b'AUTO_MERGE' not in right['references']
+            and any(v['stage'] for k, v in right[INDEX][1].items() if isinstance(k, int))):
+        return None
+    a, b = (lifetime(state, before, action) for state in (left, right))
+    reasons = []
+    if left[INDEX] != right[INDEX]:
+        reasons.append('stat/TREE')
+    if left['references'] != right['references']:
+        reasons.append('AUTO_MERGE')
+    if any(left.get(k) != right.get(k) for k in left.keys() | right.keys() if k.startswith('repo/.git/logs/')):
+        reasons.append('same-tip-log')
+    # A tree unique to one reader is scratch only if neither a commit, a
+    # reference, the journal nor a containing tree can reach it.
+    for state, other, original in ((a, b, left), (b, a, right)):
+        objects = state['objects']
+        for oid in objects.keys() - other['objects'].keys():
+            if (objects[oid][0] != b'tree' or oid in before['objects']
+                    or any(oid in ref for ref in original['references'].values())
+                    or any(oid in data or bytes.fromhex(oid.decode()) in data for kind, data in objects.values()
+                           if kind in (b'tree', b'commit', b'tag'))
+                    or any(oid in repr(value).encode() for key, value in state.items() if key.startswith('repo/.git/'))):
+                return None
+            del objects[oid]
+            reasons.append('unreachable-tree')
+    if a == b and reasons:
+        return '+'.join(reasons)
+    return None
+
+
+def classifier_controls(state):
+    # Use the real staged resolution. Only a cache refresh may disappear.
+    mode, image = state[INDEX]
+    slot = next(i for i, e in image.items() if isinstance(i, int) and e['path'] == b'file')
+    def edited(**fields):
+        return {**state, INDEX: (mode, {**image, slot: dict(image[slot], **fields)})}
+    stale = edited(stat=('stale', *image[slot]['stat'][1:]))
+    fresh = edited(stat=('match', *image[slot]['stat'][1:]))
+    assert classify(state, stale, fresh, 'continue', 1, 1, b'') == 'stat/TREE'
+    lock = 'repo/.git/index.lock'
+    held = {**state, lock: (0o100644, b'foreign')}
+    err = b"hint: Before retrying 'git am --abort', check .git/index.lock"
+    assert classify(held, state, held, 'abort', 0, 128, err) == 'foreign-lock'
+    damaged = [edited(oid='0'*len(image[slot]['oid'])), edited(stage=2),
+               {**state, 'repo/file': (0o100644, b'lost')},
+               {**state, 'references': {k: v for k, v in state['references'].items() if k != b'HEAD'}},
+               {**state, 'objects': {k: v for k, v in state['objects'].items() if k != state['references'][b'HEAD'][1]}}]
+    for bad in damaged:
+        assert not classify(state, stale, bad, 'continue', 1, 1, b'')
+        assert not classify(held, state, {**bad, lock: held[lock]}, 'abort', 0, 128, err)
+    assert not classify(held, state, state, 'abort', 0, 128, err)
+    journal = next(k for k in held if k.endswith(('/todo', '/git-rebase-todo', '/next')))
+    assert not classify(held, state, {k: v for k, v in held.items() if k != journal}, 'abort', 0, 128, err)
+    # An extra, unreferenced tree is harmless; a missing pre-existing one is not.
+    oid = b'a' * len(state['references'][b'HEAD'][1])
+    scratch = {**state, 'objects': {**state['objects'], oid: (b'tree', b'')}}
+    assert classify(state, scratch, state, 'quit', 0, 0, b'') == 'unreachable-tree'
+    assert not classify(scratch, scratch, state, 'quit', 0, 0, b'')
+    retained = {**scratch, 'references': {**state['references'], b'AUTO_MERGE': (b'', oid, b'')},
+                AUTO: (0o100644, oid+b'\n')}
+    retired = {k: v for k, v in scratch.items() if k != AUTO}
+    retired['references'] = {k: v for k, v in state['references'].items() if k != b'AUTO_MERGE'}
+    assert classify(retained, retired, retained, 'abort', 0, 0, b'') == 'AUTO_MERGE'
+    assert not classify(retained, retained, {**retired, 'objects': state['objects']}, 'abort', 0, 0, b'')
+    log = 'repo/.git/logs/HEAD'
+    prior = {**state, log: (0o100644, b'prior\n')}
+    head = state['references'][b'HEAD'][1]
+    extra = head+b' '+head+b' author\tam --abort\n'
+    assert classify(prior, prior, {**prior, log: (0o100644, b'prior\n'+extra)}, 'abort', 0, 0, b'') == 'same-tip-log'
+    assert not classify(prior, prior, {**prior, log: (0o100644, extra)}, 'abort', 0, 0, b'')
+    invalid = {**image, ('extension', 0, b'TREE'): (((b'', 1, 0, oid.decode()),), b'\0001 0\n'+bytes.fromhex(oid.decode()))}
+    assert not classify(state, state, {**state, INDEX: (mode, invalid)}, 'continue', 1, 1, b'')
+
+
 def compare(trace, r, producer, args, data, actions, key, site):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         root, status, _ = run(base, trace, r, producer, args, data, site)
-        row = dict(case=key, site=site, producer=status, controls={})
+        before = snapshot(r.git, base, r.env, r.algo)
+        row = dict(case=key, site=site, producer=status, controls={}, classified={})
         failed = False
         for action in actions:
             (g, left, ge), (f, right, fe) = [recover(base/(action+str(i)), root, r, args[0], action, tool)
                                             for i, tool in enumerate(TOOLS)]
+            for path, contents in before.items():
+                if path.startswith('repo/.git/') and path.endswith('.lock'):
+                    assert right.get(path) == contents, (action, path)
             delta = difference(left, right)
             result = [g, f]
             if delta or g != f or b'not supported by fori' in fe:
-                failed = True
+                reason = classify(before, left, right, action, g, f, fe)
+                if reason:
+                    row['classified'][action] = reason
+                else:
+                    failed = True
                 result.extend([delta, ge.decode(errors='replace')[:140], fe.decode(errors='replace')[:140]])
             row['controls'][action] = result
             if action == 'continue' and not f and key[0] in ('cherry-pick', 'rebase', 'am'):

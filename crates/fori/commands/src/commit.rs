@@ -59,7 +59,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let path = ctx.repo.layout.git_dir.join(state);
         if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
             if state == "MERGE_HEAD" && (args.is_empty() || !opts.edit) {
-                merge = Some(crate::bounded::Budget::new(4096).file(&path)?);
+                merge = Some(crate::bounded::Budget::new(64 * 65).file(&path)?);
                 continue;
             }
             if state == "MERGE_AUTOSTASH" && merge.is_some() && args.is_empty() {
@@ -455,14 +455,10 @@ fn record<H: HashKind>(
         }
     } else {
         author = ctx.repo.config.author()?;
-        parents.extend(head.id);
-        if let Some(raw) = merge {
-            let tip =
-                Id::<H>::from_hex(raw.trim_ascii_end()).ok_or_else(|| Error::unsupported("multiple merge heads"))?;
-            if objects.header(&tip)?.0 != ObjectKind::Commit {
-                return Err(Error::unsupported("merge commit with tag metadata"));
-            }
-            parents.push(tip);
+        if let (Some(raw), Some(tip)) = (merge, head.id) {
+            parents = crate::sequence::merge_parents(ctx, &objects, tip, raw)?;
+        } else {
+            parents.extend(head.id);
         }
     }
     let mut reused = opts.squash_message(ctx)?;
@@ -793,7 +789,7 @@ fn record<H: HashKind>(
         message: &log,
     };
     if let Some(raw) = merge
-        && crate::bounded::Budget::new(4096).file(&ctx.repo.layout.git_dir.join("MERGE_HEAD"))? != raw
+        && crate::bounded::Budget::new(64 * 65).file(&ctx.repo.layout.git_dir.join("MERGE_HEAD"))? != raw
     {
         return Err(Error::invalid("MERGE_HEAD changed during commit"));
     }
@@ -813,6 +809,7 @@ fn record<H: HashKind>(
     if !opts.quiet {
         let hex = id.hex();
         let short = revision::abbreviated(&objects, id, &hex, minimum)?;
+        let title = title.trim_ascii_end();
         let full;
         let title = if identity.is_empty() {
             title
@@ -820,6 +817,12 @@ fn record<H: HashKind>(
             full = [title, identity.as_slice()].concat();
             &full
         };
+        if parents.len() > 1 {
+            let name = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD");
+            return ctx
+                .line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())
+                .map(|()| ExitStatus::Success);
+        }
         summary::print_configured(
             ctx.out,
             (&objects, &mut blobs),

@@ -94,6 +94,9 @@ impl Progress {
         };
         Ok(Self { op, bisect: exists("BISECT_LOG")?, replayed })
     }
+    pub(super) fn merging(&self) -> bool {
+        self.op == Operation::Merge
+    }
     pub(super) fn suppress_unstage(&self) -> bool {
         matches!(self.op, Operation::Merge | Operation::Cherry)
     }
@@ -213,6 +216,10 @@ impl<H: HashKind> State<'_, '_, H> {
         if interactive {
             self.todo(&dir, out)?;
         }
+        if self.opts.progress.op == Operation::Merge {
+            out.push(b'\n');
+            return Ok(());
+        }
         let (action, hints) = if self.conflicts {
             (
                 "",
@@ -297,7 +304,9 @@ pub(super) fn heading<H: HashKind>(
         dirty: records.iter().any(|r| r.y != b'.'),
     };
     let progress = &opts.progress;
-    if matches!(progress.op, Operation::Apply | Operation::Rebase) {
+    if matches!(progress.op, Operation::Apply | Operation::Rebase)
+        || progress.op == Operation::Merge && git.join("rebase-merge/interactive").is_file()
+    {
         state.rebase(out)?;
     } else if progress.bisect
         && head.name == b"HEAD"

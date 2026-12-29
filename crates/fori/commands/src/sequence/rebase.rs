@@ -312,10 +312,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     if apply && reschedule == Some(true) {
         return Err(Error::invalid("--reschedule-failed-exec requires the merge backend"));
     }
-    if root && stat {
-        return Err(Error::unsupported("root rebase diffstat"));
-    }
-    if apply && (root || reapply == Some(true)) {
+    if apply && reapply == Some(true) {
         return Err(Error::unsupported("apply backend rebase"));
     }
     if root {
@@ -345,9 +342,6 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     }
     if keep_base && (onto.is_some() || root) {
         return Err(Error::invalid("incompatible rebase base options"));
-    }
-    if root && onto.is_none() && force {
-        return Err(Error::unsupported("root rebase options"));
     }
     if upstream == Some(b"") {
         return Err(Error::invalid("invalid upstream ''"));
@@ -1014,10 +1008,8 @@ fn start<H: HashKind>(
         let bases = graph.merge_bases(before, &exclude)?;
         let [base] = bases.as_slice() else { return Err(Error::invalid("need exactly one merge base with branch")) };
         onto = *base;
-        if request.apply {
-            keep_name = [request.upstream, b"...", short].concat();
-            request.onto = &keep_name;
-        }
+        keep_name = [request.upstream, b"...", short].concat();
+        request.onto = &keep_name;
     }
     let mut restriction = None;
     if request.fork_point {
@@ -1234,7 +1226,11 @@ fn start<H: HashKind>(
     request.detach_first = detach_first;
     merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
     let mut statistics = Vec::new();
-    if request.stat {
+    if request.stat && synthetic.is_some() {
+        if request.verbose.is_some() {
+            statistics.extend_from_slice(format!("Changes to {onto}:\n").as_bytes());
+        }
+    } else if request.stat {
         let bases = graph.merge_bases(before, &[onto])?;
         let base = if let [id] = bases.as_slice() { Some(*id) } else { None };
         if request.verbose.is_some() {
@@ -1249,7 +1245,7 @@ fn start<H: HashKind>(
             .with_merge_summary()
             .render(&objects, machine.minimum, old, tree, &mut statistics)?;
     }
-    if request.apply && request.force && up_to_date && !request.quiet {
+    if (request.apply || request.keep_base) && request.force && up_to_date && !request.quiet {
         if branch == b"detached HEAD" {
             ctx.line(b"HEAD is up to date, rebase forced.")?;
         } else {
@@ -1811,7 +1807,7 @@ impl<H: HashKind> Chain<H> {
             let state::Publication::Running(line) = journal.advance(ctx, number)? else {
                 return Ok(ExitStatus::Failure);
             };
-            if !request.quiet && line != b"noop" {
+            if !request.quiet && (line != b"noop" || count > 1) {
                 let end = if request.verbose.is_some() { '\n' } else { '\r' };
                 eprint!("Rebasing ({number}/{count}){end}");
             }
@@ -2041,7 +2037,10 @@ impl<H: HashKind> Chain<H> {
                 )?;
                 if let Some(new) = edited {
                     notes.amended(ctx, refs, objects, format!("{head} {new}\n").as_bytes());
-                } else if reword {
+                } else if reword && !matches!(pick.commit, Outcome::FastForward) {
+                    if !rewritten.is_empty() {
+                        state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
+                    }
                     let mut raw = Vec::new();
                     objects.read(&pick.source, &mut raw)?;
                     let source = Commit::<H>::parse(&raw)?;
@@ -2078,7 +2077,10 @@ impl<H: HashKind> Chain<H> {
                 update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(pick.source), &log)?;
                 head = pick.source;
                 if reword {
-                    let Some(id) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
+                    let Some(id) = amend(ctx, head, None)? else {
+                        stop(ctx, head, &rewritten)?;
+                        return Ok(ExitStatus::Failure);
+                    };
                     head = id;
                     Self::relink(picks.as_mut_slice(), head)?;
                 }
@@ -2171,7 +2173,22 @@ impl<H: HashKind> Chain<H> {
             }
             if pick.mode.edits_fold() && !matches!(pick.commit, Outcome::Drop) {
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
-                let Some(id) = amend(ctx, head, Some(&pick.plan.text))? else { return Ok(ExitStatus::Failure) };
+                let Some(id) = amend(ctx, head, Some(&pick.plan.text))? else {
+                    let mut raw = Vec::new();
+                    objects.read(&pick.source, &mut raw)?;
+                    let tree = Commit::<H>::parse(&raw)?.tree;
+                    let pause = Pause::prepare(ctx, objects, &raw, pick.plan.base, tree, machine.minimum)?;
+                    let mode = if line.starts_with(b"squash ") || line.starts_with(b"s ") {
+                        fold::Mode::Squash
+                    } else {
+                        fold::Mode::EditFixup
+                    };
+                    let text = fold::stop(ctx, objects, head, pick.source, mode, &folding, !next_folds)?;
+                    state::state(ctx, "MERGE_MSG", &text)?;
+                    state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
+                    pause.save(ctx, pick.source, &text)?;
+                    return Ok(ExitStatus::Failure);
+                };
                 head = id;
                 Self::relink(picks.as_mut_slice(), head)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;

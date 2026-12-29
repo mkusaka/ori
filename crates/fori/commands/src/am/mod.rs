@@ -524,6 +524,10 @@ fn execute<'a, H: HashKind>(
     if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
         return Err(Error::invalid("HEAD changed while preparing am"));
     }
+    if current.is_some() && opts.action != Action::Skip {
+        // The next mail may touch an unchanged path with stale stat data.
+        refresh(ctx, &objects)?;
+    }
     if record_resolution {
         crate::rerere::record::<H>(ctx)?;
     }
@@ -554,6 +558,13 @@ fn execute<'a, H: HashKind>(
         _ => e,
     })
 }
+fn refresh<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
+    if let Some(path) = sequence::refresh_replay(ctx, objects)? {
+        return Err(Reason::Locked(path).into());
+    }
+    Ok(())
+}
+
 // A skip only restores paths. Unlike reset, neither operation replaces
 // ORIG_HEAD or removes another sequencer's state.
 fn restore<H: HashKind>(
@@ -566,10 +577,7 @@ fn restore<H: HashKind>(
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
-    // A staged resolution may still match the worktree after its stat data expired.
-    if let Some(path) = sequence::refresh_replay(ctx, objects)? {
-        return Err(Reason::Locked(path).into());
-    }
+    refresh(ctx, objects)?;
     if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }

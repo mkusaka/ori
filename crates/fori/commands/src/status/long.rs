@@ -233,7 +233,8 @@ pub(super) fn display<H: HashKind>(
 ) -> Result<()> {
     let mut buf = Vec::new();
     let mut scratch = Vec::new();
-    let staged = records.iter().any(|r| r.x != b'.' && r.stages.is_none());
+    let staged = records.iter().any(|r| r.x != b'.' && r.stages.is_none())
+        || opts.progress.merging() && records.iter().all(|r| r.stages.is_none());
     let dirty = records.iter().any(|r| r.y != b'.' || r.stages.is_some());
     let get = |range| names.get(range).ok_or_else(|| Error::corrupt("status path"));
     for section in *b"XUY" {

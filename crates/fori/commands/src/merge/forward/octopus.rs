@@ -1,5 +1,5 @@
 //! Reduce the requested parents before building the message. Keep intermediate
-//! trees private until every leg of the simple, clean octopus has succeeded.
+//! trees private until every leg has been checked.
 use super::Options;
 use crate::{Context, merge, ranges, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
@@ -85,9 +85,6 @@ pub(super) fn group<'a, H: HashKind>(
         }
         if !redundant {
             if history.is_ancestor(before, *id)? && opts.ff != super::FastForward::Never {
-                if !heads.is_empty() && keep_head {
-                    return Err(Error::unsupported("octopus with later redundant HEAD"));
-                }
                 keep_head = false;
             }
             if heads.is_empty() && !keep_head {
@@ -232,22 +229,34 @@ fn describe(labels: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(title)
 }
 
+#[derive(Default)]
+pub(super) struct Automatic<H: HashKind> {
+    pub paths: std::collections::BTreeMap<Vec<u8>, fori_diff::merge::Stages<H>>,
+    pub failed: bool,
+    pub prior: fori_diff::merge::Plan<H>,
+}
+
 pub(super) fn fold<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     index: &fori_index::Image<H>,
-    before: Id<H>,
-    old: Id<H>,
+    (before, old): (Id<H>, Id<H>),
     heads: &[Id<H>],
     opts: &Options<'_>,
-) -> Result<Merged<H>> {
+    progress: &mut Vec<u8>,
+) -> Result<(Merged<H>, Automatic<H>)> {
+    use fori_diff::merge::Kind;
+    let mut automatic = Automatic::default();
+    let lines = std::mem::take(progress);
     let mut history = ranges::history(ctx, objects)?;
     let mut parents = vec![before];
     let mut merge = merge::replay_trees(&ctx.repo, objects, index, old)?;
     let mut result = Merged { root: old, plan: Default::default() };
     let mut scratch = Vec::new();
     let strategy = fori_diff::merge::Options { renames: None, ..opts.strategy };
+    let mut lines = lines.split_inclusive(|b| *b == b'\n');
     for &head in heads {
+        progress.extend_from_slice(lines.next().ok_or_else(|| Error::invalid("missing octopus description"))?);
         let bases = history.merge_bases(head, &parents)?;
         let [base] = bases.as_slice() else {
             return Err(Error::unsupported("octopus needs one merge base per leg"));
@@ -255,13 +264,86 @@ pub(super) fn fold<H: HashKind>(
         let base = revision::tree(objects, *base, &mut scratch)?;
         let tree = revision::tree(objects, head, &mut scratch)?;
         let next = merge([base, result.root, tree], &strategy, &result.plan)?;
-        if !next.plan.clean() || !next.plan.gitlink_forwards.is_empty() {
-            return Err(Error::unsupported("conflicted or recursive octopus"));
+        if !next.plan.gitlink_forwards.is_empty() {
+            return Err(Error::unsupported("octopus submodule update"));
+        }
+        if !next.plan.messages.is_empty() || !next.plan.clean() {
+            progress.extend_from_slice(b"Simple merge did not work, trying automatic merge.\n");
+            for message in &next.plan.messages {
+                let [path] = message.paths.as_slice() else {
+                    return Err(Error::unsupported("multi-path octopus conflict"));
+                };
+                if !matches!(message.kind, Kind::AutoMerging | Kind::Contents) {
+                    return Err(Error::unsupported("non-content octopus conflict"));
+                }
+                automatic.paths.entry(path.clone()).or_default();
+            }
+            if !next.plan.conflicts.keys().all(|path| automatic.paths.contains_key(path)) {
+                return Err(Error::unsupported("unclassified octopus conflict"));
+            }
+            let materialized = crate::stage::Store(objects).materialize(ctx)?;
+            let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&result.plan) };
+            for (slot, id) in [base, result.root, tree].into_iter().enumerate() {
+                crate::read_tree::unpack(&source, Some(id), |path, item| {
+                    if let Some(stages) = automatic.paths.get_mut(path) {
+                        stages[slot] = Some(item);
+                    }
+                    Ok(())
+                })?;
+            }
+            let mut cleaner =
+                fori_work::Cleaner::with_blobs(&ctx.repo, index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+            if index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)? {
+                return Err(Error::unsupported("sparse automatic octopus"));
+            }
+            for (path, stages) in &automatic.paths {
+                let [a, Some(b), Some(c)] = stages else {
+                    return Err(Error::unsupported("missing octopus stage"));
+                };
+                if a.is_some_and(|a| a.mode != b.mode)
+                    || b.mode != c.mode
+                    || !matches!(b.mode, 0o100644 | 0o100755)
+                    || cleaner.would_convert(path)?
+                {
+                    return Err(Error::unsupported("octopus mode or conversion"));
+                }
+                for item in stages.iter().flatten() {
+                    let data = if let Some(blob) = result.plan.blobs.get(&item.id) {
+                        blob
+                    } else {
+                        objects.read(&item.id, &mut scratch)?;
+                        &scratch
+                    };
+                    if data.iter().take(8000).any(|&b| b == 0) {
+                        return Err(Error::unsupported("binary one-file merge"));
+                    }
+                }
+            }
+            if heads.last() == Some(&head) {
+                if !next.plan.clean() {
+                    automatic.prior = std::mem::take(&mut result.plan);
+                    result.plan.trees.clone_from(&automatic.prior.trees);
+                }
+                result.plan.conflicts = next.plan.conflicts;
+            } else {
+                for path in automatic.paths.keys() {
+                    progress.extend_from_slice(&[b"Auto-merging ".as_slice(), path, b"\n"].concat());
+                }
+                automatic.paths.clear();
+                if !next.plan.clean() {
+                    automatic.failed = true;
+                    progress.extend_from_slice(b"Automated merge did not work.\nShould not be doing an octopus.\n");
+                    break;
+                }
+            }
         }
         result.root = next.root;
         result.plan.trees.extend(next.plan.trees);
         result.plan.blobs.extend(next.plan.blobs);
         parents.push(head);
     }
-    Ok(result)
+    if !automatic.paths.is_empty() {
+        merge::checkout::check_attributes(ctx, objects, old, &result)?;
+    }
+    Ok((result, automatic))
 }
