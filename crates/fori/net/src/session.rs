@@ -51,12 +51,13 @@ struct Capabilities {
     head: Option<Vec<u8>>,
     client_sid: Option<&'static str>,
     server_option: bool,
+    accepted_promisors: Box<[u8]>,
     options: Vec<u8>,
 }
 
 impl Capabilities {
     fn request(&self, upload: &mut Channel, mut request: Vec<u8>) -> io::Result<()> {
-        if self.client_sid.is_some() || !self.options.is_empty() {
+        if self.client_sid.is_some() || !self.options.is_empty() || !self.accepted_promisors.is_empty() {
             let (first, remaining) = crate::packet::parse(&request)?;
             if matches!(first, Packet::Data(line) if line.starts_with(b"command=")) {
                 let offset = request.len().saturating_sub(remaining.len());
@@ -65,6 +66,10 @@ impl Capabilities {
                     Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut capability)?;
                 }
                 if matches!(first, Packet::Data(b"command=ls-refs\n" | b"command=fetch\n")) {
+                    if !self.accepted_promisors.is_empty() {
+                        Packet::Data(&[b"promisor-remote=".as_slice(), &self.accepted_promisors].concat())
+                            .encode(&mut capability)?;
+                    }
                     capability.extend_from_slice(&self.options);
                 }
                 request.splice(offset..offset, capability);
@@ -267,10 +272,7 @@ impl Negotiated {
                 reply.push(name);
             }
         }
-        if !reply.is_empty() {
-            Packet::Data(&[b"promisor-remote=".as_slice(), &reply.join(&b';')].concat())
-                .encode(&mut self.caps.options)?;
-        }
+        self.caps.accepted_promisors = reply.join(&b';').into_boxed_slice();
         Ok(())
     }
 
@@ -404,6 +406,10 @@ impl<H: HashKind> Session<H> {
 
     pub fn http_legacy(&self) -> bool {
         self.legacy && matches!(self.upload, Channel::Stateless(..))
+    }
+
+    pub fn accepted_promisors(&self) -> &[u8] {
+        &self.caps.accepted_promisors
     }
 
     pub fn allows_unadvertised(&self) -> bool {

@@ -45,6 +45,38 @@ impl<'a, H: HashKind, C> Promises<'a, H, C> {
         Ok(self.indexes.insert(indexes))
     }
 
+    /// A server's delta header alone is not authority to fetch an arbitrary object.
+    pub(super) fn delta_bases(&mut self, ids: &mut dyn Iterator<Item = Id<H>>) -> Result<Vec<Id<H>>> {
+        let mut pending = HashSet::new();
+        for id in ids {
+            pending.insert(id);
+            if pending.len() > 50_000 {
+                return Err(Error::unsupported("multiple lazy fetch batches"));
+            }
+        }
+        let mut bases = Vec::new();
+        let mut reader = self.store.reader();
+        let mut bytes = Vec::new();
+        for index in self.indexes()? {
+            for row in 0..index.count() {
+                if pending.is_empty() {
+                    return Ok(bases);
+                }
+                let member = index.id(row)?;
+                if reader.header(&member)?.0 == ObjectKind::Blob {
+                    continue;
+                }
+                let kind = reader.read(&member, &mut bytes)?;
+                crate::fsck::links::<H>(kind, &bytes, false, |child, _| {
+                    if pending.remove(&child) {
+                        bases.push(child);
+                    }
+                })?;
+            }
+        }
+        Ok(bases)
+    }
+
     pub(super) fn promised(&mut self, id: &Id<H>, kind: ObjectKind) -> Result<bool> {
         // A stored promisor commit or tree promises its outgoing links. A local ref
         // alone proves nothing; a missing blob needs an explicit edge from a promisor.

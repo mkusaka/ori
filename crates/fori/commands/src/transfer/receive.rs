@@ -10,9 +10,9 @@ use fori_net::protocol::{BlobFilter, Depth};
 use fori_odb::{Connectivity, FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
 use fori_refs::RefStore;
 
-pub(crate) struct Options<'a> {
+pub(crate) struct Options<'a, 'out> {
     dir: &'a std::path::Path,
-    cwd: &'a std::path::Path,
+    ctx: &'a Context<'out>,
     config: &'a fori_repo::Config,
     uri_guards: std::cell::RefCell<Vec<fori_odb::KeepGuard>>,
     receive: ReceiveOptions,
@@ -50,7 +50,7 @@ impl Keep {
     }
 }
 
-impl Options<'_> {
+impl Options<'_, '_> {
     // Only an explicit -k/--keep may create a marker on a reused pack.
     // Clones and the unpack threshold protect newly installed packs only.
     pub(crate) fn explicit_keep(&mut self, requested: bool) {
@@ -118,7 +118,7 @@ pub(crate) fn register(ctx: &Context<'_>, name: &[u8], filter: BlobFilter) -> Re
     set_local(ctx, &[b"remote.", name, b".partialclonefilter"].concat(), Some(filter.to_string().as_bytes()))
 }
 
-pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Result<Options<'a>> {
+pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool) -> Result<Options<'a, 'out>> {
     let storage = ctx.storage()?;
     let config = &ctx.repo.config;
     let mut options = ReceiveOptions {
@@ -156,7 +156,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     let keep = if keep { Keep::Always } else { Keep::Threshold(unpack_limit) };
     Ok(Options {
         dir: &ctx.repo.layout.common_dir,
-        cwd: &ctx.cwd,
+        ctx,
         config,
         uri_guards: Default::default(),
         receive: options,
@@ -173,7 +173,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
 /// Recheck the staged pack against the real destination, not the staging
 /// store's alternates. Honor the destination's original unpack policy.
 pub(crate) fn install_staged<H: HashKind>(
-    opts: &Options<'_>,
+    opts: &Options<'_, '_>,
     store: &ObjectStore<H>,
     pack: &ReceivedPack<H>,
     path: &std::path::Path,
@@ -196,7 +196,7 @@ pub(crate) fn install_staged<H: HashKind>(
 }
 
 pub(crate) fn fetch<H: HashKind>(
-    options: &Options<'_>,
+    options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
@@ -207,7 +207,7 @@ pub(crate) fn fetch<H: HashKind>(
 }
 
 pub(crate) fn fetch_seeded<H: HashKind>(
-    options: &Options<'_>,
+    options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
@@ -248,7 +248,7 @@ pub(crate) enum Receipt<H: HashKind> {
 }
 
 pub(crate) fn try_fetch<H: HashKind>(
-    options: &Options<'_>,
+    options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
@@ -270,7 +270,7 @@ pub(crate) fn try_fetch<H: HashKind>(
 }
 
 fn receive<H: HashKind>(
-    options: &Options<'_>,
+    options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
@@ -590,7 +590,7 @@ fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {
     error
 }
 
-impl Options<'_> {
+impl Options<'_, '_> {
     fn download_pack<'a, H: HashKind>(
         &self,
         store: &'a ObjectStore<H>,
@@ -602,10 +602,10 @@ impl Options<'_> {
             return Err(Error::invalid("invalid packfile URL"));
         }
         super::check_url(self.config, url)?;
-        let mut settings = super::http::authenticated(self.config, self.cwd, url)?;
+        let mut settings = super::http::authenticated(self.config, &self.ctx.cwd, url)?;
         settings.follow = 0;
         let mut download = crate::effects::download::Download::bundle()?;
-        download.receive(settings, self.cwd, url).map_err(transport_error)?;
+        download.receive(settings, &self.ctx.cwd, url).map_err(transport_error)?;
         let mut file = download.file();
         let mut trailer = H::Bytes::default();
         file.seek(SeekFrom::End(-(trailer.as_ref().len() as i64)))
@@ -666,7 +666,7 @@ enum Check<'a, 'b, H: HashKind> {
 }
 
 fn install<'a, H: HashKind>(
-    options: &Options<'_>,
+    options: &Options<'_, '_>,
     store: &'a ObjectStore<H>,
     boundary: &'a Boundary<H>,
     mut stream: fori_net::session::Pack,
@@ -714,7 +714,13 @@ fn install<'a, H: HashKind>(
         &mut untracked
     };
     let verified = if options.existing_promises {
-        incoming.verify_tips(&mut promises::Promises::new(store, links), wants)
+        incoming.verify_with_bases(&mut promises::Promises::new(store, links), Some(wants), |ids| {
+            let bases = promises::Promises::new(store, ()).delta_bases(ids)?;
+            if super::promisor::ensure(options.ctx, store, bases)? {
+                return options.ctx.objects().map(Some);
+            }
+            Ok(None)
+        })
     } else if tree_promises {
         incoming.verify_tips(&mut TreePromises(links), wants)
     } else {

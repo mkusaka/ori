@@ -733,7 +733,14 @@ where
                 let req = builder.uri(url).version(Version::HTTP_2).body(body).map_err(io::Error::other)?;
                 tx.ready().await.map_err(io::Error::other)?;
                 if self.strict {
-                    trace_header(true, format!("{} {} HTTP/2", req.method(), url.path()), req.headers());
+                    // Only the protocol's discovery query is safe to include in a trace.
+                    let target = match url.query() {
+                        Some("service=git-upload-pack" | "service=git-receive-pack") => {
+                            url.path_and_query().map_or(url.path(), |p| p.as_str())
+                        }
+                        _ => url.path(),
+                    };
+                    trace_header(true, format!("{} {target} HTTP/2", req.method()), req.headers());
                     for part in bytes.chunks(16384) {
                         fori_core::trace::curl(true, false, part);
                     }

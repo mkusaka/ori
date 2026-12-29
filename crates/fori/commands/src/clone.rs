@@ -817,6 +817,10 @@ fn download<'a, H: HashKind>(
         Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
         None => Vec::new(),
     };
+    let accepted = match &session {
+        Some(transfer::source::Download::Wire(wire)) => wire.accepted_promisors().to_vec(),
+        _ => Vec::new(),
+    };
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
     if let Some(filter) = opts.filter {
@@ -926,6 +930,11 @@ fn download<'a, H: HashKind>(
         let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
         options.missing_blobs();
         let mut fill = |ids| -> Result<()> {
+            // An accepted peer may have omitted these objects from the origin itself.
+            if !accepted.is_empty() {
+                checkout_packs.extend(transfer::promisor::download_from(&ctx, &store, ids, &accepted)?);
+                return Ok(());
+            }
             let missing = transfer::promisor::missing(&store, ids)?;
             if !missing.is_empty() {
                 checkout_packs.extend(receive::fetch(

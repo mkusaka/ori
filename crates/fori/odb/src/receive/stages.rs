@@ -33,13 +33,19 @@ pub struct Verified<'a, H: HashKind>(pub(super) Received<'a, H>);
 
 impl<'a, H: HashKind> Received<'a, H> {
     pub fn verify(self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {
-        self.check(links, None)
+        self.verify_with_bases(links, None, |_| Ok(None))
     }
     /// A normal fetch always checks links and required tips, independently of fsckObjects.
     pub fn verify_tips(self, links: &mut impl Connectivity<H>, tips: &[fori_core::Id<H>]) -> Result<Verified<'a, H>> {
-        self.check(links, Some(tips))
+        self.verify_with_bases(links, Some(tips), |_| Ok(None))
     }
-    fn check(mut self, links: &mut impl Connectivity<H>, tips: Option<&[fori_core::Id<H>]>) -> Result<Verified<'a, H>> {
+    /// Offer unresolved REF_DELTA bases once, only after exhausting the pack and local store.
+    pub fn verify_with_bases(
+        mut self,
+        links: &mut impl Connectivity<H>,
+        tips: Option<&[fori_core::Id<H>]>,
+        recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
+    ) -> Result<Verified<'a, H>> {
         let mut progress = self.pending.finish()?.unwrap_or_default();
         if !progress.items.is_empty() {
             self.batch.items = progress.items;
@@ -54,10 +60,26 @@ impl<'a, H: HashKind> Received<'a, H> {
         let compression = self.options.compression.or(self.store.options.compression).unwrap_or(1);
         let items = &mut self.batch.items;
         let original = items.len();
+        let mut recover = Some(recover);
+        let mut refreshed = None;
         while !resolver.advance(items, self.options.workers.unwrap_or(4), &mut progress.waiting)? {
-            if !self.options.fix_thin || !resolver.append_base(self.store, items, compression)? {
-                return Err(Error::corrupt("unresolved pack delta"));
+            let unresolved = || Error::corrupt("unresolved pack delta");
+            if !self.options.fix_thin {
+                return Err(unresolved());
             }
+            if resolver.append_base(refreshed.as_ref().unwrap_or(self.store), items, compression)? {
+                continue;
+            }
+            let recover = recover.take().ok_or_else(unresolved)?;
+            let mut ids = items.iter().filter_map(|item| match item.entry {
+                super::Entry::Ref(id) if item.resolved.is_none() && !resolver.ids.contains_key(&id) => Some(id),
+                _ => None,
+            });
+            let store = recover(&mut ids)?.ok_or_else(unresolved)?;
+            if !resolver.append_base(&store, items, compression)? {
+                return Err(unresolved());
+            }
+            refreshed = Some(store);
         }
         if resolver.ids.len() != items.len() {
             if self.options.strict {

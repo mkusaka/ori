@@ -230,6 +230,35 @@ pub(super) fn integrate<H: HashKind>(
     input: Input<H>,
     options: &Options<'_>,
 ) -> Result<(Merged<H>, Vec<u8>)> {
+    // Only a real worktree merge may download inputs. Never request a blob made by the merge.
+    let refreshed;
+    let objects = if let Input::Resolved([left, right], bases) = &input
+        && ctx.repo.layout.worktree.is_some()
+        && crate::fsck::has_promisor(ctx)?
+    {
+        let mut buf = Vec::new();
+        let left = revision::tree(objects, *left, &mut buf)?;
+        let mut ids = Vec::new();
+        for &id in bases.iter().chain([right]) {
+            let tree = revision::tree(objects, id, &mut buf)?;
+            fori_diff::tree_to_tree(&stage::Store(objects), Some(left), Some(tree), |change| {
+                for item in [change.before, change.after].into_iter().flatten() {
+                    if item.mode != 0o160000 {
+                        ids.push(item.id);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if crate::transfer::promisor::ensure(ctx, objects, ids)? {
+            refreshed = ctx.objects()?;
+            &refreshed
+        } else {
+            objects
+        }
+    } else {
+        objects
+    };
     // Like ort's private attr_index, do not substitute a staged rules
     // file when the worktree copy has been removed.
     let index = fori_index::Image::<H>::empty();

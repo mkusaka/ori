@@ -42,6 +42,15 @@ pub(crate) fn download<H: HashKind>(
     store: &ObjectStore<H>,
     ids: Vec<Id<H>>,
 ) -> Result<Option<fori_odb::ReceivedPack<H>>> {
+    download_from(ctx, store, ids, &[])
+}
+
+pub(crate) fn download_from<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    ids: Vec<Id<H>>,
+    accepted: &[u8],
+) -> Result<Option<fori_odb::ReceivedPack<H>>> {
     let ids = missing(store, ids)?;
     let Some(&first) = ids.first() else { return Ok(None) };
     if ids.len() > 50_000 {
@@ -61,6 +70,10 @@ pub(crate) fn download<H: HashKind>(
         }
     }
     remotes.extend(primary);
+    if !accepted.is_empty() {
+        let preferred: std::collections::HashSet<_> = accepted.split(|&b| b == b';').collect();
+        remotes.sort_by_key(|name| !preferred.contains(name));
+    }
     if remotes.is_empty() {
         return Err(Reason::Missing(first.to_string()).into());
     }

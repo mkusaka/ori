@@ -27,9 +27,12 @@ server.on('stream', (stream, headers) => {
 });
 server.listen(0, '127.0.0.1', () => {
     const url = `https://127.0.0.1:${server.address().port}/peer.git`;
-    execFile(process.argv[2], ['-c', 'http.version=HTTP/2', 'clone', '-q', url, 'h2-copy'], {timeout: 15000}, error => {
+    execFile(process.argv[2], ['-c', 'http.version=HTTP/2', 'clone', '-q', url, 'h2-copy'], {
+        timeout: 15000, env: {...process.env, GIT_TRACE_CURL: '1', GIT_TRACE_CURL_NO_DATA: '1'},
+    }, (error, stdout, stderr) => {
         server.close();
         assert.equal(error, null);
+        assert.match(stderr, /GET \/peer\.git\/info\/refs\?service=git-upload-pack HTTP\/2/);
         assert.equal(sessions, 1);
         assert.deepEqual(methods, ['GET', 'POST', 'POST']);
         assert.deepEqual(readFileSync('h2-copy/file'), readFileSync('peer/file'));

@@ -178,7 +178,10 @@ impl<H: HashKind> Sources<H> {
     ) -> Result<Self> {
         let ids = &mut selection.ids;
         let mut sources = Self::default();
-        let promises = (plan.exclude_promisor || plan.missing == Missing::Promisor) && fsck::has_promisor(ctx)?;
+        let promises = (plan.exclude_promisor
+            || plan.missing == Missing::Promisor
+            || (plan.stdout && plan.revs && plan.filter.as_ref().is_some_and(super::Filters::needs_size)))
+            && fsck::has_promisor(ctx)?;
         let mut positive = BTreeSet::new();
         let mut negative = BTreeSet::new();
         let mut open = BTreeSet::new();

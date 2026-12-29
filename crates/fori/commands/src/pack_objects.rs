@@ -680,6 +680,31 @@ fn select<H: HashKind>(
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;
     }
     sources.filter(store, plan, &mut selection.ids)?;
+    // Accepted peers get --missing=allow-promisor. Otherwise a size filter needs the actual blob.
+    if plan.stdout
+        && plan.revs
+        && plan.missing == Missing::Error
+        && !sources.promised.is_empty()
+        && let Some(filter) = plan.filter.as_ref().filter(|f| f.needs_size())
+    {
+        let candidates = selection.ids.iter().copied().filter(|id| sources.promised.contains(id)).collect();
+        let missing = crate::transfer::promisor::missing(store, candidates).inspect_err(|error| {
+            if matches!(error.reason(), fori_core::Reason::Missing(_)) {
+                eprintln!("warning: lazy fetching disabled; some objects may not be available");
+            }
+        })?;
+        if !missing.is_empty() && std::env::var_os("GIT_NO_LAZY_FETCH").is_some() {
+            crate::transfer::promisor::ensure(ctx, store, missing.clone())?;
+            let mut omit = HashSet::new();
+            for id in missing {
+                let (kind, size) = store.header(&id)?;
+                if !filter.accepts(kind, size) {
+                    omit.insert(id);
+                }
+            }
+            selection.ids.retain(|id| !omit.contains(id));
+        }
+    }
     Ok(selection)
 }
 

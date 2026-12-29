@@ -17,6 +17,70 @@ def run(*args, exe=None, data=None, trace=None, fail=False):
     return result.stderr if fail else result.stdout.strip()
 
 
+def partial():
+    run('init', '-q', '-b', 'main', 'source')
+    source = root / 'source'
+    run('-C', source, 'config', 'uploadpack.allowfilter', 'true')
+    run('-C', source, 'config', 'uploadpack.allowanysha1inwant', 'true')
+    for i in range(64):
+        (source / str(i)).write_text('top\n1\n2\n3\n4\nbottom\n')
+    run('-C', source, 'add', '.')
+    run('-C', source, 'commit', '-qm', 'base')
+    tree = run('-C', source, 'rev-parse', 'HEAD^{tree}')
+    run('clone', '--bare', '--filter=tree:0', source.as_uri(), 'thin')
+    run('-C', source, 'branch', 'side')
+    for i in range(2):
+        (source / str(i)).write_text('left\n1\n2\n3\n4\nbottom\n')
+    run('-C', source, 'commit', '-qam', 'left')
+    marker, = (root / 'thin/objects/pack').glob('*.promisor')
+    marker.rename(marker.with_suffix('.saved'))
+    run('-C', 'thin', 'fetch', source.as_uri(), 'main', exe=cli, trace='unpromised', fail=True)
+    assert b'want ' + tree not in (root / 'unpromised').read_bytes()
+    marker.with_suffix('.saved').rename(marker)
+    run('-C', 'thin', 'fetch', source.as_uri(), 'main', exe=cli, trace='delta')
+    assert b'want ' + tree in (root / 'delta').read_bytes()
+    assert (root / 'delta.events').read_bytes().count(b'"key":"fetch_count"') == 1
+    run('-C', source, 'switch', '-q', 'side')
+    for i in range(2):
+        (source / str(i)).write_text('top\n1\n2\n3\n4\nright\n')
+    (source / 'added').write_text('added\n')
+    run('-C', source, 'add', '.')
+    run('-C', source, 'commit', '-qm', 'right')
+    run('clone', '--filter=blob:none', '--branch=main', source.as_uri(), 'merge')
+    run('-C', 'merge', 'merge', 'origin/side', exe=cli, trace='merge-inputs')
+    assert (root / 'merge-inputs.events').read_bytes().count(b'"key":"fetch_count"') == 1
+    assert (root / 'merge/added').read_text() == 'added\n'
+    for i in range(2):
+        assert (root / 'merge' / str(i)).read_text() == 'left\n1\n2\n3\n4\nright\n'
+    print('one promised delta recovery and one merge input batch passed')
+
+    run('clone', '--bare', '--origin=lop', '--filter=blob:none', source.as_uri(), 'server')
+    run('-C', 'server', 'config', 'promisor.advertise', 'true')
+    run('-C', 'server', 'config', 'uploadpack.allowfilter', 'true')
+    blob = run('-C', source, 'rev-parse', 'HEAD:added')
+    run('-C', 'server', 'pack-objects', '--revs', '--stdout', '--missing=allow-promisor', data=b'HEAD\n', exe=cli)
+    run('clone', '-c', 'remote.unused.promisor=true', '-c', 'remote.unused.url=' + (root / 'absent').as_uri(),
+        '-c', 'remote.unused.uploadpack=touch contacted',
+        '-c', 'remote.lop.promisor=true', '-c', 'remote.lop.url=' + source.as_uri(),
+        '-c', 'promisor.acceptfromserver=knownurl', '--filter=blob:limit=1', (root / 'server').as_uri(), 'accepted',
+        exe=cli, trace='accepted-packets')
+    assert b'> promisor-remote=lop' in (root / 'accepted-packets').read_bytes()
+    assert (root / 'accepted/added').read_text() == 'added\n'
+    assert not (root / 'accepted/contacted').exists()
+    run('--no-lazy-fetch', '-C', 'server', 'cat-file', '-e', blob, fail=True)
+    print('accepted promisor supplied checkout without populating server')
+    args = ('-C', 'server', 'pack-objects', '--revs', '--stdout', '--filter=blob:limit=1')
+    base['GIT_NO_LAZY_FETCH'] = '1'
+    assert b'lazy fetching disabled' in run(*args, data=b'HEAD\n', exe=cli, fail=True)
+    run('--no-lazy-fetch', '-C', 'server', 'cat-file', '-e', blob, fail=True)
+    base['GIT_NO_LAZY_FETCH'] = '0'
+    pack = run(*args, data=b'HEAD\n', exe=cli)
+    del base['GIT_NO_LAZY_FETCH']
+    run('--no-lazy-fetch', '-C', 'server', 'cat-file', '-e', blob)
+    assert pack[:4] == b'PACK' and int.from_bytes(pack[8:12], 'big') == 4
+    print('server-side lazy materialization requires permission and reapplies size filter')
+
+
 if __name__ == '__main__':
     git = Path(os.environ['FORI_GIT'])
     cli = Path(sys.argv[1]).resolve()
@@ -25,6 +89,7 @@ if __name__ == '__main__':
         base = dict(PATH=str(git.parent) + os.pathsep + os.environ['PATH'], HOME=tmp, LC_ALL='C',
                     GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
                     GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid')
+        partial()
         run('init', '-q', '-b', 'main', 'src')
         (root / 'src/file').write_bytes(b'content')
         run('-C', 'src', 'add', 'file')
