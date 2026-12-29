@@ -502,11 +502,23 @@ impl Worktree {
     }
 
     fn rmdir(&self, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
+        self.prune(dir, leaf, None)
+    }
+
+    fn prune(&self, dir: BorrowedFd<'_>, leaf: &[u8], name: Option<&[u8]>) -> rustix::io::Result<()> {
+        let record = match (&self.preimages, name) {
+            (Some(saved), Some(name)) => Some((saved, name, super::preimages::identity(&fs::fstat(dir)?))),
+            _ => None,
+        };
         let candidate = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
         if (candidate.st_dev, candidate.st_ino) == (self.cwd.st_dev, self.cwd.st_ino) {
             return Err(Errno::BUSY);
         }
-        fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)
+        fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)?;
+        if let Some((saved, name, parent)) = record {
+            saved.pruned(name, parent, &candidate);
+        }
+        Ok(())
     }
 
     /// Stash -u cleans empty directories as well as the files saved in its
@@ -540,15 +552,15 @@ impl Worktree {
     pub fn restore_unopened(&self) {
         if let Some(saved) = &self.preimages {
             for name in saved.unopened() {
-                if let Err(e) = self.at(name, |dir, leaf| saved.restore(name, dir, leaf)) {
+                if let Err(e) = saved.restore_missing(self.root.as_fd(), name) {
                     eprintln!("error: cannot restore '{}': {e}", String::from_utf8_lossy(name));
                 }
             }
         }
     }
 
-    pub fn release_merge_inputs(&mut self) -> Result<()> {
-        self.preimages.take().map_or(Ok(()), |saved| saved.release())
+    pub fn release_merge_inputs(&mut self, published: bool) -> Result<()> {
+        self.preimages.take().map_or(Ok(()), |saved| saved.release(published))
     }
 
     pub fn has_merge_input(&self, path: RepoPath<'_>) -> bool {
@@ -661,7 +673,7 @@ impl Worktree {
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
             let Some(prefix) = parent.get(..i) else { break };
-            if planned(prefix) || self.at(prefix, |dir, leaf| self.rmdir(dir, leaf)).is_err() {
+            if planned(prefix) || self.at(prefix, |dir, leaf| self.prune(dir, leaf, Some(prefix))).is_err() {
                 break;
             }
             parent = prefix;

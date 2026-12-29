@@ -430,8 +430,8 @@ pub(super) fn merge_preimages<H: HashKind>(
         .filter_map(|(path, file)| file.map(|f| (path.as_bytes(), f)))
         .collect();
     let mut cursor = base.index.cursor();
-    let mut proven = Vec::with_capacity(plan.files.len());
-    for (path, _) in &plan.files {
+    let mut proven = Vec::with_capacity(plan.edits.len());
+    for (path, _) in &plan.edits {
         let name = path.as_bytes();
         let clean = if let Some(file) = removals.get(name)
             && file.nlink == 1
@@ -466,8 +466,17 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
-        merge: Option<Vec<bool>>,
+        merge: Option<&[bool]>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
+        let merge = merge.map(|proof| {
+            plan.edits
+                .iter()
+                .zip(proof)
+                .filter_map(|((_, change), &clean)| {
+                    matches!(change, fori_work::checkout::Change::Replace(Some(_))).then_some(clean)
+                })
+                .collect::<Vec<_>>()
+        });
         let original = base.metadata.as_ref().map(StatData::from);
         let mut names = Vec::new();
         let files: Vec<_> = plan
@@ -480,7 +489,7 @@ impl<H: HashKind> Prepared<H> {
             })
             .collect();
         move |ctx, work, stats| {
-            if stats.is_empty() {
+            if stats.is_empty() && merge.is_none() {
                 return;
             }
             // A failed hook can follow a successful rename. Never undo an
@@ -518,6 +527,11 @@ impl<H: HashKind> Prepared<H> {
                     stat,
                     restore,
                 );
+            }
+            // A deletion has no written stat. Restore it only under the same
+            // original-index proof, after removing any proven new outputs.
+            if unchanged && merge.is_some() {
+                work.restore_unopened();
             }
         }
     }

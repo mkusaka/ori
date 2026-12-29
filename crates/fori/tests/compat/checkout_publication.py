@@ -200,6 +200,95 @@ def merge_retirement(base, trace):
     r.git('fsck --strict')
 
 
+def merge_deletions(base, trace, mixed):
+    seed = Repo(base/'seed', FORI, trace, False)
+    paths = ['one', 'gone/deep/a', 'gone/deep/b', 'gone/c']
+    (seed.root/'gone/deep').mkdir(parents=True)
+    for name in paths[1:]:
+        (seed.root/name).write_bytes(name.encode() + b'\n')
+    seed.git('add gone')
+    seed.git('commit -qm base')
+    seed.git('switch -qc side')
+    seed.git('rm -qr one gone')
+    if mixed:
+        (seed.root/'two').write_bytes(b'incoming\n')
+    seed.git('commit -qam incoming')
+    seed.git('switch -q main')
+    seed.commit('third')
+    cmd = 'merge --no-commit --no-ff side'
+    args = argv(FORI, cmd)
+
+    def prepare(name):
+        r = Repo(base/name, FORI, trace, False, seed=seed)
+        for path in [*paths, 'two', 'third']:
+            os.utime(r.root/path, (1700000000,) * 2)
+        r.git('update-index --refresh')
+        return r
+
+    control = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'merge-driver')
+    check(not p.returncode and not (control.root/'gone').exists(), p.stderr)
+    publication = next(s for s in reversed(sites) if s[0] == 'write' and s[2] == '.git/index.lock')
+    retirement = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check(len(retirement) == len(paths) + mixed, sites)
+    output = [s for s in sites if s[0] == 'write' and s[2] == 'two']
+    check(len(output) == int(mixed), sites)
+    for site in [retirement[-1], *output, publication]:
+        r = prepare(site[0] + str(site[1]))
+        before = r.git('ls-files -s')
+        full = site[0] == 'write'
+        fault = (*site, errno.ENOSPC if full else errno.EIO)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', fault, 'merge-driver', full=full)
+        check(p.returncode and r.git('ls-files -s') == before and r.oid() == seed.oid(), (site, p.stderr))
+        for name in [*paths, 'two']:
+            check((r.root/name).read_bytes() == (seed.root/name).read_bytes(), (site, name))
+        check(not list(r.dot.glob('.fori-stage-*')), (site, p.stderr))
+        writers.check_locks(r)
+        r.run(cmd, exe=FORI).check_returncode()
+        check(writers.retry_state(r, 'sha1') == writers.retry_state(control, 'sha1'), site)
+        r.git('fsck --strict')
+
+    if mixed:
+        return
+    # Neither a peer file nor an empty replacement directory is ours to fill.
+    r = prepare('peer')
+    def replace():
+        check(not (r.root/'gone').exists() and not (r.root/'one').exists(), 'before removal')
+        (r.root/'gone').mkdir()
+        (r.root/'one').write_bytes(b'peer\n')
+        (r.dot/'AUTO_MERGE.lock').write_bytes(b'held')
+    r.overlap(cmd, 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+              held=['index.lock'], receipt=replace, success=(False, True))
+    check(not r.errors and (r.root/'one').read_bytes() == b'peer\n', r.errors)
+    check(not list((r.root/'gone').iterdir()), 'populated a peer directory')
+    check(sorted(p.read_bytes() for p in r.dot.glob('.fori-stage-*/*')) ==
+          sorted((seed.root/name).read_bytes() for name in paths), 'lost disputed deletions')
+    check((r.dot/'AUTO_MERGE.lock').read_bytes() == b'held', 'lost peer lock')
+    (r.dot/'AUTO_MERGE.lock').unlink()
+    r.git('fsck --strict')
+
+    # A replacement index can already record the deletion. The absence of
+    # written files must not bypass the index ownership check.
+    r = prepare('published')
+    r.git('read-tree side')
+    peer = (r.dot/'index').read_bytes()
+    r.git('read-tree HEAD')
+    r.git('update-index --refresh')
+    def publish():
+        (r.dot/'peer-index').write_bytes(peer)
+        (r.dot/'peer-index').replace(r.dot/'index')
+        (r.dot/'AUTO_MERGE.lock').write_bytes(b'held')
+    r.overlap(cmd, 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+              held=['index.lock'], receipt=publish, success=(False, True))
+    check(not r.errors and (r.dot/'index').read_bytes() == peer, r.errors)
+    check(not (r.root/'one').exists() and not (r.root/'gone').exists(), 'undid a published deletion')
+    check(sorted(p.read_bytes() for p in r.dot.glob('.fori-stage-*/*')) ==
+          sorted((seed.root/name).read_bytes() for name in paths), 'lost unverified preimages')
+    check((r.dot/'AUTO_MERGE.lock').read_bytes() == b'held', 'lost peer lock')
+    (r.dot/'AUTO_MERGE.lock').unlink()
+    r.git('fsck --strict')
+
+
 def merge_addition(base, trace):
     seed = Repo(base/'seed', FORI, trace, False)
     oid = seed.oid(':two')
@@ -437,6 +526,9 @@ if __name__ == '__main__':
         print('Failed merge stage and index publication restored clean files and kept peer edits')
         merge_retirement(root/'retirement', trace)
         print('Merge output write, close, retirement and persistent disk failures kept tracked preimages')
+        for mixed in (False, True):
+            merge_deletions(root/f'deletions-{mixed}', trace, mixed)
+        print('Failed merge deletions restored pruned siblings without filling peer directories')
         merge_addition(root/'addition', trace)
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)
