@@ -112,7 +112,14 @@ pub(super) const REF_RULES: &[(&[u8], &[u8])] = &[
     (b"refs/remotes/", b"/HEAD"),
 ];
 
-fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, display: bool) -> Result<Revision<H>> {
+fn base<H: HashKind>(
+    ctx: &Context<'_>,
+    name: &[u8],
+    hint: Hint,
+    report: bool,
+    source: &Source<'_, H>,
+) -> Result<Revision<H>> {
+    let display = matches!(source, Source::Display(_));
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
@@ -187,9 +194,10 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
             if branch.iter().filter(|&&c| c == b'{').count() != 1 {
                 return Err(missing());
             }
-            let prior = base::<H>(ctx, branch, Hint::Any, false, display)?;
+            let prior = base::<H>(ctx, branch, Hint::Any, false, source)?;
             let full = prior.name.ok_or_else(missing)?;
-            let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?, report)?;
+            let id =
+                selector.select(&*store, prior.id, branch, RefName::new(&full)?, !matches!(source, Source::Quiet))?;
             return Ok(Revision { id, name: None, mode: None });
         }
         (branch, Some(selector))
@@ -234,7 +242,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
         };
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            id = selector.select(&*store, id, name, log_ref, report)?;
+            id = selector.select(&*store, id, name, log_ref, !matches!(source, Source::Quiet))?;
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
@@ -491,12 +499,18 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
     resolve_using(ctx, arg, hint, report, Source::Logical(None))
 }
 
+pub(super) fn quiet<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, hint, false, Source::Quiet)
+}
+
 pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
     resolve_using(ctx, arg, Hint::Any, false, Source::Original)
 }
 
 enum Source<'a, H: HashKind> {
     Original,
+    /// rev-parse -q also suppresses the oldest reflog entry warning.
+    Quiet,
     Logical(Option<&'a ObjectStore<H>>),
     Display(&'a ObjectStore<H>),
 }
@@ -546,7 +560,7 @@ fn resolve_using<H: HashKind>(
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, matches!(source, Source::Display(_)))?;
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, &source)?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }
@@ -554,7 +568,7 @@ fn resolve_using<H: HashKind>(
     let owned;
     let mut replacements = match source {
         Source::Original => Overrides::default(),
-        Source::Logical(_) => crate::ranges::replacements(ctx)?,
+        Source::Logical(_) | Source::Quiet => crate::ranges::replacements(ctx)?,
         Source::Display(_) => crate::ranges::display_overrides(ctx)?,
     };
     if !suffix.is_empty() && !matches!(source, Source::Original) {

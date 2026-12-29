@@ -901,7 +901,8 @@ fn render<H: HashKind>(
 ) -> Result<Vec<u8>> {
     let rev = match spec.strip_prefix(b":") {
         Some(path) => revision::index_path(ctx, path, index)?,
-        None => revision::resolve_as::<H>(ctx, spec, hint, report)?,
+        None if report => revision::resolve_as::<H>(ctx, spec, hint, true)?,
+        None => revision::quiet::<H>(ctx, spec, hint)?,
     };
     if report
         && spec.len() >= 4
