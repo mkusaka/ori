@@ -151,12 +151,18 @@ show-branch main other
 submodule status
 submodule--helper status
 update-server-info
+credential capability
+credential-cache capability
+credential-cache--daemon
+credential-store --file=../empty-store get
+url-parse --component=path https://example.invalid/project
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
 MAIL = ('From: Test <test@example.org>\nDate: Tue, 14 Nov 2023 22:13:20 +0000\n'
         'Subject: [PATCH] test\n\nbody\n---\n'+PATCH)
-INPUT = {'mailinfo': MAIL, 'mailsplit': 'From test Tue Nov 14 22:13:20 2023\n'+MAIL,
+INPUT = {'credential-store': 'protocol=https\nhost=example.invalid\n\n',
+         'mailinfo': MAIL, 'mailsplit': 'From test Tue Nov 14 22:13:20 2023\n'+MAIL,
          'apply': PATCH, 'patch-id': PATCH, 'pack-objects': 'HEAD\n', 'hash-object': 'payload\0',
          'stripspace': '  text  \n# ignored\n', 'interpret-trailers': 'body\n\nTest: ok\n'}
 
