@@ -23,6 +23,7 @@
 --cherry --cherry-mark --cherry-pick|compare equivalent patches
 --maximal-only|select maximal commits
 --object-names --no-object-names|control names for object output
+--objects-edge --objects-edge-aggressive|show excluded commit hints with rev-list object output
 --full-history --dense --sparse|control history simplification
 --simplify-merges --simplify-by-decoration --show-pulls|select meaningful merges and tips
 --follow --no-follow|follow a path across renames

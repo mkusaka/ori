@@ -707,6 +707,62 @@ def bitmap_damage(r):
     yield step('rev-list', '--objects', '--use-bitmap-index', '--no-object-names', 'HEAD')
 
 
+def reachable_counts(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'main')
+    r.setup('switch', '-qc', 'side', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'side')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '-q', '-s', 'ours', '--no-edit', 'side')
+    for args in [('HEAD',), ('--all',), ('--first-parent', 'HEAD'), ('HEAD^...side',),
+                 ('--exclude-first-parent-only', 'side', '^HEAD'), ('--reverse', 'base..HEAD'),
+                 ('HEAD', 'side', 'HEAD', '^base'), ('base', '^HEAD'), ('--skip=1', '-1', 'HEAD')]:
+        yield step('rev-list', '--count', *args)
+    r.setup('commit-graph', 'write', '--reachable', '--split')
+    r.setup('commit', '--allow-empty', '-qm', 'above graph')
+    yield step('rev-list', '--count', 'HEAD', '^base')
+    yield step('rev-list', '--count', 'HEAD~2..HEAD')
+    r.setup('replace', '--graft', 'HEAD^', 'base')
+    yield step('rev-list', '--count', 'HEAD')
+    yield step('rev-list', '--count', '--first-parent', 'HEAD')
+    r.setup('replace', '-d', 'HEAD^')
+    (r.root / '.git/shallow').write_bytes(r.setup('rev-parse', 'HEAD^'))
+    yield step('rev-list', '--count', 'HEAD')
+    yield step('rev-list', '--count', 'HEAD', 'side')
+
+
+def object_edges(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('switch', '-qc', 'side')
+    r.write('b', b'shared\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'shared on side')
+    r.write('c', b'side\n')
+    r.setup('add', 'c')
+    r.setup('commit', '-qm', 'side')
+    r.setup('switch', '-q', 'main')
+    r.write('b', b'shared\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'shared on main')
+    # The excluded side contains the same tree, but not at the crossing edge.
+    yield step('rev-list', '--objects', 'side..main')
+    yield step('rev-list', '--objects', '--count', 'side..main')
+    yield step('rev-list', '--objects-edge', 'side..main')
+    yield step('rev-list', '--objects-edge-aggressive', 'side..main')
+    yield step('rev-list', '--objects-edge-aggressive', 'base', '^side')
+    yield step('rev-list', '--objects-edge-aggressive', '^side', 'base')
+    r.setup('merge', '-q', '--no-edit', 'side')
+    yield step('rev-list', '--objects-edge', '--count', 'side..main')
+    yield step('rev-list', '--objects-edge', '--first-parent', 'side..main')
+    yield step('rev-list', '--objects-edge', '--filter=blob:none', '--reverse', 'side..main')
+    yield step('rev-list', '--objects-edge', '-1', 'side..main')
+    yield step('rev-list', '--objects-edge', '--quiet', 'side..main')
+    yield step('rev-list', '--objects-edge', 'side..main', '--', 'b')
+    yield step('rev-list', '--objects-edge', '-z', 'side..main')
+
+
 def child_rows(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'gap')
@@ -791,6 +847,8 @@ def cherry(r):
     for arg in ('--cherry-mark', '--cherry-pick', '--left-only', '--right-only'):
         yield step('rev-list', '--left-right', arg, 'main...side')
     yield step('rev-list', '--cherry-mark', '--left-right', '--count', 'main...side')
+    for mode in ((), ('--right-only',), ('--quiet',), ('--cherry-mark',), ('--cherry-pick',), ('--skip=1', '-1')):
+        yield step('rev-list', '--boundary', '--left-right', '--count', *mode, 'main...side')
     yield step('rev-list', '--children', '--cherry-mark', '--left-right', 'main...side')
     yield step('rev-list', '--children', '--reverse', '--boundary', 'main...side')
     yield step('rev-list', '--parents', '--cherry-pick', '--left-right', 'main...side')
@@ -798,6 +856,7 @@ def cherry(r):
     yield step('log', '--format=%s', '--ancestry-path=side', 'main~2..main', 'side')
     yield step('rev-list', '--ancestry-path=main^', 'main~2..main', 'side')
     r.setup('merge', '-q', '-s', 'ours', '--no-edit', 'side')
+    yield step('rev-list', '--count', '--boundary', '--left-right', '--first-parent', 'main...side')
     yield step('log', '--format=%P %s', '--parents', '--ancestry-path', 'main^..main', '--', 'a')
 
 
@@ -950,6 +1009,29 @@ def batch_links(r):
     yield step('cat-file', '--batch-command', '--follow-symlinks', data=b'info HEAD:dir/b\ncontents HEAD:link\n')
 
 
+def clone_connectivity(r):
+    seed(r)
+    args = ('rev-list', '--objects', '--stdin', '--not', '--all', '--alternate-refs',
+            '--quiet', '--progress=Checking connectivity', '--connectivity-check=full')
+    yield step(*args, data=r.setup('rev-parse', 'HEAD'))
+    # During clone the ref backend exists but has not published its first ref.
+    git = r.root / '.git'
+    head = (git / 'HEAD').read_bytes()
+    stack = git / 'reftable'
+    if stack.is_dir():
+        saved = {path: path.read_bytes() for path in stack.iterdir()}
+        for path in saved:
+            path.unlink()
+    else:
+        r.write('.git/HEAD', b'ref: refs/heads/.invalid\n')
+    yield step(*args)
+    if stack.is_dir():
+        for path, data in saved.items():
+            path.write_bytes(data)
+    else:
+        r.write('.git/HEAD', head)
+
+
 def no_object_tips(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
@@ -1008,6 +1090,7 @@ cases = {
     'revision.grep-sources': grep_sources,
     'revision.partial-readers': partial_readers,
     'revision.offline-objects': offline_objects,
+    'revision.clone-connectivity': clone_connectivity,
     'revision.no-object-tips': no_object_tips,
     'revision.batch-links': batch_links,
     'revision.batch-filters': batch_filters,
@@ -1056,6 +1139,8 @@ cases = {
     'revision.search': search,
     'revision.pulls': pulls,
     'revision.rewritten': rewritten,
+    'revision.reachable-counts': reachable_counts,
+    'revision.object-edges': object_edges,
     'revision.child-rows': child_rows,
     'revision.child-limits': child_limits,
     'revision.lines': lines,

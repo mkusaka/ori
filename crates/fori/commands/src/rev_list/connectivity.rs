@@ -186,10 +186,12 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
     let mut stdin = false;
     let mut rules = Vec::new();
     let mut cutoff = None;
+    let mut progress = None;
     for arg in args {
         let target = if inverted { &mut negative } else { &mut positive };
         match arg.as_bytes() {
             b"--quiet" | b"--objects" | b"--exclude-promisor-objects" => (),
+            mode if mode.starts_with(b"--progress=") => progress = mode.strip_prefix(b"--progress="),
             b"--connectivity-check=full" => cutoff = None,
             b"--connectivity-check=incremental" => cutoff = Some(usize::MAX),
             b"--connectivity-check=auto" => cutoff = Some(1000),
@@ -210,7 +212,19 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
                 }));
             }
             b"--all" => {
-                collect(&*revision::refs(&ctx.repo.layout)?, &rules, target)?;
+                // A clone can have initialized the backend directory but not
+                // written its first table. Never ignore a damaged nonempty stack.
+                let layout = &ctx.repo.layout;
+                if inverted
+                    && layout.ref_storage == fori_repo::RefStorage::Reftable
+                    && layout.common_dir == layout.git_dir
+                    && std::fs::read_dir(layout.git_dir.join("reftable")).is_ok_and(|mut dir| dir.next().is_none())
+                    && ranges::optional(&layout.git_dir.join("HEAD"))? == b"ref: refs/heads/.invalid\n"
+                {
+                    rules.clear();
+                    continue;
+                }
+                collect(&*revision::refs(layout)?, &rules, target)?;
                 // builtin/clone.c deliberately installs an invalid HEAD while
                 // checking connectivity, before it creates the initial refs.
                 match revision::head(&ctx.repo.layout) {
@@ -228,6 +242,9 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             name if !name.starts_with(b"-") => target.push(revision::original::<H>(ctx, name)?.id),
             _ => return Err(Error::unsupported("connectivity option")),
         }
+    }
+    if progress.is_some() && cutoff.is_some() {
+        return Err(Error::unsupported("incremental connectivity progress"));
     }
     // --not on the command line never inverts the separate stdin stream.
     if stdin {
@@ -249,7 +266,14 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
     {
         super::incremental::quiet(ctx, &store, positive, negative, limit)?;
     } else {
-        walk(ctx, &store, positive, negative)?;
+        let start = std::time::Instant::now();
+        let count = traverse(ctx, &store, positive, negative)?;
+        if let Some(label) = progress
+            && count != 0
+            && crate::maintenance::show_progress(start)
+        {
+            eprintln!("{}: {count}, done.", String::from_utf8_lossy(label));
+        }
     }
     Ok(ExitStatus::Success)
 }
@@ -260,10 +284,20 @@ pub(super) fn walk<H: HashKind>(
     positive: Vec<Id<H>>,
     negative: Vec<Id<H>>,
 ) -> Result<()> {
+    traverse(ctx, store, positive, negative).map(drop)
+}
+
+fn traverse<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    positive: Vec<Id<H>>,
+    negative: Vec<Id<H>>,
+) -> Result<usize> {
     let shallow = ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?;
     let boundaries =
         shallow.split(|&b| b == b'\n').filter(|s| !s.is_empty()).map(Id::<H>::parse).collect::<Result<HashSet<_>>>()?;
     let mut seen: HashSet<_> = negative.into_iter().collect();
+    let excluded = seen.len();
     let mut pending: Vec<_> = positive.into_iter().map(|id| (id, None, None)).collect();
     let mut reader = store.reader();
     let mut data = Vec::new();
@@ -320,7 +354,7 @@ pub(super) fn walk<H: HashKind>(
             ObjectKind::Blob => (),
         }
     }
-    Ok(())
+    Ok(seen.len() - excluded)
 }
 
 pub(super) fn require<H: HashKind>(id: Id<H>, actual: ObjectKind, expected: ObjectKind) -> Result<()> {
