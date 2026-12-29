@@ -22,9 +22,9 @@ pub(crate) fn enter(args: &[OsString]) -> Result<(bool, &[OsString])> {
     Ok((true, rest))
 }
 
-pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Result<ExitStatus> {
+fn worker(ctx: &Context<'_>, command: &str) -> Result<Command> {
     let binary = std::env::current_exe().map_err(|e| Error::io("resolve executable", "fori", e))?;
-    let mut cmd = Command::new(&binary);
+    let mut cmd = Command::new(binary);
     ctx.repo.child_env(&mut cmd);
     let layout = &ctx.repo.layout;
     cmd.current_dir(layout.worktree.as_ref().unwrap_or(&layout.git_dir));
@@ -32,16 +32,28 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
     if let Some(worktree) = &layout.worktree {
         cmd.env("GIT_WORK_TREE", worktree);
     }
-    cmd.arg(command);
+    cmd.arg(command).stdin(Stdio::null());
+    Ok(cmd)
+}
+
+// Keep the maintenance lock in the parent if the duplicate remover dies.
+pub(crate) fn prune_packed(ctx: &Context<'_>) -> Result<()> {
+    let mut child = worker(ctx, "prune-packed")?.spawn().map_err(|e| Error::io("start", "prune-packed", e))?;
+    let status = fori_core::child::wait(&mut child).map_err(|e| Error::io("wait for", "prune-packed", e))?;
+    if !status.success() {
+        return Err(Error::invalid(format!("prune-packed failed: {status}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Result<ExitStatus> {
+    let mut cmd = worker(ctx, command)?;
+    let binary = Path::new(cmd.get_program()).to_owned();
     if command == "maintenance" {
         cmd.arg("run");
     }
     cmd.arg(format!("--fori-upkeep-child={}", std::process::id())).args(args);
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::io("start maintenance", &binary, e))?;
+    let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|e| Error::io("start maintenance", &binary, e))?;
     let mut pipe = child.stdout.take().ok_or_else(|| Error::invalid("missing maintenance pipe"))?;
     let mut byte = [0];
     match pipe.read_exact(&mut byte) {

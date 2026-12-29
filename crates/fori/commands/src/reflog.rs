@@ -198,6 +198,7 @@ fn prune<H: HashKind>(
         return Ok(ExitStatus::Usage);
     }
     let policy = (mode == Prune::Expire).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    let mut history = None;
     let mut stores = Vec::new();
     let mut work = Vec::new();
     if all {
@@ -225,7 +226,7 @@ fn prune<H: HashKind>(
                     }
                 }
                 let cut = match &policy {
-                    Some(policy) => policy.cut(ctx, &**store, key)?,
+                    Some(policy) => policy.cut_with_history(ctx, &**store, key, &mut history)?,
                     None => fori_refs::LogCut::Drop,
                 };
                 work.push((&**store, name, cut));
@@ -279,7 +280,7 @@ fn prune<H: HashKind>(
                 }
                 log.delete_cut(newer)?
             }
-            (None, None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
+            (None, None, Some(policy)) => policy.cut_with_history(ctx, refs, RefName::new(&full)?, &mut history)?,
             (None, None, None) if drop_log => {
                 if !refs.reflog_exists(RefName::new(&full)?)? || work.iter().any(|(_, name, _)| *name == full) {
                     eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
@@ -295,6 +296,8 @@ fn prune<H: HashKind>(
         }
         work.push((refs, full, cut));
     }
+    drop(history);
+    drop(policy);
     let mut stale = stale_fix.then(|| stale::Check::new(ctx, refs)).transpose()?;
     if stale_fix && verbose {
         ctx.line(b"Marking reachable objects...")?;

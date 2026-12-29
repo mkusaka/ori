@@ -75,6 +75,7 @@ jobs:
           refused = [r['scenario'] for r in rows if not r['result'].startswith('equal')]
           assert rows and not refused, refused
           PY
+          python3 "$SUITE/upkeep_schedule.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a run.log
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -156,12 +157,16 @@ jobs:
       - *checkout
       - uses: ./crates/fori/ci
       - shell: bash
-        run: python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
+        run: |
+          python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" | tee idle.jsonl
+          python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: upkeep-scale
-          path: scale.jsonl
+          path: |
+            scale.jsonl
+            idle.jsonl
   retention:
     if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}

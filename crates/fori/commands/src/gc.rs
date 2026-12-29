@@ -210,6 +210,7 @@ fn collect<H: HashKind>(
         true
     };
     let common = &ctx.repo.layout.common_dir;
+    repack::warn_pins(&ctx.repo.layout.objects_dir);
     let path = common.join("gc.pid");
     let host = fori_repo::hostname().ok_or_else(|| Error::invalid("missing hostname"))?;
     let log = ctx.repo.layout.git_dir.join("gc.log");
@@ -482,28 +483,28 @@ fn finish_collection<H: HashKind>(
         );
     }
     let foreground = invocation.map(|_| fori_core::trace::region("maintenance foreground", "gc"));
+    // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
+    let failed = if invocation.is_some() { ExitStatus::Failure } else { ExitStatus::Fatal };
     if pack_refs {
         let mut args = vec!["--all".into(), "--prune".into()];
         if opts.auto {
             args.push("--auto".into());
         }
         fori_core::trace::builtin("pack-refs", &args);
-        let status = refs::pack(ctx, &args).inspect_err(|_| {
+        let status = refs::pack(ctx, &args);
+        if !matches!(status, Ok(ExitStatus::Success)) {
             eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
-        })?;
-        if status != ExitStatus::Success {
-            return Ok(status);
+            return status.map(|_| failed);
         }
     }
     if expire_logs {
         let args = ["expire".into(), "--all".into()];
         fori_core::trace::builtin("reflog", &args);
-        let status = reflog::run(ctx, &args).inspect_err(|_| {
+        let status = reflog::run(ctx, &args);
+        if !matches!(status, Ok(ExitStatus::Success)) {
             let completed = if pack_refs { "preflight and pack-refs" } else { "preflight" };
             eprintln!("error: gc: {completed} completed; reflog expiry failed; repack and prune not run");
-        })?;
-        if status != ExitStatus::Success {
-            return Ok(status);
+            return status.map(|_| failed);
         }
     }
     drop(foreground);

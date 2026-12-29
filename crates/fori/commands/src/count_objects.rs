@@ -212,6 +212,7 @@ pub(super) fn loose_files<H: HashKind>(
 fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let base = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
+    crate::repack::warn_pins(&layout.objects_dir);
     let mut counts = Counts { base: Some(base), ..Counts::default() };
     let store = ctx.objects::<H>()?;
     if opts.verbose && layout.git_dir != layout.common_dir {
