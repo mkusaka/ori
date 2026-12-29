@@ -184,6 +184,53 @@ def kept(r):
     yield step('rev-list', '--objects', '--no-kept-objects', 'HEAD')
 
 
+def reflog_limits(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    r.setup('switch', '-q', 'topic')
+    r.setup('commit', '-qm', 'third', '--allow-empty')
+    r.setup('merge', '-q', '--no-edit', 'main')
+    for n, ref in enumerate(('HEAD^', 'HEAD', 'HEAD^2', 'HEAD~2')):
+        r.env['GIT_COMMITTER_DATE'] = f'@{1800000000 + n} +0000'
+        r.setup('update-ref', '-m', str(n), 'refs/heads/events', ref)
+    yield step('log', '-g', '--since=1800000001', '--until=1800000002', '--format=%gs', 'events')
+    yield step('log', '-g', '--no-merges', '--format=%gd %P', 'events')
+    yield step('log', '-g', '--parents', '--oneline', '-1')
+    yield step('rev-list', '-g', '--parents', '--min-parents=2', 'events')
+    yield step('rev-list', '--walk-reflogs', '--count', '--max-parents=1', 'events')
+    yield step('rev-list', '-g')
+
+
+def bisect_gitlink(r):
+    seed(r)
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/file', b'retained\n')
+    r.setup('-C', 'sub', 'add', 'file')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'link')
+    r.setup('rm', '--cached', 'sub')
+    r.setup('commit', '-qm', 'unlink')
+    r.setup('commit', '--allow-empty', '-qm', 'bad')
+    r.setup('switch', '-q', '--detach', 'HEAD^^')
+    r.write('sub/file', b'local edit\n')
+    yield step('bisect', 'start', 'main', 'HEAD')
+    assert (r.root / 'sub/file').read_bytes() == b'local edit\n'
+    yield step('bisect', 'reset')
+
+
+def everyday(r):
+    seed(r)
+    r.setup('mv', 'a', 'new.txt')
+    r.setup('commit', '-qm', 'café')
+    yield step('log', '--follow', '--format=%s', '--', '*.txt')
+    yield step('log', '--encoding=ISO-8859-1', '--format=%s', '--grep=.*é')
+    yield step('blame', '--date=short', 'new.txt')
+    yield step('blame', '--date=iso-strict', 'new.txt')
+    yield step('-c', 'blame.date=unix', 'blame', 'new.txt')
+
+
 def reflog_patches(r):
     seed(r)
     r.write('a', b'second\n')
@@ -426,6 +473,9 @@ cases = {
     'revision.bitmap-layers': bitmap_layers,
     'revision.kept': kept,
     'revision.reflog-patches': reflog_patches,
+    'revision.reflog-limits': reflog_limits,
+    'revision.bisect-gitlink': bisect_gitlink,
+    'revision.everyday': everyday,
     'revision.pretty-headers': pretty_headers,
     'revision.graph-tracking': graph_tracking,
     'revision.split-failure': split_failure,

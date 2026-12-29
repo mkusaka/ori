@@ -697,7 +697,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut conflict = false;
     let extra = Extras {
         recursion: if opts.bisect == Some(Bisect::Preview) {
-            Some(nested::Phase::Check(0, None))
+            Some(nested::Phase::CheckLocal)
         } else {
             opts.recurse.then_some(nested::Phase::Root)
         },
@@ -1062,6 +1062,23 @@ impl<H: HashKind> Extras<'_, H> {
         retry: None,
         preserve_ignored: false,
     };
+}
+
+fn modified_gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8], target: Id<H>) -> Result<bool> {
+    use crate::submodule::children::{Check, Child};
+    let cwd = ctx.root()?.join(OsStr::from_bytes(path));
+    if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
+        return Ok(false);
+    }
+    let mut child = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, Check::Worktree("submodule layout"))?;
+    if revision::head::<H>(&child.repo.layout)?.id != Some(target) {
+        return Ok(true);
+    }
+    child.repo.optional_locks = false;
+    let mut output = Vec::new();
+    let mut child = child.context(cwd, &mut output);
+    let status = crate::status::run(&mut child, &["--porcelain".into(), "--untracked-files=no".into()])?;
+    Ok(status != ExitStatus::Success || !output.is_empty())
 }
 
 fn install<H: HashKind>(
@@ -1713,8 +1730,16 @@ fn install_checked<H: HashKind>(
                 return Ok(false);
             }
             state.disk = if file.mode & 0o170000 == 0o040000 && next.is_some_and(|item| item.mode == 0o160000) {
-                // The gitlink changes, not the nested worktree. The writer
-                // will recognize the existing directory and leave it intact.
+                // The gitlink changes, not the nested worktree. Report local
+                // edits against the incoming link before taking the index lock.
+                if recursion.is_none()
+                    && let (Some(out), Some(link)) = (changes.as_deref_mut(), next)
+                    && modified_gitlink(ctx, path, link.id)?
+                {
+                    out.extend_from_slice(b"M\t");
+                    fori_diff::quote_path(out, path, high);
+                    out.push(b'\n');
+                }
                 Disk::Missing
             } else if file.mode & 0o170000 == 0o040000 && entry.is_some_and(|e| e.mode == 0o160000) {
                 if let Some(batch) = nested.as_ref().filter(|batch| batch.removes(path)) {

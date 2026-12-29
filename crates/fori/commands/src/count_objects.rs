@@ -280,7 +280,7 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
 }
 
 // Thresholds and integer rounding from Git strbuf.c:humanise_bytes.
-fn human(bytes: u128) -> String {
+pub(super) fn human(bytes: u128) -> String {
     if bytes > 1 << 30 {
         return format!("{}.{:02} GiB", bytes >> 30, (bytes % (1 << 30)) / 10_737_419);
     }

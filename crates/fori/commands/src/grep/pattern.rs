@@ -48,9 +48,12 @@ fn word(byte: &u8) -> bool {
     *byte == b'_' || byte.is_ascii_alphanumeric()
 }
 
+pub(crate) fn fixed(s: &[u8]) -> bool {
+    !s.iter().any(|b| b".*+?()[]{}\\^$|".contains(b))
+}
+
 impl Pattern {
     pub(crate) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
-        let fixed = |s: &[u8]| !s.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
         // Git recognizes this PCRE2 directive even on the literal fast path, except with -F.
         let bytes = match settings.syntax {
             Syntax::Basic | Syntax::Extended => bytes.strip_prefix(b"(*NO_JIT)").filter(|s| fixed(s)).unwrap_or(bytes),

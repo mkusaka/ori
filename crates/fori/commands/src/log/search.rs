@@ -77,7 +77,19 @@ impl<'a> Query<'a> {
                 Field::Committer => &mut committer,
             };
             for term in raw.split(|&b| b == b'\n') {
-                group.push(Pattern::compile(term, settings)?);
+                // For a boolean search a leading .* cannot change whether a
+                // literal occurs. Match bytes even in a non-UTF-8 output encoding.
+                if !colour
+                    && !self.fold
+                    && syntax != Syntax::Fixed
+                    && let Some(literal) = term.strip_prefix(b".*")
+                    && !literal.is_empty()
+                    && crate::grep::pattern::fixed(literal)
+                {
+                    group.push(Pattern::compile(literal, Settings { syntax: Syntax::Fixed, ..settings })?);
+                } else {
+                    group.push(Pattern::compile(term, settings)?);
+                }
             }
         }
         let colours = if colour && !self.invert { Some(ctx.colour("grep")?.force(true)) } else { None };

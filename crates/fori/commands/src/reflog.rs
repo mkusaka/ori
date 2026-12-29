@@ -64,7 +64,7 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
                 [cmd, tail @ ..] if cmd == "show" => tail,
                 _ => args,
             };
-            show(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?, args)
+            show(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?, args, false)
         }
     }
 }

@@ -56,6 +56,7 @@ pub(crate) fn show<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
+    rev_list: bool,
 ) -> Result<ExitStatus> {
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
     let path_args = paths;
@@ -79,11 +80,14 @@ pub(crate) fn show<H: HashKind>(
     let mut messages = super::search::Query::default();
     let mut all = false;
     let mut branches = Vec::new();
-    let mut limit = usize::MAX;
+    let mut limits = fori_history::Options::default();
+    let mut parents = false;
+    let mut count = false;
+    let mut shown = 0;
     let mut template: Option<&[u8]> = None;
     let mut multiline = None;
     let mut patch = false;
-    let mut abbreviate = true;
+    let mut abbreviate = !rev_list;
     let mut date = b"".as_slice();
     let separator = args
         .iter()
@@ -95,6 +99,17 @@ pub(crate) fn show<H: HashKind>(
     while let Some(value) = args.next() {
         match value {
             b"--no-color" => (),
+            b"-g" | b"--walk-reflogs" if rev_list => (),
+            b"--parents" => parents = true,
+            b"--count" if rev_list => count = true,
+            _ if crate::rev_list::walk_limit(&mut limits, value, &mut args)? => (),
+            _ if rev_list
+                && (value.starts_with(b"--pretty")
+                    || value.starts_with(b"--format")
+                    || matches!(value, b"--oneline" | b"-p" | b"--patch")) =>
+            {
+                return Err(Error::unsupported("rev-list reflog format"));
+            }
             b"-p" | b"--patch" => patch = true,
             b"-s" | b"--no-patch" => patch = false,
             _ if grep.option(value) => (),
@@ -132,12 +147,6 @@ pub(crate) fn show<H: HashKind>(
             _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
                 abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2))
             }
-            b"-n" | b"--max-count" => {
-                limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
-            }
-            [b'-', b'n', digits @ ..] | [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => {
-                limit = revision::number(digits)?
-            }
             _ if let Some(spec) = value.strip_prefix(b"--pretty=format:") => {
                 multiline = None;
                 template = Some(spec);
@@ -151,14 +160,15 @@ pub(crate) fn show<H: HashKind>(
                 template = Some(spec);
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
-            _ if value.starts_with(b"--max-count=") => {
-                limit = revision::number(value.strip_prefix(b"--max-count=").unwrap_or_default())?
-            }
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
             _ => targets.push(value),
         }
     }
-    let template = template.unwrap_or(if abbreviate { b"%h %gD: %gs" } else { b"%H %gD: %gs" });
+    if rev_list && targets.is_empty() && !all && branches.is_empty() {
+        return crate::help::usage_error(b"rev-list");
+    }
+    let oneline = template.is_none();
+    let template = template.unwrap_or(b" %gD: %gs");
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
@@ -181,7 +191,8 @@ pub(crate) fn show<H: HashKind>(
     let mut identity = Vec::new();
     let commit_date = if date.is_empty() { ctx.repo.config.get("log.date").unwrap_or_default() } else { date };
     let fields = compile(template, commit_date)?;
-    let mut standard = pretty::Format { abbrev: abbreviate, date: commit_date.to_vec(), ..Default::default() };
+    let mut standard =
+        pretty::Format { abbrev: abbreviate, show_parents: parents, date: commit_date.to_vec(), ..Default::default() };
     if let Some(style) = multiline {
         standard.style = style.to_vec();
     }
@@ -279,7 +290,7 @@ pub(crate) fn show<H: HashKind>(
             }
         }
     }
-    if logs.is_empty() {
+    if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
     }
     let store = ctx.display_objects::<H>()?;
@@ -322,10 +333,14 @@ pub(crate) fn show<H: HashKind>(
         }
         let (full, _, label, start, cutoff) = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
         let label = label.as_slice();
-        if limit == 0 {
+        if limits.max_count == Some(shown) {
             break;
         }
-        if record.new.is_null() {
+        if record.new.is_null()
+            || limits.since.is_some_and(|min| record.timestamp < min)
+            || limits.since_as_filter.is_some_and(|min| record.timestamp < min)
+            || limits.until.is_some_and(|max| record.timestamp > max)
+        {
             continue;
         }
         // reflog-walk.c:next_reflog_commit skips entries whose commit was
@@ -339,6 +354,10 @@ pub(crate) fn show<H: HashKind>(
         }
         store.read(&id, &mut raw)?;
         let original = fori_history::Commit::<H>::parse(&raw)?;
+        let n = original.parents().count();
+        if n < limits.parents.min || limits.parents.max.is_some_and(|max| n > max) {
+            continue;
+        }
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
@@ -379,6 +398,33 @@ pub(crate) fn show<H: HashKind>(
                 continue;
             }
         }
+        if limits.skip != 0 {
+            limits.skip -= 1;
+            continue;
+        }
+        shown += 1;
+        if count {
+            continue;
+        }
+        line.clear();
+        if oneline {
+            for oid in std::iter::once(id).chain(commit.parents().take(if parents { usize::MAX } else { 0 })) {
+                let short = abbreviate && (line.is_empty() || !rev_list);
+                if !line.is_empty() {
+                    line.push(b' ');
+                }
+                let hex = oid.hex();
+                line.extend_from_slice(if short {
+                    revision::abbreviated(&store, oid, &hex, minimum)?
+                } else {
+                    hex.as_bytes()
+                });
+            }
+            if rev_list {
+                ctx.line(&line)?;
+                continue;
+            }
+        }
         let entry = pretty::Entry {
             encoding,
             width: None,
@@ -391,7 +437,6 @@ pub(crate) fn show<H: HashKind>(
             notes: b"",
         };
         let who = pretty::Person::parse(record.committer, b"");
-        line.clear();
         for field in &fields {
             match field {
                 Field::Commit(fmt) => entry.render(fmt, &mut line)?,
@@ -463,7 +508,9 @@ pub(crate) fn show<H: HashKind>(
         } else {
             ctx.line(&line)?;
         }
-        limit = limit.saturating_sub(1);
+    }
+    if count {
+        writeln!(ctx.out, "{shown}").map_err(crate::output_error)?;
     }
     Ok(ExitStatus::Success)
 }

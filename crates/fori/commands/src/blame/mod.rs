@@ -44,6 +44,7 @@ struct Options {
     colours: colour::Colours,
     drivers: Option<Box<crate::diff_tree::drivers::Drivers>>,
     raw: bool,
+    date: Vec<u8>,
     mode: Mode,
     encoding: Option<crate::log::Encoding>,
     revision: Option<Vec<u8>>,
@@ -63,6 +64,7 @@ impl Options {
     fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
         let mut opts = Self {
             email: ctx.repo.config.boolean("blame.showemail", false)?,
+            date: ctx.repo.config.get("blame.date").unwrap_or(b"iso").to_vec(),
             show_root: ctx.repo.config.boolean("blame.showroot", false)?,
             blank_boundary: ctx.repo.config.boolean("blame.blankboundary", false)?,
             mark_ignored: ctx.repo.config.boolean("blame.markignoredlines", false)?,
@@ -137,6 +139,10 @@ impl Options {
                     let value = bytes.strip_prefix(b"--contents=").unwrap_or_default();
                     opts.contents = Some(std::ffi::OsStr::from_bytes(value).to_owned());
                 }
+                b"--date" => {
+                    opts.date = args.next().ok_or_else(|| Error::invalid("missing date format"))?.as_bytes().to_vec()
+                }
+                value if let Some(mode) = value.strip_prefix(b"--date=") => opts.date = mode.to_vec(),
                 b"--since" => {
                     let value = args.next().ok_or_else(|| Error::invalid("missing since date"))?;
                     opts.since = Some(since(value.as_bytes())?);

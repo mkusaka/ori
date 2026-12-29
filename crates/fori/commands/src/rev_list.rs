@@ -57,24 +57,7 @@ pub(crate) struct Listing<'a> {
     abbrev_commit: bool,
     abbrev: Option<usize>,
     children: bool,
-    patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
-}
-
-fn human_size(bytes: u64) -> String {
-    // Git uses strict unit thresholds and truncates rather than rounds GiB.
-    if bytes > 1 << 30 {
-        return format!("{}.{:02} GiB", bytes >> 30, (bytes % (1 << 30)) / 10_737_419);
-    }
-    let (n, shift, unit) = if bytes > 1 << 20 {
-        (bytes + 5243, 20, "MiB")
-    } else if bytes > 1024 {
-        (bytes + 5, 10, "KiB")
-    } else if bytes == 1 {
-        return "1 byte".into();
-    } else {
-        return format!("{bytes} bytes");
-    };
-    format!("{}.{:02} {unit}", n >> shift, ((n % (1 << shift)) * 100) >> shift)
+    pub(crate) patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
 // Revision limits are signed int options. Any negative ceiling is
@@ -85,6 +68,38 @@ fn limit(value: &[u8]) -> Result<Option<usize>> {
         .and_then(|s| s.parse::<i32>().ok())
         .ok_or_else(|| Error::invalid(format!("'{}': not an integer", String::from_utf8_lossy(value))))?;
     Ok(usize::try_from(n).ok())
+}
+
+pub(crate) fn walk_limit<'a>(
+    opts: &mut Options,
+    arg: &'a [u8],
+    args: &mut impl Iterator<Item = &'a [u8]>,
+) -> Result<bool> {
+    let mut parts = arg.splitn(2, |&b| b == b'=');
+    let key = parts.next().unwrap_or_default();
+    let mut value = || parts.next().or_else(|| args.next()).ok_or_else(|| Error::invalid("missing limit"));
+    match arg {
+        b"--merges" => opts.parents.min = 2,
+        b"--no-merges" => opts.parents.max = Some(1),
+        b"--no-min-parents" => opts.parents.min = 0,
+        b"--no-max-parents" => opts.parents.max = None,
+        b"-n" => opts.max_count = limit(value()?)?,
+        [b'-', b'n', n @ ..] => opts.max_count = limit(n)?,
+        [b'-', n @ ..] if n.first().is_some_and(u8::is_ascii_digit) => opts.max_count = limit(n)?,
+        _ => match key {
+            b"--max-count" => opts.max_count = limit(value()?)?,
+            b"--skip" => opts.skip = limit(value()?)?.unwrap_or_default(),
+            b"--min-parents" => opts.parents.min = limit(value()?)?.unwrap_or_default(),
+            b"--max-parents" => opts.parents.max = limit(value()?)?,
+            b"--since" | b"--after" => opts.since = Some(time(value()?)?),
+            b"--since-as-filter" => opts.since_as_filter = Some(time(value()?)?),
+            b"--until" | b"--before" => opts.until = Some(time(value()?)?),
+            b"--max-age" => opts.since = Some(number(value()?)? as u64),
+            b"--min-age" => opts.until = Some(number(value()?)? as u64),
+            _ => return Ok(false),
+        },
+    }
+    Ok(true)
 }
 
 pub(crate) fn time(value: &[u8]) -> Result<u64> {
@@ -234,38 +249,14 @@ impl<'a> Listing<'a> {
                     opts.ancestry_path = true;
                     list.anchors.push(name);
                 }
-                b"--merges" => opts.parents.min = 2,
-                b"--no-merges" => opts.parents.max = Some(1),
-                b"--no-min-parents" => opts.parents.min = 0,
-                b"--no-max-parents" => opts.parents.max = None,
-                b"-n" | b"--max-count" | b"--skip" | b"--min-parents" | b"--max-parents" => {
-                    let n = limit(args.next().ok_or_else(|| Error::invalid("missing count"))?)?;
-                    match arg {
-                        b"--skip" => opts.skip = n.unwrap_or_default(),
-                        b"--min-parents" => opts.parents.min = n.unwrap_or_default(),
-                        b"--max-parents" => opts.parents.max = n,
-                        _ => opts.max_count = n,
-                    }
-                }
-                [b'-', b'n', n @ ..] => opts.max_count = limit(n)?,
-                [b'-', n @ ..] if n.first().is_some_and(u8::is_ascii_digit) => opts.max_count = limit(n)?,
+                _ if walk_limit(opts, arg, &mut args)? => (),
                 _ if arg.starts_with(b"--") && arg.contains(&b'=') => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
-                    let value = pair.next().unwrap_or_default();
                     match key {
                         b"--branches" | b"--tags" | b"--remotes" | b"--glob" | b"--exclude" | b"--exclude-hidden" => {
                             list.revs.push(arg)
                         }
-                        b"--max-count" => opts.max_count = limit(value)?,
-                        b"--skip" => opts.skip = limit(value)?.unwrap_or_default(),
-                        b"--min-parents" => opts.parents.min = limit(value)?.unwrap_or_default(),
-                        b"--max-parents" => opts.parents.max = limit(value)?,
-                        b"--since" | b"--after" => opts.since = Some(time(value)?),
-                        b"--since-as-filter" => opts.since_as_filter = Some(time(value)?),
-                        b"--until" | b"--before" => opts.until = Some(time(value)?),
-                        b"--max-age" => opts.since = Some(number(value)? as u64),
-                        b"--min-age" => opts.until = Some(number(value)? as u64),
                         _ => return Err(Error::unsupported("rev-list option")),
                     }
                 }
@@ -454,6 +445,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let bound = bind_options(ctx, args)?;
     let args = bound.as_ref();
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
+    if flags.clone().any(|a| matches!(a.as_bytes(), b"-g" | b"--walk-reflogs")) {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => {
+                crate::log::show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, args, true)
+            }
+            Format::Sha256 => {
+                crate::log::show_reflog(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, args, true)
+            }
+        };
+    }
     if flags.clone().filter(|arg| *arg == "--graph" || *arg == "--no-graph").last().is_some_and(|arg| arg == "--graph")
         && flags
             .clone()
@@ -1290,7 +1291,7 @@ fn show<H: HashKind>(
         for id in ids {
             size = size.checked_add(store.storage(&id)?.0).ok_or_else(|| Error::corrupt("disk usage overflow"))?;
         }
-        let text = if list.human { human_size(size) } else { size.to_string() };
+        let text = if list.human { crate::count_objects::human(size.into()) } else { size.to_string() };
         ctx.line(text.as_bytes())?;
     } else if list.count {
         if list.sides {

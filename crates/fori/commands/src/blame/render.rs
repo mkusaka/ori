@@ -81,7 +81,19 @@ fn info<H: HashKind>(
         } else {
             result.who.extend_from_slice(author.name);
         }
-        date_value(author.date, if opts.raw { b"raw" } else { b"iso" }, &mut result.when)?;
+        let mode = if opts.raw { b"raw".as_slice() } else { &opts.date };
+        date_value(author.date, mode, &mut result.when)?;
+        let width = match mode.strip_suffix(b"-local").unwrap_or(mode) {
+            b"iso-strict" | b"iso8601-strict" => 25,
+            b"relative" => 22,
+            b"human" => 16,
+            b"rfc" | b"rfc2822" => 31,
+            b"default" | b"normal" | b"local" => 30,
+            b"raw" if !opts.raw => 16,
+            b"unix" => 10,
+            _ => 0,
+        };
+        result.when.resize(width.max(result.when.len()), b' ');
     } else {
         let details = &mut result.details;
         identity(details, "author", &author)?;

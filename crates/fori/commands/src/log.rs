@@ -55,9 +55,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             options.insert(0, "--no-abbrev-commit".into());
         }
         return match ctx.repo.layout.format {
-            fori_core::Format::Sha1 => show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options),
+            fori_core::Format::Sha1 => {
+                show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options, false)
+            }
             fori_core::Format::Sha256 => {
-                show_reflog(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options)
+                show_reflog(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options, false)
             }
         };
     }
@@ -785,6 +787,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if follow && !line_specs.is_empty() {
         return Err(Error::invalid("-L cannot be used with --follow"));
     }
+    // Rename following compares a destination to the literal pattern. An
+    // ordinary wildcard still filters history, but never becomes a filename.
+    let follow = follow && !list.patterns.as_ref().is_some_and(|spec| spec.single_wildcard());
     if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
         return Err(Error::unsupported("follow requires one path in forward order"));
     }

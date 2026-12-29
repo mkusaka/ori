@@ -341,6 +341,9 @@ impl Pathspec {
     pub fn has_wildcards(&self) -> bool {
         self.items.iter().any(|item| item.pattern.is_some())
     }
+    pub fn single_wildcard(&self) -> bool {
+        matches!(self.items.as_slice(), [item] if !item.magic.exclude && item.pattern.is_some())
+    }
     /// Repository-relative patterns, in argument order, before wildcard expansion.
     pub fn patterns(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         self.items.iter().map(|item| item.text.as_slice())
