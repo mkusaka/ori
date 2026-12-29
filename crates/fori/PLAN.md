@@ -4,7 +4,7 @@ Where things stand is in [STATUS.md](STATUS.md). The goal is fixed in [DESIGN.md
 
 ## Now
 
-1. **Nothing gets lost.** Finish the long runs of simultaneous writers, kills and random series at the newest commit. Extend the pairs that are stopped at chosen places, and the kills, to every place where a command writes, not to random ones. Errors of the disk (full, input/output) at every write.
+1. **Nothing gets lost.** First reproduce the six interrupted reference migrations in [the checkpoint](STATUS.md#december-29-checkpoint). Finish the long runs of simultaneous writers, kills and random series at the newest commit. Extend the pairs that are stopped at chosen places, and the kills, to every place where a command writes, not to random ones. Errors of the disk (full, input/output) at every write.
 2. **`gc` and `repack` at 1.2.** Measure the rewritten way, see which phase takes the rest (walk, copy, index, sync).
 3. **Operations close to Git's speed:** writing many files at once (`worktree add`, `clone`), `add` with a sparse index, `cherry-pick` and `revert`, `show` and `log` of a few commits, `reset` in small repositories.
 4. **More done by fori alone:** options that are refused today, most used first; every case of upstream's test suite is either passed alone or has its reason written down.

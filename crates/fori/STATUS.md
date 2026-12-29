@@ -1,5 +1,16 @@
 # Status
 
+## December 29 checkpoint
+
+[Resume work](HANDOFF.md) at [02372bc6](https://github.com/mkusaka/ori/commit/02372bc6). The macOS arm64 workspace gate passed formatting, source and workflow checks, Clippy and 350 tests with Git 2.98.0. Two diff tests requiring FORI_GIT_SOURCE were ignored. [Main CI](https://github.com/mkusaka/ori/actions/runs/52487884595) was pending at handoff. The inventory has 154 partial commands, five refusals and 19 exclusions. Plain HTTP requires the optional helper. HTTPS remains open.
+
+- **Recovery failure.** On 7aa8617f, [writer sites 0](https://github.com/mkusaka/ori/actions/runs/52478311530/job/162358232591) recovered 389/395 interruptions. All six failures were during migration to reftable. After renameat 2–5 Git could not open the repository. After 6–7 it could not resolve keep-tip. Permanent loss has not been established. Retest before relying on migration.
+- [Mixed series](https://github.com/mkusaka/ori/actions/runs/52470695665) matched 532/680 series on 0c8bfc37. The worker replayed the 148 differences on later local builds. 140 matched natively and eight matched with refusals. Repeat all 680 on one commit.
+- [Nested check](https://github.com/mkusaka/ori/actions/runs/52471781984) at 62a72132 had the same seven differences in each of four Linux arm64 configurations (1,096 scenarios each). Recheck look.short-history, notes-output.multipart, sequence.rebase-reschedule-merge, sequence.rebase-notes-fold, http.metadata and sparse.dirty-move.v2/v4. The SHA-1 files job recorded 1,035 exact matches, 37 wording differences and 17 refusals.
+- [Linux repack profile](https://github.com/mkusaka/ori/actions/runs/52474350594) measured a 1.478 s median. Separate sync measurements were 0.831 s for fori and 0.845 s for Git. Measure again after the changes to pack verification and copying. Keep publication order intact.
+
+## Earlier baseline (historical results and run states)
+
 As of 2026-12-29, 17:00 JST, `main` at [`170b208b`](https://github.com/mkusaka/ori/commit/170b208b). Numbers name the commit they were measured at; most are older than `main`.
 
 **In short:** the everyday commands work and are mostly faster than Git, `gc` and `repack` were 3 to 4 times slower when last measured. Several ways to lose data beside another Git were found and repaired today; the long runs that have to confirm the repairs are not finished. HTTPS is missing.
@@ -87,13 +98,13 @@ Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux ar
 
 Differences that are intended are listed with their reason in [COMMANDS.md](COMMANDS.md).
 
-## Being checked now
+## Earlier runs
 
 | Question | Run |
 |---|---|
 | Are the losses gone, for all kinds, on Linux and macOS? | [mixed-10](https://github.com/mkusaka/ori/actions/runs/52476891664) |
 | 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
 | All scenarios, tests and counts of system calls | [check-nested-1](https://github.com/mkusaka/ori/actions/runs/52471781984) |
-| Upstream's test suite | branch `fori-ci/official-daily-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
+| Upstream's test suite | [official-daily-1](https://github.com/mkusaka/ori/actions/runs/52476726442) |
 | Speed of `gc` and `repack` after the rewrite, by phase | [profile-upkeep-deltas-1](https://github.com/mkusaka/ori/actions/runs/52474350594) |
 | The watcher against full scans, last run | [watch-5](https://github.com/mkusaka/ori/actions/runs/52463081920) |
