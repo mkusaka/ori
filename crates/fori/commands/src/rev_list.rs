@@ -520,9 +520,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::unsupported("marked revision output with modified walk"));
     }
-    if (list.cherry_pick || list.cherry_mark) && list.has_paths() {
-        return Err(Error::unsupported("path-limited patch equivalence"));
-    }
     if list.nul && (header || children || bitmap || list.sides || list.cherry_mark) {
         return Err(Error::invalid("incompatible NUL-delimited revision output"));
     }

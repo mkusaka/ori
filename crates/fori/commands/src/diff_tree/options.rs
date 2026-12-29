@@ -112,6 +112,7 @@ pub(super) struct Options {
     pub dirstat: Option<super::dirstat::Settings>,
     pub pickaxe: Option<super::pickaxe::Search>,
     pub pickaxe_all: bool,
+    pub find_object: Option<Vec<u8>>,
     pub words: Option<Box<super::words::Words>>,
     pub drivers: Option<Box<super::drivers::Drivers>>,
     pub whitespace: Option<Box<super::colour::Rules>>,

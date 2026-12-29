@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, io::Write};
 #[derive(Default)]
 pub(super) struct Comparison<'a> {
     pub previous: Option<&'a [u8]>,
+    pub interdiff: Option<&'a [u8]>,
     pub cover: Option<bool>,
     pub auto_cover: bool,
     pub description: super::cover::Mode,
@@ -28,11 +29,12 @@ impl<'a> Comparison<'a> {
             match key {
                 b"format.subjectprefix"
                 | b"format.signature"
+                | b"format.outputdirectory"
                 | b"format.signaturefile"
                 | b"format.filenamemaxlength"
                 | b"format.suffix"
                     if value.is_some() => {}
-                b"format.signoff" | b"format.encodeemailheaders" | b"format.noprefix" => (),
+                b"format.useautobase" | b"format.signoff" | b"format.encodeemailheaders" | b"format.noprefix" => (),
                 b"format.from" => self.sender = super::headers::Sender::configured(value)?,
                 b"format.forceinbodyfrom" => self.force_from = fori_repo::config_boolean(value)?,
                 b"format.headers" | b"format.to" | b"format.cc" => {
@@ -100,6 +102,7 @@ impl<'a> Comparison<'a> {
                 self.range_notes.get_or_insert_with(Selection::default).add(name)
             }
             _ if let Some(name) = arg.strip_prefix(b"--range-diff=") => self.previous = Some(name),
+            _ if let Some(name) = arg.strip_prefix(b"--interdiff=") => self.interdiff = Some(name),
             _ if let Some(version) = arg.strip_prefix(b"-v").or_else(|| arg.strip_prefix(b"--reroll-count=")) => {
                 self.reroll(version)?;
             }
@@ -117,6 +120,68 @@ impl<'a> Comparison<'a> {
     }
 }
 type Message = (Vec<u8>, Vec<u8>, Vec<u8>);
+pub(super) fn base_info<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    history: &mut fori_history::History<'_, H>,
+    ids: &[Id<H>],
+    name: &[u8],
+    optional: bool,
+) -> Result<Vec<u8>> {
+    let Some(&tip) = ids.first() else { return Ok(Vec::new()) };
+    let base = if name == b"auto" {
+        let upstream = match crate::ranges::commit(ctx, store, b"@{upstream}") {
+            Ok(id) => id,
+            Err(e) if optional && matches!(e.reason(), fori_core::Reason::Invalid(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let bases = history.merge_bases(tip, &[upstream])?;
+        match bases.as_slice() {
+            [base] => *base,
+            _ if optional => return Ok(Vec::new()),
+            _ => return Err(Error::invalid("no unique merge base with upstream")),
+        }
+    } else {
+        crate::ranges::commit(ctx, store, name)?
+    };
+    let included = ids.iter().copied().collect::<std::collections::HashSet<_>>();
+    let mut raw = Vec::new();
+    for &id in ids {
+        store.read(&id, &mut raw)?;
+        let parent = fori_history::Commit::<H>::parse(&raw)?.parents().next();
+        if id == base || (!parent.is_some_and(|p| included.contains(&p)) && !history.is_ancestor(base, id)?) {
+            if optional {
+                return Ok(Vec::new());
+            }
+            return Err(Error::invalid("base must be an ancestor outside the patch series"));
+        }
+    }
+    let mut patches = Vec::new();
+    let mut fingerprints = crate::patch_id::Fingerprints::default();
+    let mut scratch = Vec::new();
+    for id in history.excluding(ids, &[base], Default::default())? {
+        let id = id?;
+        if included.contains(&id) {
+            continue;
+        }
+        store.read(&id, &mut raw)?;
+        let commit = fori_history::Commit::<H>::parse(&raw)?;
+        if commit.parents().nth(1).is_some() {
+            continue;
+        }
+        if patches.len() >= 65_536 {
+            return Err(Error::unsupported("too many prerequisite patches"));
+        }
+        let parent = commit.parents().next().map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
+        patches.push(fingerprints.compute(store, parent, commit.tree, false)?);
+    }
+    let mut info = format!("\nbase-commit: {base}\n").into_bytes();
+    for patch in patches.into_iter().rev() {
+        writeln!(info, "prerequisite-patch-id: {patch}").map_err(output_error)?;
+    }
+    Ok(info)
+}
+
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Mail<'_>,
@@ -127,28 +192,50 @@ pub(super) fn prepare<H: HashKind>(
 ) -> Result<bool> {
     let spec = &opts.comparison;
     let Some(&tip) = ids.first() else { return Ok(false) };
-    let cover = spec.cover.unwrap_or((spec.auto_cover || spec.previous.is_some()) && series.len() > 1);
-    if !cover && spec.previous.is_none() {
+    let comparison = spec.previous.or(spec.interdiff);
+    let cover = spec.cover.unwrap_or((spec.auto_cover || comparison.is_some()) && series.len() > 1);
+    if !cover && comparison.is_none() {
         return Ok(false);
     }
     if !cover && series.len() > 1 {
-        return Err(Error::invalid("--range-diff requires --cover-letter or single patch"));
+        let flag = if spec.interdiff.is_some() { "--interdiff" } else { "--range-diff" };
+        return Err(Error::invalid(format!("{flag} requires --cover-letter or single patch")));
     }
     let mut comment = Vec::new();
-    if let Some(prior) = spec.previous {
-        let base = base.ok_or_else(|| Error::unsupported("root range-diff commentary"))?;
-        comment.extend_from_slice(b"\nRange-diff");
+    let store = ctx.objects::<H>()?;
+    if let Some(prior) = comparison {
+        comment.extend_from_slice(if spec.interdiff.is_some() { b"\nInterdiff" } else { b"\nRange-diff" });
         if let Some(v) = spec.version.and_then(|v| revision::number(v).ok()).and_then(|v| v.checked_sub(1)) {
             write!(comment, " against v{v}").map_err(output_error)?;
         }
         comment.extend_from_slice(b":\n");
-        comment.extend_from_slice(&crate::range_diff::commentary::<H>(
-            ctx,
-            prior,
-            base.hex().as_bytes(),
-            tip.hex().as_bytes(),
-            spec.range_notes.as_ref().unwrap_or(&spec.notes),
-        )?);
+        if spec.interdiff.is_some() {
+            let before = crate::ranges::commit(ctx, &store, prior)?;
+            let tree = revision::tree(&store, tip, &mut Vec::new())?;
+            let mut patch = Vec::new();
+            LogDiff::parse(ctx, &["-p".into(), "--no-color".into()])?.render(
+                &store,
+                minimum,
+                Some(before),
+                tree,
+                &mut patch,
+            )?;
+            for line in patch.split_inclusive(|&c| c == b'\n') {
+                if !cover {
+                    comment.extend_from_slice(b"  ");
+                }
+                comment.extend_from_slice(line);
+            }
+        } else {
+            let base = base.ok_or_else(|| Error::unsupported("root range-diff commentary"))?;
+            comment.extend_from_slice(&crate::range_diff::commentary::<H>(
+                ctx,
+                prior,
+                base.hex().as_bytes(),
+                tip.hex().as_bytes(),
+                spec.range_notes.as_ref().unwrap_or(&spec.notes),
+            )?);
+        }
     }
     if !cover {
         if let Some((_, _, content)) = series.first_mut() {
@@ -161,7 +248,6 @@ pub(super) fn prepare<H: HashKind>(
         }
         return Ok(false);
     }
-    let store = ctx.objects::<H>()?;
     let mut header = b"From ".to_vec();
     if opts.zero {
         header.extend(std::iter::repeat_n(b'0', H::LEN * 2));

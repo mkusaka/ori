@@ -18,9 +18,20 @@ pub(super) fn show<H: HashKind>(
     let reverse = std::mem::take(&mut list.walk.reverse);
     let first = list.walk.first_parent;
     let mut entries = Vec::new();
+    let paths = list.walk.paths.clone();
+    let include = |path: &[u8]| {
+        if let Some(spec) = &list.patterns {
+            return spec.matches(path, None);
+        }
+        Ok(paths.is_empty()
+            || paths.iter().any(|p| path == p || path.strip_prefix(p.as_slice()).is_some_and(|s| s.starts_with(b"/"))))
+    };
     let mut comparison = if (list.cherry_pick || list.cherry_mark) && !range.left.is_empty() {
         let [a, b] = range.tips.as_slice() else { return Err(fori_core::Error::unsupported("multiple cherry ranges")) };
-        Some((Upstream::collect(store, history, *a, *b)?, Upstream::collect(store, history, *b, *a)?))
+        Some((
+            Upstream::filtered(store, history, *a, *b, &paths, Some(&include))?,
+            Upstream::filtered(store, history, *b, *a, &paths, Some(&include))?,
+        ))
     } else {
         None
     };

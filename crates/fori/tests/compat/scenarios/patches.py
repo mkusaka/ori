@@ -261,6 +261,81 @@ def am_conflict(r):
     yield step('am', '--continue')
 
 
+def path_cherry(r):
+    r.write('dir/f', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('dir/f', b'same\n')
+    r.write('other', b'left\n')
+    r.setup('add', '.')
+    left = r.setup('commit-tree', r.setup('write-tree').strip().decode(), '-p', 'HEAD', data=b'left\n').strip().decode()
+    r.write('other', b'right\n')
+    r.setup('commit', '-qam', 'right')
+    for name in ('dir/f', 'dir', 'dir/*', 'other'):
+        yield step('rev-list', '--left-right', '--cherry-pick', left + '...HEAD', '--', name)
+    yield step('rev-list', '--count', '--cherry-mark', left + '...HEAD', '--', 'dir/f')
+
+
+def remerge(r):
+    r.write('dir/file', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+
+    def commit(content, *parents):
+        r.write('dir/file', content)
+        r.setup('add', '.')
+        tree = r.setup('write-tree').strip().decode()
+        return r.setup('commit-tree', tree, *parents, data=content).strip().decode()
+
+    left = commit(b'left\n', '-p', 'HEAD')
+    right = commit(b'right\n', '-p', 'HEAD')
+    result = commit(b'resolved\n', '-p', left, '-p', right)
+    yield step('show', '--oneline', '--remerge-diff', result)
+    yield step('log', '-1', '--remerge-diff', '--oneline', result, '--', 'dir/file')
+    yield step('show', '--oneline', '--remerge-diff', '--diff-filter=U', result)
+    yield step('show', '--remerge-diff', '--find-object=HEAD', result)
+    yield step('show', '--remerge-diff', '-Sabsent', '--all')
+
+
+def clipped_log(r):
+    r.write('file', b'outside\nold line\ntail\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'root')
+    r.write('file', b'not shown\nnew line\ntail\n')
+    r.setup('commit', '-qam', 'edit')
+    r.write('file', b'not shown\nnew   line\ntail\n')
+    r.setup('commit', '-qam', 'spacing')
+    yield step('show', '--all', '--oneline', '--no-patch')
+    yield step('log', '--output=history', '-L2,2:file')
+    yield step('log', '--graph', '--oneline', '-L2,2:file')
+    yield step('log', '-1', '-R', '--format=', '-L2,2:file')
+    yield step('log', '--format=%s', '-L2,2:file', '--find-object=' + r.setup('rev-parse', 'HEAD:file').strip().decode())
+    for flag in ('--word-diff', '--no-prefix', '--full-index', '-w', '--raw', '--name-status',
+                 '--diff-filter=M', '--diff-filter=A', '-Snew', '-Gold', '--color=always', '--stat', '--stat=20'):
+        yield step('log', '--format=', '-L2,2:file', flag)
+
+
+def mail_details(r):
+    r.write('f', b'base\n')
+    r.setup('add', '.')
+    name = 'Foö ' + 'Bar Foo ' * 13 + 'Bar'
+    commit = r.setup('commit-tree', r.setup('write-tree').strip().decode(),
+                     data=b'subject\n\nFrom \nFrom  \nFrom text\n').strip().decode()
+    yield step('format-patch', '--stdout', '--root', '--pretty=mboxrd', commit)
+    r.setup('commit', '-qm', 'long name', '--author', name + ' <test@example.org>')
+    yield step('-c', 'format.encodeEmailHeaders=false', 'format-patch', '--stdout', '--root')
+    yield step('-c', 'format.noprefix=invalid', 'format-patch', '--stdout', '-1')
+    r.write('f', b'prerequisite\n')
+    r.setup('commit', '-qam', 'prerequisite')
+    r.write('f', b'patch\n')
+    r.setup('commit', '-qam', 'patch')
+    yield step('format-patch', '--stdout', '--base=HEAD~2', '-1')
+    yield step('format-patch', '--stdout', '--rfc=-(WIP)', '-1')
+    yield step('format-patch', '--stdout', '--interdiff=HEAD~2', '-1')
+    yield step('format-patch', '--stdout', '--cover-letter', '--interdiff=HEAD~2', '-v2', '-1')
+    yield step('-c', 'format.outputDirectory=patches', 'format-patch', '-1')
+
+
 def diff_pair_options(r):
     one, two = b'alpha\n' * 90, b'bravo\n' * 90
     r.write('a', one)
@@ -637,6 +712,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
          'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,
          'patches.diff-pair-options': diff_pair_options,
+         'patches.path-cherry': path_cherry,
+         'patches.remerge': remerge,
+         'patches.clipped-log': clipped_log,
+         'patches.mail-details': mail_details,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,

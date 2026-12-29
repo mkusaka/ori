@@ -51,6 +51,7 @@ commands/src/format_patch.rs File::create file.write_all*2 fs::create_dir_all
 commands/src/fsck.rs .persist TempFile::new fs::create_dir writeln!
 commands/src/gc.rs Lock::take fs::remove_file*3 lock.commit lock.write_all write!
 commands/src/index_pack.rs .persist
+commands/src/log.rs file.write_all
 commands/src/log/tests.rs fs::create_dir fs::remove_dir_all
 commands/src/mail/info.rs fs::write
 commands/src/mail/split.rs File::create_new

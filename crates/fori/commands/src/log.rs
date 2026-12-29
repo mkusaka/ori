@@ -259,6 +259,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut follow = None;
     let mut follow_merges = false;
     let mut output = false;
+    let mut destination = None;
     let mut zero = false;
     let mut fallback = None;
     use crate::grep::pattern::Syntax;
@@ -269,7 +270,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut status_filter = false;
     let mut source_header = false;
     let mut all = false;
-    let mut object = false;
+    let mut object = None;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         let arg = a.as_bytes();
@@ -398,7 +399,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             b"--pickaxe-regex" => diff.push(a.clone()),
             b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
             b"--pickaxe-all" => all = true,
-            _ if arg.starts_with(b"--find-object=") => object = true,
+            _ if let Some(value) = arg.strip_prefix(b"--find-object=") => object = Some(value.to_vec()),
             b"--default" => {
                 fallback = Some(iter.next().ok_or_else(|| Error::invalid("missing default revision"))?.as_bytes());
             }
@@ -500,7 +501,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                     Some(b"1" | b"first-parent") => Some(MergeDiff::First),
                     Some(b"off" | b"none") => Some(MergeDiff::Off),
                     Some(b"c" | b"combined" | b"cc" | b"dense-combined") => Some(MergeDiff::Combined),
-                    Some(b"r" | b"remerge") => return Err(Error::unsupported("remerge diff")),
+                    Some(b"r" | b"remerge") => Some(MergeDiff::Remerge),
                     _ if !per_parent => Some(MergeDiff::Separate),
                     _ => None,
                 };
@@ -514,6 +515,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 non_dense = matches!(arg, b"-c" | b"--diff-merges=c" | b"--diff-merges=combined");
                 merge_diff = Some(MergeDiff::Combined);
                 if matches!(arg, b"-c" | b"--cc") {
+                    output = true;
+                    diff.push("-p".into());
+                }
+            }
+            b"--remerge-diff" | b"--diff-merges=remerge" | b"--diff-merges=r" => {
+                merge_diff = Some(MergeDiff::Remerge);
+                if arg == b"--remerge-diff" {
                     output = true;
                     diff.push("-p".into());
                 }
@@ -550,6 +558,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 output = true;
                 diff.push(a.clone());
             }
+            _ if let Some(path) = arg.strip_prefix(b"--output=") => {
+                destination = Some(ctx.cwd.join(std::ffi::OsStr::from_bytes(path)))
+            }
             b"--output-indicator-new" | b"--output-indicator-old" | b"--output-indicator-context" => {
                 diff.push(a.clone());
                 diff.push(iter.next().ok_or_else(|| Error::invalid("missing output indicator"))?.clone());
@@ -583,6 +594,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 diff.push(a.clone());
             }
             b"-w"
+            | b"-R"
             | b"-a"
             | b"--text"
             | b"-b"
@@ -640,11 +652,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     if fmt.style == b"raw" && !explicit_abbrev {
         fmt.abbrev = false;
     }
-    if object && (pickaxe || all) {
+    if object.is_some() && (pickaxe || all) {
         return Err(Error::invalid("options cannot be used together"));
     }
-    if object {
-        return Err(Error::unsupported("--find-object"));
+    if destination.is_some() && (line_specs.is_empty() || show) {
+        return Err(Error::unsupported("log output outside line history"));
     }
     if all && pickaxe {
         diff.insert(0, "--pickaxe-all".into());
@@ -762,19 +774,28 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
         }
     }
+    if follow && !line_specs.is_empty() {
+        return Err(Error::invalid("-L cannot be used with --follow"));
+    }
     if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
         return Err(Error::unsupported("follow requires one path in forward order"));
     }
-    if status_filter && (merge_diff.is_some_and(|mode| mode != MergeDiff::Off) || list.walk.first_parent) {
+    let remerge = merge_diff == Some(MergeDiff::Remerge);
+    if !remerge && status_filter && (merge_diff.is_some_and(|mode| mode != MergeDiff::Off) || list.walk.first_parent) {
         return Err(Error::unsupported("log diff-filter with merge comparisons"));
     }
-    let pickaxe = pickaxe || status_filter;
-    if pickaxe && show || (pickaxe || filter.is_some()) && (follow || list.walk.reverse) {
+    let pickaxe = pickaxe || status_filter || object.is_some();
+    if pickaxe && show && !remerge || (pickaxe || filter.is_some()) && (follow || list.walk.reverse) {
         return Err(Error::unsupported("log search with show, follow or reverse"));
     }
     // `show` defaults to no walk, but an explicit count or a range
     // asks for ordinary history traversal with show's patch defaults.
+    let show_tips = show && list.walk.max_count.is_none() && list.revs.contains(&b"--all".as_slice());
+    if show_tips {
+        list.no_walk = Some(true);
+    }
     let objects_only = show
+        && !show_tips
         && list.walk.max_count.is_none()
         && !list.revs.iter().any(|rev| {
             rev.starts_with(b"^")
@@ -788,7 +809,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         if fold && pickaxe {
             diff.insert(0, "-i".into());
         }
-        if !output || no_patch {
+        if (!output || no_patch) && line_specs.is_empty() {
             diff.insert(0, "--quiet".into());
             if !output {
                 diff.insert(0, "--name-only".into());
@@ -801,22 +822,24 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         && !output
         && !no_patch
         && !per_parent
-        && matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Separate | MergeDiff::Combined));
+        && matches!(
+            merge_diff,
+            Some(MergeDiff::First | MergeDiff::Separate | MergeDiff::Combined | MergeDiff::Remerge)
+        );
     if !line_specs.is_empty() {
         if list.has_paths() || follow {
             return Err(Error::invalid("-L cannot be used with pathspec or --follow"));
         }
-        if list.walk.reverse
-            || graph.enabled
-            || graph.boundary
-            || list.no_walk.is_some()
-            || diff.iter().any(|a| !matches!(a.as_bytes(), b"-M" | b"--find-renames" | b"-p" | b"--patch"))
-        {
-            return Err(Error::unsupported("line history with modified diff or traversal"));
+        if list.walk.reverse || graph.boundary || list.no_walk.is_some() {
+            return Err(Error::unsupported("line history with modified traversal"));
         }
     }
-    let diff = if line_specs.is_empty() && (pickaxe || show_paths || merge_only || !no_patch && (output || show)) {
-        Some(LogDiff::parse(ctx, &diff)?.non_dense(non_dense))
+    let diff = if !line_specs.is_empty() || pickaxe || show_paths || merge_only || !no_patch && (output || show) {
+        let parsed = LogDiff::parse(ctx, &diff)?.non_dense(non_dense);
+        if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
+            return Err(Error::invalid("-L does not yet support the requested diff format"));
+        }
+        Some(parsed)
     } else if follow {
         Some(LogDiff::parse(ctx, &["--name-only".into(), "--quiet".into()])?)
     } else {
@@ -834,6 +857,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         .enabled
         .get_or_insert_with(|| fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
     let opts = Options {
+        destination,
+        object,
         line_specs,
         no_patch,
         graph,
@@ -873,6 +898,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
 }
 #[derive(Clone, Copy, PartialEq)]
 enum MergeDiff {
+    Remerge,
     Separate,
     Off,
     First,
@@ -880,6 +906,8 @@ enum MergeDiff {
 }
 
 struct Options {
+    destination: Option<std::path::PathBuf>,
+    object: Option<Vec<u8>>,
     line_specs: Vec<Vec<u8>>,
     no_patch: bool,
     graph: graph::Settings,
@@ -1075,6 +1103,15 @@ fn decorations<H: HashKind>(
 
 fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Options) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
+    if let Some(name) = &opts.object
+        && let Some(diff) = &mut opts.diff
+    {
+        let id = match Id::<H>::from_hex(name) {
+            Some(id) => id,
+            None => revision::resolve_in(ctx, name, &store)?.id,
+        };
+        diff.find_object(id);
+    }
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
     // queue, parent prefetch or commit-graph.
@@ -1270,8 +1307,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if list.walk.order == fori_history::Order::Default {
             list.walk.order = fori_history::Order::Topo;
         }
-        let mut trace = lines::Trace::start(ctx, &store, *tip, opts.line_specs, minimum)?;
-        if opts.fmt.show_parents
+        let diff = opts.diff.take().ok_or_else(|| Error::invalid("missing line diff"))?;
+        let mut trace = lines::Trace::start(ctx, &store, *tip, opts.line_specs, minimum, diff)?;
+        if (opts.fmt.show_parents || opts.graph.enabled)
             && let Some(history) = &mut history
         {
             let mut full = list.walk.clone();
@@ -1369,7 +1407,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
     // Nested patch generation can refuse a later child. Do not emit an
     // earlier page in that case; keep the normal history walk streaming.
-    let defer = opts.diff.as_ref().is_some_and(LogDiff::child_patches);
+    let defer = opts.destination.is_some() || opts.diff.as_ref().is_some_and(LogDiff::child_patches);
     while remaining != 0 {
         if !ahead.ids().is_empty() {
             page = std::mem::take(&mut ahead);
@@ -1448,7 +1486,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let preselect = opts.pickaxe || opts.show_paths && !merge;
             if preselect && let Some(diff) = &opts.diff {
                 patch.clear();
-                if merge || !diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, None)? {
+                let matched = if merge {
+                    opts.merge_diff == MergeDiff::Remerge && diff.remerge(ctx, &store, minimum, &commit, &mut patch)?
+                } else {
+                    diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, None)?
+                };
+                if !matched {
                     continue;
                 }
             }
@@ -1702,6 +1745,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 if combined {
                     patch.clear();
                     diff.merge(&store, minimum, &entry.commit, &mut patch)?;
+                } else if merge && opts.merge_diff == MergeDiff::Remerge && !preselect {
+                    patch.clear();
+                    diff.remerge(ctx, &store, minimum, &entry.commit, &mut patch)?;
                 } else if follow.is_none() && !preselect {
                     patch.clear();
                     diff.render_follow(Some(ctx), &trees, minimum, (parent, entry.commit.tree), &mut patch, None)?;
@@ -1790,14 +1836,21 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             break;
         }
     }
-    if defer {
+    if let Some(path) = &opts.destination {
+        use std::io::Write;
+        let mut file = crate::diff_tree::output_file(path)?;
+        file.write_all(&out).map_err(output_error)?;
+    } else if defer {
         ctx.out.write_all(&out).map_err(output_error)?;
     }
-    for source in notes {
-        source.publish(&store)?;
-    }
-    if let Some(diff) = &opts.diff {
-        diff.publish_cache(ctx);
+    // A remerge must not leave even optional notes or textconv cache objects behind.
+    if opts.merge_diff != MergeDiff::Remerge {
+        for source in notes {
+            source.publish(&store)?;
+        }
+        if let Some(diff) = &opts.diff {
+            diff.publish_cache(ctx);
+        }
     }
     #[cfg(test)]
     tests::READS.set(history.as_ref().map_or(0, fori_history::History::object_reads));

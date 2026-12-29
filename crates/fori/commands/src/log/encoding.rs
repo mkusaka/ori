@@ -64,32 +64,13 @@ impl Codec {
     }
 }
 
-// Apple iconv transliterates Latin letters when a western single-byte
-// output has no exact character. Other platforms report conversion failure.
-#[cfg(target_os = "macos")]
-fn western_fallback(codec: Codec, text: &str) -> Option<Vec<u8>> {
-    use unicode_normalization::UnicodeNormalization;
-    if !matches!(codec, Codec::Latin1) && !matches!(codec, Codec::Legacy(c) if c == encoding_rs::WINDOWS_1252) {
-        return None;
+#[test]
+fn unrepresentable_commit_keeps_header_and_message() -> Result<()> {
+    let raw = b"encoding ISO-8859-2\n\n\xb3\xf3d\xbc\n";
+    for label in [b"ISO-8859-1".as_slice(), b"windows-1252"] {
+        assert_eq!(Encoding::parse(label)?.convert(Some(b"ISO-8859-2"), raw, &mut Vec::new())?, raw);
     }
-    let mut bytes = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        if let Ok(b) = u8::try_from(c) {
-            bytes.push(b);
-        } else if matches!(c, 'ł' | 'Ł') {
-            bytes.push(if c == 'ł' { b'l' } else { b'L' });
-        } else if ('\u{100}'..='\u{17f}').contains(&c) {
-            let mut parts = c.nfd();
-            let base = parts.next().filter(char::is_ascii_alphabetic)?;
-            if parts.next()? == '\u{301}' {
-                bytes.push(0xb4);
-            }
-            bytes.push(base as u8);
-        } else {
-            return None;
-        }
-    }
-    Some(bytes)
+    Ok(())
 }
 
 impl Encoding {
@@ -108,10 +89,7 @@ impl Encoding {
         // Failed conversions retain the entire original object, including its
         // declared encoding. Never introduce replacement characters or NCRs.
         let Some(text) = from.decode(raw) else { return Ok(raw) };
-        let encoded = self.codec.encode(&text);
-        #[cfg(target_os = "macos")]
-        let encoded = encoded.or_else(|| western_fallback(self.codec, &text).map(Cow::Owned));
-        let Some(bytes) = encoded else { return Ok(raw) };
+        let Some(bytes) = self.codec.encode(&text) else { return Ok(raw) };
         buf.clear();
         let mut rest = bytes.as_ref();
         if source.is_some() {

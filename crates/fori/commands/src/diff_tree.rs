@@ -14,6 +14,7 @@ pub(crate) mod no_index;
 pub(crate) mod options;
 mod pickaxe;
 pub(crate) mod queue;
+mod remerge;
 mod render;
 mod rewrite;
 pub(crate) mod stats;
@@ -355,25 +356,29 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }?;
     if let Some(bytes) = buffered {
         if let Some(path) = dest {
-            use rustix::fs::{Mode, OFlags};
-            // Do not create or truncate a destination before the comparison succeeds.
-            let fd = rustix::fs::open(
-                &path,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                Mode::from_raw_mode(0o666),
-            )
-            .map_err(|e| Error::io("open diff output", &path, e.into()))?;
-            let mut file = std::fs::File::from(fd);
-            if !file.metadata().map_err(output_error)?.is_file() {
-                return Err(Error::invalid("expected regular diff output file"));
-            }
-            file.set_len(0).map_err(output_error)?;
-            opts.write_output(&mut file, &bytes)?;
+            opts.write_output(&mut output_file(&path)?, &bytes)?;
         } else {
             opts.write_output(ctx.out, &bytes)?;
         }
     }
     Ok(status)
+}
+
+// Do not create or truncate a destination before the comparison succeeds.
+pub(crate) fn output_file(path: &std::path::Path) -> Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o666),
+    )
+    .map_err(|e| Error::io("open diff output", path, e.into()))?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata().map_err(output_error)?.is_file() {
+        return Err(Error::invalid("expected regular diff output file"));
+    }
+    file.set_len(0).map_err(output_error)?;
+    Ok(file)
 }
 
 struct Output<'a, H: HashKind> {
@@ -433,7 +438,7 @@ impl<H: HashKind> Output<'_, H> {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
-        if self.queue.pairs.is_empty() {
+        if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
             return Ok(());
         }
         let opts = self.opts;
@@ -450,6 +455,11 @@ impl<H: HashKind> Output<'_, H> {
         } else {
             self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
         }
+        if let Some(object) = &opts.find_object {
+            self.queue
+                .pairs
+                .retain(|p| [p.old, p.new].iter().any(|item| item.mode != 0 && item.id.as_bytes() == object));
+        }
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
         if opts.statuses.active() {
@@ -460,11 +470,14 @@ impl<H: HashKind> Output<'_, H> {
                 }
             } else {
                 self.queue.pairs.retain(|p| opts.statuses.matches(p.status));
-                if self.queue.pairs.is_empty() {
+                if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
                     self.queue.clear();
                     return Ok(());
                 }
             }
+        }
+        if !self.render.conflicts.is_empty() {
+            self.conflict_headers()?;
         }
         if opts.order.is_some() {
             let paths = &self.queue.paths;
@@ -861,6 +874,58 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
+    pub(crate) fn find_object<H: HashKind>(&mut self, id: Id<H>) {
+        self.opts.find_object = Some(id.as_bytes().to_vec());
+    }
+
+    pub(crate) fn has_stats(&self) -> bool {
+        self.opts.stat || self.opts.numstat || self.opts.shortstat || self.opts.dirstat.is_some()
+    }
+
+    pub(crate) fn line_options(&self) -> (fori_diff::text::Options<'_>, bool) {
+        (self.opts.unified.diff, self.opts.reverse)
+    }
+
+    pub(crate) fn clipped<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        change: Change<'_, H>,
+        from: &[u8],
+        body: Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let mut queue = Queue::default();
+        queue.add(change, self.opts.reverse);
+        if from != change.path
+            && let Some(pair) = queue.pairs.first_mut()
+        {
+            let start = queue.paths.len();
+            queue.paths.extend_from_slice(from);
+            let mut source = start..queue.paths.len();
+            if self.opts.reverse {
+                std::mem::swap(&mut pair.path, &mut source);
+            }
+            pair.from = Some(source);
+        }
+        let mut render = Render::default();
+        render.clipped = Some(body);
+        let mut output = Output {
+            store,
+            opts: &self.opts,
+            paths: &self.paths,
+            batches: Batches::new(store, minimum, false, self.high),
+            links: None,
+            queue,
+            render,
+            out,
+            header: None,
+            changed: false,
+        };
+        output.flush()?;
+        Ok(output.changed)
+    }
+
     pub(crate) fn converted<'a>(&self, path: &[u8], bytes: &'a [u8], mode: u32) -> Result<std::borrow::Cow<'a, [u8]>> {
         if let Some(drivers) = &self.opts.drivers {
             drivers.choose(path, mode).convert(path, bytes, mode, false)
@@ -1052,6 +1117,7 @@ impl LogDiff {
                 patch: false,
                 names: Names::None,
                 pickaxe: None,
+                find_object: None,
                 ignored: self.opts.ignored.clone(),
                 order: self.opts.order.clone(),
                 rotate: self.opts.rotate.clone(),

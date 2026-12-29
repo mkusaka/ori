@@ -13,20 +13,32 @@ struct Candidate<H: HashKind> {
     digest: Option<Id<H>>,
 }
 
-pub(crate) struct Upstream<H: HashKind> {
+pub(crate) struct Upstream<'a, H: HashKind> {
     entries: HashMap<Id<H>, Vec<Candidate<H>>>,
-    fingerprints: Fingerprints,
+    fingerprints: Fingerprints<'a>,
 }
 
-impl<H: HashKind> Upstream<H> {
+impl<'a, H: HashKind> Upstream<'a, H> {
     pub(crate) fn collect(
         store: &ObjectStore<H>,
         history: &mut History<'_, H>,
         upstream: Id<H>,
         head: Id<H>,
     ) -> Result<Self> {
+        Self::filtered(store, history, upstream, head, &[], None)
+    }
+
+    pub(crate) fn filtered(
+        store: &ObjectStore<H>,
+        history: &mut History<'_, H>,
+        upstream: Id<H>,
+        head: Id<H>,
+        paths: &[Vec<u8>],
+        include: Option<super::trees::Include<'a>>,
+    ) -> Result<Self> {
         let mut result = Self { entries: HashMap::new(), fingerprints: Fingerprints::default() };
-        let mut opts = Options::default();
+        result.fingerprints.include = include;
+        let mut opts = Options { paths: paths.to_vec(), ..Default::default() };
         opts.parents.max = Some(1);
         let mut walk = history.excluding(&[upstream], &[head], opts)?;
         let mut page = Page::default();

@@ -9,8 +9,11 @@ use fori_diff::{
 use fori_odb::ObjectStore;
 use std::io::Write;
 
+pub(super) type Include<'a> = &'a dyn Fn(&[u8]) -> Result<bool>;
+
 #[derive(Default)]
-pub(crate) struct Fingerprints {
+pub(crate) struct Fingerprints<'a> {
+    pub(super) include: Option<Include<'a>>,
     workspace: Workspace,
     old: Vec<u8>,
     new: Vec<u8>,
@@ -32,7 +35,7 @@ fn compact(bytes: &mut Vec<u8>) {
     bytes.retain(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
 }
 
-impl Fingerprints {
+impl Fingerprints<'_> {
     // The internal patch ID uses unquoted names, no rename detection and
     // no indent heuristic. Header-only IDs avoid loading unrelated blobs.
     pub(crate) fn compute<H: HashKind>(
@@ -44,6 +47,11 @@ impl Fingerprints {
     ) -> Result<Id<H>> {
         let mut patch = Patch::<H>::default();
         tree_to_tree(&stage::Store(store), base, Some(tree), |change| {
+            if let Some(include) = self.include
+                && !include(change.path)?
+            {
+                return Ok(());
+            }
             let old = change.before.map_or(0, |item| item.mode);
             let new = change.after.map_or(0, |item| item.mode);
             self.path.clear();

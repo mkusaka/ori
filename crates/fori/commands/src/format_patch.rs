@@ -33,6 +33,8 @@ struct Mail<'a> {
     number: Option<bool>,
     start: usize,
     prefix: &'a [u8],
+    base: Option<&'a [u8]>,
+    optional_base: bool,
     signature: &'a [u8],
     signoff: bool,
     limit: Option<usize>,
@@ -78,6 +80,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let signature = ctx.repo.config.get("format.signature").unwrap_or(b"2.98.0").to_vec();
     let suffix = ctx.repo.config.get("format.suffix").unwrap_or(b".patch").to_vec();
     let mut explicit_prefix = false;
+    let mut rfc = b"".as_slice();
+    let configured_dir = ctx.repo.config.get("format.outputdirectory").map(<[u8]>::to_vec);
+    let optional_base =
+        ctx.repo.config.get("format.useautobase").is_some_and(|value| value.eq_ignore_ascii_case(b"whenAble"));
     let mut signature_file = ctx.repo.config.get("format.signaturefile").map(<[u8]>::to_vec);
     let mut explicit_signature = ctx.repo.config.get("format.signature").is_some();
     let encoding = ctx
@@ -109,6 +115,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         number: None,
         start: 1,
         prefix: &prefix,
+        base: (optional_base || ctx.repo.config.boolean("format.useautobase", false)?).then_some(b"auto"),
+        optional_base,
         signature: &signature,
         signoff: ctx.repo.config.boolean("format.signoff", false)?,
         limit: None,
@@ -125,8 +133,17 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     };
     opts.comparison.configure(ctx, &mut opts.headers)?;
     let configured_cover = opts.comparison.cover.take();
-    let prefix_mode =
-        if ctx.repo.config.boolean("format.noprefix", false)? { "--no-prefix" } else { "--default-prefix" };
+    let prefix_mode = match ctx.repo.config.boolean("format.noprefix", false) {
+        Ok(true) => "--no-prefix",
+        Ok(false) => "--default-prefix",
+        Err(_) => {
+            let value = ctx.repo.config.get("format.noprefix").unwrap_or_default();
+            return Err(Error::invalid(format!(
+                "bad boolean config value '{}' for 'format.noprefix'\nhint: 'format.noprefix' used to accept any value and treat that as 'true'.\nhint: Now it only accepts boolean values, like what 'diff.noprefix' does.",
+                String::from_utf8_lossy(value)
+            )));
+        }
+    };
     opts.diff.push(prefix_mode.into());
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -144,7 +161,14 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--right-only" => opts.right_only = true,
             b"--cherry-pick" => opts.cherry_pick = true,
             b"--topo-order" => opts.topo = true,
-            b"--no-base" => (),
+            b"--no-base" => opts.base = None,
+            v if let Some(base) = v.strip_prefix(b"--base=") => {
+                opts.base = Some(base);
+                opts.optional_base = false;
+            }
+            b"--rfc" => rfc = b"RFC",
+            b"--no-rfc" => rfc = b"",
+            v if let Some(value) = v.strip_prefix(b"--rfc=") => rfc = value,
             v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
             [b'-', b'U', n @ ..] if !n.is_empty() => opts.diff.push(arg.clone()),
             b"--signature-file" => {
@@ -204,6 +228,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     return Ok(ExitStatus::Usage);
                 };
                 opts.comparison.range_notes.get_or_insert_with(Default::default).add(value.as_bytes());
+            }
+            b"--interdiff" => {
+                opts.comparison.interdiff =
+                    Some(iter.next().ok_or_else(|| Error::invalid("missing interdiff value"))?.as_bytes())
             }
             b"--range-diff" => {
                 opts.comparison.previous =
@@ -291,11 +319,29 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         }
     }
     opts.comparison.cover = opts.comparison.cover.or(configured_cover);
+    if opts.comparison.interdiff.is_some()
+        && (opts.comparison.previous.is_some() || opts.multipart.is_some() || !paths.is_empty())
+    {
+        return Err(Error::unsupported("interdiff with range commentary, multipart or paths"));
+    }
     if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
         return Ok(ExitStatus::Usage);
     }
     if opts.start == 0 || opts.start > i32::MAX as usize {
         return Err(Error::unsupported("format-patch start number outside positive range"));
+    }
+    if !opts.stdout && capture.is_none() {
+        opts.dir = opts.dir.or(configured_dir.as_deref());
+    }
+    let decorated;
+    if !rfc.is_empty() {
+        explicit_prefix = true;
+        decorated = if let Some(tail) = rfc.strip_prefix(b"-") {
+            [opts.prefix, b" ", tail].concat()
+        } else {
+            [rfc, b" ", opts.prefix].concat()
+        };
+        opts.prefix = &decorated;
     }
     if opts.keep && explicit_prefix {
         return Err(Error::invalid("options '--subject-prefix/--rfc' and '-k' cannot be used together"));
@@ -336,6 +382,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.diff.extend_from_slice(paths);
     }
     if capture.is_some() {
+        opts.base = None;
         opts.encoding = b"UTF-8";
         // am's mailsplit --mboxrd undoes format-patch's From escaping
         // before storing the numbered mail. Avoid the round trip here.
@@ -407,6 +454,7 @@ fn series<H: HashKind>(
         && opts.comparison.cover != Some(true)
         && !opts.comparison.auto_cover
         && opts.comparison.previous.is_none()
+        && opts.comparison.interdiff.is_none()
     {
         opts.encoding
     } else {
@@ -604,6 +652,17 @@ fn series<H: HashKind>(
         return Err(Error::unsupported("patch filename length or truncated serial number"));
     }
     let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
+    if let Some(name) = opts.base
+        && let Some((_, _, content)) = series.last_mut()
+    {
+        let info = comparison::base_info(ctx, &store, &mut history, &ids, name, opts.optional_base)?;
+        let end = if opts.signature.is_empty() || opts.multipart.is_some() && !cover {
+            content.len()
+        } else {
+            content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
+        };
+        content.splice(end..end, info);
+    }
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
     let from = opts.comparison.sender.resolve(ctx)?;

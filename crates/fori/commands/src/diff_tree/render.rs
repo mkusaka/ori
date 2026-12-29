@@ -13,6 +13,8 @@ use std::io::Write;
 
 #[derive(Default)]
 pub(super) struct Render {
+    pub conflicts: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    pub clipped: Option<Vec<u8>>,
     pub external_failed: bool,
     pub check_failed: bool,
     pub picked: bool,
@@ -218,6 +220,12 @@ impl Render {
         // Driver lookup and conversion use repository paths. Only the
         // labels and statistics use the caller's requested prefix.
         let file = File { path: opts.display_path(file.path), from: file.from.map(|p| opts.display_path(p)), ..file };
+        if p.status == b'U' && self.conflicts.contains_key(file.path) {
+            if opts.patch && !opts.quiet {
+                self.patch(&file, opts, Stat::Text { added: 0, deleted: 0 })?;
+            }
+            return Ok(true);
+        }
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
                 self.stats.record(opts, None, &file, false)?;
@@ -235,7 +243,19 @@ impl Render {
         self.hunks.clear();
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
         let rewrite = p.status == b'M' && p.score != 0;
-        let stat = if binary
+        let stat = if let Some(body) = self.clipped.take() {
+            self.hunks = body;
+            let mut added = 0;
+            let mut deleted = 0;
+            for line in self.hunks.split(|&c| c == b'\n') {
+                match line.first() {
+                    Some(b'+') => added += 1,
+                    Some(b'-') => deleted += 1,
+                    _ => (),
+                }
+            }
+            Stat::Text { added, deleted }
+        } else if binary
             || !unified.force_text && file.old.len().max(file.new.len()) > opts.big_file_threshold
             || unchanged_blob && fori_diff::text::is_binary(file.old)
             || rewrite
@@ -375,6 +395,12 @@ impl Render {
         out.push(b' ');
         out.extend_from_slice(&self.b);
         out.push(b'\n');
+        if p.status == b'U' {
+            if let Some(header) = self.conflicts.get(file.path) {
+                out.extend_from_slice(header);
+            }
+            return Ok(());
+        }
         if p.old.mode == 0 {
             writeln!(out, "new file mode {:06o}", p.new.mode).map_err(output_error)?;
         } else if p.new.mode == 0 {
@@ -394,6 +420,9 @@ impl Render {
             write!(out, "\n{what} to ").map_err(output_error)?;
             quote_path(out, file.path, file.high);
             out.push(b'\n');
+        }
+        if let Some(header) = self.conflicts.get(file.from.unwrap_or(file.path)) {
+            out.extend_from_slice(header);
         }
         if p.old.id == p.new.id {
             // Stdin and pipe operands have null object IDs even for distinct contents.

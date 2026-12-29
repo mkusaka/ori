@@ -16,6 +16,7 @@ pub(super) struct Trace<H: HashKind> {
     followed: Vec<Id<H>>,
     workspace: Workspace,
     minimum: usize,
+    diff: super::LogDiff,
 }
 
 fn blob<H: HashKind>(store: &ObjectStore<H>, id: Id<H>) -> Result<Vec<u8>> {
@@ -33,6 +34,7 @@ impl<H: HashKind> Trace<H> {
         tip: Id<H>,
         specs: Vec<Vec<u8>>,
         minimum: usize,
+        diff: super::LogDiff,
     ) -> Result<Self> {
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for spec in specs {
@@ -60,6 +62,7 @@ impl<H: HashKind> Trace<H> {
             followed: Vec::new(),
             workspace: Workspace::default(),
             minimum,
+            diff,
         })
     }
 
@@ -116,22 +119,21 @@ impl<H: HashKind> Trace<H> {
             parents.push(None);
         }
         let mut next = Vec::new();
+        let mut selected = false;
         let mut scratch = Vec::new();
         let mut reader = store.reader();
         for parent in parents {
             let base = parent.map(|p| revision::tree(store, p, &mut scratch)).transpose()?;
             let mut prior = Files::new();
             let mut patch = Vec::new();
+            let mut touched = false;
             for (path, spans) in &files {
                 let item = blame::lookup(&mut reader, commit.tree, path, &mut scratch)?
                     .ok_or_else(|| Error::corrupt("lost line history path"))?;
                 let mut name = path.clone();
-                let mut before = if let Some(tree) = base {
-                    blame::lookup(&mut reader, tree, path, &mut scratch)?.map(|f| f.id)
-                } else {
-                    None
-                };
-                if before == Some(item.id) {
+                let mut before =
+                    if let Some(tree) = base { blame::lookup(&mut reader, tree, path, &mut scratch)? } else { None };
+                if before.is_some_and(|f| f.id == item.id) {
                     prior.entry(name).or_default().extend_from_slice(spans);
                     continue;
                 }
@@ -141,52 +143,30 @@ impl<H: HashKind> Trace<H> {
                     && let Some((from, old)) = blame::renamed(store, tree, commit.tree, path, item.id, &new)?
                 {
                     name = from.to_vec();
-                    before = Some(old);
+                    before = Some(fori_diff::Item { id: old, mode: item.mode });
                 }
-                let old = before.map(|id| blob(store, id)).transpose()?.unwrap_or_default();
-                let edits = self.workspace.diff(&old, &new, Default::default());
+                let old = before.map(|f| blob(store, f.id)).transpose()?.unwrap_or_default();
+                let (options, reverse) = self.diff.line_options();
+                let edits = self.workspace.diff(&old, &new, options);
                 let mut body = Vec::new();
                 let old_lines: Vec<_> = old.split_inclusive(|&b| b == b'\n').collect();
                 let new_lines: Vec<_> = new.split_inclusive(|&b| b == b'\n').collect();
                 let context = spans.iter().map(Range::len).max().unwrap_or_default().max(3);
                 for span in spans {
-                    let mapped = project(span, edits, &old_lines, &new_lines, context, &mut body)?;
+                    let mapped = project(span, edits, &old_lines, &new_lines, context, reverse, &mut body)?;
                     if !mapped.is_empty() {
                         prior.entry(name.clone()).or_default().push(mapped);
                     }
                 }
-                if !body.is_empty() {
-                    patch.extend_from_slice(b"diff --git a/");
-                    patch.extend_from_slice(&name);
-                    patch.extend_from_slice(b" b/");
-                    patch.extend_from_slice(path);
-                    if before.is_none() {
-                        write!(patch, "\nnew file mode {:06o}", item.mode).map_err(output_error)?;
-                    }
-                    patch.extend_from_slice(b"\nindex ");
-                    for oid in [before, Some(item.id)] {
-                        if let Some(oid) = oid {
-                            patch.extend_from_slice(revision::abbreviated(store, oid, &oid.hex(), self.minimum)?);
-                        } else {
-                            patch.extend(std::iter::repeat_n(b'0', self.minimum));
-                        }
-                        if oid == before {
-                            patch.extend_from_slice(b"..");
-                        }
-                    }
-                    if before.is_some() {
-                        write!(patch, " {:06o}\n--- a/", item.mode).map_err(output_error)?;
-                        patch.extend_from_slice(&name);
-                    } else {
-                        patch.extend_from_slice(b"\n--- /dev/null");
-                    }
-                    patch.extend_from_slice(b"\n+++ b/");
-                    patch.extend_from_slice(path);
-                    patch.push(b'\n');
-                    patch.extend(body);
+                if body.is_empty() {
+                    continue;
                 }
+                touched = true;
+                let change = fori_diff::Change { path, before, after: Some(item), unmerged: false };
+                selected |= self.diff.clipped(store, self.minimum, change, &name, body, &mut patch)?;
             }
-            if patch.is_empty() {
+            if !touched {
+                selected = false;
                 next.clear();
                 out.clear();
                 next.push((parent, prior));
@@ -198,7 +178,6 @@ impl<H: HashKind> Trace<H> {
         if next.len() > 1 {
             out.clear();
         }
-        let changed = next.len() > 1 || !out.is_empty();
         for (parent, prior) in next {
             if let Some(parent) = parent
                 && !prior.is_empty()
@@ -219,7 +198,7 @@ impl<H: HashKind> Trace<H> {
                 }
             }
         }
-        Ok(changed)
+        Ok(selected)
     }
 }
 
@@ -242,6 +221,7 @@ fn project(
     old: &[&[u8]],
     new: &[&[u8]],
     context: usize,
+    reverse: bool,
     out: &mut Vec<u8>,
 ) -> Result<Range<usize>> {
     let first = edits.partition_point(|e| e.new.end <= span.start);
@@ -262,15 +242,10 @@ fn project(
     // A replacement starting before the selected lines still maps back to
     // the full old range, but its removals are outside the displayed hunk.
     let clipped = hits.first().filter(|e| e.new.start < span.start).map_or(start, |e| e.old.end);
-    write!(
-        out,
-        "@@ -{},{} +{},{} @@",
-        clipped + usize::from(!old.is_empty()),
-        prior.end.saturating_sub(clipped),
-        span.start + 1,
-        span.len()
-    )
-    .map_err(output_error)?;
+    let left = (clipped + usize::from(!old.is_empty()), prior.end.saturating_sub(clipped));
+    let right = (span.start + 1, span.len());
+    let ((a, b), (c, d)) = if reverse { (right, left) } else { (left, right) };
+    write!(out, "@@ -{a},{b} +{c},{d} @@").map_err(output_error)?;
     // Git clips an expanded unified hunk, retaining its original function label.
     let mut hunk = first;
     while let Some(i) = hunk.checked_sub(1) {
@@ -294,11 +269,17 @@ fn project(
     let mut cursor = span.start;
     for edit in hits {
         records(out, b' ', new, cursor..edit.new.start.max(cursor))?;
-        if edit.new.start >= span.start {
-            records(out, b'-', old, edit.old.clone())?;
-        }
         cursor = edit.new.end.min(span.end);
-        records(out, b'+', new, edit.new.start.max(span.start)..cursor)?;
+        let added = edit.new.start.max(span.start)..cursor;
+        if reverse {
+            records(out, b'-', new, added.clone())?;
+        }
+        if edit.new.start >= span.start {
+            records(out, if reverse { b'+' } else { b'-' }, old, edit.old.clone())?;
+        }
+        if !reverse {
+            records(out, b'+', new, added)?;
+        }
     }
     records(out, b' ', new, cursor..span.end)?;
     Ok(prior)
