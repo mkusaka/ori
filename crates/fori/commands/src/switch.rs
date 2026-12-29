@@ -559,6 +559,12 @@ fn remote_candidate<H: HashKind>(
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
+    // A retry can now look clean and bypass switch_with_local entirely.
+    if opts.merge
+        && let Some(id) = store.resolve(RefName::new(b"CHECKOUT_AUTOSTASH_HEAD")?)?.id
+    {
+        return Err(crate::stash::Recovery::pending("CHECKOUT_AUTOSTASH_HEAD", id));
+    }
     let saved = check_operation(
         ctx,
         &*store,
@@ -1067,7 +1073,11 @@ fn install<H: HashKind>(
     force_write: bool,
     extra: Extras<'_, H>,
 ) -> Result<bool> {
-    install_checked(ctx, objects, from, to, (operation, force_write), extra, None)
+    let result = install_checked(ctx, objects, from, to, (operation, force_write), extra, None);
+    if !matches!(result, Ok(true)) {
+        crate::pull::autostash::report_rebase(ctx);
+    }
+    result
 }
 
 struct Forward<'a> {

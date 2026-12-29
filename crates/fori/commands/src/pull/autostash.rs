@@ -15,6 +15,17 @@ pub(crate) struct Saved<H: HashKind> {
     id: Id<H>,
     base: Id<H>,
     saved: Id<H>,
+    recovery: Option<stash::Recovery>,
+}
+
+pub(crate) fn report_rebase(ctx: &Context<'_>) {
+    for path in ["rebase-merge/autostash", "rebase-apply/autostash"] {
+        if ctx.repo.layout.git_dir.join(path).is_file() {
+            eprintln!(
+                "Changes saved in {path}. Read the commit with 'cat \"$(git rev-parse --git-path {path})\"'; recover with 'git stash apply <commit>' in a clean worktree."
+            );
+        }
+    }
 }
 
 pub(crate) fn check(ctx: &Context<'_>) -> Result<()> {
@@ -34,8 +45,8 @@ impl<H: HashKind> Saved<H> {
     pub(crate) fn create(ctx: &mut Context<'_>, objects: &ObjectStore<H>, head: Id<H>) -> Result<Option<Self>> {
         let store = refs::store::<H>(ctx)?;
         let name = RefName::new(b"MERGE_AUTOSTASH")?;
-        if store.resolve(name)?.id.is_some() {
-            return Err(Error::invalid("autostash already exists"));
+        if let Some(id) = store.resolve(name)?.id {
+            return Err(stash::Recovery::pending("MERGE_AUTOSTASH", id));
         }
         let base = revision::tree(objects, head, &mut Vec::new())?;
         let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -44,7 +55,7 @@ impl<H: HashKind> Saved<H> {
             return Err(Error::invalid("cannot create autostash"));
         }
         let Some(id) = captured else { return Ok(None) };
-        let saved = Self::resume(ctx, id)?;
+        let mut saved = Self::from_commit(ctx, id, None)?;
         if saved.base != base {
             return Err(Error::invalid("autostash base changed"));
         }
@@ -55,7 +66,9 @@ impl<H: HashKind> Saved<H> {
         }
         let edit =
             Edit { name, expected: Expected::Missing, change: Change::Set(id), follow: Follow::NoDeref, message: b"" };
-        refs::publish(ctx, &*store, &[edit], false)?;
+        refs::publish(ctx, &*store, &[edit], false)
+            .inspect_err(|_| stash::Recovery::published(&*store, name, id, "MERGE_AUTOSTASH"))?;
+        saved.recovery = Some(stash::Recovery::new("MERGE_AUTOSTASH", id));
         ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
         if !switch::restore_saved(ctx, objects, base, switch::Operation::DiscardTracked)? {
             return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
@@ -64,6 +77,12 @@ impl<H: HashKind> Saved<H> {
     }
 
     pub(crate) fn resume(ctx: &Context<'_>, id: Id<H>) -> Result<Self> {
+        let marker = refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?;
+        let recovery = (marker.id == Some(id)).then(|| stash::Recovery::new("MERGE_AUTOSTASH", id));
+        Self::from_commit(ctx, id, recovery)
+    }
+
+    fn from_commit(ctx: &Context<'_>, id: Id<H>, recovery: Option<stash::Recovery>) -> Result<Self> {
         let objects = ctx.objects::<H>()?;
         let mut data = Vec::new();
         objects.read(&id, &mut data)?;
@@ -73,7 +92,13 @@ impl<H: HashKind> Saved<H> {
             return Err(Error::invalid("invalid autostash parents"));
         };
         let base = revision::tree(&objects, parent, &mut Vec::new())?;
-        Ok(Self { id, base, saved: stash.tree })
+        Ok(Self { id, base, saved: stash.tree, recovery })
+    }
+
+    pub(crate) fn restored(self) {
+        if let Some(recovery) = self.recovery {
+            recovery.done();
+        }
     }
 
     pub(crate) fn save(self, ctx: &Context<'_>) -> Result<()> {
@@ -91,6 +116,10 @@ impl<H: HashKind> Saved<H> {
     }
 
     pub(crate) fn apply_detached(&self, ctx: &Context<'_>) -> Result<()> {
+        self.restore(ctx).inspect_err(|_| report_rebase(ctx))
+    }
+
+    fn restore(&self, ctx: &Context<'_>) -> Result<()> {
         let objects = ctx.objects::<H>()?;
         let mut options = merge::settings(&ctx.repo.config)?;
         let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -117,6 +146,8 @@ impl<H: HashKind> Saved<H> {
             follow: Follow::NoDeref,
             message: b"",
         };
-        refs::publish(ctx, &*store, &[edit], false)
+        refs::publish(ctx, &*store, &[edit], false)?;
+        self.restored();
+        Ok(())
     }
 }

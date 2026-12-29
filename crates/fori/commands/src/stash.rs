@@ -27,6 +27,46 @@ mod exchange;
 mod staged;
 mod untracked;
 
+// Keep the original error, but also identify the saved commit on every early exit.
+pub(crate) struct Recovery(Option<String>);
+
+impl Recovery {
+    pub(crate) fn new<H: HashKind>(location: &str, id: Id<H>) -> Self {
+        Self(Some(Self::message(location, id)))
+    }
+
+    // A late publication error can follow the reference update.
+    pub(crate) fn published<H: HashKind>(store: &dyn RefStore<H>, name: RefName<'_>, id: Id<H>, location: &str) {
+        if store.resolve(name).is_ok_and(|tip| tip.id == Some(id)) {
+            drop(Self::new(location, id));
+        }
+    }
+
+    pub(crate) fn pending<H: HashKind>(location: &str, id: Id<H>) -> Error {
+        Error::invalid(format!("Autostash already exists. {}", Self::message(location, id)))
+    }
+
+    fn message<H: HashKind>(location: &str, id: Id<H>) -> String {
+        let hex = id.hex();
+        let oid = hex.as_str();
+        format!(
+            "Changes saved in {location} ({oid}). Inspect with 'git stash show -p -u {oid}'; recover in a clean worktree with 'git stash apply {oid}'."
+        )
+    }
+
+    pub(crate) fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let Some(message) = &self.0 {
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+        }
+    }
+}
+
 const STASH: &[u8] = b"refs/stash";
 fn needs_merge<H: HashKind>(ctx: &mut Context<'_>, index: &fori_index::Image<H>) -> Result<()> {
     let mut previous = None;
@@ -346,7 +386,7 @@ pub(crate) fn save<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: 
         follow: Follow::Dereference,
         message,
     };
-    refs::publish(ctx, store, &[edit], true)
+    refs::publish(ctx, store, &[edit], true).inspect_err(|_| Recovery::published(store, edit.name, id, "stash@{0}"))
 }
 fn commit<H: HashKind>(
     objects: &ObjectStore<H>,
@@ -388,6 +428,24 @@ fn create_with<H: HashKind>(
     op: &[u8],
     args: &[OsString],
     capture: Option<&mut Option<Id<H>>>,
+) -> Result<ExitStatus> {
+    let mut recovery = None;
+    let result = create_inner(ctx, store, op, args, capture, &mut recovery);
+    if matches!(result, Ok(ExitStatus::Success))
+        && let Some(saved) = recovery
+    {
+        saved.done();
+    }
+    result
+}
+
+fn create_inner<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &dyn RefStore<H>,
+    op: &[u8],
+    args: &[OsString],
+    capture: Option<&mut Option<Id<H>>>,
+    recovery: &mut Option<Recovery>,
 ) -> Result<ExitStatus> {
     let push = op != b"create";
     let (mut quiet, mut keep) = (false, false);
@@ -575,6 +633,7 @@ fn create_with<H: HashKind>(
                 let saved = save_index(index_tree)?;
                 let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
                 save(ctx, store, stash, &summary)?;
+                *recovery = Some(Recovery::new("stash@{0}", stash));
                 ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
                 Ok(unstage.then(|| {
                     let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
@@ -961,6 +1020,7 @@ fn create_with<H: HashKind>(
     }
     let index = &snapshot.index;
     save(ctx, store, stash, &summary)?;
+    *recovery = Some(Recovery::new("stash@{0}", stash));
     if !quiet {
         ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
     }

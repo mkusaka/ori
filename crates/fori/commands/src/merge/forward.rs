@@ -196,8 +196,8 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bo
 fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool, action: &str) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
     let store = refs::store::<H>(ctx)?;
-    if !pull && store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
-        return Err(Error::unsupported("operation in progress"));
+    if !pull && let Some(id) = store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id {
+        return Err(crate::stash::Recovery::pending("MERGE_AUTOSTASH", id));
     }
     let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
     let advice = ctx.repo.config.boolean("advice.resolveconflict", true)?;
@@ -721,8 +721,9 @@ fn execute<H: HashKind>(
                 b"Merge made by the 'ort' strategy."
             };
             finish(ctx, &*store, &opts, before, id, report, &stats)?;
-            if saved.is_some() {
+            if let Some(saved) = saved {
                 super::restore::Restore::from_ref(ctx, &objects, &*store, merged.root)?;
+                saved.restored();
             }
             sequence::finish_merge(ctx, &*store)?;
             return Ok(ExitStatus::Success);
@@ -832,8 +833,9 @@ fn execute<H: HashKind>(
             ctx.line(text)?;
         }
         super::squash::publish(ctx, &message, &stats)?;
-        if saved.is_some() {
+        if let Some(saved) = saved {
             super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
+            saved.restored();
         }
         sequence::finish_merge(ctx, &*store)?;
         return Ok(ExitStatus::Success);
@@ -844,8 +846,9 @@ fn execute<H: HashKind>(
     {
         ctx.out.write_all(&report.output()).map_err(crate::output_error)?;
     }
-    if saved.is_some() {
+    if let Some(saved) = saved {
         super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
+        saved.restored();
     }
     sequence::finish_merge(ctx, &*store)?;
     Ok(ExitStatus::Success)

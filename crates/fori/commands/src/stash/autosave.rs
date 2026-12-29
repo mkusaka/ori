@@ -23,8 +23,8 @@ pub(crate) fn switch_with_local<H: HashKind>(
     ignored: Ignored,
 ) -> Result<Option<bool>> {
     let name = RefName::new(b"CHECKOUT_AUTOSTASH_HEAD")?;
-    if store.resolve(name)?.id.is_some() {
-        return Err(Error::invalid("checkout autostash already exists"));
+    if let Some(id) = store.resolve(name)?.id {
+        return Err(super::Recovery::pending("CHECKOUT_AUTOSTASH_HEAD", id));
     }
     let labels = options.labels;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -54,7 +54,9 @@ pub(crate) fn switch_with_local<H: HashKind>(
     }
     let edit =
         Edit { name, expected: Expected::Missing, follow: Follow::NoDeref, change: Change::Set(id), message: b"" };
-    refs::publish(ctx, store, &[edit], false)?;
+    refs::publish(ctx, store, &[edit], false)
+        .inspect_err(|_| super::Recovery::published(store, name, id, "CHECKOUT_AUTOSTASH_HEAD"))?;
+    let recovery = super::Recovery::new("CHECKOUT_AUTOSTASH_HEAD", id);
     if !crate::switch::restore_saved(ctx, objects, old, Operation::DiscardTracked)? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }
@@ -81,5 +83,6 @@ pub(crate) fn switch_with_local<H: HashKind>(
         &[Edit { name, expected: Expected::Id(id), follow: Follow::NoDeref, change: Change::Delete, message: b"" }],
         false,
     )?;
+    recovery.done();
     Ok(switched.then_some(!clean))
 }

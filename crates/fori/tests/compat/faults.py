@@ -396,9 +396,11 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
         raise RuntimeError('retry changed references or logs')
 
 
-def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False, full=False):
+def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
+                 full=False, diagnostics=None, volume=None):
     import overlap
-    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+    interrupted_io = io_site is not None or volume is not None
+    with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
         base = Path(td).resolve()
         io = getattr(opts, 'io_errors', False)
         initial = opts.io_seed if io else None
@@ -419,6 +421,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             index_time = (r.dot / 'index').stat().st_mtime_ns
             assert all((r.root / name).stat().st_mtime_ns < index_time for name in ('one', 'two'))
         tip = r.oid()
+        if writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
+            original_index = (r.dot/'index').read_bytes()
         if kind:
             r.git('tag first HEAD^')
             r.git('pack-refs --all')
@@ -464,7 +468,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
         if io:
-            if oracle and writer in ('module-deinit', 'quiltimport') and sys.platform == 'darwin':
+            if oracle and writer in ('module-deinit', 'module-absorb', 'quiltimport') and sys.platform == 'darwin':
                 # System sh drops DYLD variables. Keep Git's script, reinject only its Git children.
                 helpers = r.git('--exec-path').decode()
                 shim = base / 'git'
@@ -482,17 +486,21 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             receipts = writers.acknowledged(r)
             if writer == 'refs-migrate':
                 before = migration_state(r)
-            p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+            if volume is not None:
+                from full_volume import run_full
+                p = run_full(base, r.root, args, env, data)
+            else:
+                p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
             if io_site and writer == 'fetch' and not p.returncode and (
                     (writer, io_site[0], io_site[2]) in io_errors.EQUIVALENT
                     or io_site[2] == '.git/refs/remotes/origin/HEAD'):
                 writers.check_publication(r, writer)
                 if r.git('for-each-ref refs/remotes/origin/HEAD'):
                     raise RuntimeError('expected only the optional remote HEAD to be absent')
-            if oracle and not io_site:
+            if oracle and not interrupted_io:
                 if p.returncode:
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
-                if writer in ('module-deinit', 'quiltimport') and not events:
+                if writer in ('module-deinit', 'module-absorb', 'quiltimport') and not events:
                     raise RuntimeError('no interposed Git helper sites')
                 return events
         elif mac and fault:
@@ -505,7 +513,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         trace = '' if probe or mac or io else log.read_text(errors='replace')
         if kind and migration_state(r) != before:
             raise RuntimeError('changed refs or reflogs during migration')
-        if io_site:
+        if interrupted_io:
             writers.check_locks(r)
             if writer.startswith('apply-') and list(r.root.glob('.fori-apply-*')):
                 raise RuntimeError('left failed patch draft')
@@ -519,7 +527,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raise RuntimeError(('missed operation error', fault, p.stderr))
             check_migration_error(r, cmd, p, before, keys, fault[1], original)
         elif site is None:
-            if p.returncode:
+            if writer != 'merge-images' and p.returncode:
                 raise RuntimeError(('baseline', p.returncode, p.stderr[:200]))
             if kind and r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
                 raise RuntimeError('migration did not switch formats')
@@ -535,7 +543,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 path.unlink()
         # Operator cleanup ends here. Upstream must still see previously
         # acknowledged refs, staged blobs and work, and be able to publish.
-        interrupted = site or (io_site and p.returncode)
+        interrupted = site or (interrupted_io and p.returncode)
         if writer in ('remote-http', 'remote-https'):
             received = r.root / 'received'
             if (not interrupted or received.exists()) and received.read_bytes() != r.expected_resource:
@@ -544,17 +552,39 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         observed = r.oid()
         if observed not in ({tip, published} if interrupted else {published}):
             raise RuntimeError(('unexpected tip', observed, tip, published))
-        retry_error = None
+        retry_error = retry = None
+        pending = None
         for phase in ('before', 'after'):
             if r.oid('keep-tip') != tip or r.oid() != observed:
                 raise RuntimeError(('lost history', phase))
             if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
                 raise RuntimeError(('lost stage or work', phase))
             writers.check_local(r, writer)
+            if writer == 'repack-rollup' and io_site and io_site[0] == 'rename' and (phase == 'before' or retry_error):
+                if (r.packs/'multi-pack-index.d/multi-pack-index-chain').read_text().splitlines() != r.layers:
+                    raise RuntimeError('failed rollup changed the chain')
+            if writer == 'merge-images' and (phase == 'before' or retry):
+                writers.check_images(r, retry or p, interrupted_io and phase == 'before')
+            # The oracle supplies retry status, not the client's recovery instructions.
+            if not oracle:
+                location = writers.recovery(r, writer)
+                result = p if phase == 'before' else retry
+                if result and result.returncode and diagnostics is not None:
+                    writers.check_advice(r, writer, location, result, phase, diagnostics)
+                if interrupted_io and writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
+                    if phase == 'before':
+                        pending = writers.pending_edit(r, writer)
+                        pristine = (not pending and r.oid() == tip and (r.dot/'index').read_bytes() == original_index
+                                    and (r.root/'two').read_bytes() == b'local edit\n')
+                    elif pending and writer == 'checkout-merge':
+                        if not retry.returncode or writers.pending_edit(r, writer) != pending:
+                            raise RuntimeError('retry bypassed or changed pending checkout edit')
+                    elif pristine and retry_error:
+                        raise RuntimeError(('unchanged checkout refused retry', retry_error))
             if full:
-                status = p.returncode if phase == 'before' else retry.returncode
-                print('full disk', writer, 'Git' if oracle else 'fori', io_site, 'failed writes',
-                      len(events) - io_site[1] + 1, phase, 'retry', status, writers.disk_state(r, writer), flush=True)
+                status = p.returncode if phase == 'before' else retry.returncode if retry else 'already committed'
+                print('full disk', writer, 'Git' if oracle else 'fori', io_site, phase, 'status', status,
+                      writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
                 if not interrupted or (phase == 'after' and not retry_error):
@@ -563,8 +593,16 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
             if phase == 'before':
-                if io_site:
+                if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
+                # A positional retry after a committed drop would delete the next entry.
+                if interrupted_io and writer in ('stash-drop', 'stash-pop') and r.git('rev-parse refs/stash') == r.older:
+                    writers.check_publication(r, writer)
+                    if not oracle and p.returncode and writer == 'stash-drop' and (
+                            receipts[1][b'refs/stash'] not in p.stderr or b'git stash list' not in p.stderr):
+                        raise RuntimeError('missing late deletion warning')
+                    print(writer, 'deletion committed; verified surviving stash, no second deletion', flush=True)
+                elif interrupted_io:
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if retry.returncode < 0:
@@ -593,7 +631,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 # Verify explicit recovery separately; keep the identical retry's result.
                 writers.check_rebase_restart(r, tip, receipts)
             writers.check_locks(r)
-            return (p.returncode, retry_error) if io_site else events
+            return (p.returncode, retry_error) if interrupted_io else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')
         sites = list(write_sites(trace, transport=writer == 'send-pack'))

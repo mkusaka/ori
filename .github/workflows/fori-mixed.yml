@@ -169,7 +169,20 @@ jobs:
           cargo build --locked --release -p fori -p fori-net --bins --features fori-net/plain-http
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           echo "FORI=$PWD/target/$host/release/fori" >> "$GITHUB_ENV"
-      - shell: bash
+      - if: matrix.shard == 'volume'
+        shell: bash
+        run: |
+          command -v strace || sudo apt-get install -y strace
+          image=$(mktemp)
+          volume=$(mktemp -d)
+          truncate -s 64M "$image"
+          mkfs.ext4 -q -m 0 -b 4096 "$image"
+          sudo mount -o loop,nodev,nosuid "$image" "$volume"
+          trap 'sudo umount "$volume" && rmdir "$volume" && rm "$image"' EXIT
+          sudo chown "$(id -u):$(id -g)" "$volume"
+          python3 -u "$SUITE/full_volume.py" --upstream "$FORI_GIT" --fori "$FORI" --volume "$volume" 2>&1 | tee volume.log
+      - if: matrix.shard != 'volume'
+        shell: bash
         env:
           WRITERS: ${{ matrix.writers }}
         run: |

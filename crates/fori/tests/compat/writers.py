@@ -106,7 +106,36 @@ for table in (PATH_WRITERS, REF_WRITERS, OBJECT_WRITERS, OUTPUT_WRITERS, MERGE_W
 WRITERS = tuple(DRIVER)
 
 # Additional error replays. Unlike the paired overlaps these use no peer gate.
+# Recovery messages and saved-work guarantees are native invariants.
+NATIVE_RECOVERY = {
+    'checkout-merge': 'checkout --merge topic',
+    'merge-autostash': 'merge --autostash topic',
+    'stash-untracked': 'stash push -u -m saved',
+    'pop-untracked': 'stash pop',
+    'push-quiet': 'stash push -q -u -m saved',
+    'pop-quiet': 'stash pop -q',
+    'pull-auto': 'pull --no-rebase --autostash origin main',
+    'rebase-auto': 'rebase --autostash topic',
+}
+STASH_PUSH = ('stash-untracked', 'push-quiet')
+STASH_POP = ('pop-untracked', 'pop-quiet')
+LOCAL_WRITERS = {
+    **NATIVE_RECOVERY,
+    'reset-keep': 'reset --keep topic',
+    'reset-merge': 'reset --merge topic',
+    'sparse-dirty': 'sparse-checkout set --cone inside',
+    'smudge': 'checkout topic',
+}
+
 IO_COMMANDS = {
+    **LOCAL_WRITERS,
+    'fetch-shallow': 'fetch --depth=1 origin',
+    'repack-cruft': 'repack --cruft -dn',
+    'repack-rollup': '-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental',
+    'index-thin': 'index-pack --stdin --fix-thin',
+    'index-keep': 'index-pack --stdin --keep=fixture',
+    'merge-content': 'merge-one-file',
+    'merge-images': 'merge-one-file',
     'commit-amend': 'commit --amend -qm amended',
     'stash-pop': 'stash pop',
     'stash-drop': 'stash drop',
@@ -204,12 +233,17 @@ def check_acknowledged(r, receipts, writer):
     if writer in ('stash-pop', 'stash-drop'):
         top = current.get(b'refs/stash')
         if top == r.older:
+            if r.git('rev-parse stash@{0}') != r.older or r.git('reflog show --format=%H stash') != r.older:
+                raise RuntimeError('surviving stash not reachable by name')
             if writer == 'stash-pop' and (r.root/'two').read_bytes() != b'saved\n':
                 raise RuntimeError('dropped stash before restoring work')
             moving.add(b'refs/stash')
         elif r.git('reflog show --format=%H stash').splitlines() != [refs[b'refs/stash'], r.older]:
             raise RuntimeError('stash reference and reflog disagree after deletion')
     for name, oid in refs.items():
+        if writer in STASH_POP and name == b'refs/stash' and name not in current:
+            check_publication(r, writer)
+            continue
         if writer == 'packed-refs' and name == b'refs/heads/packed' and name not in current:
             continue
         if name not in current or (name not in moving and current[name] != oid):
@@ -243,6 +277,8 @@ def disk_state(r, writer):
     if writer == 'gc-full':
         r.git('commit-graph verify')
         return {'packs': len(list(r.packs.glob('*.pack'))), 'indexes': len(list(r.packs.glob('*.idx')))}
+    if writer not in ('linked-add', 'clone-local'):
+        return {'HEAD': r.oid()[:10]}
     dest = r.base/('linked' if writer == 'linked-add' else 'copy')
     if (dest/'.git').exists():
         r.git('fsck --full --strict', cwd=dest)
@@ -250,7 +286,111 @@ def disk_state(r, writer):
             'gitfile': (dest/'.git').exists(), 'registration': (r.dot/'worktrees/linked').exists()}
 
 
+def recovery(r, writer):
+    # A dangling object is not a recovery plan. Read the original bytes through
+    # a name the user can actually use, including the stash's third parent.
+    if writer == 'module-absorb':
+        if (r.root/'sub/two').read_bytes() != b'local edit\n':
+            raise RuntimeError('lost child work')
+        if (r.root/'sub/.git').is_dir():
+            if r.git('-C sub rev-parse HEAD') != r.private_tip:
+                raise RuntimeError('lost original child tip')
+        else:
+            check_child(r)
+            if not (r.root/'sub/.git').is_file():
+                return '.git/modules/sub'
+        return None
+    if writer == 'sparse-dirty':
+        if (r.root/'outside/dirty').read_bytes() != b'local edit\n':
+            raise RuntimeError('lost excluded dirty file')
+        return None
+    if writer not in LOCAL_WRITERS:
+        return None
+    if writer in STASH_PUSH + STASH_POP:
+        expected = [('two', b'saved\n', ':two'), ('extra', b'untracked edit\n', '^3:extra')]
+        names = ['stash']
+    else:
+        expected = [('two', b'local edit\n', ':two')]
+        names = {'checkout-merge': ['CHECKOUT_AUTOSTASH_HEAD', 'stash'],
+                 'merge-autostash': ['MERGE_AUTOSTASH', 'stash'],
+                 'pull-auto': ['MERGE_AUTOSTASH', 'stash'], 'rebase-auto': ['stash']}.get(writer, [])
+    missing = [(data, spec) for path, data, spec in expected
+               if not (r.root/path).is_file() or (r.root/path).read_bytes() != data]
+    if not missing:
+        return None
+    if writer == 'rebase-auto':
+        marker = r.dot/'rebase-merge/autostash'
+        if marker.exists() and r.run(['show', marker.read_text().strip() + ':two']).stdout == b'local edit\n':
+            return 'rebase-merge/autostash'
+    if 'stash' in names and r.run('rev-parse --verify refs/stash').returncode == 0:
+        names.extend(r.git('reflog show --format=%gD stash').decode().splitlines())
+    for name in names:
+        if all(r.run(['show', name + spec]).stdout == data for _, data, spec in expected):
+            return name
+    raise RuntimeError(('lost local edit', writer, missing))
+
+
+def pending_edit(r, writer):
+    if writer == 'rebase-auto':
+        path = r.dot/'rebase-merge/autostash'
+        return path.read_bytes().strip() if path.exists() else None
+    name = 'CHECKOUT_AUTOSTASH_HEAD' if writer == 'checkout-merge' else 'MERGE_AUTOSTASH'
+    marker = r.run(['rev-parse', '--verify', name])
+    return marker.stdout.strip() if not marker.returncode else None
+
+
+def check_advice(r, writer, location, result, phase, diagnostics):
+    required = []
+    if writer in STASH_PUSH + STASH_POP:
+        tip = r.run('rev-parse --verify refs/stash')
+        if not tip.returncode:
+            oid = tip.stdout.strip()
+            if writer in STASH_PUSH and phase == 'before':
+                r.saved_entry = oid
+            required = [b'stash@{0}', oid, b'git stash apply ' + oid]
+            if writer in STASH_POP:
+                if oid.decode() != r.selected:
+                    raise RuntimeError('selected stash changed')
+                required.append(b'entry kept')
+    elif writer in NATIVE_RECOVERY:
+        oid = pending_edit(r, writer)
+        if oid and writer == 'rebase-auto':
+            required = [b'rebase-merge/autostash', b'git stash apply']
+        elif oid:
+            name = b'CHECKOUT_AUTOSTASH_HEAD' if writer == 'checkout-merge' else b'MERGE_AUTOSTASH'
+            required = [name, oid, b'git stash apply ' + oid]
+    if location and not required:
+        required = [location.encode()]
+    missing = [token for token in required if token not in result.stderr + result.stdout]
+    if missing:
+        diagnostics.append((phase, missing, result.stderr[:120]))
+
+
+def check_images(r, result, injected):
+    # Missing stage two deliberately leaves all three inspection files on refusal.
+    images = {p: p.read_bytes() for p in r.root.glob('.merge_file_*')}
+    if (r.root/'two').read_bytes() != b'left\ncommon\nb\n' or not set(images.values()) <= r.images:
+        raise RuntimeError('damaged merge input or inspection file')
+    if injected:
+        if result.returncode != 128 or len(images) >= 3:
+            raise RuntimeError('ignored inspection file injection')
+        r.partial = images
+    else:
+        prior = getattr(r, 'partial', {})
+        if (result.returncode != 1 or b'does not exist at stage 2' not in result.stderr
+                or not prior.items() <= images.items() or len(images) != len(prior) + 3
+                or {images[p] for p in images.keys() - prior.keys()} != r.images):
+            raise RuntimeError('missing inspection files or wrong merge refusal')
+
+
 def check_local(r, writer):
+    if writer == 'repack-rollup':
+        r.git('multi-pack-index verify')
+        chain = (r.packs/'multi-pack-index.d/multi-pack-index-chain').read_text().splitlines()
+        if chain == r.layers and not all(p.is_file() and p.with_suffix('.idx').is_file() for p in r.sources):
+            raise RuntimeError('retired inputs before rollup publication')
+    if writer == 'repack-cruft' and r.git('cat-file blob ' + r.unreachable) != b'cruft':
+        raise RuntimeError('lost cruft object')
     if writer == 'difftool-writeback':
         images = [r.root/'two', *r.root.glob('.fori-old-*')]
         if not any(p.is_file() and p.read_bytes() in (b'local edit\n', b'tool edit\n') for p in images):
@@ -293,13 +433,56 @@ def check_child(r):
 
 
 def check_publication(r, writer):
-    if writer in ('stash-pop', 'stash-drop'):
+    if writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
+        if not r.git('ls-files -u -- two') or r.git('show stash:two') != b'local edit':
+            raise RuntimeError('missing conflicted autostash')
+    elif writer in STASH_PUSH:
+        if hasattr(r, 'saved_entry') and r.saved_entry not in r.git('reflog show --format=%H stash').splitlines():
+            raise RuntimeError('retry lost the original saved entry')
+        if (r.root/'extra').exists() or (r.root/'two').read_bytes() != b'two\n' or not recovery(r, writer):
+            raise RuntimeError('incomplete untracked stash')
+    elif writer in STASH_POP:
+        if r.git('for-each-ref refs/stash') or recovery(r, writer):
+            raise RuntimeError('incomplete untracked pop')
+    elif writer in ('reset-keep', 'reset-merge', 'smudge'):
+        expected = b'THREE\n' if writer == 'smudge' else b'three\n'
+        if (r.root/'three').read_bytes() != expected or r.oid(':three') != r.oid('topic:three'):
+            raise RuntimeError('incomplete transition')
+    elif writer == 'sparse-dirty':
+        if (r.root/'outside/clean').exists() or r.git('ls-files -t outside/clean') != b'S outside/clean':
+            raise RuntimeError('missing sparse eviction')
+    elif writer == 'module-absorb':
+        if not (r.root/'sub/.git').is_file() or r.git('-C sub rev-parse HEAD') != r.private_tip:
+            raise RuntimeError('incomplete absorption')
+    elif writer in ('stash-pop', 'stash-drop'):
         if r.git('rev-parse refs/stash') != r.older or r.git('reflog show --format=%H stash') != r.older:
             raise RuntimeError('did not remove exactly the selected stash')
     elif writer == 'checkout-topic':
         if (r.git('symbolic-ref HEAD') != b'refs/heads/topic' or r.oid(':three') != r.oid('HEAD:three')
                 or (r.root/'three').read_bytes() != r.git('show HEAD:three') + b'\n'):
             raise RuntimeError('incomplete topic checkout')
+    elif writer == 'fetch-shallow':
+        if (r.dot/'shallow').read_text().splitlines() != [r.incoming] or r.oid('origin/main') != r.incoming:
+            raise RuntimeError('missing fetch boundary')
+    elif writer == 'repack-cruft':
+        if not list(r.packs.glob('*.mtimes')):
+            raise RuntimeError('missing cruft ages')
+    elif writer == 'repack-rollup':
+        chain = (r.packs/'multi-pack-index.d/multi-pack-index-chain').read_text().splitlines()
+        if len(chain) != 1 or chain == r.layers or len(list(r.packs.glob('*.pack'))) != 1:
+            raise RuntimeError('missing incremental rollup')
+    elif writer in ('index-thin', 'index-keep'):
+        pack, = r.packs.glob('*.pack')
+        r.git(['verify-pack', pack.with_suffix('.idx')])
+        if writer == 'index-keep' and pack.with_suffix('.keep').read_bytes() != b'fixture\n':
+            raise RuntimeError('missing kept pack')
+        if writer == 'index-thin':
+            if int.from_bytes(pack.read_bytes()[8:12], 'big') != r.thin_count + 1:
+                raise RuntimeError('missing appended thin base')
+            r.git('cat-file -e ' + r.target_blob)
+    elif writer == 'merge-content':
+        if (r.root/'two').read_bytes() != b'left\ncommon\nright\n' or r.git('show :two') != b'left\ncommon\nright':
+            raise RuntimeError('missing content merge')
     elif writer == 'reset-hard':
         if (r.root/'two').read_bytes() != b'two\n' or r.oid(':two') != r.oid('HEAD:two'):
             raise RuntimeError('incomplete hard reset')
@@ -438,7 +621,74 @@ def prepare(r, name):
     if name in TRANSFER_WRITERS or name == 'fetch':
         return transfer(r, name)
     if name in IO_COMMANDS:
-        if name == 'merge-file-linked':
+        if name in LOCAL_WRITERS:
+            if name in STASH_PUSH + STASH_POP:
+                (r.root/'two').write_bytes(b'saved\n')
+                (r.root/'extra').write_bytes(b'untracked edit\n')
+                if name in STASH_POP:
+                    r.git('stash push -uqm saved')
+                    r.selected = r.oid('stash')
+            elif name == 'sparse-dirty':
+                (r.root/'outside').mkdir()
+                r.commit('outside/clean')
+                r.commit('outside/dirty')
+                (r.root/'outside/dirty').write_bytes(b'local edit\n')
+            else:
+                r.git('switch -qc topic')
+                if name in ('checkout-merge', 'merge-autostash', 'rebase-auto', 'pull-auto'):
+                    (r.root/'two').write_bytes(b'topic\n')
+                    r.git('commit -qam change')
+                else:
+                    r.commit('three')
+                r.published = r.oid()
+                r.git('switch -q main')
+                (r.root/'two').write_bytes(b'local edit\n')
+                if name == 'pull-auto':
+                    r.git('clone --no-local -qb topic . ../source')
+                    r.git('-C ../source branch -f main topic')
+                    r.git('remote add origin ../source')
+                if name == 'smudge':
+                    (r.dot/'info/attributes').write_text('three filter=mixed\n')
+                    r.git(['config', 'filter.mixed.smudge', 'tr a-z A-Z'])
+                    r.git(['config', 'filter.mixed.clean', 'tr A-Z a-z'])
+                    r.git('config filter.mixed.required true')
+        elif name == 'fetch-shallow':
+            transfer(r, 'fetch')
+        elif name == 'repack-cruft':
+            r.unreachable = r.git('hash-object -w --stdin', b'cruft').decode()
+        elif name == 'repack-rollup':
+            for rev in (b'HEAD^\n', b'HEAD\n^HEAD^\n'):
+                r.git('pack-objects --revs .git/objects/pack/pack', rev)
+            r.git('prune-packed')
+            r.git('multi-pack-index write --incremental')
+            r.layers = (r.packs/'multi-pack-index.d/multi-pack-index-chain').read_text().splitlines()
+            r.sources = list(r.packs.glob('*.pack'))
+            assert len(r.layers) == 1 and len(r.sources) == 2
+        elif name == 'index-keep':
+            data = pack_input(r, r.git('rev-list --objects --all') + b'\n')
+        elif name == 'index-thin':
+            body = b''.join(f'line {i}\n'.encode() for i in range(256))
+            (r.root/'two').write_bytes(body)
+            r.git('commit -qam base')
+            r.git('clone --no-local -q . ../source')
+            (r.base/'source/two').write_bytes(body + b'new\n')
+            r.git('-C ../source commit -qam delta')
+            r.target_blob = r.git('-C ../source rev-parse HEAD:two').decode()
+            pack = r.run('-C ../source pack-objects --stdout --revs --thin', b'HEAD\n^HEAD^\n')
+            assert not pack.returncode and bytes.fromhex(r.oid(':two')) in pack.stdout
+            data = pack.stdout
+            r.thin_count = int.from_bytes(data[8:12], 'big')
+        elif name in ('merge-content', 'merge-images'):
+            bodies = (b'a\ncommon\nb\n', b'left\ncommon\nb\n', b'a\ncommon\nright\n')
+            ids = [r.git('hash-object -w --stdin', body).decode() for body in bodies]
+            r.git('update-index --force-remove two')
+            r.git('update-index --index-info', ''.join(
+                f'100644 {oid} {i}\ttwo\n' for i, oid in enumerate(ids, 1) if i != 2 or name == 'merge-content').encode())
+            if name == 'merge-images':
+                r.images = {bodies[0], bodies[2], b'left\ncommon\nright\n'}
+            (r.root/'two').write_bytes(bodies[1])
+            return ['merge-one-file', *ids, 'two', '100644', '100644', '100644'], data
+        elif name == 'merge-file-linked':
             prepare(r, 'merge-file')
             (r.root/'out/alias').hardlink_to(r.root/'out/local')
         elif name == 'commit-amend':
@@ -654,6 +904,9 @@ def prepare(r, name):
             return add, data
         if name == 'module-absorb':
             r.git('clone -q ../source sub')
+            r.git('-C sub commit --allow-empty -qm private')
+            r.private_tip = r.git('-C sub rev-parse HEAD')
+            (r.root/'sub/two').write_bytes(b'local edit\n')
             (r.root / '.gitmodules').write_text('[submodule "sub"]\n path = sub\n url = ../source\n')
             r.git('add .gitmodules sub')
             cmd = 'submodule absorbgitdirs sub'

@@ -57,6 +57,7 @@ def io_jobs():
         for i, job in enumerate(jobs):
             groups = '\n'.join(' '.join([kind, *names]) for kind, names in job.items())
             yield dict(os=system, shard=i, writers=groups)
+    yield dict(os='ubuntu-24.04', shard='volume', writers='')
 
 
 def plan(event, part, kinds, systems, seeds, ref=''):

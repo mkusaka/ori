@@ -48,6 +48,7 @@ def sites(log, root):
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
         path = re.sub(r'(^|/)(\.fori-(?:apply|resolution|old|new)-)[0-9a-f]+(?:-\d+)?$', r'\1\2#', path)
         path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
+        path = re.sub(r'(^|/)\.merge_file_[0-9a-z]{6}$', r'\1.merge_file_#', path)
         counts[op] += 1
         if table_unlink(op, path):
             counts[op, path] += 1
@@ -58,7 +59,13 @@ def sites(log, root):
 
 # Exercise both the midpoint and a data write, not just metadata setup.
 FULL_DISK = {'clone-local': '../copy/two', 'fetch': '.git/FETCH_HEAD',
-             'gc-full': '.git/objects/pack/tmp', 'linked-add': '../linked/two'}
+             'gc-full': '.git/objects/pack/tmp', 'linked-add': '../.fori-stage-#/.fori-stage-#/two',
+             'checkout-merge': 'two', 'merge-autostash': 'two', 'stash-untracked': 'two',
+             'pop-untracked': 'extra', 'reset-keep': 'three', 'reset-merge': 'three',
+             'smudge': 'three', 'module-absorb': '.git/modules/sub/config.lock',
+             'sparse-dirty': '.git/index.lock', 'push-quiet': 'two', 'pop-quiet': 'extra',
+             'pull-auto': 'two', 'rebase-auto': 'two', 'fetch-shallow': '.git/shallow.lock',
+             'merge-content': 'two', 'repack-rollup': '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain.lock'}
 
 
 def run(trace, base, root, args, env, data, site, writer, *, full=False):
@@ -153,13 +160,22 @@ def controls(trace, base):
                 raise
         else:
             raise RuntimeError('accepted an unfired injection')
+    log = base/'names'
+    log.write_bytes(b''.join(line.ljust(1024, b'\0') for line in (
+        b'write out/git-blob-4aa21e/two', b'close out/git-blob-6D5fbF/two', b'link .merge_file_p4tszu')))
+    assert list(sites(log, base)) == [('write', 1, 'out/git-blob-#/two'), ('close', 1, 'out/git-blob-#/two'),
+                                      ('link', 1, '.merge_file_#')]
     index = '.git/index.lock'
     keys = list(purposes([('write', 1, index), ('write', 2, index), ('rename', 1, '.git/index'),
                           ('close', 1, index), ('write', 3, index)]))
     assert keys[0] == keys[1] != keys[4] and keys[3][2] != keys[4][2]
     apply = [('write', 1, 'two'), ('rename', 1, '.git/index'), ('rename', 2, '.git/index')]
     refresh = [('rename', 1, '.git/index'), *apply]
-    assert list(purposes(refresh, 'am-apply'))[1:] == list(purposes(apply, 'am-apply'))
+    for writer in ('am-apply', 'pop-untracked', 'stash-pop'):
+        assert list(purposes(refresh, writer))[1:] == list(purposes(apply, writer))
+    assert list(purposes([('write', 1, FULL_DISK['linked-add'])], 'linked-add')) == [('write', '../linked/two', 1)]
+    assert list(replays('add-path', [('write', 1, index)])) == [
+        (('write', 1, index), ('write', index, 1), full) for full in (True, False)]
     counts = Counter()
     compare(128, ('retry', 1), None, (1, ('retry', 128)), counts)
     assert counts == {'both refused': 1}
@@ -179,15 +195,17 @@ def purposes(events, writer=None):
     table = None
     index = 0
     counts = Counter()
-    before_patch = writer == 'am-apply'
+    before_patch = writer in ('am-apply', 'pop-untracked', 'stash-pop')
     for op, _, path in events:
         if before_patch and op == 'write' and path == 'two':
             before_patch = False
         if before_patch and path in ('.git/index.lock', '.git/index'):
-            # Git refreshes before applying. Do not compare that to staging the patch.
+            # Git refreshes before applying. Do not compare that to staging the result.
             counts['pre', op] += 1
             yield op, path, ('pre', counts['pre', op])
             continue
+        if writer == 'linked-add' and path.startswith('../.fori-stage-#/.fori-stage-#/'):
+            path = '../linked/' + path.rsplit('/', 1)[-1]
         if writer == 'linked-remove' and op == 'unlink' and path in ('one', 'two', '.git'):
             # unlinkat uses bare names under the pinned checkout directory.
             path = '../linked/' + path
@@ -236,16 +254,17 @@ def compare(code, retry_error, peer, git, counts):
 
 def replays(writer, events):
     sites = list(zip(events, purposes(events, writer), strict=True))
+    writes = [row for row in sites if row[0][0] == 'write']
+    persistent = [writes[len(writes) // 2]] if writes else []
     if writer in FULL_DISK:
-        writes = [row for row in sites if row[0][0] == 'write']
         if len(writes) < 3:
             raise RuntimeError(('no mid-command write', writer))
-        middle = writes[len(writes) // 2]
-        data = next((row for row in writes if row[0][2] == FULL_DISK[writer]), None)
-        if not data:
+        targets = [row for row in writes if row[0][2] == FULL_DISK[writer]]
+        if not targets:
             raise RuntimeError(('missing full disk target', writer, FULL_DISK[writer]))
-        for site, purpose in dict.fromkeys([middle, data]):
-            yield site, purpose, True
+        persistent.extend(targets)
+    for site, purpose in dict.fromkeys(persistent):
+        yield site, purpose, True
     for event, purpose in sites:
         yield event, purpose, False
 
@@ -292,8 +311,24 @@ def effects(opts, trial):
                     planned += 1
                     site = (op, nth, path, error)
                     try:
-                        code, retry_error = trial(opts, writer, io_site=site, full=full)
-                        if retry_error or code == 0:
+                        diagnostics = []
+                        code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics)
+                        if (not code and op == 'close' and path.endswith('.lock')
+                                and path.startswith(('.git/sequencer/', '.git/rebase-apply/', '.git/rebase-merge/'))):
+                            raise RuntimeError('ignored journal close')
+                        if writer == 'repack-rollup' and op == 'rename' and path.endswith('/multi-pack-index-chain'):
+                            # The old chain must still name both inputs until the replacement is visible.
+                            if not code:
+                                raise RuntimeError('ignored chain publication failure')
+                            retries['rollup refused' if retry_error else 'rollup completed'] += 1
+                        elif writer == 'merge-images':
+                            # check_images verifies an I/O fatal followed by a complete stage-two refusal.
+                            retries['inspection files verified'] += 1
+                        elif writer in writers.NATIVE_RECOVERY:
+                            if not code:
+                                raise RuntimeError('ignored saved-work I/O error')
+                            retries['native refusal' if retry_error else 'native success'] += 1
+                        elif retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:
                                 events = trial(opts, writer, oracle=True)
@@ -313,6 +348,8 @@ def effects(opts, trial):
                                 equivalent = not full and EQUIVALENT.get((writer, op, path))
                                 if not equivalent:
                                     compare(code, retry_error, None, None, retries)
+                                    if diagnostics:
+                                        raise RuntimeError(('missing recovery location', diagnostics))
                                     passed += 1
                                     continue
                                 action, target, reason = equivalent
@@ -323,6 +360,8 @@ def effects(opts, trial):
                             compare(code, retry_error, peer, git, retries)
                             if not code:
                                 print('optional in both', writer, site, peer, flush=True)
+                        if diagnostics:
+                            raise RuntimeError(('missing recovery location', diagnostics))
                         passed += 1
                     except Exception as exc:
                         failures += 1

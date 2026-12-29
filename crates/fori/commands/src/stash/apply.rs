@@ -131,6 +131,10 @@ pub(super) fn run<H: HashKind>(
     };
     let selector = selector.unwrap_or(b"0");
     let remove = verb != b"apply" && position.is_some();
+    let recovery = position
+        .as_ref()
+        .filter(|_| verb == b"pop")
+        .map(|(n, _)| super::Recovery::new(&format!("stash@{{{n}}} (entry kept)"), id));
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     let commit = validate(&objects, id, &mut buf)?;
@@ -279,7 +283,22 @@ pub(super) fn run<H: HashKind>(
     }
     if remove {
         let (n, cut) = position.ok_or_else(|| Error::invalid("missing stash position"))?;
-        store.prune_log_update(name, cut, true)?;
+        if let Err(error) = store.prune_log_update(name, cut, true) {
+            // Compaction can fail after deletion. Another positional drop would select a different entry.
+            if let Ok(log) = store.reflog(name)
+                && log.entries().rev().nth(n).is_some_and(|entry| entry.new == id)
+            {
+                return Err(error);
+            }
+            if let Some(saved) = recovery {
+                saved.done();
+            }
+            eprintln!("stash@{{{n}}} ({id}) may already be dropped. Check 'git stash list' before retrying.");
+            return Err(error);
+        }
+        if let Some(saved) = recovery {
+            saved.done();
+        }
         if !quiet {
             let label = if selector.iter().all(u8::is_ascii_digit) {
                 format!("refs/stash@{{{n}}}")
