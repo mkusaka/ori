@@ -638,6 +638,11 @@ def reflog_display(r):
     yield step('log', '-g', '--format=%gd', '--date=raw', 'HEAD@{0}')
     yield step('log', '-g', '--format=%gd', 'HEAD@{now}')
     yield step('log', '-g', '--oneline', 'HEAD@{now}')
+    for timestamp in (1700000200, 1700000100):
+        r.env['GIT_COMMITTER_DATE'] = f'{timestamp} +0000'
+        r.setup('commit', '--allow-empty', '-qm', str(timestamp))
+    yield step('log', '-g', '--format=%gd:%gs', '--date=raw', 'HEAD@{99}')
+    yield step('log', '-g', '--format=%gd:%gs', '--date=raw', 'HEAD@{2023-11-14 23:13:30 +0100}')
 
 
 def reflogs(r):

@@ -86,7 +86,10 @@ impl Source {
             return Ok(None);
         }
         let link = entry.mode == 0o120000 && patch.before == Some(0o120000);
-        if entry.flags.skip_worktree || !link && !matches!(entry.mode, 0o100644 | 0o100755) {
+        if entry.flags.skip_worktree
+            && (three || source.identity.is_some() || !ctx.repo.config.boolean("core.sparsecheckout", false)?)
+            || !link && !matches!(entry.mode, 0o100644 | 0o100755)
+        {
             return Err(Error::unsupported("nonregular patch index entry"));
         }
         if source.identity.is_none() {
@@ -148,6 +151,76 @@ pub(super) fn worktree(
     }
     Ok(written)
 }
+pub(super) fn lock<H: HashKind>(
+    ctx: &Context<'_>,
+    mut base: Snapshot<H>,
+    changes: &[Change],
+    opts: &Options,
+) -> Result<LockedIndex<H>> {
+    if base.index.extension(b"sdir").is_none() || opts.target == Target::Worktree {
+        return LockedIndex::after_preflight(ctx, base);
+    }
+    // For a physical leaf, first clear only its skip bit in memory. The
+    // subsequent content edit need not expand unrelated sparse directories.
+    let mut reveal = Updates::for_image(&base);
+    for change in changes {
+        if let Some(e) = base.index.cursor().get(&change.name, 0)?
+            && e.flags.skip_worktree
+        {
+            if opts.three || e.mode == fori_diff::DIRECTORY {
+                return Err(Error::unsupported("sparse patch conflict or directory"));
+            }
+            let flags = fori_index::Flags { skip_worktree: false, ..e.flags };
+            reveal.push(e.path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+        }
+    }
+    if reveal.is_empty() {
+        return LockedIndex::after_preflight(ctx, base);
+    }
+    let leaves = reveal.project(ctx, &base)?;
+    // Validate the original bytes, not the projected skip flags, under lock.
+    let reservation = LockedIndex::reserve(ctx, &base)?;
+    base.index = leaves;
+    reservation.bind(base)
+}
+
+pub(super) fn publish_sparse<H: HashKind>(
+    ctx: &Context<'_>,
+    base: Snapshot<H>,
+    store: &ObjectStore<H>,
+    opts: &Options,
+    changes: &[Change],
+    rules: &crate::sparse_checkout::Rules,
+) -> Result<()> {
+    let mut updates = Updates::for_image(&base);
+    for change in changes {
+        let Some((bytes, mode)) = &change.result else { return Err(Error::unsupported("sparse patch deletion")) };
+        let id = hash_object::<H>(ObjectKind::Blob, bytes)?;
+        // sparse_reset verifies every leaf before publishing trees. New
+        // blobs need a shared pending object transaction with that check.
+        if !store.contains(&id)? {
+            return Err(Error::unsupported("new patch blob in a sparse directory"));
+        }
+        updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
+    }
+    let advise = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    updates.sparse_reset(
+        ctx,
+        base,
+        |dir| !rules.includes(dir),
+        || {
+            if advise {
+                crate::sparse_checkout::expansion_advice(ctx);
+            }
+            if opts.target == Target::Both {
+                worktree(ctx.root()?, changes, &opts.prefix, true)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+    )
+}
+
 pub(super) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     locked: Option<LockedIndex<H>>,

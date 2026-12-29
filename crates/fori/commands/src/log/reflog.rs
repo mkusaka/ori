@@ -167,7 +167,9 @@ pub(crate) fn show<H: HashKind>(
     } else {
         input
     };
-    let (label, start, cutoff) = crate::reflog::selector(input, crate::rev_list::time)?;
+    let (label, start, cutoff) = crate::reflog::selector(input, |date| {
+        crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
+    })?;
     let current;
     let label = if label.is_empty() {
         current = refs.resolve(RefName::new(b"HEAD")?)?.name;
@@ -205,7 +207,19 @@ pub(crate) fn show<H: HashKind>(
             add(b"HEAD")?;
         }
     } else {
-        add(&crate::reflog::resolve(refs, label)?)?;
+        let full = crate::reflog::resolve(refs, label)?;
+        add(&full)?;
+        if let Some(n) = start.filter(|&n| n != 0)
+            && logs.first().is_none_or(|(_, log)| log.at_index(n).is_none())
+        {
+            let count = logs.first().map_or(0, |(_, log)| log.entries().count());
+            let name = String::from_utf8_lossy(&full);
+            return Err(Error::invalid(if count == 0 {
+                format!("log for {name} is empty")
+            } else {
+                format!("log for '{name}' only has {count} entries")
+            }));
+        }
     }
     if logs.is_empty() {
         return Ok(ExitStatus::Success);

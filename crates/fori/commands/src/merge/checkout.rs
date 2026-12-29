@@ -30,6 +30,9 @@ impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn attributes(&self, destination: Option<Id<H>>) -> Option<Id<H>> {
         if self.labels.is_none() { Some(self.ours) } else { destination }
     }
+    pub(crate) fn has_conflicts(&self) -> bool {
+        self.labels.is_some() && !self.plan.conflicts.is_empty()
+    }
     pub(crate) fn replaces(&self, path: &[u8]) -> bool {
         self.plan.conflicts.contains_key(path)
     }

@@ -1013,12 +1013,16 @@ fn install_checked<H: HashKind>(
     if sparse_checkout
         && forward.is_none()
         && (recursion.is_some()
-            || overlay.is_some()
             || observed.is_some()
-            || !matches!(
-                operation,
-                Operation::Switch | Operation::Discard | Operation::DiscardTracked | Operation::Merge | Operation::Keep
-            ))
+            || match operation {
+                Operation::Integrate => !overlay.as_ref().is_some_and(|o| o.has_conflicts()),
+                Operation::Switch
+                | Operation::Discard
+                | Operation::DiscardTracked
+                | Operation::Merge
+                | Operation::Keep => overlay.is_some(),
+                _ => true,
+            })
     {
         return Err(Error::unsupported("sparse checkout operation"));
     }
@@ -1053,6 +1057,9 @@ fn install_checked<H: HashKind>(
         return Err(Error::invalid("index changed before sparse fast-forward"));
     }
     let unmerged = base.index.conflicts().len() > 0;
+    if collapsed && overlay.is_some() {
+        return Err(Error::unsupported("merge overlay with collapsed sparse index"));
+    }
     if unmerged && sparse_checkout {
         return Err(Error::unsupported("unmerged sparse checkout"));
     }
@@ -1156,7 +1163,8 @@ fn install_checked<H: HashKind>(
     let mut paths = Vec::new();
     let mut missing_parent = b"".as_slice();
     let mut expanded_on_disk = false;
-    let mut displaced_intent = Vec::new();
+    let mut keep_expanded = Vec::new();
+    let mut warn_removed = Vec::new();
     let mut retained_gitlinks = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
@@ -1165,6 +1173,19 @@ fn install_checked<H: HashKind>(
     let mut parents = std::collections::BTreeMap::new();
     let ignore_case = ctx.repo.config.boolean("core.ignorecase", false)?;
     let mut prime = true;
+    let report_change = |out: &mut Vec<u8>, path: &[u8], next: Option<Item<H>>, actual: Option<Item<H>>| {
+        if actual != next {
+            out.push(match (next, actual) {
+                (None, _) => b'A',
+                (_, None) => b'D',
+                (Some(a), Some(b)) if (a.mode ^ b.mode) & 0o170000 != 0 => b'T',
+                _ => b'M',
+            });
+            out.push(b'\t');
+            fori_diff::quote_path(out, path, high);
+            out.push(b'\n');
+        }
+    };
     let mut rules = None;
     let mut updates = Updates::for_image(base);
     loop {
@@ -1312,7 +1333,20 @@ fn install_checked<H: HashKind>(
                 continue;
             }
             if excluded {
-                let actual = work.stat_candidate(state.path, &mut missing_parent)?;
+                if force && had_sparse_dirs && entry.is_some_and(|e| !e.flags.skip_worktree) && index != next {
+                    keep_expanded.push(path.to_vec());
+                }
+                // An excluded child behind a file is absent. The parent has its
+                // own checkout decision; never displace it to inspect the child.
+                let actual = match work.stat_candidate(state.path, &mut missing_parent) {
+                    Err(e)
+                        if matches!(e.reason(), fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::NotADirectory)
+                            && work.blocker(state.path)?.is_some() =>
+                    {
+                        None
+                    }
+                    result => result?,
+                };
                 if let Some(e) = entry
                     && !e.flags.skip_worktree
                     && actual.is_none()
@@ -1342,8 +1376,8 @@ fn install_checked<H: HashKind>(
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
                     }
-                    if e.flags.intent_to_add {
-                        displaced_intent.push(path.to_vec());
+                    if force && next.is_none() && !e.flags.skip_worktree {
+                        warn_removed.push(path.to_vec());
                     }
                     displaced.push(path.to_vec());
                     expanded_on_disk |= collapsed && e.flags.skip_worktree;
@@ -1357,7 +1391,12 @@ fn install_checked<H: HashKind>(
                     }
                 }
                 match state.decide(Mode::IndexOnly) {
-                    Ok(Change::Keep) => prime &= index == next,
+                    Ok(Change::Keep) => {
+                        prime &= index == next;
+                        if let Some(out) = changes.as_deref_mut() {
+                            report_change(out, path, next, index);
+                        }
+                    }
                     Ok(Change::Replace(None)) => updates.push(path, Action::Remove),
                     Ok(Change::Replace(Some(item))) => {
                         let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
@@ -1422,17 +1461,7 @@ fn install_checked<H: HashKind>(
                 } else {
                     None
                 };
-                if actual != next {
-                    out.push(match (next, actual) {
-                        (None, _) => b'A',
-                        (_, None) => b'D',
-                        (Some(a), Some(b)) if (a.mode ^ b.mode) & 0o170000 != 0 => b'T',
-                        _ => b'M',
-                    });
-                    out.push(b'\t');
-                    fori_diff::quote_path(out, path, high);
-                    out.push(b'\n');
-                }
+                report_change(out, path, next, actual);
             }
             if operation == Operation::Keep && index != next {
                 // reset --keep follows the two-tree checkout with an index-only reset.
@@ -1758,10 +1787,9 @@ fn install_checked<H: HashKind>(
         }
     }
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
-    // unpack-trees warns during the sparse check even though the hard
-    // reset still removes the tracked intent path. Delay until preflight.
-    let warn_intent = || {
-        for path in &displaced_intent {
+    // A hard reset still removes these paths after the sparse check warns.
+    let warn_removed = || {
+        for path in &warn_removed {
             eprintln!(
                 "error: Path '{}' not uptodate; will not remove from working tree.",
                 String::from_utf8_lossy(path)
@@ -1770,7 +1798,7 @@ fn install_checked<H: HashKind>(
     };
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
-        if !prime {
+        if !prime && operation != Operation::Switch {
             return Err(Error::unsupported("sparse index with pending staged changes"));
         }
         for (path, change) in &plan.edits {
@@ -1792,16 +1820,14 @@ fn install_checked<H: HashKind>(
         updates.sparse_reset(
             ctx,
             snapshot,
-            // With a sparse input, unpack-trees keeps the siblings of a
-            // removed intent explicit. A fully populated input is instead
-            // converted as a whole after the reset.
+            // Reset keeps the siblings of an explicit staged edit expanded
+            // until a subsequent sparse-checkout reapply.
             |dir| {
-                let pos = displaced_intent.partition_point(|path| path.as_slice() < dir);
-                !rules.includes(dir)
-                    && !(had_sparse_dirs && displaced_intent.get(pos).is_some_and(|p| p.starts_with(dir)))
+                let pos = keep_expanded.partition_point(|path| path.as_slice() < dir);
+                !rules.includes(dir) && !keep_expanded.get(pos).is_some_and(|p| p.starts_with(dir))
             },
             || {
-                warn_intent();
+                warn_removed();
                 if advise {
                     crate::sparse_checkout::expansion_advice(ctx);
                 }
@@ -1815,7 +1841,7 @@ fn install_checked<H: HashKind>(
         (forward.original)()?;
     }
     let lock = LockedIndex::reserve(ctx, base)?;
-    warn_intent();
+    warn_removed();
     if let Some(batch) = &mut nested {
         batch.apply(ctx, false)?;
     }
@@ -1859,6 +1885,8 @@ fn install_checked<H: HashKind>(
         checked.prime(ctx, payload.as_deref().unwrap_or(&target.cache))?;
     } else if let Some(cache) = conflict_cache {
         checked.prime(ctx, &cache)?;
+    } else if sparse_checkout && operation == Operation::Switch {
+        checked.tree(ctx, objects)?;
     }
     checked.publish(ctx)?;
     Ok(true)

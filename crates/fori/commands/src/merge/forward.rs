@@ -370,33 +370,17 @@ fn execute<H: HashKind>(
             Some(before) => ranges::history(ctx, &objects)?.is_ancestor(before, next)?,
             None => false,
         };
-    // A skipped entry can be materialized and dirty. We can prove an
-    // overwrite refusal from the private conflict plan without attempting
-    // a sparse checkout or applying a stash over that file.
-    if !sparse_forward
+    let sparse_merge = !sparse_forward
         && action.is_none()
         && group.is_none()
         && !opts.ours
         && !autostash
+        && !recursive
         && opts.methods.len() <= 1
         && opts.ff != FastForward::Only
-        && ctx.repo.config.boolean("core.sparsecheckout", false)?
-        && let Some(before) = resolved.id
-    {
-        let snapshot = pending_index::<H>(ctx, false)?;
-        let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, [before, next], &opts.strategy)?;
-        if !dirty.is_empty() {
-            super::verify::tip(ctx, &objects, &opts, next)?;
-            original(ctx, &*store, before)?;
-            eprintln!("error: Your local changes to the following files would be overwritten by merge:");
-            for path in dirty {
-                eprintln!("\t{}", String::from_utf8_lossy(&path));
-            }
-            eprintln!("Please commit your changes or stash them before you merge.\nAborting");
-            return failed_strategy(ctx, &objects, None, &opts, false);
-        }
-    }
-    let snapshot = if sparse_forward {
+        && resolved.id.is_some()
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let snapshot = if sparse_merge || sparse_forward {
         let snapshot = pending_index::<H>(ctx, false)?;
         super::preflight::sparse_forward(ctx, &snapshot.index)?;
         snapshot
@@ -438,6 +422,9 @@ fn execute<H: HashKind>(
     let mut graph = ranges::history(ctx, &objects)?;
     let pull_root = recursive.then(|| ctx.root().map(std::path::Path::to_owned)).transpose()?;
     let children = pull_root.as_deref().map(|root| switch::nested::Pull::new(root, action.unwrap_or(b"pull")));
+    if sparse_merge && graph.is_ancestor(before, next)? {
+        return Err(Error::unsupported("sparse merge strategy for fast-forward"));
+    }
     if graph.is_ancestor(next, before)? {
         if let Some(report) = &children {
             let tree = crate::revision::tree(&objects, before, &mut Vec::new())?;
@@ -523,6 +510,20 @@ fn execute<H: HashKind>(
         } else {
             integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy)?
         };
+        if sparse_merge {
+            // Check the exact plan that will be installed, including clean edits.
+            let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, old, &merged)?;
+            if !dirty.is_empty() {
+                super::verify::tip(ctx, &objects, &opts, next)?;
+                original(ctx, &*store, before)?;
+                eprintln!("error: Your local changes to the following files would be overwritten by merge:");
+                for path in dirty {
+                    eprintln!("\t{}", String::from_utf8_lossy(&path));
+                }
+                eprintln!("Please commit your changes or stash them before you merge.\nAborting");
+                return failed_strategy(ctx, &objects, None, &opts, false);
+            }
+        }
         let clean = merged.plan.clean();
         if !opts.squash && (!clean || !opts.commit) {
             message.push(b'\n');

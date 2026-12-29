@@ -137,13 +137,11 @@ pub(crate) fn selector(
     Ok((input, None, None))
 }
 
-fn delete_selector(input: &[u8]) -> Result<(&[u8], Option<usize>, Option<u64>)> {
-    selector(input, |date| {
-        let invalid = || Error::unsupported("relative reflog deletion date");
-        let date = std::str::from_utf8(date).map_err(|_| invalid())?;
-        let parsed = fori_repo::parse_date(date).map_err(|_| invalid())?;
-        parsed.split_ascii_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(invalid)
-    })
+pub(crate) fn absolute_date(date: &[u8]) -> Result<u64> {
+    let invalid = || Error::unsupported("reflog date format");
+    let date = std::str::from_utf8(date).map_err(|_| invalid())?;
+    let parsed = fori_repo::parse_date(date).map_err(|_| invalid())?;
+    parsed.split_ascii_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(invalid)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -234,7 +232,7 @@ fn prune<H: HashKind>(
         return Ok(ExitStatus::Usage);
     }
     for input in names {
-        let (name, pos, before) = if delete { delete_selector(input)? } else { (input, None, None) };
+        let (name, pos, before) = if delete { selector(input, absolute_date)? } else { (input, None, None) };
         let full = match resolve(refs, name) {
             Ok(full) => full,
             Err(e)

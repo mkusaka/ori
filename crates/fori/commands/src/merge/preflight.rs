@@ -8,16 +8,9 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     image: &fori_index::Image<H>,
-    heads: [Id<H>; 2],
-    options: &fori_diff::merge::Options<'_>,
+    old: Id<H>,
+    merged: &fori_diff::merge::Merged<H>,
 ) -> Result<Vec<Vec<u8>>> {
-    let old = crate::revision::tree(objects, heads[0], &mut Vec::new())?;
-    if image.extension(b"sdir").is_some()
-        || !fori_diff::merge::staged_paths(&stage::Store(objects), old, image)?.is_empty()
-    {
-        return Err(Error::unsupported("sparse merge with staged changes or sparse index"));
-    }
-    let (merged, _) = super::integrate(ctx, objects, super::Input::Heads(heads, false), options)?;
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, image)?;
     let mut bytes = Vec::new();
     let mut dirty = Vec::new();
@@ -33,6 +26,27 @@ pub(super) fn sparse_conflicts<H: HashKind>(
         }
         if cleaner.read_raw(path, &mut bytes)? && fori_core::hash_object(ObjectKind::Blob, &bytes)? != entry.id {
             dirty.push(path.clone());
+        }
+    }
+    if dirty.is_empty() {
+        let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
+        if merged.plan.conflicts.is_empty() || merged.plan.conflicts.keys().any(|path| !rules.includes(path)) {
+            return Err(Error::unsupported("sparse merge without exclusively in-pattern conflicts"));
+        }
+        let source = Proposed { objects, plan: Some(&merged.plan) };
+        fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
+            if !rules.includes(change.path) {
+                return Err(Error::unsupported("sparse merge changes an excluded path"));
+            }
+            Ok(())
+        })?;
+        for slot in image.slots() {
+            let entry = image.entry(slot)?;
+            if entry.flags.skip_worktree == rules.includes_entry(entry.path, entry.mode == 0o160000)
+                || entry.flags.skip_worktree && cleaner.stat_cached(entry.path)?.is_some()
+            {
+                return Err(Error::unsupported("sparse merge with stale skip bits"));
+            }
         }
     }
     Ok(dirty)

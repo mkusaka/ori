@@ -718,9 +718,28 @@ fn preflight<H: HashKind>(
 }
 fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
     let root = ctx.root()?;
-    let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let target = options.target;
+    let mut expand = false;
+    if target != Target::Worktree && index.index.has_sparse_directories() {
+        let mut cursor = index.index.cursor();
+        'paths: for path in patches.iter().flat_map(|patch| patch.old.iter().chain(&patch.new)) {
+            for i in memchr::memchr_iter(b'/', path) {
+                if cursor.get(&path[..=i], 0)?.is_some_and(|entry| entry.mode == fori_diff::DIRECTORY) {
+                    expand = true;
+                    break 'paths;
+                }
+            }
+        }
+    }
+    let sparse = index.sparse_rules(ctx, expand)?;
+    if sparse.is_some() {
+        if options.three || options.intent || options.mail_subject.is_some() || patches.iter().any(|p| p.old != p.new) {
+            return Err(Error::unsupported("structural patch in a sparse directory"));
+        }
+        index = crate::sparse_checkout::expand_snapshot(ctx, index)?.0;
+    }
     let mut cursor = index.index.cursor();
     if let Some(status) = check_links(patches, |path| {
         if target == Target::Cached {
@@ -769,10 +788,14 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     let rerere = target != Target::Cached
         && plan.changes.iter().any(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()))
         && crate::rerere::enabled(ctx)?;
+    if let Some(rules) = sparse {
+        return plan
+            .finish(root, &options, |changes| index::publish_sparse(ctx, index, &store, &options, changes, &rules));
+    }
     // Lock failure takes precedence over a dirty preimage, but no lock
     // may be created until every unsupported case has been ruled out.
     let locked = if (target != Target::Worktree || options.intent) && (!options.check || options.apply) {
-        Some(crate::working::LockedIndex::after_preflight(ctx, index)?)
+        Some(index::lock(ctx, index, &plan.changes, &options)?)
     } else {
         None
     };
