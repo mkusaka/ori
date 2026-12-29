@@ -140,6 +140,11 @@ impl<'a, H: HashKind> History<'a, H> {
         self.excluding(&[left, right], &bases, options)
     }
 
+    /// Stop the ordinary queue at matching objects without tracing their ancestors.
+    pub fn stop_at(&mut self, stop: impl Fn(Id<H>) -> Result<bool> + Send + 'a) {
+        self.stops = Some(Box::new(stop));
+    }
+
     /// Object walks mark only the trees at edges crossing into excluded
     /// history. A tree reused from deeper in that history can still be new.
     pub fn object_edges(
@@ -370,6 +375,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
 
     fn enqueue(&mut self, pos: Position) -> Result<()> {
         if self.seen.insert(pos) {
+            if let Some(stop) = &self.history.stops
+                && stop(self.history.id(pos)?)?
+            {
+                return Ok(());
+            }
             let time = if let Some(missing) = &mut self.missing {
                 let id = self.history.id(pos)?;
                 let time = if self.history.graph().is_some() {

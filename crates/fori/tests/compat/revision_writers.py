@@ -89,6 +89,28 @@ def check(git, fori, algo, refs, bare):
         return not failures
 
 
+def promisor_preflight(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as stream:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        stream.write(r.setup('rev-parse', 'HEAD'))
+        r.write('.git/objects/pack/orphan.promisor', b'')
+        args = ['rev-list', '--objects', '--stdin', '--not', '--all', '--quiet', '--exclude-promisor-objects']
+        for configured in ('false', 'true'):
+            r.setup('config', 'remote.offline.promisor', configured)
+            before = snapshot(r.root)
+            for mode in ('full', 'incremental'):
+                stream.seek(0)
+                cmd = [fori, *args, '--connectivity-check=' + mode]
+                p = subprocess.run(cmd, cwd=r.root, env=r.env, stdin=stream, capture_output=True, timeout=10)
+                assert p.returncode == 128 and b'promisor' in p.stderr and not p.stdout, p
+                assert stream.tell() == 0 and snapshot(r.root) == before
+        print(kind, 'orphan promisor refused before stdin; repository unchanged')
+
+
 def backup_race(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -146,6 +168,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     selected = [args.kind] if args.kind else kinds
     for kind in selected:
+        promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
     results = [check(args.upstream.resolve(), args.fori.resolve(), *kind.split('-'), bare)
                for kind in selected for bare in (False, True)]

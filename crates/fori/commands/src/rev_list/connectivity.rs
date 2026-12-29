@@ -154,14 +154,13 @@ impl<H: HashKind> FetchCheck<H> {
     }
 }
 
-/// Only accept an empty exclusion. Check before consuming the input stream,
-/// including orphaned promisor packs and any in alternate object directories.
-pub(super) fn no_promisors<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
-    let unsupported = || Error::unsupported("connectivity with promisor objects");
-    if crate::fsck::has_promisor(ctx)? {
-        return Err(unsupported());
-    }
-    for dir in ctx.objects::<H>()?.dirs() {
+/// Reject orphaned markers, including in alternates, before reading stdin.
+fn boundary<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+) -> Result<Option<super::promisor::Boundary<H>>> {
+    let configured = crate::fsck::has_promisor(ctx)?;
+    for dir in store.dirs() {
         let pack = dir.join("pack");
         let entries = match std::fs::read_dir(&pack) {
             Ok(entries) => entries,
@@ -171,15 +170,24 @@ pub(super) fn no_promisors<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
         for entry in entries {
             let entry = entry.map_err(|err| Error::io("read pack directory", &pack, err))?;
             if entry.file_name().as_bytes().ends_with(b".promisor") {
-                return Err(unsupported());
+                let path = entry.path();
+                if !configured
+                    || !path.is_file()
+                    || !path.with_extension("idx").is_file()
+                    || !path.with_extension("pack").is_file()
+                {
+                    return Err(Error::unsupported("connectivity with orphaned promisor marker"));
+                }
             }
         }
     }
-    Ok(())
+    configured.then(|| super::promisor::Boundary::load(ctx, store)).transpose()
 }
 
 pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
+    let promises =
+        if args.iter().any(|arg| arg == "--exclude-promisor-objects") { boundary(ctx, &store)? } else { None };
     let mut positive = Vec::new();
     let mut negative = Vec::new();
     let mut inverted = false;
@@ -261,13 +269,24 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             target.push(revision::original::<H>(ctx, name)?.id);
         }
     }
+    // A promised link visited first must not hide a missing explicit root.
+    if promises.is_some() {
+        for id in &positive {
+            if !super::objects::present(&store, id)? {
+                return Err(Error::invalid(format!("bad revision '{id}'")));
+            }
+        }
+    }
+    // A promised parent need not have a tree to compare. Walk the physical
+    // closure instead of trusting an unavailable incremental base.
     if let Some(limit) = cutoff
+        && promises.is_none()
         && !negative.is_empty()
     {
         super::incremental::quiet(ctx, &store, positive, negative, limit)?;
     } else {
         let start = std::time::Instant::now();
-        let count = traverse(ctx, &store, positive, negative)?;
+        let count = traverse(ctx, &store, positive, negative, promises.as_ref())?;
         if let Some(label) = progress
             && count != 0
             && crate::maintenance::show_progress(start)
@@ -284,7 +303,7 @@ pub(super) fn walk<H: HashKind>(
     positive: Vec<Id<H>>,
     negative: Vec<Id<H>>,
 ) -> Result<()> {
-    traverse(ctx, store, positive, negative).map(drop)
+    traverse(ctx, store, positive, negative, None).map(drop)
 }
 
 fn traverse<H: HashKind>(
@@ -292,6 +311,7 @@ fn traverse<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
     positive: Vec<Id<H>>,
     negative: Vec<Id<H>>,
+    promises: Option<&super::promisor::Boundary<H>>,
 ) -> Result<usize> {
     let shallow = ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?;
     let boundaries =
@@ -303,6 +323,13 @@ fn traverse<H: HashKind>(
     let mut data = Vec::new();
     while let Some((id, expected, child)) = pending.pop() {
         if !seen.insert(id) {
+            continue;
+        }
+        if let Some(boundary) = promises
+            && expected.is_some()
+            && !super::objects::present(store, &id)?
+            && boundary.promised(store, &id)?
+        {
             continue;
         }
         let kind = reader
@@ -324,7 +351,7 @@ fn traverse<H: HashKind>(
         if let Some(expected) = expected {
             require(id, kind, expected)?;
         }
-        if kind == ObjectKind::Blob {
+        if kind == ObjectKind::Blob || promises.is_some_and(|b| b.contains(&id)) {
             continue;
         }
         reader.read(&id, &mut data)?;

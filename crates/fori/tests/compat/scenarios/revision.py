@@ -1055,6 +1055,102 @@ def offline_objects(r):
     yield step('-C', '../partial', 'rev-list', '--objects', '--missing=error', 'HEAD')
 
 
+def mark_promisor(r, *names):
+    ids = b''.join(r.setup('rev-parse', name) for name in names)
+    pack = r.setup('pack-objects', '.git/objects/pack/pack', data=ids).strip().decode()
+    r.write(f'.git/objects/pack/pack-{pack}.promisor', b'')
+
+
+def promisor_boundary(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.write('b', b'packed blob\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'middle')
+    r.setup('tag', '-a', 'local-tag', '-m', 'local', 'base')
+    r.write('c', b'local blob\n')
+    r.setup('add', 'c')
+    r.setup('commit', '-qm', 'tip')
+    # The packed tree also points at a local blob independently reached from HEAD.
+    mark_promisor(r, 'base', 'HEAD~1^{tree}', 'HEAD:b')
+    r.setup('config', 'remote.offline.promisor', 'true')
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, 'HEAD')
+    yield step(*args, '--count', 'HEAD')
+    yield step(*args, '--objects', 'HEAD')
+    yield step(*args, '--objects', '--count', 'HEAD')
+    yield step(*args, '--objects', '--filter=blob:none', 'HEAD')
+    yield step(*args, '--objects-edge', 'base..HEAD')
+    yield step(*args, '--objects-edge-aggressive', 'local-tag')
+    yield step(*args, '--objects', 'HEAD:b')
+    yield step(*args, '--count', 'HEAD:b')
+    yield step('rev-list', 'HEAD:a', 'HEAD^{tree}', 'base')
+    yield step(*args, '--objects', '--missing=print', 'HEAD')
+    mark_promisor(r, 'local-tag')
+    yield step(*args, '--objects', 'local-tag')
+
+
+def promisor_gaps(r):
+    seed(r)
+    r.write('dir/b', b'nested\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested')
+    # The missing subtree should not leave a dangling cache-tree pointer.
+    (r.root / '.git/index').unlink()
+    ids = []
+    for i, name in enumerate(('HEAD^', 'HEAD:dir', 'HEAD:a')):
+        oid = r.setup('rev-parse', name).strip().decode()
+        tag = f'promise-{i}'
+        r.setup('tag', '-a', tag, '-m', tag, oid)
+        mark_promisor(r, tag)
+        r.setup('tag', '-d', tag)
+        (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+        ids.append(oid)
+    r.setup('config', 'remote.offline.promisor', 'true')
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, 'HEAD')
+    yield step(*args, '--objects', 'HEAD')
+    yield step(*args, '--objects', '--count', 'HEAD')
+    yield step(*args, ids[0] + '^@')
+    for oid in ids:
+        yield step(*args, '--objects', oid)
+        yield step(*args, '--ignore-missing', '--objects-edge-aggressive', oid)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    for oid in ids:
+        yield step('cat-file', '-e', oid)
+    del r.env['GIT_NO_LAZY_FETCH']
+
+
+def promisor_connectivity(r):
+    seed(r)
+    parent = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'missing').strip().decode()
+    r.setup('tag', '-a', 'promise', '-m', 'promise', parent)
+    mark_promisor(r, 'promise')
+    r.setup('tag', '-d', 'promise')
+    r.write('b', b'local only\n')
+    r.setup('add', 'b')
+    tree = r.setup('write-tree').strip().decode()
+    tip = r.setup('commit-tree', tree, '-p', parent, '-m', 'local')
+    blob = r.setup('rev-parse', ':b').strip().decode()
+    (r.root / '.git/objects' / parent[:2] / parent[2:]).unlink()
+    r.setup('config', 'remote.offline.promisor', 'true')
+    args = ('rev-list', '--objects', '--stdin', '--not', '--all', '--quiet', '--exclude-promisor-objects')
+    for mode in ('full', 'auto', 'incremental'):
+        yield step(*args, '--connectivity-check=' + mode, data=tip)
+    # A promised parent is not a valid explicit root in either input order.
+    missing = parent.encode() + b'\n'
+    for roots in (missing + tip, tip + missing):
+        yield step(*args, '--connectivity-check=full', data=roots)
+    # A remote promise for the parent does not cover a local tree or its blob.
+    for oid in (blob, tree):
+        path = r.root / '.git/objects' / oid[:2] / oid[2:]
+        saved = path.read_bytes()
+        path.unlink()
+        yield step(*args, '--connectivity-check=full', data=tip)
+        yield step('rev-list', '--objects', '--exclude-promisor-objects', tip.strip().decode())
+        path.write_bytes(saved)
+
+
 def partial_walk(r):
     seed(r)
     r.write('dir/file', b'child\n')
@@ -1090,6 +1186,9 @@ cases = {
     'revision.grep-sources': grep_sources,
     'revision.partial-readers': partial_readers,
     'revision.offline-objects': offline_objects,
+    'revision.promisor-boundary': promisor_boundary,
+    'revision.promisor-gaps': promisor_gaps,
+    'revision.promisor-connectivity': promisor_connectivity,
     'revision.clone-connectivity': clone_connectivity,
     'revision.no-object-tips': no_object_tips,
     'revision.batch-links': batch_links,
