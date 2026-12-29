@@ -477,9 +477,9 @@ pub(crate) fn delete_names<H: HashKind>(
     refs: &dyn RefStore<H>,
     names: &[UnconditionalDelete],
     check: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     if names.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let edits = names
         .iter()
@@ -493,7 +493,33 @@ pub(crate) fn delete_names<H: HashKind>(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    publish_with(ctx, refs, &edits, false, check)
+    if let Err(error) = publish_with(ctx, refs, &edits, false, check) {
+        let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
+        let target = match names {
+            [UnconditionalDelete(name)] => format!("reference {}", String::from_utf8_lossy(name)),
+            _ => "references".to_owned(),
+        };
+        if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+            eprintln!("error: could not delete {target}: cannot lock references");
+        } else {
+            let root = ctx.repo.layout.ref_dirs().1;
+            let prefix = if *path == root.join("packed-refs.lock") {
+                String::new()
+            } else {
+                let name = path.strip_prefix(root).unwrap_or(path).with_extension("");
+                format!("cannot lock ref '{}': ", name.display())
+            };
+            eprintln!(
+                "error: could not delete {target}: {prefix}Unable to create '{}': File exists.\n\n{}",
+                path.display(),
+                crate::lock_holder(path).as_deref().unwrap_or(
+                    "Another git process seems to be running in this repository, or the lock file may be stale"
+                )
+            );
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 // Preserve the porcelain hook's null old ID, but compare the raw target while its lock is held.

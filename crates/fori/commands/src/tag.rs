@@ -447,7 +447,9 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             break;
         }
     }
-    refs::delete_names(ctx, &*store, &deletes, || Ok(()))?;
+    if !refs::delete_names(ctx, &*store, &deletes, || Ok(()))? {
+        return Ok(ExitStatus::Failure);
+    }
     for message in output {
         ctx.line(&message)?;
     }

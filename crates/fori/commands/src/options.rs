@@ -444,10 +444,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         }
     };
     // Mixed commands check write authority after parsing their operation.
-    let ref_writer =
-        name == b"update-ref" || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
+    let ref_writer = matches!(name, b"update-ref" | b"commit")
+        || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
     let supports_ref_dirs = || match (name, args.as_slice()) {
-        (b"for-each-ref" | b"show-ref" | b"rev-parse" | b"check-ref-format", _) => true,
+        (b"for-each-ref" | b"show-ref" | b"rev-parse" | b"check-ref-format" | b"add" | b"stage", _) => true,
         (b"refs", [op, ..]) => op == "list" || op == "exists" || op == "verify",
         (b"worktree", [op, ..]) => op == "list",
         (b"symbolic-ref" | b"branch" | b"tag" | b"reflog" | b"config", _) => true,
@@ -474,6 +474,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             let repo = Repository::discover_with_ref_dirs(&cwd, &options)?;
             if ref_writer {
                 repo.layout.check_ref_writer()?;
+                // Automatic collection must not scan the administrative placeholder instead of the real roots.
+                if name == b"commit" && repo.config.boolean("maintenance.auto", true)? {
+                    return Err(Error::unsupported("automatic maintenance with alternate reference storage"));
+                }
             }
             Ok(repo)
         }

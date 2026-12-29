@@ -174,10 +174,11 @@ impl<H: HashKind> View<'_, H> {
         for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
             let (mut aliases, terminal, old) = match self.follow(original) {
-                // A no-deref deletion of a symbolic cycle needs only the immediate target.
+                // Deleting or reasserting a self-link needs only the immediate target.
                 Err(_)
                     if edit.follow == Follow::NoDeref
-                        && edit.change == Change::Delete
+                        && (edit.change == Change::Delete
+                            || matches!(edit.change, Change::Symbolic(dest) if dest.as_bytes() == original))
                         && !matches!(edit.expected, Expected::Id(_)) =>
                 {
                     (Vec::new(), original, None)
@@ -269,7 +270,8 @@ impl<H: HashKind> View<'_, H> {
                     (Some(Target::Direct(id, peel)), Some(id))
                 }
                 Change::Symbolic(dest) => {
-                    (Some(Target::Symbolic(dest.as_bytes().to_vec())), self.follow(dest.as_bytes())?.2)
+                    let id = if dest.as_bytes() == original { old } else { self.follow(dest.as_bytes())?.2 };
+                    (Some(Target::Symbolic(dest.as_bytes().to_vec())), id)
                 }
             };
             let unchanged =
@@ -310,13 +312,13 @@ impl<H: HashKind> View<'_, H> {
             }
             let mut prefix = name.clone();
             prefix.push(b'/');
-            if delta
+            if let Some((child, _)) = delta
                 .refs
                 .range(prefix.clone()..)
                 .take_while(|(n, _)| n.starts_with(&prefix))
-                .any(|(n, _)| Some(n.as_slice()) != moving)
+                .find(|(n, _)| Some(n.as_slice()) != moving)
             {
-                return Err(Error::invalid("reference has descendants"));
+                return Err(crate::publish::pending_conflict(name, child));
             }
         }
         lines.extend_from_slice(&redirected);

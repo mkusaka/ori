@@ -1172,7 +1172,7 @@ fn unresolved(requested: RefName<'_>, target: RefName<'_>, suffix: &str) -> Erro
     Error::invalid(format!("cannot lock ref '{requested}': unable to resolve reference '{target}'{suffix}"))
 }
 
-fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
+pub(crate) fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
     Error::invalid(format!(
         "cannot process '{}' and '{}' at the same time",
         String::from_utf8_lossy(parent),
