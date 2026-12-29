@@ -66,6 +66,15 @@ jobs:
           FORI_TEXT_MERGES: 3072
           FORI_EXTENDED_MUTATIONS: 1
         run: cargo test --locked --workspace --no-fail-fast
+      - name: Diagnose static account lookup on config failure
+        if: failure() && runner.os == 'Linux'
+        working-directory: crates/fori
+        shell: bash
+        run: |
+          grep '^passwd:' /etc/nsswitch.conf
+          log="$RUNNER_TEMP/config-list.strace"
+          trap 'grep -E "(/etc/(nsswitch.conf|passwd)|libnss_|SIG(SEGV|BUS|ABRT)|killed by)" "$log" | tail -40 || true' EXIT
+          strace -f -e trace=openat,exit_group -o "$log" cargo test --locked -p fori-repo --test config -- --exact list --nocapture
       - name: Test the optional HTTP transport separately
         if: ${{ !cancelled() }}
         working-directory: crates/fori
@@ -113,12 +122,23 @@ jobs:
       - name: Compare concurrent writer pairs at file checkpoints
         shell: bash
         run: python3 -u crates/fori/tests/compat/overlap.py -j 3 2>&1 | tee overlap.txt
+      - name: Damaged repositories end in errors, not in crashes
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SEED: ${{ github.run_number }}
+        run: |
+          python3 -u crates/fori/tests/compat/damaged.py --upstream "$FORI_GIT" --fori "$PWD/crates/fori/target/release/fori" \
+            --seconds 60 --seed "$((SEED * 100000))" --compare --out damaged.jsonl 2>&1 | tee damaged.txt
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: overlap-${{ matrix.os }}
           if-no-files-found: ignore
-          path: overlap.txt
+          path: |
+            overlap.txt
+            damaged.txt
+            damaged.jsonl
   self-comparison:
     # Shows that the comparison itself is right; it does not depend on fori.
     if: github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main'
