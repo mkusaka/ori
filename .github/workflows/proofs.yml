@@ -30,6 +30,7 @@ on:
       - 'crates/fori/index/src/cache/decision.rs'
       - 'crates/fori/history/src/reach/paint.rs'
       - 'crates/fori/diff/src/text/merge/region.rs'
+      - 'crates/fori/odb/src/delta/operand.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
