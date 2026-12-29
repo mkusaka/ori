@@ -318,6 +318,18 @@ pub(super) fn sparse_heading<H: HashKind>(
     Ok(format!("You are in a sparse checkout with {percent}% of tracked files present."))
 }
 
+fn materialized_directory<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<bool> {
+    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+    for slot in base.index.slots() {
+        if let Some(path) = base.index.path(slot)?.strip_suffix(b"/")
+            && cleaner.stat_cached(path)?.is_some_and(|file| file.mode & 0o170000 == fori_diff::DIRECTORY)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Options,
@@ -335,6 +347,7 @@ fn collect<H: HashKind>(
     let mut base = Snapshot::<H>::read_for_scan(&layout.index_file)?;
     let mut expanded = false;
     let mut sparse_rules = None;
+    let mut collapsed = false;
     if draft.is_none()
         && !opts.preview
         && !base.index.is_empty()
@@ -343,14 +356,15 @@ fn collect<H: HashKind>(
     {
         let sparse = base.index.extension(b"sdir").is_some();
         let requested = ctx.repo.config.boolean("index.sparse", false)?;
-        if sparse && !requested {
-            (base, expanded) = crate::sparse_checkout::read_expanded(ctx)?;
+        if sparse && requested {
+            collapsed = base.index.has_sparse_directories() && !opts.stash_refresh;
+        } else if sparse {
+            (base, expanded) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
         } else if !sparse && requested && base.index.shared_base().is_none() && base.index.conflicts().len() == 0 {
             base.index.sparse_writer(true)?;
             sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
         }
     }
-    let advise_expansion = expanded && advice(&ctx.repo.config, "advice.sparseindexexpanded")?;
     let prepare_commit = (opts.preview || opts.stash_refresh) && draft.is_none();
     if prepare_commit {
         crate::effects::index::check_write_config(ctx)?;
@@ -389,12 +403,14 @@ fn collect<H: HashKind>(
     };
     crate::effects::index::skip_hash(&ctx.repo.config)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    let had_monitor = base.index.monitor().is_some();
+    let mut temporary = false;
     watch.reuse &= !opts.ignored && opts.paths.is_none();
     let requested =
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
     let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
     let started = timed.then(std::time::Instant::now);
-    let status_scan = || {
+    let status_scan = |base: &Snapshot<H>| {
         fori_work::CacheUpdate::scan(&ctx.repo, &base.index, requested, base.timestamp(), &|id, data| {
             crate::merge::read_blob(&store, id, data)
         })
@@ -405,13 +421,49 @@ fn collect<H: HashKind>(
     let (mut observed, mut updates) = if watch.reuse {
         (fori_work::Scan::default(), Updates::for_image(&base))
     } else {
-        let (observed, cache) = if watch.active {
-            (watch.scan(&ctx.repo, &base, requested)?, fori_work::CacheUpdate::Keep)
+        let physical = if collapsed && watch.sparse_event && base.index.prepare_sparse_scan() {
+            None
         } else {
-            status_scan()?
+            let scan = if watch.active {
+                watch.scan(&ctx.repo, &base, requested).map(|s| (s, fori_work::CacheUpdate::Keep))
+            } else {
+                status_scan(&base)
+            };
+            match scan {
+                Err(err)
+                    if collapsed
+                        && matches!(err.reason(), fori_core::Reason::Unsupported(s) if s == fori_work::MATERIALIZED_SPARSE_DIRECTORY)
+                        && materialized_directory(ctx, &base)?
+                        && base.index.prepare_sparse_scan() =>
+                {
+                    None
+                }
+                other => Some(other?),
+            }
+        };
+        let (mut observed, cache) = if let Some(pair) = physical {
+            pair
+        } else {
+            // Retry only the listing. Neither monitor slots nor cache entries
+            // survive expansion, and the hook must not be run a second time.
+            (base, temporary) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
+            sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
+            watch = crate::monitor::Observation::default();
+            (scan(&ctx.repo, &base.index, requested)?, fori_work::CacheUpdate::Keep)
         };
         if let Some(start) = started {
             elapsed = start.elapsed().as_millis();
+        }
+        // Git leaves intentionally populated skip-worktree entries skipped.
+        // They are tracked for listing, but neither refreshed nor counted as present.
+        if ctx.repo.config.boolean("core.sparsecheckout", false)?
+            && ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+        {
+            for (slot, file) in base.index.slots().zip(&mut observed.tracked) {
+                if file.is_some() && base.index.entry(slot)?.flags.skip_worktree {
+                    *file = None;
+                }
+            }
         }
         let (_, mut updates) = refresh_after(
             ctx,
@@ -429,6 +481,7 @@ fn collect<H: HashKind>(
         watch.apply(&ctx.repo, &base, &observed, crate::monitor::Pass::Refresh, &mut updates)?;
         (observed, updates)
     };
+    let advise_expansion = (expanded || temporary) && advice(&ctx.repo.config, "advice.sparseindexexpanded")?;
     // Filters may have moved HEAD. Git collects staged changes only after refresh.
     let head = if display_only && layout.ref_storage == fori_repo::RefStorage::Reftable {
         revision::display_refs::<H>(layout)?.resolve(fori_refs::RefName::new(b"HEAD")?)?
@@ -567,7 +620,7 @@ fn collect<H: HashKind>(
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
-        let (fresh, cache) = status_scan()?;
+        let (fresh, cache) = status_scan(&base)?;
         observed.untracked = fresh.untracked;
         updates.cache = cache;
     }
@@ -667,7 +720,7 @@ fn collect<H: HashKind>(
     if opts.long {
         progress::heading(ctx, &store, opts, &head, &records, &mut header)?;
         if !base.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-            let heading = sparse_heading(&base, &observed, sparse_rules.is_some())?;
+            let heading = sparse_heading(&base, &observed, sparse_rules.is_some() && !temporary)?;
             writeln!(header, "{heading}\n").map_err(output_error)?;
         }
     } else if opts.branch {
@@ -695,7 +748,7 @@ fn collect<H: HashKind>(
     // commits publish the cache-tree and its objects; -a rolls back the
     // temporary index but leaves the staged objects. A draft collected for
     // an editor or an empty-commit diagnostic must do neither.
-    updates.force_write |= expanded || sparse_rules.is_some();
+    updates.force_write |= expanded || (sparse_rules.is_some() && (!temporary || had_monitor));
     if !prepare_commit && draft.is_none() && ctx.repo.config.raw("core.splitindex").is_some() {
         updates.force_write |= ctx.repo.config.boolean("core.splitindex", false)? != base.index.shared_base().is_some();
     }

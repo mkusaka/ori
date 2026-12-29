@@ -58,6 +58,19 @@ pub(super) fn encode<H: HashKind>(
     time: u64,
     mask: u32,
 ) -> Result<Vec<u8>> {
+    encode_with(entries, commit, time, mask, |_, _, _| Err(invalid()))
+}
+
+/// Send each deferred blob after the records preceding it. Return the
+/// buffered suffix, including the end markers for the entire archive.
+pub(super) fn encode_with<H: HashKind>(
+    entries: &[Entry<H>],
+    commit: Option<Id<H>>,
+    time: u64,
+    mask: u32,
+    mut stream: impl FnMut(&[u8], &Id<H>, u64) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut sent = 0;
     let mut out = Vec::new();
     let mut extended = Vec::new();
     if let Some(id) = commit {
@@ -83,7 +96,8 @@ pub(super) fn encode<H: HashKind>(
             0o100644 => (b'0', 0o666 & !mask, data),
             _ => return Err(invalid()),
         };
-        let mut h = Header::new(kind, time, mode, if body.len() as u64 > MAX { 0 } else { body.len() as u64 })?;
+        let size = entry.stream_size.unwrap_or(body.len() as u64);
+        let mut h = Header::new(kind, time, mode, if size > MAX { 0 } else { size })?;
         if path.len() <= 100 {
             h.put(0, path)?;
         } else {
@@ -108,8 +122,8 @@ pub(super) fn encode<H: HashKind>(
                 h.put(157, data)?;
             }
         }
-        if body.len() as u64 > MAX {
-            pax(&mut extended, "size", body.len().to_string().as_bytes())?;
+        if size > MAX {
+            pax(&mut extended, "size", size.to_string().as_bytes())?;
         }
         if !extended.is_empty() {
             let mut extra = Header::new(b'x', time, 0o666, extended.len() as u64)?;
@@ -117,8 +131,17 @@ pub(super) fn encode<H: HashKind>(
             extra.send(&mut out, &extended)?;
         }
         h.send(&mut out, body)?;
+        if entry.stream_size.is_some() {
+            if kind != b'0' || !body.is_empty() {
+                return Err(invalid());
+            }
+            stream(&out, &entry.id, size)?;
+            sent = (sent + out.len() % 10240 + (size % 10240) as usize) % 10240;
+            out.clear();
+            out.resize((512 - sent % 512) % 512, 0);
+        }
     }
-    let tail = 10240 - out.len() % 10240;
+    let tail = 10240 - (sent + out.len() % 10240) % 10240;
     out.extend(std::iter::repeat_n(0, if tail < 1024 { tail + 10240 } else { tail }));
     Ok(out)
 }

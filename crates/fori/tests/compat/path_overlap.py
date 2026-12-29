@@ -332,6 +332,40 @@ def tracking_peers(base, trace):
     print('PASS tracking config kept conflicting and independent peer edits', flush=True)
 
 
+def sparse_status_peer(base):
+    r = Repo(base, FORI, {}, False)
+    for name in ('inside', 'outside'):
+        (r.root/name).mkdir()
+        (r.root/name/'a').write_bytes(b'base\n')
+    r.git('add .')
+    r.git('commit -qm files')
+    r.git('sparse-checkout set --cone --sparse-index inside')
+    index = r.dot/'index'
+    peer = r.dot/'peer'
+    peer.write_bytes(index.read_bytes())
+    r.env['GIT_INDEX_FILE'] = str(peer)
+    r.git('update-index --assume-unchanged one')
+    del r.env['GIT_INDEX_FILE']
+    expected = peer.read_bytes(), peer.stat().st_ino
+    check(expected[0] != index.read_bytes(), 'peer did not change the index')
+    (r.root/'outside').mkdir()
+    (r.root/'outside/a').write_bytes(b'changed\n')
+    hook = r.dot/'watch'
+    hook.write_text('''#!/bin/sh
+set -e
+test ! -e .git/index.lock
+echo query >>.git/count
+mv .git/peer .git/index
+printf 'token\\0outside/a\\0'
+''')
+    hook.chmod(0o755)
+    result = r.run('-c core.fsmonitor=.git/watch -c core.fsmonitorHookVersion=2 status --porcelain', exe=FORI)
+    check(result.returncode == 0 and result.stdout == b' M outside/a\n', result)
+    check((r.dot/'count').read_bytes() == b'query\n', 'repeated monitor during expansion')
+    check((index.read_bytes(), index.stat().st_ino) == expected, 'stale sparse refresh replaced peer')
+    check(not (r.dot/'index.lock').exists(), 'left sparse refresh lock')
+
+
 def saved_stash_cleanup(base):
     r = Repo(base, FORI, {}, True)
     cmd, data = prepare(r, 'push-quiet')
@@ -434,6 +468,7 @@ def main():
             skipped_move(base/'skipped', trace)
             dirty_move_advice(base/'advice')
             tracking_peers(base/'tracking', trace)
+            sparse_status_peer(base/'sparse-status')
             saved_stash_cleanup(base/'stash-cleanup')
             replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')

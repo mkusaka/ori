@@ -23,6 +23,7 @@ pub(crate) enum Pass {
 pub(crate) struct Observation {
     pub(crate) reuse: bool,
     pub(crate) active: bool,
+    pub(crate) sparse_event: bool,
     baseline: Option<(State, Cursor)>,
     update: Option<MonitorUpdate>,
     force: bool,
@@ -76,7 +77,8 @@ pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Resul
         } else {
             Some(base.index.after_monitor(&coverage, repo.config.boolean("core.ignorecase", false)?)?)
         };
-        Ok(Observation { reuse, active: true, baseline, update, force })
+        let sparse_event = base.index.has_sparse_directories() && below_sparse_directory(base, &coverage)?;
+        Ok(Observation { reuse, active: true, baseline, update, force, sparse_event })
     } else {
         let state = State::bind(repo, base, false);
         let saved = state.as_ref().and_then(State::read);
@@ -91,8 +93,27 @@ pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Resul
         trace("private", &coverage, reuse);
         let baseline = state.zip(coverage.through().copied());
         let update = if old.is_some() { Some(base.index.monitor_update(None)?) } else { None };
-        Ok(Observation { reuse, active: true, baseline, update, force: old.is_some() })
+        Ok(Observation { reuse, active: true, baseline, update, force: old.is_some(), sparse_event: false })
     }
+}
+
+fn below_sparse_directory<H: HashKind>(base: &Snapshot<H>, coverage: &Coverage<Vec<u8>>) -> Result<bool> {
+    use fori_index::changes::Event;
+    let Coverage::Delta { events, .. } = coverage else { return Ok(false) };
+    for event in events.iter() {
+        let (Event::Path(path) | Event::Directory(path)) = event;
+        // A collapsed ancestor is the row immediately before the insertion
+        // point for path/. The directory itself does not require expansion.
+        if let Some(pos) = base.index.directory(path).start.checked_sub(1)
+            && let Some(slot) = base.index.slot(pos)
+        {
+            let name = base.index.path(slot)?;
+            if name.ends_with(b"/") && path.starts_with(name) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn trace<T>(provider: &str, coverage: &Coverage<T>, reuse: bool) {

@@ -18,13 +18,21 @@ struct Entry<H: HashKind> {
     id: Id<H>,
     mode: u32,
     binary: Option<bool>,
+    stream_size: Option<u64>,
     name: Vec<u8>,
     data: Vec<u8>,
 }
 pub(crate) fn diagnostics_zip(files: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u8>> {
     let entries: Vec<_> = files
         .into_iter()
-        .map(|(name, data)| Entry { id: Id::<Sha1>::null(), mode: 0o100644, binary: None, name, data })
+        .map(|(name, data)| Entry {
+            id: Id::<Sha1>::null(),
+            mode: 0o100644,
+            binary: None,
+            stream_size: None,
+            name,
+            data,
+        })
         .collect();
     let stamp = u64::try_from(jiff::Timestamp::now().as_second()).map_err(|_| Error::invalid("archive time"))?;
     zip::encode(&entries, None, stamp, 6)
@@ -273,7 +281,7 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
             }
         };
         RepoPath::new(&name)?;
-        entries.push(Entry { id: Id::null(), mode, binary: None, name, data });
+        entries.push(Entry { id: Id::null(), mode, binary: None, stream_size: None, name, data });
     }
     // Filters are observable. Finish attribute/pathspec preflight for the
     // entire tree before starting the first process or opening the output.
@@ -298,7 +306,17 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     }
     let output = match opts.kind {
         Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
-        Kind::Tar => tar::encode(&entries, commit, time, 2)?,
+        Kind::Tar => {
+            let mut reader = objects.reader();
+            tar::encode_with(&entries, commit, time, 2, |prefix, id, expected| {
+                reader.display(id, &mut ctx.out, |out, kind, size| {
+                    if kind != ObjectKind::Blob || size != expected {
+                        return Err(Error::corrupt("archive blob header changed"));
+                    }
+                    out.write_all(prefix).map_err(output_error)
+                })
+            })?
+        }
         Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, 2)?, opts.level)?,
     };
     let output = if let Some(mut script) = opts.filter {
@@ -384,6 +402,15 @@ fn collect<H: HashKind>(
             fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| objects.read(id, buf).map(|_| ()))
         })
         .transpose()?;
+    // Only plain stdout can consume a blob incrementally. File output,
+    // custom compressors and staged downloads must finish preflight first.
+    let stream = opts.kind == Kind::Tar
+        && opts.output.is_none()
+        && opts.filter.is_none()
+        && !opts.verbose
+        && !crate::submodule::children::partial(&ctx.repo);
+    let threshold = u64::try_from(config.integer("core.bigfilethreshold", 512 << 20)?)
+        .map_err(|_| Error::invalid("invalid big file threshold"))?;
     let mut described = false;
     let mut reader = objects.reader();
     let replacements = crate::ranges::replacements(ctx)?;
@@ -421,6 +448,7 @@ fn collect<H: HashKind>(
         }
         let mut recipe = None;
         let mut substitute = false;
+        let mut external = false;
         let mut binary = None;
         if !path.is_empty() {
             RepoPath::new(&path)?;
@@ -472,6 +500,7 @@ fn collect<H: HashKind>(
                 if substitute {
                     return Err(Error::unsupported("archive filter with export-subst"));
                 }
+                external = true;
                 filtered.push((out.len(), driver.to_vec()));
             }
             if item.mode & 0o170000 == 0o100000 {
@@ -479,6 +508,7 @@ fn collect<H: HashKind>(
             }
         }
         let mut data = Vec::new();
+        let mut stream_size = None;
         if item.mode == 0o040000 {
             if directories.len() > limit {
                 return Err(Error::invalid("exceeded maximum allowed tree depth"));
@@ -509,6 +539,15 @@ fn collect<H: HashKind>(
             if let Some(children) = todo.get_mut(start..) {
                 children.reverse();
             }
+        } else if stream
+            && matches!(item.mode, 0o100644 | 0o100755)
+            && recipe.is_none()
+            && !substitute
+            && !external
+            && let (ObjectKind::Blob, size) = reader.header(&item.id)?
+            && size > threshold
+        {
+            stream_size = Some(size);
         } else if !dir {
             match reader.read(&item.id, &mut data) {
                 Ok(ObjectKind::Blob) => (),
@@ -547,10 +586,10 @@ fn collect<H: HashKind>(
         if dir && !path.is_empty() {
             name.push(b'/');
         }
-        out.push(Entry { id: item.id, mode: item.mode, binary, name, data });
+        out.push(Entry { id: item.id, mode: item.mode, binary, stream_size, name, data });
     }
-    if found.contains(&false) {
-        return Err(Error::invalid("archive pathspec did not match"));
+    if let Some((_, path)) = found.iter().zip(&opts.paths).find(|(hit, _)| !**hit) {
+        return Err(Error::invalid(format!("pathspec '{}' did not match any files", path.to_string_lossy())));
     }
     Ok(out)
 }
@@ -609,6 +648,7 @@ mod tests {
                 id: Id::null(),
                 mode: 0o100644,
                 binary: Some(binary),
+                stream_size: None,
                 name: vec![b'f'],
                 data: vec![data],
             };
@@ -618,6 +658,61 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn streaming_tar_boundaries() -> Result<()> {
+        for len in [1, 511, 512, 513, 8192, 9216, 9728, 10240] {
+            let mut entries = (*b"abc").map(|name| Entry::<Sha1> {
+                id: Id::null(),
+                mode: 0o100644,
+                binary: None,
+                stream_size: None,
+                name: vec![name],
+                data: vec![name; len],
+            });
+            let expected = tar::encode(&entries, None, 0, 2)?;
+            let bodies = [0, 2].map(|i| {
+                entries[i].stream_size = Some(len as u64);
+                std::mem::take(&mut entries[i].data)
+            });
+            let mut bodies = bodies.into_iter();
+            let mut actual = Vec::new();
+            let tail = tar::encode_with(&entries, None, 0, 2, |prefix, _, size| {
+                assert_eq!(size, len as u64);
+                actual.extend_from_slice(prefix);
+                actual.extend(bodies.next().unwrap());
+                Ok(())
+            })?;
+            actual.extend(tail);
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_tar_large_header() {
+        let entry = Entry::<Sha1> {
+            id: Id::null(),
+            mode: 0o100644,
+            binary: None,
+            stream_size: Some((1 << 36) + 1),
+            name: b"file".to_vec(),
+            data: Vec::new(),
+        };
+        let mut called = false;
+        let result = tar::encode_with(&[entry], None, 0, 2, |prefix, _, size| {
+            assert_eq!(size, (1 << 36) + 1);
+            called = true;
+            assert_eq!(prefix.len(), 1536);
+            assert!(prefix[512..].starts_with(b"20 size=68719476737\n"));
+            assert_eq!(&prefix[1024 + 124..1024 + 136], b"00000000000\0");
+            Err(output_error(std::io::ErrorKind::BrokenPipe.into()))
+        });
+        assert!(called);
+        assert!(
+            matches!(result.unwrap_err().reason(), fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
     #[test]
     fn damaged_entry_fields() {
         let mut seed = 11u32;
@@ -634,7 +729,14 @@ mod tests {
                 3 => 0o040000,
                 _ => seed,
             };
-            let entries = [Entry::<Sha1> { id: Id::null(), mode, binary: None, name, data: vec![b'x'; i % 127] }];
+            let entries = [Entry::<Sha1> {
+                id: Id::null(),
+                mode,
+                binary: None,
+                stream_size: None,
+                name,
+                data: vec![b'x'; i % 127],
+            }];
             let stamp = if i % 2 == 0 { u64::from(seed) } else { u64::MAX - u64::from(seed) };
             let _ = tar::encode(&entries, Some(Id::null()), stamp, 2);
             let _ = zip::encode(&entries, Some(Id::null()), stamp, 0);
