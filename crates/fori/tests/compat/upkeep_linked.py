@@ -22,22 +22,30 @@ COLLECT = {
 WRITE = ('commit', 'stash', 'rebase', 'fetch', 'add')
 
 
-def verify(repo, receipts):
+def verify(repo, receipts, cwd=None):
     if not receipts:
         return
-    data = b''.join(oid + b'\n' for oid in sorted(receipts))
-    result = repo.run('cat-file --batch', data)
+    ordered = sorted(receipts)
+    data = b''.join(oid + b'\n' for oid in ordered)
+    result = repo.run('cat-file --batch', data, cwd=cwd)
     check(not result.returncode, result.stderr)
-    rest = result.stdout
-    for oid in sorted(receipts):
-        header, _, rest = rest.partition(b'\n')
+    raw = result.stdout
+    pos = 0
+    for oid in ordered:
+        end = raw.find(b'\n', pos)
+        header = raw[pos:end]
         fields = header.split()
-        check(len(fields) == 3 and fields[0] == oid, ('missing receipt', oid, header))
+        check(end >= 0 and len(fields) == 3 and fields[0] == oid, ('missing receipt', oid, header))
         size = int(fields[2])
-        digest = hashlib.new(repo.algorithm, fields[1] + b' ' + fields[2] + b'\0' + rest[:size])
-        check(digest.hexdigest().encode() == oid and rest[size:size+1] == b'\n', ('bad receipt', oid))
-        rest = rest[size+1:]
-    check(not rest, 'unexpected batch output')
+        pos = end + 1 + size
+        check(size >= 0 and raw[pos:pos+1] == b'\n', ('bad receipt length', oid))
+        digest = hashlib.new(repo.algorithm, fields[1] + b' ' + fields[2] + b'\0')
+        digest.update(memoryview(raw)[end+1:pos])
+        check(digest.hexdigest().encode() == oid, ('bad receipt', oid))
+        pos += 1
+    check(pos == len(raw), 'unexpected batch output')
+    native = repo.run('cat-file --batch', data, exe=FORI, cwd=cwd)
+    check(not native.returncode and native.stdout == raw, ('unreadable native receipts', cwd, native.stderr[:200]))
 
 
 def publish(repo, writer, action, turn, receipts):
@@ -80,6 +88,31 @@ def publish(repo, writer, action, turn, receipts):
 def check_stops(expected, stops):
     for path in expected | stops.keys():
         check(stops.get(path) == ['before', 'after'], ('missed object stop', path, stops.get(path)))
+
+
+def check_contention(repo, peer, loose):
+    # This lock belongs to a live collector paused before deleting the duplicate.
+    lock = repo.dot / 'objects/maintenance.lock'
+
+    def snapshot():
+        files = {}
+        for path in (lock, loose, *repo.packs.iterdir()):
+            st = path.lstat()
+            files[path] = st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
+        return files, lock.read_bytes()
+
+    before = snapshot()
+    command = '-c maintenance.loose-objects.auto=-1 maintenance run --no-detach --task=loose-objects '
+    for flags in ('--quiet', '--no-quiet', '--auto --no-quiet'):
+        result = repo.run(command + flags, exe=peer, cwd=repo.base / 'linked')
+        check(not result.returncode and not result.stdout, ('contending maintenance failed', flags, result.stderr))
+        if flags == '--no-quiet':
+            check(b'objects/maintenance' in result.stderr and b'skipping maintenance' in result.stderr,
+                  ('missing lock warning', result.stderr))
+        else:
+            check(not result.stderr, ('unexpected lock warning', result.stderr))
+        check(snapshot() == before, ('contender changed live collector state', flags))
+    print('PASS live maintenance contention', peer.name, 'quiet, explicit, auto', flush=True)
 
 
 def scenario(base, trace, algorithm, table, collector, action, native):
@@ -137,6 +170,8 @@ def scenario(base, trace, algorithm, table, collector, action, native):
                     if kind:
                         key = str(Path(*Path(path).parts[-2:]))
                         stops.setdefault(key, []).append(phase)
+                        if collector == 'maintenance' and action == 'add' and phase == 'before' and key in expected:
+                            check_contention(repo, writer, loose)
                         turns += 1
                         publish(repo, writer, action, turns, receipts)
                         verify(repo, receipts)
@@ -149,6 +184,8 @@ def scenario(base, trace, algorithm, table, collector, action, native):
             if process.poll() is None:
                 os.killpg(process.pid, 9)
     check_stops(expected, stops)
+    if collector == 'maintenance':
+        check(not os.path.lexists(repo.dot / 'objects/maintenance.lock'), 'collector left a lock')
     check(events['after', 'loose'] and not loose.exists(), ('missed duplicate', events))
     for (phase, kind), count in events.items():
         if phase == 'before':

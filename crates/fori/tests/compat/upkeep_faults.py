@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -63,7 +64,7 @@ def pattern(name):
     return re.sub(r'(tmp_(?:idx|pack|rev|graph)_|info/(?:refs|packs)_|\.temp\.)[a-zA-Z0-9]{6}', r'\1??????', name)
 
 
-def execute(repo, trace, tool, command, target=None, error=None, peer=None):
+def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, control=False):
     log, hit = repo.base / 'io.log', repo.base / 'hit'
     log.write_bytes(b'')
     env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_UNLINK='1', OV_IO_CREATE='1')
@@ -120,9 +121,12 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None):
         elif tool == GIT and killed:
             # The hit is created immediately before raise; a parent can catch a child failure.
             check(p.returncode == -signal.SIGKILL or p.returncode >= 0 and p.returncode != 125, (target, err))
-        else:
-            check(p.returncode == -signal.SIGKILL if killed else p.returncode in (0, 1, 128, 255),
-                  (target, error, p.returncode, err[:200]))
+        elif killed:
+            check(p.returncode == -signal.SIGKILL, (target, error, p.returncode, err[:200]))
+        elif p.returncode not in (0, 1, 128, 255):
+            # Keep independent trials running, but never use a failed control as an allowance.
+            check(control and p.returncode != 125, (target, error, p.returncode, err[:200]))
+            return p.returncode, err[:200]
         return
     check(not p.returncode, ('baseline', command, p.returncode, err[:240]))
     raw = log.read_bytes()
@@ -148,14 +152,27 @@ def check_auto(repo, trace):
             hit.rmdir()
 
 
-def locks(repo):
-    found = {}
-    for path in repo.dot.rglob('*.lock'):
+def private_stamp(path, *, optional=False):
+    try:
         st = path.lstat()
-        check(path.is_file() and not path.is_symlink() and st.st_nlink == 1 and path.resolve() == path,
-              ('not a private lock', path))
-        found[path] = (st.st_dev, st.st_ino, st.st_ctime_ns, path.read_bytes())
-    return found
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and path.resolve() == path,
+          ('not a private file', path))
+    return st.st_dev, st.st_ino, st.st_ctime_ns, path.read_bytes()
+
+
+def locks(repo):
+    return {path: private_stamp(path) for path in repo.dot.rglob('*.lock')}
+
+
+def extra_effects(effects, controls):
+    # One real interruption must cover every occurrence, including repeated suffixes.
+    actual = Counter(effects)
+    differences = (actual - allowed for allowed in controls)
+    return sorted(min(differences, key=Counter.total, default=actual).elements())
 
 
 def recover(repo, tool, command, names, expected, done):
@@ -163,42 +180,45 @@ def recover(repo, tool, command, names, expected, done):
     # before even the first retry; a substituted lock must never be removed.
     dead = locks(repo)
     stage = repo.dot / 'packed-refs.new'
-    staged = stage.lstat() if stage.is_file() else None
+    staged = private_stamp(stage, optional=True)
     verify(repo, names, expected)
     retry = repo.run(command, exe=tool)
     verify(repo, names, expected)
-    effects = set()
+    effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
         if not retry.returncode or not any(os.fsencode(p.name) in retry.stderr for p in dead):
             for p in dead:
-                effects.add(('skip' if not retry.returncode else 'unnamed', pattern(p.name)))
+                effects.append(('skip' if not retry.returncode else 'unnamed', pattern(p.name)))
         print('dead', tool.name, retry.returncode, sorted(p.name for p in dead), retry.stderr[:160], flush=True)
         for path, stamp in dead.items():
-            check(locks(repo).get(path) == stamp, 'lost dead lock ownership')
+            check(private_stamp(path) == stamp, 'lost dead lock ownership')
             path.unlink()
         retry = repo.run(command, exe=tool)
         verify(repo, names, expected)
     check(not locks(repo), 'new lock after retry')
     repo.git('fsck --full --strict --no-dangling')
-    if retry.returncode or result(repo) not in done:
-        # Compare a named, surviving staging obstruction separately. It is
-        # not a lock and the harness has no permission to delete it.
-        named = (repo.dot / 'packed-refs.lock' in dead and retry.returncode and staged and stage.is_file()
-                 and os.path.samestat(staged, stage.lstat()) and os.fsencode(stage.name) in retry.stderr)
-        effects.add(('blocked-stage' if named else 'incomplete', retry.returncode))
+    # Only an unchanged staging file can explain a matched obstruction. A
+    # successful retry must not silently leave staging debris either.
+    surviving = private_stamp(stage, optional=True)
+    if surviving is not None:
+        check(staged == surviving, 'new or changed staging file after retry')
+    if retry.returncode or result(repo) not in done or surviving is not None:
+        named = (repo.dot / 'packed-refs.lock' in dead and retry.returncode and surviving is not None
+                 and os.fsencode(stage.name) in retry.stderr)
+        effects.append(('blocked-stage' if named else 'incomplete', retry.returncode))
         print('retry', retry.returncode, retry.stderr[:180], flush=True)
     for path in repo.packs.iterdir():
         if path.suffix == '.keep':
-            effects.add(('pin', path.suffix))
+            effects.append(('pin', path.suffix))
         elif path.suffix in ('.rev', '.pack') and not path.with_suffix('.idx').exists():
-            effects.add(('orphan', path.suffix))
+            effects.append(('orphan', path.suffix))
     tables = repo.dot / 'reftable/tables.list'
     if tables.exists():
         current = set(tables.read_text().splitlines())
         for path in tables.parent.glob('*.ref'):
             if path.name not in current:
-                effects.add(('orphan', pattern(path.name)))
+                effects.append(('orphan', pattern(path.name)))
     return effects
 
 
@@ -254,7 +274,7 @@ def replay(base, trace, args):
         shutil.rmtree(r.root)
         shutil.copytree(saved, r.root)
 
-    for tool, subset in [(GIT, args.git_site), (FORI, args.site)]:
+    for tool, subset, control in [(GIT, args.git_site, True), (FORI, args.site, False)]:
         reset()
         targets = execute(r, trace, tool, command)
         verify(r, names, expected)
@@ -290,7 +310,10 @@ def replay(base, trace, args):
             for error in args.error or ERRORS:
                 check(time.monotonic() < deadline, 'replay budget exceeded')
                 reset()
-                execute(r, trace, tool, command, target, error)
+                unexpected = execute(r, trace, tool, command, target, error, control=control)
+                if unexpected is not None:
+                    print('FAILED CONTROL', number, error, target[:3], *unexpected, flush=True)
+                    failures.append(('control', number, error, unexpected[0]))
                 effects = recover(r, tool, command, names, expected, done)
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
@@ -301,11 +324,16 @@ def replay(base, trace, args):
                         verify(r, names, expected)
                     print('PASS retained pin diagnostics and GC receipts', number, flush=True)
                 key = (phase(target), error)
-                if tool == GIT:
-                    reference.setdefault(key, []).append(effects)
+                if control:
+                    trials = reference.setdefault(key, [])
+                    if unexpected is None:
+                        trials.append(Counter(effects))
+                elif reference.get(key) == []:
+                    # All matching controls failed. Report the effects without claiming a regression.
+                    print('UNPAIRED', number, error, key[0], sorted(effects), flush=True)
+                    failures.append(('unpaired', number, error, sorted(effects)))
                 else:
-                    # Never combine exceptions from two different Git interruptions.
-                    worse = min((effects - allowed for allowed in reference.get(key, [])), key=len, default=effects)
+                    worse = extra_effects(effects, reference.get(key, []))
                     if not worse and any(k == 'blocked-stage' for k, _ in effects):
                         print('MATCHED BLOCKER', number, error, key[0], flush=True)
                     if worse or any(k == 'incomplete' for k, _ in effects):
@@ -315,7 +343,7 @@ def replay(base, trace, args):
         if not args.list:
             print('both clients read every receipt before and after retry', tool.name, args.error or ERRORS, flush=True)
     if not args.list:
-        check(not failures, ('WORSE or incomplete', failures))
+        check(not failures, ('failed control, WORSE or incomplete', failures))
         print('PASS', args.kind, command, 'paired recovery')
 
 
