@@ -584,7 +584,9 @@ fn execute_for<H: HashKind>(
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
-    let Some(mut peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
+    let Some(mut peer) =
+        transfer::contact(config, &ctx.cwd, (remote.name, &remote.url), upload, None, None, opts.verbose)?
+    else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return failed_transfer::<H>(ctx, &opts, error);
     };

@@ -209,7 +209,7 @@ def check(cli, root, transport):
                     phases += ['uri-list', 'uri-first', 'uri-second', 'uri-complete']
                 else:
                     phases.append('complete')
-                if transport == 'https' and op != 'clone':
+                if transport in ('https', 'h2') and op != 'clone':
                     shutil.copytree(root / repo, root / (repo + '-start'))
                 for phase in phases:
                     (root / 'case').write_text(op + ' ' + phase)
@@ -226,7 +226,10 @@ def check(cli, root, transport):
                                 assert setup('-C', repo, 'cat-file', '-t', blob).strip() == b'blob'
                     else:
                         if bridge:
-                            assert op + ' ' + phase in (root / 'resets').read_text().splitlines()
+                            assert (root / 'resets').read_text().splitlines().count(op + ' ' + phase) == 1
+                            assert result.stderr and result.returncode == 128, (op, phase, result.returncode)
+                            if phase in ('body', 'report'):
+                                print('h2 reset', op, phase, result.returncode, result.stderr.splitlines()[-1][:145])
                         assert result.returncode > 0, (transport, op, phase, result.returncode)
                         assert snapshot(root / repo) == before, (transport, op, phase, 'repository changed')
                         if op == 'clone':
@@ -234,7 +237,7 @@ def check(cli, root, transport):
                         elif op == 'fetch':
                             head = root / 'empty/.git/FETCH_HEAD'
                             assert not head.exists() or not head.read_bytes()
-                        if transport == 'https':
+                        if transport in ('https', 'h2'):
                             # Reconnect against the failed operation's actual directory, not a fresh fixture.
                             complete = 'uri-complete' if phase.startswith('uri-') else 'complete'
                             (root / 'case').write_text(op + ' ' + complete)

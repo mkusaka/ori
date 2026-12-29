@@ -8,6 +8,9 @@ use crate::{
     unsupported,
 };
 pub use diagnostics::{Controls, Diagnostics};
+
+pub type PackWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + 'a>;
+pub type Export = fn(&mut crate::process::Upload, &str, &[u8], PackWriter<'_>) -> io::Result<Status>;
 use fori_core::{HashKind, Id};
 use std::{
     collections::HashMap,
@@ -217,6 +220,21 @@ impl<H: HashKind> Session<H> {
             ));
         }
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
+        if let Some(export) = self.caps.export {
+            let [change] = changes else { return Err(unsupported("multi-ref helper export")) };
+            if !shallow.is_empty() || !change.old.is_null() || !change.name.starts_with(b"refs/heads/") {
+                return Err(unsupported("helper export requires one new branch and complete history"));
+            }
+            super::check_name(change.name)?;
+            let super::Channel::Stream(helper) = &mut self.upload else {
+                return Err(invalid("invalid export channel"));
+            };
+            let status = export(helper, change.new.hex().as_str(), change.name, Box::new(write_pack))?;
+            return Ok((
+                Reports { unpack_failed: false, statuses: vec![status], rewrites: HashMap::new() },
+                self.upload.finish(),
+            ));
+        }
         let mut commands = Vec::new();
         let mut buf = Vec::new();
         // receive-pack decides which new refs need new shallow roots and

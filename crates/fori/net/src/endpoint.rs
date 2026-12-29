@@ -17,6 +17,7 @@ pub enum Endpoint {
     Local(PathBuf),
     File(PathBuf),
     External { command: OsString, parameters: Option<OsString> },
+    Helper { name: String, address: OsString },
     Git(Git),
     Http,
     Https,
@@ -107,6 +108,14 @@ fn ssh_target(authority: &[u8], path: OsString) -> Result<Endpoint> {
 
 impl Endpoint {
     pub fn parse(url: &[u8]) -> Result<Self> {
+        match Self::parse_user(url)? {
+            Self::Helper { .. } => Err(Error::unsupported("remote helpers")),
+            endpoint => Ok(endpoint),
+        }
+    }
+
+    /// Explicit user transports still require a separate protocol permission check.
+    pub fn parse_user(url: &[u8]) -> Result<Self> {
         if url.is_empty() || url.contains(&0) {
             return Err(Error::invalid("invalid remote URL"));
         }
@@ -116,8 +125,22 @@ impl Endpoint {
         if let Some(command) = url.strip_prefix(b"ext::") {
             return Ok(Self::External { command: OsStr::from_bytes(command).to_owned(), parameters: None });
         }
-        if tail.starts_with(b":") && !scheme.contains(&b'[') {
-            return Err(Error::unsupported("remote helpers"));
+        if let Some(address) = tail.strip_prefix(b":")
+            && !scheme.contains(&b'[')
+        {
+            if address.is_empty()
+                || address.starts_with(b"-")
+                || address.iter().any(u8::is_ascii_control)
+                || !scheme.first().is_some_and(u8::is_ascii_lowercase)
+                || !scheme.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+                || matches!(scheme, b"http" | b"https" | b"ftp" | b"ftps" | b"file" | b"ssh" | b"git" | b"fd")
+            {
+                return Err(Error::unsupported("remote helper name or address"));
+            }
+            return Ok(Self::Helper {
+                name: String::from_utf8_lossy(scheme).into_owned(),
+                address: OsStr::from_bytes(address).to_owned(),
+            });
         }
         let Some(uri) = tail.strip_prefix(b"//") else {
             let (host, path) = host_part(url)?;
@@ -141,11 +164,12 @@ impl Endpoint {
         ssh_target(decode(authority)?.as_bytes(), path)
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> &str {
         match self {
             Self::Local(_) | Self::File(_) => "file",
             Self::Ssh { .. } => "ssh",
             Self::External { .. } => "ext",
+            Self::Helper { name, .. } => name,
             Self::Git(_) => "git",
             Self::Http => "http",
             Self::Https => "https",
@@ -220,6 +244,7 @@ impl Endpoint {
             Self::External { command, parameters } => {
                 Upload::external(cwd, command, service.program(), parameters.as_deref())?
             }
+            Self::Helper { .. } => return Err(crate::unsupported("remote helper requires policy check")),
             Self::Git(git) => git.open(cwd, service, ssh.family)?,
             Self::Http | Self::Https => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
@@ -254,7 +279,7 @@ mod tests {
             Endpoint::Ssh { host: "user@::1".into(), port: Some("0022".into()), path: "~me/a b".into() }
         );
         assert_eq!(Endpoint::parse(b"https://host/repo")?.protocol(), "https");
-        for url in [b"unknown::foo".as_slice(), b"ssh://h:99999/x", b"file:///a%00b"] {
+        for url in [b"unknown::foo".as_slice(), b"-bad::foo", b"http::foo", b"ssh://h:99999/x", b"file:///a%00b"] {
             assert!(Endpoint::parse(url).is_err());
         }
         Ok(())

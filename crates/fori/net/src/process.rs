@@ -80,7 +80,7 @@ impl Upload {
 
     // Unlike local and SSH services, remote-ext and git proxies inherit
     // the caller's environment (connect.c and transport-helper.c).
-    pub(crate) fn spawn_inherited(mut command: Command, parameters: Option<&OsStr>) -> io::Result<Self> {
+    pub fn spawn_inherited(mut command: Command, parameters: Option<&OsStr>) -> io::Result<Self> {
         if let Some(parameters) = parameters {
             command.env("GIT_CONFIG_PARAMETERS", parameters);
         }
@@ -221,6 +221,16 @@ pub struct Ssh {
 impl Ssh {
     pub fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
         self.service(host, port.map(|p| p.to_string()).as_deref(), path, Service::Fetch(Version::V2), Path::new("."))
+    }
+    pub fn archive(
+        &self,
+        cwd: &Path,
+        host: &OsStr,
+        port: Option<&str>,
+        path: &OsStr,
+        program: &OsStr,
+    ) -> io::Result<Upload> {
+        self.service(host, port, path, Service::Custom(Version::V0, program), cwd)
     }
     pub(crate) fn service(
         &self,

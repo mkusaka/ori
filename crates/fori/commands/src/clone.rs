@@ -118,7 +118,11 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args)? else {
+    run_at(ctx, args, None)
+}
+
+fn run_at(ctx: &mut crate::Standalone<'_>, args: &[OsString], public: Option<&Path>) -> Result<ExitStatus> {
+    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args, public)? else {
         return Ok(ExitStatus::Usage);
     };
     match format {
@@ -132,6 +136,7 @@ fn prepare<'a>(
     config: &'a mut Config,
     overrides: &'a [OsString],
     args: &'a [OsString],
+    public: Option<&Path>,
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
     if config.boolean("init.defaultsubmodulepathconfig", false)? {
         return Err(Error::unsupported("submodule path configuration extension"));
@@ -416,7 +421,10 @@ fn prepare<'a>(
     let mut ignored_depth = false;
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
-    let endpoint = Endpoint::parse(&url)?;
+    let endpoint = Endpoint::parse_user(&url)?;
+    if matches!(endpoint, Endpoint::Helper { .. }) {
+        transfer::check_url(config, &url)?;
+    }
     let daemon = matches!(endpoint, Endpoint::Git(_));
     if daemon {
         // Check transport policy before announcing the clone.
@@ -532,7 +540,11 @@ fn prepare<'a>(
         opts.bundle_uri.map(|uri| bundles::prepare(config, cwd, uri, &dest)).transpose()?.flatten().map(Box::new);
     let remote = Remote::new(name, url);
     if !opts.init.quiet {
-        eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
+        eprintln!(
+            "Cloning into {}'{}'...",
+            if opts.init.bare { "bare repository " } else { "" },
+            public.unwrap_or(&display).display()
+        );
     }
     if local.is_some() {
         if opts.filter.is_some() {
@@ -548,8 +560,9 @@ fn prepare<'a>(
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
     } else {
-        let mut peer = transfer::contact(config, cwd, &remote.url, opts.upload, opts.family, None, opts.verbose)?
-            .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
+        let mut peer =
+            transfer::contact(config, cwd, (name, &remote.url), opts.upload, opts.family, None, opts.verbose)?
+                .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         if let Peer::Wire(wire) = &mut peer {
             let offered = transfer::promisor::negotiate(config, wire, Some((name, &mut opts.advertised)))?;
             if opts.auto_filter {
@@ -726,6 +739,7 @@ fn create<H: HashKind>(
     request: Request<'_>,
     peer: Source,
     out: &mut dyn Write,
+    public: &Path,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<ExitStatus> {
     let opts = &request.opts;
@@ -757,7 +771,7 @@ fn create<H: HashKind>(
         return Ok(ExitStatus::Code(code));
     }
     let status =
-        if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy)? } else { ExitStatus::Success };
+        if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public)? } else { ExitStatus::Success };
     // Missing required child alternates leave a usable parent for a retry.
     // Unsupported plans and interrupted operations still discard private state.
     publish()?;
@@ -1208,6 +1222,13 @@ fn download<'a, H: HashKind>(
         && !opts.no_checkout
         && let Some(id) = checkout
     {
+        if branch.is_none() && ctx.repo.config.boolean("advice.detachedhead", true)? {
+            // Git advice.c:detach_advice, after resolving HEAD to the peeled commit.
+            eprintln!(
+                "Note: switching to '{}'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n",
+                id.hex().as_str()
+            );
+        }
         return Ok(Some(Box::new(Checkout { ctx, store, id, url: remote.url })));
     }
     Ok(None)

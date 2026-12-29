@@ -1,5 +1,6 @@
 pub(crate) mod config;
 pub(crate) mod diagnostics;
+mod helper;
 pub(crate) mod http;
 pub(crate) mod local;
 pub(crate) mod map;
@@ -105,8 +106,11 @@ fn git_proxy(config: &Config, host: &[u8]) -> Result<std::ffi::OsString> {
     Ok(std::ffi::OsString::new())
 }
 
-fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
-    let mut endpoint = Endpoint::parse(url)?;
+pub(crate) fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
+    let mut endpoint = Endpoint::parse_user(url)?;
+    if let Endpoint::Helper { name, .. } = &endpoint {
+        helper::authorize(config, name)?;
+    }
     if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
@@ -157,6 +161,19 @@ pub(crate) fn open_push(
         }
         return http::open(config, cwd, url, version, Some(verbosity));
     }
+    if let Endpoint::Helper { name, address } = endpoint {
+        if receive.is_some() {
+            return Err(Error::unsupported("custom service with remote helper"));
+        }
+        let mut aliases = config::names(config)
+            .into_iter()
+            .filter(|n| config::urls(config, n, true, false).is_ok_and(|urls| urls.iter().any(|u| u == url)));
+        let alias = aliases.next().unwrap_or(url);
+        if aliases.next().is_some() {
+            return Err(Error::unsupported("ambiguous remote helper push alias"));
+        }
+        return helper::start(config, cwd, &name, &address, alias)?.connect(true);
+    }
     endpoint.open_push_version(cwd, &ssh, version, receive).map_err(transport_error)
 }
 
@@ -166,7 +183,8 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
 
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
     let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
-    open_upload(config, cwd, &remote.url, upload, None)
+    contact(config, cwd, (remote.name, &remote.url), upload, None, None, false)?
+        .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
 pub(super) const INITIAL_CONTACT: &str = "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
@@ -189,7 +207,7 @@ fn open_at_depth(
     family: Option<Family>,
     depth: Option<u8>,
 ) -> Result<Peer> {
-    contact(config, cwd, url, upload, family, depth, false)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
+    contact(config, cwd, (url, url), upload, family, depth, false)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
 // None means a child that closed before advertising anything. Unlike a
@@ -197,7 +215,7 @@ fn open_at_depth(
 pub(super) fn contact(
     config: &Config,
     cwd: &Path,
-    url: &[u8],
+    (alias, url): (&[u8], &[u8]),
     upload: Option<&OsStr>,
     family: Option<Family>,
     depth: Option<u8>,
@@ -225,6 +243,16 @@ pub(super) fn contact(
             return Err(Error::unsupported("custom HTTP upload service or address family"));
         }
         return http::open(config, cwd, url, version, None).and_then(wire);
+    }
+    if let Endpoint::Helper { name, address } = endpoint {
+        if upload.is_some() || depth.is_some() || family.is_some() {
+            return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
+        }
+        let helper = helper::start(config, cwd, &name, &address, alias)?;
+        if helper.import_only() {
+            return helper.import().map(Peer::Bundle).map(Some);
+        }
+        return wire(helper.connect(false)?);
     }
     let result = match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),

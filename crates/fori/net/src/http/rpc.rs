@@ -221,9 +221,14 @@ impl Rpc {
         Ok(())
     }
 
-    pub fn exchange(&mut self, request: Vec<u8>) -> io::Result<()> {
+    pub fn exchange(&mut self, op: Operation) -> io::Result<()> {
         self.end_response()?;
-        if self.client.needs_probe(&request) {
+        let probe = match &op {
+            Operation::Rpc(bytes) => self.client.needs_probe(bytes),
+            Operation::Pack(..) => true,
+            _ => return Err(invalid("expected HTTP RPC")),
+        };
+        if probe {
             // Git remote-curl.c:probe_rpc authenticates a flush, never a push body.
             let probe = Operation::Rpc(Bytes::from_static(b"0000"));
             let (_, mut body) = block_on(self.client.request(self.target.clone(), probe, LIMIT))?;
@@ -234,7 +239,6 @@ impl Rpc {
                 return Err(invalid("oversized HTTP probe response"));
             }
         }
-        let op = Operation::Rpc(Bytes::from(request));
         let (_, body) = block_on(self.client.request(self.target.clone(), op, LIMIT))?;
         if let Some(speed) = &mut self.speed {
             speed.reset();

@@ -77,6 +77,7 @@ commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
 commands/src/repack/tests.rs fs::copy fs::create_dir*3 fs::remove_dir_all*3 fs::rename fs::write*3
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
 commands/src/trace.rs TempFile::new file.write_all
+commands/src/transfer/helper.rs TempFile::new
 commands/src/transfer/receive.rs .persist
 commands/src/unpack_file.rs .persist_new TempFile::new
 commands/src/update_server_info.rs fs::remove_file
@@ -87,6 +88,7 @@ core/src/trace/target.rs .append*3 .create*2 .write File::create_new*2 file.writ
 core/src/watch.rs DirBuilder::new
 history/src/graph/pages.rs .create_new .set_len .write .write_all_at fs::remove_file
 net/src/http/cookies.rs Lock::take writeln!*2
+net/src/http/helper.rs TempFile::new file.write_all
 odb/src/bitmap/mod.rs TempFile::new file.write_all*3
 odb/src/index/tests.rs TempFile::new*3 file.write_all*3 fs::create_dir fs::remove_dir_all fs::remove_file fs::write*9
 odb/src/loose.rs .append .create writeln!

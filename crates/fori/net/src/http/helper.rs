@@ -2,7 +2,7 @@
 //! never via argv. Only this process starts the network runtime.
 #![forbid(unsafe_code)]
 use fori_net::{
-    http::{Follow, Protocol, Service},
+    http::{Follow, Operation, Protocol, Service},
     http_frames::{Entity, Frames},
     http_rpc::Rpc,
 };
@@ -15,6 +15,54 @@ fn entity(input: impl Read, limit: u64) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("HTTP request exceeds limit"));
     }
     Ok(bytes)
+}
+
+// Consume the entire framed request before authentication can ask for credentials on stdin.
+fn receive(input: impl Read) -> io::Result<(Operation, u64)> {
+    const PREFIX: u64 = 65536;
+    let mut body = Entity::new(input);
+    let mut bytes = Vec::with_capacity(PREFIX as usize + 1);
+    body.by_ref().take(PREFIX + 1).read_to_end(&mut bytes)?;
+    let length = bytes.len() as u64;
+    #[cfg(test)]
+    println!("prefix bytes={length} capacity={}", bytes.capacity());
+    if length <= PREFIX {
+        return Ok((Operation::Rpc(bytes.into()), length));
+    }
+    let tmp =
+        fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private).map_err(io::Error::other)?;
+    let mut file = tmp.file().try_clone()?;
+    tmp.discard().map_err(io::Error::other)?;
+    file.write_all(&bytes)?;
+    let size = length + io::copy(&mut body, &mut file)?;
+    Ok((Operation::Pack(file.into(), size), size))
+}
+
+#[test]
+fn receive_spills_only_past_one_frame() -> io::Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    for size in [65536, 65537, 196609] {
+        let mut wire = Vec::new();
+        let mut frames = Frames(&mut wire);
+        io::copy(&mut io::repeat(42).take(size), &mut frames)?;
+        frames.end()?;
+        let (op, count) = receive(wire.as_slice())?;
+        assert_eq!(size, count);
+        match op {
+            Operation::Rpc(bytes) if size == 65536 => assert_eq!(bytes.len(), 65536),
+            Operation::Pack(file, length) if size > 65536 => {
+                assert_eq!(file.metadata()?.nlink(), 0);
+                assert_eq!(file.metadata()?.len(), size);
+                let mut last = [0];
+                file.read_exact_at(&mut last, length - 1)?;
+                assert_eq!(last, [42]);
+            }
+            _ => return Err(io::Error::other("wrong receive storage")),
+        }
+        println!("request={count} spill={}", size > 65536);
+        assert!(receive(&wire[..wire.len() - 1]).is_err());
+    }
+    Ok(())
 }
 
 fn run(optional: &mut bool) -> io::Result<()> {
@@ -59,14 +107,20 @@ fn run(optional: &mut bool) -> io::Result<()> {
         if service.is_none() || input.fill_buf()?.is_empty() {
             return rpc.finish();
         }
-        let request = entity(&mut input, 64 << 20)?;
+        let (request, length) = if matches!(service, Some(Service::Receive)) {
+            receive(&mut input)?
+        } else {
+            let bytes = entity(&mut input, 64 << 20)?;
+            let size = bytes.len() as u64;
+            (Operation::Rpc(bytes.into()), size)
+        };
         drop(input);
         // Git remote-curl.c: post_rpc verbose POST size and chunked messages.
         if report && matches!(service, Some(Service::Receive)) {
-            if (request.len() as u64).saturating_add(65520) > buffer {
+            if length.saturating_add(65520) > buffer {
                 eprintln!("POST git-receive-pack (chunked)");
             } else {
-                eprintln!("POST git-receive-pack ({} bytes)", request.len());
+                eprintln!("POST git-receive-pack ({length} bytes)");
             }
         }
         rpc.exchange(request)?;

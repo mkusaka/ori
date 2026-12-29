@@ -29,7 +29,7 @@ struct Capabilities {
     diagnostics: push::Diagnostics,
     bundle_uri: bool,
     packfile_uris: bool,
-    uri_origin: Option<Vec<u8>>,
+    uri_origin: Option<Box<[u8]>>,
     depth: bool,
     relative: bool,
     since: bool,
@@ -40,6 +40,7 @@ struct Capabilities {
     no_done: bool,
     no_progress: bool,
     thin: bool,
+    export: Option<push::Export>,
     report: bool,
     report_v2: bool,
     push_options: bool,
@@ -180,7 +181,16 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
     let first = match greeting {
         Some(b"version 2") => {
             let mut promisors = Vec::new();
-            while let Some(bytes) = line(reader)? {
+            while let Some(bytes) = line(reader).map_err(|err| {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        fori_core::Error::invalid("expected flush after capabilities"),
+                    )
+                } else {
+                    err
+                }
+            })? {
                 if let Some(value) = bytes.strip_prefix(b"promisor-remote=") {
                     promisors = value.to_vec();
                 } else {
@@ -204,6 +214,15 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
 }
 
 impl Negotiated {
+    /// A helper that returned an empty list for-push. Keep native push planning and hooks.
+    pub fn empty_export(upload: Upload, export: push::Export) -> Self {
+        Self {
+            upload: Channel::Stream(upload),
+            caps: Capabilities { report: true, export: Some(export), ..Default::default() },
+            greeting: Greeting::Legacy(None),
+        }
+    }
+
     pub fn start(upload: Upload) -> io::Result<Self> {
         Self::begin(Channel::Stream(upload))
     }
@@ -233,7 +252,7 @@ impl Negotiated {
 
     pub fn enable_packfile_uris(&mut self, origin: &[u8]) {
         if self.is_v2() && self.caps.packfile_uris && matches!(self.upload, Channel::Stateless(..)) {
-            self.caps.uri_origin = Some(origin.to_owned());
+            self.caps.uri_origin = Some(origin.into());
         }
     }
 
@@ -361,7 +380,7 @@ impl Negotiated {
     }
 
     fn into_session<H: HashKind>(mut self, shallow: Vec<Id<H>>) -> Session<H> {
-        let uri_origin = self.caps.uri_origin.take();
+        let uri_origin = self.caps.uri_origin.take().map(Vec::from);
         Session {
             upload: self.upload,
             caps: self.caps,
@@ -428,6 +447,10 @@ impl<H: HashKind> Session<H> {
         if self.legacy
             && let Channel::Stream(child) = &mut self.upload
         {
+            if self.caps.export.is_some() {
+                child.input.write_all(b"\n")?;
+                return self.upload.finish();
+            }
             child.input.write_all(b"0000")?;
             crate::packet::sent(b"0000");
             child.drain_flush()?;

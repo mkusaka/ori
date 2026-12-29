@@ -19,7 +19,7 @@ use std::{
 pub(super) fn requested(args: &[OsString]) -> bool {
     args.iter().take_while(|s| s.as_bytes() != b"--").any(|s| s == "--remote" || s.as_bytes().starts_with(b"--remote="))
 }
-fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> io::Result<()> {
+fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> io::Result<ExitStatus> {
     let mut reader = Reader::new(input);
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid upload-archive response");
     if !matches!(reader.read()?, Packet::Data(b"ACK\n" | b"ACK")) || reader.read()? != Packet::Flush {
@@ -27,11 +27,24 @@ fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> i
     }
     loop {
         match reader.read()? {
-            Packet::Flush => return Ok(()),
+            Packet::Flush => return Ok(ExitStatus::Success),
             Packet::Data(bytes) => match packet::sideband(bytes)? {
                 Band::Pack(data) => out.write_all(data)?,
-                Band::Progress(msg) => progress.write_all(msg)?,
-                Band::Fatal(msg) => return Err(io::Error::other(String::from_utf8_lossy(msg).into_owned())),
+                Band::Progress(msg) => {
+                    for line in msg.split_inclusive(|b| *b == b'\n') {
+                        if let Some(text) = line.strip_suffix(b"\n") {
+                            progress.write_all(b"remote: ")?;
+                            progress.write_all(text)?;
+                            progress.write_all(b"        \n")?;
+                        } else {
+                            progress.write_all(line)?;
+                        }
+                    }
+                }
+                Band::Fatal(msg) => {
+                    writeln!(progress, "remote: {}", String::from_utf8_lossy(msg).trim_end())?;
+                    return Ok(ExitStatus::Failure);
+                }
             },
             _ => return Err(bad()),
         }
@@ -115,11 +128,9 @@ pub(super) fn run(
     let name = remote.ok_or_else(|| Error::invalid("missing archive remote"))?;
     let urls = transfer::config::urls(config, name, false, true)?;
     let url = urls.first().ok_or_else(|| Error::invalid("missing archive URL"))?;
-    let (Endpoint::Local(path) | Endpoint::File(path)) = Endpoint::parse(url)? else {
-        return Err(Error::unsupported("nonlocal upload-archive"));
-    };
-    if !transfer::allowed(config, "file", true)? {
-        return Err(Error::invalid("transport 'file' not allowed"));
+    let (endpoint, ssh) = transfer::connection(config, url)?;
+    if service.is_some_and(OsStr::is_empty) {
+        return Err(Error::invalid("empty archive service"));
     }
     let mut request = Vec::new();
     for arg in forwarded {
@@ -129,14 +140,19 @@ pub(super) fn run(
         Packet::Data(&[b"argument ", arg, b"\n"].concat()).encode(&mut request).map_err(output_error)?;
     }
     Packet::Flush.encode(&mut request).map_err(output_error)?;
-    let mut server = match service {
-        Some(program) if program.is_empty() => return Err(Error::invalid("empty archive service")),
-        Some(program) => Upload::custom_service(program),
-        None => Command::new("git-upload-archive"),
-    };
-    fori_core::child::prepare_path(&mut server);
-    server.current_dir(root);
-    let mut child = Upload::local_version(server, &path, Version::V0).map_err(transfer::transport_error)?;
+    let mut child = match endpoint {
+        Endpoint::Local(path) | Endpoint::File(path) => {
+            let mut server = service.map_or_else(|| Command::new("git-upload-archive"), Upload::custom_service);
+            fori_core::child::prepare_path(&mut server);
+            server.current_dir(root);
+            Upload::local_version(server, &path, Version::V0)
+        }
+        Endpoint::Ssh { host, port, path } => {
+            ssh.archive(root, &host, port.as_deref(), &path, service.unwrap_or(OsStr::new("git-upload-archive")))
+        }
+        _ => return Err(Error::unsupported("upload-archive transport")),
+    }
+    .map_err(transfer::transport_error)?;
     child.input.write_all(&request).map_err(transfer::transport_error)?;
     let mut file = if let Some(name) = output {
         let target = cwd.join(OsStr::from_bytes(name));
@@ -148,8 +164,12 @@ pub(super) fn run(
         Some(f) => f,
         None => out,
     };
-    receive(&mut child.output, dest, &mut io::stderr().lock())
-        .map_err(|e| Error::io("receive archive", "remote", e))?;
+    if receive(&mut child.output, dest, &mut io::stderr().lock())
+        .map_err(|e| Error::io("receive archive", "remote", e))?
+        == ExitStatus::Failure
+    {
+        return Ok(ExitStatus::Failure);
+    }
     child.finish().map_err(|e| Error::io("finish upload-archive", "remote", e))?;
     Ok(ExitStatus::Success)
 }

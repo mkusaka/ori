@@ -20,7 +20,7 @@ use super::{
     runtime::{Io, Spawn},
     unsupported,
 };
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::{
     Request, Response, Uri, Version,
     body::{Bytes, Incoming},
@@ -49,9 +49,14 @@ pub enum Operation {
     Discovery,
     Download,
     Rpc(Bytes),
+    Pack(std::sync::Arc<std::fs::File>, u64),
 }
 
 impl Operation {
+    fn rpc(&self) -> bool {
+        matches!(self, Self::Rpc(_) | Self::Pack(..))
+    }
+
     fn probe(&self) -> bool {
         matches!(self, Self::Rpc(bytes) if bytes.as_ref() == b"0000")
     }
@@ -138,7 +143,24 @@ impl Service {
         format!("application/x-{}-{suffix}", self.name())
     }
 }
-type Data = Full<Bytes>;
+type Data = http_body_util::combinators::UnsyncBoxBody<Bytes, io::Error>;
+
+fn pack_body(file: std::sync::Arc<std::fs::File>, size: u64) -> Data {
+    use std::os::unix::fs::FileExt;
+    let frames = smol::stream::try_unfold((file, 0), move |(file, offset)| async move {
+        if offset == size {
+            return Ok(None);
+        }
+        smol::unblock(move || {
+            let mut data = vec![0; (size - offset).min(64 * 1024) as usize];
+            file.read_exact_at(&mut data, offset)?;
+            let next = offset + data.len() as u64;
+            Ok(Some((hyper::body::Frame::data(Bytes::from(data)), (file, next))))
+        })
+        .await
+    });
+    StreamBody::new(frames).boxed_unsync()
+}
 enum Sender {
     One(http1::SendRequest<Data>),
     Two(http2::SendRequest<Data>),
@@ -652,13 +674,26 @@ where
             builder = builder.header("accept", "*/*");
         }
         builder = builder.header("accept-encoding", "gzip");
+        if op.rpc() {
+            builder = builder
+                .method("POST")
+                .header(CONTENT_TYPE, self.service.media("request"))
+                .header("accept", self.service.media("result"));
+        }
         let bytes = match op {
             Operation::Discovery | Operation::Download => Bytes::new(),
+            Operation::Pack(_, size) => {
+                if !matches!(self.service, Service::Receive) {
+                    return Err(invalid("unexpected receive pack"));
+                }
+                if matches!(sender, Sender::One(_))
+                    && size.saturating_add(LARGE_PACKET as u64) > self.post_buffer as u64
+                {
+                    builder = builder.header("transfer-encoding", "chunked");
+                }
+                Bytes::new()
+            }
             Operation::Rpc(bytes) => {
-                builder = builder
-                    .method("POST")
-                    .header(CONTENT_TYPE, self.service.media("request"))
-                    .header("accept", self.service.media("result"));
                 if self.large_post(bytes) {
                     if matches!(sender, Sender::One(_)) {
                         builder = builder.header("transfer-encoding", "chunked");
@@ -705,12 +740,13 @@ where
                 builder = builder.header(key, value);
             }
         }
-        if matches!(op, Operation::Rpc(_))
-            && builder.headers_ref().is_some_and(|h| !h.contains_key("transfer-encoding"))
-        {
-            builder = builder.header("content-length", bytes.len());
+        let (length, body) = match op {
+            Operation::Pack(file, size) => (*size, pack_body(file.clone(), *size)),
+            _ => (bytes.len() as u64, Full::new(bytes).map_err(|never| match never {}).boxed_unsync()),
+        };
+        if op.rpc() && builder.headers_ref().is_some_and(|h| !h.contains_key("transfer-encoding")) {
+            builder = builder.header("content-length", length);
         }
-        let body = Full::new(bytes.clone());
         match sender {
             Sender::One(tx) => {
                 let request = builder
@@ -725,7 +761,7 @@ where
                 tx.ready().await.map_err(io::Error::other)?;
                 if self.strict {
                     trace_header(true, format!("{} {} HTTP/1.1", request.method(), request.uri()), request.headers());
-                    if !bytes.is_empty() {
+                    if length != 0 {
                         fori_core::trace::curl(true, false, b"<redacted>");
                     }
                 }
@@ -749,7 +785,7 @@ where
                         _ => url.path(),
                     };
                     trace_header(true, format!("{} {target} HTTP/2", req.method()), req.headers());
-                    if !bytes.is_empty() {
+                    if length != 0 {
                         fori_core::trace::curl(true, false, b"<redacted>");
                     }
                 }
@@ -763,7 +799,6 @@ where
     }
     // Consume small error entities before reusing a persistent connection.
     async fn discard(&self, response: Response<Incoming>) {
-        use http_body_util::BodyExt;
         let drain = async {
             let mut body = response.into_body();
             let mut remaining = 65536usize;
@@ -809,15 +844,15 @@ where
                 Err(io::ErrorKind::TimedOut.into())
             },
             async {
-                let mut retry = !matches!(op, Operation::Rpc(_));
-                let mut approving = if !matches!(op, Operation::Rpc(_))
+                let mut retry = !op.rpc();
+                let mut approving = if !op.rpc()
                     && let Some(auth) = &self.auth
                 {
                     auth.value.lock().await.is_some()
                 } else {
                     false
                 };
-                let push = matches!(op, Operation::Rpc(_)) && matches!(self.service, Service::Receive);
+                let push = op.rpc() && matches!(self.service, Service::Receive);
                 let mut attempts = 0;
                 let mut hops = 0;
                 while hops <= 20 {
@@ -905,7 +940,7 @@ where
                         let base = match op {
                             Operation::Discovery => path.strip_suffix("/info").unwrap_or(path),
                             Operation::Download => url.path(),
-                            Operation::Rpc(_) => path,
+                            Operation::Rpc(_) | Operation::Pack(..) => path,
                         };
                         let request = [base.as_bytes(), b"\0", &challenge].concat();
                         if request.len() > 65536 {
@@ -929,7 +964,7 @@ where
                                 .unwrap_or_default()
                                 .trim();
                             if !media.eq_ignore_ascii_case(&self.service.media(suffix)) {
-                                if matches!(op, Operation::Rpc(_)) {
+                                if op.rpc() {
                                     return Err(bad_rpc(response, deadline).await);
                                 }
                                 return Err(invalid("not valid: unexpected smart HTTP content type"));
@@ -947,7 +982,7 @@ where
                     if push
                         || !matches!(status, 301 | 302 | 303 | 307 | 308)
                         || self.follow == Follow::Never
-                        || (self.follow == Follow::Initial && matches!(op, Operation::Rpc(_)))
+                        || (self.follow == Follow::Initial && op.rpc())
                     {
                         if matches!(op, Operation::Discovery)
                             && status >= 400
@@ -959,7 +994,7 @@ where
                         {
                             show_error(response, deadline).await;
                         }
-                        return Err(io::Error::other(if matches!(op, Operation::Rpc(_)) {
+                        return Err(io::Error::other(if op.rpc() {
                             format!("RPC failed; HTTP {status}")
                         } else if hops != 0
                             && matches!(op, Operation::Discovery)
@@ -981,7 +1016,7 @@ where
                     if self.strict && self.tls.is_none() && target.scheme_str() != Some("http") {
                         return Err(unsupported("HTTPS redirect requires TLS"));
                     }
-                    if !same(&url, &target) && matches!(op, Operation::Rpc(_)) {
+                    if !same(&url, &target) && op.rpc() {
                         return Err(unsupported("cross-origin RPC redirect"));
                     }
                     if self.original_only && self.origin.as_ref().is_some_and(|base| base.scheme() == target.scheme()) {

@@ -225,6 +225,10 @@ pub(super) fn run<H: HashKind>(
     progress: bool,
 ) -> Result<ExitStatus> {
     let format = ctx.repo.layout.format;
+    if let Some(flag) = args.first().filter(|arg| arg.as_bytes().starts_with(b"--version=")) {
+        eprintln!("error: unrecognized argument: {}", flag.to_string_lossy());
+        return Ok(ExitStatus::Failure);
+    }
     let selection = Selection::<H>::parse(ctx, args)?;
     let version = version.unwrap_or(if format == Format::Sha1 && selection.filter.is_none() { 2 } else { 3 });
     if version == 2 && selection.filter.is_some() {

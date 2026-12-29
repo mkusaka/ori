@@ -7,7 +7,8 @@ use std::io::Write;
 
 pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
     if !request.opts.recursive || request.opts.init.bare || request.opts.no_checkout {
-        return super::create::<H>(request, peer, out, || Ok(()));
+        let destination = request.dest.clone();
+        return super::create::<H>(request, peer, out, &destination, || Ok(()));
     }
     if request.opts.init.separate.is_some() || request.dest.exists() {
         return Err(Error::unsupported("recursive clone with separate gitdir or existing destination"));
@@ -21,7 +22,7 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
     let staging = private.checkout()?;
     let destination = std::mem::replace(&mut request.dest, staging.path().to_owned());
     let mut output = Vec::new();
-    let status = super::create::<H>(request, peer, &mut output, || staging.publish(&destination))?;
+    let status = super::create::<H>(request, peer, &mut output, &destination, || staging.publish(&destination))?;
     if status == ExitStatus::Success {
         out.write_all(&output).map_err(crate::output_error)?;
     }
