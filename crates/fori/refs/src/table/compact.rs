@@ -170,7 +170,7 @@ fn compact_prefix<H: HashKind>(
     for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
     }
-    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, settings)?;
+    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, None, settings)?;
     for name in selected {
         let _ = fs::remove_file(dir.join(name));
         crate::published();
