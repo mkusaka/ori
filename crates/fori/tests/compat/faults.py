@@ -71,6 +71,8 @@ def attempt(opts,site=None,delay=None):
         args = [opts.fori,'add','--','a']
         if opts.recipe:
             args = [opts.fori, *invocation(opts.recipe, opts.seed)]
+            if args[1] == 'merge-one-file':
+                args[3] = inputs['ours']
             stdin = inputs.get(args[1], INPUT.get(args[1], '').encode())
         elif opts.command=='index-pack':
             stdin,ids = incoming(r)

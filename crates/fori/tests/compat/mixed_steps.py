@@ -142,6 +142,7 @@ get-tar-commit-id
 hook run --ignore-missing pre-commit
 last-modified a
 merge-index -o git-merge-one-file -a
+merge-one-file '' @ours '' a '' 100644 ''
 pack-redundant --all
 range-diff initial..main initial..other
 replace -l
@@ -189,7 +190,8 @@ def fixture(r, kind):
     r.setup('index-pack', '../in.pack')
     tag = (b'object '+r.setup('rev-parse', 'HEAD')+b'type commit\ntag test\n'
            b'tagger Test <test@example.org> 1700000000 +0000\n\nmessage\n')
-    return {'show-index': (r.base/'in.idx').read_bytes(), 'index-pack': pack,
+    return {'ours': r.setup('rev-parse', 'main:a').strip().decode(),
+            'show-index': (r.base/'in.idx').read_bytes(), 'index-pack': pack,
             'unpack-objects': pack, 'mktag': tag}
 
 

@@ -4,6 +4,7 @@ import tempfile
 
 from run import Repo
 from scenarios import seed
+from state import cache_tree
 
 
 class Loss(Exception):
@@ -33,7 +34,39 @@ def check(repo, refs, staged, objects=()):
     repo.setup('fsck', '--full', '--strict')
 
 
+def tree_control(r, compare):
+    r.write('sub/file', b'body')
+    r.setup('add', 'sub/file')
+    root = r.setup('write-tree').strip()
+    child = r.setup('rev-parse', root.decode()+':sub').strip()
+    state = r.state()
+    path = 'repo/.git/index'
+    mode, index = state[path]
+    key, = (k for k in index if isinstance(k, tuple) and k[-1] == b'TREE')
+    def variant(payload):
+        entries = index.copy()
+        entries[key] = cache_tree(payload, len(root)//2)
+        return {**state, path: (mode, entries)}
+    raw = index[key][1]
+    oid = bytes.fromhex(child.decode())
+    assert raw.endswith(b'sub\0' + b'1 0\n' + oid)
+    invalid = variant(raw[:-len(oid)-4]+b'-1 0\n')
+    wrong = variant(raw[:-len(oid)]+bytes.fromhex(root.decode()))
+    assert not compare(invalid, state), 'verified retained subtree rejected'
+    assert compare(state, invalid), 'candidate invalidation hidden'
+    assert compare(invalid, wrong), 'wrong valid subtree ID hidden'
+    missing = state['objects'].copy()
+    del missing[child]
+    assert compare({**invalid, 'objects': missing}, {**state, 'objects': missing}), 'absent tree accepted'
+    print('caught wrong valid TREE ID, missing tree and reverse invalidation')
+
+
 def controls(opts, verify, compare=None):
+    if compare:
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Repo(Path(tmp).resolve(), opts.upstream, opts.kind)
+            seed(r)
+            tree_control(r, compare)
     for fault, expected in [('lost', 'index'), ('rollback', 'reference'), ('stale', 'index'),
                             ('leftover', 'lock'), ('missing', 'object')]:
         with tempfile.TemporaryDirectory() as tmp:

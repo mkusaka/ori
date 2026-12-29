@@ -14,7 +14,7 @@ import time
 import tempfile
 import traceback
 
-from state import snapshot
+from state import normalize_trees, snapshot
 from scenarios import Pipe, cases
 
 KINDS = [f'{a}-{r}' for a in ('sha1','sha256') for r in ('files','reftable')]
@@ -107,6 +107,10 @@ def difference(a,b,key=''):
     if a == b:
         return ''
     if isinstance(a,dict) and isinstance(b,dict):
+        if 'objects' in a and 'objects' in b and 'references' in a and 'references' in b:
+            b = normalize_trees(a, b)
+            if a == b:
+                return ''
         for k in sorted(a.keys() | b.keys(),key=repr):
             if k not in a or k not in b:
                 return f'{key}/{k!r} '+('missing' if k in a else 'unexpected')

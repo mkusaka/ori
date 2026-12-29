@@ -2,6 +2,7 @@
 """Compare a seeded mixed schedule with an all-upstream replay after each step."""
 import argparse
 from collections import Counter
+import gzip
 import json
 import os
 import time
@@ -80,6 +81,8 @@ def perform(r, inputs, item, mixed, refused):
     if item['edit']:
         edit(r.cwd, item['edit'], n)
     cmd = args[0]
+    if cmd == 'merge-one-file' and args[2:3] == ['@ours']:
+        args = [*args[:2], inputs['ours'], *args[3:]]
     # Cruft packs retain loose-object mtimes. Supply identical input times
     # without changing the worktree/index timestamps used by refresh.
     if cmd in ('gc', 'repack', 'maintenance'):
@@ -131,7 +134,38 @@ def object_evidence(r, oid):
                 reachable=reachable, refs=refs.decode(errors='replace').splitlines())
 
 
-def replay(opts, steps, refused):
+def ref_image(snapshot):
+    # Preserve old as well as new reflog IDs (including refs/stash), unborn
+    # HEADs and linked worktree logs. Reuse the exact observations compared.
+    refs = {os.fsdecode(k): v for k, v in snapshot['references'].items()}
+    records = {}
+    for path, value in snapshot.items():
+        if not isinstance(path, str) or '/.git/' not in path or not isinstance(value, tuple):
+            continue
+        rel = path.split('/.git/', 1)[1]
+        if not re.search(r'(?:^|/)(?:HEAD|[A-Z_]+_HEAD|packed-refs|refs/.*|logs/.*|reftable/.*)$', rel):
+            continue
+        body = value[1]
+        if isinstance(body, dict):
+            body = [[key, v] for key, v in body.items()]
+        records[path] = body
+    return dict(refs=refs, records=records)
+
+
+def record_step(history, item, states):
+    row = dict(step=item, oracle=ref_image(states[0]), mixed=ref_image(states[1]))
+    history.append(json.dumps(row, default=os.fsdecode, separators=(',', ':')).encode()+b'\n')
+
+
+def save_history(path, history):
+    target = path.with_suffix('.refs.jsonl.gz')
+    tmp = target.with_suffix('.tmp')
+    with gzip.open(tmp, 'wb', compresslevel=1) as stream:
+        stream.writelines(history)
+    tmp.replace(target)
+
+
+def replay(opts, steps, refused, history):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         repos = [Repo(base/side, opts.upstream, opts.kind) for side in ('oracle', 'mixed')]
@@ -148,6 +182,8 @@ def replay(opts, steps, refused):
         for item in steps:
             left, right = [perform(r, data, item, i and opts.fori, refused)
                            for i, (r, data) in enumerate(zip(repos, inputs))]
+            record_step(history, item, [result['state'] if 'state' in result else state(repo)
+                                        for repo, result in zip(repos, (left, right))])
             for field in ('refusal changed state', 'state', 'status', 'stdout'):
                 delta = difference(left.get(field), right.get(field))
                 if delta:
@@ -178,6 +214,11 @@ def signature(failure):
         key = re.split(r' byte \d+|: ', delta, maxsplit=1)[0]
         key = re.sub(r'[0-9a-f]{40,64}', '<oid>', key)
         key = re.sub(r"'extension', \d+,", "'extension',", key)
+        if key.startswith("/'objects'/b'<oid>' ") and ': ' in delta:
+            # A missing stash tip must not shrink into an unrelated dangling
+            # object just because both differences appear in the object set.
+            evidence = json.loads(delta.split(': ', 1)[1])
+            return n, field, key, tuple((s['type'], s['reachable']) for s in evidence)
         return n, field, key
     if field == 'status':
         return n, field, delta
@@ -195,11 +236,12 @@ def minimize(opts, steps, failure, save):
         if key in tried:
             return False
         tried.add(key)
-        result = replay(opts, candidate, Counter())
+        history = []
+        result = replay(opts, candidate, Counter(), history)
         if not result or signature(result) != signature(failure):
             return False
         steps, failure = candidate, result
-        save(steps, failure)
+        save(steps, failure, history)
         return True
 
     for length in (1, 2, 3, 5):
@@ -224,7 +266,7 @@ def main():
     p.add_argument('--seed', type=int, default=41)
     p.add_argument('--steps', type=int, default=100)
     p.add_argument('--count', type=int, default=1)
-    p.add_argument('--artifacts', type=Path, default=Path('mixed-failures'))
+    p.add_argument('--artifacts', type=Path, help='output directory (default mixed-failures; opt-in for --replay)')
     p.add_argument('--replay', type=Path)
     p.add_argument('--controls', action='store_true')
     opts = p.parse_args()
@@ -242,25 +284,31 @@ def main():
         else:
             steps = series(seed, opts.steps)
         refused = Counter()
-        failure = replay(opts, steps, refused)
+        history = []
+        failure = replay(opts, steps, refused, history)
         print(opts.kind, seed, 'refused', dict(refused), failure or 'equal', flush=True)
+        directory = opts.artifacts or Path('mixed-failures')
+        path = directory/f'{opts.kind}-{seed}.json'
+        if not opts.replay or opts.artifacts:
+            directory.mkdir(parents=True, exist_ok=True)
+            save_history(path.with_suffix('.full.json'), history)
         if opts.replay:
             return bool(failure)
         if not failure:
             continue
         failures += 1
-        opts.artifacts.mkdir(parents=True, exist_ok=True)
-        path = opts.artifacts/f'{opts.kind}-{seed}.json'
         steps = steps[:failure[0]]
 
-        def save(candidate, result, dest=path):
+        def save(candidate, result, images, dest=path):
+            if dest == path:
+                save_history(dest, images)
             record = dict(kind=opts.kind, seed=seed, steps=candidate, failure=result)
             tmp = dest.with_suffix('.tmp')
             tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False)+'\n')
             tmp.replace(dest)
 
-        save(steps, failure, path.with_suffix('.full.json'))
-        save(steps, failure)
+        save(steps, failure, history, path.with_suffix('.full.json'))
+        save(steps, failure, history)
         minimize(opts, steps, failure, save)
         print('replay with --replay', path, flush=True)
     return bool(failures)

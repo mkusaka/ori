@@ -10,6 +10,10 @@ object placement/compression (storage choice), and index timestamps/device/
 inode to correspondence with the local file (independent filesystems).
 Index checksum becomes validity because stat fields feed it. Ignore empty
 object fanout directories and directory timestamps (allocation history).
+A cache-tree is a memo of write-tree, not a staged change. Only where Git
+invalidated a row may fori retain a valid one: rebuild the subtree from stage
+zero without consulting TREE and require that exact object in the ODB. The
+reverse direction, malformed rows and all unrelated extensions still differ.
 """
 import hashlib
 import io
@@ -62,6 +66,93 @@ def cache_tree(data, oid_size):
         rows.append((data[p:nul], count, children, oid.hex()))
         p = end+1+len(oid)
     return tuple(rows), data
+
+
+def verified_subtree(index, prefix, count, oid, odb):
+    # Recreate write-tree bottom up. A directory sorts as if followed by '/'.
+    # Refuse to infer semantics for sparse, intent-to-add or conflicted entries.
+    nodes = {b'': []}
+    seen = 0
+    for slot, entry in index.items():
+        if not isinstance(slot, int) or not entry['path'].startswith(prefix):
+            continue
+        mode = entry['mode'][2:].encode()
+        if (entry['stage'] or (entry['flags'][1] or 0) & 0x2000
+                or mode not in (b'100644', b'100755', b'120000', b'160000')):
+            return False
+        seen += 1
+        parent, _, name = entry['path'][len(prefix):].rpartition(b'/')
+        nodes.setdefault(parent, []).append((name, mode, entry['oid']))
+        while parent:
+            parent = parent.rpartition(b'/')[0]
+            nodes.setdefault(parent, [])
+    if seen != count or (prefix and not seen):
+        return False
+    for directory in sorted(nodes, reverse=True):
+        entries = sorted(nodes[directory], key=lambda e: e[0]+(b'/' if e[1] == b'40000' else b''))
+        body = b''.join(mode+b' '+name+b'\0'+bytes.fromhex(child) for name, mode, child in entries)
+        raw = b'tree %d\0' % len(body) + body
+        actual = hashlib.new('sha1' if len(oid) == 40 else 'sha256', raw).hexdigest()
+        if odb.get(actual.encode()) != (b'tree', body):
+            return False
+        if not directory:
+            return actual == oid
+        parent, _, name = directory.rpartition(b'/')
+        nodes[parent].append((name, b'40000', actual))
+
+
+def retained_tree(before, after, index, odb):
+    (old, old_data), (new, new_data) = before, after
+    if not old or len(old) != len(new) or not index['checksum']:
+        return False
+    stack = [[b'', 1]]
+    for i, (left, right) in enumerate(zip(old, new)):
+        name, count, children, oid = right
+        if (not stack or (name, children) != (left[0], left[2]) or children < 0
+                or (i == 0) != (not name) or b'/' in name):
+            return False
+        prefix = stack[-1][0] + (name+b'/' if name else b'')
+        stack[-1][1] -= 1
+        if not stack[-1][1]:
+            stack.pop()
+        if children:
+            stack.append([prefix, children])
+        if left != right and not (left[1] == -1 and count >= 0
+                                  and verified_subtree(index, prefix, count, oid, odb)):
+            return False
+    def canonical(rows):
+        return b''.join(name+b'\0%d %d\n' % (count, children)+bytes.fromhex(oid)
+                        for name, count, children, oid in rows)
+    return not stack and canonical(old) == old_data and canonical(new) == new_data
+
+
+def normalize_trees(oracle, candidate):
+    result = candidate.copy()
+    for path, value in candidate.items():
+        if (not isinstance(path, str) or not re.fullmatch(r'repo/\.git/(?:worktrees/[^/]+/)?index', path)
+                or not isinstance(value, tuple) or not isinstance(value[1], dict)
+                or not isinstance(oracle.get(path), tuple) or not isinstance(oracle[path][1], dict)):
+            continue
+        mode, index = value
+        original = oracle[path][1]
+        keys = [k for k in index if isinstance(k, tuple) and k[-1] == b'TREE']
+        if len(keys) != 1:
+            continue
+        key = keys[0]
+        if key not in original or original[key] == index[key]:
+            continue
+        if retained_tree(original[key], index[key], index, candidate['objects']):
+            # The extra OIDs shift all subsequent extension offsets, but not
+            # their order, payloads or the start of TREE itself.
+            shift = len(index[key][1]) - len(original[key][1])
+            copy = {}
+            for k, v in index.items():
+                if isinstance(k, tuple) and k[1] > key[1]:
+                    k = (k[0], k[1]-shift, k[2])
+                copy[k] = v
+            copy[key] = original[key]
+            result[path] = mode, copy
+    return result
 
 
 def fsmonitor(payload):
