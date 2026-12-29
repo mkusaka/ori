@@ -30,7 +30,7 @@ env:
   SUITE: crates/fori/tests/compat
 jobs:
   plan:
-    runs-on: ubuntu-24.04-arm
+    runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
     outputs:
       races: ${{ steps.plan.outputs.races }}
@@ -60,7 +60,10 @@ jobs:
       max-parallel: 6
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.races) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: &platform >-
+      ${{ matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM ||
+          matrix.os == 'ubuntu-24.04' && vars.FORI_LINUX_X64 ||
+          matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -99,7 +102,7 @@ jobs:
   sequence-tools:
     needs: plan
     if: needs.plan.outputs.sequence != ''
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm
     timeout-minutes: 10
     steps:
       - *checkout
@@ -121,7 +124,7 @@ jobs:
           path: clients.tar
   sequence:
     needs: [plan, sequence-tools]
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm
     timeout-minutes: 10
     strategy:
       max-parallel: 6
@@ -152,7 +155,7 @@ jobs:
       max-parallel: 6
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.kills) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -176,7 +179,7 @@ jobs:
       max-parallel: 4
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.effects) }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -204,7 +207,7 @@ jobs:
       max-parallel: 4
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.io) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -256,7 +259,7 @@ jobs:
       max-parallel: 8
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.series) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci

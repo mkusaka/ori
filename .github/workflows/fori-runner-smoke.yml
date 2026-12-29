@@ -1,0 +1,47 @@
+name: fori runner smoke
+on:
+  push:
+    branches: ['fori-ci/runner-smoke**']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: >-
+      ${{ matrix.arch == 'x86_64' && (vars.FORI_LINUX_X64 || 'ubuntu-24.04') ||
+          vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 20
+    steps:
+      - name: Inspect the machine and verify the requested architecture
+        run: |
+          uname -smr
+          nproc
+          free -h
+          df -hT . "$RUNNER_TEMP" "$HOME"
+          test "$(uname -m)" = '${{ matrix.arch }}'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build once and check the overlap loader probe
+        working-directory: crates/fori
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          RUSTFLAGS: -C target-feature=-crt-static --cfg rustix_use_libc
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p fori --bin fori
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          export FORI="$PWD/target/$host/debug/fori"
+          PYTHONPATH=tests/compat python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import overlap
+
+          with TemporaryDirectory() as tmp:
+              base = Path(tmp)
+              overlap.require_dynamic(overlap.FORI, overlap.build_trace(base), base)
+          print('LD_PRELOAD interposition passed')
+          PY

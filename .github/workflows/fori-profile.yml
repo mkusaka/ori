@@ -73,7 +73,7 @@ jobs:
           if-no-files-found: error
   history-cases:
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-cases-')
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 55
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -488,7 +488,7 @@ jobs:
           path: startup/
   plan:
     if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-names-') && !startsWith(github.ref_name, 'fori-ci/profile-daily-') && !startsWith(github.ref_name, 'fori-ci/profile-http-') && !startsWith(github.ref_name, 'fori-ci/profile-look-diff-') && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
-    runs-on: ubuntu-24.04
+    runs-on: &x64 ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     timeout-minutes: 5
     outputs:
       shards: ${{ steps.select.outputs.shards }}
@@ -507,7 +507,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-    runs-on: ubuntu-24.04
+    runs-on: *x64
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: 1.100.1

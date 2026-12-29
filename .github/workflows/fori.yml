@@ -16,7 +16,6 @@ on:
     paths: ['crates/fori/**', '.github/workflows/fori*.yml']
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: fori-${{ github.event_name == 'workflow_dispatch' && 'counts' || github.event_name == 'schedule' && 'daily' || 'check' }}-${{ github.ref }}
   # Keep the running main check when several small changes land together.
@@ -32,7 +31,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26]
-    runs-on: ${{ matrix.os }}
+    # Keep logical OS names for shard selection and artifacts. PRs always use hosted runners.
+    runs-on: &platform >-
+      ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM ||
+           matrix.os == 'ubuntu-24.04' && vars.FORI_LINUX_X64 ||
+           matrix.os == 'macos-26' && vars.FORI_MACOS) || matrix.os }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -62,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -100,7 +104,7 @@ jobs:
         exclude:
           - {main: true, os: macos-26, kind: sha1-reftable}
           - {main: true, os: macos-26, kind: sha256-files}
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -146,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -209,7 +213,7 @@ jobs:
       fail-fast: false
       matrix:
         kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -229,7 +233,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -245,7 +249,7 @@ jobs:
   faults:
     if: *check
     timeout-minutes: 35
-    runs-on: ubuntu-24.04
+    runs-on: &linux-x64 ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -277,17 +281,47 @@ jobs:
           name: fori-faults
           path: fori-faults-*.txt
   count-plan:
+    # Only this hosted job needs a token for artifacts from earlier runs.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
     outputs:
       shards: ${{ steps.select.outputs.shards }}
     steps:
-      - *checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - id: select
         env:
           OPS: ${{ inputs.operations }}
         run: python3 crates/fori/bench/shards.py counts >> "$GITHUB_OUTPUT"
+      - name: Collect available first-parent counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARDS: ${{ steps.select.outputs.shards }}
+        run: |
+          parent=$(git rev-parse HEAD^1)
+          mkdir previous
+          jq -r '.[].id' <<< "$SHARDS" > previous/shards
+          while read -r shard; do
+            [[ $shard =~ ^[a-zA-Z0-9_-]+$ ]]
+            name="counts-$shard-$parent"
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
+            if [[ -n $run ]]; then
+              gh run download "$run" -n "$name" -D "previous/$shard"
+              test -f "previous/$shard/counts.json"
+            fi
+          done < previous/shards
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: first-parent-counts
+          path: previous/
+          retention-days: 1
+          if-no-files-found: error
   counts:
     needs: count-plan
     strategy:
@@ -295,27 +329,23 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.count-plan.outputs.shards) }}
     timeout-minutes: 25
-    runs-on: ubuntu-24.04
+    runs-on: *linux-x64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
+      - *checkout
       - uses: ./crates/fori/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: first-parent-counts
+          path: previous
       - name: Compare with the first parent when available
         env:
-          GH_TOKEN: ${{ github.token }}
           OPS: ${{ matrix.shard.ops }}
           SHARD: ${{ matrix.shard.id }}
         run: |
-          parent=$(git rev-parse HEAD^1)
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=counts-$SHARD-$parent" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
           flags=()
-          if [[ -n $run ]]; then
-            gh run download "$run" -n "counts-$SHARD-$parent" -D previous
-            flags+=(--previous previous/counts.json)
+          if [[ -f previous/$SHARD/counts.json ]]; then
+            flags+=(--previous "previous/$SHARD/counts.json")
           fi
-          unset GH_TOKEN
           read -ra names <<< "$OPS"
           python3 crates/fori/bench/count.py --a "$FORI_GIT" --b "$FORI" --ops "${names[@]}" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}

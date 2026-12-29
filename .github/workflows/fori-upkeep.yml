@@ -22,7 +22,9 @@ jobs:
         include:
           - os: macos-26
             start: 0
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM ||
+          matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}
     timeout-minutes: 45
     steps:
       - &checkout
@@ -38,7 +40,7 @@ jobs:
           name: random-${{ matrix.os }}-${{ matrix.start }}
           path: run.log
   storage:
-    runs-on: ubuntu-24.04-arm
+    runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -82,7 +84,7 @@ jobs:
   linked:
     needs: storage
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -112,7 +114,7 @@ jobs:
   recovery:
     needs: storage
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -126,7 +128,7 @@ jobs:
       - shell: bash
         run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command '${{ matrix.command }}'
   stress:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -161,7 +163,7 @@ jobs:
           path: scale.jsonl
   retention:
     if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
-    runs-on: macos-26
+    runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - *checkout
