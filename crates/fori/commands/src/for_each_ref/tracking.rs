@@ -22,6 +22,9 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
         let remote = config.branch_values(branch, b".remote").flatten().next_back().unwrap_or(b"origin");
         let mut target = Vec::new();
         if remote == b"." {
+            if !merge.starts_with(b"refs/") && merge != b"HEAD" && !merge.is_empty() {
+                target.extend_from_slice(b"refs/heads/");
+            }
             target.extend_from_slice(merge);
         } else {
             for (name, spec) in config.remote_fields(b".fetch") {

@@ -800,6 +800,48 @@ def checkout_advice(r):
     yield step('symbolic-ref', 'HEAD')
 
 
+def restore_recreate(r):
+    conflict(r)
+    r.write('a', b'mistake')
+    r.setup('add', 'a')
+    yield step('restore', '--worktree', '--merge', 'a')
+    yield step('ls-files', '--stage', '--resolve-undo')
+    yield step('restore', '--conflict=diff3', 'a')
+    assert b'||||||| base' in (r.root / 'a').read_bytes()
+
+
+def restore_ignore(r):
+    conflict(r)
+    r.write('other', b'staged')
+    r.setup('add', 'other')
+    r.write('other', b'dirty')
+    r.write('a', b'local')
+    yield step('restore', '--ignore-unmerged', '.')
+    assert (r.root / 'other').read_bytes() == b'staged'
+    assert (r.root / 'a').read_bytes() == b'local'
+    yield step('restore', '--quiet', '--ignore-unmerged', 'a')
+    yield step('ls-files', '-u')
+
+
+def checkout_track_paths(r):
+    seed(r)
+    r.write('a', b'local')
+    yield step('checkout', '--track', '-b', 'topic', 'main', 'a')
+    assert (r.root / 'a').read_bytes() == b'local'
+    yield step('branch', '-vv')
+
+
+def checkout_local_upstream(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.setup('config', 'branch.topic.remote', '.')
+    r.setup('config', 'branch.topic.merge', 'main')
+    yield step('checkout', 'topic')
+    yield step('status', '-sb')
+    yield step('branch', '-vv')
+
+
 def restore_incompatible(r):
     seed(r)
     r.write('a', b'local\n')
@@ -2713,6 +2755,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.names': checkout_names,
          'checkout.advice': checkout_advice,
          'restore.incompatible': restore_incompatible,
+         'restore.recreate': restore_recreate,
+         'restore.ignore': restore_ignore,
+         'checkout.track-paths': checkout_track_paths,
+         'checkout.local-upstream': checkout_local_upstream,
          'restore.empty-intent': restore_empty_intent, 'ls-files.invocation-prefix': ls_invocation_prefix,
          'add.parent-worktree': add_parent_worktree, 'checkout.ignored-directory': checkout_ignored_directory,
          'read-tree.empty-file': read_empty_file, 'index.path-limit': index_path_limit,

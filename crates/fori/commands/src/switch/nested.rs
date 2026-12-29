@@ -49,15 +49,7 @@ impl<'a> Pull<'a> {
             to,
             Operation::Integrate,
             true,
-            Extras {
-                recursion: Some(Phase::Pull(self)),
-                overlay: None,
-                changes: None,
-                destination: None,
-                retry: None,
-                preserve_ignored: false,
-                observed: None,
-            },
+            Extras { recursion: Some(Phase::Pull(self)), ..Extras::EMPTY },
         )
     }
 }
@@ -399,21 +391,5 @@ fn transition<H: HashKind>(
     phase: Phase<'_>,
 ) -> Result<bool> {
     let op = if force { Operation::Discard } else { Operation::ReadTree };
-    install(
-        ctx,
-        objects,
-        Some(from),
-        to,
-        op,
-        true,
-        Extras {
-            recursion: Some(phase),
-            overlay: None,
-            changes: None,
-            destination: None,
-            retry: None,
-            preserve_ignored: false,
-            observed: None,
-        },
-    )
+    install(ctx, objects, Some(from), to, op, true, Extras { recursion: Some(phase), ..Extras::EMPTY })
 }

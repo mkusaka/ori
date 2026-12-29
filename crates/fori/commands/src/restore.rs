@@ -26,6 +26,8 @@ struct Options<'a> {
     reverse_stash: bool,
     count: bool,
     merge: bool,
+    ignore_unmerged: bool,
+    quiet: bool,
     style: Option<fori_diff::text::merge::Style>,
     paths: Vec<OsString>,
 }
@@ -89,7 +91,8 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             name if !checkout && name.starts_with(b"--source=") => opts.source = name.strip_prefix(b"--source="),
             b"--ours" | b"-2" if checkout || opts.stage == 0 => opts.stage = 2,
             b"--theirs" | b"-3" if checkout || opts.stage == 0 => opts.stage = 3,
-            b"--quiet" | b"-q" => opts.count = false,
+            b"--quiet" | b"-q" => (opts.quiet, opts.count) = (true, false),
+            b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
             b"--no-progress" if checkout => (),
             b"--no-overlay" => opts.overlay = false,
             b"--merge" | b"-m" => opts.merge = true,
@@ -122,8 +125,8 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         return Err(Error::unsupported("overlay restore without staged source"));
     }
     if opts.merge {
-        if !checkout {
-            return Err(Error::unsupported("restore conflict recreation"));
+        if opts.ignore_unmerged {
+            return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
         }
         opts.stage = 2;
     }
@@ -331,6 +334,12 @@ fn select<'a, H: HashKind>(
             return Err(Error::unsupported("restore null object id"));
         }
         if opts.source.is_none() && !opts.staged {
+            if conflict && opts.ignore_unmerged && opts.stage == 0 {
+                if !opts.quiet {
+                    eprintln!("warning: path '{}' is unmerged", String::from_utf8_lossy(path));
+                }
+                continue;
+            }
             if conflict && cached.is_none() && (opts.overlay || opts.stage == 0) {
                 let reason = match opts.stage {
                     2 => "does not have our version",

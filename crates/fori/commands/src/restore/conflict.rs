@@ -32,7 +32,6 @@ pub(super) fn recreate<H: HashKind>(
 ) -> Result<ExitStatus> {
     let config = &ctx.repo.config;
     if opts.recurse
-        || !opts.overlay
         || config.boolean("merge.renormalize", false)?
         || config.boolean("core.sparsecheckout", false)?
         || base.index.extension(b"sdir").is_some()

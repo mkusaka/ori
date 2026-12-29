@@ -293,6 +293,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             }
             name if name.starts_with(b"-") && name != b"-" => return Err(Error::unsupported("branch checkout option")),
             name if opts.name.is_none() => opts.name = Some(name),
+            _ if checkout && opts.track != tracking::Mode::Auto => {
+                return Err(Error::invalid("'--track' cannot be used with updating paths"));
+            }
             path if checkout && opts.detach => return Err(detach_path(path)),
             _ => return Err(Error::unsupported("checkout paths")),
         }
@@ -557,6 +560,16 @@ fn remote_candidate<H: HashKind>(
     Ok(found)
 }
 
+fn check_destination<H: HashKind>(store: &dyn RefStore<H>, name: RefName<'_>, id: Id<H>) -> Result<()> {
+    if store.resolve(name)?.id != Some(id) {
+        return Err(Error::invalid(format!(
+            "checkout destination '{}' changed or disappeared",
+            String::from_utf8_lossy(name.as_bytes())
+        )));
+    }
+    Ok(())
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     // A retry can now look clean and bypass switch_with_local entirely.
@@ -695,6 +708,30 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let do_merge = !opts.plain_create || opts.create.is_none() || opts.name.is_some() || opts.orphan;
     let mut retry = false;
     let mut conflict = false;
+    let verify =
+        target.branch.as_deref().filter(|_| !opts.orphan).map(RefName::new).transpose()?.map(|name| fori_refs::Edit {
+            name,
+            expected: fori_refs::Expected::Id(target.id),
+            follow: Follow::Dereference,
+            change: fori_refs::Change::Verify,
+            message: b"",
+        });
+    // A verification-only reservation must not add a branch update to the hook.
+    let reserve = |edit| {
+        store.prepare(fori_refs::Transaction {
+            edits: std::slice::from_ref(edit),
+            committer: &committer,
+            logs: fori_refs::LogPolicy::Existing,
+            hook: None,
+        })
+    };
+    let check = || {
+        if let Some(edit) = &verify {
+            check_destination(&*store, edit.name, target.id)?;
+            reserve(edit)?.abort();
+        }
+        Ok(())
+    };
     let extra = Extras {
         recursion: if opts.bisect == Some(Bisect::Preview) {
             Some(nested::Phase::CheckLocal)
@@ -705,6 +742,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
+        verify: if opts.create.is_none() && verify.is_some() { Some(&check) } else { None },
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
     };
@@ -791,7 +829,27 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let reason = refs::Replace::SwitchHead(change);
     let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
-    refs::publish_observed(ctx, &*store, edit, &committer, before.as_ref())?;
+    if let Some(verify) = &verify {
+        let name = verify.name;
+        check_destination(&*store, name, target.id)?;
+        // HEAD already locks its own stack, not the linked worktree's common stack.
+        let (private, common) = ctx.repo.layout.ref_dirs();
+        let _guard = if name.as_bytes() != old.name
+            && (ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files || private != common)
+        {
+            Some(reserve(verify)?)
+        } else {
+            None
+        };
+        refs::publish_with(ctx, &*store, &[edit], false, || {
+            if store.read(edit.name)? != before {
+                return Err(Error::invalid("HEAD changed during checkout"));
+            }
+            check_destination(&*store, name, target.id)
+        })?;
+    } else {
+        refs::publish_observed(ctx, &*store, edit, &committer, before.as_ref())?;
+    }
     finish_operation(ctx, conflict)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
@@ -1048,6 +1106,7 @@ struct Extras<'a, H: HashKind> {
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
     destination: Option<(Id<H>, Option<&'a [u8]>)>,
+    verify: Option<&'a dyn Fn() -> Result<()>>,
     retry: Option<&'a mut bool>,
     preserve_ignored: bool,
 }
@@ -1059,6 +1118,7 @@ impl<H: HashKind> Extras<'_, H> {
         overlay: None,
         changes: None,
         destination: None,
+        verify: None,
         retry: None,
         preserve_ignored: false,
     };
@@ -1126,7 +1186,10 @@ fn install_checked<H: HashKind>(
     from: Option<Id<H>>,
     to: Id<H>,
     (operation, force_write): (Operation, bool),
-    Extras { recursion, overlay, mut changes, destination: branch, retry, preserve_ignored, observed }: Extras<'_, H>,
+    Extras { recursion, overlay, mut changes, destination: branch, verify, retry, preserve_ignored, observed }: Extras<
+        '_,
+        H,
+    >,
     forward: Option<Forward<'_>>,
 ) -> Result<bool> {
     // Applying a clean mail updates only the affected entries. Unlike a
@@ -2051,9 +2114,12 @@ fn install_checked<H: HashKind>(
             return Ok(true);
         }
     }
-    let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
+    let work = if fresh && !prepared.has_filters() { work.initial_population() } else { work };
     // A hard reset still removes these paths after the sparse check warns.
-    let warn_removed = || {
+    let before_checkout = || -> Result<()> {
+        if let Some(verify) = verify {
+            verify()?;
+        }
         for (paths, reason) in [
             (&dirty_outside, "are not up to date and were left"),
             (&already_present, "were already present and thus not updated"),
@@ -2075,6 +2141,7 @@ fn install_checked<H: HashKind>(
                 String::from_utf8_lossy(path)
             );
         }
+        Ok(())
     };
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
@@ -2107,7 +2174,7 @@ fn install_checked<H: HashKind>(
                 !rules.includes(dir) && !keep_expanded.get(pos).is_some_and(|p| p.starts_with(dir))
             },
             || {
-                warn_removed();
+                before_checkout()?;
                 if advise {
                     crate::sparse_checkout::expansion_advice(ctx);
                 }
@@ -2121,7 +2188,7 @@ fn install_checked<H: HashKind>(
         (forward.original)()?;
     }
     let lock = LockedIndex::reserve(ctx, base)?;
-    warn_removed();
+    before_checkout()?;
     if let Some(batch) = &mut nested {
         batch.apply(ctx, false)?;
     }
