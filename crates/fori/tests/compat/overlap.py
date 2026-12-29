@@ -1222,6 +1222,27 @@ def pending_object(r):
     r.git('cat-file -e ' + oid)
 
 
+@case('cruft-rewrite-peer')
+def cruft_rewrite_peer(r):
+    oid = r.git('hash-object -w --stdin', b'survivor').decode()
+    r.git('repack --cruft -dn')
+    table, = r.packs.glob('*.mtimes')
+    r.git('commit --allow-empty -qm advance')
+    payload = table.read_bytes()
+    peer = r.base / 'peer.mtimes'
+    peer.write_bytes(payload)
+    os.utime(peer, (1200000000,) * 2)
+    inode = peer.stat().st_ino
+
+    # Git replaces the table; fori reuses it after publishing the ordinary
+    # pack. Give the peer the last rename before fori checks that source.
+    point = 'after-rename .mtimes' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack --cruft -dn --cruft-expiration=@1200000000', point, 'branch peer',
+              pause_candidate=True, receipt=lambda: peer.replace(table), success=(r.exe == GIT, True))
+    check(table.stat().st_ino == inode and table.stat().st_mtime == 1200000000, 'freshened peer table')
+    check(table.read_bytes() == payload and r.git('cat-file blob ' + oid) == b'survivor', 'lost cruft receipt')
+
+
 @case('cruft-index-last')
 def cruft_index_last(r):
     oid = r.git('hash-object -w --stdin', b'cruft').decode()

@@ -244,6 +244,36 @@ impl<H: HashKind> Cruft<H> {
         Ok(None)
     }
 
+    // A pruning rewrite can produce the same pack and identical age rows.
+    // Refresh only the validated inode, never replace a concurrent writer's table.
+    pub(super) fn refresh(&self, path: &Path, stamp: Stamp, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| Error::io("open", path, e.into()))?);
+        let before = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+        if Stamp::from_metadata(&before) != stamp || !stamp.matches(path) {
+            return Err(invalid());
+        }
+        // A local clone can share this inode with another repository.
+        if before.nlink() != 1 || before.uid() != rustix::process::geteuid().as_raw() {
+            return Ok(stamp);
+        }
+        file.set_modified(std::time::SystemTime::now()).map_err(|e| Error::io("refresh", path, e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(&file, method).map_err(|e| Error::io("sync", path, e))?;
+        }
+        let after = Stamp::from_metadata(&file.metadata().map_err(|e| Error::io("stat", path, e))?);
+        fori_core::close(file).map_err(|e| Error::io("close", path, e))?;
+        if !after.matches(path)
+            || fs::read(path).map_err(|e| Error::io("read", path, e))? != self.data
+            || !after.matches(path)
+        {
+            return Err(invalid());
+        }
+        Ok(after)
+    }
+
     pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
         let dir = path.parent().ok_or_else(invalid)?;
         if let Some(stamp) = self.existing(path, id)? {
