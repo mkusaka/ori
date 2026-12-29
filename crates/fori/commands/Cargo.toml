@@ -18,7 +18,7 @@ unicode-normalization.workspace = true
 jiff.workspace = true
 memchr.workspace = true
 pcre2 = { workspace = true, optional = true }
-regex.workspace = true
+regex = { workspace = true, features = ["unicode-case"] }
 rustix = { workspace = true, features = ["event", "stdio", "system"] }
 fori-core.workspace = true
 fori-diff.workspace = true

@@ -748,6 +748,15 @@ def reflog_patch(r):
     yield step('log', '-g', '-p', 'main', 'flip')
 
 
+def pickaxe_locale(r):
+    r.write('file', 'Halló\n'.encode())
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'first')
+    for locale in ('C', 'en_US.UTF-8' if os.uname().sysname == 'Darwin' else 'C.UTF-8'):
+        r.env['LC_ALL'] = locale
+        yield step('log', '--format=%f', '-i', '-SHALLÓ')
+
+
 def reflog_display(r):
     seed(r)
     r.setup('checkout', '-qb', 'other')
@@ -1088,7 +1097,8 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.ref-fields': ref_fields,
+cases = {'names.pickaxe-locale': pickaxe_locale,
+         'names.ref-fields': ref_fields,
          'names.reflog-patch': reflog_patch,
          'names.refuse-metadata': refuse_metadata,
          'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,

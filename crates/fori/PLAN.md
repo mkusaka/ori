@@ -5,9 +5,9 @@
 ## Now
 
 1. **Close the [open safety gap](STATUS.md#open-safety-problems).** Reject a missing blob during `fetch --depth` before publishing a reference or shallow boundary. Test both complete and incomplete shallow transfers. Confirm the `pack-refs` repair (`32d7fe7b`) in concurrent runs on Linux.
-2. **Check every writer.** Repeat migration close errors and the missed `pull` interruption after `baacacf7`. Verify rollback, overlap, concurrent writers and random series on one commit. Require the controls to fire. Keep the [stash and late freshening regressions](STATUS.md#safety-repairs) in the matrix.
-3. **Close compatibility gaps.** Compare stored state, exit status and machine output before wording. Start with recovery after failed operations, sparse worktrees and transfers. Rank refusals by actual client calls. Explain each upstream case not passed by fori alone.
-4. **Measure the slow paths.** Count allocations, reads and file lookups during sparse operations separately from timing. Check single picks and reverts, checkout, clone, short history and startup. Separate walk, copy, indexing and sync costs in upkeep. Do not trade publication safety for speed.
+2. **Check every writer.** Repeat migration close errors and the missed `pull` interruption after `baacacf7`. Verify rollback, overlap, concurrent writers and random series on one commit. Require the controls to fire. Include the [stash and late freshening regressions](STATUS.md#safety-repairs), the stash pop overlaps in `1a5bd26d` and the competing `HEAD` updates in `38f5fa50`.
+3. **Close compatibility gaps.** Compare stored state, exit status and machine output before wording. Start with recovery after failed operations, sparse worktrees and transfers. Rank failures by distinct upstream case, then count client fallbacks separately. After `42f7ba2a`, check sparse pull, merge continuation after `add --sparse` and partial overlays inside collapsed directories. Verify that a rejected operation preserves both the index and the working files.
+4. **Measure the slow paths.** Use [sparse work counters](bench/sparse_counts.py) to compare allocations, reads and file lookups separately from timing. On Linux include no-follow directory-relative lookups, not just `lstat`. Check index shape and file contents before comparing counts. Check single picks and reverts, checkout, clone, short history and startup. Separate walk, copy, indexing and sync costs in upkeep. Do not trade publication safety for speed.
 
 ## Then
 

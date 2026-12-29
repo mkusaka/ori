@@ -25,11 +25,17 @@ These are the checks for each repair, not a claim that every configuration passe
 
 On macOS arm64, focused checks on the tree based on `4c12982f` passed all three overlap pairs, the journal retirement test and the torn-log check. Across both hashes and both reference backends, `fetch.promised-blob`, `fetch.unpromised-blob`, `switch.operation-refs` and `checkout.autostash` matched state and exit status with clean `fsck`. The last three differed in human-readable messages.
 
-## Implemented through `4c12982f`
+## Implementation and checks
+
+`38f5fa50` compares `HEAD` under its lock when switching and adds signature fields to reference formats. The [stopped-writer cases](refs/tests/stopped.py) check for a competing `HEAD` update during switch, branch rename and worktree creation.
+
+Recent test changes cover a stash pop during delayed packing and expiry (`1a5bd26d`), nested fixture timestamps and archive conversion refusal (`11540ec3`). These are test changes, not new CI results.
 
 - SHA-1 and SHA-256 repositories with files or reftable references. See [command coverage](COMMANDS.md) and [refusals](REFUSALS.md); support is partial.
+- `clone --sparse`, `clean` with absent collapsed directories and `log -g --grep-reflog` (`42f7ba2a`). Cleaning still refuses a materialized collapsed directory. On macOS arm64 at this commit, t7817, t3602 and t3705 passed 8, 13 and 21 cases respectively in each hash and reference format, without a client fallback.
 - Sparse merge, stash, restore and reset (`4eb08952`), then switch, fast-forward and replay across matching collapsed directory boundaries (`84ae3931`). Interactive patches and scoped stashes also advanced (`19e31ca5`).
 - Incremental multi-pack indexes, layered bitmaps and split cruft packs (`45f83bc7`, `bca8faab`); history walks with line ranges and rewritten parents (`61357a25`).
+- Checkout resolves replacement trees (`44f1214c`), packed object reads share a read window (`685a57a4`) and ID-only logs can use the commit graph (`7da87ae1`). Remote queries and pruning, pull message options and filtered bundles landed in `f3cf312e`.
 - HTTP/2 and pack URI downloads (`fe8f2569`), upstream tracking on push and remote branch selection (`4c12982f`). HTTPS needs [both helpers](BUILD.md#http-and-tls-siblings).
 
 ## Finished CI evidence

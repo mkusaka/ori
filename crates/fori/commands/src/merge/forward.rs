@@ -48,7 +48,22 @@ impl PullDefaults {
         let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
         crate::rerere::enabled(ctx)?;
         let snapshot = pending_index::<H>(ctx, false, "Pulling")?;
-        super::preflight::checked_index(ctx, &snapshot.index, true)?;
+        if let Some(rules) = crate::sparse_checkout::Rules::open(ctx)? {
+            let index = &snapshot.index;
+            if opts.ours
+                || opts.squash
+                || opts.autostash
+                || !opts.methods.is_empty()
+                || opts.ff == FastForward::Never
+                || index.extension(b"sdir").is_some()
+            {
+                return Err(Error::unsupported("sparse pull strategy or collapsed index"));
+            }
+            super::preflight::sparse_merge(ctx, index)?;
+            super::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
+        } else {
+            super::preflight::checked_index(ctx, &snapshot.index, true)?;
+        }
         Ok(CheckedPull { opts, diff })
     }
 }
@@ -357,8 +372,7 @@ fn execute<H: HashKind>(
     if action.is_none() && opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
-    let sparse_forward = action.is_none()
-        && group.is_none()
+    let sparse_forward = group.is_none()
         && !opts.ours
         && !opts.squash
         && !autostash

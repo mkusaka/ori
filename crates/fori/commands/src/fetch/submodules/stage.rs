@@ -232,6 +232,18 @@ pub(super) fn prepare<H: HashKind>(
             let from = revision::tree(&store, before, &mut scratch)?;
             let candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
             let single = opts.integrate == Integration::MergeGitlinks && candidates.clone().count() == 1;
+            if let Some(rules) = crate::sparse_checkout::Rules::open(ctx)? {
+                let row = candidates
+                    .clone()
+                    .next()
+                    .filter(|_| single)
+                    .ok_or_else(|| Error::unsupported("sparse pull needs one head"))?;
+                if !crate::ranges::history(ctx, &store)?.is_ancestor(before, row.new)? {
+                    return Err(Error::unsupported("non-fast-forward sparse pull"));
+                }
+                let to = revision::tree(&store, row.new, &mut scratch)?;
+                crate::merge::preflight::sparse_pull(ctx, &store, from, to, &rules)?;
+            }
             for row in candidates {
                 let to = revision::tree(&store, row.new, &mut scratch)?;
                 if single && crate::ranges::history(ctx, &store)?.is_ancestor(before, row.new)? {

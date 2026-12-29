@@ -118,6 +118,31 @@ pub(crate) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::
     check(ctx, image, pull, false)
 }
 
+// Fetch still owns a private object store here. Do not publish a tip that needs
+// a sparse boundary change or a checkout of a nested repository.
+pub(crate) fn sparse_pull<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    rules: &crate::sparse_checkout::Rules,
+) -> Result<()> {
+    let source = stage::Store(objects).materialize(ctx)?;
+    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if !fori_diff::merge::staged_paths(&source, old, &snapshot.index)?.is_empty() {
+        return Err(Error::unsupported("sparse pull with staged changes"));
+    }
+    fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        if replacement(&change)
+            || matches!((change.before, change.after), (Some(a), Some(b))
+            if a.mode == 0o160000 && b.mode == a.mode && rules.includes_entry(change.path, true))
+        {
+            return Ok(());
+        }
+        Err(Error::unsupported("structural sparse pull"))
+    })
+}
+
 pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
     if image.shared_base().is_some() {
         return Err(Error::unsupported("merge with split sparse checkout"));

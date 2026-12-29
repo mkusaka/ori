@@ -34,7 +34,8 @@ impl<H: HashKind> PublishTrees<H> for IndexTrees<'_, H> {
 
 pub(super) fn preview<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<(Id<H>, Plan<H>)> {
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    preview_index(ctx, objects, &image.index)
+    // Merge continuation commits the resolved index without checking it out.
+    preview_tree(objects, &image.index)
 }
 pub(super) fn preview_index<H: HashKind>(
     ctx: &Context<'_>,
@@ -42,6 +43,10 @@ pub(super) fn preview_index<H: HashKind>(
     index: &fori_index::Image<H>,
 ) -> Result<(Id<H>, Plan<H>)> {
     merge::preflight::index(ctx, index)?;
+    preview_tree(objects, index)
+}
+
+fn preview_tree<H: HashKind>(objects: &ObjectStore<H>, index: &fori_index::Image<H>) -> Result<(Id<H>, Plan<H>)> {
     if index.conflicts().len() > 0 {
         return Err(Error::invalid("unmerged files"));
     }

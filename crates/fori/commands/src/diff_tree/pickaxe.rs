@@ -34,7 +34,8 @@ impl<'a> Request<'a> {
             return Err(Error::invalid("options '-G' and '--pickaxe-regex' cannot be used together"));
         }
         let syntax = if flag == b'G' || self.regex { Syntax::Extended } else { Syntax::Fixed };
-        let settings = Settings { syntax, fold: self.fold, ..Settings::default() };
+        let utf = syntax == Syntax::Fixed && self.fold && !pattern.is_ascii() && crate::grep::utf_locale();
+        let settings = Settings { syntax, fold: self.fold, utf, ..Settings::default() };
         if flag == b'G' {
             // Only existence matters, so nested quantifiers need no longest-match selection.
             let text = std::str::from_utf8(pattern).map_err(|_| Error::unsupported("non-UTF-8 pickaxe regex"))?;

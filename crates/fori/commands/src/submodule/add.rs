@@ -117,6 +117,9 @@ impl Add<'_> {
         mapping::parse(&registration)?;
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let original = mapping::contents(root)?;
+        if original.is_none() && base.index.cursor().get(b".gitmodules", 0)?.is_some_and(|e| e.flags.skip_worktree) {
+            return Err(Error::invalid("please make sure that the .gitmodules file is in the working tree"));
+        }
         let mut manifest = original.as_ref().map(|(data, _)| data.clone()).unwrap_or_default();
         let current = mapping::for_add(&manifest)?;
         let modules = mapping::by_path(&current)?;

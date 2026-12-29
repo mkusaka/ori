@@ -50,7 +50,13 @@ fn word(byte: &u8) -> bool {
 
 impl Pattern {
     pub(crate) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
-        let literal = settings.syntax == Syntax::Fixed || !bytes.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
+        let fixed = |s: &[u8]| !s.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
+        // Git recognizes this PCRE2 directive even on the literal fast path, except with -F.
+        let bytes = match settings.syntax {
+            Syntax::Basic | Syntax::Extended => bytes.strip_prefix(b"(*NO_JIT)").filter(|s| fixed(s)).unwrap_or(bytes),
+            _ => bytes,
+        };
+        let literal = settings.syntax == Syntax::Fixed || fixed(bytes);
         if bytes.contains(&0) && settings.syntax != Syntax::Perl {
             // Diagnostic from Git grep.c:compile_regexp.
             return Err(Error::invalid(
@@ -64,10 +70,11 @@ impl Pattern {
             Engine::Literal(Finder::new(bytes).into_owned())
         } else {
             let text = std::str::from_utf8(bytes).map_err(|_| Error::unsupported("non-UTF-8 regular expression"))?;
-            // Upstream compiles folded fixed strings with PCRE2 in a UTF-8
-            // locale. Without it we can still prove equivalence on ASCII.
-            if literal && settings.utf && settings.fold && cfg!(feature = "pcre2") {
+            if literal && settings.utf && settings.fold && settings.word && cfg!(feature = "pcre2") {
                 perl(regex::escape(text).as_bytes(), settings)?
+            } else if literal && settings.utf && settings.fold && !settings.word {
+                // Unicode literal matches can skip malformed bytes without losing byte offsets.
+                Engine::Posix(branches(&regex::escape(text), true, true)?)
             } else {
                 if settings.utf && (settings.fold || !literal && text.contains('[')) {
                     if !text.is_ascii() {
@@ -357,6 +364,19 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
         return Err(Error::invalid("unfinished regular expression"));
     }
     Ok(result)
+}
+
+#[test]
+fn folded_literal_locale() -> Result<()> {
+    let settings = Settings { fold: true, utf: true, ..Settings::default() };
+    let data = b"\xe5a\xc3\xa6";
+    for text in ["AÆ", "(*NO_JIT)AÆ"] {
+        assert_eq!(Pattern::compile(text.as_bytes(), settings)?.find(data, 0)?, Some(1..4));
+    }
+    let fixed = Settings { syntax: Syntax::Fixed, ..settings };
+    assert_eq!(Pattern::compile("(*NO_JIT)AÆ".as_bytes(), fixed)?.find(data, 0)?, None);
+    assert_eq!(Pattern::compile("AÆ".as_bytes(), Settings { utf: false, ..fixed })?.find(data, 0)?, None);
+    Ok(())
 }
 
 #[test]

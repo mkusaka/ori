@@ -21,7 +21,7 @@ use options::{Options, Source};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-fn utf_locale() -> bool {
+pub(crate) fn utf_locale() -> bool {
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(|k| std::env::var(k).ok())

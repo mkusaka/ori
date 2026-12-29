@@ -459,12 +459,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         None
     };
+    let mut updates = Updates::for_image(base);
     let mut filters = fori_work::SmudgeFilters::default();
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
         let mut cleaner = None;
         let mut data = Vec::new();
         let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+        let mut filtered = false;
         let mut disk = |entry: Option<Entry<'_, H>>, file: Option<fori_work::FileStat>| -> Result<Disk> {
             let Some(file) = file else { return Ok(Disk::Missing) };
             let Some(e) = entry else { return Ok(Disk::Modified) };
@@ -491,7 +493,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 if smudged && reader.would_convert(e.path)? {
                     return Ok(Disk::Modified);
                 }
-                reader.read(e.path, &file, &mut data)?;
+                filtered |= reader.read(e.path, &file, &mut data)?.filter_ran;
                 if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
                     return Ok(Disk::Modified);
                 }
@@ -561,10 +563,24 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     }
                     Disk::Missing
                 } else {
-                    disk(entry, file)?
+                    let checked = disk(entry, file)?;
+                    // A sparse source checkout can otherwise hash each unchanged racy file twice.
+                    if sparse
+                        && opts.staged
+                        && checked == Disk::Clean
+                        && state.index == state.target
+                        && entry.is_some_and(|e| {
+                            e.mode != 0o160000 && e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+                        })
+                        && let Some(slot) = cursor.position().checked_sub(1).and_then(|i| base.index.slot(i))
+                    {
+                        updates.compared(slot);
+                    }
+                    checked
                 };
             }
         }
+        updates.filter_ran = filtered;
         if let Some(cleaner) = cleaner {
             filters = cleaner.into_smudge_filters();
         }
@@ -601,6 +617,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     let (lock, stats, status) = if let Some(tree) = tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+        updates.filter_ran |= prepared.has_filters();
         if nested.is_some() {
             if prepared.has_filters() {
                 return Err(Error::unsupported("recursive restore filters"));
@@ -635,7 +652,6 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         (LockedIndex::reserve(ctx, base)?, Vec::new(), ExitStatus::Success)
     };
     if opts.staged || root.is_none() {
-        let mut updates = Updates::for_image(base);
         updates.force_write = true;
         for (path, id, flags) in directories {
             updates.push(&path, Action::Stage(0, id, fori_diff::DIRECTORY, StatData::default(), flags));

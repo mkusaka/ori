@@ -752,6 +752,22 @@ def racy_preflight(version):
     return scenario
 
 
+def racy_source_checkout(r):
+    stamp = 1577880000
+    for name in ('inside/a', 'inside/b', 'outside/c'):
+        os.utime(r.write(name, b'base\n'), (stamp,) * 2)
+    r.setup('config', 'core.checkStat', 'minimal')
+    r.setup('config', 'core.trustctime', 'false')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    os.utime(r.root / '.git/index', (stamp,) * 2)
+    os.utime(r.write('inside/b', b'edit\n'), (stamp,) * 2)
+    yield step('checkout', 'HEAD', '--', 'inside')
+    assert (r.root / 'inside/b').read_bytes() == b'base\n'
+    yield step('ls-files', '--sparse', '-t')
+
+
 def racy_siblings(version, collapsed):
     def scenario(r):
         stamp = 1577880000
@@ -1001,6 +1017,35 @@ def merge_outside(r):
     assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
 
 
+def merge_continue_outside(r):
+    yield from merge_outside(r)
+    r.write('inside/file', b'resolved\n')
+    yield step('add', '--sparse', 'inside/file')
+    yield step('merge', '--continue')
+    yield step('rev-parse', 'HEAD^2')
+    assert r.setup('show', 'HEAD:inside/file') == b'resolved\n'
+
+
+def hidden_manifest(r):
+    r.write('.gitmodules', b'')
+    r.setup('add', '.gitmodules')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--no-cone', '/*', '!/.gitmodules')
+    yield step('submodule', 'add', '../missing')
+    assert not (r.root / '.gitmodules').exists()
+    assert not (r.root / 'missing').exists()
+
+
+def pull_sparse(r):
+    merge_branches(r)
+    r.setup('reset', '--hard', 'HEAD^')
+    r.setup('sparse-checkout', 'set', '--no-cone', '/*', '!/outside/')
+    yield step('pull', '--ff-only', '.', 'topic')
+    assert (r.root / 'inside/file').read_bytes() == b'topic\n'
+    assert not (r.root / 'outside').exists()
+    yield step('ls-files', '-t')
+
+
 def merge_populated_child(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     r.setup('init', '-q', f'--object-format={r.algo}', f'--ref-format={refs}', 'child')
@@ -1155,6 +1200,10 @@ cases['sparse.merge-clean-collapsed'] = merge_clean_collapsed
 cases['sparse.merge-ours'] = merge_ours
 cases['sparse.merge-outside'] = merge_outside
 cases['sparse.merge-populated-child'] = merge_populated_child
+cases['sparse.merge-continue-outside'] = merge_continue_outside
+cases['sparse.hidden-manifest'] = hidden_manifest
+cases['sparse.pull'] = pull_sparse
+cases['sparse.racy-source-checkout'] = racy_source_checkout
 cases['sparse.restore-source'] = restore_source
 cases['sparse.stash-create'] = stash_create(False)
 cases['sparse.stash-create-index'] = stash_create(True)
