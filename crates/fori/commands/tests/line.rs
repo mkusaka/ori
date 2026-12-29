@@ -30,6 +30,7 @@ fn main() -> Test {
         Fixture::new(hash)?.add_shallow()?;
         Fixture::new(hash)?.retry_failed_module_checkout()?;
         Fixture::new(hash)?.missing_module_reference()?;
+        Fixture::new(hash)?.locked_nested_sibling(hash)?;
         Fixture::new(hash)?.module_template()?;
         Fixture::new(hash)?.remove_busy_checkout()?;
         Fixture::new(hash)?.manual_resolution()?;
@@ -805,6 +806,50 @@ echo post >>.git/seen"#,
         assert_eq!(fs::read(copy.join(".git/config"))?, config);
         assert!(!copy.join(".git/modules").exists());
         assert!(fs::read_dir(copy.join("child"))?.next().is_none());
+        Ok(())
+    }
+
+    fn locked_nested_sibling(&self, hash: &str) -> Test {
+        self.setup(&["clone", "-q", ".", "leaf"])?;
+        self.setup(&["submodule", "add", "./leaf", "leaf"])?;
+        self.setup(&["commit", "-qm", "leaf"])?;
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "outer"])?;
+        for path in ["left", "right"] {
+            self.setup(&["-C", "outer", "-c", "protocol.file.allow=always", "submodule", "add", "../", path])?;
+        }
+        let args = ["-C", "outer", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"];
+        let modules = self.dir.join("outer/.git/modules");
+        let left = fs::read(modules.join("left/config"))?;
+        let right = fs::read(modules.join("right/config"))?;
+        self.write("outer/.git/modules/right/config.lock", b"peer")?;
+        let failed = self.command(true)?.args(args).output()?;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("nested submodule config is locked"));
+        assert_eq!(fs::read(modules.join("left/config"))?, left);
+        assert_eq!(fs::read(modules.join("right/config"))?, right);
+        assert_eq!(fs::read(modules.join("right/config.lock"))?, b"peer");
+        for path in ["left", "right"] {
+            assert!(!modules.join(path).join("modules").try_exists()?);
+            assert!(fs::read_dir(self.dir.join("outer").join(path).join("leaf"))?.next().is_none());
+        }
+        fs::remove_file(modules.join("right/config.lock"))?;
+
+        // The first checkout can invalidate the selection before the second starts.
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(self.dir.join("templates/hooks"))?;
+        self.write("templates/hooks/post-checkout", b"#!/bin/sh\necho '  branch = peer' >>../../.gitmodules\n")?;
+        fs::set_permissions(self.dir.join("templates/hooks/post-checkout"), fs::Permissions::from_mode(0o755))?;
+        let failed = self.command(true)?.env("GIT_TEMPLATE_DIR", self.dir.join("templates")).args(args).output()?;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("nested submodule inputs changed"));
+        assert!(fs::read(self.dir.join("outer/.gitmodules"))?.ends_with(b"branch = peer\n"));
+        assert_eq!(fs::read(self.dir.join("outer/left/leaf/a"))?, b"one\n");
+        assert_eq!(fs::read(modules.join("right/config"))?, right);
+        assert!(!modules.join("right/modules").try_exists()?);
+        self.driver(&args)?;
+        for path in ["left", "right"] {
+            assert_eq!(fs::read(self.dir.join("outer").join(path).join("leaf/a"))?, b"one\n");
+        }
         Ok(())
     }
 
