@@ -105,6 +105,21 @@ plus `server_ns` must equal `wall_ns`. These spans include wrapper work and
 scheduling, not just negotiation or verification. Old jobs lack the split;
 zero or multiple calls have no single interval to subtract.
 
+For `fetch origin` with service accounting, restore the candidate snapshot
+once more after the native pairs. Record Trace2 `fetch/closure_objects` from
+this untimed client only. Require the same output, successful exit and expected
+remote tip. The service table lists each completed walk separately. A count
+includes distinct (object, expected kind) visits within that walk, not bytes,
+unique objects across walks or a duration. `no event` means a successful client
+without a reported walk; `0` means an observed empty walk. A dash means the
+probe is unavailable. Never infer closure time from these counts, or compare
+ordinary fetch to a depth request with different connectivity boundaries.
+The transfer profile records the same list in its untimed receive probe.
+Its separate strace pass reports `receiver_pread`: successful `pread64`
+calls and returned bytes by `.pack` and `.idx` under the receiver's object
+directory. This excludes source reads, alternate stores and mappings; a
+zero is not evidence of no object access.
+
 The paced panel repeats the SSH loopback operations with 20 ms setup delay per
 connection and a 16 MiB/s cap in the pack direction. This includes relay startup,
 not a model of per-packet latency. Service time includes backpressure and can

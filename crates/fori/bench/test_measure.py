@@ -337,6 +337,76 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'samples.json'):
                 join.load_jobs([path])
 
+    def test_fetch_receiver_reads(self):
+        import transfer_profile
+
+        lines = [
+            '  7  0.000000 pread64(3</client/.git/objects/pack/a.pack>,  <unfinished ...>',
+            '8 0.000001 pread64(4</source/.git/objects/pack/a.pack>, "abc", 3, 0) = 3 <0.000002>',
+            '7 0.000002 <... pread64 resumed>"bc", 3, 1) = 2 <0.000003>',
+            '7 0.000003 pread64(5</client/.git/objects/pack/a.idx>, "c", 1, 3) = 1 <0.000001>',
+            '7 0.000004 pread64(3</client/.git/objects/pack/a.pack>, "", 4, 2) = -1 EIO',
+            '7 0.000005 read(3</client/.git/objects/pack/a.pack>, "x", 1) = 1',
+        ]
+        self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
+            '.pack': dict(calls=1, bytes=2), '.idx': dict(calls=1, bytes=1),
+        })
+
+    def test_fetch_closure_trace(self):
+        client = dict(sid='client', event='cmd_name', name='fetch')
+        count = dict(sid='client', event='data', category='fetch', key='closure_objects', value='21')
+        exit_ok = dict(sid='client', event='exit', code=0)
+
+        def visits(*events):
+            return bench.fetch_visits(map(json.dumps, events))
+
+        # Upload-pack children can flush first. Keep separate successful walks, including zero.
+        self.assertEqual(visits(dict(client, sid='client/sub'), dict(count, sid='client/sub'), client,
+                                dict(count, category='other'), count, dict(count, value=0), exit_ok), [21, 0])
+        self.assertEqual(visits(client, exit_ok), [])
+        for bad in ([client, count], [client, dict(exit_ok, sid='client/sub')],
+                    [client, dict(exit_ok, code=1)], [client, client, exit_ok],
+                    [client, dict(count, value='-1'), exit_ok]):
+            with self.assertRaises(ValueError):
+                visits(*bad)
+
+    def test_fetch_probe_is_untimed(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(exe=Path(tmp) / 'launcher', pairs=1)
+            commands = [[side, 'fetch', 'origin'] for side in ('git', 'candidate')]
+            row = dict(name='go/fetch-ssh-little/plain', group='Network', cold=False, starts=1, state='ok')
+            observed = []
+
+            def launch(cmd, **kwargs):
+                trace = (kwargs.get('env') or {}).get('GIT_TRACE2_EVENT')
+                observed.append((cmd[0], bool(trace)))
+                if trace:
+                    events = [dict(event='cmd_name', name='fetch'),
+                              dict(event='data', category='fetch', key='closure_objects', value='5'),
+                              dict(event='exit', code=0)]
+                    Path(trace).write_text(''.join(json.dumps(dict(e, sid='root')) + '\n' for e in events))
+                return sp.CompletedProcess(cmd, 0, b'', b'')
+
+            def measure(*cmd, **kwargs):
+                self.assertNotIn('GIT_TRACE2_EVENT', os.environ)
+                return dict(wall_ns=100, server_calls=1, server_ns=20)
+
+            with patch.dict(os.environ, FORI_SERVER_LOG=str(Path(tmp) / 'log')):
+                os.environ.pop('GIT_TRACE2_EVENT', None)
+                with (
+                    patch.object(bench.sp, 'run', side_effect=launch),
+                    patch.object(bench.cases, 'check_edit', return_value=b'tip') as check,
+                    patch.object(bench, 'measure', side_effect=measure) as timed,
+                ):
+                    bench.run(row, commands, Path(os.devnull), [lambda: None] * 2, args)
+            self.assertEqual(observed, [('git', False), ('candidate', False), ('candidate', True)])
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(timed.call_count, 2)
+            self.assertEqual(row['closure_objects'], [5])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_service_gaps(self):
         import join
 
@@ -347,10 +417,12 @@ class Measurement(unittest.TestCase):
         pairs = [dict(a=arm(20, 4), b=arm(wall, service))
                  for wall, service in [(40, 5), (60, 44), (30, 6)]]
         name = 'go/fetch-ssh-little/plain'
-        row = dict(group='Network', state='ok', pairs=pairs)
+        row = dict(group='Network', state='ok', pairs=pairs, closure_objects=[0, 15])
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            join.service_report([{name: row}])
+            join.service_report([{name: row}, {name: dict(row, closure_objects=[])}])
         self.assertIn('|3|20.000|2.000|8.000|', out.getvalue())
+        self.assertIn('|0 + 15|', out.getvalue())
+        self.assertIn('|no event|', out.getvalue())
         for update in [dict(server_calls=2), dict(server_calls=0), dict(server_ns=41_000_000)]:
             broken = copy.deepcopy(row)
             broken['pairs'][0]['b'].update(update)

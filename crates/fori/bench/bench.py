@@ -409,6 +409,46 @@ def pack_members(result):
         return result
 
 
+def fetch_visits(events):
+    # The server and its helpers may append events before the client flushes.
+    root = None
+    visits = []
+    exited = False
+    for line in events:
+        event = json.loads(line)
+        sid = event['sid']
+        if '/' in sid:
+            continue
+        if event['event'] == 'cmd_name' and event['name'] == 'fetch':
+            if root is not None:
+                raise ValueError('multiple fetch clients in trace')
+            root = sid
+        if root is None or sid != root:
+            continue
+        if event['event'] == 'data' and event.get('category') == 'fetch' and event.get('key') == 'closure_objects':
+            value = event['value']
+            if not str(value).isdecimal():
+                raise ValueError('invalid closure_objects count')
+            visits.append(int(value))
+        if event['event'] == 'exit' and event['code'] == 0:
+            exited = True
+    if not exited:
+        raise ValueError('missing successful fetch client trace')
+    return visits
+
+
+def fetch_probe(cmd, stream, root, row, **extra):
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        trace = Path(tmp).resolve() / 'events'
+        env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_EVENT_NESTING='20', **extra)
+        env.pop('GIT_TRACE2_PARENT_SID', None)
+        result = sp.run(cmd, stdin=stream, capture_output=True, env=env)
+        if not result.returncode:
+            with trace.open('rb') as events:
+                row['closure_objects'] = fetch_visits(events)
+        return result
+
+
 def run(row, commands, data, restore, args, *, faults=False):
     outputs = []
     edits = []
@@ -505,6 +545,18 @@ def run(row, commands, data, restore, args, *, faults=False):
                 row.update(state='invalid', error=f'pair {i+1}, {"ab"[j]} {e}')
                 return
         pairs.append(pair)
+    # Repeat the same snapshot after all native pairs. Never trace a timing or its output control.
+    if commands[1][1:] == ['fetch', 'origin'] and os.getenv('FORI_SERVER_LOG'):
+        restore[1]()
+        try:
+            with data.open('rb') as stream:
+                probe = fetch_probe(commands[1], stream, args.exe.parent, row)
+            if probe.returncode or probe.stdout != b.stdout:
+                raise ValueError(f'output or exit differs (exit {probe.returncode})')
+            cases.check_edit(git, row['name'].split('/')[1], commands[1])
+        except (OSError, sp.CalledProcessError, ValueError, KeyError) as error:
+            row.update(state='invalid', error=f'fetch closure probe: {error}')
+            return
     row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
 
 

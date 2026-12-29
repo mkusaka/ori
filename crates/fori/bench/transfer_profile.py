@@ -55,6 +55,7 @@ if (
 
 import bench
 import cases
+import file_trace
 
 
 def capture(cmd, root, peer):
@@ -130,6 +131,18 @@ def events(cmd, root, data):
     return rows
 
 
+def fetch_reads(lines, receiver):
+    # A server pack can have the same basename. Count only the receiver's descriptors.
+    reads = (line.lstrip() for line in lines if ' pread64(' in line or '<... pread64 resumed>' in line)
+    totals = {ext: dict(calls=0, bytes=0) for ext in ('.pack', '.idx')}
+    for path, (calls, size, _) in file_trace.files(reads, receiver).items():
+        file = Path(path)
+        if file.parent == Path('.git/objects/pack') and file.suffix in totals:
+            totals[file.suffix]['calls'] += calls
+            totals[file.suffix]['bytes'] += size
+    return totals
+
+
 def syscalls(cmd, root):
     log = root / "strace"
     sp.run(
@@ -139,6 +152,7 @@ def syscalls(cmd, root):
             "-f",
             "-r",
             "-T",
+            *(['-y'] if cmd[1:] == ['fetch', 'origin'] else []),
             "-s",
             "160",
             "-o",
@@ -170,9 +184,11 @@ def syscalls(cmd, root):
                 links.append(line.rstrip())
     if not programs:
         raise ValueError("strace produced no recognized executions")
-    return dict(
-        calls=counts, execs=programs, traced_seconds=seconds, link_examples=links
-    )
+    result = dict(calls=counts, execs=programs, traced_seconds=seconds, link_examples=links)
+    if cmd[1:] == ['fetch', 'origin']:
+        with log.open(errors='replace') as lines:
+            result['receiver_pread'] = fetch_reads(lines, Path.cwd())
+    return result
 
 
 def profile(args, root):
@@ -250,8 +266,13 @@ def profile(args, root):
             if client == args.b and not push and not args.smoke:
                 restore()
                 with data.open('rb') as stream:
-                    probe = sp.run(cmd, stdin=stream, stdout=sp.DEVNULL, stderr=sp.PIPE,
-                                   env=dict(os.environ, FORI_TRACE_RECEIVE='1'), check=True)
+                    if label.startswith('fetch-'):
+                        probe = bench.fetch_probe(cmd, stream, root, row, FORI_TRACE_RECEIVE='1')
+                        probe.check_returncode()
+                        cases.check_edit(bench.git, label, cmd)
+                    else:
+                        probe = sp.run(cmd, stdin=stream, stdout=sp.DEVNULL, stderr=sp.PIPE,
+                                       env=dict(os.environ, FORI_TRACE_RECEIVE='1'), check=True)
                 row['queues'] = [dict((k, int(v)) for k, v in re.findall(r'(\w+)=(\d+)', line))
                                  for line in probe.stderr.decode(errors='replace').splitlines()
                                  if line.startswith('receive: objects=')]
