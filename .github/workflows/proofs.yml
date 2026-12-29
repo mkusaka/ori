@@ -24,6 +24,7 @@ on:
       - 'crates/fori/core/src/files/ownership.rs'
       - 'crates/fori/refs/src/table/write/publication.rs'
       - 'crates/fori/commands/src/effects/index/publication.rs'
+      - 'crates/fori/odb/src/receive/publish/order.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'

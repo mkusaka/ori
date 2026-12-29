@@ -74,6 +74,7 @@ RETIREMENT = "crates/fori/commands/src/repack/retirement.rs"
 OWNERSHIP = "crates/fori/commands/src/effects/registration/ownership.rs"
 LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
 TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
+PACK_ORDER = "crates/fori/odb/src/receive/publish/order.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -273,6 +274,32 @@ PROOFS = [
         ("finish", INDEX_PUBLICATION, "    notify()?;", "    if result.is_ok() { notify()?; }", "postcondition not satisfied"),
         ("finish", INDEX_PUBLICATION, "if optional { Ok(()) } else { result }", "Ok(())", "postcondition not satisfied"),
         ("finish", INDEX_PUBLICATION, "if optional { Ok(()) } else { result }", "result", "postcondition not satisfied"),
+    ]),
+    ("F08", "verus", "compat/verify/fori_pack.rs", set(), [
+        ("sidecars", PACK_ORDER, "let cruft = ages.is_some();", "let cruft = reverse.is_some();",
+         "postcondition not satisfied"),
+        ("sidecars", PACK_ORDER, "files.push((file, ages_path()));", "let _ = file;", "postcondition not satisfied"),
+        ("sidecars", PACK_ORDER, "files.push((file, reverse_path));", "let _ = file;", "postcondition not satisfied"),
+        ("sidecars", PACK_ORDER, "files.push((index, index_path()));", "let _ = index;", "postcondition not satisfied"),
+        ("sidecars", PACK_ORDER,
+         "if let Some(file) = reverse {\n        files.push((file, reverse_path));\n    }\n    files.push((index, index_path()));",
+         "files.push((index, index_path()));\n    if let Some(file) = reverse { files.push((file, reverse_path)); }",
+         "postcondition not satisfied"),
+        ("sidecars", PACK_ORDER, "let cruft = ages.is_some();", "let _ = files.pop(); let cruft = ages.is_some();",
+         "postcondition not satisfied"),
+        ("wait", PACK_ORDER, "!published && !visible()?", "!published && visible()?", "postcondition not satisfied"),
+        ("wait", PACK_ORDER, "!published && !visible()?", "!visible()? && !published",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("wait", PACK_ORDER, "!published && !visible()?", "!published && matches!(visible(), Ok(false))",
+         "postcondition not satisfied"),
+        ("keep", PACK_ORDER, "explicit || published", "false || published",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("keep", PACK_ORDER, "explicit || published", "explicit || !published",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("keep", PACK_ORDER, "!output()? && !canonical()?", "!canonical()? && !output()?",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("keep", PACK_ORDER, "!output()? && !canonical()?", "!output()?", "postcondition not satisfied"),
+        ("keep", PACK_ORDER, "!output()? && !canonical()?", "!output()? && canonical()?", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

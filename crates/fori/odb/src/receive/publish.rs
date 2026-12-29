@@ -1,3 +1,4 @@
+mod order;
 use super::{Batch, ReceiveOptions, ReceivedPack, invalid, io_error};
 use crate::{index::PackStamp, write::shared};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
@@ -283,14 +284,8 @@ pub(crate) fn install_index_files<H: HashKind>(
         files.push((temp, pack.clone()));
     }
     let (index, reverse, mtimes) = build(&idx, &rev)?;
-    let cruft = mtimes.is_some();
-    if let Some(mtimes) = mtimes {
-        files.push((mtimes, pack.with_extension("mtimes")));
-    }
-    if let Some(reverse) = reverse {
-        files.push((reverse, rev));
-    }
-    files.push((index, idx.clone()));
+    let cruft =
+        order::sidecars(&mut files, mtimes, || pack.with_extension("mtimes"), reverse, rev, index, || idx.clone());
     // Separate private index construction from the sync and publication boundary.
     let _publication = fori_core::trace::region("fori-odb", "index-publish");
     for (i, (file, _)) in files.iter_mut().enumerate() {
@@ -375,7 +370,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             return Err(Error::invalid("pack already exists"));
         }
     }
-    if !published && !idx.try_exists().map_err(io_error)? {
+    if order::wait(published, || idx.try_exists().map_err(io_error))? {
         // A concurrent first publisher must finish its keep decision
         // before this receiver can expose the pack through its index.
         let fd = fs::File::open(&pack).map_err(io_error)?;
@@ -387,10 +382,12 @@ pub(crate) fn install_index_files<H: HashKind>(
     // A user's explicit index-pack --keep is a persistent request, not
     // a temporary guard for a transport or maintenance operation.
     if let Some((keep, path, message)) = pending_keep
-        && (opts.explicit_keep
-            || published
-                && !idx.try_exists().map_err(io_error)?
-                && !pack.with_extension("idx").try_exists().map_err(io_error)?)
+        && order::keep(
+            opts.explicit_keep,
+            published,
+            || idx.try_exists().map_err(io_error),
+            || pack.with_extension("idx").try_exists().map_err(io_error),
+        )?
     {
         let file = keep.file().try_clone().map_err(io_error)?;
         if try_link(&keep, &path)? {
