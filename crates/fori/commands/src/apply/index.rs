@@ -145,7 +145,7 @@ impl Source {
         // An add/add merge still requires a clean indexed side.
         let addition = if three
             && patch.old.is_none()
-            && patch.binary.is_none()
+            && (patch.binary.is_none() || opts.mail_subject.is_some())
             && !vacated
             && let Some(new) = &patch.new
         {
@@ -543,8 +543,13 @@ pub(super) fn publish<H: HashKind>(
             // The mail index contains just the incoming paths. AUTO_MERGE
             // instead overlays the conflict markers on the complete checkout.
             if let Some((data, mode)) = &change.result {
-                let incoming = change.sides.as_ref().map_or(data.as_slice(), |s| s.incoming.as_slice());
-                incoming_edits.push(mail_entry(&change.name, hash_object::<H>(ObjectKind::Blob, incoming)?, *mode));
+                let (incoming, incoming_mode) =
+                    change.sides.as_ref().map_or((data.as_slice(), *mode), |s| (s.incoming.as_slice(), s.modes.theirs));
+                incoming_edits.push(mail_entry(
+                    &change.name,
+                    hash_object::<H>(ObjectKind::Blob, incoming)?,
+                    incoming_mode,
+                ));
                 let id = hash_object::<H>(ObjectKind::Blob, data)?;
                 merged_edits.push(mail_entry(&change.name, id, *mode));
                 blobs.push((id, data.as_slice()));
@@ -562,18 +567,20 @@ pub(super) fn publish<H: HashKind>(
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
                 blobs.push((incoming, sides.incoming.as_slice()));
                 // Git stores the synthetic empty preimage but has no stage one for add/add.
-                if sides.addition && opts.mail_subject.is_none() {
+                if sides.modes.base == 0 && opts.mail_subject.is_none() {
                     blobs.push((hash_object::<H>(ObjectKind::Blob, b"")?, b""));
                 }
                 if let Some((base, ours)) = &sides.conflict {
-                    let base = (!sides.addition).then(|| hash_object::<H>(ObjectKind::Blob, base)).transpose()?;
+                    let base = (sides.modes.base != 0).then(|| hash_object::<H>(ObjectKind::Blob, base)).transpose()?;
                     let ours = ours.as_ref().map(|bytes| hash_object::<H>(ObjectKind::Blob, bytes)).transpose()?;
-                    for (stage, id) in [(1, base), (2, ours), (3, Some(incoming))] {
+                    for (stage, id, mode) in [
+                        (1, base, sides.modes.base),
+                        (2, ours, sides.modes.ours),
+                        (3, Some(incoming), sides.modes.theirs),
+                    ] {
                         let Some(id) = id else { continue };
-                        updates.push(
-                            &change.name,
-                            Action::Stage(stage, id, *mode, Default::default(), Default::default()),
-                        );
+                        updates
+                            .push(&change.name, Action::Stage(stage, id, mode, Default::default(), Default::default()));
                     }
                     continue;
                 }

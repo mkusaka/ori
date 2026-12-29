@@ -151,10 +151,8 @@ pub(crate) enum MailResult {
 // already-applied edit and an unchanged preimage. Keep it during replay.
 pub(super) enum Review {
     Modified,
-    Merged,
-    ContentConflict,
-    AddConflict,
-    AddMerged,
+    Merged { addition: bool, binary: bool, conflicted: bool },
+    ModeConflict,
     Deleted,
 }
 
@@ -165,7 +163,8 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn report(&self, ctx: &mut Context<'_>, subject: &[u8], status: ExitStatus, quiet: bool) -> Result<()> {
         use Review::*;
-        let conflict = self.paths.values().any(|item| matches!(item, ContentConflict | AddConflict | Deleted));
+        let conflict =
+            self.paths.values().any(|item| matches!(item, Merged { conflicted: true, .. } | ModeConflict | Deleted));
         if conflict {
             eprintln!("error: Failed to merge in the changes.");
         }
@@ -175,7 +174,7 @@ impl Progress {
         ctx.line(b"Using index info to reconstruct a base tree...")?;
         let quote = ctx.repo.config.boolean("core.quotepath", true)?;
         for (path, item) in &self.paths {
-            if !matches!(item, AddConflict | AddMerged) {
+            if !matches!(item, ModeConflict | Merged { addition: true, .. }) {
                 let mut line = if matches!(item, Deleted) { b"A\t" } else { b"M\t" }.to_vec();
                 fori_diff::quote_path(&mut line, path, quote);
                 ctx.line(&line)?;
@@ -201,10 +200,17 @@ impl Progress {
                     ]
                     .concat(),
                 )?,
-                Merged | AddMerged | ContentConflict | AddConflict => {
+                ModeConflict => ctx.line(&[b"CONFLICT (add/add): Merge conflict in ".as_slice(), path].concat())?,
+                Merged { addition, binary, conflicted } => {
+                    if *binary && *conflicted {
+                        ctx.line(
+                            &[b"warning: Cannot merge binary files: ".as_slice(), path, b" (HEAD vs. ", subject, b")"]
+                                .concat(),
+                        )?;
+                    }
                     ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
-                    if !matches!(item, Merged | AddMerged) {
-                        let kind: &[u8] = if matches!(item, AddConflict) { b"add/add" } else { b"content" };
+                    if *conflicted {
+                        let kind: &[u8] = if *addition { b"add/add" } else { b"content" };
                         ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
                     }
                 }

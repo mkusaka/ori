@@ -768,9 +768,10 @@ impl<H: HashKind> Session<'_, H> {
         for (i, (letter, patch)) in steps.into_iter().enumerate() {
             let quiet = if i == 0 && opts.action != Action::Skip { opts.quiet } else { self.state.quiet };
             let mut message = std::borrow::Cow::Borrowed(letter.message.as_slice());
-            let keep_empty = matches!(patch, Step::KeepEmpty)
-                || matches!(patch, Step::Resume) && opts.action == Action::AllowEmpty && letter.info.patch.is_empty();
             let resume = matches!(patch, Step::Resume);
+            // A successful direct apply (e.g. an already-set executable bit)
+            // still records the letter. Only a manual resolution needs a change.
+            let keep_empty = !resume || opts.action == Action::AllowEmpty && letter.info.patch.is_empty();
             if !resume && !matches!(patch, Step::FolderMetadata) {
                 self.state.prepare(ctx, letter)?;
                 if !self.prompt(ctx, &mut message, &mut interactive)? {
