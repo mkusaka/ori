@@ -28,6 +28,8 @@ struct Capabilities {
     ref_in_want: bool,
     diagnostics: push::Diagnostics,
     bundle_uri: bool,
+    packfile_uris: bool,
+    uri_origin: Option<Vec<u8>>,
     depth: bool,
     relative: bool,
     since: bool,
@@ -92,6 +94,9 @@ impl Capabilities {
             b"bundle-uri" => self.bundle_uri = true,
             b"fetch" => {
                 self.fetch = true;
+                let mut features = value.split(|&b| b == b' ');
+                self.packfile_uris =
+                    features.clone().any(|f| f == b"sideband-all") && features.any(|f| f == b"packfile-uris");
                 self.ref_in_want = value.split(|&b| b == b' ').any(|feature| feature == b"ref-in-want");
                 self.wait_for_done = value.split(|&b| b == b' ').any(|feature| feature == b"wait-for-done");
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
@@ -214,6 +219,12 @@ impl Negotiated {
         Ok(Self { upload, caps, greeting })
     }
 
+    pub fn enable_packfile_uris(&mut self, origin: &[u8]) {
+        if self.is_v2() && self.caps.packfile_uris && matches!(self.upload, Channel::Stateless(..)) {
+            self.caps.uri_origin = Some(origin.to_owned());
+        }
+    }
+
     pub fn set_diagnostics(&mut self, style: push::Diagnostics) {
         self.caps.diagnostics = style;
     }
@@ -309,12 +320,13 @@ impl Negotiated {
         Ok(session)
     }
 
-    fn into_session<H: HashKind>(self, shallow: Vec<Id<H>>) -> Session<H> {
+    fn into_session<H: HashKind>(mut self, shallow: Vec<Id<H>>) -> Session<H> {
+        let uri_origin = self.caps.uri_origin.take();
         Session {
             upload: self.upload,
             caps: self.caps,
             legacy: !matches!(self.greeting, Greeting::V2(_)),
-            pack: protocol::PackOptions::default(),
+            pack: protocol::PackOptions { uri_origin, ..Default::default() },
             advertised: Default::default(),
             shallow,
         }
@@ -340,8 +352,8 @@ pub struct Session<H: HashKind> {
 impl<H: HashKind> Session<H> {
     /// A bundle list is metadata, never a pack stream. Return individual
     /// key=value lines, without interpreting URLs or opening resources.
-    pub fn http_bundles(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        if self.legacy || !self.caps.bundle_uri || !matches!(self.upload, Channel::Stateless(..)) {
+    pub fn advertised_bundles(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        if self.legacy || !self.caps.bundle_uri {
             return Ok(Vec::new());
         }
         let mut request = protocol::begin::<H>(b"command=bundle-uri\n")?;

@@ -242,6 +242,8 @@ impl std::fmt::Display for BlobFilter {
 
 #[derive(Default)]
 pub(crate) struct PackOptions {
+    pub uri_origin: Option<Vec<u8>>,
+    pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     pub wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     pub thin: bool,
     pub include_tag: bool,
@@ -260,6 +262,12 @@ pub(crate) fn fetch_with<H: HashKind>(
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
+    if let Some(origin) = &options.uri_origin {
+        Packet::Data(b"sideband-all\n").encode(&mut out)?;
+        let request =
+            if origin.starts_with(b"https://") { b"packfile-uris https\n".as_slice() } else { b"packfile-uris http\n" };
+        Packet::Data(request).encode(&mut out)?;
+    }
     if options.thin {
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
     }

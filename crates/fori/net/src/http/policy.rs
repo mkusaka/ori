@@ -4,12 +4,13 @@ use std::{env, os::unix::ffi::OsStrExt};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tls {
     pub verify: bool,
+    pub http2: bool,
     pub(crate) minimum: u8,
     pub(crate) paths: [Vec<u8>; 4],
 }
 impl Default for Tls {
     fn default() -> Self {
-        Self { verify: true, minimum: 12, paths: Default::default() }
+        Self { verify: true, http2: false, minimum: 12, paths: Default::default() }
     }
 }
 

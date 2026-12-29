@@ -106,20 +106,41 @@ fn read_part(input: &mut impl Read, mut remaining: &mut [u8], header: bool) -> i
 pub struct Reader<R> {
     input: R,
     storage: Vec<u8>,
+    pub(crate) banded: bool,
 }
 impl<R: Read> Reader<R> {
     pub fn new(input: R) -> Self {
-        Self { input, storage: vec![0; MAX_DATA] }
+        Self { input, storage: vec![0; MAX_DATA], banded: false }
     }
     pub fn into_inner(self) -> R {
         self.input
     }
     pub fn read(&mut self) -> io::Result<Packet<'_>> {
-        let mut prefix = [0; 4];
-        read_part(&mut self.input, &mut prefix, true)?;
-        let n = header(&prefix)?;
-        let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
-        read_part(&mut self.input, body, false)?;
+        let n = loop {
+            let mut prefix = [0; 4];
+            read_part(&mut self.input, &mut prefix, true)?;
+            let n = header(&prefix)?;
+            let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
+            read_part(&mut self.input, body, false)?;
+            if self.banded && n >= 4 {
+                match sideband(body)? {
+                    Band::Progress(_) => continue,
+                    Band::Fatal(_) => return Err(invalid("remote fetch failed")),
+                    Band::Pack(_) => (),
+                }
+            }
+            break n;
+        };
+        let body = &self.storage[..n.saturating_sub(4)];
+        if self.banded && n >= 4 {
+            // URI data is traced only after origin validation and path redaction.
+            if !body.windows(3).any(|w| w == b"://")
+                && let Some(send) = fori_core::trace::packet_sink()
+            {
+                send(false, body);
+            }
+            return Ok(Packet::Data(&body[1..]));
+        }
         let received = packet(n, body);
         if let Some(send) = fori_core::trace::packet_sink() {
             send(false, received.trace_bytes());

@@ -81,13 +81,17 @@ async fn run() -> io::Result<()> {
     let mut header = [0; 6];
     input.read_exact(&mut header)?;
     let socks = &header[..4] == b"TLS2";
-    if !socks && &header[..4] != b"TLS1" || header[4] > 1 {
+    if !socks && &header[..4] != b"TLS1" || header[4] > 3 {
         return Err(invalid());
     }
     let paths = [field(&mut input)?, field(&mut input)?, field(&mut input)?, field(&mut input)?];
-    let config = config::client(header[4] == 1, header[5], paths.each_ref().map(|p| Path::new(OsStr::from_bytes(p))))
-        .map_err(|_| io::Error::other("invalid TLS trust or client identity"))?;
+    let mut config =
+        config::client(header[4] & 1 != 0, header[5], paths.each_ref().map(|p| Path::new(OsStr::from_bytes(p))))
+            .map_err(|_| io::Error::other("invalid TLS trust or client identity"))?;
     let mut text = || String::from_utf8(field(&mut input)?).map_err(|_| invalid());
+    if header[4] & 2 != 0 {
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
     let host = text()?;
     let name = ServerName::try_from(host.clone()).map_err(|_| invalid())?;
     let port = text()?.parse::<u16>().map_err(|_| invalid())?;
@@ -129,9 +133,14 @@ async fn serve(
         .connect(name, socket)
         .await
         .map_err(|_| io::Error::other("TLS handshake failed"))?;
+    let protocol = match stream.get_ref().1.alpn_protocol() {
+        Some(b"h2") => 2,
+        None | Some(b"http/1.1") => 0,
+        _ => return Err(invalid()),
+    };
     let (read, write) = smol::io::split(stream);
     let mut output = Async::new(File::from(rustix::io::dup(io::stdout())?))?;
-    output.write_all(&[0]).await?;
+    output.write_all(&[protocol]).await?;
     smol::future::or(relay(Async::new(input)?, write), relay(read, output)).await
 }
 

@@ -48,6 +48,7 @@ struct Options<'a> {
     copy: bool,
     shared: bool,
     bundle_uri: Option<&'a [u8]>,
+    proxy: Option<&'a [u8]>,
     references: Vec<(&'a Path, bool)>,
     alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
@@ -112,7 +113,7 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((format, request, peer)) = prepare(&ctx.cwd, &ctx.config, &ctx.overrides, args)? else {
+    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &mut ctx.overrides, args)? else {
         return Ok(ExitStatus::Usage);
     };
     match format {
@@ -123,8 +124,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
 
 fn prepare<'a>(
     cwd: &'a Path,
-    config: &'a Config,
-    overrides: &'a [OsString],
+    config: &'a mut Config,
+    overrides: &'a mut Vec<OsString>,
     args: &'a [OsString],
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
     if config.boolean("init.defaultsubmodulepathconfig", false)? {
@@ -156,6 +157,19 @@ fn prepare<'a>(
                 && let Some(n) = key.strip_prefix(b"-j") =>
             {
                 opts.jobs = Some(modules::jobs(n)?)
+            }
+            b"-c" | b"--config" => {
+                let setting = required()?;
+                let Some((name, proxy)) = setting.split_at_checked(b"http.proxy=".len()) else {
+                    return Err(Error::unsupported("clone configuration"));
+                };
+                if !name.eq_ignore_ascii_case(b"http.proxy=") || proxy.contains(&b'@') || opts.proxy.is_some() {
+                    return Err(Error::unsupported("clone configuration"));
+                }
+                transfer::http::validate_proxy(proxy)?;
+                opts.proxy = Some(proxy);
+                overrides.push(OsStr::from_bytes(setting).to_owned());
+                *config = Config::standalone(cwd, overrides)?;
             }
             b"--bundle-uri" => opts.bundle_uri = Some(required()?),
             b"--reference" | b"--reference-if-able" => {
@@ -315,9 +329,6 @@ fn prepare<'a>(
     if daemon {
         // Check transport policy before announcing the clone.
         transfer::check_url(config, &url)?;
-    }
-    if matches!(endpoint, Endpoint::Http | Endpoint::Https) && config.raw("fetch.uriprotocols").is_some() {
-        return Err(Error::unsupported("HTTP packfile URI downloads"));
     }
     if let Endpoint::Local(dir) = endpoint {
         let dir = cwd.join(dir);
@@ -597,12 +608,15 @@ fn download<'a, H: HashKind>(
         && opts.depth.is_none()
         && opts.filter.is_none()
         && !opts.mirror
-        && (remote.url.starts_with(b"http://") || remote.url.starts_with(b"https://"))
+        && (remote.url.starts_with(b"http://")
+            || remote.url.starts_with(b"https://")
+            || remote.url.starts_with(b"file://"))
         && config.boolean("transfer.bundleuri", false)?
         && let Some(transfer::source::Download::Wire(wire)) = session.as_mut()
     {
-        let lines = wire.http_bundles().map_err(transfer::transport_error)?;
-        if !lines.is_empty() {
+        let lines = wire.advertised_bundles().map_err(transfer::transport_error)?;
+        // A local server is not the user: it cannot authorize reads of arbitrary files.
+        if !lines.is_empty() && (!remote.url.starts_with(b"file://") || transfer::allowed(config, "file", false)?) {
             seed = Some(Box::new(bundles::advertised(config, cwd, &remote.url, &dest, &lines)?));
         }
     }
@@ -645,6 +659,9 @@ fn download<'a, H: HashKind>(
         return Err(Error::invalid("unexpected clone repository"));
     }
     crate::trace::local(&ctx.repo.config);
+    if let Some(proxy) = opts.proxy {
+        config::set_local(&ctx, b"http.proxy", Some(proxy))?;
+    }
     if sticky {
         config::set_local(&ctx, b"submodule.recurse", Some(b"true"))?;
     }

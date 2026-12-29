@@ -50,8 +50,9 @@ pub(super) async fn open(
     proxy: Option<&Uri>,
     login: Option<&HeaderValue>,
     socks: Option<&std::path::Path>,
-) -> io::Result<Tunnel> {
-    let (flags, paths) = policy.transport(same(url, origin));
+) -> io::Result<(Tunnel, hyper::Version)> {
+    let (mut flags, paths) = policy.transport(same(url, origin));
+    flags[0] |= u8::from(policy.http2) << 1;
     let host = url.host().ok_or_else(|| invalid("missing HTTPS host"))?.trim_matches(['[', ']']);
     let port = url.port_u16().unwrap_or(443).to_string();
     let address = resolved.and_then(Uri::host).unwrap_or_default().trim_matches(['[', ']']);
@@ -82,9 +83,11 @@ pub(super) async fn open(
     input.write_all(&hello).await?;
     let mut response = [0];
     output.read_exact(&mut response).await?;
-    if response != [0] {
-        return Err(invalid("invalid TLS handshake reply"));
-    }
+    let version = match response {
+        [0] => hyper::Version::HTTP_11,
+        [2] if policy.http2 => hyper::Version::HTTP_2,
+        _ => return Err(invalid("invalid TLS handshake reply")),
+    };
     if socks.is_some() {
         fori_core::trace::curl_info("SOCKS4 request granted");
     }
@@ -92,5 +95,5 @@ pub(super) async fn open(
         Box::pin(
             async move { if child.status().await?.success() { Ok(()) } else { Err(invalid("TLS transport failed")) } },
         );
-    Ok(Tunnel { input, output, status, eof: false })
+    Ok((Tunnel { input, output, status, eof: false }, version))
 }

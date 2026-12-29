@@ -146,6 +146,9 @@ enum Sender {
 
 fn status_line<T>(response: &Response<T>) -> String {
     let status = response.status();
+    if response.version() == Version::HTTP_2 {
+        return format!("HTTP/2 {status}");
+    }
     if let Some(phrase) = response.extensions().get::<hyper::ext::ReasonPhrase>() {
         return format!("{:?} {} {}", response.version(), status.as_u16(), String::from_utf8_lossy(phrase.as_bytes()));
     }
@@ -222,6 +225,66 @@ fn append_challenge(out: &mut Vec<u8>, line: &[u8]) {
         escaped = quoted && !escaped && byte == b'\\';
         out.push(byte);
     }
+}
+
+fn plain_text(media: &str, bytes: &[u8]) -> Option<String> {
+    let mut parts = media.split(';');
+    if !parts.next()?.trim().eq_ignore_ascii_case("text/plain") {
+        return None;
+    }
+    let charset = parts
+        .filter_map(|part| part.split_once('='))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("charset"))
+        .map_or("iso-8859-1", |(_, value)| value.trim().trim_matches('"'));
+    let text = match charset.to_ascii_lowercase().as_str() {
+        "iso-8859-1" => bytes.iter().copied().map(char::from).collect(),
+        "utf-8" | "us-ascii" => std::str::from_utf8(bytes).ok()?.to_owned(),
+        "utf-16" | "utf-16le" | "utf-16be" if bytes.len().is_multiple_of(2) => {
+            let little = bytes.starts_with(&[255, 254]) || charset.eq_ignore_ascii_case("utf-16le");
+            let units = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) });
+            char::decode_utf16(units).collect::<Result<String, _>>().ok()?
+        }
+        _ => return None,
+    };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty()
+        || text.contains('@')
+        || text.replace("\r\n", "\n").chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return None;
+    }
+    Some(text.lines().take(32).map(|s| format!("remote: {s}")).collect::<Vec<_>>().join("\n"))
+}
+
+async fn show_error(response: Response<Incoming>, deadline: Instant) {
+    use smol::io::AsyncReadExt;
+    let Some(media) = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned) else {
+        return;
+    };
+    let Ok(body) = Body::new(response, deadline) else { return };
+    let mut bytes = Vec::new();
+    if let Ok(n) = or(async { body.take(65537).read_to_end(&mut bytes).await }, async {
+        Timer::after(Duration::from_secs(1)).await;
+        Err(io::ErrorKind::TimedOut.into())
+    })
+    .await
+        && n <= 65536
+        && let Some(message) = plain_text(&media, &bytes)
+    {
+        eprintln!("{message}");
+    }
+}
+
+#[test]
+fn plain_http_errors() {
+    assert_eq!(plain_text("text/plain; x=y ;charset=utf-16; z=w", &[255, 254, 65, 0]), Some("remote: A".to_owned()));
+    assert_eq!(plain_text("text/plain", &[233]), Some("remote: é".to_owned()));
+    assert_eq!(plain_text("text/html", b"hidden"), None);
+    assert_eq!(plain_text("text/plain", b"\x1b[2J"), None);
 }
 
 // A broken CGI may both mislabel and truncate an RPC. Report framing
@@ -487,21 +550,25 @@ where
         if self.strict && url.scheme_str() == Some("https") {
             let policy = self.tls.as_ref().ok_or_else(|| unsupported("HTTPS requires TLS policy"))?;
             let origin = self.origin.as_ref().ok_or_else(|| invalid("missing HTTP origin"))?;
-            return http_one(
-                tunnel::open(
-                    url,
-                    origin,
-                    policy,
-                    resolved,
-                    self.proxy.as_ref(),
-                    self.proxy_login.as_ref(),
-                    self.socks.as_deref(),
-                )
-                .await?,
+            let (socket, version) = tunnel::open(
+                url,
+                origin,
+                policy,
+                resolved,
+                self.proxy.as_ref(),
+                self.proxy_login.as_ref(),
+                self.socks.as_deref(),
             )
-            .await;
+            .await?;
+            return Self::handshake(socket, version).await;
         }
         let (socket, version) = (self.connect)(self.proxy.as_ref().or(resolved).unwrap_or(url).clone()).await?;
+        Self::handshake(socket, version).await
+    }
+    async fn handshake(
+        socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        version: Version,
+    ) -> io::Result<Sender> {
         match version {
             Version::HTTP_2 => {
                 let (send, conn) = http2::handshake(Spawn, Io::new(socket)).await.map_err(io::Error::other)?;
@@ -638,7 +705,17 @@ where
                 drop(active);
                 let req = builder.uri(url).version(Version::HTTP_2).body(body).map_err(io::Error::other)?;
                 tx.ready().await.map_err(io::Error::other)?;
-                tx.send_request(req).await.map_err(io::Error::other)
+                if self.strict {
+                    trace_header(true, format!("{} {} HTTP/2", req.method(), url.path()), req.headers());
+                    for part in bytes.chunks(16384) {
+                        fori_core::trace::curl(true, false, part);
+                    }
+                }
+                let response = tx.send_request(req).await.map_err(io::Error::other)?;
+                if self.strict {
+                    trace_header(false, status_line(&response), response.headers());
+                }
+                Ok(response)
             }
         }
     }
@@ -830,8 +907,23 @@ where
                         || self.follow == Follow::Never
                         || (self.follow == Follow::Initial && matches!(op, Operation::Rpc(_)))
                     {
+                        if matches!(op, Operation::Discovery)
+                            && status >= 400
+                            && !matches!(status, 401 | 403 | 407)
+                            && !approving
+                            && self.headers.is_empty()
+                            && self.cookies.is_none()
+                            && self.proxy_login.is_none()
+                        {
+                            show_error(response, deadline).await;
+                        }
                         return Err(io::Error::other(if matches!(op, Operation::Rpc(_)) {
                             format!("RPC failed; HTTP {status}")
+                        } else if hops != 0
+                            && matches!(op, Operation::Discovery)
+                            && let Some(base) = &self.origin
+                        {
+                            format!("unable to access '{base}': The requested URL returned error: {status}")
                         } else if retryable && status == 429 {
                             "rate limited (HTTP 429)".to_owned()
                         } else {

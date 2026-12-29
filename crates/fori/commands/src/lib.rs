@@ -402,6 +402,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"mailinfo", mail::mailinfo, RepositoryIfThere(mail::info_standalone)),
     (b"mailsplit", mail::mailsplit, RepositoryIfThere(mail::split_standalone)),
     (b"checkout-index", checkout_index::run),
+    (b"http-fetch", transfer::receive::http_fetch),
     (b"index-pack", index_pack::run, RepositoryIfThere(unsupported_standalone)),
     (b"unpack-file", unpack_file::run),
     (b"unpack-objects", unpack_objects::run),

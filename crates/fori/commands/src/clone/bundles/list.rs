@@ -8,7 +8,7 @@ pub(super) struct List {
     pub entries: Vec<(u64, Vec<u8>)>,
 }
 
-fn origin(url: &[u8]) -> Option<&[u8]> {
+pub(crate) fn origin(url: &[u8]) -> Option<&[u8]> {
     let rest = url.strip_prefix(b"https://").or_else(|| url.strip_prefix(b"http://"))?;
     let host = rest.split(|c| matches!(c, b'/' | b'?' | b'#')).next()?;
     if host.is_empty() || host.contains(&b'@') || host.contains(&b'\\') {

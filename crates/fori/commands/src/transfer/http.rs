@@ -8,6 +8,36 @@ fn retry_number(value: &[u8]) -> Result<u32> {
     u32::try_from(config_integer(value)?.max(0)).map_err(|_| Error::invalid("invalid HTTP retry setting"))
 }
 
+pub(crate) fn validate_proxy(proxy: &[u8]) -> Result<()> {
+    if proxy.is_empty() || proxy.contains(&b'@') {
+        return Ok(());
+    }
+    let raw = std::str::from_utf8(proxy).map_err(|_| Error::invalid("invalid HTTP proxy"))?;
+    if raw.chars().any(char::is_control) || raw.contains(['?', '#']) {
+        return Err(Error::invalid("invalid HTTP proxy"));
+    }
+    let (scheme, rest) = raw.split_once("://").unwrap_or(("http", raw));
+    if !matches!(scheme, "http" | "socks4" | "socks4a" | "socks5" | "socks5h" | "https") {
+        if !scheme.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(Error::invalid("invalid HTTP proxy"));
+        }
+        return Err(Error::invalid(format!("unsupported proxy scheme '{scheme}'")));
+    }
+    if let Some((host, path)) = rest.split_once('/')
+        && !path.is_empty()
+    {
+        let reason = if !scheme.starts_with("socks") {
+            "only SOCKS proxies support paths"
+        } else if host != "localhost" {
+            "host must be localhost if a path is present"
+        } else {
+            return Ok(());
+        };
+        return Err(Error::invalid(format!("Invalid proxy URL '{raw}': {reason}")));
+    }
+    Ok(())
+}
+
 pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let target = Target::parse(url).ok_or_else(|| Error::invalid("invalid HTTP URL"))?;
     if let Some(user) = target.user
@@ -118,7 +148,8 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             b"curloptresolve" => resolve(&target, required()?, &mut prefs.resolve, &mut wildcard)?,
             b"proxy" => proxy = Some(required()?.to_vec()),
             b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") => (),
-            b"version" if value == Some(b"HTTP/1.1") => (),
+            b"version" if value == Some(b"HTTP/1.1") => tls.http2 = false,
+            b"version" if value == Some(b"HTTP/2") && target.secure => tls.http2 = true,
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
             b"sslverify" => tls.verify = config_boolean(value)?,
             n if n.starts_with(b"ssl") => tls.set(n, value)?,
@@ -163,6 +194,7 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     if !target.bypass() {
         prefs.proxy = proxy.or_else(|| target.proxy_env()).unwrap_or_default();
         if !prefs.proxy.is_empty() {
+            validate_proxy(&prefs.proxy)?;
             if !prefs.proxy.windows(3).any(|w| w == b"://") {
                 prefs.proxy = [b"http://".as_slice(), &prefs.proxy].concat();
             }
@@ -228,13 +260,20 @@ pub(super) fn open(
     version: fori_net::process::Version,
     push: Option<u8>,
 ) -> Result<fori_net::session::Negotiated> {
-    if push.is_none() && config.raw("fetch.uriprotocols").is_some() {
-        return Err(Error::unsupported("HTTP packfile URI downloads"));
-    }
     let mut options = authenticated(config, cwd, url)?;
     options.report_post = push.is_some_and(|verbosity| verbosity >= 2);
-    fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
-        .map_err(super::transport_error)
+    let mut peer = fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
+        .map_err(super::transport_error)?;
+    if push.is_none()
+        && let Some(protocols) = config.get("fetch.uriprotocols")
+        && let Some(root) = crate::clone::bundles::origin(url)
+        && let Some(scheme) = root.split(|&b| b == b':').next()
+        && protocols.split(|&b| b == b',').any(|s| s == scheme)
+        && super::allowed(config, if scheme == b"https" { "https" } else { "http" }, false)?
+    {
+        peer.enable_packfile_uris(&[root, b"/"].concat());
+    }
+    Ok(peer)
 }
 
 pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) -> Result<Settings> {
@@ -251,6 +290,13 @@ pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_path_and_scheme() {
+        assert!(validate_proxy(b"localhost/path").is_err());
+        assert!(validate_proxy(b"socks4://127.0.0.1/path").is_err());
+        assert!(validate_proxy(b"htpp://localhost").is_err());
+        assert!(validate_proxy(b"socks4://localhost/path").is_ok());
+    }
     #[test]
     fn resolve_matching_entries() -> Result<()> {
         let Some(url) = Target::parse(b"https://example.org/repo") else { panic!("URL") };

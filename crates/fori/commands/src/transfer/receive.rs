@@ -12,6 +12,9 @@ use fori_refs::RefStore;
 
 pub(crate) struct Options<'a> {
     dir: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+    config: &'a fori_repo::Config,
+    uri_guards: std::cell::RefCell<Vec<fori_odb::KeepGuard>>,
     receive: ReceiveOptions,
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
@@ -153,6 +156,9 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     let keep = if keep { Keep::Always } else { Keep::Threshold(unpack_limit) };
     Ok(Options {
         dir: &ctx.repo.layout.common_dir,
+        cwd: &ctx.cwd,
+        config,
+        uri_guards: Default::default(),
         receive: options,
         algorithm: Algorithm::parse(config)?,
         filter: BlobFilter::OMIT,
@@ -527,6 +533,86 @@ impl<H: HashKind> Connectivity<H> for TreePromises<'_, '_, H> {
     }
 }
 
+fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {
+    if let fori_core::Reason::Corrupt(key) = error.reason()
+        && key != "nulInHeader"
+    {
+        let description = fori_odb::Inspection::<H>::diagnostic(&error, &[]);
+        if description != *key {
+            return Error::corrupt(description);
+        }
+    }
+    error
+}
+
+impl Options<'_> {
+    fn download_pack<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        expected: Id<H>,
+        url: &[u8],
+    ) -> Result<ReceivedPack<H>> {
+        use std::io::{Read, Seek, SeekFrom};
+        if crate::clone::bundles::origin(url).is_none() || url.contains(&b'\\') {
+            return Err(Error::invalid("invalid packfile URL"));
+        }
+        super::check_url(self.config, url)?;
+        let mut settings = super::http::authenticated(self.config, self.cwd, url)?;
+        settings.follow = 0;
+        let mut download = crate::effects::download::Download::bundle()?;
+        download.receive(settings, self.cwd, url).map_err(transport_error)?;
+        let mut file = download.file();
+        let mut trailer = H::Bytes::default();
+        file.seek(SeekFrom::End(-(trailer.as_ref().len() as i64)))
+            .and_then(|_| file.read_exact(trailer.as_mut()))
+            .and_then(|_| file.rewind())
+            .map_err(transport_error)?;
+        if trailer.as_ref() != expected.as_bytes() {
+            return Err(Error::invalid("pack downloaded from URI does not match expected hash"));
+        }
+        // The receiver recomputes the checksum before installation. URI packs are never thin.
+        let mut options = self.receive.clone();
+        options.fix_thin = false;
+        store.receive_pack(file, &options).map_err(fetch_diagnostic::<H>)
+    }
+}
+
+pub(crate) fn http_fetch(ctx: &mut Context<'_>, args: &[std::ffi::OsString]) -> Result<crate::ExitStatus> {
+    use fori_core::{Format, Sha1, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let args: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
+    let [hash, rest @ .., url] = args.as_slice() else { return Ok(crate::ExitStatus::Usage) };
+    if *hash == b"--packfile" {
+        return Ok(crate::ExitStatus::Usage);
+    }
+    let Some(hash) = hash.strip_prefix(b"--packfile=") else { return Err(Error::unsupported("dumb HTTP fetch")) };
+    let [b"--index-pack-arg=index-pack", b"--index-pack-arg=--stdin", extra @ ..] = rest else {
+        return Err(Error::unsupported("HTTP pack indexer"));
+    };
+    let keep = match extra {
+        [] => false,
+        [b"--index-pack-arg=--keep"] => true,
+        _ => return Err(Error::unsupported("HTTP pack arguments")),
+    };
+    fn run<H: HashKind>(ctx: &mut Context<'_>, hash: &[u8], url: &[u8], keep: bool) -> Result<crate::ExitStatus> {
+        let mut opts = options::<H>(ctx, keep)?;
+        opts.receive.keep = keep.then(Vec::new);
+        opts.receive.explicit_keep = keep;
+        let result = opts.download_pack(&ctx.objects::<H>()?, Id::parse(hash)?, url)?;
+        if let Some(guard) = result.guard {
+            guard.persist();
+        }
+        ctx.line(
+            format!("{}\t{}", if result.kept { "keep" } else { "pack" }, result.checksum.hex().as_str()).as_bytes(),
+        )?;
+        Ok(crate::ExitStatus::Success)
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => run::<Sha1>(ctx, hash, url, keep),
+        Format::Sha256 => run::<Sha256>(ctx, hash, url, keep),
+    }
+}
+
 enum Check<'a, 'b, H: HashKind> {
     Normal,
     TreePromises,
@@ -558,8 +644,13 @@ fn install<'a, H: HashKind>(
     } else {
         &options.receive
     };
+    let uris = std::mem::take(&mut stream.uris);
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
+    for (hash, uri) in uris {
+        let result = options.download_pack(store, Id::parse(&hash)?, &uri)?;
+        options.uri_guards.borrow_mut().extend(result.guard);
+    }
     let tree_promises = matches!(check, Check::TreePromises);
     let mut untracked;
     let links = if let Check::Track(links) = check {
@@ -572,12 +663,13 @@ fn install<'a, H: HashKind>(
         &mut untracked
     };
     let verified = if options.existing_promises {
-        incoming.verify_tips(&mut promises::Promises::new(store, links), wants)?
+        incoming.verify_tips(&mut promises::Promises::new(store, links), wants)
     } else if tree_promises {
-        incoming.verify_tips(&mut TreePromises(links), wants)?
+        incoming.verify_tips(&mut TreePromises(links), wants)
     } else {
-        incoming.verify_tips(links, wants)?
-    };
+        incoming.verify_tips(links, wants)
+    }
+    .map_err(fetch_diagnostic::<H>)?;
     if loose {
         verified.install_loose()?;
         Ok(Installation::InstalledLoose)

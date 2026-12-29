@@ -29,6 +29,33 @@ fn remote_refusal_is_not_a_missing_pack() {
     assert_eq!(error.to_string(), "remote error: filter 'blob:none' not supported");
 }
 
+#[test]
+fn packfile_uri_origin_and_sideband() -> io::Result<()> {
+    for (uri, allowed) in [
+        ("https://example.test/p", true),
+        ("http://example.test/p", false),
+        ("https://example.test.evil/p", false),
+        ("https://example.test/p?x", false),
+    ] {
+        let mut input = Vec::new();
+        Packet::Data(b"\x01packfile-uris\n").encode(&mut input)?;
+        Packet::Data(format!("\x01{} {uri}\n", "a".repeat(40)).as_bytes()).encode(&mut input)?;
+        Packet::Delimiter.encode(&mut input)?;
+        Packet::Data(b"\x01packfile\n").encode(&mut input)?;
+        let mut options =
+            protocol::PackOptions { uri_origin: Some(b"https://example.test/".to_vec()), ..Default::default() };
+        let result = Session::<fori_core::Sha1>::pack_section(
+            &mut Reader::new(&input[..]),
+            &mut Section::Header,
+            &mut options,
+            |_, _| Ok(()),
+        );
+        assert_eq!(result.is_ok(), allowed);
+        assert_eq!(options.uris.len(), usize::from(allowed));
+    }
+    Ok(())
+}
+
 fn legacy<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
@@ -136,6 +163,7 @@ impl<H: HashKind> Session<H> {
     fn into_pack(self) -> Pack {
         let mut pack = Pack::new(self.upload);
         pack.wanted = self.pack.wanted;
+        pack.uris = self.pack.uris;
         pack.diagnostics = self.caps.diagnostics;
         pack
     }
@@ -219,6 +247,7 @@ impl<H: HashKind> Session<H> {
         options: &mut protocol::PackOptions,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<()> {
+        reader.banded = options.uri_origin.is_some();
         if matches!(response::<H>(section, reader.read()?)?, Event::Section(Section::Shallow)) {
             // A shallow server can send this section even to a full
             // clone. The caller decides which boundaries it can accept.
@@ -246,6 +275,33 @@ impl<H: HashKind> Session<H> {
                     _ => return Err(invalid("malformed wanted-refs")),
                 }
             }
+            response::<H>(section, reader.read()?)?;
+        }
+        if *section == Section::Uris {
+            let origin = options.uri_origin.as_deref().ok_or_else(|| invalid("unexpected packfile URIs"))?;
+            let _region = fori_core::trace::region("fetch-pack", "packfile-uris");
+            let mut remaining = 1usize << 20;
+            loop {
+                match response::<H>(section, reader.read()?)? {
+                    Event::Uri(id, url) if options.uris.len() < 64 => {
+                        remaining =
+                            remaining.checked_sub(url.len()).ok_or_else(|| invalid("oversized packfile URI list"))?;
+                        if !url.starts_with(origin)
+                            || url.iter().any(|b| b.is_ascii_control() || matches!(b, b'\\' | b'?' | b'#' | b' '))
+                        {
+                            return Err(invalid("invalid or cross-origin packfile URI"));
+                        }
+                        let hash = id.hex().as_bytes().to_vec();
+                        if let Some(send) = fori_core::trace::packet_sink() {
+                            send(false, &[b"\x01".as_slice(), &hash, b" ", origin, b"<redacted>"].concat());
+                        }
+                        options.uris.push((hash, url.to_owned()));
+                    }
+                    Event::Section(Section::Header) => break,
+                    _ => return Err(invalid("malformed packfile URI list")),
+                }
+            }
+            fori_core::trace::number("fetch-pack", "packfile-uris/count", options.uris.len());
             response::<H>(section, reader.read()?)?;
         }
         if options.wanted.values().any(Vec::is_empty) {
@@ -352,6 +408,7 @@ impl<H: HashKind> Session<H> {
             protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, &self.pack)?,
         )?;
         let mut reader = Reader::new(&mut self.upload);
+        reader.banded = self.pack.uri_origin.is_some();
         if !Self::acknowledgments(&mut reader, haves, common)? {
             return Ok(Progress::Continue(self));
         }
@@ -495,6 +552,7 @@ fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
 }
 
 pub struct Pack {
+    pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     upload: Channel,
     diagnostics: super::push::Diagnostics,
     wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
@@ -513,6 +571,7 @@ impl Pack {
         Self {
             diagnostics: Default::default(),
             wanted: Default::default(),
+            uris: Vec::new(),
             upload: upload.streaming_pack(),
             storage: vec![0; packet::MAX_DATA],
             pending: 0..0,

@@ -20,6 +20,10 @@ impl Download {
         TempFile::new(&std::env::temp_dir(), FileMode::Private).map(Self)
     }
 
+    pub(crate) fn file(&self) -> &fs::File {
+        self.0.file()
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.0.path()
     }

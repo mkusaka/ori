@@ -152,7 +152,7 @@ impl Settings {
             field(out, ip.to_string().as_bytes())?;
         }
         if let Some(tls) = &self.tls {
-            out.write_all(&[u8::from(tls.verify), tls.minimum])?;
+            out.write_all(&[u8::from(tls.verify) | (u8::from(tls.http2) << 1), tls.minimum])?;
             for path in &tls.paths {
                 field(out, path)?;
             }
@@ -208,11 +208,12 @@ impl Settings {
         } else {
             let mut flags = [0; 2];
             input.read_exact(&mut flags)?;
-            if flags[0] > 1 || !matches!(flags[1], 12 | 13) {
+            if flags[0] > 3 || !matches!(flags[1], 12 | 13) {
                 return Err(invalid("invalid TLS policy"));
             }
             Some(Tls {
-                verify: flags[0] == 1,
+                verify: flags[0] & 1 != 0,
+                http2: flags[0] & 2 != 0,
                 minimum: flags[1],
                 paths: [read(input)?, read(input)?, read(input)?, read(input)?],
             })
@@ -317,7 +318,7 @@ mod tests {
 
     #[test]
     fn tls_block_precedes_url() -> io::Result<()> {
-        let mut tls = Tls::default();
+        let mut tls = Tls { http2: true, ..Default::default() };
         tls.set(b"sslversion", Some(b"tlsv1.3")).map_err(io::Error::other)?;
         tls.set(b"sslcainfo", Some(b"roots.pem")).map_err(io::Error::other)?;
         assert!(tls.set(b"sslbackend", None).is_err());
