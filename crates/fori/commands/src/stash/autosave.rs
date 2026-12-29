@@ -19,15 +19,14 @@ pub(crate) fn switch_with_local<H: HashKind>(
     objects: &ObjectStore<H>,
     old: Id<H>,
     target: Id<H>,
-    labels: [&[u8]; 3],
+    options: fori_diff::merge::Options<'_>,
     ignored: Ignored,
 ) -> Result<Option<bool>> {
     let name = RefName::new(b"CHECKOUT_AUTOSTASH_HEAD")?;
     if store.resolve(name)?.id.is_some() {
         return Err(Error::invalid("checkout autostash already exists"));
     }
-    let mut options = merge::settings(&ctx.repo.config)?;
-    options.labels = labels;
+    let labels = options.labels;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     merge::preflight::index(ctx, &snapshot.index)?;
     checkout_index::preflight_tree(ctx, objects, old)?;

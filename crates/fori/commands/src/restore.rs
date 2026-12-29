@@ -1,5 +1,5 @@
 //! Project paths from the index or a tree onto the index, worktree, or both.
-mod conflict;
+pub(super) mod conflict;
 pub(crate) mod patch;
 use crate::{
     Context, ExitStatus, checkout_index,
@@ -36,6 +36,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         fori_core::trace::mode("patch");
         return patch::run(ctx, patch::Target::Restore, rest);
     }
+    crate::add::patch::check_standalone(args)?;
     let mut opts = Options { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Options::default() };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -108,12 +109,7 @@ pub(super) fn checkout_selected(
             }
             b"--no-conflict" => opts.style = None,
             value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = value.strip_prefix(b"--conflict=").or_else(|| before.next().map(|s| s.as_bytes()))
-                else {
-                    return Ok(ExitStatus::Usage);
-                };
-                let Some(style) = conflict::style(style) else {
-                    eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(style));
+                let Some(style) = conflict::option(value, &mut before) else {
                     return Ok(ExitStatus::Usage);
                 };
                 opts.style = Some(style);

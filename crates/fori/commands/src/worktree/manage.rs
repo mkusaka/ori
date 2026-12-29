@@ -413,10 +413,14 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         return Ok(ExitStatus::Success);
     }
     let mut force = 0u8;
+    let mut relative = None;
     let mut names = Vec::new();
     for arg in args {
         match arg.as_bytes() {
             b"-f" | b"--force" => force = force.saturating_add(1),
+            b"--relative-paths" | b"--no-relative-paths" if cmd == b"move" => {
+                relative = Some(arg == "--relative-paths")
+            }
             b"-ff" => force = 2,
             s if s.starts_with(b"-") => return Err(Error::unsupported("worktree option")),
             _ => names.push(arg),
@@ -462,7 +466,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         }
         // The outgoing link can be relative even when the current config
         // requests absolute links. Both ends must follow the new location.
-        let format = super::add::link_format(ctx, ctx.repo.config.boolean("worktree.userelativepaths", false)?)?;
+        let format = super::add::link_format(
+            ctx,
+            relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?),
+        )?;
         let candidate = Candidate::check(ctx, &trees, &target, force, "move")?;
         let target = super::resolve_root(&target)?;
         let source = OwnedRegistration::take(wt, registration, force)?;

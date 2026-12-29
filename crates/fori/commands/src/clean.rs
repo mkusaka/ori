@@ -84,7 +84,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b"",
                         if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
                     )?);
-                } else if !word.starts_with(b":") && word.contains(&b'*') {
+                } else if word == b":/" || !word.starts_with(b":") && word.contains(&b'*') {
                     patterns.push(arg.clone());
                 } else {
                     opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);

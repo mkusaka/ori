@@ -49,18 +49,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (op, args) = match args.split_first() {
         Some((verb, rest)) if !verb.as_bytes().starts_with(b"-") => (verb.as_bytes(), rest),
-        _ => (b"push".as_slice(), args),
+        _ => (b"".as_slice(), args),
     };
-    let op = if op == b"save"
-        && args
-            .iter()
-            .all(|a| matches!(a.as_bytes(), b"-p" | b"--patch" | b"--no-keep-index" | b"--keep-index" | b"-k"))
-    {
-        b"push".as_slice()
-    } else {
-        op
-    };
-    if matches!(op, b"push" | b"create" | b"export") {
+    if op == b"push" && matches!(args, [flag] if flag == "-h") {
+        ctx.line(b"usage: git stash [push] [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]\n                 [--] [<pathspec>...]")?;
+        return Ok(ExitStatus::Success);
+    }
+    if matches!(op, b"" | b"push" | b"save" | b"create" | b"export") {
         // Stash commits can be made before the user has configured an
         // identity. Role-specific config and environment still take priority.
         // Only augment this top-level command, never an enclosing rebase.
@@ -194,6 +189,14 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         b"store" => {
             let (id, msg) = match args {
                 [id] => (id, b"Created via \"git stash store\".".as_slice()),
+                [flag, id]
+                    if let Some(msg) = flag
+                        .as_bytes()
+                        .strip_prefix(b"--message=")
+                        .or_else(|| flag.as_bytes().strip_prefix(b"-m").filter(|s| !s.is_empty())) =>
+                {
+                    (id, msg)
+                }
                 [flag, msg, id] if flag == "-m" || flag == "--message" => (id, msg.as_bytes()),
                 [flag, msg, quiet, id] | [quiet, flag, msg, id]
                     if (flag == "-m" || flag == "--message") && (quiet == "-q" || quiet == "--quiet") =>
@@ -267,8 +270,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             ctx.out.write_all(&out).map_err(crate::output_error)?;
         }
-        b"create" | b"push" => return create(ctx, &*store, op == b"push", args, None),
-        _ => return Err(Error::unsupported("stash subcommand or options")),
+        b"" | b"save" | b"create" | b"push" => return create_with(ctx, &*store, op, args, None),
+        _ => return Err(unexpected(op)),
     }
     Ok(ExitStatus::Success)
 }
@@ -362,6 +365,13 @@ fn commit<H: HashKind>(
     body.extend_from_slice(message);
     objects.write(ObjectKind::Commit, &body)
 }
+fn unexpected(word: &[u8]) -> Error {
+    Error::invalid(format!(
+        "subcommand wasn't specified; 'push' can't be assumed due to unexpected token '{}'",
+        String::from_utf8_lossy(word)
+    ))
+}
+
 pub(crate) fn create<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn RefStore<H>,
@@ -369,6 +379,17 @@ pub(crate) fn create<H: HashKind>(
     args: &[OsString],
     capture: Option<&mut Option<Id<H>>>,
 ) -> Result<ExitStatus> {
+    create_with(ctx, store, if push { b"push" } else { b"create" }, args, capture)
+}
+
+fn create_with<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &dyn RefStore<H>,
+    op: &[u8],
+    args: &[OsString],
+    capture: Option<&mut Option<Id<H>>>,
+) -> Result<ExitStatus> {
+    let push = op != b"create";
     let (mut quiet, mut keep) = (false, false);
     let mut include = None;
     let mut staged = false;
@@ -382,6 +403,16 @@ pub(crate) fn create<H: HashKind>(
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let bytes = arg.as_bytes();
+            if op == b"save" && (bytes == b"--" || !bytes.starts_with(b"-")) {
+                // Legacy save takes one free-form message, never a pathspec.
+                message = (bytes != b"--")
+                    .then_some(bytes)
+                    .into_iter()
+                    .chain(args.map(|s| s.as_bytes()))
+                    .collect::<Vec<_>>()
+                    .join(&b' ');
+                break;
+            }
             if let Some(msg) =
                 bytes.strip_prefix(b"--message=").or_else(|| bytes.strip_prefix(b"-m").filter(|s| !s.is_empty()))
             {
@@ -394,7 +425,10 @@ pub(crate) fn create<H: HashKind>(
                     message = msg.as_bytes().to_vec();
                 }
                 b"-p" | b"--patch" => patch = true,
-                option if file.option(option, &mut args)? => (),
+                b"--no-auto-advance" if !patch && !args.as_slice().iter().any(|s| s == "-p" || s == "--patch") => {
+                    return Err(Error::invalid("the option '--no-auto-advance' requires '--patch'"));
+                }
+                option if op != b"save" && file.option(option, &mut args)? => (),
                 option if settings.option(option, &mut args)? => (),
                 b"-k" | b"--keep-index" => {
                     keep = true;
@@ -412,6 +446,7 @@ pub(crate) fn create<H: HashKind>(
                     paths.extend(args.cloned());
                     break;
                 }
+                path if op.is_empty() && !patch && !path.starts_with(b"-") => return Err(unexpected(path)),
                 path if !path.starts_with(b"-") => paths.push(arg.clone()),
                 _ => return Err(Error::refused_option("stash push", bytes)),
             }
@@ -424,7 +459,11 @@ pub(crate) fn create<H: HashKind>(
         message = args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>().join(&b' ');
     }
     settings.check(patch)?;
-    if patch && (staged || include.is_some() || quiet || capture.is_some()) {
+    if patch && include.is_some() {
+        eprintln!("Can't use --patch and --include-untracked or --all at the same time");
+        return Ok(ExitStatus::Failure);
+    }
+    if patch && (staged || quiet || capture.is_some()) {
         return Err(Error::unsupported("combined interactive stash options"));
     }
     if staged && include.is_some() {
@@ -516,8 +555,9 @@ pub(crate) fn create<H: HashKind>(
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
         crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
     }
+    let save_index = |tree| commit(&objects, tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat());
     if patch {
-        let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+        let mut unified = crate::add::patch::configured(ctx)?;
         settings.apply(&mut unified);
         return crate::restore::patch::stash(
             ctx,
@@ -527,8 +567,7 @@ pub(crate) fn create<H: HashKind>(
             unified,
             base.tree,
             |ctx, work_tree, index_tree| {
-                let index_message = [b"index on ".as_slice(), &label, b"\n"].concat();
-                let saved = commit(&objects, index_tree, &[id], &ident, &index_message)?;
+                let saved = save_index(index_tree)?;
                 let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
                 save(ctx, store, stash, &summary)?;
                 ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
@@ -579,7 +618,11 @@ pub(crate) fn create<H: HashKind>(
                     );
                     return Ok(ExitStatus::Fatal);
                 }
-                return Err(Error::unsupported("stash path not present in index"));
+                eprintln!(
+                    "error: pathspec '{}' did not match any file(s) known to git\nDid you forget to 'git add'?",
+                    arg.to_string_lossy()
+                );
+                return Ok(ExitStatus::Fatal);
             }
         }
     }
@@ -638,6 +681,22 @@ pub(crate) fn create<H: HashKind>(
         // A skipped path outside it stays in both trees even when absent.
         if positive && !matched && !in_scope && e.flags.skip_worktree && !e.flags.intent_to_add && e.mode != 0o160000 {
             continue;
+        }
+        if push
+            && !scoped
+            && !staged
+            && include.is_none()
+            && capture.is_none()
+            && e.flags.intent_to_add
+            && actual.is_some()
+        {
+            // The index parent exists before saving the worktree fails; no stash ref is published.
+            save_index(crate::stage::index_tree(&objects, index)?)?;
+            eprintln!(
+                "error: Entry '{}' not uptodate. Cannot merge.\nCannot save the current worktree state",
+                String::from_utf8_lossy(e.path)
+            );
+            return Ok(ExitStatus::Failure);
         }
         if e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
             return Err(Error::unsupported("stash special index entry"));
@@ -823,7 +882,7 @@ pub(crate) fn create<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let index_commit = commit(&objects, index_tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat())?;
+    let index_commit = save_index(index_tree)?;
     if staged && index_tree == base.tree {
         if !quiet {
             eprintln!("No staged changes");

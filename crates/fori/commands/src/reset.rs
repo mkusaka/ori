@@ -58,6 +58,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         fori_core::trace::mode("patch-interactive");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, rest);
     }
+    crate::add::patch::check_standalone(args)?;
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, args),
         Format::Sha256 => apply::<Sha256>(ctx, args),

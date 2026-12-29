@@ -22,6 +22,8 @@ struct Replacement<H: HashKind> {
     mode: u32,
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
+    work_only: bool,
+    index_data: Option<Vec<u8>>,
 }
 
 /// An interactive editor may have run for minutes. Validate the entire
@@ -40,20 +42,34 @@ fn install<H: HashKind>(
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
     let mut states = Vec::new();
     let mut bodies = Vec::new();
-    let mut targets = Vec::new();
+    let mut updates = Updates::for_image(&snapshot);
+    let mut cursor = snapshot.index.cursor();
+    let mut stat_only = true;
+    let mut refresh = Vec::new();
     for choice in &choices {
         let path = RepoPath::new(&choice.name)?;
         let target = if choice.mode == 0 {
             None
         } else {
-            let id = if staged {
-                objects.write(ObjectKind::Blob, &choice.data)?
-            } else {
-                hash_object::<H>(ObjectKind::Blob, &choice.data)?
-            };
+            let id = hash_object::<H>(ObjectKind::Blob, &choice.data)?;
             Some(Item { id, mode: choice.mode })
         };
-        targets.push((path, target));
+        if staged && !choice.work_only {
+            let action = if let Some(item) = target {
+                let id = match &choice.index_data {
+                    Some(bytes) => hash_object::<H>(ObjectKind::Blob, bytes)?,
+                    None => item.id,
+                };
+                let entry = cursor.get(path.as_bytes(), 0)?;
+                let same = entry.filter(|e| e.id == id && e.mode == item.mode && !e.flags.intent_to_add);
+                stat_only &= same.is_some();
+                Action::Stage(0, id, item.mode, Default::default(), same.map(|e| e.flags).unwrap_or_default())
+            } else {
+                stat_only = false;
+                Action::Remove
+            };
+            updates.push(path.as_bytes(), action);
+        }
         if let Some(work) = work {
             if work.stat(path)? != choice.before.map(|v| v.0) {
                 return Err(Error::invalid("file changed during patch selection"));
@@ -66,38 +82,52 @@ fn install<H: HashKind>(
             states.push(PathState { path, trees: Trees::One, index, target, disk });
             if target.is_some() {
                 bodies.push(choice.data.as_slice());
+                refresh.push(!choice.work_only && choice.index_data.is_none());
             }
         }
     }
-    let mut stats = if let Some(work) = work {
-        let Decision::Ready(plan) = plan(states, Mode::Discard)? else {
-            return Err(Error::invalid("cannot apply selected hunks"));
-        };
+    let Decision::Ready(plan) = plan(states, Mode::Discard)? else {
+        return Err(Error::invalid("cannot apply selected hunks"));
+    };
+    let publish = staged && !updates.is_empty();
+    let apply = || {
+        if publish && !stat_only {
+            let mut transaction = objects.transaction();
+            for choice in &choices {
+                if choice.mode != 0 && !choice.work_only {
+                    transaction.write(ObjectKind::Blob, choice.index_data.as_ref().unwrap_or(&choice.data))?;
+                }
+            }
+            transaction.commit()?;
+        }
+        let Some(work) = work else { return Ok(Vec::new()) };
         let mut remaining = bodies.as_slice();
-        work.execute_pages(&plan, |files, writer| {
+        let stats = work.execute_pages(&plan, |files, writer| {
             let (batch, rest) =
                 remaining.split_at_checked(files.len()).ok_or_else(|| Error::invalid("patch body count"))?;
             remaining = rest;
             writer.write(batch)
-        })?
+        })?;
+        // A hunk applied to a different index image cannot borrow the worktree stat.
+        Ok(plan
+            .files
+            .iter()
+            .zip(stats)
+            .zip(refresh)
+            .filter(|(_, same)| publish && *same)
+            .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
+            .collect())
+    };
+    if !publish {
+        return apply().map(drop);
+    }
+    let checked = lock.bind(snapshot)?.check(ctx, updates)?;
+    if stat_only {
+        // Reuse the checked stat-only publication path to retain the existing cache-tree.
+        checked.publish_sparse(ctx, None, apply)
     } else {
-        Vec::new()
+        checked.publish_paths(ctx, apply)
     }
-    .into_iter();
-    if staged {
-        let mut updates = Updates::for_image(&snapshot);
-        for (path, item) in targets {
-            let action = match item {
-                None => Action::Remove,
-                Some(item) => {
-                    Action::Stage(0, item.id, item.mode, stats.next().unwrap_or_default(), Default::default())
-                }
-            };
-            updates.push(path.as_bytes(), action);
-        }
-        lock.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,14 +138,22 @@ pub(crate) enum Target {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> Result<ExitStatus> {
-    let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+    let mut unified = crate::add::patch::configured(ctx)?;
     let mut args = args.iter();
     let mut settings = crate::add::patch::Settings::default();
     let mut positional = None;
+    let mut source = None;
     while let Some(arg) = args.next() {
         let word = arg.as_bytes();
         match word {
             b"--" => break,
+            b"--source" | b"-s" if target == Target::Restore => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                source = Some(value.as_bytes());
+            }
+            value if target == Target::Restore && value.starts_with(b"--source=") => {
+                source = value.strip_prefix(b"--source=")
+            }
             option if settings.option(option, &mut args)? => (),
             _ if word.starts_with(b"-") => return Err(Error::unsupported("interactive checkout option")),
             _ => {
@@ -126,20 +164,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     }
     settings.apply(&mut unified);
     match ctx.repo.layout.format {
-        Format::Sha1 => parse::<Sha1>(ctx, target, positional, args.as_slice(), unified),
-        Format::Sha256 => parse::<Sha256>(ctx, target, positional, args.as_slice(), unified),
+        Format::Sha1 => parse::<Sha1>(ctx, target, positional, args.as_slice(), unified, source),
+        Format::Sha256 => parse::<Sha256>(ctx, target, positional, args.as_slice(), unified, source),
     }
 }
 
-fn parse<H: HashKind>(
+fn parse<'a, H: HashKind>(
     ctx: &mut Context<'_>,
     target: Target,
-    positional: Option<&OsString>,
+    positional: Option<&'a OsString>,
     paths: &[OsString],
     unified: Unified<'_>,
+    mut source: Option<&'a [u8]>,
 ) -> Result<ExitStatus> {
     let mut paths = paths;
-    let mut source = None;
     let mut by_path = Vec::new();
     let mut tree = None;
     if let Some(value) = positional {
@@ -176,15 +214,33 @@ fn parse<H: HashKind>(
             } else {
                 return Err(Error::unsupported("interactive reset source or path"));
             }
-        } else if target != Target::Restore && (value == "HEAD" || paths.first().is_some_and(|s| s == "--")) {
-            source = Some(value.as_bytes());
-            paths = paths.strip_prefix(&[OsString::from("--")]).unwrap_or(paths);
         } else {
-            return Err(Error::unsupported("ambiguous interactive path"));
+            let name = value.as_bytes();
+            let explicit = paths.first().is_some_and(|s| s == "--");
+            if target == Target::Checkout
+                && (explicit || name.windows(3).any(|w| w == b"...") || revision::resolve::<H>(ctx, name).is_ok())
+            {
+                if !explicit && ctx.cwd.join(value).symlink_metadata().is_ok() {
+                    return Err(Error::unsupported("ambiguous interactive path and revision"));
+                }
+                source = Some(name);
+                if explicit {
+                    paths = paths.get(1..).unwrap_or_default();
+                }
+            } else {
+                by_path.push(value.clone());
+                by_path.extend_from_slice(paths);
+                paths = &by_path;
+            }
         }
     }
-    if source.is_some_and(|s| s != b"HEAD") {
-        return Err(Error::unsupported("interactive non-HEAD source"));
+    if let Some(name) = source {
+        let id = if name.windows(3).any(|w| w == b"...") {
+            crate::switch::checkout_base::<H>(ctx, name)?
+        } else {
+            revision::resolve::<H>(ctx, name)?.id
+        };
+        tree = Some(revision::tree(&ctx.objects::<H>()?, id, &mut Vec::new())?);
     }
     let spec = Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {
@@ -193,7 +249,9 @@ fn parse<H: HashKind>(
     let destination = match (target, source) {
         (Target::Reset, _) if tree.is_some() => Destination::Apply,
         (Target::Reset, _) => Destination::Index,
-        (Target::Checkout, Some(_)) => Destination::Both,
+        (Target::Checkout, Some(b"HEAD" | b"@")) => Destination::Both,
+        (Target::Checkout, Some(_)) => Destination::ApplyBoth,
+        (Target::Restore, Some(name)) if !matches!(name, b"HEAD" | b"@") => Destination::ApplyWork,
         _ => Destination::Work,
     };
     select::<H>(ctx, destination, spec, unified, tree)
@@ -202,11 +260,16 @@ fn parse<H: HashKind>(
 enum Destination {
     Index,
     Apply,
+    ApplyWork,
+    ApplyBoth,
     Both,
     Work,
     Stash,
 }
 impl Destination {
+    fn forward(self) -> bool {
+        matches!(self, Self::Apply | Self::ApplyWork | Self::ApplyBoth)
+    }
     fn prompt(self, added: bool, deleted: bool) -> &'static str {
         match (self, added, deleted) {
             (Self::Stash, _, true) => "Stash deletion",
@@ -214,6 +277,12 @@ impl Destination {
             (Self::Apply, true, _) => "Apply addition to index",
             (Self::Apply, _, true) => "Apply deletion to index",
             (Self::Apply, _, _) => "Apply this hunk to index",
+            (Self::ApplyBoth, true, _) => "Apply addition to index and worktree",
+            (Self::ApplyBoth, _, true) => "Apply deletion to index and worktree",
+            (Self::ApplyBoth, _, _) => "Apply this hunk to index and worktree",
+            (Self::ApplyWork, true, _) => "Apply addition to worktree",
+            (Self::ApplyWork, _, true) => "Apply deletion to worktree",
+            (Self::ApplyWork, _, _) => "Apply this hunk to worktree",
             (Self::Index, true, _) => "Unstage addition",
             (Self::Index, _, true) => "Unstage deletion",
             (Self::Index, _, _) => "Unstage this hunk",
@@ -232,6 +301,7 @@ struct File<H: HashKind> {
     old: Option<Item<H>>,
     new: Option<Item<H>>,
     stat: Option<FileStat>,
+    index: Option<Vec<u8>>,
     before: Vec<u8>,
     after: Vec<u8>,
 }
@@ -256,7 +326,15 @@ fn select<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let choices = interact(ctx, &objects, files, destination, unified).map_err(after_input)?;
-    install(ctx, &objects, snapshot, choices, work.as_ref(), destination != Destination::Work).map_err(after_input)?;
+    install(
+        ctx,
+        &objects,
+        snapshot,
+        choices,
+        work.as_ref(),
+        !matches!(destination, Destination::Work | Destination::ApplyWork),
+    )
+    .map_err(after_input)?;
     Ok(ExitStatus::Success)
 }
 
@@ -278,13 +356,15 @@ pub(crate) fn stash<H: HashKind>(
     // saved work tree from HEAD even for staged paths outside the pathspec.
     let mut originals = std::collections::BTreeMap::new();
     fori_diff::staged(&Store(objects), Some(base), &snapshot.index, fori_diff::Intent::Show, |change| {
-        let Some((before, after)) = change.before.zip(change.after) else {
-            return Err(Error::unsupported("interactive stash staged addition or deletion"));
-        };
-        if before.mode != after.mode || !matches!(before.mode, 0o100644 | 0o100755) {
+        if change.unmerged
+            || change.before.into_iter().chain(change.after).any(|item| !matches!(item.mode, 0o100644 | 0o100755))
+        {
             return Err(Error::unsupported("interactive stash staged mode"));
         }
-        originals.insert(change.path.to_vec(), before.id);
+        if spec.matches(change.path, None)? && change.before.map(|v| v.mode) != change.after.map(|v| v.mode) {
+            return Err(Error::unsupported("interactive stash selected addition, deletion or mode"));
+        }
+        originals.insert(change.path.to_vec(), change.before);
         Ok(())
     })?;
     let files = collect(ctx, objects, &snapshot, Some(&work), Destination::Stash, spec, Some(base))?;
@@ -300,9 +380,19 @@ pub(crate) fn stash<H: HashKind>(
     let reservation = LockedIndex::reserve(ctx, &snapshot).map_err(after_input)?;
     let mut edits = std::collections::BTreeMap::new();
     let mut cursor = snapshot.index.cursor();
-    for (path, &id) in &originals {
-        let entry = cursor.get(path, 0)?.ok_or_else(|| Error::invalid("missing staged stash path"))?;
-        edits.insert(path.as_slice(), fori_index::Edit::Put(fori_index::Entry { id, ..entry }));
+    for (path, &original) in &originals {
+        let edit = match original {
+            None => fori_index::Edit::Remove(path),
+            Some(item) => fori_index::Edit::Put(fori_index::Entry {
+                path,
+                id: item.id,
+                mode: item.mode,
+                stage: 0,
+                flags: Default::default(),
+                stat: Default::default(),
+            }),
+        };
+        edits.insert(path.as_slice(), edit);
     }
     for choice in &choices {
         let path = choice.name.as_slice();
@@ -358,7 +448,7 @@ fn collect<H: HashKind>(
 ) -> Result<Vec<File<H>>> {
     working::check_write_config(ctx)?;
     crate::merge::preflight::index(ctx, &snapshot.index)?;
-    let tree = if matches!(destination, Destination::Stash | Destination::Apply) {
+    let tree = if source.is_some() || matches!(destination, Destination::Stash | Destination::Apply) {
         source
     } else if destination == Destination::Work {
         None
@@ -389,7 +479,7 @@ fn collect<H: HashKind>(
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
-        if destination == Destination::Work {
+        if destination == Destination::Work && source.is_none() {
             old = index;
         }
         let mut new = index;
@@ -417,9 +507,6 @@ fn collect<H: HashKind>(
             } else {
                 new = None;
             }
-            if destination == Destination::Both && new != index {
-                return Err(Error::unsupported("interactive checkout with unstaged changes"));
-            }
         }
         if old == new {
             continue;
@@ -438,14 +525,25 @@ fn collect<H: HashKind>(
         {
             objects.read(&new.id, &mut after)?;
         }
-        if is_binary(&before) || is_binary(&after) || before == after {
+        let empty_addition = destination.forward() && old.is_some() && new.is_none() && before.is_empty();
+        if is_binary(&before) || is_binary(&after) || before == after && !empty_addition {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
-        if destination == Destination::Apply {
+        let index = if matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
+            let Some(entry) = index.filter(|entry| new.is_some_and(|item| item.mode == entry.mode)) else {
+                return Err(Error::unsupported("interactive unstaged addition, deletion or mode"));
+            };
+            let mut bytes = Vec::new();
+            crate::merge::read_blob(objects, entry.id, &mut bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        if destination.forward() {
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(File { name: name.to_vec(), old, new, stat, before, after });
+        files.push(File { name: name.to_vec(), old, new, stat, index, before, after });
     }
     Ok(files)
 }
@@ -467,7 +565,7 @@ fn interact<H: HashKind>(
         let path = &file.name;
         let old = file.old.map_or_else(Id::<H>::null, |v| v.id);
         let new = file.new.map_or_else(Id::<H>::null, |v| v.id);
-        let (from, to) = if destination == Destination::Apply { (b"b/", b"a/") } else { (b"a/", b"b/") };
+        let (from, to) = if destination.forward() { (b"b/", b"a/") } else { (b"a/", b"b/") };
         let mut header = [b"diff --git ".as_slice(), from, path, b" ", to, path, b"\n"].concat();
         if let (None, Some(item)) = (file.old, file.new) {
             writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
@@ -483,15 +581,34 @@ fn interact<H: HashKind>(
             write!(header, " {:o}", item.mode).map_err(output_error)?;
         }
         header.push(b'\n');
+        if patch.is_empty() && file.old.is_none() && file.after.is_empty() {
+            ctx.out.write_all(&header).map_err(output_error)?;
+            let prompt = format!("(1/1) {} [y,n,q,a,d,?]? ", destination.prompt(true, false));
+            let answer = crate::add::patch::answer(ctx.out, &mut input, prompt.as_bytes())?;
+            ctx.line(b"")?;
+            match answer {
+                b'y' | b'a' => choices.push(Replacement {
+                    name: file.name,
+                    before: None,
+                    mode: file.new.ok_or_else(|| Error::invalid("missing addition"))?.mode,
+                    data: Vec::new(),
+                    saved: None,
+                    work_only: false,
+                    index_data: None,
+                }),
+                b'q' => break,
+                _ => (),
+            }
+            continue;
+        }
         labels(&mut header, path, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
         let mut pieces =
             Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
         ctx.out.write_all(&header).map_err(output_error)?;
         let quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Restore(&file.before))?;
-        ctx.line(b"")?;
         // Stash builds a forward patch for the saved tree, then reverses
         // that same patch. Checkout and reset select in reverse directly.
-        let forward = destination == Destination::Apply;
+        let forward = destination.forward();
         let hunks = if destination == Destination::Stash || forward {
             pieces.assemble()?
         } else {
@@ -515,8 +632,33 @@ fn interact<H: HashKind>(
             } else {
                 None
             };
-            choices.push(Replacement { name: file.name, before: file.stat.zip(file.new), mode, data, saved });
+            let mut work_only = false;
+            let mut index_data = None;
+            if let Some(index) = file.index {
+                if let Some(bytes) =
+                    crate::apply::selected(&index, &hunks, !forward, true)?.filter(|v| mode != 0 || v.is_empty())
+                {
+                    if mode != 0 && bytes != data {
+                        index_data = Some(bytes);
+                    }
+                } else {
+                    eprintln!("error: {}: patch does not apply", String::from_utf8_lossy(path));
+                    ctx.line(b"The selected hunks do not apply to the index!")?;
+                    if crate::add::patch::answer(ctx.out, &mut input, b"Apply them to the worktree anyway? ")? != b'y' {
+                        ctx.line(b"Nothing was applied.\n\n")?;
+                        if quit {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Restoring the indexed bytes still refreshes the matching stat.
+                    work_only = mode == 0 || data != index;
+                }
+            }
+            let before = file.stat.zip(if forward { file.old } else { file.new });
+            choices.push(Replacement { name: file.name, before, mode, data, saved, work_only, index_data });
         }
+        ctx.line(b"")?;
         if quit {
             break;
         }

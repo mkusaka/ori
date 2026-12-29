@@ -177,6 +177,12 @@ fn args_for_version_only(opts: &Options<'_>) -> bool {
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
+    if opts.monitor_enabled == Some(true) && layout.worktree.is_none() {
+        return Err(Error::invalid(format!(
+            "bare repository '{}' is incompatible with fsmonitor",
+            layout.git_dir.display()
+        )));
+    }
     let mut base = if layout.index_file.parent() == Some(layout.git_dir.as_path()) {
         Snapshot::<H>::read(&layout.index_file)?
     } else {
@@ -335,7 +341,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         Operation::Work if paths.is_empty() => (),
         Operation::Work | Operation::Refresh(_) | Operation::Again => {
             if opts.clear
-                || opts.force
+                || opts.force && !matches!(opts.op, Operation::Refresh(_))
                 || opts.version.is_some()
                 || opts.cache_enabled.is_some()
                 || opts.monitor_enabled.is_some()
@@ -426,6 +432,9 @@ fn work<H: HashKind>(
             return Err(Error::unsupported("refresh followed by update"));
         }
         let store = ctx.objects::<H>()?;
+        let monitor = (opts.force && ctx.repo.config.raw("core.fsmonitor").is_some())
+            .then(|| crate::monitor::query(&ctx.repo, &base))
+            .transpose()?;
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
         let mut changed = Vec::new();
         let (held, mut updates) = crate::status::refresh_after(
@@ -439,7 +448,10 @@ fn work<H: HashKind>(
             || Ok(LockedIndex::reserve(ctx, &base)),
         )?;
         updates.updated_skipworktree = true;
-        updates.force_write |= !base.index.racy().is_empty();
+        updates.force_write |= opts.force || !base.index.racy().is_empty();
+        if let Some(monitor) = monitor {
+            monitor.apply(&ctx.repo, &base, &scan, crate::monitor::Pass::Refresh, &mut updates)?;
+        }
         let mut status = ExitStatus::Success;
         // Content checks finish after stat-only checks. Restore index order
         // and report just one message per conflicted name, even when quiet.

@@ -76,6 +76,29 @@ struct Selection<'a> {
     stat: fori_index::StatData,
 }
 
+pub(crate) fn check_standalone(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut args = args.iter();
+    let Some(flag) = args.next() else { return Ok(()) };
+    if args.as_slice().iter().take_while(|s| *s != "--").any(|s| s == "-p" || s == "--patch") {
+        return Ok(());
+    }
+    let mut settings = Settings::default();
+    if flag == "--no-auto-advance" {
+        settings.manual = true;
+    } else {
+        settings.option(flag.as_bytes(), &mut args)?;
+    }
+    settings.check(false)
+}
+
+pub(crate) fn configured(ctx: &Context<'_>) -> Result<fori_diff::text::Unified<'static>> {
+    if ctx.repo.config.integer("diff.context", 3)? < 0 {
+        return Err(Error::invalid("diff.context cannot be negative"));
+    }
+    crate::diff_tree::options::configured_patch(&ctx.repo.config)
+}
+
 pub(super) fn select<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
@@ -106,7 +129,7 @@ pub(crate) fn plan<H: HashKind>(
         return Err(Error::unsupported("patch on sparse index"));
     }
     let paint = paint::Paint::new(ctx)?;
-    let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+    let mut unified = configured(ctx)?;
     if let Mode::Configured(settings) = mode {
         settings.apply(&mut unified);
     }
@@ -478,7 +501,7 @@ fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8]) -> Result<bool> {
     Ok(false)
 }
 
-fn answer(out: &mut dyn Write, input: &mut impl BufRead, prompt: &[u8]) -> Result<u8> {
+pub(crate) fn answer(out: &mut dyn Write, input: &mut impl BufRead, prompt: &[u8]) -> Result<u8> {
     use std::io::Read;
     let keys = prompt.rsplit(|&b| b == b'[').next().unwrap_or_default();
     let mut line = Vec::new();
@@ -490,6 +513,12 @@ fn answer(out: &mut dyn Write, input: &mut impl BufRead, prompt: &[u8]) -> Resul
         }
         if line.len() > 4096 {
             return Err(Error::invalid("answer too long"));
+        }
+        if !prompt.contains(&b'[') {
+            match line.first().map(u8::to_ascii_lowercase) {
+                Some(key @ (b'y' | b'n')) => return Ok(key),
+                _ => continue,
+            }
         }
         match line.trim_ascii() {
             [one] if b"ynqadepP?".contains(one) && keys.contains(one) => return Ok(*one),

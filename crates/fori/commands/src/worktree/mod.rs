@@ -211,8 +211,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     _ => return Err(Error::unsupported("worktree list option")),
                 }
             }
-            if (!porcelain && zero) || (porcelain && verbose) {
-                return Err(Error::unsupported("worktree list option combination"));
+            if !porcelain && zero {
+                return Err(Error::invalid("the option '-z' requires '--porcelain'"));
+            }
+            if porcelain && verbose {
+                return Err(Error::invalid("options '--verbose' and '--porcelain' cannot be used together"));
             }
             if !porcelain {
                 return match ctx.repo.layout.format {
@@ -226,7 +229,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
         b"lock" | b"unlock" => lock(ctx, args, cmd == "lock"),
+        b"--force" | b"-f" => Ok(ExitStatus::Usage),
         _ => Err(Error::unsupported("worktree subcommand")),
+    }
+}
+
+// Listing keeps the registration visible even when HEAD has an invalid symref target.
+fn listed_head<H: HashKind>(store: &dyn RefStore<H>, name: &[u8]) -> Result<(Id<H>, Option<Target<H>>)> {
+    let head = RefName::new(name)?;
+    match store.read(head) {
+        Ok(Some(Target::Symbolic(_))) => {
+            let resolved = store.resolve(head)?;
+            Ok((resolved.id.unwrap_or_else(Id::null), Some(Target::Symbolic(resolved.name))))
+        }
+        Ok(Some(Target::Direct(id, peel))) => Ok((id, Some(Target::Direct(id, peel)))),
+        Ok(None) => Ok((Id::null(), None)),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(reason) if reason.starts_with("broken reference:")) => {
+            Ok((Id::null(), None))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -249,15 +270,13 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
         if wt.bare {
             label.extend_from_slice(b"(bare)");
         } else {
-            let head = RefName::new(&wt.head)?;
-            let resolved = store.resolve(head)?;
-            let id = resolved.id.unwrap_or_else(Id::null);
+            let (id, raw) = listed_head(&*store, &wt.head)?;
             short.extend_from_slice(crate::revision::abbreviated(&objects, id, &id.hex(), min)?);
             abbrev = abbrev.max(short.len());
-            match store.read(head)? {
-                Some(Target::Symbolic(_)) => {
+            match raw {
+                Some(Target::Symbolic(name)) => {
                     label.push(b'[');
-                    label.extend_from_slice(crate::update_ref::shorten(&*store, &resolved.name)?);
+                    label.extend_from_slice(crate::update_ref::shorten(&*store, &name)?);
                     label.push(b']');
                 }
                 Some(Target::Direct(..)) => label.extend_from_slice(b"(detached HEAD)"),
@@ -307,16 +326,14 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {
             out.extend_from_slice(b"bare");
             out.push(end);
         } else {
-            let head = RefName::new(&wt.head)?;
-            let raw = store.read(head)?;
-            let resolved = store.resolve(head)?;
+            let (id, raw) = listed_head(&*store, &wt.head)?;
             out.extend_from_slice(b"HEAD ");
-            out.extend_from_slice(resolved.id.unwrap_or_else(Id::null).hex().as_bytes());
+            out.extend_from_slice(id.hex().as_bytes());
             out.push(end);
             match raw {
-                Some(Target::Symbolic(_)) => {
+                Some(Target::Symbolic(name)) => {
                     out.extend_from_slice(b"branch ");
-                    out.extend_from_slice(&resolved.name);
+                    out.extend_from_slice(&name);
                     out.push(end);
                 }
                 Some(Target::Direct(..)) => {

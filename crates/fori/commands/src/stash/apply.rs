@@ -90,12 +90,30 @@ pub(super) fn run<H: HashKind>(
     } else {
         (None, args)
     };
-    let (mut quiet, mut index, mut selector) = (false, branch.is_some(), None);
+    let mut index =
+        branch.is_some() || matches!(verb, b"apply" | b"pop") && ctx.repo.config.boolean("stash.index", false)?;
+    let (mut quiet, mut selector) = (false, None);
+    let (mut base_label, mut ours_label, mut theirs_label) = (None, None, None);
     for arg in args {
         match arg.as_bytes() {
             b"-q" | b"--quiet" => quiet = true,
             b"--index" if verb != b"drop" => index = true,
+            b"--no-index" if matches!(verb, b"apply" | b"pop") => index = false,
+            s if verb == b"apply" && s.starts_with(b"--label-ours=") => ours_label = s.strip_prefix(b"--label-ours="),
+            s if verb == b"apply" && s.starts_with(b"--label-theirs=") => {
+                theirs_label = s.strip_prefix(b"--label-theirs=")
+            }
+            s if verb == b"apply" && s.starts_with(b"--label-base=") => base_label = s.strip_prefix(b"--label-base="),
+            s if !s.starts_with(b"-") && selector.is_some() => {
+                eprintln!(
+                    "Too many revisions specified: '{}' '{}'",
+                    String::from_utf8_lossy(selector.unwrap_or_default()),
+                    String::from_utf8_lossy(s)
+                );
+                return Ok(ExitStatus::Fatal);
+            }
             s if !s.starts_with(b"-") && selector.is_none() => selector = Some(s),
+            _ if verb == b"drop" => return Ok(ExitStatus::Usage),
             _ => return Err(Error::unsupported("stash apply option")),
         }
     }
@@ -185,9 +203,9 @@ pub(super) fn run<H: HashKind>(
             None
         };
         options.labels = [
-            b"Stash base",
-            if ours == base { b"Version stash was based on" } else { b"Updated upstream" },
-            b"Stashed changes",
+            base_label.unwrap_or(b"Stash base"),
+            ours_label.unwrap_or(if ours == base { b"Version stash was based on" } else { b"Updated upstream" }),
+            theirs_label.unwrap_or(b"Stashed changes"),
         ];
         let mut outcome = ExitStatus::Success;
         if base == commit.tree {

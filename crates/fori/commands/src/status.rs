@@ -226,6 +226,12 @@ fn report(
             value if value.starts_with(b"--ignore-submodules=") => {
                 opts.ignore = Some(Ignore::parse(value.strip_prefix(b"--ignore-submodules=").unwrap_or_default())?)
             }
+            value if let Some(version) = value.strip_prefix(b"--porcelain=") => {
+                return Err(Error::invalid(format!(
+                    "unsupported porcelain version '{}'",
+                    String::from_utf8_lossy(version)
+                )));
+            }
             _ => return Err(Error::unsupported("status option")),
         }
     }

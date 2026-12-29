@@ -195,6 +195,45 @@ def pin_replaced(fn):
     return run
 
 
+def patch_sources(r):
+    r.write('dir/file', b'parent\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'parent')
+    r.write('dir/file', b'head\n')
+    r.setup('commit', '-qam', 'head')
+    r.write('dir/file', b'local\n')
+    yield step('checkout', '-p', '@', 'dir', data=b'y\nn\n')
+    assert (r.root / 'dir/file').read_bytes() == b'local\n'
+    yield step('checkout', '-p', 'HEAD', 'dir', data=b'y\ny\n')
+    assert (r.root / 'dir/file').read_bytes() == b'head\n'
+    yield step('restore', '-p', '--source=HEAD^...', 'dir', data=b'y\n')
+    assert (r.root / 'dir/file').read_bytes() == b'parent\n'
+    assert r.setup('show', ':dir/file') == b'head\n'
+    r.setup('restore', 'dir/file')
+    yield step('checkout', '-p', 'HEAD^', '--', 'dir', data=b'y\n')
+    assert r.setup('show', ':dir/file') == b'parent\n'
+
+
+def patch_empty(r):
+    seed(r)
+    r.write('empty', b'')
+    r.setup('add', 'empty')
+    r.setup('commit', '-qm', 'empty')
+    r.setup('tag', 'addition')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('checkout', '-p', 'addition', '--', data=b'y\n')
+    assert (r.root / 'empty').read_bytes() == b''
+    yield step('ls-files', '--stage')
+
+
+def patch_invalid(r):
+    seed(r)
+    yield step('-c', 'diff.context=-1', 'add', '-p')
+    for command in ('checkout', 'restore', 'reset'):
+        yield step(command, '-U', '3')
+    yield step('status', '--porcelain=bogus')
+
+
 def patch_hunks(r, command):
     before = b''.join(b'%02d\n' % n for n in range(24))
     after = before.replace(b'03', b'first').replace(b'19', b'second')
@@ -842,6 +881,69 @@ def post_checkout(r):
     yield step('checkout', '-q', 'main')
 
 
+def stash_patch_scope(r):
+    seed(r)
+    # Keep the original stat outside the one-second racy-index window on both sides.
+    os.utime(r.root / 'a', (1577880000, 1577880000))
+    r.setup('update-index', '--refresh')
+    r.write('outside', b'staged\n')
+    r.setup('add', 'outside')
+    r.write('a', b'local\n')
+    yield step('stash', '--patch', 'a', data=b'y\n')
+    assert r.setup('ls-tree', 'refs/stash', 'outside') == b''
+    assert r.setup('show', 'refs/stash^2:outside') == b'staged\n'
+    assert (r.root / 'outside').read_bytes() == b'staged\n'
+
+
+def stash_intent(r):
+    seed(r)
+    r.write('new', b'local\n')
+    r.setup('add', '-N', 'new')
+    yield step('stash')
+    assert (r.root / 'new').read_bytes() == b'local\n'
+    yield step('stash', 'list')
+
+
+def stash_legacy(r):
+    seed(r)
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    r.write('a', b'local\n')
+    r.write('extra', b'untracked\n')
+    yield step('stash', 'save', '-u', '--quiet', 'multiple', 'words')
+    assert not (r.root / 'extra').exists()
+    yield step('stash', 'list')
+    yield step('-c', 'stash.index=true', 'stash', 'apply', '--no-index')
+    assert (r.root / 'extra').read_bytes() == b'untracked\n'
+    yield step('status', '--porcelain=v2')
+    yield step('stash', '-q', 'drop')
+    oid = r.setup('rev-parse', 'refs/stash').strip().decode()
+    r.setup('stash', 'clear')
+    yield step('stash', 'store', '--message=stored entry', oid)
+    yield step('stash', 'list')
+
+
+def stash_labels(r):
+    seed(r)
+    r.write('a', b'stashed\n')
+    r.setup('stash', 'push')
+    r.write('a', b'upstream\n')
+    r.setup('commit', '-qam', 'upstream')
+    yield step('-c', 'merge.conflictStyle=diff3', 'stash', 'apply', '--label-ours=UP', '--label-theirs=WORK')
+    data = (r.root / 'a').read_bytes()
+    assert b'<<<<<<< UP' in data and b'>>>>>>> WORK' in data
+
+
+def clean_root(r):
+    seed(r)
+    r.write('dir/a', b'a')
+    r.setup('add', 'dir/a')
+    r.write('dir/local', b'local')
+    r.write('outside', b'outside')
+    yield step('-C', 'dir', 'clean', '-fd', ':/')
+    assert not (r.root / 'outside').exists() and not (r.root / 'dir/local').exists()
+
+
 def stash_push(r):
     seed(r)
     r.write('a', b'staged')
@@ -1018,7 +1120,7 @@ def mixed_clients(r):
             yield step('reset', '--hard', '-q')
 
 
-def local_merge(r, conflict=False):
+def local_merge(r, conflict=False, style=False):
     r.write('a', b'1\n2\n3\n4\n5\n6\n')
     r.setup('add', '.')
     r.setup('commit', '-qm', 'base')
@@ -1028,7 +1130,11 @@ def local_merge(r, conflict=False):
     r.setup('switch', '-q', 'main')
     r.write('a', b'y\n2\n3\n4\n5\n6\n' if conflict else b'1\n2\n3\n4\n5\ny\n')
     with (r.root / 'a').open('rb'):
-        yield step('checkout' if conflict else 'switch', '-qm', 'other')
+        if style:
+            yield step('checkout', '--merge', '--conflict=diff3', 'other')
+            assert b'||||||| main' in (r.root / 'a').read_bytes()
+        else:
+            yield step('checkout' if conflict else 'switch', '-qm', 'other')
     yield step('stash', 'list')
 
 
@@ -2035,6 +2141,28 @@ def worktree_options(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_move_links(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../original')
+    yield step('worktree', 'move', '--relative-paths', '../original', '../relative')
+    assert (r.base / 'relative/.git').read_bytes().startswith(b'gitdir: ../')
+    yield step('worktree', 'move', '--no-relative-paths', '../relative', '../absolute')
+    assert (r.base / 'absolute/.git').read_bytes().startswith(b'gitdir: /')
+    yield step('worktree', 'list', '-z')
+    yield step('worktree', 'list', '--porcelain', '--verbose')
+
+
+def monitor_flags(r):
+    seed(r)
+    r.write('.git/test-hook', b"#!/bin/sh\nprintf 'fixture-token\\000'\n").chmod(0o755)
+    r.setup('config', 'core.fsmonitor', '.git/test-hook')
+    r.setup('update-index', '--fsmonitor')
+    r.setup('update-index', '--fsmonitor-valid', 'a')
+    yield step('ls-files', '-f')
+    yield step('update-index', '--refresh', '--force-write-index')
+    yield step('ls-files', '-f')
+
+
 def worktree_relative(r):
     branches(r)
     r.setup('config', 'worktree.useRelativePaths', 'true')
@@ -2190,6 +2318,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.overlay-shape': checkout_overlay_shape,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
+         'checkout.patch-sources': patch_sources, 'checkout.patch-empty': patch_empty,
+         'checkout.patch-invalid': patch_invalid, 'checkout.merge-style': lambda r: local_merge(r, True, True),
+         'stash.legacy': stash_legacy, 'stash.labels': stash_labels, 'clean.root': clean_root,
+         'stash.patch-scope': stash_patch_scope, 'stash.intent': stash_intent,
+         'worktree.move-links': worktree_move_links, 'ls-files.monitor-flags': monitor_flags,
          'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
          'stash.nested-untracked': stash_nested_untracked,
          'switch.sparse-index': lambda r: sparse_transition(r, True, 'switch'),

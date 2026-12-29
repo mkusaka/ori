@@ -28,6 +28,7 @@ struct Options {
     unmerged: bool,
     tags: bool,
     valid: bool,
+    fsmonitor: bool,
     zero: bool,
     error_unmatch: bool,
     full: bool,
@@ -107,6 +108,10 @@ impl Options {
                             b'u' => opts.unmerged = true,
                             b't' => opts.tags = true,
                             b'v' => opts.valid = true,
+                            b'f' => {
+                                opts.tags = true;
+                                opts.fsmonitor = true;
+                            }
                             b'z' => opts.zero = true,
                             _ => return Err(Error::unsupported("ls-files option")),
                         }
@@ -267,7 +272,8 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             format::render(fields, entry, self.store, &self.name, id, &mut self.bytes)?;
         } else {
             if self.opts.tags || self.opts.valid {
-                let lower = self.opts.valid && entry.flags.assume_valid;
+                let lower =
+                    self.opts.valid && entry.flags.assume_valid || self.opts.fsmonitor && entry.flags.fsmonitor_valid;
                 self.bytes.push(if lower { tag.to_ascii_lowercase() } else { tag });
                 self.bytes.push(b' ');
             }

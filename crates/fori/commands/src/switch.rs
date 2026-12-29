@@ -36,6 +36,7 @@ struct Options<'a> {
     force: bool,
     preserve_ignored: bool,
     merge: bool,
+    style: Option<fori_diff::text::merge::Style>,
     detach: bool,
     orphan: bool,
     create_log: bool,
@@ -88,6 +89,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         fori_core::trace::mode("patch");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, rest);
     }
+    crate::add::patch::check_standalone(args)?;
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
         let (before, rest) = args.split_at(pos);
         if before.len() > 1 && before.iter().all(|arg| !arg.as_bytes().starts_with(b"-")) {
@@ -226,6 +228,17 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 opts.create = Some(branch.as_bytes());
                 opts.orphan = true;
             }
+            b"--no-merge" => {
+                opts.merge = false;
+                opts.style = None;
+            }
+            b"--no-conflict" => opts.style = None,
+            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
+                let Some(style) = crate::restore::conflict::option(value, &mut args) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.style = Some(style);
+            }
             b"--merge" | b"-m" | b"-qm" | b"-mq" => {
                 opts.merge = true;
                 opts.quiet |= matches!(arg.as_bytes(), b"-qm" | b"-mq");
@@ -266,6 +279,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     if opts.create_log && (opts.orphan || opts.create.is_none()) {
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
+    opts.merge |= opts.style.is_some();
     if opts.merge && (opts.discard || opts.orphan) {
         return Err(Error::invalid("incompatible checkout merge options"));
     }
@@ -417,7 +431,7 @@ fn resolve<H: HashKind>(
     Ok(Destination { id, branch, label, start, existing })
 }
 
-fn checkout_base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Id<H>> {
+pub(super) fn checkout_base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Id<H>> {
     let invalid = || Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(name)));
     let pos = name.windows(3).position(|w| w == b"...").ok_or_else(invalid)?;
     let (a, rest) = name.split_at(pos);
@@ -631,9 +645,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             return Ok(if opts.discard { ExitStatus::Fatal } else { ExitStatus::Failure });
         };
         let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
-        let labels = [label, target.label.as_slice(), b"local".as_slice()];
+        let mut options = crate::merge::settings(&ctx.repo.config)?;
+        options.labels = [label, target.label.as_slice(), b"local".as_slice()];
+        if let Some(style) = opts.style {
+            options.style = style;
+        }
         let ignored = if opts.preserve_ignored { Ignored::Preserve } else { Ignored::Overwrite };
-        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, labels, ignored)? else {
+        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, options, ignored)?
+        else {
             return Ok(ExitStatus::Failure);
         };
         conflict = unmerged;
