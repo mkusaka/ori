@@ -1,9 +1,10 @@
 //! Git's files backend has no repository-wide writer lock. Like upstream,
 //! migration requires exclusive use. Detect changes before switching and keep
-//! the old image until the format change is durable in config.
+//! the old image until the format change is published in config.
 use crate::{Context, config};
 use fori_core::{ClosedLock, Error, HashKind, Result};
 use fori_refs::RefName;
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -89,33 +90,45 @@ impl Prepared<'_> {
         if inventory(root, !tables)? != old {
             return Err(Error::invalid("reference store changed during migration"));
         }
-        let backup = stage.dir.join("old");
-        mkdir(&backup)?;
-        let mut moved = Vec::new();
+        // Discovery needs HEAD and refs/ even with reftable. Exchange them
+        // only while reftable is active: there they are just placeholders.
         let mut installed = Vec::new();
+        // Refuse filesystems without atomic exchange before the first change.
+        for _ in 0..2 {
+            rename(&stage.dir.join("HEAD"), &stage.dir.join("refs"), true)?;
+        }
         stage.keep = true;
         let result = (|| {
-            for key in old.keys().filter(|p| p.components().count() == 1) {
-                rename(&root.join(key), &backup.join(key))?;
-                moved.push(key);
-            }
-            if inventory(&backup, !tables)? != old {
-                return Err(Error::invalid("reference store changed during migration"));
-            }
             for key in &new {
-                rename(&stage.dir.join(key), &root.join(key))?;
-                installed.push(key);
+                let shared = old.contains_key(Path::new(key));
+                if tables && shared {
+                    continue;
+                }
+                rename(&stage.dir.join(key), &root.join(key), shared)?;
+                installed.push((key, shared));
+            }
+            // On the way to files the old discovery stubs are now in the stage.
+            if inventory_with_stubs(root, !tables, &stage.dir)? != old {
+                return Err(Error::invalid("reference store changed during migration"));
             }
             lock.commit()
         })();
         if let Err(err) = result {
-            for key in installed.into_iter().rev() {
-                rename(&root.join(key), &stage.dir.join(key))?;
-            }
-            for key in moved.into_iter().rev() {
-                rename(&backup.join(key), &root.join(key))?;
+            for (key, shared) in installed.into_iter().rev() {
+                rename(&root.join(key), &stage.dir.join(key), shared)?;
             }
             return Err(err);
+        }
+        // Config now selects the complete new store. Never roll it back.
+        // Assemble the old image in the stage and check it before deletion.
+        for key in old.keys().filter(|p| p.components().count() == 1) {
+            let shared = new.contains(key.as_os_str());
+            if tables || !shared {
+                rename(&root.join(key), &stage.dir.join(key), shared)?;
+            }
+        }
+        if inventory(&stage.dir, !tables)? != old {
+            return Err(Error::invalid("reference store changed during migration"));
         }
         stage.keep = false;
         Ok(())
@@ -124,18 +137,22 @@ impl Prepared<'_> {
 fn mkdir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| Error::io("create migration directory", path, e))
 }
-fn rename(src: &Path, dst: &Path) -> Result<()> {
-    fs::rename(src, dst).map_err(|e| Error::io("move reference storage", src, e))
+fn rename(src: &Path, dst: &Path, shared: bool) -> Result<()> {
+    let flags = if shared { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
+    renameat_with(CWD, src, CWD, dst, flags).map_err(|e| Error::io("move reference storage", src, e.into()))
 }
 
 // Never discard an unrelated file, symlink, outstanding lock or stale table.
 fn inventory(root: &Path, tables: bool) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    inventory_with_stubs(root, tables, root)
+}
+fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let mut result = BTreeMap::new();
-    let mut dirs = vec![root.to_owned()];
-    while let Some(dir) = dirs.pop() {
+    let mut dirs = vec![(root, root.to_owned())];
+    while let Some((base, dir)) = dirs.pop() {
         for entry in fs::read_dir(&dir).map_err(|e| Error::io("list reference storage", &dir, e))? {
             let path = entry.map_err(|e| Error::io("list reference storage", &dir, e))?.path();
-            let rel = path.strip_prefix(root).map_err(|_| Error::invalid("reference outside repository"))?;
+            let rel = path.strip_prefix(base).map_err(|_| Error::invalid("reference outside repository"))?;
             let bytes = rel.as_os_str().as_bytes();
             if dir == root
                 && let Some(key) = bytes.strip_suffix(b".lock")
@@ -153,6 +170,8 @@ fn inventory(root: &Path, tables: bool) -> Result<BTreeMap<PathBuf, Option<Vec<u
             {
                 continue;
             }
+            let base = if tables && matches!(bytes, b"HEAD" | b"refs") { stubs } else { base };
+            let path = base.join(rel);
             let meta = fs::symlink_metadata(&path).map_err(|e| Error::io("stat reference storage", &path, e))?;
             if meta.is_dir() {
                 if !(matches!(bytes, b"refs" | b"logs" | b"reftable")
@@ -161,7 +180,7 @@ fn inventory(root: &Path, tables: bool) -> Result<BTreeMap<PathBuf, Option<Vec<u
                     return Err(Error::invalid("unexpected directory in reference store"));
                 }
                 result.insert(rel.to_owned(), None);
-                dirs.push(path);
+                dirs.push((base, path));
                 continue;
             }
             if !meta.is_file() {

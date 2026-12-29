@@ -288,13 +288,34 @@ def write_sites(trace, *, transport=False):
             yield op, counts[op]
 
 
-def effect_trial(opts, writer, site=None, *, probe=False):
+def migration_state(r):
+    logs = r.git('reflog list').splitlines()
+    return (r.git('show-ref --head'), r.git('symbolic-ref HEAD'),
+            {name: r.git(['reflog', 'show', '--date=raw', '--format=%gD:%H:%gn:%ge:%gs', name]) for name in logs})
+
+
+def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
     import overlap
     with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
-        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False)
+        base = Path(td).resolve()
+        initial = None
+        if kind:
+            initial = Repo(base / 'seed', opts.upstream, kind)
+            for name in ('one', 'two'):
+                initial.write(name, (name + '\n').encode())
+                initial.setup('add', name)
+                initial.setup('commit', '-qm', name)
+            initial.a, initial.b = initial.setup('rev-parse', 'HEAD^', 'HEAD').decode().splitlines()
+        r = overlap.Repo(base, opts.fori, {}, False, seed=initial)
         cmd, data = stack.enter_context(writers.fixture(r, writer))
         tip = r.oid()
+        if kind:
+            r.git('tag first HEAD^')
+            r.git('pack-refs --all')
         r.git('branch keep-tip')
+        if kind:
+            r.git('symbolic-ref refs/remotes/origin/HEAD refs/heads/main')
+            before = migration_state(r)
         stage = r.git('ls-files -s -- one')
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
@@ -323,9 +344,13 @@ def effect_trial(opts, writer, site=None, *, probe=False):
             raise RuntimeError('foreign lock changed')
         lock.unlink()
         trace = '' if probe else log.read_text(errors='replace')
+        if kind and migration_state(r) != before:
+            raise RuntimeError('changed refs or reflogs during migration')
         if site is None:
             if p.returncode:
                 raise RuntimeError(('baseline', p.returncode, p.stderr[:200]))
+            if kind and r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
+                raise RuntimeError('migration did not switch formats')
             if writer == 'backfill':
                 r.git('cat-file -e ' + r.missing)
         else:
@@ -372,28 +397,30 @@ def effects(opts):
     # overlap binds its default executable when defining Repo.run.
     os.environ['FORI_GIT'] = str(opts.upstream)
     failures = planned = recovered = 0
-    for writer in opts.effects:
+    trials = [(w, k) for w in opts.effects for k in (KINDS if w == 'refs-migrate' else [None])]
+    for writer, kind in trials:
+        label = f'{writer} {kind}' if kind else writer
         began = time.monotonic()
         previous = recovered
         try:
-            sites = effect_trial(opts, writer, probe=opts.probe)
-            print(writer, 'baseline ok', len(sites), 'sites')
+            sites = effect_trial(opts, writer, probe=opts.probe, kind=kind)
+            print(label, 'baseline ok', len(sites), 'sites')
             if not sites and not opts.probe:
                 raise RuntimeError('no write sites')
         except Exception as exc:
             failures += 1
-            print('FAIL', writer, 'baseline', repr(exc))
+            print('FAIL', label, 'baseline', repr(exc))
             continue
         planned += len(sites)
         for site in sites:
             try:
-                effect_trial(opts, writer, site)
+                effect_trial(opts, writer, site, kind=kind)
                 recovered += 1
             except Exception as exc:
                 failures += 1
-                print('FAIL', writer, site, repr(exc))
+                print('FAIL', label, site, repr(exc))
         what = 'fixture only' if opts.probe else f'{recovered-previous}/{len(sites)} recovered'
-        print(f'{writer}: {what} in {time.monotonic()-began:.1f}s')
+        print(f'{label}: {what} in {time.monotonic()-began:.1f}s')
     print('writers', len(opts.effects), 'planned', planned, 'recovered', recovered, 'failures', failures)
     return int(bool(failures))
 

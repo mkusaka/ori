@@ -332,7 +332,8 @@ def prepare(r, name):
         r.git('notes --ref=other add -m second HEAD')
         cmd = 'notes merge other'
     elif name == 'refs-migrate':
-        cmd = 'refs migrate --ref-format=reftable'
+        target = 'files' if (r.dot / 'reftable').is_dir() else 'reftable'
+        cmd = 'refs migrate --ref-format=' + target
     elif name == 'maintenance-pack':
         cmd = 'maintenance run --task=pack-refs'
     elif name == 'graph-expire':
