@@ -165,7 +165,7 @@ impl<H: HashKind> Fresh<H> {
         branch: Option<&[u8]>,
         refs: Option<fori_repo::RefStorage>,
     ) -> Result<()> {
-        if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
+        if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("submodule destination changed"));
@@ -226,7 +226,7 @@ impl<H: HashKind> Fresh<H> {
         Self::inspect(
             Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides },
             ctx.root()?,
-            &ctx.repo.layout.common_dir,
+            &ctx.repo.layout.git_dir,
             request,
             if recursive { Some(0) } else { None },
             &mut budget,
@@ -246,7 +246,7 @@ impl<H: HashKind> Fresh<H> {
         }
         let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides };
         let root = ctx.root()?;
-        let common = &ctx.repo.layout.common_dir;
+        let common = &ctx.repo.layout.git_dir;
         let inspect = |request: Request<'_, H>| {
             let (dir, admin) = locations(root, common, request.path, request.name)?;
             if admin.try_exists().map_err(|e| Error::io("inspect", &admin, e))? {
@@ -457,7 +457,7 @@ impl<H: HashKind> Fresh<H> {
         let source = match self.source {
             Source::Clone(source) => source,
             Source::Retained(plan) => {
-                if locations(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
+                if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
                     != (self.dir.clone(), self.admin.clone())
                 {
                     return Err(Error::invalid("retained submodule destination changed"));
@@ -478,7 +478,7 @@ impl<H: HashKind> Fresh<H> {
                 return Ok(());
             }
         };
-        if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
+        if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("submodule destination changed"));

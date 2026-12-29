@@ -69,22 +69,20 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     });
     if iter.next().is_some()
         || !ctx.repo.layout.prefix.is_empty()
-        || path.starts_with(b"./")
         || path.starts_with(b"/")
         || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':'))
     {
         return Err(Error::unsupported("submodule add path syntax"));
     }
-    let path = path.strip_suffix(b"/").unwrap_or(path);
-    // The command-line path is normalized by Git before becoming a
-    // manifest entry. Never use its raw spelling for filesystem access.
+    // Use the same repository-relative spelling for the gitlink, manifest and gitdir.
+    let normalized = crate::revision::prefix_path(b"", path)?;
+    let path = normalized.as_slice();
     if path.contains(&b'\\')
         || path.contains(&b':')
             && (explicit.is_none()
                 || !mapping::literal_colon(path)
                 || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
         || name.is_some_and(|n| n.contains(&b':') && n != path)
-        || path.split(|b| *b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
     {
         return Err(Error::unsupported("submodule add path normalization"));
     }

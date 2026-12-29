@@ -29,7 +29,7 @@ impl Provider {
         }
     }
 
-    fn command(self, ctx: &Context<'_>) -> Command {
+    fn command(self, ctx: &Context<'_>) -> Result<Command> {
         let config = &ctx.repo.config;
         let program = match self {
             Self::OpenPgp => config
@@ -40,10 +40,10 @@ impl Provider {
             Self::X509 => config.get("gpg.x509.program").unwrap_or(b"gpgsm"),
             Self::Ssh => config.get("gpg.ssh.program").unwrap_or(b"ssh-keygen"),
         };
-        let mut command = Command::new(OsStr::from_bytes(program));
+        let mut command = Command::new(interpolate(program)?);
         command.current_dir(ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir));
         ctx.repo.child_env(&mut command);
-        command
+        Ok(command)
     }
 }
 
@@ -80,7 +80,7 @@ pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Res
                 identity.iter().rposition(|&b| b == b'>').ok_or_else(|| Error::invalid("invalid signing identity"))?;
             identity.get(..=end).ok_or_else(|| Error::invalid("invalid signing identity"))?
         };
-        let mut command = provider.command(ctx);
+        let mut command = provider.command(ctx)?;
         command.args(["--status-fd=2", "-bsau"]).arg(OsStr::from_bytes(key));
         let output = child::capture(command, payload)?;
         if !output.status.success()
@@ -109,7 +109,7 @@ pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Res
 }
 
 fn ssh_sign(ctx: &Context<'_>, payload: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-    let mut command = Provider::Ssh.command(ctx);
+    let mut command = Provider::Ssh.command(ctx)?;
     command.args(["-Y", "sign", "-n", "git", "-f"]);
     let literal = key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key));
     let file;
@@ -227,7 +227,7 @@ fn inspect(
     }
     let provider =
         if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") { Provider::X509 } else { Provider::OpenPgp };
-    let mut command = provider.command(ctx);
+    let mut command = provider.command(ctx)?;
     if provider == Provider::OpenPgp {
         command.arg("--keyid-format=long");
     }
@@ -282,13 +282,13 @@ fn ssh_verify(
         .and_then(|t| jiff::Timestamp::from_second(t).ok())
         .ok_or_else(|| Error::invalid("invalid signature time"))?;
     let option = format!("verify-time={}", time.strftime("%Y%m%d%H%M%SZ"));
-    let mut find = Provider::Ssh.command(ctx);
+    let mut find = Provider::Ssh.command(ctx)?;
     find.args(["-Y", "find-principals", "-f"]).arg(&allowed).arg("-s").arg(signature).arg("-O").arg(&option);
     let output = child::capture(find, b"")?;
     if !output.status.success() || output.stdout.is_empty() {
         // An unknown signer may still have a well-formed signature. Report
         // what ssh-keygen found, but never grant trust from this check.
-        let mut describe = Provider::Ssh.command(ctx);
+        let mut describe = Provider::Ssh.command(ctx)?;
         describe.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(signature).arg("-O").arg(&option);
         let result = child::capture(describe, payload)?;
         for bytes in [&result.stdout, &output.stderr, &result.stderr] {
@@ -297,7 +297,7 @@ fn ssh_verify(
         return Ok(None);
     }
     for principal in output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
-        let mut command = Provider::Ssh.command(ctx);
+        let mut command = Provider::Ssh.command(ctx)?;
         command
             .args(["-Y", "verify", "-n", "git", "-f"])
             .arg(&allowed)

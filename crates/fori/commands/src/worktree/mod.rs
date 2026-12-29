@@ -121,7 +121,7 @@ fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
         }
         let link = if pruning {
             // A stray directory or backlink alone is not proof of ownership.
-            if ["locked", "HEAD.lock", "gitdir.lock"]
+            if ["locked", "HEAD.lock", "gitdir.lock", "modules"]
                 .iter()
                 .any(|name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound))
             {

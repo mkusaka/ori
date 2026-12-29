@@ -55,6 +55,21 @@ impl Fixture {
         assert!(self.setup(&["show", ":.gitmodules"])?.stdout.is_empty());
         assert_eq!(self.setup(&["status", "--porcelain", "-uno"])?.stdout, b"M  .gitmodules\nD  sub\n");
         self.setup(&["fsck", "--full"])?;
+
+        // Force does not prove ownership of an embedded or stranded child repository.
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        self.setup(&["init", "-q", "linked/sub"])?;
+        self.write("linked/sub/valuable", b"keep")?;
+        let remove = ["worktree", "remove", "--force", "linked"];
+        assert!(!self.command(true)?.args(remove).output()?.status.success());
+        assert_eq!(fs::read(self.dir.join("linked/sub/valuable"))?, b"keep");
+        fs::rename(self.dir.join("linked"), self.dir.join("gone"))?;
+        let retained = ".git/worktrees/linked/modules/child";
+        fs::create_dir_all(self.dir.join(retained))?;
+        self.write(&format!("{retained}/valuable"), b"keep")?;
+        assert!(!self.command(true)?.args(remove).output()?.status.success());
+        self.driver(&["worktree", "prune", "--expire", "now"])?;
+        assert_eq!(fs::read(self.dir.join(retained).join("valuable"))?, b"keep");
         Ok(())
     }
 }

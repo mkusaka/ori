@@ -195,6 +195,10 @@ impl<'a> OwnedRegistration<'a> {
     fn check(&self) -> Result<()> {
         let dir = &self.wt.dir;
         let link = self.wt.root.join(".git");
+        // A superproject backlink alone does not establish ownership of child repositories.
+        if !dir.join("modules").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(Error::invalid("worktree registration contains submodules"));
+        }
         if !unchanged(dir, &self.directory)
             || canonical(dir)? != *dir
             || !unchanged(self.pointer.path(), self.pointer.file())

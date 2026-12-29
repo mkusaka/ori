@@ -95,7 +95,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
                 return Err(Error::unsupported("deinit nonempty unpopulated directory"));
             }
-            let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
+            let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
             let file = mapping::directory(&modules, module.name)?.join("config");
             if !file.try_exists().map_err(|e| Error::io("inspect", &file, e))? {
                 return Err(Error::unsupported("deinit missing submodule config"));
@@ -142,7 +142,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             }
         }
     }
-    selection.finish()?;
+    if !selection.matched(paths) {
+        return Ok(ExitStatus::Failure);
+    }
     // Even creating and dropping a lock changes directory timestamps. All
     // unsupported cases must be resolved before acquiring the first one.
     if config != original {

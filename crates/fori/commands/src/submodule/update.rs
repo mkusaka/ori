@@ -133,7 +133,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         register: false,
         warnings: Vec::new(),
     };
-    plan.visit(ctx, paths, 0)?;
+    if !plan.visit(ctx, paths, 0)? {
+        return Ok(ExitStatus::Failure);
+    }
     if plan.descendants.is_none() && !plan.changes.is_empty() && (!plan.clones.is_empty() || plan.register) {
         return Err(Error::unsupported("mixed submodule update and registration or clone"));
     }
@@ -141,7 +143,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
     if plan.register {
         let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
-        super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)?;
+        if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
+            return Ok(ExitStatus::Failure);
+        }
     }
     let top = ctx.cwd.clone();
     for clone in plan.clones {
@@ -220,7 +224,7 @@ impl<H: HashKind> Plan<H> {
             self.warnings.extend_from_slice(b"' not initialized\nMaybe you want to use 'update --init'?\n");
         }
     }
-    fn visit(&mut self, ctx: &Context<'_>, paths: &[OsString], depth: u8) -> Result<()> {
+    fn visit(&mut self, ctx: &Context<'_>, paths: &[OsString], depth: u8) -> Result<bool> {
         if depth >= 32 {
             return Err(Error::invalid("submodule recursion too deep"));
         }
@@ -387,7 +391,9 @@ impl<H: HashKind> Plan<H> {
                 self.visit(&child, &[], depth + 1)?;
             }
         }
-        selection.finish()?;
+        if !selection.matched(paths) {
+            return Ok(false);
+        }
         if depth == 0 {
             let limit = match self.opts.jobs {
                 Some(n) => n,
@@ -405,6 +411,6 @@ impl<H: HashKind> Plan<H> {
                 .collect();
             self.clones = Fresh::batch(ctx, requests, self.opts.recursive, self.opts.no_fetch, width)?;
         }
-        Ok(())
+        Ok(true)
     }
 }

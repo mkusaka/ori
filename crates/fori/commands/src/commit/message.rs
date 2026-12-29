@@ -201,7 +201,7 @@ impl Options {
                 b"--amend" => opts.amend = true,
                 b"--no-post-rewrite" => opts.skip_rewrite_hook = true,
                 b"--post-rewrite" => opts.skip_rewrite_hook = false,
-                b"--no-verify" => opts.verify = false,
+                b"--verify" | b"--no-verify" => opts.verify = flag == b"--verify",
                 b"--quiet" => opts.quiet = true,
                 b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
                 b"--no-verbose" => verbose = Some(0),

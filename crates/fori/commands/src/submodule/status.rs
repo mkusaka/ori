@@ -81,14 +81,17 @@ fn describe_name<H: HashKind>(child: &mut Context<'_>, id: Id<H>) -> Result<()> 
         Ok(())
     })?;
     if tags {
-        for args in [std::slice::from_ref(&arg), &[OsString::from("--tags"), arg.clone()][..]] {
+        for args in [
+            std::slice::from_ref(&arg),
+            &[OsString::from("--tags"), arg.clone()][..],
+            &[OsString::from("--contains"), arg.clone()][..],
+        ] {
             match describe::run(child, args) {
                 Ok(_) => return Ok(()),
                 Err(e) if matches!(e.reason(), Reason::Invalid(_)) => (),
                 Err(e) => return Err(e),
             }
         }
-        return Err(Error::unsupported("submodule describe --contains"));
     }
     describe::run(child, &["--all".into(), "--always".into(), arg])?;
     Ok(())

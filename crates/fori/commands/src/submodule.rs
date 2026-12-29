@@ -104,18 +104,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if op == Operation::Sync {
         let mut plan = sync::Plan { quiet, recursive, ..Default::default() };
-        match ctx.repo.layout.format {
+        let matched = match ctx.repo.layout.format {
             Format::Sha1 => plan.visit::<Sha1>(ctx, &paths, None, 0)?,
             Format::Sha256 => plan.visit::<Sha256>(ctx, &paths, None, 0)?,
+        };
+        if !matched {
+            return Ok(ExitStatus::Failure);
         }
         plan.prepare()?.publish()?;
         ctx.out.write_all(&plan.messages).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
     let mut listing = status::Listing { quiet, cached, recursive, ..Default::default() };
-    match ctx.repo.layout.format {
+    let matched = match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, op, &mut listing, &paths, 0)?,
         Format::Sha256 => execute::<Sha256>(ctx, op, &mut listing, &paths, 0)?,
+    };
+    if !matched {
+        return Ok(ExitStatus::Failure);
     }
     ctx.out.write_all(&listing.bytes).map_err(output_error)?;
     Ok(ExitStatus::Success)
@@ -147,7 +153,7 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if ctx.repo.config.raw(&key).is_some() || ctx.repo.config.raw("extensions.submodulepathconfig").is_some() {
             return Err(Error::unsupported("configured submodule gitdir"));
         }
-        let path = layout.common_dir.join("modules").join(name);
+        let path = layout.git_dir.join("modules").join(name);
         let relative = path.strip_prefix(ctx.root()?).unwrap_or(&path);
         ctx.out.write_all(relative.as_os_str().as_bytes()).map_err(output_error)?;
         ctx.out.write_all(b"\n").map_err(output_error)?;
@@ -180,7 +186,7 @@ fn execute<H: HashKind>(
     listing: &mut status::Listing,
     paths: &[OsString],
     depth: u8,
-) -> Result<()> {
+) -> Result<bool> {
     let root = ctx.root()?;
     let mut selection = Selection::new(ctx, paths)?;
     let (image, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
@@ -244,9 +250,11 @@ fn execute<H: HashKind>(
         }
         links.push((entry, module, key, active, resolved));
     }
-    selection.finish()?;
+    if !selection.matched(paths) {
+        return Ok(false);
+    }
     if op == Operation::Status || links.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     if !ctx.repo.layout.common_dir.join("config").symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(Error::invalid("expected regular repository config"));
@@ -281,5 +289,5 @@ fn execute<H: HashKind>(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }

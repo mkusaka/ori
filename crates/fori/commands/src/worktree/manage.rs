@@ -447,15 +447,23 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         return Err(Error::invalid("invalid linked worktree"));
     }
     let pins = LinkedRoot::pin(wt)?;
-    if exists(&wt.dir.join("modules"))? {
-        return Err(Error::unsupported("worktree with submodules"));
+    let populated = || {
+        if dest.is_none() && force > 0 {
+            Error::unsupported("forced removal without proof of submodule ownership")
+        } else {
+            Error::invalid("working trees containing submodules cannot be moved or removed")
+        }
+    };
+    if !wt.dir.join("modules").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(populated());
     }
-    if dest.is_some() || force == 0 {
-        let base = Snapshot::<H>::read(&wt.dir.join("index"))?;
-        for slot in base.index.slots() {
-            let entry = base.index.entry(slot)?;
-            if entry.mode == 0o160000 && exists(&wt.root.join(OsStr::from_bytes(entry.path)).join(".git"))? {
-                return Err(Error::unsupported("worktree with populated submodules"));
+    let base = Snapshot::<H>::read(&wt.dir.join("index"))?;
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if entry.mode == 0o160000 {
+            let dot = wt.root.join(OsStr::from_bytes(entry.path)).join(".git");
+            if !dot.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(populated());
             }
         }
     }

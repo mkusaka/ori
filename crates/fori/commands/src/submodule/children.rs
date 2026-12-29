@@ -84,7 +84,7 @@ pub(crate) fn retained<H: HashKind>(
     path: &[u8],
     overrides: &[std::ffi::OsString],
 ) -> Result<Option<Repository>> {
-    let modules = mapping::directory(&repo.layout.common_dir, b"modules")?;
+    let modules = mapping::directory(&repo.layout.git_dir, b"modules")?;
     if !modules.try_exists().map_err(|e| Error::io("inspect", &modules, e))? {
         return Ok(None);
     }
@@ -142,7 +142,7 @@ pub(crate) fn check_refresh(parent: &Repository, child: &Repository, path: &[u8]
         let cfg = mapping::read(root)?.unwrap_or_default();
         let entries = mapping::by_path(&cfg)?;
         let name = entries.get(path).map_or(path, |entry| entry.name);
-        let modules = mapping::directory(&parent.layout.common_dir, b"modules")?;
+        let modules = mapping::directory(&parent.layout.git_dir, b"modules")?;
         if layout.git_dir != mapping::directory(&modules, name)? {
             return Err(Error::unsupported("external submodule refresh"));
         }
@@ -215,7 +215,7 @@ impl FetchLink {
                 return Err(Error::invalid("invalid submodule repository"));
             }
         }
-        let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
+        let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
         let dir = mapping::directory(&modules, &self.name)?;
         if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
             return Ok(None);
@@ -285,7 +285,7 @@ impl Children {
 
     pub(crate) fn reconnect(&self, ctx: &Context<'_>, path: &[u8]) -> Result<Repository> {
         let name = self.0.get(path).ok_or_else(|| Error::invalid("unknown submodule"))?;
-        let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
+        let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
         let dir = mapping::directory(&modules, name)?;
         if dir.ancestors().take_while(|p| *p != modules).skip(1).any(|p| p.join("HEAD").exists()) {
             return Err(Error::invalid(format!("'{}' is inside git dir of another submodule", dir.display())));

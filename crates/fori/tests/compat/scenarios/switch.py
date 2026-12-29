@@ -2141,6 +2141,85 @@ def worktree_options(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def module_source(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '--object-format=' + r.algo, '../child')
+
+
+def linked_modules(r):
+    module_source(r)
+    for version in (b'one', b'two'):
+        r.write('../child/a', version)
+        r.setup('-C', '../child', 'add', 'a')
+        r.setup('-C', '../child', 'commit', '-qm', version.decode())
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '../child', 'sub')
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    r.setup('commit', '-qam', 'one')
+    r.setup('-C', 'sub', 'checkout', '-q', 'origin/HEAD')
+    r.setup('commit', '-qam', 'two')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    main = r.root / '.git/modules/sub/config'
+    original = main.read_bytes()
+    yield step(*permit, '-C', '../linked', 'submodule', 'update', '--init')
+    assert (r.root / '.git/worktrees/linked/modules/sub/config').is_file()
+    yield step('-C', '../linked', 'checkout', '--recurse-submodules', 'HEAD^')
+    assert (r.base / 'linked/sub/a').read_bytes() == b'one'
+    assert (r.root / 'sub/a').read_bytes() == b'two' and main.read_bytes() == original
+    yield step('worktree', 'move', '../linked', '../moved')
+    yield step('worktree', 'remove', '../linked')
+    assert (r.base / 'linked/sub/a').read_bytes() == b'one'
+
+
+def normalized_module(r):
+    seed(r)
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'initial')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', './skip/../sub//./')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.path') == b'sub\n'
+    assert not (r.root / 'skip').exists()
+    yield step('ls-files', '--stage')
+
+
+def module_contains(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    for name in ('first', 'last'):
+        r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', name)
+    r.setup('-C', 'sub', 'tag', 'future')
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    r.setup('submodule', 'add', './sub', 'sub')
+    yield step('submodule', 'status', '--recursive')
+
+
+def unknown_module(r):
+    seed(r)
+    for action in ('status', 'init', 'sync', 'update', 'deinit'):
+        yield step('submodule', action, 'missing', 'other')
+
+
+def commit_verify(r):
+    seed(r)
+    r.write('.git/hooks/commit-msg', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    yield step('commit', '--allow-empty', '-n', '--verify', '-m', 'rejected')
+    assert r.setup('log', '-1', '--format=%s') == b'first\n'
+    yield step('commit', '--allow-empty', '--verify', '-n', '-m', 'accepted')
+
+
+def commit_program(r):
+    seed(r)
+    r.write('../signer', b'''#!/bin/sh
+cat >/dev/null
+echo '[GNUPG:] SIG_CREATED fixture' >&2
+echo '-----BEGIN PGP SIGNATURE-----'
+echo 'fixture'
+echo '-----END PGP SIGNATURE-----'
+''').chmod(0o755)
+    yield step('-c', 'gpg.program=~/signer', 'commit', '-S', '--allow-empty', '-m', 'signed')
+    assert b'gpgsig' in r.setup('cat-file', 'commit', 'HEAD')
+
+
 def worktree_move_links(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--detach', '../original')
@@ -2323,6 +2402,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.legacy': stash_legacy, 'stash.labels': stash_labels, 'clean.root': clean_root,
          'stash.patch-scope': stash_patch_scope, 'stash.intent': stash_intent,
          'worktree.move-links': worktree_move_links, 'ls-files.monitor-flags': monitor_flags,
+         'worktree.linked-modules': linked_modules,
+         'submodule.unknown-paths': unknown_module,
+         'submodule.normalized-path': normalized_module,
+         'submodule.contains': module_contains,
+         'commit.verify-order': commit_verify,
+         'commit.home-program': commit_program,
          'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
          'stash.nested-untracked': stash_nested_untracked,
          'switch.sparse-index': lambda r: sparse_transition(r, True, 'switch'),

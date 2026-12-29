@@ -58,7 +58,7 @@ pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]
     let dot = dir.join(".git");
     match dot.symlink_metadata() {
         Ok(m) if m.is_file() => {
-            let modules = mapping::directory(&repo.layout.common_dir, b"modules")?;
+            let modules = mapping::directory(&repo.layout.git_dir, b"modules")?;
             let expected = mapping::directory(&modules, name)?;
             // Resolve the pointer without loading configuration from an
             // untrusted location outside this superproject.

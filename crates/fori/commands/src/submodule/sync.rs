@@ -87,7 +87,7 @@ impl Plan {
         paths: &[std::ffi::OsString],
         base: Option<&[u8]>,
         depth: u8,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (snapshot, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
         let manifest = super::mapping::load(ctx, &snapshot)?;
         let modules = super::mapping::by_path(&manifest)?;
@@ -105,7 +105,7 @@ impl Plan {
                 self.add::<H>(ctx, e.path, module.name, module.url.unwrap_or_default(), base, depth)?;
             }
         }
-        selection.finish()
+        Ok(selection.matched(paths))
     }
 
     pub(super) fn prepare(&self) -> Result<Configs> {
