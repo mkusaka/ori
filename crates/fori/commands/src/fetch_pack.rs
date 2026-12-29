@@ -107,7 +107,7 @@ fn diagnose(ctx: &mut Context<'_>, url: &[u8]) -> Result<ExitStatus> {
                 output.extend_from_slice(b"ssh\nDiag: userandhost=");
                 output.extend_from_slice(host.as_bytes());
                 output.extend_from_slice(b"\nDiag: port=");
-                output.extend_from_slice(port.map(|p| p.to_string()).as_deref().unwrap_or("NONE").as_bytes());
+                output.extend_from_slice(port.as_deref().unwrap_or("NONE").as_bytes());
                 output.extend_from_slice(b"\nDiag: path=");
                 output.extend_from_slice(path.as_bytes());
             }

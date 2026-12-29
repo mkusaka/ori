@@ -220,12 +220,12 @@ pub struct Ssh {
 }
 impl Ssh {
     pub fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
-        self.service(host, port, path, Service::Fetch(Version::V2), Path::new("."))
+        self.service(host, port.map(|p| p.to_string()).as_deref(), path, Service::Fetch(Version::V2), Path::new("."))
     }
     pub(crate) fn service(
         &self,
         host: &OsStr,
-        port: Option<u16>,
+        port: Option<&str>,
         path: &OsStr,
         service: Service<'_>,
         cwd: &Path,
@@ -278,7 +278,7 @@ impl Ssh {
                 c.arg("-batch");
             }
             if let Some(p) = port {
-                c.arg(if kind == Variant::Open { "-p" } else { "-P" }).arg(p.to_string());
+                c.arg(if kind == Variant::Open { "-p" } else { "-P" }).arg(p);
             }
             c.arg(host);
             c

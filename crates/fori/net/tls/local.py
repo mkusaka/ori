@@ -98,6 +98,28 @@ def partial():
         assert (b'ls-remote> promisor-remote=lop' in packets) == accepted
         (root / 'fields').unlink()
     print('allowlisted peer: collision suffix, filter storage and matching, local-only trust refusal passed')
+
+    grant = ('-c', 'promisor.acceptFromServer=KnownUrl', '-c', 'remote.lop.promisor=true',
+             '-c', 'remote.lop.url=' + source.as_uri())
+    origin = (root / 'server').as_uri()
+    run('clone', '--filter=auto', origin, 'denied', exe=cli, fail=True)
+    assert not (root / 'denied').exists()
+    for i, size in enumerate(('9500', '5678', '5432')):
+        run('-C', 'server', 'config', 'remote.lop.partialCloneFilter', 'blob:limit=' + size)
+        if not i:
+            run(*grant, 'clone', '--no-checkout', '--filter=auto', origin, 'auto', exe=cli, trace=size)
+        else:
+            run('-C', source, 'commit', '--allow-empty', '-qm', size)
+            run('-C', source, 'push', '-q', origin, 'HEAD:refs/heads/auto-update')
+            run('-C', 'auto', *grant, 'fetch', *(['--filter=auto'] if i == 1 else []), exe=cli, trace=size)
+        assert run('-C', 'auto', 'config', 'remote.origin.partialclonefilter') == b'auto'
+        packets = (root / size).read_bytes()
+        assert b'> filter blob:limit=' + size.encode() in packets and b'> filter auto' not in packets
+    run('-C', 'auto', 'config', 'promisor.acceptFromServer', 'All')
+    run('-C', 'auto', 'config', 'remote.lop.url', source.as_uri())
+    run('-C', 'auto', 'config', 'remote.lop.promisor', 'true')
+    assert b'protected promisor' in run('-C', 'auto', 'fetch', exe=cli, fail=True)
+    print('protected auto: clone 9500, explicit fetch 5678, implicit fetch 5432; local-only refused')
     args = ('-C', 'server', 'pack-objects', '--revs', '--stdout', '--filter=blob:limit=1')
     base['GIT_NO_LAZY_FETCH'] = '1'
     assert b'lazy fetching disabled' in run(*args, data=b'HEAD\n', exe=cli, fail=True)
@@ -133,6 +155,16 @@ if __name__ == '__main__':
         run('-C', 'client', 'config', '--get-all', 'remote.origin.fetch', fail=True)
         run('-C', 'src', 'branch', '-f', 'main', 'HEAD')
         run('init', '-q', 'empty')
+        for args, expected in [
+                (['--depth=1', 'src', 'local-depth'], b"Cloning into 'local-depth'...\nwarning: --depth is ignored"),
+                (['empty', 'unborn'], b'warning: You appear to have cloned an empty repository.'),
+                (['--branch', 'missing', 'src', 'no-branch'], b'Remote branch missing not found in upstream origin'),
+                (['src', 'client'], b"destination path 'client' already exists and is not an empty directory.")]:
+            result = subprocess.run([cli, 'clone', *args], cwd=root, env=base, capture_output=True, timeout=12)
+            assert result.returncode == (128 if args[-1] in ('no-branch', 'client') else 0)
+            assert expected in result.stderr
+        assert not (root / 'no-branch').exists()
+        print('local clone warning order, empty source and destination diagnostics passed')
         error = run('-C', 'empty', '-c', 'protocol.version=0', 'fetch-pack', '../src', parent, exe=cli, fail=True)
         assert b'Server does not allow request for unadvertised object' in error
         print('detached single branch: no wildcard; unadvertised v0 ID refused')
@@ -153,7 +185,17 @@ if __name__ == '__main__':
         run('-C', 'filtered', 'fsck')
         run('clone', '--no-local', '-c', 'remote.origin.vcs=testgit', 'src', 'unsupported', exe=cli, fail=True)
         assert not (root / 'unsupported').exists()
-        print('negated bundle, custom archive and unnamed filtered fetch passed')
+        run('init', '-q', 'relative')
+        run('-C', 'relative', 'fetch', '--filter=blob:none', '../src', 'main:refs/heads/other', exe=cli)
+        assert run('-C', 'relative', 'config', 'remote.../src.promisor') == b'true'
+        for version in ('0', '2'):
+            dest = 'limit' + version
+            run('-c', 'protocol.version=' + version, 'clone', '--filter=blob:limit=1k', url, dest,
+                exe=cli, trace=dest + '.trace')
+            assert run('-C', dest, 'config', 'remote.origin.partialclonefilter') == b'blob:limit=1024'
+            packets = (root / (dest + '.trace')).read_bytes()
+            assert b'> filter blob:limit=1024' in packets and b'blob:limit=1k' not in packets
+        print('negated bundle, custom archive, unnamed and relative filtered fetch, v0/v2 limit expansion passed')
         for spec, message in [('main:absent', b'unable to access sparse blob'), ('main', b'unable to parse sparse filter data')]:
             err = run('-C', 'src', 'pack-objects', '--stdout', '--revs', '--filter=sparse:oid=' + spec,
                       data=b'HEAD\n', exe=cli, fail=True)

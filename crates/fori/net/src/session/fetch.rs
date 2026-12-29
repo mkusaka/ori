@@ -187,7 +187,7 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn supports_filter(&self) -> bool {
-        self.caps.filter && (!self.legacy || matches!(self.upload, Channel::Stateless(..)))
+        self.caps.filter && (!self.legacy || self.caps.sideband && self.shallow.is_empty() || self.http_legacy())
     }
 
     pub fn fetch_with(
@@ -229,7 +229,11 @@ impl<H: HashKind> Session<H> {
                 }
             }
             // Single-ACK mode: offer one base so a second ACK cannot enter the pack stream.
-            let haves = if depth.is_some() && !self.http_legacy() { &haves[..haves.len().min(1)] } else { haves };
+            let haves = if (depth.is_some() || filter.is_some()) && !self.http_legacy() {
+                &haves[..haves.len().min(1)]
+            } else {
+                haves
+            };
             let request = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
             self.upload.request(&request)?;
             if depth.is_some() {

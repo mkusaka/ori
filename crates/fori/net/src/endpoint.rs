@@ -20,7 +20,7 @@ pub enum Endpoint {
     Git(Git),
     Http,
     Https,
-    Ssh { host: OsString, port: Option<u16>, path: OsString },
+    Ssh { host: OsString, port: Option<String>, path: OsString },
 }
 
 pub fn decode(bytes: &[u8]) -> Result<OsString> {
@@ -89,11 +89,13 @@ fn ssh_target(authority: &[u8], path: OsString) -> Result<Endpoint> {
     let port = if port.is_empty() {
         None
     } else {
+        // SSH receives the validated original spelling, including leading zeros.
         Some(
             std::str::from_utf8(port)
                 .ok()
-                .and_then(|p| p.parse().ok())
-                .ok_or_else(|| Error::invalid("invalid SSH port"))?,
+                .filter(|p| p.parse::<u16>().is_ok())
+                .ok_or_else(|| Error::invalid("invalid SSH port"))?
+                .to_owned(),
         )
     };
     let path = match path.as_bytes() {
@@ -214,7 +216,7 @@ impl Endpoint {
                 }
                 Upload::local_version(command, path, service.version())?
             }
-            Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
+            Self::Ssh { host, port, path } => ssh.service(host, port.as_deref(), path, service, cwd)?,
             Self::External { command, parameters } => {
                 Upload::external(cwd, command, service.program(), parameters.as_deref())?
             }
@@ -239,7 +241,7 @@ mod tests {
         );
         assert_eq!(
             Endpoint::parse(b"[myhost:123]:src")?,
-            Endpoint::Ssh { host: "myhost".into(), port: Some(123), path: "src".into() }
+            Endpoint::Ssh { host: "myhost".into(), port: Some("123".into()), path: "src".into() }
         );
         for url in [b"ssh://user@::1/~me".as_slice(), b"ssh://[user@::1]:/~me", b"user@[::1]:/~me"] {
             assert_eq!(
@@ -248,8 +250,8 @@ mod tests {
             );
         }
         assert_eq!(
-            Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
-            Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }
+            Endpoint::parse(b"ssh://user@[::1]:0022/~me/a%20b")?,
+            Endpoint::Ssh { host: "user@::1".into(), port: Some("0022".into()), path: "~me/a b".into() }
         );
         assert_eq!(Endpoint::parse(b"https://host/repo")?.protocol(), "https");
         for url in [b"unknown::foo".as_slice(), b"ssh://h:99999/x", b"file:///a%00b"] {

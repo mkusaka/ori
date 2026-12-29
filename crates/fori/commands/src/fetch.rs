@@ -47,6 +47,7 @@ struct Options {
     atomic: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
     no_filter: bool,
+    auto_filter: bool,
     existing_promises: bool,
     write_graph: bool,
     refetch: bool,
@@ -220,11 +221,21 @@ fn execute_for<H: HashKind>(
             b"--no-filter" => {
                 opts.filter = None;
                 opts.no_filter = true;
+                opts.auto_filter = false;
             }
-            b"--filter" => {
-                opts.filter = Some(receive::blob_filter(argv.next().ok_or_else(|| Error::invalid("missing filter"))?)?)
+            _ if opt == b"--filter" || opt.starts_with(b"--filter=") => {
+                let value = opt
+                    .strip_prefix(b"--filter=")
+                    .or_else(|| argv.next())
+                    .ok_or_else(|| Error::invalid("missing filter"))?;
+                if opts.auto_filter || value == b"auto" && opts.filter.is_some() {
+                    return Err(Error::invalid("an 'auto' filter is incompatible with any other filter"));
+                }
+                opts.auto_filter = value == b"auto";
+                if !opts.auto_filter {
+                    opts.filter = Some(receive::blob_filter(value)?);
+                }
             }
-            _ if let Some(v) = opt.strip_prefix(b"--filter=") => opts.filter = Some(receive::blob_filter(v)?),
             b"-k" | b"--keep" => opts.keep = true,
             b"--prefetch" => opts.prefetch = true,
             b"--update-shallow" => opts.update_shallow = true,
@@ -459,7 +470,7 @@ fn execute_for<H: HashKind>(
         opts.include = remote.field(config, b".negotiationinclude")?.into_iter().map(<[u8]>::to_vec).collect();
     }
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
-    let configured_filter = configured_filter.filter(|_| !opts.no_filter).map(receive::blob_filter).transpose()?;
+    let configured_filter = configured_filter.filter(|_| !opts.no_filter);
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
         || std::str::from_utf8(remote.name)
             .ok()
@@ -467,22 +478,29 @@ fn execute_for<H: HashKind>(
             .transpose()?
             .unwrap_or(false);
     // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
-    if opts.filter.is_some()
+    if (opts.filter.is_some() || opts.auto_filter)
         && !config::names(config).contains(remote.name)
         && (!transfer::promisor::literal_url(remote.name) || remote.name != remote.url)
     {
         return Err(Error::unsupported("filtered fetch without a safe remote URL"));
     }
-    opts.register = opts.filter.is_some() && (!promisor || configured_filter.is_none());
+    opts.register = (opts.filter.is_some() || opts.auto_filter) && (!promisor || configured_filter.is_none());
     if opts.register && !promisor && !opts.dry_run {
         receive::check_upgrade(config)?;
     }
-    if promisor {
-        opts.filter = opts.filter.or(configured_filter);
+    if promisor
+        && opts.filter.is_none()
+        && !opts.auto_filter
+        && let Some(raw) = configured_filter
+    {
+        opts.auto_filter = raw == b"auto";
+        if !opts.auto_filter {
+            opts.filter = Some(receive::blob_filter(raw)?);
+        }
     }
     // A secondary promisor can have no default filter. A normal fetch
     // from it must still accept previously promised, unchanged blobs.
-    opts.existing_promises = opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
+    opts.existing_promises = !opts.auto_filter && opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
     if opts.prune_tags.is_none() {
         let default = config.boolean("fetch.prunetags", false)?;
         opts.prune_tags = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
@@ -577,10 +595,17 @@ fn execute_for<H: HashKind>(
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
-    let Some(peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
+    let Some(mut peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return failed_transfer::<H>(ctx, &opts, error);
     };
+    if opts.auto_filter {
+        let offered = match &mut peer {
+            transfer::source::Peer::Wire(wire) => transfer::promisor::negotiate(config, wire, None)?,
+            _ => None,
+        };
+        opts.filter = Some(transfer::promisor::automatic(offered)?);
+    }
     let peer = server.apply(peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
@@ -625,7 +650,7 @@ fn fetch_many(
     if opts.integrate != Integration::None {
         return Err(Error::unsupported("recursive pull from multiple remotes"));
     }
-    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
+    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.auto_filter || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
     let jobs = match opts.jobs {
@@ -950,7 +975,7 @@ fn fetch<H: HashKind>(
         crate::clone::bundles::update::<H>(ctx)?;
     }
     if opts.register && !opts.dry_run {
-        receive::register(ctx, remote.name, options.filter)?;
+        receive::register(ctx, remote.name, options.filter, opts.auto_filter)?;
     }
     let write_head = !opts.dry_run && !opts.no_head;
     // Ordinary pruning has its own transaction, before pack negotiation.

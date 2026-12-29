@@ -34,6 +34,7 @@ struct Options<'a> {
     branch: Option<&'a [u8]>,
     mirror: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
+    auto_filter: bool,
     reject_shallow: bool,
     recursive: bool,
     jobs: Option<usize>,
@@ -198,7 +199,15 @@ fn prepare<'a>(
             }
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => {
-                let filter = receive::blob_filter(required()?)?;
+                let raw = required()?;
+                if opts.auto_filter || raw == b"auto" && opts.filter.is_some() {
+                    return Err(Error::invalid("an 'auto' filter is incompatible with any other filter"));
+                }
+                if raw == b"auto" {
+                    opts.auto_filter = true;
+                    continue;
+                }
+                let filter = receive::blob_filter(raw)?;
                 opts.filter = Some(match opts.filter {
                     Some(previous) => previous.combine(filter)?,
                     None => filter,
@@ -311,6 +320,9 @@ fn prepare<'a>(
             transfer::shallow::revision(key, value)?
         });
     }
+    if opts.auto_filter && (opts.bundle_uri.is_some() || opts.recursive) {
+        return Err(Error::unsupported("automatic filter with bundle or recursive clone"));
+    }
     if opts.bundle_uri.is_some() && (opts.filter.is_some() || opts.mirror) {
         return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
@@ -338,7 +350,10 @@ fn prepare<'a>(
         || dest.exists()
             && (!dest.is_dir() || fs::read_dir(&dest).map_err(|e| Error::io("inspect", &dest, e))?.next().is_some())
     {
-        return Err(Error::invalid("destination already exists and is not an empty directory"));
+        return Err(Error::invalid(format!(
+            "destination path '{}' already exists and is not an empty directory.",
+            display.display()
+        )));
     }
     // A recursive clone initializes child repositories in-process, before
     // discover_child can isolate their paths. Never reuse a caller's index,
@@ -398,6 +413,7 @@ fn prepare<'a>(
         transfer::config::fetch_url(config, None, Some(raw))?
     };
     let mut local = None;
+    let mut ignored_depth = false;
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
     let endpoint = Endpoint::parse(&url)?;
@@ -410,11 +426,8 @@ fn prepare<'a>(
         let dir = cwd.join(dir);
         url = dir.as_os_str().as_bytes().to_vec();
         if opts.local != Some(false) && !raw.starts_with(b"file://") && !bundle && !transfer::source::is_bundle(&dir) {
-            if opts.filter.is_some() {
-                eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
-            }
-            if opts.depth.is_some() {
-                eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
+            if opts.auto_filter {
+                return Err(Error::invalid("--filter=auto requires a negotiated promisor; use --no-local"));
             }
             // Local clone checks ownership of the source git directory,
             // not its worktree. Resolve a gitfile without probing parents.
@@ -467,7 +480,7 @@ fn prepare<'a>(
                     eprintln!("warning: source repository is shallow, ignoring --local");
                 }
             } else {
-                opts.depth = None;
+                ignored_depth = opts.depth.take().is_some();
                 local = Some(layout.objects_dir.clone());
                 if opts.shared {
                     // A shared clone records the user's absolute spelling,
@@ -521,6 +534,14 @@ fn prepare<'a>(
     if !opts.init.quiet {
         eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
     }
+    if local.is_some() {
+        if opts.filter.is_some() {
+            eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
+        }
+        if ignored_depth {
+            eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
+        }
+    }
     if fallback {
         eprintln!("warning: falling back to non-local clone because of non-default object storage format");
     }
@@ -530,11 +551,17 @@ fn prepare<'a>(
         let mut peer = transfer::contact(config, cwd, &remote.url, opts.upload, opts.family, None, opts.verbose)?
             .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         if let Peer::Wire(wire) = &mut peer {
-            transfer::promisor::negotiate(config, wire, Some((name, &mut opts.advertised)))?;
+            let offered = transfer::promisor::negotiate(config, wire, Some((name, &mut opts.advertised)))?;
+            if opts.auto_filter {
+                opts.filter = Some(transfer::promisor::automatic(offered)?);
+            }
         }
         let peer = server.apply(peer)?;
         (peer.format(), Source::Remote(Box::new(peer)))
     };
+    if opts.auto_filter && opts.filter.is_none() {
+        return Err(Error::invalid("--filter=auto requires a negotiated promisor"));
+    }
     if !opts.references.is_empty() {
         if local.is_none()
             && !opts.dissociate
@@ -646,6 +673,9 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         find(b"HEAD").is_none().then(|| [b"refs/heads/".as_slice(), &init::default_branch(config)].concat())
     });
     let mut tag = None;
+    if !opts.init.quiet && opts.branch.is_none() && listing.advertised().next().is_none() {
+        eprintln!("warning: You appear to have cloned an empty repository.");
+    }
     if let Some(short) = opts.branch {
         let full = [b"refs/heads/", short].concat();
         if find(&full).is_some() {
@@ -653,7 +683,11 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         } else {
             let full = [b"refs/tags/", short].concat();
             if find(&full).is_none() {
-                return Err(Error::invalid("remote branch not found"));
+                return Err(Error::invalid(format!(
+                    "Remote branch {} not found in upstream {}",
+                    String::from_utf8_lossy(short),
+                    String::from_utf8_lossy(remote.name)
+                )));
             }
             tag = Some(full);
             branch = None;
@@ -912,7 +946,7 @@ fn download<'a, H: HashKind>(
     options.clone_source(opts.reject_shallow);
     if let Some(filter) = opts.filter {
         options.filter = filter;
-        receive::register(&ctx, remote.name, filter)?;
+        receive::register(&ctx, remote.name, filter, opts.auto_filter)?;
         if local.is_none() && !session.as_ref().is_some_and(|s| s.supports_filter()) {
             eprintln!("warning: filtering not recognized by server, ignoring");
         }

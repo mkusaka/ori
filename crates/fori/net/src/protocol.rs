@@ -253,6 +253,12 @@ impl BlobFilter {
 
 impl std::fmt::Display for BlobFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Git expands standalone limits for transport and registration, not combined components.
+        if self.bytes().starts_with(b"blob:limit=")
+            && let Some(Ok(FilterPart::BlobLimit(size))) = Self::parts(self.bytes()).next()
+        {
+            return write!(f, "blob:limit={size}");
+        }
         f.write_str(std::str::from_utf8(self.bytes()).map_err(|_| std::fmt::Error)?)
     }
 }

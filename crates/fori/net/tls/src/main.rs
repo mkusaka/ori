@@ -49,19 +49,23 @@ async fn tunnel(socket: &mut TcpStream, host: &str, port: u16, login: &[u8]) -> 
         if n == 0 {
             break;
         }
+        let start = bytes.len().saturating_sub(3);
         bytes.extend_from_slice(&buf[..n]);
-        if bytes.ends_with(b"\r\n\r\n") {
+        if bytes[start..].windows(4).any(|w| w == b"\r\n\r\n") {
             let mut headers = [httparse::EMPTY_HEADER; 128];
             let mut response = httparse::Response::new(&mut headers);
-            if response.parse(&bytes) == Ok(httparse::Status::Complete(bytes.len()))
-                && matches!(response.code, Some(200..=299))
+            if let Ok(httparse::Status::Complete(end)) = response.parse(&bytes)
+                && let Some(code) = response.code
             {
-                return Ok(());
+                if (200..=299).contains(&code) {
+                    return if end == bytes.len() { Ok(()) } else { Err(invalid()) };
+                }
+                return Err(io::Error::other(format!("HTTP proxy CONNECT failed, response {code}")));
             }
             break;
         }
     }
-    Err(io::Error::other("HTTP CONNECT failed"))
+    Err(io::Error::other("HTTP proxy CONNECT failed"))
 }
 
 async fn relay(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) -> io::Result<()> {
@@ -111,7 +115,9 @@ async fn run() -> io::Result<()> {
         return serve(input, socket, config, name).await;
     }
     let socket = if !proxy.is_empty() {
-        let mut socket = TcpStream::connect(std::str::from_utf8(&proxy).map_err(|_| invalid())?).await?;
+        let mut socket = TcpStream::connect(std::str::from_utf8(&proxy).map_err(|_| invalid())?)
+            .await
+            .map_err(|_| io::Error::other("could not connect to HTTP proxy"))?;
         tunnel(&mut socket, &host, port, &login).await?;
         socket
     } else if address.is_empty() {
@@ -129,10 +135,22 @@ async fn serve(
     config: rustls::ClientConfig,
     name: ServerName<'static>,
 ) -> io::Result<()> {
-    let stream = futures_rustls::TlsConnector::from(std::sync::Arc::new(config))
-        .connect(name, socket)
-        .await
-        .map_err(|_| io::Error::other("TLS handshake failed"))?;
+    let stream = futures_rustls::TlsConnector::from(std::sync::Arc::new(config)).connect(name, socket).await.map_err(
+        |error| {
+            // Do not forward peer-controlled names or certificate contents.
+            let reason = match error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. },
+                )) => "TLS certificate has expired",
+                Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
+                    "TLS certificate issuer is not trusted"
+                }
+                Some(rustls::Error::InvalidCertificate(_)) => "TLS certificate verification failed",
+                _ => "TLS handshake failed",
+            };
+            io::Error::other(reason)
+        },
+    )?;
     let protocol = match stream.get_ref().1.alpn_protocol() {
         Some(b"h2") => 2,
         None | Some(b"http/1.1") => 0,

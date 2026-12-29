@@ -7,9 +7,15 @@ use fori_odb::ObjectStore;
 use std::os::unix::ffi::OsStrExt;
 
 pub(crate) fn literal_url(url: &[u8]) -> bool {
+    (url.starts_with(b"./") || url.starts_with(b"../") || url.starts_with(b"/") || absolute_url(url)) && safe_name(url)
+}
+
+fn absolute_url(url: &[u8]) -> bool {
     [b"file:///".as_slice(), b"https://", b"http://", b"git://", b"ssh://"].iter().any(|p| url.starts_with(p))
-        && !url.iter().any(|b| b.is_ascii_control() || b"@?#\\\"".contains(b))
-        && std::str::from_utf8(url).is_ok()
+}
+
+fn safe_name(url: &[u8]) -> bool {
+    !url.iter().any(|b| b.is_ascii_control() || b"@?#\\\"".contains(b)) && std::str::from_utf8(url).is_ok()
 }
 
 fn protected<'a>(config: &'a fori_repo::Config, key: &'a [u8]) -> impl DoubleEndedIterator<Item = &'a [u8]> {
@@ -27,7 +33,7 @@ pub(crate) fn negotiate(
     config: &fori_repo::Config,
     peer: &mut fori_net::session::Negotiated,
     mut clone: Option<CloneSettings<'_>>,
-) -> Result<()> {
+) -> Result<Option<fori_net::protocol::BlobFilter>> {
     let known = protected(config, b"promisor.acceptfromserver").next_back().is_some_and(|mode| {
         [b"all".as_slice(), b"knownname", b"knownurl"].iter().any(|m| mode.eq_ignore_ascii_case(m))
     });
@@ -57,11 +63,13 @@ pub(crate) fn negotiate(
         }
     }
     if !known && rules.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    let mut offered = Vec::new();
     let mut used = std::collections::HashSet::new();
     peer.accept_promisors(|name, url, filter| {
-        if !literal_url(url)
+        if !absolute_url(url)
+            || !safe_name(url)
             || name.starts_with('-')
             || crate::remote::validate(name.as_bytes()).is_err()
             || !fori_net::endpoint::Endpoint::parse(url)
@@ -103,7 +111,15 @@ pub(crate) fn negotiate(
         {
             return false;
         }
-        let Some((origin, edits)) = &mut clone else { return configured };
+        let automatic = filter
+            .filter(|v| *v == b"blob:none" || v.starts_with(b"blob:limit="))
+            .and_then(|v| receive::blob_filter(v).ok());
+        let Some((origin, edits)) = &mut clone else {
+            if configured {
+                offered.push(automatic);
+            }
+            return configured;
+        };
         let mut local = name.as_bytes().to_vec();
         if !configured {
             let Some((preferred, _)) = rule else { return false };
@@ -147,9 +163,18 @@ pub(crate) fn negotiate(
             }
             edits.push(([b"remote.".as_slice(), &local, b".partialclonefilter"].concat(), filter.to_vec()));
         }
+        offered.push(automatic);
         true
     })
-    .map_err(transport_error)
+    .map_err(transport_error)?;
+    Ok(match offered.as_slice() {
+        [one] => *one,
+        _ => None,
+    })
+}
+
+pub(crate) fn automatic(filter: Option<fori_net::protocol::BlobFilter>) -> Result<fori_net::protocol::BlobFilter> {
+    filter.ok_or_else(|| Error::invalid("--filter=auto requires one protected promisor with an advertised blob filter"))
 }
 
 /// `false` means no pack was installed. All IDs in a successful request
