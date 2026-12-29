@@ -36,6 +36,35 @@ assigned job intervals, not live machine counts or billing. A disconnect can
 leave an interval open long after execution stopped. Check actual memory and
 disk diagnostics before attributing a loss to resource exhaustion.
 
+## Measure an existing run
+
+```sh
+python3 crates/fori/ci/runner_status.py --timings first/jobs.json second/jobs.json
+```
+
+Use one run attempt per file. Compare the same workload IDs, not just the
+number of green jobs. Each report lists closed assigned jobs longest first:
+
+- `wait` is job creation to recorded start, in seconds. It does not include
+  time before the job existed. The summary sums these waits across jobs;
+  parallel waits overlap. `run` and total minutes exclude this wait.
+- `span` is earliest non-skipped job creation to last observed finish. `last`
+  identifies the finishing job, not necessarily the longest job. Check the
+  run creation time separately when measuring push-to-result latency.
+- `setup`, `native` (the local CI action), `cache/post`, `artifacts` and
+  `checks` use known step names. `other` includes custom trial steps. Inspect
+  `longest` for the slowest closed step. Overlaps count once in step order;
+  `gap` includes missing timings and any tail after a lost connection.
+- Optional full timestamped logs named `JOB_ID.log` beside the JSON give
+  estimates within the first native action. These are **not additional**
+  seconds. Recognized command groups end at the next group; the last group
+  in a truncated log has no estimate. Restore duration does not prove a hit.
+
+`partial` excludes live or unassigned jobs from totals and requests review
+(exit 1). `closed` describes timestamps, not success or coverage. A snapshot
+can predate the creation of downstream jobs. The combined peak sweeps all
+closed intervals together, not the sum of independent pool maxima.
+
 ## Move new work to hosted runners
 
 A repository administrator can temporarily **delete** the affected Actions
