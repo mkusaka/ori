@@ -199,8 +199,10 @@ def patch_sources(r):
     r.write('dir/file', b'parent\n')
     r.setup('add', '.')
     r.setup('commit', '-qm', 'parent')
-    r.write('dir/file', b'head\n')
+    # Restoring HEAD must not look stat-clean just because it landed in the same second.
+    os.utime(r.write('dir/file', b'head\n'), (1577880000,) * 2)
     r.setup('commit', '-qam', 'head')
+    assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', 'dir/file')
     r.write('dir/file', b'local\n')
     yield step('checkout', '-p', '@', 'dir', data=b'y\nn\n')
     assert (r.root / 'dir/file').read_bytes() == b'local\n'

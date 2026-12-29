@@ -1,3 +1,4 @@
+import os
 import random
 
 from . import seed, step
@@ -257,7 +258,6 @@ def gitlink_paths(r):
 
 
 def racy_submodule(r):
-    import os
     import struct
     # Same-size edit within one filesystem tick. A child status must
     # invalidate the cached size, unless optional locks are disabled.
@@ -276,8 +276,10 @@ def racy_submodule(r):
 
 def dirty_submodules(r):
     r.setup('init', '-q', '--object-format='+r.algo, 'sub')
-    r.write('sub/f', b'one\n')
+    # Keep the later same-size edit outside the nested index's racy window.
+    os.utime(r.write('sub/f', b'one\n'), (1577880000,) * 2)
     r.setup('-C', 'sub', 'add', 'f')
+    assert b'mtime: 1577880000:0' in r.setup('-C', 'sub', 'ls-files', '--debug', 'f')
     r.setup('-C', 'sub', 'commit', '-qm', 'child')
     r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
     r.setup('add', 'sub', '.gitmodules')

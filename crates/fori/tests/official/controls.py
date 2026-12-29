@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the real shim with a client which deliberately breaks refusal rules."""
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import select
@@ -10,8 +11,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 import plan
+import run_table
 from run import calls, collect_trace, compare, exit_status, parse, prepare, run, share, table
 
 
@@ -207,6 +210,33 @@ test_done
             print(kind, 'actual repository and nested alias OK')
 
 
+def run_table_control():
+    script = 't0000-probe.sh'
+    old = run_table.previous(f'|{script}|sha1-files|1|1|1|1 / 2 / 3|1|')
+    row = dict(script=script, kind='sha1-files', passed=1, failed=2, passed_by_fori_alone=1,
+               baseline=dict(cases=parse('ok 1 - old\nok 2 - new\nok 3 - pass')),
+               candidate=dict(cases=parse('not ok 1 - old\nnot ok 2 - new\nok 3 - pass')))
+    data = BytesIO()
+    with zipfile.ZipFile(data, 'w') as z:
+        z.writestr(script+'.json', json.dumps(row))
+        z.writestr(script+'.calls', '3\tfori\t"status"\t"git"\n')
+    job = dict(id=4, head_sha='abc', name='compare (sha1-files, 1, 2)', conclusion='failure')
+    pending = dict(job, id=5, name='compare (sha1-files, 2, 2)', conclusion=None)
+    part = dict(name='official-sha1-files-1', id=6, workflow_run=dict(id=3, head_sha='abc'))
+    with redirect_stdout(StringIO()) as output:
+        text = run_table.evaluate(3, [job, pending], [part], old, lambda _: data.getvalue())
+    assert run_table.previous(text) == {(script, 'sha1-files'): {'1', '2'}}
+    assert '2: new' in output.getvalue() and '1: old' not in output.getvalue()
+    part['workflow_run']['head_sha'] = 'def'
+    try:
+        run_table.evaluate(3, [job], [part], old, lambda _: data.getvalue())
+    except ValueError as exc:
+        assert 'unexpected source' in str(exc)
+    else:
+        raise AssertionError('accepted a different revision')
+    print('run table: only new failures printed, pending part omitted, wrong revision rejected')
+
+
 def metrics():
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / 'calls'
@@ -235,5 +265,6 @@ def metrics():
 
 if __name__ == '__main__':
     metrics()
+    run_table_control()
     main(*sys.argv[1:])
     formats(*sys.argv[1:])
