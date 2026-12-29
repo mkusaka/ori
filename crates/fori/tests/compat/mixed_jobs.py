@@ -148,6 +148,11 @@ def main():
     matrices = plan(os.environ['GITHUB_EVENT_NAME'], os.environ.get('PART', 'all'),
                     os.environ.get('KINDS', ''), os.environ.get('SYSTEMS', ''), int(os.environ.get('SEEDS') or 170),
                     os.environ.get('GITHUB_REF_NAME', ''), x64=bool(os.environ.get('FORI_LINUX_X64')))
+    # Push shards can share native clients without waiting for the other architecture.
+    if os.environ['GITHUB_EVENT_NAME'] == 'push' and 'series' in matrices:
+        for row in matrices.pop('series')['include']:
+            name = 'series_arm' if row['os'] == 'ubuntu-24.04-arm' else 'series_x64'
+            matrices.setdefault(name, {'include': []})['include'].append(row)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for name, matrix in matrices.items():
             print(name, len(matrix['include']), 'jobs')

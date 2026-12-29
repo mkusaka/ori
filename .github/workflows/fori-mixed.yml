@@ -39,6 +39,8 @@ jobs:
       effects: ${{ steps.plan.outputs.effects }}
       io: ${{ steps.plan.outputs.io }}
       series: ${{ steps.plan.outputs.series }}
+      series_x64: ${{ steps.plan.outputs.series_x64 }}
+      series_arm: ${{ steps.plan.outputs.series_arm }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -59,14 +61,14 @@ jobs:
         with:
           http: true
       - if: *effects
-        run: |
+        run: &pack-release |
           cli=$(realpath "$FORI")
-          tar -cf effects.tar -C "${cli%/*}" fori fori-http fori-tls -C "$HOME/fori-work" upstream-install
+          tar -cf release.tar -C "${cli%/*}" fori fori-http fori-tls -C "$HOME/fori-work" upstream-install
       - if: *effects
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: effects-tools
-          path: effects.tar
+          path: release.tar
           if-no-files-found: error
   races:
     needs: plan
@@ -157,6 +159,7 @@ jobs:
         run: |
           mkdir -p "$HOME/fori-work"
           tar -C "$HOME/fori-work" -xf clients.tar
+          bash crates/fori/ci/upstream.sh --verify
           export FORI="$HOME/fori-work/fori" FORI_GIT="$HOME/fori-work/upstream-install/bin/git"
           python3 -Bu "$SUITE/sequence_interrupt.py" '${{ matrix.kind }}' --case '${{ matrix.case }}' --producer '${{ matrix.producer }}' | tee sequence.jsonl
       - if: always()
@@ -203,10 +206,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: effects-tools
-      - name: Restore native clients and install runtime dependencies
+      - &restore-release
+        name: Restore native clients and install runtime dependencies
         run: |
           mkdir -p "$HOME/fori-work"
-          tar -C "$HOME/fori-work" -xf effects.tar
+          tar -C "$HOME/fori-work" -xf release.tar
           for exe in fori fori-http fori-tls upstream-install/bin/git; do
             test -x "$HOME/fori-work/$exe"
           done
@@ -282,6 +286,29 @@ jobs:
         with:
           name: writer-errors-${{ matrix.os }}-${{ matrix.shard }}
           path: '*.log'
+  series-x64-tools:
+    needs: plan
+    if: &has-x64-series needs.plan.outputs.series_x64 != ''
+    runs-on: ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
+    timeout-minutes: 29
+    steps: &series-build
+      - *checkout
+      - &series-clients
+        uses: ./crates/fori/ci
+        with:
+          http: true
+      - run: *pack-release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: series-tools-${{ runner.arch }}
+          path: release.tar
+          if-no-files-found: error
+  series-arm-tools:
+    needs: plan
+    if: &has-arm-series needs.plan.outputs.series_arm != ''
+    runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 29
+    steps: *series-build
   sequences:
     needs: plan
     if: needs.plan.outputs.series != ''
@@ -294,15 +321,15 @@ jobs:
     runs-on: *platform
     steps:
       - *checkout
-      - uses: ./crates/fori/ci
-        with:
-          http: true
-      - shell: bash
+      - *series-clients
+      - &run-series
+        shell: bash
         run: |
           args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
           python3 "$SUITE/sequences.py" "${args[@]}" --controls
           python3 -u "$SUITE/mixed_jobs.py" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}' --count '${{ matrix.count }}' 2>&1 | tee run.log
-      - if: ${{ !cancelled() }}
+      - &series-results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
@@ -310,3 +337,32 @@ jobs:
             run.log
             series-*.log
             mixed-failures/
+  series-x64:
+    needs: [plan, series-x64-tools]
+    if: *has-x64-series
+    name: &series-name series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
+    timeout-minutes: 29
+    strategy:
+      max-parallel: 6
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.series_x64) }}
+    runs-on: *platform
+    steps: &series-shard
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: series-tools-${{ runner.arch }}
+      - *restore-release
+      - *run-series
+      - *series-results
+  series-arm:
+    needs: [plan, series-arm-tools]
+    if: *has-arm-series
+    name: *series-name
+    timeout-minutes: 29
+    strategy:
+      max-parallel: ${{ vars.FORI_LINUX_X64 && 2 || 8 }}
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.series_arm) }}
+    runs-on: *platform
+    steps: *series-shard
