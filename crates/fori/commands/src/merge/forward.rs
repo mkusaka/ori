@@ -381,7 +381,7 @@ fn execute<H: HashKind>(
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let snapshot = if sparse_merge || sparse_forward {
         let snapshot = pending_index::<H>(ctx, false)?;
-        super::preflight::sparse_merge(ctx, &snapshot.index, opts.ours)?;
+        super::preflight::sparse_merge(ctx, &snapshot.index, sparse_forward)?;
         snapshot
     } else {
         check_index::<H>(ctx, action.is_some(), action.is_some())?
@@ -516,10 +516,11 @@ fn execute<H: HashKind>(
                 result => result?,
             }
         };
-        if sparse_merge && opts.ours && !staged.is_empty() {
-            return Err(Error::unsupported("sparse ours merge with staged changes"));
+        if sparse_merge && !staged.is_empty() {
+            return Err(Error::unsupported("sparse merge with staged changes"));
         }
         if sparse_merge && !opts.ours {
+            snapshot.sparse_rules(ctx, true)?;
             // Check the exact plan that will be installed, including clean edits.
             let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, old, &merged)?;
             if !dirty.is_empty() {

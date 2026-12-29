@@ -30,9 +30,6 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     }
     if dirty.is_empty() {
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
-        if merged.plan.conflicts.is_empty() {
-            return Err(Error::unsupported("sparse merge without conflicts"));
-        }
         for (path, stages) in &merged.plan.conflicts {
             if !rules.includes(path)
                 && (!stages.iter().all(|side| side.is_some_and(|item| item.mode & 0o170000 == 0o100000))
@@ -48,16 +45,28 @@ pub(super) fn sparse_conflicts<H: HashKind>(
             }
             Ok(())
         })?;
-        for slot in image.slots() {
-            let entry = image.entry(slot)?;
-            if entry.flags.skip_worktree == rules.includes_entry(entry.path, entry.mode == 0o160000)
-                || entry.flags.skip_worktree && cleaner.stat_cached(entry.path)?.is_some()
-            {
-                return Err(Error::unsupported("sparse merge with stale skip bits"));
-            }
-        }
+        sparse_paths(image, &rules, &mut cleaner)?;
     }
     Ok(dirty)
+}
+
+pub(crate) fn sparse_paths<H: HashKind>(
+    image: &fori_index::Image<H>,
+    rules: &crate::sparse_checkout::Rules,
+    cleaner: &mut fori_work::Cleaner<'_, H>,
+) -> Result<()> {
+    let sparse_index = image.extension(b"sdir").is_some();
+    for slot in image.slots() {
+        let entry = image.entry(slot)?;
+        let path = entry.path.strip_suffix(b"/").unwrap_or(entry.path);
+        if sparse_index && entry.flags.skip_worktree && entry.mode != fori_diff::DIRECTORY
+            || entry.flags.skip_worktree == rules.includes_entry(entry.path, entry.mode == 0o160000)
+            || entry.flags.skip_worktree && cleaner.stat_cached(path)?.is_some()
+        {
+            return Err(Error::unsupported("sparse checkout with stale skip bits"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
@@ -68,9 +77,8 @@ pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::
     check(ctx, image, pull, false)
 }
 
-pub(super) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, ours: bool) -> Result<()> {
-    // The ours strategy does not install an overlay or check out any paths.
-    if !ours && image.extension(b"sdir").is_some() || image.shared_base().is_some() {
+pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, forward: bool) -> Result<()> {
+    if forward && image.extension(b"sdir").is_some() || image.shared_base().is_some() {
         return Err(Error::unsupported("merge with collapsed or split sparse checkout"));
     }
     check(ctx, image, false, true)

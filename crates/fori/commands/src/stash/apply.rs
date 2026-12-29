@@ -17,7 +17,8 @@ fn sparse_apply<H: HashKind>(
     local: &Snapshot<H>,
     base: Id<H>,
     saved: Id<H>,
-) -> Result<ExitStatus> {
+    report_dirty: bool,
+) -> Result<Option<ExitStatus>> {
     let store = Store(objects);
     if !fori_diff::merge::staged_paths(&store, base, &local.index)?.is_empty()
         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
@@ -27,7 +28,10 @@ fn sparse_apply<H: HashKind>(
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &local.index)?;
     let mut data = Vec::new();
     let mut dirty = Vec::new();
+    let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
+    let mut outside = false;
     fori_diff::tree_to_tree(&store, Some(base), Some(saved), |change| {
+        outside |= !rules.includes(change.path);
         let Some(file) = cleaner.stat_cached(change.path)? else { return Ok(()) };
         let Some(entry) = local.index.cursor().get(change.path, 0)? else {
             return Err(Error::unsupported("sparse stash with untracked obstruction"));
@@ -48,7 +52,16 @@ fn sparse_apply<H: HashKind>(
         Ok(())
     })?;
     if dirty.is_empty() {
-        return Err(Error::unsupported("sparse stash checkout"));
+        if outside {
+            return Err(Error::unsupported("sparse stash checkout outside patterns"));
+        }
+        local.sparse_rules(ctx, true)?;
+        merge::preflight::sparse_merge(ctx, &local.index, false)?;
+        merge::preflight::sparse_paths(&local.index, &rules, &mut cleaner)?;
+        return Ok(None);
+    }
+    if !report_dirty {
+        return Err(Error::unsupported("dirty sparse stash checkout"));
     }
     drop(cleaner);
     drop(LockedIndex::reserve(ctx, local)?);
@@ -59,7 +72,7 @@ fn sparse_apply<H: HashKind>(
         "error: Your local changes to the following files would be overwritten by merge:\n{}Please commit your changes or stash them before you merge.\nAborting",
         String::from_utf8_lossy(&dirty)
     );
-    Ok(ExitStatus::Fatal)
+    Ok(Some(ExitStatus::Fatal))
 }
 
 pub(super) fn run<H: HashKind>(
@@ -130,17 +143,21 @@ pub(super) fn run<H: HashKind>(
             }
         }
         crate::effects::index::policy(ctx)?;
-        if verb == b"apply"
-            && !index
-            && !quiet
-            && extra.is_none()
+        // For a staged-only stash, installing its worktree already installs
+        // the requested index. No second merge or read-tree is needed.
+        let staged_only = index && staged == commit.tree && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+        if branch.is_none()
+            && (!index || staged_only)
             && ctx.repo.config.boolean("core.sparsecheckout", false)?
             && !ctx.repo.config.boolean("submodule.recurse", false)?
-            && local.index.extension(b"sdir").is_none()
         {
-            return sparse_apply(ctx, &objects, &local, base, commit.tree);
+            let report_dirty = verb == b"apply" && !quiet && extra.is_none();
+            if let Some(status) = sparse_apply(ctx, &objects, &local, base, commit.tree, report_dirty)? {
+                return Ok(status);
+            }
+        } else {
+            merge::preflight::index(ctx, &local.index)?;
         }
-        merge::preflight::index(ctx, &local.index)?;
         let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;
         for tree in [Some(commit.tree), Some(staged), extra].into_iter().flatten() {
@@ -155,7 +172,7 @@ pub(super) fn run<H: HashKind>(
             local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         }
         let ours = fori_diff::trees_from_index(&Store(&objects), &local.index)?;
-        let reset = if index && staged != base && staged != ours {
+        let reset = if index && !staged_only && staged != base && staged != ours {
             options.labels = [b"Stash base", b"Current index", b"Stashed index changes"];
             let (result, _) = merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, staged]), &options)?;
             if !result.plan.clean() {
@@ -210,7 +227,7 @@ pub(super) fn run<H: HashKind>(
             }
         } else if let Some(tree) = reset {
             crate::read_tree::run(ctx, &["--reset".into(), tree.hex().as_str().into()])?;
-        } else {
+        } else if !staged_only {
             unstage(ctx, &Store(&objects), ours)?;
         }
         if let Some(tree) = extra
@@ -250,9 +267,9 @@ pub(super) fn run<H: HashKind>(
 // Keep newly added files staged; restore old index entries (including
 // deleted paths) with invalidated stat information for changed contents.
 pub(crate) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
-    let saved = Leaves::read(store, Some(tree))?;
     let lock = LockedIndex::<H>::take(ctx)?;
     let base = lock.base();
+    let saved = Leaves::explicit(store, Some(tree), &base.index)?;
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();
     let mut n = 0;

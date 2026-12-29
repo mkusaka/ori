@@ -9,6 +9,7 @@ pub struct SparseWriter<H: HashKind> {
     previous: Vec<u8>,
     count: u32,
     compressed: bool,
+    undo: Option<Vec<u8>>,
     sparse: bool,
     extended: bool,
     kind: PhantomData<H>,
@@ -21,7 +22,7 @@ impl<H: HashKind> Index<H> {
     }
 
     pub fn sparse_writer(&self, sparse: bool) -> Result<SparseWriter<H>> {
-        if self.extensions.iter().any(|e| !matches!(&e.tag, b"TREE" | b"sdir" | b"IEOT" | b"EOIE")) {
+        if self.extensions.iter().any(|e| !matches!(&e.tag, b"TREE" | b"sdir" | b"IEOT" | b"EOIE" | b"REUC")) {
             return Err(Error::unsupported("index extension during sparse conversion"));
         }
         Ok(SparseWriter {
@@ -29,6 +30,8 @@ impl<H: HashKind> Index<H> {
             previous: Vec::new(),
             count: 0,
             compressed: self.version == 4,
+            // Resolve-undo records name paths, not slot numbers.
+            undo: self.extension(b"REUC").map(<[u8]>::to_vec),
             sparse,
             extended: false,
             kind: PhantomData,
@@ -97,7 +100,12 @@ impl<H: HashKind> Index<H> {
             let mut all = true;
             for _ in range.clone() {
                 let e = cursor.advance()?.ok_or_else(bad)?;
-                if !e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
+                if e.stage != 0
+                    || !e.flags.skip_worktree
+                    || e.flags.assume_valid
+                    || e.flags.intent_to_add
+                    || e.mode == 0o160000
+                {
                     all = false;
                     break;
                 }
@@ -126,8 +134,8 @@ impl<H: HashKind> Index<H> {
 
 impl<H: HashKind> SparseWriter<H> {
     pub fn push(&mut self, entry: Entry<'_, H>) -> Result<()> {
-        if entry.stage != 0 || entry.flags.fsmonitor_valid {
-            return Err(Error::unsupported("sparse conversion with conflicts or fsmonitor"));
+        if entry.flags.fsmonitor_valid || entry.stage != 0 && (entry.flags.skip_worktree || entry.flags.intent_to_add) {
+            return Err(Error::unsupported("sparse conversion with skipped conflicts or fsmonitor"));
         }
         if entry.path.is_empty()
             || entry.path.contains(&0)
@@ -159,6 +167,11 @@ impl<H: HashKind> SparseWriter<H> {
             self.bytes.extend_from_slice(b"TREE");
             self.bytes.extend_from_slice(&u32::try_from(tree.len()).map_err(|_| bad())?.to_be_bytes());
             self.bytes.extend_from_slice(tree);
+        }
+        if let Some(undo) = self.undo {
+            self.bytes.extend_from_slice(b"REUC");
+            self.bytes.extend_from_slice(&u32::try_from(undo.len()).map_err(|_| bad())?.to_be_bytes());
+            self.bytes.extend_from_slice(&undo);
         }
         if self.sparse {
             self.bytes.extend_from_slice(b"sdir\0\0\0\0");
@@ -217,6 +230,35 @@ mod tests {
         assert_eq!(image.len(), 1);
         assert_eq!(image.cursor().advance()?, Some(dir));
         assert_eq!(image.cache_tree()?.and_then(|t| t.valid), Some((1, dir.id)));
+        let replacement = Entry { id: hash_object::<H>(ObjectKind::Tree, b"other")?, ..dir };
+        let mut changed = Vec::new();
+        image.splice(&[crate::Edit::Put(replacement)], &Default::default())?.write(None, &mut changed)?;
+        let changed = Index::<H>::parse(changed)?;
+        assert_eq!(changed.cursor().advance()?, Some(replacement));
+        let cache = changed.cache_tree()?.ok_or_else(bad)?;
+        assert!(cache.valid.is_none() && cache.child(b"outside").is_some_and(|node| node.valid.is_none()));
+
+        let leaf = Entry { path: b"inside/file", flags: Flags::default(), ..file };
+        let stages = [1, 2, 3].map(|stage| crate::Edit::Put(Entry { stage, ..leaf }));
+        let mut conflict = Vec::new();
+        image.splice(&stages, &Default::default())?.write(None, &mut conflict)?;
+        let conflicted = Index::<H>::parse(conflict)?;
+        let cache = conflicted.cache_tree()?.ok_or_else(bad)?;
+        assert!(cache.valid.is_none());
+        assert_eq!(cache.child(b"outside").and_then(|node| node.valid), Some((1, dir.id)));
+        let conflicted = Index::<H>::parse(conflicted.collapse_sparse(|_| false)?)?;
+        let mut resolved = Vec::new();
+        conflicted.splice(&[crate::Edit::Put(leaf)], &Default::default())?.write(None, &mut resolved)?;
+        let resolved = Index::<H>::parse(resolved)?;
+        let resolved = Index::<H>::parse(resolved.collapse_sparse(|_| false)?)?;
+        let undo = resolved.resolve_undo().next().ok_or_else(bad)??;
+        assert_eq!(undo.path, leaf.path);
+        assert_eq!(undo.stages, [Some((leaf.mode, leaf.id)); 3]);
+        assert!(
+            resolved
+                .splice(&[crate::Edit::Put(Entry { stage: 2, flags: Flags::default(), ..file })], &Default::default())
+                .is_err()
+        );
         let expanded = image.expand_sparse(Default::default(), false, |entry, out| {
             assert_eq!(entry, dir);
             out.push(file)?;

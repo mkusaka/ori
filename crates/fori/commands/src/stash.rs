@@ -462,10 +462,13 @@ pub(crate) fn create<H: HashKind>(
         return Err(Error::unsupported("stash temporary-index hooks"));
     }
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
-    if sparse && (push || capture.is_some()) || ctx.repo.config.boolean("submodule.recurse", false)? {
+    if sparse && (capture.is_some() || push && (keep || patch || !paths.is_empty() && include.is_some()))
+        || ctx.repo.config.boolean("submodule.recurse", false)?
+    {
         return Err(Error::unsupported("sparse or recursive stash"));
     }
     let reuse_scan = push
+        && !sparse
         && !keep
         && !staged
         && paths.is_empty()
@@ -505,7 +508,14 @@ pub(crate) fn create<H: HashKind>(
         }
         return Ok(ExitStatus::Fatal);
     }
-    let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree));
+    let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree))
+        || sparse && push && fori_diff::merge::staged_paths(&Store(&objects), base.tree, index)?.is_empty();
+    if sparse && push {
+        snapshot.sparse_rules(ctx, true)?;
+        crate::merge::preflight::sparse_merge(ctx, index, false)?;
+        let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
+        crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
+    }
     if patch {
         let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
         settings.apply(&mut unified);
@@ -555,9 +565,36 @@ pub(crate) fn create<H: HashKind>(
                 matched = true;
                 selected.push(arg.clone());
             } else if include.is_none() {
+                let path = arg.as_bytes();
+                if sparse
+                    && paths.len() == 1
+                    && ctx.repo.layout.prefix.is_empty()
+                    && !path.starts_with(b":")
+                    && spec.literal_prefixes() == Some(vec![path.to_vec()])
+                    && crate::sparse_checkout::Rules::open(ctx)?.is_some_and(|rules| rules.includes(path))
+                {
+                    eprintln!(
+                        "error: pathspec ':(prefix:0){}' did not match any file(s) known to git\nDid you forget to 'git add'?",
+                        String::from_utf8_lossy(path)
+                    );
+                    return Ok(ExitStatus::Fatal);
+                }
                 return Err(Error::unsupported("stash path not present in index"));
             }
         }
+    }
+    if sparse && push && !exact {
+        // The reverse plan operates on the entire staged delta. Do not
+        // remove unrelated edits or expand a hidden path after publication.
+        if !staged || !scoped || spec.literal_prefixes().is_none() {
+            return Err(Error::unsupported("sparse stash with staged changes"));
+        }
+        fori_diff::staged(&Store(&objects), Some(base.tree), index, fori_diff::Intent::Show, |change| {
+            if !spec.matches(change.path, None)? || !snapshot.materialized(change.path)? || change.before.is_none() {
+                return Err(Error::unsupported("unselected or structural sparse staged change"));
+            }
+            Ok(())
+        })?;
     }
     let policy = index::policy(ctx)?;
     let (scan, empty_dirs) = if let Some(mode) = include.filter(|_| push && !scoped) {
@@ -589,9 +626,11 @@ pub(crate) fn create<H: HashKind>(
         {
             continue;
         }
-        // Explicit create does not reset the worktree. An absent skipped
-        // entry stays in both saved trees, including a collapsed subtree.
+        // Absent skipped entries stay in both saved trees, including collapsed subtrees.
         if sparse && e.flags.skip_worktree && actual.is_none() && !e.flags.intent_to_add && !e.flags.assume_valid {
+            if push && scoped && spec.matches(e.path, None)? {
+                return Err(Error::unsupported("stash selection includes skipped entries"));
+            }
             continue;
         }
         let in_scope = !scoped || spec.matches(e.path, None)?;
@@ -655,7 +694,7 @@ pub(crate) fn create<H: HashKind>(
     let original;
     let staged_image;
     let reverse = if staged {
-        original = crate::restore::Leaves::read(&Store(&objects), Some(base.tree))?;
+        original = crate::restore::Leaves::explicit(&Store(&objects), Some(base.tree), index)?;
         // The reverse plan borrows names past publication of the refreshed index.
         staged_image = Snapshot::read(&ctx.repo.layout.index_file)?;
         Some(staged::Reverse::prepare(ctx, &objects, &original, &staged_image)?)
@@ -893,6 +932,9 @@ pub(crate) fn create<H: HashKind>(
         return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
     }
     paths = selected;
+    if sparse && !paths.is_empty() {
+        return crate::restore::reverse_stash(ctx, paths);
+    }
     let status = if paths.is_empty() {
         reset::run(ctx, &["--hard".into(), "-q".into()])?
     } else {

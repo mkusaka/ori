@@ -46,12 +46,15 @@ fn validate<H: HashKind>(edits: &[Edit<'_, H>], sparse: bool) -> Result<()> {
     let mut previous: Option<Edit<'_, H>> = None;
     for &edit in edits {
         let path = edit.path();
-        if sparse && matches!(edit, Edit::Remove(_)) {
+        let directory = sparse
+            && matches!(edit, Edit::Put(e) if e.mode == 0o040000 && e.stage == 0 && e.flags.skip_worktree && path.ends_with(b"/"));
+        if directory || sparse && matches!(edit, Edit::Remove(_)) {
             RepoPath::new(path.strip_suffix(b"/").unwrap_or(path))?;
         } else {
             RepoPath::new(path)?;
         }
         if let Edit::Put(e) = edit
+            && !directory
             && (e.stage > 3 || !matches!(e.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000))
         {
             return Err(Error::invalid("invalid index entry"));
@@ -185,14 +188,33 @@ impl<H: HashKind> Index<H> {
             let first = self.lower(path, 0);
             if sparse {
                 let expansion = || Error::unsupported("sparse index edit needs expansion");
-                if edit.stage().is_some_and(|s| s != 0) {
+                if let Edit::Put(e) = edit
+                    && e.mode == 0o040000
+                {
+                    if !self.matches(first, path, 0)
+                        || self.row(first)?.mode != e.mode
+                        || self.row(first)?.flags != e.flags
+                    {
+                        return Err(expansion());
+                    }
+                    cuts.push(Cut::put(first..first + 1, e));
+                    continue;
+                }
+                if matches!(edit, Edit::Put(e) if e.stage != 0 && (e.flags.skip_worktree || e.flags.intent_to_add)) {
                     return Err(expansion());
                 }
-                if !self.matches(first, path, 0) {
+                // Numbered rows are explicit leaves, never a collapsed subtree.
+                if first == self.lower(path, 4) {
                     if !matches!(edit, Edit::Put(e) if !e.flags.skip_worktree) {
                         return Err(expansion());
                     }
                     self.check_sparse_addition(path)?;
+                } else if let old = self.row(first)?
+                    && old.stage != 0
+                {
+                    if matches!(edit, Edit::Put(e) if e.flags.skip_worktree) {
+                        return Err(expansion());
+                    }
                 } else if let old = self.row(first)?
                     && old.flags.skip_worktree
                     && !(old.mode == 0o040000 && matches!(edit, Edit::Remove(_)))

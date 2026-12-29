@@ -1090,7 +1090,7 @@ fn install_checked<H: HashKind>(
         && (recursion.is_some()
             || observed.is_some()
             || match operation {
-                Operation::Integrate => !overlay.as_ref().is_some_and(|o| o.has_conflicts()),
+                Operation::Integrate => !overlay.as_ref().is_some_and(|o| o.installed()),
                 Operation::Switch
                 | Operation::Discard
                 | Operation::DiscardTracked
@@ -1103,6 +1103,7 @@ fn install_checked<H: HashKind>(
     }
     let reapply = sparse_checkout && operation == Operation::Merge && from.is_none();
     let mut had_sparse_dirs = false;
+    let mut physical_target = None;
     let (snapshot, observed, collapsed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked), false),
         None if reapply => {
@@ -1115,7 +1116,14 @@ fn install_checked<H: HashKind>(
         None if sparse_checkout => {
             let physical = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
             had_sparse_dirs = physical.index.has_sparse_directories();
-            let (snapshot, collapsed) = crate::sparse_checkout::expand_snapshot(ctx, physical)?;
+            if physical.index.extension(b"sdir").is_some() && (force && from.is_none() || overlay.is_some()) {
+                physical_target = sparse::reset_target(ctx, objects, &work, &physical, to)?;
+            }
+            let (snapshot, collapsed) = if physical_target.is_some() {
+                (physical, false)
+            } else {
+                crate::sparse_checkout::expand_snapshot(ctx, physical)?
+            };
             // A new linked worktree inherits the sparse settings, but has
             // no index yet from which to infer the requested physical form.
             let initial = force
@@ -1135,7 +1143,7 @@ fn install_checked<H: HashKind>(
     if collapsed && overlay.is_some() {
         return Err(Error::unsupported("merge overlay with collapsed sparse index"));
     }
-    if unmerged && sparse_checkout {
+    if unmerged && sparse_checkout && !(force && physical_target.is_some()) {
         return Err(Error::unsupported("unmerged sparse checkout"));
     }
     // A one-tree read can reapply changed patterns to the same staged
@@ -1183,7 +1191,12 @@ fn install_checked<H: HashKind>(
         }
         _ => error,
     };
-    let (old, target) = if incremental {
+    let physical = physical_target.is_some();
+    let mut updates = Updates::for_image(base);
+    let (old, target) = if let Some((target, edits)) = physical_target {
+        updates = edits;
+        (Leaves::explicit(&Store(objects), from, &base.index)?, target)
+    } else if incremental {
         let mut old = Leaves::default();
         let mut target = Leaves::default();
         fori_diff::staged(&Store(objects), destination, &base.index, fori_diff::Intent::Show, |change| {
@@ -1262,7 +1275,6 @@ fn install_checked<H: HashKind>(
         }
     };
     let mut rules = None;
-    let mut updates = Updates::for_image(base);
     loop {
         let before = old.get(left)?;
         let after = target.get(right)?;
@@ -1307,6 +1319,9 @@ fn install_checked<H: HashKind>(
                 current = slots.next();
                 cached = current.map(|slot| base.index.entry(slot)).transpose()?;
             }
+        }
+        if physical && entry.is_some_and(|e| e.mode == fori_diff::DIRECTORY) {
+            continue;
         }
         let unchanged = incremental && prior.is_none() && next.is_none();
         let observed = if let (Some(scan), Some(slot), Some(e)) = (&scan, position, entry) {
@@ -1837,10 +1852,10 @@ fn install_checked<H: HashKind>(
     let objects = refreshed.as_ref().unwrap_or(objects);
     let payload =
         if prime && incremental { Some(checkout_cache(&Store(objects), &base.index, &plan, to)?) } else { None };
-    // An overlay always walks the complete target. Keep clean cache rows
-    // from that walk and invalidate the paths getting numbered stages.
+    // Full walks supply the target cache. Physical splices instead
+    // invalidate conflict ancestors in the existing sparse cache.
     let conflict_cache = match &overlay {
-        Some(overlay) if prime => overlay.cache(&target.cache, right)?,
+        Some(overlay) if prime && !physical => overlay.cache(&target.cache, right)?,
         _ => None,
     };
     // Clone and worktree add normally start without any attribute files. Confirm
@@ -1996,7 +2011,9 @@ fn install_checked<H: HashKind>(
         prime &= overlay.stage(ctx, &mut updates)?;
     }
     let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
-    if prime {
+    if physical && prime {
+        checked.tree(ctx, objects)?;
+    } else if prime {
         checked.prime(ctx, payload.as_deref().unwrap_or(&target.cache))?;
     } else if let Some(cache) = conflict_cache {
         checked.prime(ctx, &cache)?;

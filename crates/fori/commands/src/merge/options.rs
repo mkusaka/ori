@@ -100,7 +100,9 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     }
     let mut autostash = config.boolean("merge.autostash", false)?;
     let mut preserve_ignored = false;
-    if config.get("pull.twohead").is_some() {
+    if let Some(method) = config.get("pull.twohead")
+        && !(method == b"ort" && config.boolean("core.sparsecheckout", false)?)
+    {
         return Err(Error::unsupported("merge configuration"));
     }
     let mut strategy = super::settings(config)?;

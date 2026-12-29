@@ -916,6 +916,98 @@ def merge_inside(r):
     assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
 
 
+def merge_collapsed(r):
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    r.setup('config', 'pull.twohead', 'ort')
+    yield step('merge', 'topic')
+    yield step('ls-files', '--sparse', '-s')
+    assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
+    assert b'UU inside/file' in r.setup('status', '--porcelain')
+    r.write('inside/file', b'resolved\n')
+    yield step('add', 'inside/file')
+    assert len(r.setup('ls-files', '--resolve-undo').splitlines()) == 3
+    yield step('ls-files', '--sparse', '-s')
+    yield step('write-tree')
+    assert not (r.root / 'outside').exists()
+
+
+def stash_cycle(collapsed):
+    def scenario(r):
+        for path in ('inside/a', 'outside/b', 'outside/c'):
+            r.write(path, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--sparse-index' if collapsed else '--no-sparse-index', 'inside')
+        r.write('inside/a', b'working\n')
+        yield step('stash', 'push')
+        assert (r.root / 'inside/a').read_bytes() == b'base\n'
+        yield step('stash', 'apply')
+        assert (r.root / 'inside/a').read_bytes() == b'working\n'
+        yield step('reset', '--hard')
+        yield step('stash', 'pop')
+        assert (r.root / 'inside/a').read_bytes() == b'working\n'
+        yield step('ls-files', '--sparse', '-s')
+        assert not (r.root / 'outside').exists()
+    return scenario
+
+
+def stash_selected(r):
+    for path in ('inside/a', 'inside/b', 'outside/c'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    r.write('inside/b', b'unrelated\n')
+    r.write('inside/a', b'selected\n')
+    yield step('stash', 'push', '--', 'inside/a')
+    assert (r.root / 'inside/b').read_bytes() == b'unrelated\n'
+    yield step('stash', 'pop')
+    r.setup('add', 'inside/a')
+    yield step('stash', 'push', '--staged', '--', 'inside/a')
+    assert (r.root / 'inside/a').read_bytes() == b'base\n'
+    yield step('stash', 'pop', '--index')
+    yield step('stash', 'push', '--', 'inside/missing')
+    assert r.setup('diff', '--cached', '--name-only') == b'inside/a\n'
+    assert (r.root / 'inside/b').read_bytes() == b'unrelated\n'
+    assert not (r.root / 'outside').exists()
+
+
+def merge_clean_collapsed(r):
+    for path in ('inside/a', 'inside/b', 'outside/c'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'topic')
+    r.write('inside/a', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.write('inside/b', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('merge', '-m', 'merged', 'topic')
+    yield step('ls-files', '--sparse', '-s')
+    assert (r.root / 'inside/a').read_bytes() == b'topic\n'
+    assert not (r.root / 'outside').exists()
+
+
+def reset_directory(r):
+    for text in (b'before\n', b'after\n'):
+        for path in ('inside/a', 'outside/b', 'outside/c'):
+            r.write(path, text)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', text.decode().strip())
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    r.write('inside/a', b'dirty\n')
+    yield step('reset', '--hard', 'HEAD^')
+    yield step('ls-files', '--sparse', '-s')
+    assert r.setup('write-tree').strip() == r.setup('rev-parse', 'HEAD^{tree}').strip()
+    assert (r.root / 'inside/a').read_bytes() == b'before\n'
+    yield step('reset', '--hard', 'ORIG_HEAD')
+    yield step('ls-files', '--sparse', '-s')
+    assert not (r.root / 'outside').exists()
+
+
 def reapply_staged(r):
     r.write('one/a', b'one\n')
     r.write('two/b', b'two\n')
@@ -931,6 +1023,12 @@ def reapply_staged(r):
 cases['sparse.checkout-staged'] = checkout_staged
 cases['sparse.reset-blocked-child'] = reset_blocked_child
 cases['sparse.merge-inside'] = merge_inside
+cases['sparse.merge-collapsed'] = merge_collapsed
+cases['sparse.stash-cycle'] = stash_cycle(False)
+cases['sparse.stash-cycle-index'] = stash_cycle(True)
+cases['sparse.stash-selected'] = stash_selected
+cases['sparse.reset-directory'] = reset_directory
+cases['sparse.merge-clean-collapsed'] = merge_clean_collapsed
 cases['sparse.merge-ours'] = merge_ours
 cases['sparse.merge-outside'] = merge_outside
 cases['sparse.restore-source'] = restore_source

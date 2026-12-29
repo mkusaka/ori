@@ -22,6 +22,7 @@ struct Options<'a> {
     recurse: bool,
     stage: u8,
     overlay: bool,
+    reverse_stash: bool,
     count: bool,
     merge: bool,
     style: Option<fori_diff::text::merge::Style>,
@@ -64,6 +65,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     dispatch(ctx, opts)
+}
+
+pub(super) fn reverse_stash(ctx: &Context<'_>, paths: Vec<OsString>) -> Result<ExitStatus> {
+    dispatch(
+        ctx,
+        Options { source: Some(b"HEAD"), staged: true, work: true, reverse_stash: true, paths, ..Options::default() },
+    )
 }
 
 pub(super) fn checkout_paths(ctx: &Context<'_>, before: &[OsString], paths: &[OsString]) -> Result<ExitStatus> {
@@ -167,6 +175,30 @@ impl<H: HashKind> Leaves<H> {
             leaves.push(path, item);
             Ok(())
         })?;
+        Ok(leaves)
+    }
+    pub(super) fn explicit(
+        store: &impl fori_diff::ReadTrees<H>,
+        tree: Option<Id<H>>,
+        index: &fori_index::Image<H>,
+    ) -> Result<Self> {
+        let mut leaves = Self::default();
+        let mut cursor = index.cursor();
+        read_tree::unpack_except(
+            store,
+            tree,
+            |path, item| {
+                leaves.push(path, item);
+                Ok(())
+            },
+            |dir, id| {
+                let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
+                if entry.id != id {
+                    return Err(Error::unsupported("checkout changes collapsed directory"));
+                }
+                Ok(true)
+            },
+        )?;
         Ok(leaves)
     }
     pub(super) fn push(&mut self, path: &[u8], item: Item<H>) {
@@ -345,6 +377,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
     let base = &snapshot;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let mut directories = Vec::new();
     let source = if base.index.extension(b"sdir").is_some() {
         if !sparse || base.index.conflicts().len() != 0 {
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
@@ -367,7 +400,18 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                         .as_ref()
                         .is_none_or(|paths| paths.iter().any(|p| dir.starts_with(p) || p.starts_with(dir)))
                 {
-                    return Err(Error::unsupported("restore changed sparse directory"));
+                    if opts.overlay
+                        || !ctx.repo.layout.prefix.is_empty()
+                        || !matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/")
+                    {
+                        return Err(Error::unsupported("partial or overlay restore of changed sparse directory"));
+                    }
+                    if opts.staged {
+                        if objects.header(&id)?.0 != ObjectKind::Tree {
+                            return Err(Error::corrupt("invalid restore tree"));
+                        }
+                        directories.push((entry.path.to_vec(), id, entry.flags));
+                    }
                 }
                 Ok(true)
             },
@@ -577,6 +621,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     if opts.staged || root.is_none() {
         let mut updates = Updates::for_image(base);
         updates.force_write = true;
+        for (path, id, flags) in directories {
+            updates.push(&path, Action::Stage(0, id, fori_diff::DIRECTORY, StatData::default(), flags));
+        }
         let mut stats = stats.into_iter();
         let mut cursor = base.index.cursor();
         for (path, change) in plan.edits {
@@ -594,8 +641,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                         continue;
                     }
                     // Checking out the same source entry onto a dirty file
-                    // changes only its stat, not TREE or resolve-undo.
-                    if opts.staged
+                    // changes only its stat, not TREE or resolve-undo. Stash
+                    // reverses an indexed patch, invalidating its ancestors.
+                    if !opts.reverse_stash
+                        && opts.staged
                         && opts.work
                         && cursor
                             .get(path.as_bytes(), 0)?

@@ -1,8 +1,60 @@
 //! Sparse publication consumes the expanded snapshot before the first
 //! filesystem edit. Retain only the paths used during materialization,
 //! without copying all the unchanged rows or their object ids.
-use super::{Error, HashKind, RepoPath, Result};
+use super::{Action, Context, Error, HashKind, Id, Leaves, ObjectStore, RepoPath, Result, Store, Updates, Worktree};
 use fori_work::checkout::Plan;
+
+// Keep directory rows when both trees use the same sparse boundaries.
+// A new or removed boundary still needs the full checkout planner.
+pub(super) fn reset_target<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    work: &Worktree,
+    base: &crate::stage::Snapshot<H>,
+    to: Id<H>,
+) -> Result<Option<(Leaves<H>, Updates<H>)>> {
+    let Some(rules) = base.sparse_rules(ctx, true)? else { return Ok(None) };
+    if to == fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")? {
+        return Ok(None);
+    }
+    let mut count = 0usize;
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if let Some(dir) = entry.path.strip_suffix(b"/") {
+            if rules.includes(entry.path) || work.stat(RepoPath::new(dir)?)?.is_some() {
+                return Ok(None);
+            }
+            count = count.saturating_add(1);
+        } else if entry.flags.skip_worktree || !rules.includes_entry(entry.path, entry.mode == 0o160000) {
+            return Ok(None);
+        }
+    }
+    let mut cursor = base.index.cursor();
+    let mut updates = Updates::for_image(base);
+    let mut leaves = Leaves::default();
+    let mut outside = false;
+    crate::read_tree::unpack_except(
+        &Store(objects),
+        Some(to),
+        |path, item| {
+            outside |= !rules.includes_entry(path, item.mode == 0o160000);
+            leaves.push(path, item);
+            Ok(())
+        },
+        |dir, id| {
+            let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
+            count = count.checked_sub(1).ok_or_else(|| Error::corrupt("duplicate sparse directory"))?;
+            if id != entry.id {
+                if objects.header(&id)?.0 != fori_core::ObjectKind::Tree {
+                    return Err(Error::corrupt("invalid sparse checkout tree"));
+                }
+                updates.push(dir, Action::Stage(0, id, entry.mode, Default::default(), entry.flags));
+            }
+            Ok(true)
+        },
+    )?;
+    Ok((count == 0 && !outside).then_some((leaves, updates)))
+}
 
 pub(super) fn retain<'a, H: HashKind>(plan: &Plan<'_, H>, bytes: &'a mut Vec<u8>) -> Result<Plan<'a, H>> {
     for path in

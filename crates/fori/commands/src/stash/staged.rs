@@ -39,7 +39,8 @@ impl<'a, H: HashKind> Reverse<'a, H> {
             if index.is_some() {
                 entry = cursor.advance()?;
             }
-            if target == index {
+            // The base walk already verified and omitted identical sparse directories.
+            if target == index || index.is_some_and(|item| item.mode == fori_diff::DIRECTORY) {
                 continue;
             }
             let path = RepoPath::new(path)?;
