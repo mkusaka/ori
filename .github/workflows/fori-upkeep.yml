@@ -152,6 +152,7 @@ jobs:
           assert rows and not refused, refused
           PY
           python3 "$SUITE/upkeep_schedule.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a run.log
+          python3 "$SUITE/upkeep_graph_gc.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a run.log
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
