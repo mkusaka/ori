@@ -347,8 +347,33 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
             prepared.abort();
             return Err(error);
         }
-        prepared.commit()?;
+        let result = prepared.commit();
+        if result.is_err() && self.hook.committed {
+            self.warn_committed_head();
+        }
+        result?;
         Ok(Moved(state))
+    }
+
+    // A committed hook can move HEAD again. Report the transaction, not a fresh read.
+    fn warn_committed_head(&self) {
+        let [edit] = self.edits else { return };
+        if edit.name.as_bytes() != b"HEAD" {
+            return;
+        }
+        match (edit.change, edit.expected, edit.follow) {
+            (Change::Set(id), Expected::Id(old), _) => {
+                eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
+            }
+            (Change::Symbolic(name), Expected::Any, Follow::NoDeref) => {
+                let target = String::from_utf8_lossy(name.as_bytes());
+                eprintln!("warning: HEAD was updated to {target}; do not retry");
+            }
+            (Change::Set(id), Expected::Any, Follow::NoDeref) => {
+                eprintln!("warning: HEAD was updated to {id}; do not retry");
+            }
+            _ => (),
+        }
     }
 }
 
@@ -591,13 +616,8 @@ pub(crate) fn try_publish_as<H: HashKind>(
         result?;
         return Err(Error::invalid("ref update vetoed"));
     }
-    // Compaction can fail after publication. A fresh HEAD read could already see a peer's update.
-    if result.is_err()
-        && proposal.hook.committed
-        && let [Edit { name, change: Change::Set(id), expected: Expected::Id(old), .. }] = edits
-        && name.as_bytes() == b"HEAD"
-    {
-        eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
+    if result.is_err() && proposal.hook.committed {
+        proposal.warn_committed_head();
     }
     Ok(result)
 }

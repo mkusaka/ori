@@ -152,6 +152,7 @@ IO_COMMANDS = {
     'config-set': 'config trial.value saved',
     'repack-bitmap': 'repack -ad --write-bitmap-index',
     'checkout-topic': 'checkout topic',
+    'checkout-detach': 'checkout --detach topic',
     'merge-file-linked': OUTPUT_WRITERS['merge-file'],
 }
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
@@ -305,6 +306,49 @@ def check_merge_backup(r, retry):
                        for line in retry.stderr.splitlines())):
         raise RuntimeError('missing merge backup, retry input or recovery warning')
     r.merge_backup = {str(backup.relative_to(r.base)): (backup.stat().st_mode, r.merge_input)}
+
+
+DRIVER_CHECK = 'test "$(cat %O)" = two && test "$(cat %A)" = main && test "$(cat %B)" = side && '
+
+
+def check_driver_failure(r, result, tip, full, events):
+    if full:
+        # The failed strategy records ORIG_HEAD before reporting the driver error.
+        path = '.git/reftable/tmp' if r.git('rev-parse --show-ref-format') == b'reftable' else '.git/ORIG_HEAD.lock'
+        if (len(events) < 2 or events[-2][2] != 'driver-output' or events[-1][2] != path
+                or result.returncode != 128 or b'fatal: ' not in result.stderr or b'os error 28' not in result.stderr
+                or r.run('rev-parse --verify -q ORIG_HEAD').returncode != 1):
+            raise RuntimeError(('expected failed ORIG_HEAD after driver ENOSPC', events, result.stderr[:200]))
+    elif (result.returncode != 2 or b'failed to execute internal merge' not in result.stderr
+          or r.oid('ORIG_HEAD') != tip):
+        raise RuntimeError(('expected failed merge strategy', result.returncode, result.stderr[:200]))
+    if (r.oid() != tip or r.oid(':two') != r.oid('HEAD:two') or r.git('ls-files -u')
+            or (r.root/'two').read_bytes() != b'main\n' or any(os.path.lexists(r.dot/name) for name in MERGE_STATE)):
+        raise RuntimeError(('published a failed driver result or wrong failure', result.returncode, result.stderr[:200]))
+
+
+CHECKOUT_HEAD = ('checkout-topic', 'checkout-detach', 'smudge')
+
+
+def check_checkout_commit(r, writer, result, old, new):
+    prefix = b'warning: HEAD was updated to '
+    lines = result.stderr.splitlines()
+    warnings = [line for line in lines if line.startswith(prefix)]
+    if r.oid('main') != old or r.oid('topic') != new:
+        raise RuntimeError('checkout moved a branch tip')
+    history = r.git('reflog --format=%H%x20%gs HEAD')
+    if r.oid() == old:
+        if warnings or history != r.checkout_log or r.git('symbolic-ref HEAD') != b'refs/heads/main':
+            raise RuntimeError('incorrect checkout report or history before publication')
+        return False
+    target = new.encode() if writer == 'checkout-detach' else b'refs/heads/topic'
+    entry = new.encode() + b' checkout: moving from main to topic\n'
+    if (result.returncode != 128 or not any(line.startswith(b'fatal: ') for line in lines)
+            or warnings != [prefix + target + b'; do not retry'] or history != entry + r.checkout_log
+            or r.oid() != new or r.oid('HEAD@{1}') != old):
+        raise RuntimeError(('unverified late checkout failure', result.returncode, result.stderr[:300]))
+    check_publication(r, writer)
+    return True
 
 
 def check_reset_commit(r, writer, result, old, new):
@@ -787,9 +831,8 @@ def check_publication(r, writer):
     elif writer in STASH_POP:
         if r.git('for-each-ref refs/stash') or recovery(r, writer):
             raise RuntimeError('incomplete untracked pop')
-    elif writer in ('reset-keep', 'reset-merge', 'smudge'):
-        expected = b'THREE\n' if writer == 'smudge' else b'three\n'
-        if (r.root/'three').read_bytes() != expected or r.oid(':three') != r.oid('topic:three'):
+    elif writer in ('reset-keep', 'reset-merge'):
+        if (r.root/'three').read_bytes() != b'three\n' or r.oid(':three') != r.oid('topic:three'):
             raise RuntimeError('incomplete transition')
     elif writer == 'sparse-dirty':
         if (r.root/'outside/clean').exists() or r.git('ls-files -t outside/clean') != b'S outside/clean':
@@ -800,9 +843,12 @@ def check_publication(r, writer):
     elif writer in ('stash-pop', 'stash-drop'):
         if r.git('rev-parse refs/stash') != r.older or r.git('reflog show --format=%H stash') != r.older:
             raise RuntimeError('did not remove exactly the selected stash')
-    elif writer == 'checkout-topic':
-        if (r.git('symbolic-ref HEAD') != b'refs/heads/topic' or r.oid(':three') != r.oid('HEAD:three')
-                or (r.root/'three').read_bytes() != r.git('show HEAD:three') + b'\n'):
+    elif writer in CHECKOUT_HEAD:
+        symbolic = r.run('symbolic-ref -q HEAD')
+        attachment = (1, b'') if writer == 'checkout-detach' else (0, b'refs/heads/topic\n')
+        expected = b'THREE\n' if writer == 'smudge' else r.git('show HEAD:three') + b'\n'
+        if ((symbolic.returncode, symbolic.stdout) != attachment or r.oid() != r.oid('topic')
+                or r.oid(':three') != r.oid('HEAD:three') or (r.root/'three').read_bytes() != expected):
             raise RuntimeError('incomplete topic checkout')
     elif writer == 'module-fetch':
         if (r.git('rev-parse origin/main') != r.fetched or r.git('rev-parse FETCH_HEAD') != r.fetched
@@ -930,14 +976,22 @@ def check_rebase_restart(r, original, receipts):
     r.git('fsck --full --strict')
 
 
-def check_listed_tables(r, child=False):
-    tables = r.dot/('modules/sub/reftable' if child else 'reftable')
-    if child and r.git('-C sub rev-parse --show-ref-format') == b'files':
-        listed = set()
+def check_listed_tables(r, admin=''):
+    tables = r.dot/admin/'reftable'
+    if admin == 'modules/sub' and r.git('-C sub rev-parse --show-ref-format') == b'files':
+        listed = []
     else:
-        listed = set((tables/'tables.list').read_text().splitlines())
-    if any(path.name not in listed for path in tables.glob('*.ref')):
+        listed = (tables/'tables.list').read_text().splitlines()
+    # Snapshot normalization can hide two different salts for the same update range.
+    present = set()
+    for path in tables.glob('*.ref'):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('non-regular reftable')
+        present.add(path.name)
+    if present - set(listed):
         raise RuntimeError('failed list publication stranded a table')
+    if len(present) != len(listed):
+        raise RuntimeError('missing or duplicate listed table')
 
 
 def check_locks(r):
@@ -1040,6 +1094,7 @@ def prepare(r, name):
                     r.git('-C ../source branch -f main topic')
                     r.git('remote add origin ../source')
                 if name == 'smudge':
+                    (r.dot/'info').mkdir(exist_ok=True)
                     (r.dot/'info/attributes').write_text('three filter=mixed\n')
                     r.git(['config', 'filter.mixed.smudge', 'tr a-z A-Z'])
                     r.git(['config', 'filter.mixed.clean', 'tr A-Z a-z'])
@@ -1096,7 +1151,7 @@ def prepare(r, name):
                 # A racy, unchanged sibling otherwise adds a random final status write.
                 os.utime(r.root/'one', (1000000000, 1000000000))
                 r.git('update-index --refresh')
-        elif name == 'checkout-topic':
+        elif name in ('checkout-topic', 'checkout-detach'):
             r.git('switch -qc topic')
             r.published = r.commit('three')
             r.git('switch -q main')
@@ -1234,8 +1289,7 @@ def prepare(r, name):
             if name == 'merge-driver':
                 (r.dot/'info').mkdir(exist_ok=True)
                 (r.dot/'info/attributes').write_text('two merge=mixed\n')
-                r.git(['config', 'merge.mixed.driver', 'test "$(cat %O)" = two && test "$(cat %A)" = main && '
-                       'test "$(cat %B)" = side && echo resolved >%A'])
+                r.git(['config', 'merge.mixed.driver', DRIVER_CHECK + 'echo resolved >%A'])
             else:
                 r.git('config rerere.enabled true')
                 if r.run('merge side').returncode != 1:

@@ -450,6 +450,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             assert all((r.root / name).stat().st_mtime_ns < index_time for name in ('one', 'two'))
         cmd, data = stack.enter_context(writers.fixture(r, writer))
         tip = r.oid()
+        if writer in writers.CHECKOUT_HEAD:
+            r.checkout_log = r.git('reflog --format=%H%x20%gs HEAD')
         if writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
             original_index = (r.dot/'index').read_bytes()
         if kind:
@@ -517,15 +519,18 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 # Git starts receive-pack via a system shell that drops DYLD variables.
                 receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
                 args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
-            if writer in ('difftool', 'difftool-writeback') and volume is None:
+            if writer in ('difftool', 'difftool-writeback', 'merge-driver') and volume is None:
                 # macOS system shells strip loader variables; pass them to the checked child explicitly.
                 tool = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), str(opts.io_editor)])
-                if writer == 'difftool':
-                    r.git('config difftool.trustExitCode true')
-                    tool += ' observe "$REMOTE"'
+                if writer == 'merge-driver':
+                    r.git(['config', 'merge.mixed.driver', writers.DRIVER_CHECK + tool + ' resolve %A'])
                 else:
-                    tool += ' writeback "$REMOTE/two" && mkdir -p ../edited'
-                r.git(['config', 'difftool.mixed.cmd', tool])
+                    if writer == 'difftool':
+                        r.git('config difftool.trustExitCode true')
+                        tool += ' observe "$REMOTE"'
+                    else:
+                        tool += ' writeback "$REMOTE/two" && mkdir -p ../edited'
+                    r.git(['config', 'difftool.mixed.cmd', tool])
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             receipts = writers.acknowledged(r)
@@ -545,6 +550,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     and io_site[2] in {f'.git/{name}.lock' for name in writers.MERGE_STATE}):
                 if not p.returncode or any(os.path.lexists(r.dot/name) for name in writers.MERGE_STATE):
                     raise RuntimeError('published incomplete merge state after failed draft')
+            if (writer == 'merge-driver' and io_site and io_site[2] == 'driver-output'
+                    and not oracle and opts.fori != opts.upstream):
+                writers.check_driver_failure(r, p, tip, full, events)
             if io_site and io_site[0] in ('close', 'unlink', 'rmdir') and not p.returncode:
                 print('successful fault', 'Git' if oracle else 'fori', writer, io_site, flush=True)
             if io_site and writer == 'fetch' and not p.returncode and (
@@ -612,7 +620,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if observed not in ({tip, published} if interrupted else {published}):
             raise RuntimeError(('unexpected tip', observed, tip, published))
         retry_error = retry = None
-        committed_reset = False
+        committed_reset = committed_checkout = False
         pending = None
         for phase in ('before', 'after'):
             if r.oid('keep-tip') != tip or r.oid() != observed:
@@ -655,20 +663,22 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('failed stash rename lost restored work')
                 if not interrupted or (phase == 'after' and not retry_error):
                     writers.check_publication(r, writer)
-                check_tables = (not oracle and writer in writers.TRACKING_FETCH and io_site
+                check_tables = (not oracle and writer in writers.TRACKING_FETCH + writers.CHECKOUT_HEAD and io_site
                                 and io_site[2].startswith(('.git/reftable/', '.git/modules/sub/reftable/')))
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
                     writers.check_first_failure(r, writer, p, io_site)
                     reset_table = io_site and io_errors.reset_table_site(opts, writer, io_site[2])
                     if reset_table:
                         committed_reset = writers.check_reset_commit(r, writer, p, tip, published)
+                    if check_tables and writer in writers.CHECKOUT_HEAD and opts.fori != opts.upstream:
+                        committed_checkout = writers.check_checkout_commit(r, writer, p, tip, published)
                     if reset_table or (io_site and io_site[0] in ('write', 'close')
                                        and io_site[2] == '.git/reftable/tables.list.lock'):
                         check_tables = True
                 if check_tables:
                     writers.check_listed_tables(r)
                     if writer == 'module-fetch':
-                        writers.check_listed_tables(r, child=True)
+                        writers.check_listed_tables(r, 'modules/sub')
                         r.git('-C sub fsck --full --strict')
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
@@ -676,7 +686,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if phase == 'before':
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
-                if committed_reset:
+                if committed_checkout:
+                    # Repeating checkout appends a second HEAD entry. Demand the exact completed image below.
+                    if baseline is None:
+                        raise RuntimeError('missing checkout comparison image')
+                    print(writer, 'verified committed checkout; no second checkout', flush=True)
+                elif committed_reset:
                     # Repeating reset overwrites ORIG_HEAD. Retry only the failed maintenance.
                     if p.returncode == 1:
                         retry = r.run('pack-refs --auto', exe=r.exe)

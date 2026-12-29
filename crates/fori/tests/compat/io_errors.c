@@ -74,8 +74,10 @@ static int descriptor(const char *op, int fd) {
     if (n < 0 || n == sizeof path) _exit(125);
     path[n] = 0;
 #endif
+    /* The driver rewrites the same temporary the parent just prepared. */
+    const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;
-    return event(op,path);
+    return event(op,output && !strcmp(output,path) ? "driver-output" : path);
 }
 
 #ifdef __APPLE__

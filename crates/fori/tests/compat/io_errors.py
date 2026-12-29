@@ -155,6 +155,17 @@ int main(int argc, char **argv) {
         int fd = open(argv[1],O_WRONLY|O_APPEND);
         return fd < 0 || write(fd,text,sizeof text-1) != sizeof text-1 || close(fd);
     }
+    if (argc == 3 && !strcmp(argv[1],"resolve")) {
+        /* Statuses 1..128 mean a usable conflict image, not a failed driver. */
+        const char text[] = "resolved\n";
+        char *output = realpath(argv[2],NULL);
+        if (!output || setenv("OV_IO_DRIVER_OUTPUT",output,1)) return 131;
+        free(output);
+        int fd = open(argv[2],O_WRONLY|O_TRUNC);
+        if (fd < 0) return 131;
+        if (write(fd,text,sizeof text-1) != sizeof text-1) return 129;
+        return close(fd) ? 130 : 0;
+    }
     if (argc == 3 && !strcmp(argv[1],"observe")) {
         int input = open(argv[2],O_RDONLY);
         if (input < 0) return 4;
@@ -192,6 +203,26 @@ int main(int argc, char **argv) {
     return 0;
 }
 '''
+
+
+def check_table_inventory(base):
+    from types import SimpleNamespace
+    r = SimpleNamespace(dot=base)
+    tables = base/'reftable'
+    tables.mkdir()
+    first = '0x000000000001-0x000000000005-11111111.ref'
+    other = first.replace('11111111.ref', '22222222.ref')
+    (tables/first).touch()
+    for entries in ([first], [first, first], [first, other], [other]):
+        (tables/'tables.list').write_text(''.join(name + '\n' for name in entries))
+        try:
+            writers.check_listed_tables(r)
+        except RuntimeError:
+            if entries == [first]:
+                raise
+        else:
+            if entries != [first]:
+                raise RuntimeError(('accepted inconsistent table inventory', entries))
 
 
 def check_fetch_compaction():
@@ -282,6 +313,8 @@ def controls(trace, base):
     assert early != late == list(purposes([held, guard]))[-1]
     check_pop_compaction()
     check_fetch_compaction()
+    with tempfile.TemporaryDirectory(dir=base) as td:
+        check_table_inventory(Path(td))
     assert list(replays('add-path', [('write', 1, index)])) == [
         (('write', 1, index), ('write', index, 1), full) for full in (True, False)]
     chunks = [('write', n, index) for n in range(1, 5)]
@@ -441,6 +474,109 @@ def check_edge_output(opts, base, table):
     print('PASS import-checkpoint pack edges close', flush=True)
 
 
+def checkout_guard(events):
+    # The first list guard after publication belongs to automatic compaction.
+    published, = [i for i, (op, _, path) in enumerate(events)
+                  if (op, path) == ('rename', '.git/reftable/tables.list')]
+    closes = [i for i, (op, _, path) in enumerate(events)
+              if op == 'close' and path.removesuffix(' (deleted)') == '.git/reftable/tables.list.lock']
+    if not closes or not closes[0] < published < closes[-1]:
+        raise RuntimeError('missing checkout list close before or after publication')
+    return events[next(i for i in closes if i > published)]
+
+
+def linked_checkout(opts):
+    import overlap
+    # The private stack compacts after HEAD publication, while the common branch stays put.
+    stack = '.git/worktrees/linked/reftable/tables.list'
+    trials = [None]
+    for site in trials:
+        with tempfile.TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), opts.fori, {}, True, seed=opts.io_seed)
+            cmd, data = writers.prepare(r, 'checkout-topic')
+            r.git('branch keep-tip')
+            r.git('worktree add -q -b linked ../linked main')
+            receipts = writers.acknowledged(r)
+            old = r.oid()
+            linked = '-C ../linked '
+            log = r.git(linked + 'reflog --format=%H%x20%gs HEAD')
+            result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, linked + cmd),
+                                 r.env, data, site, 'checkout-topic')
+            if site is None:
+                if result.returncode:
+                    raise RuntimeError(('linked checkout baseline', result.stderr[:200]))
+                first, last = [i for i, (op, _, path) in enumerate(events) if (op, path) == ('rename', stack)]
+                # Release of the input-list guard, then close of the replacement list.
+                guard, draft = [e for e in events[first+1:last] if e[0] == 'close'
+                                and e[2].removesuffix(' (deleted)') == stack + '.lock']
+                trials.extend((*event, error) for event in (guard, draft) for error in ERRORS)
+            else:
+                warning = b'warning: HEAD was updated to refs/heads/topic; do not retry'
+                if (result.returncode != 128 or result.stderr.splitlines().count(warning) != 1
+                        or b'fatal: cannot close ' not in result.stderr):
+                    raise RuntimeError(('unreported linked checkout', site, result.stderr[:240]))
+            expected = r.published.encode() + b' checkout: moving from linked to topic\n' + log
+            if (r.oid() != old or r.git('symbolic-ref HEAD') != b'refs/heads/main' or r.oid('main') != old
+                    or r.git(linked + 'symbolic-ref HEAD') != b'refs/heads/topic'
+                    or r.git(linked + 'reflog --format=%H%x20%gs HEAD') != expected
+                    or r.git(linked + 'rev-parse :three') != r.git('rev-parse topic:three')
+                    or (r.base/'linked/three').read_bytes() != b'three\n' or (r.root/'three').exists()):
+                raise RuntimeError('incomplete linked checkout or changed main worktree')
+            writers.check_acknowledged(r, receipts, 'checkout-topic')
+            writers.check_locks(r)
+            writers.check_listed_tables(r)
+            writers.check_listed_tables(r, 'worktrees/linked')
+            r.git(linked + 'fsck --full --strict')
+            if site:
+                retry = r.run(linked + 'pack-refs --auto', exe=r.exe)
+                if retry.returncode:
+                    raise RuntimeError(('linked compaction failed', retry.stderr[:200]))
+                writers.check_locks(r)
+                writers.check_listed_tables(r, 'worktrees/linked')
+                r.git('fsck --full --strict')
+            image = writers.retry_state(r, opts.kind.split('-')[0])
+            if site is None:
+                baseline = image
+            else:
+                writers.compare_retry(baseline, image, r, 'linked checkout compaction', site)
+
+
+def checkout_peer(opts, writer, guard):
+    import overlap
+    # The committed hook changes HEAD again before the failing transaction returns.
+    with tempfile.TemporaryDirectory() as td:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, True, seed=opts.io_seed)
+        cmd, data = writers.prepare(r, writer)
+        r.git('branch keep-tip')
+        receipts = writers.acknowledged(r)
+        old = r.oid()
+        target = 'refs/heads/topic' if writer == 'checkout-topic' else r.published
+        hook = r.dot/'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        git = shlex.quote(str(opts.upstream))
+        hook.write_text(f'''#!/bin/sh
+[ "$1" = committed ] || exit 0
+unset LD_PRELOAD DYLD_INSERT_LIBRARIES
+{git} rev-parse HEAD >../observed &&
+exec {git} -c core.hooksPath=/dev/null symbolic-ref -m peer HEAD refs/heads/main
+''')
+        hook.chmod(0o755)
+        result, _ = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), r.env, data,
+                        (*guard, errno.EIO), writer)
+        warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD was updated to ')]
+        if (result.returncode != 128 or b'fatal: cannot close ' not in result.stderr
+                or warnings != [f'warning: HEAD was updated to {target}; do not retry'.encode()]
+                or (r.base/'observed').read_text() != r.published + '\n'
+                or r.oid() != old or r.git('symbolic-ref HEAD') != b'refs/heads/main'
+                or r.oid('HEAD@{1}') != r.published or r.git('reflog -1 --format=%gs HEAD') != b'peer'):
+            raise RuntimeError(('lost or misreported checkout after committed hook', result.returncode, result.stderr[:240]))
+        writers.check_acknowledged(r, receipts, writer)
+        writers.check_locks(r)
+        writers.check_listed_tables(r)
+        r.git('fsck --full --strict')
+        print('PASS checkout warning retained original target after peer move', writer, flush=True)
+
+
 def persistent_retirement(opts, site):
     import overlap
     # Git has no private retirement stage. Prove that success on a transient
@@ -487,6 +623,12 @@ def effects(opts, trial):
                 candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
+                if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
+                    guard = checkout_guard(candidate)
+                    if writer != 'smudge':
+                        checkout_peer(opts, writer, guard)
+                    if writer == 'checkout-topic':
+                        linked_checkout(opts)
                 trials = list(replays(writer, candidate))
                 ops = {event[0] for event, _, _ in trials}
                 if 'close' not in ops and ops != {'unlink'}:
@@ -508,10 +650,11 @@ def effects(opts, trial):
                     drafts = {(op, path) for op, _, path in candidate}
                     if not all((op, f'.git/{name}.lock') in drafts for name in writers.MERGE_STATE for op in ('write', 'close')):
                         raise RuntimeError('missing pending merge draft write or close')
-                tool_path = {'difftool': 'out/observed', 'difftool-writeback': writers.TOOL_OUTPUT}.get(writer)
+                tool_path = {'difftool': 'out/observed', 'difftool-writeback': writers.TOOL_OUTPUT,
+                             'merge-driver': 'driver-output'}.get(writer)
                 if tool_path and opts.fori != opts.upstream:
                     if not {'write', 'close'} <= {op for op, _, path in candidate if path == tool_path}:
-                        raise RuntimeError('missing diff tool output write or close')
+                        raise RuntimeError('missing tool output write or close')
                 if writer == 'linked-remove' and opts.fori != opts.upstream:
                     if ('unlink', 1, RETIRED + '/gitdir.lock') not in candidate:
                         raise RuntimeError('missing private registration cleanup')
@@ -542,11 +685,15 @@ def effects(opts, trial):
                         retirement = writer == 'linked-remove' and retired_unlink(op, path)
                         reset_table = reset_table_site(opts, writer, path)
                         tool_output = path == tool_path and op in ('write', 'close')
-                        compare_image = op == 'write' or retirement or reset_table or tool_output
+                        checkout_table = (writer in writers.CHECKOUT_HEAD and path.startswith('.git/reftable/')
+                                          and opts.fori != opts.upstream)
+                        compare_image = op == 'write' or retirement or reset_table or checkout_table or tool_output
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None)
                         if tool_output and (not code or retry_error):
-                            raise RuntimeError(('ignored child failure or failed write-back retry', code, retry_error))
+                            raise RuntimeError(('ignored child failure or failed tool retry', code, retry_error))
+                        if checkout_table and op in ('write', 'close', 'link', 'rename') and not code:
+                            raise RuntimeError('ignored checkout transaction error')
                         if reset_table and op == 'write' and not code:
                             raise RuntimeError('ignored reset table write failure')
                         if (not code and opts.fori != opts.upstream and writer == 'repack-rollup' and op == 'close'
