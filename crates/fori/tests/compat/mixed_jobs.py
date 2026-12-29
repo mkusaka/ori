@@ -90,6 +90,15 @@ def sequence_jobs(kinds):
     return jobs
 
 
+def effect_jobs():
+    from writers import WRITERS
+
+    # Four migration formats took roughly as long as all other writers combined.
+    # Keep their original shard number and each baseline with all of its kills.
+    others = [name for name in WRITERS if name != 'refs-migrate']
+    return [dict(shard=0, writers=' '.join(others)), dict(shard=1, writers='refs-migrate')]
+
+
 def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
     linux = 'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'
     parts = ('races', 'kills', 'series')
@@ -99,9 +108,7 @@ def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
         return {'io': {'include': list(io_jobs(linux))}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):
-        from writers import WRITERS
-        # Keep every baseline and all its site replays on the same runner.
-        return {'effects': {'include': [dict(shard=i, writers=' '.join(WRITERS[i::8])) for i in range(8)]}}
+        return {'effects': {'include': effect_jobs()}}
     if event == 'push':
         kinds, seeds = '', 170
         if ref.startswith('fori-ci/mixed-series-'):
