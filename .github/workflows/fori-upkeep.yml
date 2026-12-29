@@ -216,6 +216,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Check worktree pruning thresholds and late locks
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_worktrees.py" --kind '${{ matrix.kind }}' --native
       - name: Check ordered reflog deletions and concurrent append
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_delete.py" --kind '${{ matrix.kind }}' --race
@@ -308,10 +311,14 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-      - shell: bash
-        run: |
-          python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" | tee idle.jsonl
-          python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
+        id: tools
+      - name: Check idle maintenance
+        shell: bash
+        run: python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee idle.stderr >&2) | tee idle.jsonl
+      - name: Check maintenance scaling
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        shell: bash
+        run: python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -319,6 +326,7 @@ jobs:
           path: |
             scale.jsonl
             idle.jsonl
+            idle.stderr
   retention:
     if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
