@@ -1197,20 +1197,42 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('repack-pin-edit')
+def repack_pin_edit(r):
+    r.git('repack -ad')
+    old, = r.packs.glob('*.idx')
+    r.commit('three')
+    def edit_pin():
+        new, = set(r.packs.glob('*.idx')) - {old}
+        pin = new.with_suffix('.keep')
+        if r.exe != GIT:
+            check(pin.exists(), 'missing replacement pin')
+        data = b'x' * (pin.stat().st_size if pin.exists() else 8)
+        pin.write_bytes(data)
+        saved.append((pin, pin.stat().st_ino, data))
+    saved = []
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack -ad', point, 'branch peer', pause_candidate=True, receipt=edit_pin)
+    (pin, inode, data), = saved
+    check(pin.exists() and pin.stat().st_ino == inode and pin.read_bytes() == data, 'lost edited peer keep')
+
+
 @case('import-pin')
 @case('import-pin-peer')
+@case('import-pin-edit')
 def import_pin(r):
     r.git('repack -ad')
     source, = r.packs.glob('*.idx')
     pin = source.with_suffix('.keep')
-    conflict = r.name == 'import-pin-peer' and r.exe != GIT
+    conflict = r.name in ('import-pin-peer', 'import-pin-edit') and r.exe != GIT
     data = (b'commit refs/heads/imported\ncommitter A <a@b> 1750000000 +0000\ndata 1\nx\n'
             b'M 644 inline duplicate\ndata 4\ntwo\n\n\n')
     def inspect():
         if r.exe != GIT:
             check(pin.exists(), 'reuse without source pin')
             if conflict:
-                pin.rename(r.base / 'old-keep')
+                if r.name == 'import-pin-peer':
+                    pin.rename(r.base / 'old-keep')
                 pin.write_bytes(b'peer')
                 r.refusal = r.snapshot()
     point = 'rename refs/heads/imported' if r.exe == GIT else 'after-link .idx'

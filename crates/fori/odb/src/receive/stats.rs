@@ -59,7 +59,7 @@ impl<H: HashKind> PackIndex<H> {
         }
         let batch = self.scan_file(file, true)?;
         let mut blobs = vec![0; batch.items.len().div_ceil(64)];
-        batch.check_index(self, Some(&mut blobs))?;
+        batch.check_index(self, Some(&mut blobs), Err)?;
         if before != stamp()? {
             return Err(Error::corrupt("pack changed during verification"));
         }
@@ -99,6 +99,21 @@ impl<H: HashKind> Verified<'_, H> {
         self.0.batch.verify_index(index)
     }
 
+    /// Inventory only fully checked objects, reporting a damaged optional
+    /// sidecar separately so fsck can still check their references.
+    pub fn fsck_index(&self, index: &PackIndex<H>, mut found: impl FnMut(Id<H>, ObjectKind)) -> Result<Option<Error>> {
+        let mut sidecar = None;
+        self.0.batch.check_index(index, None, |err| {
+            sidecar = Some(err);
+            Ok(())
+        })?;
+        for item in &self.0.batch.items {
+            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            found(id, kind);
+        }
+        Ok(sidecar)
+    }
+
     /// Statistics without trusting the sidecars, for diagnostics only.
     pub fn stats(&self) -> Result<Vec<PackStat<H>>> {
         self.0.batch.stats()
@@ -107,19 +122,29 @@ impl<H: HashKind> Verified<'_, H> {
 
 impl<H: HashKind> Batch<H> {
     fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
-        self.check_index(index, None)?;
+        self.check_index(index, None, Err)?;
         self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))
     }
 
-    fn check_index(&self, index: &PackIndex<H>, mut blobs: Option<&mut [u64]>) -> Result<()> {
+    fn check_index(
+        &self,
+        index: &PackIndex<H>,
+        mut blobs: Option<&mut [u64]>,
+        reverse_error: impl FnOnce(Error) -> Result<()>,
+    ) -> Result<()> {
         index.verify_checksum()?;
         let batch = self;
         if batch.checksum != index.checksum() || batch.items.len() != index.count() {
             return Err(invalid());
         }
         index.verify_names()?;
-        let order = index.reverse()?;
-        verify_reverse(index)?;
+        let order = match index.verify_reverse_index() {
+            Ok(()) => index.reverse()?,
+            Err(err) => {
+                reverse_error(err)?;
+                index.order(true)?
+            }
+        };
         for (item, &(offset, row)) in batch.items.iter().zip(order) {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             if kind == ObjectKind::Blob

@@ -49,7 +49,7 @@ impl<H: HashKind> Index<H> {
     pub fn reverse(&self) -> Result<&[(u64, usize)]> {
         self.order(false)
     }
-    fn order(&self, ignore_rev: bool) -> Result<&[(u64, usize)]> {
+    pub(crate) fn order(&self, ignore_rev: bool) -> Result<&[(u64, usize)]> {
         // Never let a previous display fallback satisfy a strict lookup,
         // even when the same catalog is subsequently used for verification.
         let cache = if ignore_rev { &self.display_order } else { &self.reverse };
@@ -80,8 +80,8 @@ impl<H: HashKind> Index<H> {
         }
         Ok(cache.get_or_init(|| order))
     }
-    /// Only the display snapshot may derive physical order after a damaged
-    /// optional sidecar. Recheck the complete offset order before caching it.
+    /// Display lookups can derive physical order after a damaged sidecar.
+    /// Keep this separate from strict lookups, as for fsck diagnostics.
     pub(crate) fn storage_position(&self, pos: u64, report: Option<fn(&str)>) -> Result<(usize, Option<u64>)> {
         if report.is_some()
             && let Some(order) = self.display_order.get()
