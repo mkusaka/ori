@@ -36,13 +36,17 @@ impl Rules {
         if !repo.config.boolean("core.sparsecheckout", false)? {
             return Ok(None);
         }
-        let file = repo.layout.git_dir.join("info/sparse-checkout");
-        let data = read_rules(&file)?;
-        Ok(Some(Self::patterns(
+        Ok(Some(Self::load(repo)?.0))
+    }
+
+    pub(crate) fn load(repo: &fori_repo::Repository) -> Result<(Self, Vec<u8>)> {
+        let data = read_rules(&repo.layout.git_dir.join("info/sparse-checkout"))?;
+        let rules = Self::patterns(
             &data,
             repo.config.boolean("core.sparsecheckoutcone", false)?,
             repo.config.boolean("core.ignorecase", false)?,
-        )))
+        );
+        Ok((rules, data))
     }
 
     fn patterns(data: &[u8], cone: bool, fold: bool) -> Self {

@@ -132,6 +132,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         use crate::switch::{Operation, transition};
         let op = if opts.reset {
             Operation::Discard
+        } else if earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
+            Operation::Reapply
         } else if earlier.is_empty() {
             Operation::Merge
         } else {
@@ -328,15 +330,27 @@ fn sparse_update<H: HashKind>(
 ) -> Result<ExitStatus> {
     use crate::merge::preflight;
     use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
+    let head =
+        revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn sparse read-tree"))?;
+    let ours = revision::tree(objects, head, &mut Vec::new())?;
+    if earlier.is_empty() && prefix.is_none() && ours == theirs {
+        // A one-tree merge reapplies patterns to explicit paths without recollapsing them.
+        let applied = crate::switch::transition(
+            ctx,
+            objects,
+            None,
+            theirs,
+            (crate::switch::Operation::Reapply, crate::switch::Ignored::Overwrite),
+            true,
+        )?;
+        return Ok(if applied { ExitStatus::Success } else { ExitStatus::Fatal });
+    }
     let mut snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let rules = snapshot.sparse_rules(ctx, true)?.ok_or_else(|| Error::unsupported("read-tree without sparse rows"))?;
     preflight::sparse_merge(ctx, &snapshot.index)?;
     if snapshot.index.conflicts().len() != 0 {
         return Err(Error::unsupported("unmerged sparse read-tree index"));
     }
-    let head =
-        revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn sparse read-tree"))?;
-    let ours = revision::tree(objects, head, &mut Vec::new())?;
     let base = match earlier {
         [] => ours,
         [Some(base)] => *base,
@@ -707,10 +721,7 @@ fn multi<H: HashKind>(
                 .0;
             let path = RepoPath::new(name)?;
             if index.is_none() && work.stat(path)?.is_some() {
-                eprintln!(
-                    "error: Untracked working tree file '{}' would be overwritten by merge.",
-                    String::from_utf8_lossy(name)
-                );
+                crate::switch::report_untracked(name, false);
                 return Ok(ExitStatus::Fatal);
             }
             paths.push(PathState { path, trees: Trees::One, index, target: next, disk });

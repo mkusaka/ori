@@ -118,6 +118,45 @@ def path_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def read_tree_patterns(base, trace):
+    for change in ('rules', 'edit', 'addition'):
+        r = Repo(base/change, FORI, trace, False)
+        inside, outside = r.root/'inside', r.root/'outside'
+        inside.mkdir()
+        outside.mkdir()
+        a, b, c = inside/'a', inside/'b', outside/'c'
+        for path in (a, b, c):
+            path.write_bytes(b'tracked\n')
+        r.git('add .')
+        r.git('commit -qm sparse')
+        flag = '--no-sparse-index' if change == 'addition' else '--sparse-index'
+        r.git(f'sparse-checkout set --cone {flag} inside')
+        rules = r.dot/'info/sparse-checkout'
+        original = rules.read_bytes()
+        rules.write_bytes(b'/*\n!/*/\n' + (b'/outside/\n' if change == 'addition' else b''))
+        before = (r.dot/'index').read_bytes()
+
+        def edit():
+            if change == 'rules':
+                rules.write_bytes(original)
+            elif change == 'edit':
+                b.write_bytes(b'peer')
+            else:
+                outside.mkdir()
+                c.write_bytes(b'peer')
+
+        r.overlap('read-tree -mu HEAD', 'after-create index.lock', 'rev-parse HEAD',
+                  pause_candidate=True, held=['index.lock'], receipt=edit, success=(False, True))
+        check((r.dot/'index').read_bytes() == before and a.read_bytes() == b'tracked\n', change)
+        check(b.read_bytes() == (b'peer' if change == 'edit' else b'tracked\n'), change)
+        if change == 'rules':
+            check(rules.read_bytes() == original, change)
+        if change == 'addition':
+            check(c.read_bytes() == b'peer', change)
+        r.verify()
+        check(not r.errors, r.errors)
+
+
 def directory_editor(base, trace):
     for i, cmd in enumerate(('reset --hard HEAD', 'checkout-index -fu two',
                              'sparse-checkout clean -f', 'sparse-checkout reapply')):
@@ -156,6 +195,8 @@ def main():
         print('Forced replacements and sparse cleanup kept late directory edits')
         path_editor(root/'paths', trace)
         print('Path checkout kept peer changes before and during removals')
+        read_tree_patterns(root/'patterns', trace)
+        print('Sparse read-tree kept late rule changes, edits and additions')
         read_tree_editor(root/'read-tree', trace)
         print('Three-tree checkout kept late edits and additions')
         for algorithm in ('sha1', 'sha256'):

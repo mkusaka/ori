@@ -599,6 +599,59 @@ def read_prefix(r):
     assert (r.root / 'vendor/lib/tool').stat().st_mode & 0o111
 
 
+def read_tree_shrink(collapsed):
+    def scenario(r):
+        for name in ('inside/a', 'inside/deeper/b', 'inside/dirty', 'inside/missing', 'other/c'):
+            os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+        r.write('.gitignore', b'inside/local\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'tracked')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        r.write('inside/dirty', b'local edit\n')
+        r.write('inside/local', b'ignored\n')
+        (r.root/'inside/missing').unlink()
+        r.write('.git/info/sparse-checkout', b'/*\n!/*/\n')
+        yield step('read-tree', '-mu', 'HEAD')
+        yield step('ls-files', '--sparse', '-t')
+        assert not (r.root/'inside/a').exists() and not (r.root/'inside/deeper').exists()
+        assert (r.root/'inside/dirty').read_bytes() == b'local edit\n'
+        assert (r.root/'inside/local').read_bytes() == b'ignored\n'
+        assert not (r.root/'inside/missing').exists() and not (r.root/'other').exists()
+    return scenario
+
+
+def read_tree_reinclude(r):
+    for name in ('inside/a', 'inside/deeper/b', 'other/c'):
+        os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    r.write('.git/info/sparse-checkout', b'/*\n!/*/\n')
+    yield step('read-tree', '-mu', 'HEAD')
+    assert not (r.root/'inside').exists()
+    r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/inside/\n')
+    yield step('read-tree', '-mu', 'HEAD')
+    yield step('ls-files', '--sparse', '-t')
+    assert (r.root/'inside/a').read_bytes() == (r.root/'inside/deeper/b').read_bytes() == b'tracked\n'
+    assert not (r.root/'other').exists()
+
+
+def read_tree_reappeared(r):
+    for name in ('inside/a', 'outside/b', 'outside/c'):
+        r.write(name, b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
+    r.write('outside/b', b'preserve\n')
+    r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/outside/\n')
+    yield step('read-tree', '-mu', 'HEAD')
+    yield step('ls-files', '-t')
+    assert (r.root/'outside/b').read_bytes() == b'preserve\n'
+    assert (r.root/'outside/c').read_bytes() == b'tracked\n'
+    assert not (r.root/'inside').exists()
+
+
 def read_patterns(version, collapsed):
     def scenario(r):
         for name in ('inside/a', 'outside/b', 'other/c'):
@@ -1458,6 +1511,10 @@ def reapply_staged(r):
     yield step('sparse-checkout', 'reapply')
 
 
+cases['sparse.read-shrink.full'] = read_tree_shrink(False)
+cases['sparse.read-shrink.collapsed'] = read_tree_shrink(True)
+cases['sparse.read-reinclude'] = read_tree_reinclude
+cases['sparse.read-reappeared'] = read_tree_reappeared
 cases['sparse.checkout-staged'] = checkout_staged
 cases['sparse.clean-collapsed'] = clean_collapsed
 cases['sparse.quiet-advice'] = quiet_sparse

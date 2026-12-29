@@ -929,6 +929,7 @@ pub(super) enum Operation {
     Integrate,
     ApplyPatch,
     ReadTree,
+    Reapply,
     Discard,
     HardReset,
     DiscardTracked,
@@ -1230,10 +1231,12 @@ fn install_checked<H: HashKind>(
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
     let hard_reset = operation == Operation::HardReset;
+    let read_patterns = operation == Operation::Reapply;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
         Operation::HardReset => Operation::Discard,
+        Operation::Reapply => Operation::Merge,
         other => other,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -1288,13 +1291,7 @@ fn install_checked<H: HashKind>(
     let mut physical_target = None;
     let (snapshot, observed, collapsed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked), false),
-        None if reapply => {
-            let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-            if snapshot.index.extension(b"sdir").is_some() {
-                return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
-            }
-            (snapshot, None, false)
-        }
+        None if reapply => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None, false),
         None if sparse_checkout => {
             let physical = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
             had_sparse_dirs = physical.index.has_sparse_directories();
@@ -1364,7 +1361,21 @@ fn install_checked<H: HashKind>(
     }
     // Parsing patterns can warn about a cone fallback. Refuse unsupported
     // unmerged transitions before emitting that diagnostic.
-    let sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
+    let (sparse_rules, patterns) = if read_patterns {
+        let (rules, patterns) = crate::sparse_checkout::Rules::load(&ctx.repo)?;
+        if base.index.extension(b"sdir").is_some() {
+            if !trees.can_skip_subtrees() {
+                return Err(Error::unsupported("sparse read-tree with replacements"));
+            }
+            physical_target = Some((sparse::reapply(ctx, &work, base, &rules)?, Updates::for_image(base)));
+        }
+        (Some(rules), Some(patterns))
+    } else {
+        if reapply && base.index.extension(b"sdir").is_some() {
+            return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
+        }
+        (crate::sparse_checkout::Rules::open(ctx)?, None)
+    };
     if unmerged && !discard && operation != Operation::Merge {
         return Err(Error::unsupported("unmerged checkout"));
     }
@@ -1658,8 +1669,24 @@ fn install_checked<H: HashKind>(
                     updates.push(path, Action::Remove);
                     continue;
                 }
-                if gitlink || !conflict && index != next || work.stat(state.path)?.is_some() {
+                let actual = work.stat(state.path)?;
+                if read_patterns
+                    && let Some(e) = entry
+                    && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+                    && e.mode & 0o170000 == 0o100000
+                    && index == next
+                {
+                    // Reappearing tracked files are local work, not checkout destinations.
+                    let flags = fori_index::Flags { skip_worktree: false, ..e.flags };
+                    updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                    updates.updated_skipworktree = true;
+                    continue;
+                }
+                if gitlink || !conflict && index != next || actual.is_some() {
                     return Err(Error::unsupported("sparse checkout with stale skip bits"));
+                }
+                if read_patterns {
+                    missing.push(state.path);
                 }
                 // Write the skipped file even when both trees have the same blob.
                 state.trees = Trees::One;
@@ -1696,6 +1723,22 @@ fn install_checked<H: HashKind>(
                     entry.is_some() || f.mode & 0o170000 != 0o040000 || base.index.directory(path).is_empty()
                 }) {
                     let Some(e) = entry else { return Err(Error::unsupported("materialized sparse path")) };
+                    if read_patterns
+                        && !gitlink
+                        && index == next
+                        && matches!(file.mode & 0o170000, 0o100000 | 0o120000)
+                        && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false)
+                            != Comparison::Clean
+                    {
+                        // unpack-trees keeps dirty leaves in the cone while updating clean siblings.
+                        warn_removed.push(path.to_vec());
+                        if e.flags.skip_worktree {
+                            let flags = fori_index::Flags { skip_worktree: false, ..e.flags };
+                            updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                            updates.updated_skipworktree = true;
+                        }
+                        continue;
+                    }
                     // As with ordinary checkout, only --hard may discard
                     // local changes. Never recurse into excluded directories.
                     if gitlink
@@ -1713,6 +1756,10 @@ fn install_checked<H: HashKind>(
                         && (crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
                             || content_id(path, &file, true)? != Some(e.id))
                     {
+                        if read_patterns {
+                            warn_removed.push(path.to_vec());
+                            continue;
+                        }
                         if operation != Operation::Switch
                             || e.flags.skip_worktree
                             || !matches!(change, Ok(Change::Keep))
@@ -2110,12 +2157,7 @@ fn install_checked<H: HashKind>(
             continue;
         }
         if discard || operation == Operation::ReadTree {
-            let label = String::from_utf8_lossy(parent.as_bytes());
-            if directories.contains(parent.as_bytes()) {
-                eprintln!("error: Updating '{label}' would lose untracked files in it");
-            } else {
-                eprintln!("error: Untracked working tree file '{label}' would be overwritten by merge.");
-            }
+            report_untracked(parent.as_bytes(), directories.contains(parent.as_bytes()));
             return Ok(false);
         }
         let state = paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout obstruction"))?;
@@ -2150,14 +2192,9 @@ fn install_checked<H: HashKind>(
                     "error: Entry '{}' would be overwritten by merge. Cannot merge.",
                     String::from_utf8_lossy(path.as_bytes())
                 );
-            } else if unrefreshed
-                && let Some((path, Refusal::Untracked)) = reasons.first()
-                && directories.contains(path.as_bytes())
-            {
-                eprintln!(
-                    "error: Updating '{}' would lose untracked files in it",
-                    String::from_utf8_lossy(path.as_bytes())
-                );
+            } else if unrefreshed && let Some((path, Refusal::Untracked)) = reasons.first() {
+                let name = parents.get(path.as_bytes()).copied().unwrap_or(path.as_bytes());
+                report_untracked(name, directories.contains(name));
             } else if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
                 let prefix = match recursion {
                     Some(nested::Phase::Check(_, _, name)) if !name.is_empty() => {
@@ -2250,6 +2287,9 @@ fn install_checked<H: HashKind>(
         prepared.source = Some(id);
         prepared.reference = (head.name != b"HEAD").then_some(head.name);
     }
+    if read_patterns && !plan.removals.is_empty() {
+        prepared.check_blobs(objects, &plan)?;
+    }
     if recursion.is_some() {
         if prepared.has_filters() {
             return Err(Error::unsupported("recursive filtered checkout"));
@@ -2261,8 +2301,12 @@ fn install_checked<H: HashKind>(
         }
     }
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
-    // A hard reset still removes these paths after the sparse check warns.
     let before_checkout = || -> Result<()> {
+        if let Some(before) = &patterns
+            && crate::sparse_checkout::read_rules(&ctx.repo.layout.git_dir.join("info/sparse-checkout"))? != *before
+        {
+            return Err(Error::invalid("sparse checkout patterns changed during read-tree"));
+        }
         if let Some(verify) = verify {
             verify()?;
         }
@@ -2481,6 +2525,15 @@ pub(super) fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H
             .and_then(|pos| earlier.get(pos))
             .is_some_and(|s| s.index.is_some() && s.target.is_none())
     })
+}
+
+pub(super) fn report_untracked(name: &[u8], directory: bool) {
+    let label = String::from_utf8_lossy(name);
+    if directory {
+        eprintln!("error: Updating '{label}' would lose untracked files in it");
+    } else {
+        eprintln!("error: Untracked working tree file '{label}' would be overwritten by merge.");
+    }
 }
 
 fn report(

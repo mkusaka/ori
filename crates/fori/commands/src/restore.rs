@@ -144,8 +144,10 @@ fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
     if opts.paths.is_empty() {
         return Err(Error::invalid("you must specify path(s) to restore"));
     }
-    if ctx.repo.config.raw("core.fsmonitor").is_some() {
-        return Err(Error::unsupported("restore with fsmonitor"));
+    if ctx.repo.config.raw("core.fsmonitor").is_some()
+        && (opts.work || opts.merge || opts.recurse || ctx.repo.config.boolean("core.sparsecheckout", false)?)
+    {
+        return Err(Error::unsupported("worktree or sparse restore with fsmonitor"));
     }
     if opts.recurse && ctx.repo.config.boolean("core.sparsecheckout", false)? {
         return Err(Error::unsupported("recursive sparse restore"));
@@ -770,7 +772,21 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         }
         (lock, stats, status)
     } else {
-        (LockedIndex::reserve(ctx, base)?, Vec::new(), ExitStatus::Success)
+        let lock = LockedIndex::reserve(ctx, base)?;
+        if ctx.repo.config.raw("core.fsmonitor").is_some() {
+            // A staged-only restore consumes invalidations but certifies no worktree paths.
+            crate::monitor::query(&ctx.repo, base)?.apply(
+                &ctx.repo,
+                base,
+                &fori_work::Scan::default(),
+                crate::monitor::Pass::Refresh,
+                &mut updates,
+            )?;
+            if !base.unchanged(&ctx.repo.layout.index_file) {
+                return Err(Error::invalid(crate::effects::index::STALE_PLAN));
+            }
+        }
+        (lock, Vec::new(), ExitStatus::Success)
     };
     if opts.staged || root.is_none() {
         updates.force_write = true;
