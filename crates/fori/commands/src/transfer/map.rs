@@ -119,11 +119,20 @@ impl<H: HashKind> Listing<H> {
             .map(|(_, tip)| tip)
     }
 
-    pub(crate) fn stale(&self, refs: &dyn fori_refs::RefStore<H>, specs: &[Spec<'_>]) -> Result<Vec<(Vec<u8>, Id<H>)>> {
+    pub(crate) fn stale(
+        &self,
+        refs: &dyn fori_refs::RefStore<H>,
+        specs: &[Spec<'_>],
+        bare_mirror: bool,
+    ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
         let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
         for spec in specs {
             let Some(dst) = spec.destination else { continue };
+            if bare_mirror && spec.source == b"refs/*" && dst == spec.source {
+                inverse.push(*spec);
+                continue;
+            }
             if !spec.source.starts_with(b"refs/")
                 || ![b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
             {

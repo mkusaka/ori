@@ -1,4 +1,4 @@
-mod legacy;
+pub(crate) mod legacy;
 use crate::revision;
 use fori_core::{Error, Format, Result, Sha1, Sha256};
 use fori_repo::{Config, Layout};

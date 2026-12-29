@@ -126,6 +126,42 @@ def rename_progress(r):
         r.setup('rev-parse', '--verify', 'refs/remotes/parent/child')
 
 
+def remote_remove_mirror(r):
+    seed(r)
+    r.setup('branch', 'local')
+    r.setup('tag', 'keep')
+    r.setup('remote', 'add', '--mirror=fetch', 'mirror', '.')
+    r.setup('remote', 'add', 'peer', '.')
+    for name in ('peer/shared', 'mirror/only', 'unclaimed/only'):
+        r.setup('update-ref', 'refs/remotes/'+name, 'HEAD')
+    yield step('remote', 'remove', 'mirror')
+    yield step('for-each-ref', '--format=%(refname)')
+
+
+def remote_prune_mirror(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../mirror')
+    r.setup('-C', '../mirror', 'remote', 'add', '--mirror=fetch', 'origin', '../repo')
+    r.setup('-C', '../mirror', 'fetch', '-q', 'origin')
+    for name in ('heads/stale', 'tags/stale', 'custom/stale'):
+        r.setup('-C', '../mirror', 'update-ref', 'refs/'+name, 'refs/heads/main')
+    yield step('-C', '../mirror', 'remote', 'prune', '--dry-run', 'origin')
+    yield step('-C', '../mirror', 'remote', 'prune', 'origin')
+    yield step('-C', '../mirror', 'for-each-ref', '--format=%(refname)')
+
+
+def remote_push_rows(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('remote', 'add', 'peer', '.')
+    for spec in ('+refs/heads/*:refs/heads/new/*', ':refs/heads/side', 'main:other'):
+        r.setup('config', '--add', 'remote.peer.push', spec)
+    yield step('remote', 'show', 'peer')
+    yield step('remote', 'show', '-n', 'peer')
+    r.setup('config', 'remote.peer.mirror', 'true')
+    yield step('remote', 'show', 'peer')
+
+
 def remote_query(r):
     seed(r)
     r.setup('remote', 'add', 'peer', '.')
@@ -705,6 +741,13 @@ def legacy_rename(r):
     yield step('remote', 'rename', 'legacy', 'legacy')
 
 
+def legacy_migrate(r):
+    r.write('.git/remotes/peer', b'URL: ../source\nPull: refs/heads/main:refs/heads/local\nPush: HEAD:refs/heads/main\nPush: refs/heads/next:refs/heads/other\n')
+    yield step('remote', 'rename', 'peer', 'peer')
+    yield step('config', '--get-all', 'remote.peer.push')
+    assert not (r.root/'.git/remotes/peer').exists()
+
+
 def legacy_remote(r):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -1134,6 +1177,20 @@ def init_templates(r):
     yield step('-C', '../work', 'init', '-q', '--template=')
     yield step('-C', '../work', 'init', '-q', '--template=', '--separate-git-dir=../moved/.git')
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
+
+
+def bundle_tree_import(r):
+    seed(r)
+    r.write('nested/content', b'nested\n')
+    r.setup('add', 'nested')
+    r.setup('commit', '-qm', 'nested')
+    for depth in ('0', '1'):
+        dst = '../tree'+depth
+        r.setup('bundle', 'create', dst+'.bundle', '--filter=tree:'+depth, 'main')
+        r.setup('init', '-q', '--object-format='+r.algo, dst)
+        yield step('-C', dst, 'bundle', 'unbundle', dst+'.bundle')
+        markers = list((r.root/dst/'.git/objects/pack').glob('*.promisor'))
+        assert len(markers) == 1 and markers[0].read_bytes() == b'from-bundle\n'
 
 
 def bundle_inspect(r):
@@ -1943,6 +2000,20 @@ def push_shallow(r):
         r.setup('-C', peer, 'fsck', '--full', '--strict')
 
 
+def push_config_mirror(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', '--mirror=push', 'peer', '../peer')
+    r.setup('update-ref', 'refs/custom/one', 'HEAD')
+    yield step('push', '--porcelain', 'peer')
+    yield step('push', 'peer', 'main')
+    r.setup('config', 'remote.peer.mirror', 'false')
+    yield step('push', 'peer', 'main')
+    yield step('send-pack', '--mirror', '../peer', 'main')
+    yield step('send-pack', '--mirror', '--stdin', '../peer', data=b'main\n')
+    yield step('send-pack', '--mirror', '../peer')
+
+
 def push_mirror(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
@@ -2084,6 +2155,13 @@ def push_progress(r):
     yield step('push', '--progress', '--porcelain', '../sink', 'main')
     r.setup('commit', '--allow-empty', '-qm', 'later')
     yield step('push', '--no-progress', '--porcelain', '../sink', 'main')
+
+
+def push_target_hint(r):
+    seed(r)
+    r.setup('remote', 'add', 'peer', '.')
+    yield step('push', 'peer/topic/part')
+    yield step('-c', 'advice.pushRepoLooksLikeRef=false', 'push', 'peer/topic/part')
 
 
 def push_invalid_family(r):
@@ -2493,10 +2571,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.refmap': fetch_refmap,
          'remote.set-branches': set_branches,
          'remote.query': remote_query,
+         'remote.remove-mirror': remote_remove_mirror,
+         'remote.prune-mirror': remote_prune_mirror,
+         'remote.push-rows': remote_push_rows,
+         'remote.legacy-migrate': legacy_migrate,
+         'push.target-hint': push_target_hint,
+         'push.config-mirror': push_config_mirror,
          'fetch.detached-upstream': fetch_detached,
          'bundle.revisions': bundle_revisions,
          'bundle.limits': bundle_limits,
          'bundle.inspect': bundle_inspect,
+         'bundle.tree-import': bundle_tree_import,
          'push.auto-upstream': auto_upstream,
          'push.upstream': push_upstream,
          'pull.rebase-verify': pull_rebase_verify,

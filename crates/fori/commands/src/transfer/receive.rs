@@ -542,9 +542,9 @@ fn receive<H: HashKind>(
     Ok(Receipt::Success(installed))
 }
 
-// Only a negotiated tree-omitting filter can promise absent tree links.
-struct TreePromises<'a, 'b, H: HashKind>(&'a mut super::shallow::Links<'b, H>);
-impl<H: HashKind> Connectivity<H> for TreePromises<'_, '_, H> {
+// Only a negotiated filter or a filtered bundle can promise absent tree links.
+pub(crate) struct TreePromises<'a, C>(pub(crate) &'a mut C);
+impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for TreePromises<'_, C> {
     fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
         match self.0.check(id, expected) {
             Err(e)
@@ -559,6 +559,23 @@ impl<H: HashKind> Connectivity<H> for TreePromises<'_, '_, H> {
     fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
         self.0.check_parent(commit, parent)
     }
+}
+
+#[test]
+fn tree_promises_only_cover_missing_tree_links() {
+    use fori_core::{ObjectKind, Reason, Sha1};
+    struct Missing;
+    impl Connectivity<Sha1> for Missing {
+        fn check(&mut self, id: &Id<Sha1>, _: ObjectKind) -> Result<()> {
+            Err(Reason::Missing(id.to_string()).into())
+        }
+    }
+    let id = Id::<Sha1>::null();
+    assert!(Missing.check(&id, ObjectKind::Tree).is_err());
+    let mut links = TreePromises(&mut Missing);
+    assert!(links.check(&id, ObjectKind::Tree).is_ok());
+    assert!(links.check(&id, ObjectKind::Blob).is_err());
+    assert!(links.check_parent(&id, &id).is_err());
 }
 
 fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {

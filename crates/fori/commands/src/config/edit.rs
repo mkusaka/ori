@@ -37,6 +37,7 @@ pub(crate) enum Request<'a> {
     Pair { key: &'a [u8], value: Option<&'a [u8]>, matcher: Matcher<'a>, all: bool, append: bool },
     Section { old: &'a [u8], new: Option<&'a [u8]> },
     Copy { old: &'a [u8], new: &'a [u8] },
+    AddSection { name: &'a [u8], fields: &'a [(&'a [u8], &'a [Vec<u8>])] },
 }
 
 #[derive(PartialEq, Debug)]
@@ -188,6 +189,23 @@ pub(crate) fn rewrite_annotated(
     comment: Option<&[u8]>,
 ) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
+        Request::AddSection { name, fields } => {
+            fori_repo::parse(bytes, |key, _| {
+                if key.rsplitn(2, |&b| b == b'.').nth(1) == Some(name) {
+                    return Err(Error::invalid("configuration section already exists"));
+                }
+                Ok(())
+            })?;
+            out.extend_from_slice(bytes);
+            newline(out);
+            header(name, out);
+            for (key, values) in fields {
+                for value in *values {
+                    pair_annotated(key, value, out, None);
+                }
+            }
+            return Ok(Outcome::Changed);
+        }
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
         Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),
         Request::Pair { key, value, matcher, all, append } => (key, value, matcher, all, append),

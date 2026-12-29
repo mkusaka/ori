@@ -56,7 +56,14 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
     } else {
         None
     };
-    let stale = listing.as_ref().map(|list| list.stale(&*store, &specs)).transpose()?.unwrap_or_default();
+    let bare_mirror = ctx.repo.layout.worktree.is_none()
+        && matches!(std::fs::symlink_metadata(ctx.repo.layout.common_dir.join("worktrees")), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let mut stale =
+        listing.as_ref().map(|list| list.stale(&*store, &specs, bare_mirror)).transpose()?.unwrap_or_default();
+    fn short(name: &[u8]) -> &[u8] {
+        name.strip_prefix(b"refs/heads/").unwrap_or(name)
+    }
+    stale.sort_by(|a, b| short(&a.0).cmp(short(&b.0)).then(a.0.cmp(&b.0)));
     let url = transfer::anonymize(&remote.url);
     if prune {
         if stale.is_empty() {
@@ -80,7 +87,9 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
         ranges::ref_pages(&*store, b"refs/", |page| {
             for row in page.rows() {
                 if let Some(target) = row.symbolic
-                    && stale.binary_search_by(|(dst, _)| dst.as_slice().cmp(target)).is_ok()
+                    && stale
+                        .binary_search_by(|(dst, _)| short(dst).cmp(short(target)).then(dst.as_slice().cmp(target)))
+                        .is_ok()
                 {
                     dangling.push(row.name.to_vec());
                 }
@@ -124,7 +133,7 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
             }
         }
         for (dst, _) in stale {
-            branches.insert(dst, b"stale (use 'git remote prune' to remove)".to_vec());
+            branches.insert(short(&dst).to_vec(), b"stale (use 'git remote prune' to remove)".to_vec());
         }
     } else {
         out.extend_from_slice(b"(not queried)");
@@ -216,49 +225,45 @@ fn pushes<H: HashKind>(
     list: Option<&Listing<H>>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut specs = remote.field(&ctx.repo.config, b".push")?;
+    let cfg = &ctx.repo.config;
+    if let Some(value) = remote.field(cfg, b".mirror")?.last()
+        && fori_repo::config_boolean(Some(value))?
+    {
+        out.extend_from_slice(b"  Local refs will be mirrored by 'git push'\n");
+        return Ok(());
+    }
+    let mut specs = remote.field(cfg, b".push")?;
     if specs.is_empty() {
         specs.push(b":");
     }
     let mut rows = Vec::new();
     let store = refs::store::<H>(ctx)?;
-    let advertised: BTreeMap<_, _> = list.into_iter().flat_map(Listing::advertised).collect();
+    let advertised = list.into_iter().flat_map(Listing::advertised).collect();
+    let mut plan = transfer::send::Plan::<H>::default();
     let objects = ctx.objects::<H>()?;
     let mut graph = ranges::history(ctx, &objects)?;
     for raw in specs {
         let force = raw.starts_with(b"+");
         let spec = raw.strip_prefix(b"+").unwrap_or(raw);
-        if spec == b":" && list.is_some() {
-            for (&dst, &id) in &advertised {
-                if let Some(short) = dst.strip_prefix(b"refs/heads/")
-                    && let Some(local) = store.resolve(RefName::qualified(dst)?)?.id
-                {
-                    rows.push((short, short, force, Some((local, Some(id)))));
-                }
-            }
-            continue;
-        }
-        if spec.contains(&b'*') || spec.starts_with(b":") && spec != b":" {
-            return Err(Error::unsupported("remote show push refspec"));
-        }
-        let mut parts = spec.splitn(2, |&b| b == b':');
-        let src = parts.next().unwrap_or_default();
-        let dst = parts.next().unwrap_or(src);
-        if list.is_none() {
-            if spec == b":" {
-                rows.push((b"(matching)".as_slice(), b"(matching)".as_slice(), force, None));
-            } else {
-                rows.push((src, dst, force, None));
-            }
+        if list.is_some() {
+            plan.expand(ctx, &*store, &advertised, raw, false, false)?;
+        } else if spec == b":" {
+            rows.push((b"(matching)".as_slice(), b"(matching)".as_slice(), force, None));
         } else {
-            let Some(local) = store.resolve(RefName::qualified(src)?)?.id else { continue };
-            rows.push((
-                src.strip_prefix(b"refs/heads/").unwrap_or(src),
-                dst.strip_prefix(b"refs/heads/").unwrap_or(dst),
-                force,
-                Some((local, advertised.get(dst).copied())),
-            ));
+            let mut parts = spec.splitn(2, |&b| b == b':');
+            let src = parts.next().unwrap_or_default();
+            rows.push((if src.is_empty() { b"(delete)" } else { src }, parts.next().unwrap_or(src), force, None));
         }
+    }
+    for row in &plan.rows {
+        let src = plan.name(&row.source)?;
+        let dst = plan.name(&row.dest)?;
+        rows.push((
+            if src.is_empty() { b"(delete)" } else { src.strip_prefix(b"refs/heads/").unwrap_or(src) },
+            dst.strip_prefix(b"refs/heads/").unwrap_or(dst),
+            row.force,
+            Some((row.id, advertised.get(dst).copied())),
+        ));
     }
     if rows.is_empty() {
         return Ok(());
@@ -277,13 +282,16 @@ fn pushes<H: HashKind>(
     let right = rows.iter().map(|r| r.1.len()).max().unwrap_or_default();
     for (src, dst, force, pair) in rows {
         out.extend_from_slice(b"    ");
-        out.extend_from_slice(src);
-        out.resize(out.len() + left - src.len(), b' ');
+        let delete = pair.is_some_and(|(id, _)| id.is_null());
+        let label = if delete { b"(none)".as_slice() } else { src };
+        out.extend_from_slice(label);
+        out.resize(out.len() + left - label.len(), b' ');
         out.extend_from_slice(if force { b" forces to " } else { b" pushes to " });
         out.extend_from_slice(dst);
         if let Some((local, old)) = pair {
             out.resize(out.len() + right - dst.len(), b' ');
             out.extend_from_slice(match old {
+                _ if delete => b" (delete)",
                 None => b" (create)",
                 Some(id) if id == local => b" (up to date)",
                 Some(id) if objects.header(&id).is_ok() && graph.is_ancestor(id, local)? => b" (fast-forwardable)",

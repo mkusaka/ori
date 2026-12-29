@@ -433,14 +433,14 @@ fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
 }
 
 // A pathname unlink after copying the config could delete a replacement.
-// Detect legacy nicknames without opening their contents or following links.
-fn check_legacy_rename(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+fn migrate_legacy(ctx: &Context<'_>, name: &[u8], new: &[u8]) -> Result<bool> {
     use rustix::{
         fs::{self, AtFlags, Mode, OFlags},
         io::Errno,
     };
+    use std::os::unix::fs::MetadataExt;
     if name.is_empty() || name.contains(&b'/') || matches!(name, b"." | b"..") {
-        return Ok(());
+        return Ok(false);
     }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     for directory in ["remotes", "branches"] {
@@ -450,19 +450,43 @@ fn check_legacy_rename(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
             Err(Errno::NOENT) => continue,
             Err(_) => return Err(Error::unsupported("cannot safely inspect legacy remote directory")),
         };
-        match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => (),
-            Ok(_) => return Err(Error::unsupported("cannot safely migrate a legacy remote file during rename")),
+        let entry = match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => continue,
+            Ok(entry) => entry,
             Err(e) => return Err(Error::io("inspect legacy remote", path, e.into())),
+        };
+        if name != new || fs::FileType::from_raw_mode(entry.st_mode) != fs::FileType::RegularFile {
+            return Err(Error::unsupported("legacy rename requires a regular file and the same name"));
         }
+        validate(name)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = std::fs::File::from(
+            fs::openat(&dir, name, flags, Mode::empty())
+                .map_err(|e| Error::io("open legacy remote", &path, e.into()))?,
+        );
+        let original = file.metadata().map_err(|e| Error::io("stat legacy remote", &path, e))?;
+        if !original.is_file() || original.nlink() != 1 || original.ino() != entry.st_ino {
+            return Err(Error::unsupported("unstable or shared legacy remote"));
+        }
+        let Some(remote) = crate::transfer::config::legacy::parse(&file, &path, directory, &ctx.repo.config, name)?
+        else {
+            return Err(Error::unsupported("empty legacy remote"));
+        };
+        let section = [b"remote.", name].concat();
+        let fields = [(b"url".as_slice(), remote.urls.as_slice()), (b"push", &remote.push), (b"fetch", &remote.fetch)];
+        config::edit_local(ctx, config::Request::AddSection { name: &section, fields: &fields })?;
+        crate::effects::config::retire_legacy(&dir, name, &file, &original)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> Result<ExitStatus> {
     if !configured(ctx, old) {
-        if new.is_some() {
-            check_legacy_rename(ctx, old)?;
+        if let Some(new) = new
+            && migrate_legacy(ctx, old, new)?
+        {
+            return Ok(ExitStatus::Success);
         }
         eprintln!("error: No such remote: '{}'", String::from_utf8_lossy(old));
         return Ok(ExitStatus::NoMatch);
@@ -476,7 +500,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
     }
     let section = [b"remote.", old].concat();
     let fetch = [&section[..], b".fetch"].concat();
-    let default = |name: &[u8]| [b"+refs/heads/*:refs/remotes/", name, b"/*"].concat();
+    let mut destinations = Vec::new();
     let prefix = [b"refs/remotes/", old, b"/"].concat();
     let mut tracking = false;
     let mut mappings = Vec::new();
@@ -499,22 +523,14 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
                     mappings.push(raw.to_vec());
                 }
             } else {
-                if tracking || value != Some(&default(old)) {
-                    return Err(Error::unsupported("removing a remote with custom fetch mappings"));
-                }
                 tracking = true;
             }
-        } else if new.is_none()
-            && key.starts_with(b"remote.")
-            && key.ends_with(b".fetch")
-            && let Some(raw) = value
-        {
-            let spec = crate::transfer::refspec::Spec::fetch(raw)?;
-            if let Some(dst) = spec.destination {
-                let root = dst.split(|&c| c == b'*').next().unwrap_or_default();
-                if root.starts_with(&prefix) || prefix.starts_with(root) {
-                    return Err(Error::unsupported("shared remote tracking references"));
-                }
+        }
+        if new.is_none() && key.starts_with(b"remote.") && key.ends_with(b".fetch") {
+            use crate::transfer::refspec::Spec;
+            let spec = Spec::fetch(value.ok_or_else(|| Error::invalid("missing fetch refspec"))?)?;
+            if let Some(source) = spec.destination {
+                destinations.push((key == fetch, Spec { source, ..spec }));
             }
         }
         if value != Some(old) {
@@ -568,10 +584,10 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
         let _region = progress.then(|| fori_core::trace::region("progress", "Renaming remote references"));
         let moved = match ctx.repo.layout.format {
             fori_core::Format::Sha1 => {
-                move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref(), before, rewrite)
+                move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref(), &destinations, before, rewrite)
             }
             fori_core::Format::Sha256 => {
-                move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref(), before, rewrite)
+                move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref(), &destinations, before, rewrite)
             }
         };
         if let Err(error) = moved {
@@ -604,6 +620,7 @@ fn move_tracking<H: fori_core::HashKind>(
     ctx: &Context<'_>,
     prefix: &[u8],
     target: Option<&[u8]>,
+    destinations: &[(bool, crate::transfer::refspec::Spec<'_>)],
     before: impl FnOnce() -> Result<()>,
     rewrite: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -612,20 +629,34 @@ fn move_tracking<H: fori_core::HashKind>(
     let store = refs::store::<H>(ctx)?;
     let mut arena = Vec::new();
     let mut rows = Vec::new();
+    let mut skipped = Vec::new();
     let mut record = |raw: &[u8], sym: Option<&[u8]>, id| -> Result<()> {
+        if target.is_none() {
+            // Only delete remote-tracking names exclusively owned by this remote.
+            let matches = |ours| destinations.iter().any(|(owner, spec)| *owner == ours && spec.matches(raw));
+            if !matches(true) || matches(false) {
+                return Ok(());
+            }
+            if !raw.starts_with(b"refs/remotes/") {
+                if let Some(branch) = raw.strip_prefix(b"refs/heads/") {
+                    skipped.push(branch.to_vec());
+                }
+                return Ok(());
+            }
+        }
         let mut save = |name: &[u8]| -> Result<_> {
-            let suffix =
-                name.strip_prefix(prefix).ok_or_else(|| Error::unsupported("external remote symbolic target"))?;
             let start = arena.len();
             arena.extend_from_slice(name);
             let end = arena.len();
             if let Some(target) = target {
+                let suffix =
+                    name.strip_prefix(prefix).ok_or_else(|| Error::unsupported("external remote symbolic target"))?;
                 arena.extend_from_slice(target);
                 arena.extend_from_slice(suffix);
             }
             Ok((start..end, end..arena.len()))
         };
-        let symbolic = if target.is_some() { sym.map(&mut save).transpose()? } else { None };
+        let symbolic = sym.map(&mut save).transpose()?;
         let (old, new) = save(raw)?;
         let start = arena.len();
         if target.is_some() {
@@ -639,7 +670,7 @@ fn move_tracking<H: fori_core::HashKind>(
     };
     let head = [prefix, b"HEAD"].concat();
     let mut listed_head = false;
-    crate::ranges::ref_pages(&*store, prefix, |page| {
+    crate::ranges::ref_pages(&*store, if target.is_some() { prefix } else { b"refs/" }, |page| {
         for row in page.rows() {
             listed_head |= row.name == head;
             record(row.name, row.symbolic, row.id)?;
@@ -656,7 +687,6 @@ fn move_tracking<H: fori_core::HashKind>(
     for ((old, new), symbolic, id, message) in rows {
         let expected = match &symbolic {
             Some((old, _)) => Expected::Symbolic(name(old.clone())?),
-            None if target.is_none() => Expected::Any,
             None => Expected::Id(id),
         };
         let message_delete: &[u8] = if target.is_none() { b"remote: remove" } else { b"" };
@@ -685,12 +715,22 @@ fn move_tracking<H: fori_core::HashKind>(
     if target.is_some() && !edits.is_empty() {
         return refs::relocate_with(ctx, &edits, rewrite);
     }
-    if target.is_none() && edits.is_empty() {
-        return Ok(());
+    if target.is_some() || !edits.is_empty() {
+        refs::publish_with(ctx, &*store, &edits, false, rewrite)?;
     }
-    // The prepared hook sees the renamed section with the original mapping.
-    // The committed hook must already see the replacement and branch settings.
-    refs::publish_with(ctx, &*store, &edits, false, rewrite)
+    if !skipped.is_empty() {
+        if skipped.len() == 1 {
+            eprintln!("Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:");
+        } else {
+            eprintln!(
+                "Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:"
+            );
+        }
+        for branch in skipped {
+            eprintln!("  git branch -d {}", String::from_utf8_lossy(&branch));
+        }
+    }
+    Ok(())
 }
 
 fn show(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {

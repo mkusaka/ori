@@ -86,7 +86,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--all" | b"--branches" => opts.all = true,
             b"-u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
             b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
-            b"--mirror" if !plumbing => opts.mirror = true,
+            b"--mirror" => opts.mirror = true,
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
@@ -169,7 +169,11 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         }
         specs.extend(lines.split(|&b| b == b'\n').filter(|s| !s.is_empty()));
     }
-    if plumbing && specs.is_empty() && !opts.all {
+    if plumbing && opts.mirror && (opts.all || !specs.is_empty()) {
+        crate::help::usage(&mut io::stderr().lock(), b"send-pack")?;
+        return Ok(ExitStatus::Usage);
+    }
+    if plumbing && specs.is_empty() && !opts.all && !opts.mirror {
         specs.push(b":");
     }
     if !plumbing {
@@ -242,6 +246,31 @@ fn push_targets<'a, H: HashKind>(
                 targets.extend(list.split(|b| matches!(b, b' ' | b'\t' | b'\n')).filter(|s| !s.is_empty()));
             }
         }
+    }
+    if targets.is_empty()
+        && !opts.plumbing
+        && let Some(name) = requested
+        && let Some(slash) = name.iter().position(|&b| b == b'/')
+        && let Some(branch) = name.get(slash + 1..).filter(|s| !s.is_empty())
+        && let Some(prefix) = name.get(..slash)
+        && !prefix.is_empty()
+        && {
+            let names = config::names(&ctx.repo.config);
+            names.contains(prefix) && !names.contains(name)
+        }
+        && !ctx.cwd.join(OsStr::from_bytes(name)).exists()
+        && ctx.repo.config.boolean("advice.pushrepolookslikeref", true)?
+        && std::env::var_os("GIT_ADVICE")
+            .map(|s| fori_repo::config_boolean(Some(s.as_bytes())))
+            .transpose()?
+            .unwrap_or(true)
+    {
+        return Err(Error::invalid(format!(
+            "'{}' is not a valid push target\nhint: Did you mean to use: git push {} {}?",
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(prefix),
+            String::from_utf8_lossy(branch)
+        )));
     }
     if targets.len() <= 1 {
         return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, &[]);
@@ -421,7 +450,7 @@ fn push<'a, H: HashKind>(
 
 fn push_url<H: HashKind>(
     ctx: &Context<'_>,
-    opts: Options<'_>,
+    mut opts: Options<'_>,
     (remote, url): (&config::Remote<'_>, &[u8]),
     head: &[u8],
     mut specs: Vec<&[u8]>,
@@ -443,14 +472,19 @@ fn push_url<H: HashKind>(
     let branch = head.strip_prefix(b"refs/heads/");
     let mirror = remote.field(config, b".mirror")?;
     if !opts.plumbing
-        && !specs.is_empty()
         && let Some(value) = mirror.last()
         && fori_repo::config_boolean(Some(value))?
     {
-        return Err(Error::invalid("--mirror can't be combined with refspecs"));
+        if !specs.is_empty() {
+            return Err(Error::invalid("--mirror can't be combined with refspecs"));
+        }
+        if opts.all || opts.tags || opts.delete || opts.recursion != Recursion::No {
+            return Err(Error::unsupported("mirror push with other selections or recursion"));
+        }
+        opts.mirror = true;
     }
     let follow_tags = !opts.plumbing && opts.follow_tags.unwrap_or(config.boolean("push.followtags", false)?);
-    if !remote.field(config, b".receivepack")?.is_empty() || !mirror.is_empty() {
+    if !remote.field(config, b".receivepack")?.is_empty() {
         return Err(Error::unsupported("push configuration"));
     }
     let mut configured_options = Vec::new();

@@ -811,7 +811,7 @@ fn fetch<H: HashKind>(
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let stale = if opts.prune == Some(true) {
-        list.stale(&*refs, if specs.is_empty() { &configured } else { &specs })?
+        list.stale(&*refs, if specs.is_empty() { &configured } else { &specs }, false)?
     } else {
         Vec::new()
     };

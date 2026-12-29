@@ -34,6 +34,38 @@ pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Resul
     lock.close()
 }
 
+/// Retire only the file read by the migration, never a replacement at its old name.
+pub(crate) fn retire_legacy(
+    dir: &std::os::fd::OwnedFd,
+    name: &[u8],
+    file: &fs::File,
+    original: &fs::Metadata,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat, unlinkat};
+    use std::os::unix::fs::MetadataExt;
+    let private = format!(".migrated-{}-{}", std::process::id(), original.ino());
+    let io = |e: rustix::io::Errno| Error::io("retire legacy remote", &private, e.into());
+    let unchanged = |path: &[u8]| -> Result<bool> {
+        let named = statat(dir, path, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        let now = file.metadata().map_err(|e| Error::io("stat legacy remote", &private, e))?;
+        Ok(named.st_ino == original.ino()
+            && i128::from(named.st_dev) == i128::from(original.dev())
+            && now.nlink() == 1
+            && now.len() == original.len()
+            && now.mtime() == original.mtime()
+            && now.mtime_nsec() == original.mtime_nsec())
+    };
+    if !unchanged(name)? {
+        return Err(Error::invalid("legacy remote changed during migration"));
+    }
+    renameat_with(dir, name, dir, private.as_str(), RenameFlags::NOREPLACE).map_err(io)?;
+    if !unchanged(private.as_bytes())? {
+        renameat_with(dir, private.as_str(), dir, name, RenameFlags::NOREPLACE).map_err(io)?;
+        return Err(Error::invalid("legacy remote changed during migration"));
+    }
+    unlinkat(dir, private.as_str(), AtFlags::empty()).map_err(io)
+}
+
 pub(crate) fn apply(
     path: &Path,
     request: Request<'_>,

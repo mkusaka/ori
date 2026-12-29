@@ -173,11 +173,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
             }
             return Ok(ExitStatus::Success);
         }
-        if let Some(spec) = &header.filter
-            && fori_net::protocol::BlobFilter::parse(spec)?.omits_trees()
-        {
-            return Err(Error::unsupported("bundle import with promised trees"));
-        }
+        let filter = header.filter.as_deref().map(fori_net::protocol::BlobFilter::parse).transpose()?;
+        let tips = header.refs.iter().map(|(_, hex)| Id::<H>::parse(hex)).collect::<Result<Vec<_>>>()?;
         let storage = ctx.storage()?;
         let options = ReceiveOptions {
             promisor: header.filter.as_ref().map(|_| b"from-bundle\n".to_vec()),
@@ -189,7 +186,13 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
             fsync_index: storage.fsync_pack_metadata,
             ..Default::default()
         };
-        store.receive_pack(pack, &options)?;
+        let incoming = store.receive(pack, &options)?;
+        let verified = if filter.is_some_and(|f| f.omits_trees()) {
+            incoming.verify_tips(&mut crate::transfer::receive::TreePromises(&mut &store), &tips)?
+        } else {
+            incoming.verify_tips(&mut &store, &tips)?
+        };
+        verified.install()?;
         header.list(ctx.out, names)
     })
 }

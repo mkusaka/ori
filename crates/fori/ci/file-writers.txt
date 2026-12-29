@@ -22,7 +22,7 @@ commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .w
 commands/src/effects/claim.rs DirBuilder::new fs::create_dir*2 fs::remove_dir_all fs::rename import:renameat_with renameat_with
 commands/src/effects/clean.rs .unlink*2 fs::unlinkat
 commands/src/effects/commit_graph.rs .persist_new .set_modified Lock::take*5 TempFile::new fs::create_dir_all fs::remove_file*2 lock.commit lock.write_all temp.write_all writeln!*2
-commands/src/effects/config.rs .set_permissions*2 .write Lock::take lock.commit lock.write_all*2
+commands/src/effects/config.rs .set_permissions*2 .write Lock::take import:unlinkat lock.commit lock.write_all*2 renameat_with*2 unlinkat
 commands/src/effects/download.rs .persist_new TempFile::new*2 fs::create_dir_all
 commands/src/effects/driver.rs TempFile::new temp.write_all
 commands/src/effects/fetch_head.rs .append .create .set_len file.write_all
