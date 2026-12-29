@@ -1028,7 +1028,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         });
     }
     plan.finish(root, &options, |changes| {
-        index::publish(ctx, locked, &store, &options, changes)?;
+        index::publish(ctx, locked, &store, &options, changes, patches)?;
         if rerere {
             crate::rerere::record::<H>(ctx)?;
         }

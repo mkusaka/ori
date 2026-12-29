@@ -69,9 +69,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
-    if let [arg] = args
-        && matches!(arg.as_bytes(), b"--quit" | b"--abort")
-        && sequence::Apply::remove_stray(ctx, arg == "--quit")?
+    let recovery = match args {
+        [arg] if arg == "--abort" => Action::Abort,
+        [arg] if arg == "--quit" => Action::Quit,
+        [arg] if arg == "--skip" => Action::Skip,
+        _ => Action::Start,
+    };
+    if matches!(recovery, Action::Quit | Action::Abort)
+        && !State::has_counters(ctx)
+        && sequence::Apply::remove_stray(ctx, recovery == Action::Quit)?
     {
         return Ok(ExitStatus::Success);
     }
@@ -82,7 +88,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         ..Options::default()
     };
     opts.mail.message_id = config.boolean("am.messageid", false)?;
-    let current = State::find(ctx, &mut opts, matches!(args, [arg] if arg == "--quit"))?;
+    let current = State::find(ctx, &mut opts, recovery)?;
     let saved = opts.clone();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -374,6 +380,17 @@ fn execute<'a, H: HashKind>(
     };
     let mut dirty = Vec::new();
     if let Some(state) = &current {
+        if state.interrupted() {
+            let safety = state.safe(head)?;
+            if opts.action != Action::Quit {
+                if !safety {
+                    return Err(Error::invalid("HEAD changed after interrupted am"));
+                }
+                if !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty() {
+                    return Err(Error::invalid("dirty index after interrupted am"));
+                }
+            }
+        }
         match opts.action {
             Action::Start => return Err(Error::invalid("previous am session still in progress")),
             Action::Show(diff) => {
@@ -383,9 +400,18 @@ fn execute<'a, H: HashKind>(
             }
             Action::Abort | Action::Quit => {
                 let _guard = State::lock(ctx, Some(state))?;
+                if opts.action == Action::Abort {
+                    let current_head = refs.resolve(RefName::new(b"HEAD")?)?;
+                    if current_head.id != head || current_head.name != resolved.name {
+                        return Err(Error::invalid("HEAD changed while preparing am"));
+                    }
+                }
                 if opts.action == Action::Abort && state.safe(head)? {
+                    if state.interrupted() && !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty() {
+                        return Err(Error::invalid("dirty index after interrupted am"));
+                    }
                     let original = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
-                    if original.is_none() != state.unborn() {
+                    if original.is_none() != state.unborn() || state.last == 0 && original != head {
                         return Err(Error::invalid("am original head is inconsistent"));
                     }
                     let committer = ctx.repo.config.committer()?;
@@ -401,6 +427,8 @@ fn execute<'a, H: HashKind>(
                         };
                         refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
                     }
+                } else if opts.action == Action::Abort && state.interrupted() {
+                    return Err(Error::invalid("state changed while preparing interrupted am"));
                 } else if opts.action == Action::Abort && !state.dirty_index()? {
                     eprintln!(
                         "warning: am state no longer matches HEAD or the index; not rewinding. Check 'git status'."
@@ -441,10 +469,14 @@ fn execute<'a, H: HashKind>(
         saved.ignore_date = opts.ignore_date;
         saved.empty = opts.empty;
         let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
-        for n in state.next..=state.last {
+        // Skip advances before replay. A truncated next advances from zero
+        // to the first real letter, without reading a fictitious 0000.
+        for n in state.next.max(1)..=state.last {
             let raw = state.raw(n)?;
             budget.charge(raw.len())?;
-            raw_letters.push(raw);
+            if opts.action != Action::Skip || n != state.next {
+                raw_letters.push(raw);
+            }
         }
     } else {
         if opts.action != Action::Start {
@@ -466,9 +498,6 @@ fn execute<'a, H: HashKind>(
     let mut invalid = None;
     let series = if current.is_some() { &saved } else { &opts };
     for (n, raw) in raw_letters.iter().enumerate() {
-        if n == 0 && opts.action == Action::Skip {
-            continue;
-        }
         let mut letter = match Letter::parse(raw, series, &ctx.repo.config) {
             Ok(letter) => letter,
             Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
@@ -478,6 +507,7 @@ fn execute<'a, H: HashKind>(
             Err(e) => return Err(e),
         };
         if n == 0
+            && opts.action != Action::Skip
             && let Some(state) = &current
         {
             state.resume(&mut letter)?;
@@ -524,8 +554,14 @@ fn execute<'a, H: HashKind>(
         matches!(opts.action, Action::Continue | Action::AllowEmpty) && crate::rerere::enabled(ctx)?;
     let upkeep = crate::commit::Auto::settings(ctx)?;
     let guard = State::lock(ctx, current.as_ref())?;
-    if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
+    let current_head = refs.resolve(RefName::new(b"HEAD")?)?;
+    if current_head.id != head || current_head.name != resolved.name {
         return Err(Error::invalid("HEAD changed while preparing am"));
+    }
+    if let Some(state) = current.as_ref().filter(|state| state.interrupted())
+        && (!state.safe(head)? || !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty())
+    {
+        return Err(Error::invalid("state changed while preparing interrupted am"));
     }
     if current.is_some() && opts.action != Action::Skip {
         // The next mail may touch an unchanged path with stale stat data.
@@ -681,7 +717,9 @@ impl<H: HashKind> Session<'_, H> {
     ) -> Result<ExitStatus> {
         if opts.action == Action::Skip {
             restore(ctx, self.objects, self.refs, self.head)?;
-            self.state.advance(ctx, self.head)?;
+            if self.state.last != 0 {
+                self.state.advance(ctx, self.head)?;
+            }
         }
         let mut interactive = opts.interactive;
         for (i, (letter, patch)) in steps.into_iter().enumerate() {
@@ -769,6 +807,10 @@ impl<H: HashKind> Session<'_, H> {
                                     }
                                 }
                             }
+                        }
+                        if status == ExitStatus::Success && !quiet {
+                            ctx.line(b"Using index info to reconstruct a base tree...")?;
+                            ctx.line(b"Falling back to patching base and 3-way merge...")?;
                         }
                         // A successful three-way fallback can produce exactly
                         // HEAD. Skip only this case, before commit hooks; an

@@ -448,12 +448,24 @@ impl<H: HashKind> SparseTrees<'_, H> {
     }
 }
 
+fn mail_entry<H: HashKind>(path: &[u8], id: Id<H>, mode: u32) -> fori_index::Edit<'_, H> {
+    fori_index::Edit::Put(fori_index::Entry {
+        path,
+        stage: 0,
+        id,
+        mode,
+        flags: Default::default(),
+        stat: Default::default(),
+    })
+}
+
 pub(super) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     locked: Option<LockedIndex<H>>,
     store: &ObjectStore<H>,
     opts: &Options,
     changes: &[Change],
+    patches: &[Patch<'_>],
 ) -> Result<()> {
     let root = if opts.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     if opts.target == Target::Worktree && !opts.intent {
@@ -514,25 +526,27 @@ pub(super) fn publish<H: HashKind>(
     let mut blobs = Vec::new();
     let mut incoming_edits = Vec::new();
     let mut merged_edits = Vec::new();
+    // Identical additions have no checkout edit, but still belong to the
+    // incoming side of am's three-way merge, not to its empty ancestor.
+    let additions = opts.mail_subject.is_some() && patches.iter().all(|p| p.old.is_none() && !p.gitlink());
+    if additions {
+        for patch in patches {
+            if let Some(name) = &patch.new
+                && let Some(entry) = cursor.get(name, 0)?
+            {
+                incoming_edits.push(mail_entry(name, entry.id, entry.mode));
+            }
+        }
+    }
     for change in changes {
-        if fallback.is_some() {
+        if fallback.is_some() || additions {
             // The mail index contains just the incoming paths. AUTO_MERGE
             // instead overlays the conflict markers on the complete checkout.
             if let Some((data, mode)) = &change.result {
                 let incoming = change.sides.as_ref().map_or(data.as_slice(), |s| s.incoming.as_slice());
-                let put = |id| {
-                    fori_index::Edit::Put(fori_index::Entry {
-                        path: &change.name,
-                        stage: 0,
-                        id,
-                        mode: *mode,
-                        flags: Default::default(),
-                        stat: Default::default(),
-                    })
-                };
-                incoming_edits.push(put(hash_object::<H>(ObjectKind::Blob, incoming)?));
+                incoming_edits.push(mail_entry(&change.name, hash_object::<H>(ObjectKind::Blob, incoming)?, *mode));
                 let id = hash_object::<H>(ObjectKind::Blob, data)?;
-                merged_edits.push(put(id));
+                merged_edits.push(mail_entry(&change.name, id, *mode));
                 blobs.push((id, data.as_slice()));
             } else {
                 merged_edits.push(fori_index::Edit::Remove(&change.name));
@@ -581,14 +595,26 @@ pub(super) fn publish<H: HashKind>(
                 return Err(Error::corrupt("patch object changed"));
             }
         }
+        if additions {
+            tx.write(ObjectKind::Tree, b"")?;
+        }
         tx.commit()?;
-        if let Some(subject) = fallback {
-            use crate::effects::sequence;
+        if additions || fallback.is_some() {
+            use fori_index::Edit;
+            for edits in [&mut incoming_edits, &mut merged_edits] {
+                edits.sort_unstable_by_key(|edit| match edit {
+                    Edit::Put(entry) => entry.path,
+                    Edit::Remove(path) | Edit::Stat(path, _) => *path,
+                });
+            }
             save_mail_index(ctx, store, &incoming_edits)?;
-            let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-            let merged = base.index.splice(&merged_edits, &Default::default())?;
-            let (root, _) = crate::stage::build_trees(store, &merged)?;
-            sequence::auto_merge(ctx, store, root, Some([b"constructed fake ancestor", b"HEAD", subject]))?;
+            if !merged_edits.is_empty() {
+                let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                let merged = base.index.splice(&merged_edits, &Default::default())?;
+                let (root, _) = crate::stage::build_trees(store, &merged)?;
+                let labels = fallback.map(|subject| [b"constructed fake ancestor".as_slice(), b"HEAD", subject]);
+                crate::effects::sequence::auto_merge(ctx, store, root, labels)?;
+            }
         }
         let written =
             if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
