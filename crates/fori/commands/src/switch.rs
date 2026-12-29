@@ -730,10 +730,19 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             hook: None,
         })
     };
+    // Files locks are closed during prepare. A verify-only table transaction
+    // still owns an open list lock; abort would silently discard close errors.
+    let release = |guard: fori_refs::PreparedUpdate<'_>| match guard {
+        fori_refs::PreparedUpdate::Table(table) => table.commit(),
+        fori_refs::PreparedUpdate::Files(files) => {
+            files.abort();
+            Ok(())
+        }
+    };
     let check = || {
         if let Some(edit) = &verify {
             check_destination(&*store, edit.name, target.id)?;
-            reserve(edit)?.abort();
+            release(reserve(edit)?)?;
         }
         Ok(())
     };
@@ -845,18 +854,17 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let reason = refs::Replace::SwitchHead(change);
     let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
+    let mut guard = None;
     if let Some(verify) = &verify {
         let name = verify.name;
         check_destination(&*store, name, target.id)?;
         // HEAD already locks its own stack, not the linked worktree's common stack.
         let (private, common) = ctx.repo.layout.ref_dirs();
-        let _guard = if name.as_bytes() != old.name
+        if name.as_bytes() != old.name
             && (ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files || private != common)
         {
-            Some(reserve(verify)?)
-        } else {
-            None
-        };
+            guard = Some(reserve(verify)?);
+        }
         refs::publish_with(ctx, &*store, &[edit], false, || {
             if store.read(edit.name)? != before {
                 return Err(Error::invalid("HEAD changed during checkout"));
@@ -866,7 +874,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         refs::publish_observed(ctx, &*store, edit, &committer, before.as_ref())?;
     }
-    finish_operation(ctx, conflict)?;
+    guard.map(release).transpose().and_then(|_| finish_operation(ctx, conflict)).inspect_err(|_| {
+        let hex = target.id.hex();
+        let destination = target.branch.as_deref().unwrap_or(hex.as_bytes());
+        eprintln!("warning: HEAD was updated to {}; do not retry", String::from_utf8_lossy(destination));
+    })?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
@@ -2261,6 +2273,9 @@ fn install_checked<H: HashKind>(
         }
         Ok(())
     };
+    if !collapsed {
+        checkout_index::preflight_index(ctx, objects, base, &plan)?;
+    }
     let cleanup = prepared.cleanup(base, &plan);
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
@@ -2360,15 +2375,18 @@ fn install_checked<H: HashKind>(
     if let Some(overlay) = overlay {
         prime &= overlay.stage(ctx, &mut updates)?;
     }
-    let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
-    if physical && prime {
-        checked.tree(ctx, objects)?;
-    } else if let Some(cache) = payload.or(conflict_cache) {
-        checked.prime(ctx, &cache)?;
-    } else if prime {
-        checked.prime(ctx, &target.cache)?;
-    }
-    checked.publish(ctx).inspect_err(|_| cleanup(ctx, &work, &stats))?;
+    (|| {
+        let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
+        if physical && prime {
+            checked.tree(ctx, objects)?;
+        } else if let Some(cache) = payload.or(conflict_cache) {
+            checked.prime(ctx, &cache)?;
+        } else if prime {
+            checked.prime(ctx, &target.cache)?;
+        }
+        checked.publish(ctx)
+    })()
+    .inspect_err(|_| cleanup(ctx, &work, &stats))?;
     Ok(true)
 }
 

@@ -1,5 +1,6 @@
 """Reproduce a blocked retry after checkout wrote files but not the index."""
 import errno
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -69,6 +70,100 @@ def merge_addition(base, trace):
         else:
             check(not retry.returncode and dest.read_bytes() == b'two\n' and r.oid(':three') == oid, retry.stderr)
         r.git('fsck --strict')
+
+
+def destination_close(base, trace, linked):
+    def prepare(name):
+        r = Repo(base/name, FORI, trace, True)
+        r.git('switch -qc topic')
+        r.commit('three')
+        r.git('switch -q main')
+        if linked:
+            r.git('worktree add -q -b start ../other main')
+        return r, r.base/'other' if linked else r.root
+
+    args = [FORI, 'switch' if linked else 'checkout', 'topic']
+    control, root = prepare('control')
+    p, sites = io_errors.run(trace, control.base, root, args, control.env, b'', None, 'checkout-topic')
+    check(not p.returncode, p.stderr)
+    common = [s for s in sites if s[0] == 'close' and
+              s[2].removesuffix(' (deleted)').endswith('.git/reftable/tables.list.lock')]
+    # The linked checkout also holds the common stack across private HEAD publication.
+    check(len(common) >= 2, sites)
+    for site in (common[0], common[-1]):
+        r, root = prepare(str(site[1]))
+        index = r.dot/'worktrees/other/index' if linked else r.dot/'index'
+        before = index.read_bytes()
+        p, _ = io_errors.run(trace, r.base, root, args, r.env, b'', (*site, errno.EIO), 'checkout-topic')
+        check(p.returncode == 128 and b'cannot close' in p.stderr, (site, p.stderr))
+        late = site != common[0]
+        warning = b'warning: HEAD was updated to refs/heads/topic; do not retry'
+        check((warning in p.stderr) == late, (site, p.stderr))
+        if not late:
+            check(b'HEAD was updated' not in p.stderr, p.stderr)
+        branch = b'topic' if late else (b'start' if linked else b'main')
+        check(r.git('branch --show-current', cwd=root) == branch, site)
+        check((index.read_bytes() != before) == late, site)
+        check((root/'three').exists() == late, site)
+        if not late:
+            r.run(args[1:], cwd=root, exe=FORI).check_returncode()
+        check((root/'three').read_bytes() == b'three\n', site)
+        check(not r.git('status --porcelain', cwd=root), site)
+        r.git('fsck --strict')
+
+
+def detached_cleanup(base, trace):
+    args = [FORI, 'switch', '--detach', 'HEAD~']
+    control = Repo(base/'control', FORI, trace, True)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'switch')
+    check(not p.returncode, p.stderr)
+    site = next(s for s in reversed(sites) if s[0] == 'close' and s[2] == '.git/reftable/tables.list.lock')
+    r = Repo(base/'fault', FORI, trace, True)
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'switch')
+    warning = f'warning: HEAD was updated to {r.a}; do not retry'.encode()
+    check(p.returncode == 128 and warning in p.stderr and b'cannot close' in p.stderr, p.stderr)
+    check(r.oid() == r.a and r.oid('main') == r.b and not r.git('branch --show-current'), site)
+    r.git('fsck --strict')
+
+
+def racy_publication(base):
+    for command in ('switch -q topic', 'restore -SW --source=topic three', 'checkout-index -u three'):
+        for failure in ('encoding', 'clean', 'peer'):
+            r = Repo(base/command.split()[0]/failure, FORI, {}, False)
+            r.git('switch -qc topic')
+            if failure == 'encoding' and command.startswith('switch'):
+                r.git('rm -q one')
+            r.commit('three')
+            r.git('switch -q main')
+            if command.startswith('checkout-index'):
+                r.git('restore --staged --source=topic three')
+            # Force the retained file through the final racy-index check on both platforms.
+            index = r.dot/'index'
+            os.utime(index, (1600000000,) * 2)
+            before = index.read_bytes()
+            attrs = r.dot/'info/attributes'
+            dest = r.root/'three'
+            if failure == 'encoding':
+                attrs.write_text('two working-tree-encoding=INVALID-TEST\n')
+            else:
+                attrs.write_text('two filter=fail\n')
+                r.git('config filter.fail.required true')
+                edit = 'printf peer >three; ' if failure == 'peer' else ''
+                r.git(['config', 'filter.fail.clean', 'test -f three && echo hit >receipt; ' + edit + 'exit 1'])
+            p = r.run(command, exe=FORI)
+            check(p.returncode and index.read_bytes() == before and r.oid() == r.b, (command, p.stderr))
+            if failure == 'encoding':
+                check(b'INVALID-TEST' in p.stderr and (r.root/'one').read_bytes() == b'one\n', p.stderr)
+            else:
+                check((r.root/'receipt').read_bytes() == b'hit\n', 'filter did not run after checkout')
+            if failure == 'peer':
+                check(dest.read_bytes() == b'peer' and b"checkout left 'three'" in p.stderr, p.stderr)
+            else:
+                check(not dest.exists(), (command, failure, p.stderr))
+                attrs.unlink()
+                r.run(command, exe=FORI).check_returncode()
+                check(dest.read_bytes() == b'three\n', command)
+            r.git('fsck --strict')
 
 
 def reset_cleanup(base, trace):
@@ -154,6 +249,12 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        for linked in (False, True):
+            destination_close(root/f'destination-{linked}', trace, linked)
+        detached_cleanup(root/'detached', trace)
+        print('reftable checkout detected early and late verification close failures')
+        racy_publication(root/'racy')
+        print('racy index preparation and failed clean filter recovery passed')
         merge_addition(root/'addition', trace)
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)

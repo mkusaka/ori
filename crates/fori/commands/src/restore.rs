@@ -730,6 +730,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 }
             }
         }
+        if opts.staged || root.is_none() {
+            checkout_index::preflight_index(ctx, &objects, base, &plan)?;
+        }
         let lock = LockedIndex::reserve(ctx, base)?;
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
@@ -803,24 +806,26 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             };
             updates.push(path.as_bytes(), action);
         }
-        let payload = if union {
-            let image = updates.project(ctx, base)?;
-            let plan = image.splice(&[], &Default::default())?.discard_tree();
-            Some(fori_diff::trees_for_splice(&pending, &plan)?.1)
-        } else {
-            None
-        };
-        let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
-        let result = if let Some(rules) = recollapse {
-            checked.recollapse(ctx, rules)?;
-            checked.publish(ctx)
-        } else if let Some(payload) = payload {
-            checked.prime(ctx, &payload)?;
-            checked.publish_after(ctx, || pending.commit())
-        } else {
-            checked.publish(ctx)
-        };
-        result.inspect_err(|_| {
+        (|| {
+            let payload = if union {
+                let image = updates.project(ctx, &snapshot)?;
+                let plan = image.splice(&[], &Default::default())?.discard_tree();
+                Some(fori_diff::trees_for_splice(&pending, &plan)?.1)
+            } else {
+                None
+            };
+            let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
+            if let Some(rules) = recollapse {
+                checked.recollapse(ctx, rules)?;
+                checked.publish(ctx)
+            } else if let Some(payload) = payload {
+                checked.prime(ctx, &payload)?;
+                checked.publish_after(ctx, || pending.commit())
+            } else {
+                checked.publish(ctx)
+            }
+        })()
+        .inspect_err(|_| {
             if let (Some(cleanup), Some(tree)) = (cleanup, &tree) {
                 cleanup(ctx, tree, &stats);
             }
