@@ -59,6 +59,28 @@ fn closed_private_name_is_retained_without_rename() -> Test {
 }
 
 #[test]
+fn closed_draft_rechecks_source_and_never_clobbers_destination() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-closed-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let mut temp = TempFile::new(&dir, FileMode::Private)?;
+    temp.write_all(b"draft")?;
+    let closed = temp.close()?;
+    let original = closed.path().to_owned();
+    let target = dir.join("new");
+    fs::rename(&original, dir.join("saved"))?;
+    fs::write(&original, b"peer")?;
+    assert!(closed.persist_new(&target).is_err());
+    assert!(!target.exists());
+    assert_eq!(fs::read(&original)?, b"peer");
+    let pending = TempFile::new(&dir, FileMode::Private)?.close()?;
+    fs::write(&target, b"winner")?;
+    assert!(pending.persist_new(&target).is_err());
+    assert_eq!(fs::read(&target)?, b"winner");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn replaced_lock_is_not_cleaned_up() -> Test {
     let target = std::env::temp_dir().join(format!("fori-replaced-{}", std::process::id()));
     let old = Lock::take(&target, FileMode::Normal)?.close()?;

@@ -1,5 +1,6 @@
 """Disposable writer fixtures shared by deterministic overlaps and Linux kills."""
 from contextlib import contextmanager
+import os
 
 # Interruption checks protect 'one' and the original tip.
 PATH_WRITERS = {
@@ -241,6 +242,9 @@ def check_acknowledged(r, receipts, writer):
         if top == r.older:
             if r.git('rev-parse stash@{0}') != r.older or r.git('reflog show --format=%H stash') != r.older:
                 raise RuntimeError('surviving stash not reachable by name')
+            survivor = r.run('show stash@{0}:two')
+            if survivor.returncode or survivor.stdout != b'older\n':
+                raise RuntimeError('surviving stash lost its content')
             if writer == 'stash-pop' and (r.root/'two').read_bytes() != b'saved\n':
                 raise RuntimeError('dropped stash before restoring work')
             moving.add(b'refs/stash')
@@ -263,16 +267,20 @@ def check_acknowledged(r, receipts, writer):
             raise RuntimeError('truncated merge input')
         if writer == 'merge-file-linked' and not local.samefile(r.root/'out/alias'):
             raise RuntimeError('broke merge input hard link')
-    if writer == 'stash-save' and (r.root/'two').read_bytes() != b'saved\n':
-        # Retrying a failed checkout can push a second entry above the saved work.
+    if writer == 'stash-save':
+        path = r.root/'two'
+        if not path.is_symlink() and path.is_file() and path.read_bytes() == b'saved\n' and not hasattr(r, 'saved_tip'):
+            return
+        # A failed checkout can leave two missing and the next push can record that deletion.
         stack = r.git('reflog show --format=%H stash').decode().splitlines()
-        if not any(r.oid(oid + ':two') == r.saved for oid in stack):
+        saved = getattr(r, 'saved_tip', stack[-1] if stack else None)
+        if saved not in stack or r.oid(saved + ':two') != r.saved or r.git('show ' + saved + ':two') != b'saved':
             raise RuntimeError('lost stashed work')
+        r.saved_tip = saved
 
 
 def retry_state(r, algorithm):
     from state import snapshot
-    import os
     import re
     import overlap
     image = snapshot(overlap.GIT, r.base, r.env, algorithm)
@@ -288,8 +296,40 @@ def retry_state(r, algorithm):
     return image
 
 
+def check_merge_backup(r, retry):
+    backup, = r.root.glob('two_BACKUP_*')
+    warning = b'Backup already exists; recovery copy retained at '
+    if (not backup.name.removeprefix('two_BACKUP_').isdigit() or backup.is_symlink()
+            or backup.read_bytes() != r.merge_input or (r.root/'two.orig').read_bytes() != b'two\n'
+            or not any(line.startswith(warning) and os.path.normpath(line[len(warning):]) == os.fsencode(backup)
+                       for line in retry.stderr.splitlines())):
+        raise RuntimeError('missing merge backup, retry input or recovery warning')
+    r.merge_backup = {str(backup.relative_to(r.base)): (backup.stat().st_mode, r.merge_input)}
+
+
 def check_first_failure(r, writer, result):
-    if writer == 'reset-hard' and r.git('reflog -1 --format=%gs HEAD') == b'reset: moving to HEAD':
+    if writer == 'mergetool' and (r.root/'two.orig').exists():
+        r.merge_input = (r.root/'two').read_bytes()
+        if r.merge_input != b'remote\n' or (r.root/'two.orig').read_bytes() != b'two\n':
+            raise RuntimeError('damaged merge input or original backup')
+    elif writer == 'difftool-writeback' and (r.base/'edited').is_dir():
+        # A failed write-back keeps the completed edit outside the worktree.
+        stages = list(r.base.glob('.fori-stage-*'))
+        if stages:
+            stage, = stages
+            if (os.fsencode(stage/'right') not in result.stderr or (r.root/'two').read_bytes() != b'local edit\n'):
+                raise RuntimeError('missing write-back recovery location or original input')
+            r.retained_edit = {}
+            for directory in (stage, stage/'left', stage/'right'):
+                if directory.is_symlink() or not directory.is_dir():
+                    raise RuntimeError('invalid write-back directory')
+                r.retained_edit[str(directory.relative_to(r.base))] = directory.stat().st_mode
+            for side, data in [('left', b'two\n'), ('right', b'tool edit\n')]:
+                path = stage/side/'two'
+                if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                    raise RuntimeError('damaged write-back image')
+                r.retained_edit[str(path.relative_to(r.base))] = path.stat().st_mode, data
+    elif writer == 'reset-hard' and r.git('reflog -1 --format=%gs HEAD') == b'reset: moving to HEAD':
         check_publication(r, writer)
         r.reset_published = r.oid('ORIG_HEAD') == r.oid('HEAD') == r.oid('keep-tip')
     elif writer in STASH_PUSH + STASH_POP + ('stash-save', 'stash-pop'):
@@ -315,6 +355,9 @@ ACCEPTED_RETRY = {
     'stash-again': 'A second push can add an entry above the complete original stash.',
     'stash-reset': 'A clean retry need not repeat the interrupted reset metadata update.',
     'pop-staged': 'The restored file can remain staged if the first unstage failed.',
+    'pop-compaction': 'The pop committed, but its final two tables have not been combined.',
+    'tool-images': 'The failed write-back retained the named input and completed edit for recovery.',
+    'merge-backup': 'The retry retained its named input rather than overwriting the original backup.',
     'reset-log': 'Retry can repeat the HEAD line written before the branch log failed.',
     'reset-table': 'Retry after table publication can repeat the same HEAD reset record during compaction.',
     'rebase-detached': 'With the same pending journal both clients require explicit continuation of the original branch.',
@@ -352,7 +395,9 @@ def stash_difference(r, expected, actual, path):
     saved = old['references'][b'refs/stash'][1]
     if r.first_stash != saved or saved not in r.git('reflog show --format=%H stash').splitlines():
         return None
-    if path == 'two':
+    if path == 'two' or (path == '.git/index.lock' and getattr(r, 'saved_tip', '').encode() == saved
+                         and r.oid('stash^1') == r.b and r.oid('stash^2^{tree}') == r.oid('HEAD^{tree}')
+                         and r.git('diff --name-status HEAD stash') == b'D\ttwo'):
         if (r.git('reflog show --format=%H stash').splitlines() != [r.git('rev-parse stash'), saved]
                 or new['repo/.git/refs/stash'][0] != old['repo/.git/refs/stash'][0]):
             return None
@@ -379,8 +424,49 @@ def stash_difference(r, expected, actual, path):
         return 'stash-reset' if new == old else None
 
 
+def uncompacted_pop(expected, actual):
+    # The two final updates are disjoint. Require every record (including log
+    # tombstones) and absolute update number, not just the visible stash tip.
+    root = 'repo/.git/reftable/'
+    stack = root + 'tables.list'
+    if stack not in expected or stack not in actual:
+        return False
+    split = expected.copy()
+    mode, names = split[stack]
+    entries = names.decode().splitlines(keepends=True)
+    if not entries or not entries[-1].endswith('\n'):
+        return False
+    permissions, combined = split.pop(root + entries.pop()[:-1])
+    first, last = combined['range']
+    if last != first + 1:
+        return False
+    auto = ('ref', b'AUTO_MERGE')
+    stash = ('ref', b'refs/stash')
+    if auto not in combined or stash not in combined or combined[auto][0] != 0 or combined[stash][0] != 1:
+        return False
+    # Only the AUTO_MERGE ref precedes the stash ref and its log records.
+    parts = [{k: combined[k] for k in ('version', 'width', auto)}, combined.copy()]
+    del parts[1][auto]
+    parts[1][stash] = (0, *combined[stash][1:])
+    for update, part in zip((first, last), parts):
+        name = f'0x{update:012x}-0x{update:012x}-SALT.ref'
+        if root + name in split:
+            return False
+        entries.append(name + '\n')
+        part['range'] = (update, update)
+        split[root + name] = permissions, part
+    split[stack] = mode, ''.join(entries).encode()
+    return split == actual
+
+
 def retry_difference(r, writer, path, changed, expected, actual):
     log = 'repo/.git/logs/HEAD'
+    if writer == 'mergetool' and path == '.git/index.lock' and hasattr(r, 'merge_backup'):
+        if expected.keys().isdisjoint(r.merge_backup) and actual == expected | r.merge_backup:
+            return 'merge-backup'
+    if writer == 'difftool-writeback' and path == '.fori-new-#' and hasattr(r, 'retained_edit'):
+        if expected.keys().isdisjoint(r.retained_edit) and actual == expected | r.retained_edit:
+            return 'tool-images'
     if (writer in ('reset-merge', 'reset-keep') and path == '.git/logs/refs/heads/main'
             and changed == [log]):
         mode, lines = expected[log]
@@ -394,6 +480,9 @@ def retry_difference(r, writer, path, changed, expected, actual):
             old[log] = mode, lines + [lines[-1]]
             if old == new:
                 return 'reset-table'
+    if (writer == 'stash-pop' and getattr(r, 'pop_committed', False)
+            and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and uncompacted_pop(expected, actual)):
+        return 'pop-compaction'
     if not hasattr(r, 'first_stash'):
         return None
     if writer in STASH_PUSH + ('stash-save',):
@@ -682,6 +771,9 @@ def check_publication(r, writer):
     elif writer == 'fetch':
         if r.oid('refs/remotes/origin/main') != r.incoming or r.oid('FETCH_HEAD') != r.incoming:
             raise RuntimeError('did not publish fetched tip')
+    elif writer == 'linked-remove':
+        if os.path.lexists(r.base/'linked') or os.path.lexists(r.dot/'worktrees/linked') or any(r.dot.glob('.fori-stage-*')):
+            raise RuntimeError('incomplete worktree retirement')
     elif writer in ('linked-add', 'clone-local'):
         dest = r.base/('linked' if writer == 'linked-add' else 'copy')
         if r.git('rev-parse HEAD', cwd=dest).decode() != r.b or r.git('status --porcelain', cwd=dest):
@@ -868,6 +960,8 @@ def prepare(r, name):
             transfer(r, 'fetch')
         elif name == 'repack-cruft':
             r.unreachable = r.git('hash-object -w --stdin', b'cruft').decode()
+            # The cruft sidecar records this object's age, not the fixture commit date.
+            os.utime(r.dot/'objects'/r.unreachable[:2]/r.unreachable[2:], (1750000000,) * 2)
         elif name == 'repack-rollup':
             for rev in (b'HEAD^\n', b'HEAD\n^HEAD^\n'):
                 r.git('pack-objects --revs .git/objects/pack/pack', rev)
@@ -912,7 +1006,6 @@ def prepare(r, name):
             r.older = r.git('rev-parse stash@{1}')
             if name == 'stash-pop':
                 # A racy, unchanged sibling otherwise adds a random final status write.
-                import os
                 os.utime(r.root/'one', (1000000000, 1000000000))
                 r.git('update-index --refresh')
         elif name == 'checkout-topic':
@@ -960,7 +1053,6 @@ def prepare(r, name):
         if name == 'prune-duplicate':
             r.git('repack -a')
         elif name in ('refresh-status', 'refresh-diff'):
-            import os
             os.utime(r.root / 'two', (1700000000, 1700000000))
         elif name in ('fsck', 'fsck-objects'):
             r.dangling = r.git('hash-object -w --stdin', b'lost\n').decode()
@@ -1052,6 +1144,7 @@ def prepare(r, name):
             (r.root/'two').write_bytes(b'main\n')
             r.git('commit -qam main')
             if name == 'merge-driver':
+                (r.dot/'info').mkdir(exist_ok=True)
                 (r.dot/'info/attributes').write_text('two merge=mixed\n')
                 r.git(['config', 'merge.mixed.driver', 'test "$(cat %O)" = two && test "$(cat %A)" = main && '
                        'test "$(cat %B)" = side && echo resolved >%A'])
