@@ -1482,6 +1482,42 @@ def merge_clean_collapsed(r):
     assert not (r.root / 'outside').exists()
 
 
+def reset_staged_tree(r):
+    for name in ('inside/a', 'outside/b'):
+        os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    os.utime(r.write('inside/a', b'staged\n'), (1577880100,) * 2)
+    r.setup('add', 'inside/a')
+    yield step('reset', '--', 'inside/a', 'outside/b')
+    yield step('ls-files', '--sparse', '-st')
+    assert r.setup('show', ':inside/a') == b'base\n'
+    assert (r.root/'inside/a').read_bytes() == b'staged\n'
+
+
+def reset_selection(*paths, changed=False):
+    def scenario(r):
+        for name in ('inside/a', 'outside/a', 'outside/nested/b', 'other/c'):
+            os.utime(r.write(name, name.encode() + b'\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        if changed:
+            for name in ('inside/a', 'outside/a', 'outside/nested/b'):
+                os.utime(r.write(name, b'new\n'), (1577880100,) * 2)
+            r.setup('commit', '-qam', 'update')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        before = r.setup('ls-files', '--sparse', '-st')
+        assert b'\toutside/\n' in before
+        yield step('reset', 'HEAD^' if changed else 'HEAD', '--', *paths)
+        yield step('ls-files', '--sparse', '-st')
+        if not changed:
+            assert r.setup('ls-files', '--sparse', '-st') == before
+        assert (r.root/'inside/a').read_bytes() == (b'new\n' if changed else b'inside/a\n')
+        assert not (r.root/'outside').exists() and not (r.root/'other').exists()
+    return scenario
+
+
 def reset_directory(r):
     for text in (b'before\n', b'after\n'):
         for path in ('inside/a', 'outside/b', 'outside/c'):
@@ -1534,6 +1570,17 @@ cases['sparse.stash-cycle'] = stash_cycle(False)
 cases['sparse.stash-cycle-index'] = stash_cycle(True)
 cases['sparse.stash-selected'] = stash_selected
 cases['sparse.reset-directory'] = reset_directory
+cases['sparse.reset-staged-tree'] = reset_staged_tree
+cases['sparse.reset-leaf'] = reset_selection('outside/a')
+cases['sparse.reset-missing'] = reset_selection('outside/missing')
+cases['sparse.reset-whole'] = reset_selection('outside/', 'other', 'inside/a')
+cases['sparse.reset-star'] = reset_selection('outside/*', 'inside/***')
+cases['sparse.reset-subset'] = reset_selection('outside/n*')
+cases['sparse.reset-cross'] = reset_selection('*/a')
+cases['sparse.reset-magic'] = reset_selection(':(literal)inside/a', changed=True)
+cases['sparse.reset-mixed-paths'] = reset_selection('inside/a', 'outside/missing', changed=True)
+cases['sparse.reset-early'] = reset_selection('inside/a', 'outside/a', changed=True)
+cases['sparse.reset-late'] = reset_selection('inside/a', 'outside', changed=True)
 cases['sparse.merge-clean-collapsed'] = merge_clean_collapsed
 cases['sparse.merge-ours'] = merge_ours
 cases['sparse.merge-outside'] = merge_outside

@@ -416,6 +416,40 @@ pub(super) struct Prepared<H: HashKind> {
     refreshed: Option<ObjectStore<H>>,
 }
 
+// Only a raw, single-link stage-zero preimage can be reconstructed without
+// re-running drivers. Bind the proof to the identity checked at unlink.
+pub(super) fn merge_preimages<H: HashKind>(
+    work: &Worktree,
+    base: &Snapshot<H>,
+    plan: &Plan<'_, H>,
+) -> Result<Vec<bool>> {
+    let removals: std::collections::HashMap<_, _> = plan
+        .removals
+        .iter()
+        .zip(&plan.expected)
+        .filter_map(|(path, file)| file.map(|f| (path.as_bytes(), f)))
+        .collect();
+    let mut cursor = base.index.cursor();
+    let mut proven = Vec::with_capacity(plan.files.len());
+    for (path, _) in &plan.files {
+        let name = path.as_bytes();
+        let clean = if let Some(file) = removals.get(name)
+            && file.nlink == 1
+            && file.mode & 0o170000 == 0o100000
+            && let Some(entry) = cursor.get(name, 0)?
+            && !entry.flags.skip_worktree
+            && !entry.flags.intent_to_add
+            && entry.mode == if file.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
+        {
+            work.matches_blob(*path, *file, entry.id)?
+        } else {
+            false
+        };
+        proven.push(clean);
+    }
+    Ok(proven)
+}
+
 impl<H: HashKind> Prepared<H> {
     // The plan borrows the old index, which publication consumes. Keep only
     // the output names and recipes; reopen blobs only on publication failure.
@@ -424,14 +458,15 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
-        self.cleanup_after_reset(base, plan, false)
+        self.cleanup_for_switch(base, plan, false, None)
     }
 
-    pub(super) fn cleanup_after_reset(
+    pub(super) fn cleanup_for_switch(
         &self,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
+        merge: Option<Vec<bool>>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
         let original = base.metadata.as_ref().map(StatData::from);
         let mut names = Vec::new();
@@ -453,20 +488,36 @@ impl<H: HashKind> Prepared<H> {
             let lock = LockedIndex::<H>::take(ctx).ok();
             let unchanged = lock.as_ref().is_some_and(|l| l.base().metadata.as_ref().map(StatData::from) == original);
             let store = ctx.objects::<H>().ok();
-            let mut tracked = lock.as_ref().filter(|_| unchanged && retain_restored).map(|l| l.base().index.cursor());
+            let mut tracked = lock
+                .as_ref()
+                .filter(|_| unchanged && (retain_restored || merge.is_some()))
+                .map(|l| l.base().index.cursor());
             let mut start = 0;
-            for ((end, item, recipe, external), &stat) in files.into_iter().zip(stats) {
+            for (i, ((end, item, recipe, external), &stat)) in files.into_iter().zip(stats).enumerate() {
                 let path = &names[start..end];
                 start = end;
-                // Dropping an already-restored tracked file would turn the next stash into a deletion.
-                let keep = tracked.as_mut().is_some_and(|cursor| match cursor.get(path, 0) {
-                    Ok(Some(e)) => {
-                        !e.flags.skip_worktree && !e.flags.intent_to_add && e.id == item.id && e.mode == item.mode
+                let (keep, restore) = match (tracked.as_mut().map(|cursor| cursor.get(path, 0)), &merge) {
+                    (Some(Ok(Some(e))), Some(proof)) => {
+                        let restore = proof.get(i) == Some(&true);
+                        (!restore, restore.then_some(Item { id: e.id, mode: e.mode }))
                     }
-                    Ok(None) => false,
-                    Err(_) => true,
-                });
-                discard(work, store.as_ref().filter(|_| unchanged && !external && !keep), path, item, recipe, stat);
+                    // Dropping an already-restored file would turn the next stash into a deletion.
+                    (Some(Ok(Some(e))), None) => (
+                        !e.flags.skip_worktree && !e.flags.intent_to_add && e.id == item.id && e.mode == item.mode,
+                        None,
+                    ),
+                    (Some(Err(_)), _) => (true, None),
+                    _ => (false, None),
+                };
+                discard(
+                    work,
+                    store.as_ref().filter(|_| unchanged && !external && !keep),
+                    path,
+                    item,
+                    recipe,
+                    stat,
+                    restore,
+                );
             }
         }
     }
@@ -506,6 +557,7 @@ fn discard<H: HashKind>(
     item: Item<H>,
     recipe: Option<(Smudge, fori_work::CheckoutEol)>,
     stat: StatData,
+    restore: Option<Item<H>>,
 ) {
     if item.mode == 0o160000 || stat == StatData::default() {
         return;
@@ -520,7 +572,23 @@ fn discard<H: HashKind>(
             let crlf = eol.convert(&data);
             recipe.apply(item.id, &mut data, &mut Vec::new(), crlf)?;
         }
-        Ok(work.discard_written(RepoPath::new(path)?, stat, &data))
+        let name = RepoPath::new(path)?;
+        let mut old = Vec::new();
+        if let Some(prior) = restore
+            && (objects.read(&prior.id, &mut old)? != ObjectKind::Blob
+                || fori_core::hash_object::<H>(ObjectKind::Blob, &old)? != prior.id)
+        {
+            return Ok(false);
+        }
+        if !work.discard_written(name, stat, &data) {
+            return Ok(false);
+        }
+        if let Some(prior) = restore
+            && let Err(error) = work.restore_regular(name, prior.mode, &old)
+        {
+            eprintln!("error: could not restore '{}' from the index: {error}", String::from_utf8_lossy(path));
+        }
+        Ok(true)
     };
     if !remove().unwrap_or(false) {
         eprintln!(
@@ -703,7 +771,7 @@ pub(super) fn materialize_paths<H: HashKind>(
     // The writer has not returned to its caller to publish an index yet.
     let failed_write = |stats: &[StatData]| {
         for (((path, item), (recipe, driver)), &stat) in plan.files.iter().zip(&recipes).zip(stats) {
-            discard(tree, driver.is_none().then_some(store), path.as_bytes(), *item, *recipe, stat);
+            discard(tree, driver.is_none().then_some(store), path.as_bytes(), *item, *recipe, stat, None);
         }
     };
     if session.is_none()

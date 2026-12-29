@@ -33,10 +33,11 @@ impl Rules {
         Self::from_repo(&ctx.repo)
     }
     pub(super) fn from_repo(repo: &fori_repo::Repository) -> Result<Option<Self>> {
-        if !repo.config.boolean("core.sparsecheckout", false)? {
-            return Ok(None);
-        }
-        Ok(Some(Self::load(repo)?.0))
+        Ok(Self::snapshot(repo)?.map(|(rules, _)| rules))
+    }
+
+    pub(crate) fn snapshot(repo: &fori_repo::Repository) -> Result<Option<(Self, Vec<u8>)>> {
+        repo.config.boolean("core.sparsecheckout", false)?.then(|| Self::load(repo)).transpose()
     }
 
     pub(crate) fn load(repo: &fori_repo::Repository) -> Result<(Self, Vec<u8>)> {
@@ -117,6 +118,15 @@ pub(super) fn rejected(ctx: &Context<'_>, names: &[u8]) -> Result<()> {
             writeln!(err, "hint: Disable this message with \"git config set --global advice.updateSparsePath false\"")
                 .map_err(output_error)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_patterns(ctx: &Context<'_>, before: Option<&[u8]>, operation: &str) -> Result<()> {
+    if let Some(before) = before
+        && read_rules(&ctx.repo.layout.git_dir.join("info/sparse-checkout"))? != before
+    {
+        return Err(Error::invalid(format!("sparse checkout patterns changed during {operation}")));
     }
     Ok(())
 }

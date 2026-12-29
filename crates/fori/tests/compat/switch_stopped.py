@@ -118,6 +118,30 @@ def path_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def reset_patterns(base, trace):
+    for form in ('--sparse-index', '--no-sparse-index'):
+        r = Repo(base/form, FORI, trace, False)
+        outside = r.root/'outside'
+        outside.mkdir()
+        (outside/'file').write_bytes(b'original\n')
+        r.git('add .')
+        r.git('commit -qm base')
+        (outside/'file').write_bytes(b'new\n')
+        r.git('commit -qam update')
+        r.git(f'sparse-checkout set --cone {form} inside')
+        rules = r.dot/'info/sparse-checkout'
+        peer = b'/*\n!/*/\n/outside/\n'
+        before = (r.dot/'index').read_bytes()
+        head = r.oid()
+        r.overlap('reset HEAD^ -- outside/file', 'after-create index.lock', 'rev-parse HEAD',
+                  pause_candidate=True, held=['index.lock'], receipt=lambda: rules.write_bytes(peer),
+                  success=(False, True))
+        check((r.dot/'index').read_bytes() == before and r.oid() == head, form)
+        check(rules.read_bytes() == peer and not outside.exists(), form)
+        r.verify()
+        check(not r.errors, r.errors)
+
+
 def read_tree_patterns(base, trace):
     for change in ('rules', 'edit', 'addition'):
         r = Repo(base/change, FORI, trace, False)
@@ -195,6 +219,8 @@ def main():
         print('Forced replacements and sparse cleanup kept late directory edits')
         path_editor(root/'paths', trace)
         print('Path checkout kept peer changes before and during removals')
+        reset_patterns(root/'reset-patterns', trace)
+        print('Sparse reset kept late pattern changes and the original index')
         read_tree_patterns(root/'patterns', trace)
         print('Sparse read-tree kept late rule changes, edits and additions')
         read_tree_editor(root/'read-tree', trace)
