@@ -54,11 +54,130 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if paths.len() < 2 {
         return Ok(ExitStatus::Usage);
     }
-    let [from, to] = paths.as_slice() else { return Err(Error::unsupported("multiple move sources")) };
+    let (to, sources) = paths.split_last().ok_or_else(|| Error::invalid("missing destination"))?;
     match ctx.repo.layout.format {
-        Format::Sha1 => rename::<Sha1>(ctx, &opts, from, to),
-        Format::Sha256 => rename::<Sha256>(ctx, &opts, from, to),
+        Format::Sha1 => moves::<Sha1>(ctx, &opts, sources, to),
+        Format::Sha256 => moves::<Sha256>(ctx, &opts, sources, to),
     }
+}
+
+fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>], to: &[u8]) -> Result<ExitStatus> {
+    if let [from] = sources
+        && !opts.keep_going
+    {
+        return rename::<H>(ctx, opts, from, to);
+    }
+    let root = ctx.root()?;
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if base.index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("batch move in sparse checkout"));
+    }
+    let mut selected = Vec::new();
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    let target_dir = to.is_empty() || cleaner.stat(to)?.is_some_and(|s| s.mode & 0o170000 == 0o040000);
+    if sources.len() > 1 && !target_dir {
+        return Err(Error::invalid("destination is not a directory"));
+    }
+    for from in sources {
+        if from.is_empty() {
+            return Err(Error::invalid("bad source"));
+        }
+        if cleaner.stat(from)?.is_none() {
+            if opts.keep_going {
+                continue;
+            }
+            return Err(Error::invalid("bad source"));
+        }
+        if opts.keep_going && base.index.cursor().get(from, 0)?.is_none() && base.index.directory(from).is_empty() {
+            continue;
+        }
+        let mut dest = to.to_vec();
+        if target_dir {
+            if !dest.is_empty() {
+                dest.push(b'/');
+            }
+            dest.extend_from_slice(from.rsplit(|&c| c == b'/').next().unwrap_or_default());
+        }
+        if !opts.force && cleaner.stat(&dest)?.is_some() && opts.keep_going {
+            continue;
+        }
+        selected.push((from.as_slice(), dest));
+    }
+    if selected.is_empty() {
+        return Ok(ExitStatus::Success);
+    }
+    if let [(from, _)] = selected.as_slice() {
+        return rename::<H>(ctx, opts, from, to);
+    }
+    let names: std::collections::HashSet<_> = selected.iter().map(|(from, _)| *from).collect();
+    for (from, _) in &selected {
+        for (end, _) in from.iter().enumerate().filter(|(_, c)| **c == b'/') {
+            let (parent, _) = from.split_at(end);
+            if names.contains(parent) {
+                return Err(Error::invalid(format!(
+                    "cannot move both '{}' and its parent directory '{}'",
+                    String::from_utf8_lossy(from),
+                    String::from_utf8_lossy(parent)
+                )));
+            }
+        }
+    }
+    if opts.force || opts.verbose || opts.dry || base.index.conflicts().next().is_some() {
+        return Err(Error::unsupported("batch move options or conflicts"));
+    }
+    let mut edits = working::Updates::for_image(&base);
+    let mut moves = Vec::new();
+    let policy = working::policy(ctx)?;
+    let timestamp = base.timestamp();
+    let mut names = std::collections::HashSet::new();
+    for (from, dest) in &selected {
+        let entry = base
+            .index
+            .cursor()
+            .get(from, 0)?
+            .ok_or_else(|| Error::unsupported("batch move directory or untracked source"))?;
+        let src = work_path::parent(root, from)?;
+        let dst = work_path::destination(root, dest, from)?;
+        let original = cleaner.stat(from)?.ok_or_else(|| Error::invalid("bad source"))?;
+        if !matches!(original.mode & 0o170000, 0o100000 | 0o120000)
+            || original.nlink != 1
+            || entry.mode == 0o160000
+            || entry.flags.skip_worktree
+            || !names.insert(dest.to_ascii_lowercase())
+            || !names.insert(from.to_ascii_lowercase())
+            || cleaner.stat(dest)?.is_some()
+            || base.index.cursor().get(dest, 0)?.is_some()
+            || !base.index.directory(dest).is_empty()
+        {
+            return Err(Error::unsupported("overlapping or special batch move"));
+        }
+        let mut flags = entry.flags;
+        flags.fsmonitor_valid = false;
+        edits.push(from, working::Action::Remove);
+        edits.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+        let clean = unchanged(&mut cleaner, &entry, original, dest, policy)?;
+        moves.push((src, dst, original, dest, entry.stat, clean));
+    }
+    working::preflight_racy(&base, &mut cleaner)?;
+    drop(cleaner);
+    let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
+    checked.publish_paths(ctx, || {
+        let mut stats = Vec::new();
+        for (src, dst, original, dest, cached, clean) in moves {
+            let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+            if fori_work::FileStat::from(now) != original {
+                return Err(Error::invalid("move source changed"));
+            }
+            crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
+                .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+            if let Some(stat) = refreshed(&dst, original, cached, clean, policy, timestamp) {
+                stats.push((dest.clone(), stat));
+            }
+        }
+        Ok(stats)
+    })?;
+    Ok(ExitStatus::Success)
 }
 
 // A directory changes names once on disk. Keep every staged blob (and
@@ -68,7 +187,8 @@ fn directory_updates<H: HashKind>(
     base: &Snapshot<H>,
     from: &[u8],
     dest: &[u8],
-) -> Result<working::Updates<H>> {
+    updates: &mut working::Updates<H>,
+) -> Result<Option<Vec<u8>>> {
     let index = &base.index;
     let entries = index.directory(from);
     if index.cursor().get(from, 0)?.is_some() {
@@ -87,7 +207,8 @@ fn directory_updates<H: HashKind>(
     if !index.directory(dest).is_empty() || index.cursor().get(dest, 0)?.is_some() {
         return Err(Error::unsupported("move onto tracked directory or file"));
     }
-    let mut updates = working::Updates::for_image(base);
+    let mut link = None;
+    let policy = working::policy(ctx)?;
     let mut path = dest.to_vec();
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
     let materialized = ctx.repo.config.boolean("core.sparsecheckout", false)?
@@ -95,14 +216,17 @@ fn directory_updates<H: HashKind>(
     for pos in entries {
         let slot = index.slot(pos).ok_or_else(|| Error::corrupt("missing move source"))?;
         let entry = index.entry(slot)?;
-        if entry.mode == 0o160000
-            || entry.flags.skip_worktree
-                && (!materialized
-                    || !cleaner
-                        .stat_cached(entry.path)?
-                        .is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)))
+        if entry.mode == 0o160000 {
+            if link.replace(entry.path.to_vec()).is_some() {
+                return Err(Error::unsupported("directory move with multiple submodules"));
+            }
+            continue;
+        }
+        if entry.flags.skip_worktree
+            && (!materialized
+                || !cleaner.stat_cached(entry.path)?.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)))
         {
-            return Err(Error::unsupported("move directory with submodule or absent sparse entry"));
+            return Err(Error::unsupported("move directory with absent sparse entry"));
         }
         let suffix = entry
             .path
@@ -117,11 +241,20 @@ fn directory_updates<H: HashKind>(
         // their parent. Preserve both the staged blob and local contents.
         flags.skip_worktree = false;
         flags.fsmonitor_valid = false;
+        // Renaming the parent does not change the child inode's ctime.
+        let mut stat = entry.stat;
+        if stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
+            && let Some(actual) = cleaner.stat_cached(entry.path)?
+            && stat.matches(&actual.stat, policy)
+            && !unchanged(&mut cleaner, &entry, actual, entry.path, policy)?
+        {
+            stat.size = 0;
+        }
         updates.push(entry.path, working::Action::Remove);
-        updates.push(&path, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+        updates.push(&path, working::Action::Stage(0, entry.id, entry.mode, stat, flags));
     }
     working::preflight_racy(base, &mut cleaner)?;
-    Ok(updates)
+    Ok(link)
 }
 
 fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &[u8]) -> Result<ExitStatus> {
@@ -132,14 +265,11 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     if let Some(status) = sparse::check::<H>(ctx, from, to, opts)? {
         return Ok(status);
     }
-    if opts.keep_going {
-        return Err(Error::unsupported("mv -k"));
-    }
     let src = work_path::parent(root, from)?;
     let stat =
         fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
     let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
-    if directory && (opts.dry || opts.verbose || opts.force) {
+    if directory && (opts.verbose || opts.force) {
         return Err(Error::unsupported("directory move with options"));
     }
     if !directory && !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
@@ -215,10 +345,37 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
                 .map_err(|e| Error::io("rename", src.leaf, e.into()))
         };
+        let mut updates = working::Updates::for_image(&base);
         if base.index.cursor().get(from, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
-            return crate::submodule::move_link(ctx, base, from, &dest, rename);
+            if opts.dry {
+                ctx.out
+                    .write_all(
+                        &[
+                            b"Checking rename of '".as_slice(),
+                            from,
+                            b"' to '",
+                            &dest,
+                            b"'\nRenaming ",
+                            from,
+                            b" to ",
+                            &dest,
+                            b"\n",
+                        ]
+                        .concat(),
+                    )
+                    .map_err(output_error)?;
+                return Ok(ExitStatus::Success);
+            }
+            return crate::submodule::move_link(ctx, base, updates, from, &dest, rename);
         }
-        let updates = directory_updates(ctx, &base, from, &dest)?;
+        if opts.dry {
+            return Err(Error::unsupported("directory move dry run"));
+        }
+        if let Some(source) = directory_updates(ctx, &base, from, &dest, &mut updates)? {
+            let target =
+                [dest.as_slice(), source.strip_prefix(from).ok_or_else(|| Error::invalid("move source"))?].concat();
+            return crate::submodule::move_link(ctx, base, updates, &source, &target, rename);
+        }
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_paths(ctx, || {
             rename()?;
@@ -260,25 +417,10 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
     crate::working::preflight_racy(&base, &mut cleaner)?;
     let original = fori_work::FileStat::from(stat);
-    let mut data = Vec::new();
     let policy = working::policy(ctx)?;
     let cached = entry.stat;
-    let clean = if !entry.flags.intent_to_add
-        && !entry.flags.assume_valid
-        && working::mode(&original, Some(entry.mode), policy)? == entry.mode
-    {
-        if entry.mode & 0o170000 == 0o100000 && cleaner.would_convert(&dest)? {
-            return Err(Error::unsupported("move with destination conversion"));
-        }
-        if entry.mode == 0o120000 {
-            cleaner.read(from, &original, &mut data)?;
-        } else if !cleaner.read_raw(from, &mut data)? {
-            return Err(Error::invalid("move source changed"));
-        }
-        fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? == entry.id
-    } else {
-        false
-    };
+    let timestamp = base.timestamp();
+    let clean = unchanged(&mut cleaner, &entry, original, &dest, policy)?;
     drop(cleaner);
     let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
     checked.publish_move(ctx, &dest, || {
@@ -293,18 +435,58 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
         }
         .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
-        if clean && let Ok(s) = fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            let actual = fori_work::FileStat::from(s);
-            let mut expected = original.stat;
-            expected.ctime = actual.stat.ctime;
-            // refresh_cache_ent retains the old entry when ie_match_stat
-            // considers it clean. In particular a same-second rename can
-            // change ctime nanoseconds without triggering a stat refresh.
-            if actual.mode == original.mode && actual.stat == expected && !cached.matches(&actual.stat, policy) {
-                return Ok(Some(actual.stat));
-            }
-        }
-        Ok(None)
+        Ok(refreshed(&dst, original, cached, clean, policy, timestamp))
     })?;
     Ok(ExitStatus::Success)
+}
+
+fn unchanged<H: HashKind>(
+    cleaner: &mut fori_work::Cleaner<'_, H>,
+    entry: &fori_index::Entry<'_, H>,
+    original: fori_work::FileStat,
+    dest: &[u8],
+    policy: fori_index::StatOptions,
+) -> Result<bool> {
+    if entry.flags.intent_to_add
+        || entry.flags.assume_valid
+        || working::mode(&original, Some(entry.mode), policy)? != entry.mode
+    {
+        return Ok(false);
+    }
+    if entry.mode & 0o170000 == 0o100000 && cleaner.would_convert(dest)? {
+        return Err(Error::unsupported("move with destination conversion"));
+    }
+    let mut data = Vec::new();
+    if entry.mode == 0o120000 {
+        cleaner.read(entry.path, &original, &mut data)?;
+    } else if !cleaner.read_raw(entry.path, &mut data)? {
+        return Err(Error::invalid("move source changed"));
+    }
+    Ok(fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? == entry.id)
+}
+
+fn refreshed(
+    dst: &work_path::Parent<'_>,
+    original: fori_work::FileStat,
+    mut cached: fori_index::StatData,
+    clean: bool,
+    policy: fori_index::StatOptions,
+    timestamp: fori_index::Timestamp,
+) -> Option<fori_index::StatData> {
+    let actual = fori_work::FileStat::from(fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW).ok()?);
+    let mut expected = original.stat;
+    expected.ctime = actual.stat.ctime;
+    if actual.mode != original.mode || actual.stat != expected {
+        return None;
+    }
+    // Refresh only a verified clean rename. A racily clean dirty path must
+    // still force a content check after this index acquires a new timestamp.
+    if cached.matches(&actual.stat, policy) {
+        if !clean && cached.is_racy(actual.mode, timestamp, policy.nanoseconds) {
+            cached.size = 0;
+            return Some(cached);
+        }
+        return None;
+    }
+    clean.then_some(actual.stat)
 }

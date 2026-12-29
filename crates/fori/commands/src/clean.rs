@@ -84,7 +84,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b"",
                         if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
                     )?);
-                } else if word == b":/" || !word.starts_with(b":") && word.contains(&b'*') {
+                } else if ctx.repo.config.pathspec_defaults.icase()?
+                    || word == b":/"
+                    || !word.starts_with(b":") && word.iter().any(|b| b"*?[\\".contains(b))
+                {
                     patterns.push(arg.clone());
                 } else {
                     opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
@@ -93,7 +96,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if !patterns.is_empty() {
-        opts.patterns = Some(fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &patterns)?);
+        opts.patterns = Some(ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &patterns)?);
     }
     if opts.all && opts.ignored {
         return Err(Error::invalid("-x and -X cannot be used together"));

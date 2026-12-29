@@ -138,7 +138,7 @@ pub(crate) fn plan<H: HashKind>(
     let patterns = if matches!(mode, Mode::Configured(_)) && !specs.is_empty() {
         use std::os::unix::ffi::OsStrExt;
         let args: Vec<_> = specs.iter().map(|s| std::ffi::OsStr::from_bytes(s).to_owned()).collect();
-        let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &args)?;
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &args)?;
         if spec.needs_attributes() {
             return Err(Error::unsupported("attribute patch pathspec"));
         }

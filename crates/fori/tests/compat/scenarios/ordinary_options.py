@@ -29,6 +29,56 @@ def interactive_path_file(r):
         yield step('add', '--pathspec-from-file=-', mode, data=b'file\n')
 
 
+def global_paths(r):
+    for path in ('dir/a', 'dir/sub/a', 'dir/B', 'dir/[a]'):
+        r.write(path, b'needle\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'paths')
+    yield step('--literal-pathspecs', 'log', '--format=%s', '--', 'dir/[a]')
+    yield step('--literal-pathspecs', 'ls-tree', '-r', 'HEAD', '--', 'dir/[a]')
+    yield step('--literal-pathspecs', 'last-modified', '--', 'dir/[a]')
+    yield step('--icase-pathspecs', 'last-modified', '--', 'dir/b')
+    yield step('--glob-pathspecs', 'fast-export', 'HEAD', '--', 'dir/*')
+    yield step('--noglob-pathspecs', 'rm', '-n', '--', 'dir/[a]')
+    yield step('--glob-pathspecs', 'grep', 'needle', '--', 'dir/*')
+    yield step('--noglob-pathspecs', 'grep', 'needle', '--', ':(glob)dir/*')
+    r.write('dir/B', b'changed\n')
+    yield step('--icase-pathspecs', 'add', '--', 'DIR/b')
+    yield step('--icase-pathspecs', 'diff', '--cached', '--name-only', '--', 'dir/b')
+    r.write('dir/B', b'changed again\n')
+    yield step('--icase-pathspecs', 'update-index', '--again', 'DIR/b')
+    yield step('--icase-pathspecs', 'commit', '-qm', 'case', '--', 'DIR/b')
+    r.env['GIT_LITERAL_PATHSPECS'] = '1'
+    yield step('grep', 'needle', '--', 'dir/[a]')
+    yield step('--no-literal-pathspecs', 'grep', 'needle', '--', 'dir/[a]')
+
+
+def ignored_listing(r):
+    r.write('d/tracked', b'tracked\n')
+    r.setup('add', 'd/tracked')
+    r.write('.gitignore', b'd/\n*.tmp\n')
+    r.write('d/other', b'ignored\n')
+    r.write('visible/name.tmp', b'ignored\n')
+    (r.cwd / 'd/empty').mkdir()
+    (r.cwd / 'empty').mkdir()
+    for flags in ('-ic', '-io', '-o'):
+        yield step('ls-files', flags, '--exclude-standard')
+        yield step('ls-files', flags, '--exclude-standard', '--directory')
+    yield step('ls-files', '-io', '--exclude=d', '--directory', '--no-empty-directory')
+
+
+def batch_move(r):
+    for name in ('a', 'b'):
+        r.write(name, b'staged\n')
+    r.setup('add', 'a', 'b')
+    r.write('a', b'edited\n')
+    (r.cwd / 'out').mkdir()
+    yield step('mv', 'a', 'missing', 'out')
+    yield step('mv', '-k', 'a', 'missing', 'b', 'out')
+    yield step('ls-files', '--stage')
+    yield step('diff', '--name-only')
+
+
 def absolute_move(r):
     r.write('sub/file', b'base\n')
     r.setup('add', 'sub/file')
@@ -560,6 +610,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.update-untracked': update_untracked,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.absolute-move': absolute_move,
+         'ordinary.batch-move': batch_move,
+         'ordinary.global-paths': global_paths,
+         'ordinary.ignored-listing': ignored_listing,
          'ordinary.filter-all': filter_all,
          'ordinary.mixed-notes': mixed_notes,
          'ordinary.convert-grafts': convert_grafts,

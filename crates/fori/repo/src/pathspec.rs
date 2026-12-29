@@ -267,28 +267,43 @@ pub struct Pathspec {
     needs_attrs: bool,
 }
 /// Command-line overrides without changing the process environment.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathspecDefaults {
     pub literal: Option<bool>,
     pub glob: bool,
     pub noglob: bool,
     pub icase: bool,
 }
+impl PathspecDefaults {
+    pub fn icase(self) -> Result<bool> {
+        Ok(self.resolved()?.icase)
+    }
+    pub fn resolved(self) -> Result<Self> {
+        let literal = match self.literal {
+            Some(value) => value,
+            None => env_bool("GIT_LITERAL_PATHSPECS", false)?,
+        };
+        let glob = self.glob || env_bool("GIT_GLOB_PATHSPECS", false)?;
+        let noglob = self.noglob || env_bool("GIT_NOGLOB_PATHSPECS", false)?;
+        let icase = self.icase || env_bool("GIT_ICASE_PATHSPECS", false)?;
+        if glob && noglob {
+            return Err(Error::invalid("global 'glob' and 'noglob' pathspec settings are incompatible"));
+        }
+        if literal && (glob || noglob || icase) {
+            return Err(Error::invalid(
+                "global 'literal' pathspec setting is incompatible with all other global pathspec settings",
+            ));
+        }
+        Ok(Self { literal: Some(literal), glob, noglob, icase })
+    }
+}
 impl Pathspec {
     pub fn parse(prefix: &[u8], args: &[OsString]) -> Result<Self> {
         Self::parse_with(prefix, args, PathspecDefaults::default())
     }
     pub fn parse_with(prefix: &[u8], args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
-        let literal = match defaults.literal {
-            Some(value) => value,
-            None => env_bool("GIT_LITERAL_PATHSPECS", false)?,
-        };
-        let glob = defaults.glob || env_bool("GIT_GLOB_PATHSPECS", false)?;
-        let noglob = defaults.noglob || env_bool("GIT_NOGLOB_PATHSPECS", false)?;
-        let icase = defaults.icase || env_bool("GIT_ICASE_PATHSPECS", false)?;
-        if literal && (glob || noglob || icase) || glob && noglob {
-            return Err(invalid());
-        }
+        let PathspecDefaults { literal, glob, noglob, icase } = defaults.resolved()?;
+        let literal = literal == Some(true);
         let mut items = Vec::new();
         let mut needs_attrs = false;
         let mut only_negative = true;
@@ -310,6 +325,21 @@ impl Pathspec {
     /// Exclusions need not match anything when validating user arguments.
     pub fn only_negative(&self) -> bool {
         self.only_negative
+    }
+    /// Depth limits start at each matched path, not at the tree root.
+    pub fn descend_at_depth(&self, path: &[u8], level: usize, depth: usize) -> bool {
+        self.items.iter().any(|item| {
+            if item.matches(path) {
+                level.saturating_sub(item.text.iter().filter(|&&b| b == b'/').count()) < depth
+            } else {
+                item.text.split_at_checked(path.len()).is_some_and(|(head, tail)| {
+                    tail.starts_with(b"/") && (head == path || item.magic.icase && head.eq_ignore_ascii_case(path))
+                })
+            }
+        })
+    }
+    pub fn has_wildcards(&self) -> bool {
+        self.items.iter().any(|item| item.pattern.is_some())
     }
     /// Repository-relative patterns, in argument order, before wildcard expansion.
     pub fn patterns(&self) -> impl DoubleEndedIterator<Item = &[u8]> {

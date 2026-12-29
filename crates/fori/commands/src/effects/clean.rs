@@ -52,13 +52,15 @@ pub(crate) struct Contents {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Scope {
+pub(crate) enum Scope<'a> {
     InvalidMarker,
     DoubleForce,
+    // The caller owns the top-level gitfile and absorbs embedded storage first.
+    Submodule(&'a [&'a [u8]]),
 }
 
 impl Contents {
-    pub(crate) fn inspect(layout: &Layout, dir: &OwnedFd, scope: Scope) -> Result<Option<Self>> {
+    pub(crate) fn inspect(layout: &Layout, dir: &OwnedFd, scope: Scope<'_>) -> Result<Option<Self>> {
         let work = layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?;
         if layout.git_dir != work.join(".git")
             || layout.common_dir != layout.git_dir
@@ -76,7 +78,9 @@ impl Contents {
         let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
         let git = fs::stat(&layout.git_dir).map_err(|e| Error::io("stat", &layout.git_dir, e.into()))?;
         let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
-        if !plan.collect(dir, root, scope, &protected, 0)? || plan.entries.len() <= 1 {
+        if !plan.collect(dir, root, scope, &protected, 0)?
+            || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_))
+        {
             return Ok(None);
         }
         root.check(dir)?;
@@ -87,7 +91,7 @@ impl Contents {
         &mut self,
         dir: &OwnedFd,
         id: Identity,
-        scope: Scope,
+        scope: Scope<'_>,
         protected: &[(i128, u64)],
         depth: usize,
     ) -> Result<bool> {
@@ -104,6 +108,18 @@ impl Contents {
             }
             if self.entries.len() >= 100_000 || self.names.len() > 8 * 1024 * 1024 || bytes.ends_with(b".lock") {
                 return Ok(false);
+            }
+            if let Scope::Submodule(nested) = scope {
+                if depth == 0 && nested.contains(&bytes) {
+                    continue;
+                }
+                if depth == 0 && bytes == b".git" {
+                    marker = true;
+                    continue;
+                }
+                if bytes.eq_ignore_ascii_case(b".git") || bytes.eq_ignore_ascii_case(b"HEAD") {
+                    return Ok(false);
+                }
             }
             if depth == 0 {
                 if bytes == b".git" {
@@ -160,6 +176,14 @@ impl Contents {
     // name is safe; removing two would invalidate our ctime observation.
     pub(crate) fn links(&self) -> impl Iterator<Item = (i128, u64)> + '_ {
         self.entries.iter().flatten().filter(|e| !e.directory && e.id.file.nlink > 1).map(|e| (e.id.device, e.id.inode))
+    }
+
+    pub(super) fn clear_submodule(&self, dir: &OwnedFd) -> Result<()> {
+        let now = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
+        if (now.device, now.inode) != (self.root.device, self.root.inode) {
+            return Err(Error::invalid("submodule replaced"));
+        }
+        self.unlink(dir, &mut self.entries.iter())
     }
 
     pub(crate) fn remove(&self, parent: &OwnedFd, leaf: &OsStr) -> Result<()> {

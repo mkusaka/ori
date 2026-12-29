@@ -39,7 +39,7 @@ pub(super) fn recreate<H: HashKind>(
     {
         return Err(Error::unsupported("recursive, sparse or renormalized conflict checkout"));
     }
-    let spec = Pathspec::parse(&ctx.repo.layout.prefix, &opts.paths)?;
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &opts.paths)?;
     let mut updates = Updates::for_image(&base);
     let mut cursor = base.index.cursor();
     for row in base.index.resolve_undo() {

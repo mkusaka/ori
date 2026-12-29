@@ -133,7 +133,7 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         pager.prepare(&mut opts)?;
     }
     let repo = &ctx.repo;
-    let paths = Pathspec::parse(&repo.layout.prefix, &opts.paths)?;
+    let paths = repo.config.pathspec(&repo.layout.prefix, &opts.paths)?;
     if paths.needs_attributes() {
         return Err(Error::unsupported("grep attribute pathspec"));
     }

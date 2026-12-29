@@ -61,7 +61,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
             a => revisions.push(a),
         }
     }
-    let paths = Pathspec::parse(&ctx.repo.layout.prefix, args.as_slice())?;
+    let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, args.as_slice())?;
     if paths.needs_attributes() {
         return Err(Error::unsupported("backfill attribute pathspec"));
     }

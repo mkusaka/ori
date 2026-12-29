@@ -59,14 +59,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
     }
-    let paths = args
-        .map(|arg| {
-            crate::add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()).map_err(|err| match err.reason() {
-                fori_core::Reason::Unsupported(reason) => Error::refused(format_args!("mergetool: {reason}")),
-                _ => err,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let paths = args.cloned().collect::<Vec<_>>();
     let gui = match gui {
         Some(v) => v,
         None if config.get("mergetool.guidefault").is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) => {
@@ -183,18 +176,19 @@ fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsStr
     Ok((name, file))
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) -> Result<ExitStatus> {
+fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[OsString]) -> Result<ExitStatus> {
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::refused("mergetool: sparse index (sdir)"));
     }
-    if paths.iter().any(|p| p.iter().any(|b| b":*?[\\".contains(b))) {
-        return Err(Error::refused("mergetool: non-literal pathspec"));
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
+    if spec.needs_attributes() {
+        return Err(Error::refused("mergetool: attribute pathspec"));
     }
     let mut selected = Vec::new();
     for slot in base.index.slots() {
         let e = base.index.entry(slot)?;
-        if e.stage == 0 || !paths.is_empty() && !paths.iter().any(|p| crate::add::matches(p, e.path)) {
+        if e.stage == 0 || !spec.matches(e.path, None)? {
             continue;
         }
         if selected.last() != Some(&e.path) {

@@ -57,15 +57,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
     add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
+    let defaults = ctx.repo.config.pathspec_defaults.resolved()?;
+    let literal = defaults.literal == Some(true);
     // A literal recursive removal and a plain directory/* can both
     // consume one sparse-directory row without reading its children.
     if opts.sparse
         && let [word] = words.as_slice()
         && !word.starts_with(b":")
         && !word.starts_with(b"/")
-        && ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]
-            .iter()
-            .all(|key| std::env::var_os(key).is_none())
+        && !(literal || defaults.glob || defaults.noglob || defaults.icase)
         && let Some(dir) = word.strip_suffix(b"/*").or_else(|| opts.recursive.then_some(*word))
         && !dir.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
     {
@@ -82,18 +82,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             ));
         }
         let prefix = &ctx.repo.layout.prefix;
-        if !word.starts_with(b":") && word.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+        let wildcard = word.iter().any(|b| matches!(b, b'*' | b'?' | b'['));
+        if literal || word.starts_with(b":") || wildcard || defaults.icase {
             // Under literal pathspec policy a wildcard-looking directory
             // still needs -r. Never let a pattern bypass that protection.
-            if !opts.recursive
-                && (std::env::var_os("GIT_LITERAL_PATHSPECS").is_some()
-                    || std::env::var_os("GIT_NOGLOB_PATHSPECS").is_some()
-                    || word.split(|&b| b == b'/').any(|part| part == b".."))
-            {
+            if !opts.recursive && wildcard && word.split(|&b| b == b'/').any(|part| part == b"..") {
                 return Err(Error::unsupported("rm pattern with literal policy or parent traversal"));
             }
             let arg = std::ffi::OsStr::from_bytes(word).to_owned();
-            opts.specs.push(Spec::Pattern(fori_repo::Pathspec::parse(prefix, &[arg])?));
+            let pattern = ctx.repo.config.pathspec(prefix, &[arg])?;
+            if pattern.only_negative() || pattern.needs_attributes() {
+                return Err(Error::unsupported("rm exclusion or attribute pathspec"));
+            }
+            opts.specs.push(Spec::Pattern(pattern));
         } else {
             opts.specs.push(Spec::Literal { path: add::normalize(prefix, word)?, directory: word.ends_with(b"/") });
         }
@@ -209,7 +210,15 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
                     }
                 }
                 Spec::Pattern(pattern) if !pattern.matches(entry.path, None)? => continue,
-                Spec::Pattern(_) => (),
+                Spec::Pattern(pattern) => {
+                    if !opts.recursive
+                        && let Some(path) = pattern.patterns().next()
+                        && (path.len() < entry.path.len() || path.ends_with(b"/"))
+                        && !pattern.has_wildcards()
+                    {
+                        return Err(Error::invalid("not removing directory recursively without -r"));
+                    }
+                }
             }
             *matched = true;
             selected = true;
@@ -292,6 +301,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         return Err(Error::unsupported("rm staged populated submodule"));
     }
     let mut updates = working::Updates::for_image(&base);
+    let mut local = Vec::new();
     let link = if !opts.cached && files.iter().any(|(entry, _, _)| entry.mode == 0o160000) {
         let [(entry, _, _)] = files.as_slice() else {
             return Err(Error::unsupported("combined submodule and file removal"));
@@ -299,13 +309,18 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         if cleaner.would_convert(b".gitmodules")? {
             return Err(Error::unsupported("converted .gitmodules"));
         }
-        Some(crate::effects::remove_link::Removal::plan(ctx, &base, entry.path, &mut updates)?)
+        let target = base.index.cursor().get(entry.path, 2)?.unwrap_or(*entry);
+        let link = crate::effects::remove_link::Removal::plan(ctx, &base, target, opts.force, &mut updates)?;
+        if link.is_none() {
+            local.push(entry.path);
+        }
+        link
     } else {
         None
     };
     working::preflight_racy(&base, &mut cleaner)?;
     let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
-    let (mut both, mut cached, mut local) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut both, mut cached) = (Vec::new(), Vec::new());
     let reservation = working::LockedIndex::reserve(ctx, &base)?;
     let mut data = Vec::new();
     let mut names = Vec::new();

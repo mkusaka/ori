@@ -1,6 +1,8 @@
-//! Removing an unpopulated gitlink also stages the manifest, but never
-//! opens a child repository or removes anything inside its worktree.
+//! Remove only inventoried worktree entries. The repository must be outside
+//! the directory before the gitfile can be unlinked.
+use super::clean::{Contents, Scope};
 use super::index::{Action, CheckedIndex, Updates};
+use crate::submodule::children;
 use crate::{Context, config, stage::Snapshot, submodule, work_path};
 use fori_core::{Error, FileMode, HashKind, Lock, ObjectKind, Result, hash_object};
 use fori_odb::ObjectStore;
@@ -14,17 +16,77 @@ type Original = Option<(Vec<u8>, Permissions)>;
 
 pub(crate) struct Removal {
     name: Vec<u8>,
-    directory: Option<FileStat>,
+    directory: Directory,
     original: Original,
     replacement: Option<Vec<u8>>,
 }
 
-fn directory(ctx: &Context<'_>, name: &[u8], section: Option<&[u8]>) -> Result<Option<FileStat>> {
+#[derive(Default)]
+struct Directory {
+    stat: Option<FileStat>,
+    populated: Option<Populated>,
+}
+
+struct Populated {
+    fd: rustix::fd::OwnedFd,
+    contents: Contents,
+    absorb: Option<children::Absorb>,
+    admin: std::path::PathBuf,
+    nested: Vec<(Vec<u8>, Populated)>,
+}
+
+impl Populated {
+    fn clear(self, dir: &std::path::Path) -> Result<()> {
+        if let Some(plan) = self.absorb {
+            plan.apply()?;
+        }
+        let gitfile = || {
+            fs::statat(&self.fd, ".git", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("inspect gitfile", dir, e.into()))
+        };
+        let pointer = gitfile()?;
+        if fori_repo::Repository::resolve_child_git_dir(dir)?.as_ref() != Some(&self.admin)
+            || fs::FileType::from_raw_mode(pointer.st_mode) != fs::FileType::RegularFile
+        {
+            return Err(Error::invalid("submodule repository not safely relocated"));
+        }
+        for (path, child) in self.nested {
+            let name = OsStr::from_bytes(&path);
+            let expected = fs::fstat(&child.fd).map_err(|e| Error::io("inspect", name, e.into()))?;
+            let now = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("inspect", name, e.into()))?;
+            if (expected.st_dev, expected.st_ino) != (now.st_dev, now.st_ino) {
+                return Err(Error::invalid("nested submodule changed"));
+            }
+            child.clear(&dir.join(name))?;
+            fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR)
+                .map_err(|e| Error::io("remove nested submodule", name, e.into()))?;
+        }
+        self.contents.clear_submodule(&self.fd)?;
+        if FileStat::from(gitfile()?) != FileStat::from(pointer) {
+            return Err(Error::invalid("gitfile changed during removal"));
+        }
+        fs::unlinkat(&self.fd, ".git", AtFlags::empty()).map_err(|e| Error::io("remove gitfile", dir, e.into()))
+    }
+}
+
+fn directory<H: HashKind>(
+    ctx: &Context<'_>,
+    entry: fori_index::Entry<'_, H>,
+    force: bool,
+    section: Option<&[u8]>,
+    layout: &fori_repo::Layout,
+    depth: usize,
+) -> Result<Option<Directory>> {
+    if depth >= 32 {
+        return Err(Error::unsupported("deep submodule removal"));
+    }
+    let name = entry.path;
     let root = ctx.root()?;
     let p = work_path::parent(root, name)?;
     let stat = match fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => FileStat::from(stat),
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::NOENT) => return Ok(Some(Directory::default())),
         Err(e) => return Err(Error::io("inspect submodule", p.leaf, e.into())),
     };
     if stat.mode & 0o170000 != 0o040000 {
@@ -53,23 +115,110 @@ fn directory(ctx: &Context<'_>, name: &[u8], section: Option<&[u8]>) -> Result<O
             )));
         }
     }
-    let entries = Dir::new(fd).map_err(|e| Error::io("open submodule", p.leaf, e.into()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io("read submodule", p.leaf, e.into()))?;
-        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
-            return Err(Error::unsupported("rm populated submodule"));
+    let entries = Dir::read_from(&fd).map_err(|e| Error::io("open submodule", p.leaf, e.into()))?;
+    for row in entries {
+        let row = row.map_err(|e| Error::io("read submodule", p.leaf, e.into()))?;
+        if matches!(row.file_name().to_bytes(), b"." | b"..") {
+            continue;
         }
+        let module = section.and_then(|key| key.strip_prefix(b"submodule."));
+        let repo = children::removal(ctx, name, module)?;
+        let dir = root.join(OsStr::from_bytes(name));
+        let (absorb, admin) = if repo.layout.git_dir == dir.join(".git") {
+            let module = module.ok_or_else(|| Error::unsupported("rm unmapped embedded submodule"))?;
+            if entry.stage != 0 || ctx.repo.config.pathspec_defaults.icase()? {
+                return Err(Error::unsupported("rm ambiguous embedded gitlink"));
+            }
+            (
+                Some(children::absorb(ctx, name)?),
+                ctx.repo.layout.git_dir.join("modules").join(OsStr::from_bytes(module)),
+            )
+        } else {
+            (None, repo.layout.git_dir.clone())
+        };
+        let image = Snapshot::<H>::read(&repo.layout.index_file)?;
+        let mut sink = std::io::sink();
+        let child = children::context(repo, dir, &[], &mut sink);
+        let mut nested = Vec::new();
+        for slot in image.index.slots() {
+            let item = image.index.entry(slot)?;
+            if item.mode != 0o160000 {
+                continue;
+            }
+            if item.stage != 0 || item.path.contains(&b'/') || absorb.is_some() {
+                return Err(Error::unsupported("complex nested submodule removal"));
+            }
+            let (bytes, _) = submodule::manifest_contents(child.root()?)?
+                .ok_or_else(|| Error::unsupported("missing child manifest"))?;
+            let key = submodule::manifest_section(&bytes, item.path)?
+                .ok_or_else(|| Error::unsupported("missing child mapping"))?;
+            let Some(plan) = directory(&child, item, force, Some(&key), layout, depth + 1)? else {
+                return Ok(None);
+            };
+            if let Some(plan) = plan.populated {
+                nested.push((item.path.to_vec(), plan));
+            }
+        }
+        let names: Vec<_> = nested.iter().map(|(name, _)| name.as_slice()).collect();
+        let contents = Contents::inspect(layout, &fd, Scope::Submodule(&names))?
+            .ok_or_else(|| Error::unsupported("rm nested or special submodule contents"))?;
+        if contents.links().next().is_some() {
+            return Err(Error::unsupported("rm hardlinked submodule files"));
+        }
+        if !force {
+            if crate::revision::head::<H>(&child.repo.layout)?.id != Some(entry.id) {
+                return Ok(None);
+            }
+            let objects = child.objects::<H>()?;
+            let mut data = Vec::new();
+            let tree = crate::revision::tree(&objects, entry.id, &mut data)?;
+            if !fori_diff::merge::staged_paths(&crate::stage::Store(&objects), tree, &image.index)?.is_empty()
+                || !fori_work::scan(&child.repo, &image.index, fori_work::Untracked::Unfiltered)?.untracked.is_empty()
+            {
+                return Ok(None);
+            }
+            let mut cleaner = fori_work::Cleaner::new(&child.repo, &image.index)?;
+            for slot in image.index.slots() {
+                let item = image.index.entry(slot)?;
+                if item.mode == 0o160000 {
+                    continue;
+                }
+                if !matches!(item.mode, 0o100644 | 0o100755)
+                    || item.flags.skip_worktree
+                    || item.flags.intent_to_add
+                    || item.stage != 0
+                {
+                    return Err(Error::unsupported("rm special child index"));
+                }
+                let Some(actual) = cleaner.read_raw_stat(item.path, &mut data)? else {
+                    return Ok(None);
+                };
+                if actual.mode & 0o170000 != 0o100000
+                    || (actual.mode & 0o100 != 0) != (item.mode == 0o100755)
+                    || hash_object::<H>(ObjectKind::Blob, &data)? != item.id
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some(Directory {
+            stat: Some(stat),
+            populated: Some(Populated { fd, contents, absorb, admin, nested }),
+        }));
     }
-    Ok(Some(stat))
+    Ok(Some(Directory { stat: Some(stat), populated: None }))
 }
 
 impl Removal {
+    /// None means local changes; let rm report these with its ordinary advice.
     pub(crate) fn plan<H: HashKind>(
         ctx: &Context<'_>,
         base: &Snapshot<H>,
-        name: &[u8],
+        target: fori_index::Entry<'_, H>,
+        force: bool,
         edits: &mut Updates<H>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        let name = target.path;
         let root = ctx.root()?;
         let original = submodule::manifest_contents(root)?;
         let section =
@@ -102,8 +251,8 @@ impl Removal {
                 replacement = Some(after);
             }
         }
-        let directory = directory(ctx, name, section.as_deref())?;
-        Ok(Self { name: name.to_vec(), directory, original, replacement })
+        let directory = directory(ctx, target, force, section.as_deref(), &ctx.repo.layout, 0)?;
+        Ok(directory.map(|directory| Self { name: name.to_vec(), directory, original, replacement }))
     }
 
     pub(crate) fn publish<H: HashKind>(
@@ -130,8 +279,17 @@ impl Removal {
                 Err(rustix::io::Errno::NOENT) => None,
                 Err(e) => return Err(Error::io("inspect submodule", p.leaf, e.into())),
             };
-            if now != self.directory {
+            if now != self.directory.stat {
                 return Err(Error::invalid("submodule changed during removal"));
+            }
+            if let Some(child) = self.directory.populated {
+                child.clear(&root.join(OsStr::from_bytes(&self.name)))?;
+                if self.original.is_some() && self.replacement.is_none() {
+                    eprintln!(
+                        "warning: Could not find section in .gitmodules where path={}",
+                        String::from_utf8_lossy(&self.name)
+                    );
+                }
             }
             if now.is_some() {
                 fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR)

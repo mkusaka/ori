@@ -22,5 +22,5 @@ pub use clean::{Cleaned, Cleaner, compare_racy};
 pub use snapshot::SnapshotAttributes;
 mod tracked;
 pub use paths::Paths;
-pub use scan::{Scan, Untracked, scan, scan_excluding, scan_with_empty, scan_with_ignore};
+pub use scan::{Listing, Scan, Untracked, scan, scan_excluding, scan_listing, scan_with_empty, scan_with_ignore};
 pub use tracked::FileStat;

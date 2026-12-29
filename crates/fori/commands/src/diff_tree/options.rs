@@ -880,7 +880,7 @@ impl Options {
             options.dirstat = None;
         }
         options.relative.extend_from_slice(relative);
-        let paths = Pathspec::parse(cwd_prefix, implicit.unwrap_or(iter.as_slice()))?;
+        let paths = config.pathspec(cwd_prefix, implicit.unwrap_or(iter.as_slice()))?;
         if options.tree_levels.is_some() {
             paths.check_depth()?;
             if ctx.is_none()

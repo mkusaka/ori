@@ -62,7 +62,7 @@ pub(crate) fn show<H: HashKind>(
     let paths = if let [_, paths @ ..] = paths
         && !paths.is_empty()
     {
-        let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
         if spec.needs_attributes()
             || ctx.repo.layout.common_dir.join("shallow").exists()
             || ctx.repo.layout.common_dir.join("info/grafts").exists()

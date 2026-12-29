@@ -249,7 +249,7 @@ fn select<'a, H: HashKind>(
     source: &'a Leaves<H>,
 ) -> Result<Option<Vec<PathState<'a, H>>>> {
     let prefix = &ctx.repo.layout.prefix;
-    let spec = Pathspec::parse(prefix, &opts.paths)?;
+    let spec = ctx.repo.config.pathspec(prefix, &opts.paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("restore attribute pathspec"));
     }
@@ -395,7 +395,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
         }
         let mut leaves = Leaves::default();
-        let prefixes = Pathspec::parse(&ctx.repo.layout.prefix, &opts.paths)?.literal_prefixes();
+        let prefixes = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &opts.paths)?.literal_prefixes();
         let mut cursor = base.index.cursor();
         read_tree::unpack_except(
             &trees,

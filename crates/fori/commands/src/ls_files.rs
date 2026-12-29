@@ -11,7 +11,9 @@ pub(crate) use worktree::gitlink;
 
 #[derive(Default)]
 struct Options {
-    defaults: fori_repo::PathspecDefaults,
+    ignored: bool,
+    per_directory: bool,
+    excludes: Vec<OsString>,
     eol: bool,
     cached: bool,
     debug: bool,
@@ -57,6 +59,14 @@ impl Options {
                 b"--deleted" => opts.deleted = true,
                 b"--modified" => opts.modified = true,
                 b"--others" => opts.others = true,
+                b"--ignored" => opts.ignored = true,
+                b"--exclude-per-directory=.gitignore" => opts.per_directory = true,
+                b"--exclude" | b"-x" => {
+                    opts.excludes.push(args.next().ok_or_else(|| Error::invalid("missing exclude pattern"))?.clone())
+                }
+                _ if let Some(pattern) = bytes.strip_prefix(b"--exclude=").or_else(|| bytes.strip_prefix(b"-x")) => {
+                    opts.excludes.push(std::ffi::OsStr::from_bytes(pattern).into())
+                }
                 b"--directory" => opts.directory = true,
                 b"--no-directory" => opts.directory = false,
                 b"--no-empty-directory" => opts.no_empty_directory = true,
@@ -104,6 +114,7 @@ impl Options {
                             b'd' => opts.deleted = true,
                             b'm' => opts.modified = true,
                             b'o' => opts.others = true,
+                            b'i' => opts.ignored = true,
                             b's' => opts.stage = true,
                             b'u' => opts.unmerged = true,
                             b't' => opts.tags = true,
@@ -121,28 +132,27 @@ impl Options {
             }
         }
         opts.stage |= opts.unmerged;
+        if opts.ignored {
+            if !opts.cached && !opts.others {
+                return Err(Error::invalid("ls-files -i must be used with either -o or -c"));
+            }
+            if !opts.exclude && !opts.per_directory && opts.exclude_files.is_empty() && opts.excludes.is_empty() {
+                return Err(Error::invalid("ls-files --ignored needs some exclude pattern"));
+            }
+        }
         opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
         Ok(opts)
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    with_defaults(ctx, args, Default::default())
-}
-
-pub(super) fn with_defaults(
-    ctx: &mut Context<'_>,
-    args: &[OsString],
-    defaults: fori_repo::PathspecDefaults,
-) -> Result<ExitStatus> {
-    let mut opts = Options::parse(args)?;
-    opts.defaults = defaults;
+    let opts = Options::parse(args)?;
     if opts.eol && opts.format.is_some() {
         return Ok(ExitStatus::Usage);
     }
     if opts.recurse {
-        if opts.eol || defaults != Default::default() {
-            return Err(Error::unsupported("recursive ls-files eol or global pathspec"));
+        if opts.eol || opts.ignored {
+            return Err(Error::unsupported("recursive ls-files eol or ignored"));
         }
         if opts.deleted || opts.others || opts.unmerged || opts.modified || opts.undo {
             return Err(Error::invalid("ls-files --recurse-submodules unsupported mode"));
@@ -200,6 +210,8 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         self.paths.mark_matches(path, attrs.as_ref(), &mut self.required)?;
         let path = if self.opts.full {
             path
+        } else if path == self.prefix {
+            b"./"
         } else if let Some(relative) = path.strip_prefix(self.prefix) {
             relative
         } else {
@@ -497,7 +509,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     }
     let gitlinks = gitlink_paths(prefix, &base, path_args)?;
     let path_args = gitlinks.as_ref();
-    let paths = Pathspec::parse_with(prefix, path_args, opts.defaults)?;
+    let paths = ctx.repo.config.pathspec(prefix, path_args)?;
     if opts.eol {
         for slot in base.index.slots() {
             if base.index.entry(slot)?.stage != 0 {
@@ -535,7 +547,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         output.flush(ctx.out)?;
         return output.finish();
     }
-    let dirty = worktree::observe(ctx, &base, &mut output)?;
+    let rules = worktree::excludes(ctx, &opts, &base, &store)?;
+    let dirty = worktree::observe(ctx, &base, &mut output, &rules)?;
+    let ignored = (opts.ignored && opts.cached && (opts.exclude || opts.per_directory))
+        .then(|| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config))
+        .transpose()?;
     output.flush(ctx.out)?;
     let mut widths = Vec::new();
     let mut sparse_minimum = None;
@@ -564,6 +580,19 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         let mut expansion = None;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
+            if opts.ignored && opts.cached {
+                let directory = entry.mode == 0o160000;
+                if entry.mode == 0o040000 {
+                    return Err(Error::unsupported("ignored sparse index"));
+                }
+                let matched = match &ignored {
+                    Some(tree) => tree.ignored(&rules, fori_core::RepoPath::new(entry.path)?, directory)?,
+                    None => rules.check(entry.path, directory).is_some_and(|hit| hit.ignored),
+                };
+                if !matched {
+                    continue;
+                }
+            }
             if entry.mode == 0o040000 && !opts.sparse {
                 if parent.is_some_and(|p| !entry.path.starts_with(p) && !p.starts_with(entry.path)) {
                     continue;

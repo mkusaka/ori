@@ -341,7 +341,7 @@ fn collect<H: HashKind>(
     let config = &ctx.repo.config;
     let prefix = ctx.repo.layout.prefix.as_slice();
     let cwd = prefix.strip_suffix(b"/").unwrap_or(prefix);
-    let paths = fori_repo::Pathspec::parse(prefix, &opts.paths)?;
+    let paths = config.pathspec(prefix, &opts.paths)?;
     let conversion = &ctx.repo.policies()?.conversion;
     let mut scratch = Vec::new();
     let mut found = paths.exclusions();

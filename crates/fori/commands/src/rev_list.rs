@@ -298,9 +298,11 @@ impl<'a> Listing<'a> {
             }
         }
         let paths = first_path.into_iter().chain(args);
-        if paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b))) {
+        if paths.clone().next().is_some() && ctx.repo.config.pathspec_defaults.icase()?
+            || paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)))
+        {
             let args: Vec<_> = paths.map(|p| OsStr::from_bytes(p).to_owned()).collect();
-            let spec = fori_repo::Pathspec::parse(prefix, &args)?;
+            let spec = ctx.repo.config.pathspec(prefix, &args)?;
             if spec.needs_attributes() && (!attributes || ctx.repo.layout.worktree.is_none()) {
                 return Err(Error::unsupported("history attribute pathspec"));
             }
@@ -389,16 +391,24 @@ impl<'a> Listing<'a> {
         store: &'s fori_odb::ObjectStore<H>,
     ) {
         if let Some(spec) = self.patterns.clone() {
-            history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
-                let mut hit = false;
-                fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
-                    hit = hit || spec.matches(change.path, None)?;
-                    Ok(())
-                })?;
-                Ok(hit)
-            });
+            filter_paths(history, store, spec);
         }
     }
+}
+
+pub(crate) fn filter_paths<'s, H: HashKind>(
+    history: &mut fori_history::History<'s, H>,
+    store: &'s fori_odb::ObjectStore<H>,
+    spec: std::sync::Arc<fori_repo::Pathspec>,
+) {
+    history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
+        let mut hit = false;
+        fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+            hit = hit || spec.matches(change.path, None)?;
+            Ok(())
+        })?;
+        Ok(hit)
+    });
 }
 
 // A detached glob can itself look like a walk flag, even `--`. Bind it

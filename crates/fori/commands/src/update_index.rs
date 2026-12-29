@@ -264,6 +264,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         for raw in opts.paths.iter().copied().chain(input::records(&input, opts.nul)) {
             decoded.clear();
             input::decode(raw, !opts.stdin || opts.nul, &mut decoded)?;
+            if opts.op == Operation::Again {
+                paths.push(decoded.clone());
+                continue;
+            }
             let path = crate::revision::prefix_path(&ctx.repo.layout.prefix, &decoded)?;
             RepoPath::new(&path)?;
             paths.push(path);
@@ -486,10 +490,17 @@ fn work<H: HashKind>(
         return Ok(status);
     }
     if opts.op == Operation::Again {
-        let specs = std::mem::take(&mut paths);
+        let args = std::mem::take(&mut paths)
+            .into_iter()
+            .map(std::os::unix::ffi::OsStringExt::from_vec)
+            .collect::<Vec<OsString>>();
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &args)?;
+        if spec.needs_attributes() {
+            return Err(Error::unsupported("update-index --again attribute pathspec"));
+        }
         let head = crate::revision::head::<H>(&ctx.repo.layout)?;
         crate::stage::changes(&ctx.objects()?, head.id, &base.index, false, |change| {
-            if change.after.is_some() && (specs.is_empty() || specs.iter().any(|p| add::matches(p, change.path))) {
+            if change.after.is_some() && spec.matches(change.path, None)? {
                 paths.push(change.path.to_vec());
             }
             Ok(())

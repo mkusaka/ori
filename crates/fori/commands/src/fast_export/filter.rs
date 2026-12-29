@@ -12,11 +12,6 @@ pub(super) enum Tags {
     Rewrite,
 }
 
-pub(super) fn includes(paths: &[Vec<u8>], path: &[u8]) -> bool {
-    paths.is_empty()
-        || paths.iter().any(|p| path == p || path.strip_prefix(p.as_slice()).is_some_and(|tail| tail.starts_with(b"/")))
-}
-
 #[derive(Default)]
 pub(super) struct Bypass<H: HashKind>(HashMap<Id<H>, Option<Id<H>>>);
 impl<H: HashKind> Bypass<H> {
@@ -28,13 +23,9 @@ impl<H: HashKind> Bypass<H> {
         &mut self,
         history: &mut History<'_, H>,
         sources: &Sources<H>,
-        paths: &[Vec<u8>],
         commits: &mut Vec<Id<H>>,
     ) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let opts = Options { order: Order::Topo, paths: paths.to_vec(), ..Default::default() };
+        let opts = Options { order: Order::Topo, ..Default::default() };
         let visible = history.excluding(&sources.tips, &sources.excluded, opts)?.collect::<Result<HashSet<_>>>()?;
         // Reverse topological order makes every hidden parent's replacement
         // available before its child. Never guess between distinct merge sides.

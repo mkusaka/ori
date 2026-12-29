@@ -80,6 +80,19 @@ impl Repository {
         if self.no_replace_objects {
             cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         }
+        let paths = self.config.pathspec_defaults;
+        if let Some(literal) = paths.literal {
+            cmd.env("GIT_LITERAL_PATHSPECS", if literal { "1" } else { "0" });
+        }
+        for (key, enabled) in [
+            ("GIT_GLOB_PATHSPECS", paths.glob),
+            ("GIT_NOGLOB_PATHSPECS", paths.noglob),
+            ("GIT_ICASE_PATHSPECS", paths.icase),
+        ] {
+            if enabled {
+                cmd.env(key, "1");
+            }
+        }
         if let Some(parameters) = &self.child_parameters {
             cmd.env("GIT_CONFIG_PARAMETERS", parameters);
         }

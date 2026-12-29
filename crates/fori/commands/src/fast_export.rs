@@ -47,7 +47,7 @@ struct Options<'a> {
     import: Option<(PathBuf, bool)>,
     export: Option<PathBuf>,
     reencode: Reencode,
-    paths: Vec<Vec<u8>>,
+    paths: Option<std::sync::Arc<fori_repo::Pathspec>>,
     filtered: filter::Tags,
     literal_after: Option<usize>,
     first_parent: bool,
@@ -69,9 +69,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 // parse-options consumes the first separator. The revision
                 // parser can still see traversal flags or its own separator.
                 let mut literal = opts.literal_after.is_some();
-                for path in args_iter {
-                    let path = path.as_bytes();
-                    if !literal && opts.paths.is_empty() {
+                let mut paths = Vec::new();
+                for arg in args_iter {
+                    let path = arg.as_bytes();
+                    if !literal && paths.is_empty() {
                         match path {
                             b"--" => {
                                 literal = true;
@@ -86,21 +87,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             _ => (),
                         }
                     }
-                    if path.starts_with(b":")
-                        || path.iter().any(|b| b"*?[\\".contains(b))
-                        || path.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b".."))
-                        || ctx.repo.layout.worktree.as_ref().is_some_and(|root| root != &ctx.cwd)
+                    if !literal
+                        && !path.starts_with(b":")
+                        && !path.iter().any(|b| b"*?[\\".contains(b))
+                        && ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err()
                     {
-                        return Err(Error::unsupported("fast-export nonliteral pathspec"));
-                    }
-                    if !literal && ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err() {
-                        if !opts.paths.is_empty() {
+                        if !paths.is_empty() {
                             return Err(Error::unsupported("fast-export path not in worktree"));
                         }
                         opts.args.push(path);
                         continue;
                     }
-                    opts.paths.push(path.to_vec());
+                    paths.push(arg.clone());
+                }
+                if !paths.is_empty() {
+                    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
+                    if spec.needs_attributes() {
+                        return Err(Error::unsupported("fast-export attribute pathspec"));
+                    }
+                    opts.paths = Some(std::sync::Arc::new(spec));
                 }
                 break;
             }
@@ -207,7 +212,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.limit = usize::try_from(ctx.repo.config.integer("diff.renamelimit", 1000)?).map_err(|_| invalid())?;
         opts.depth = usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?).map_err(|_| invalid())?;
     }
-    if !opts.paths.is_empty() && opts.import.is_some() {
+    if opts.paths.is_some() && opts.import.is_some() {
         opts.full = true;
     }
     // Only the bare invocation is usage. An option-only invocation has
@@ -360,7 +365,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     let [overrides, replacements] = ranges::walk_and_body_replacements(ctx)?;
     let retain = overrides.allows_graph() && sources.names.len() == 1;
     let mut history = ranges::history_with(ctx, &store, overrides)?;
-    if opts.first_parent && !opts.paths.is_empty() {
+    if opts.first_parent && opts.paths.is_some() {
         return Err(Error::unsupported("first-parent path export"));
     }
     let order = fori_history::Options { order: Order::Topo, first_parent: opts.first_parent, ..Default::default() };
@@ -385,7 +390,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     }
     commits.clear();
     let mut bodies = cache::Bodies::default();
-    let retain = retain && opts.paths.is_empty() && history.graph().is_none();
+    let retain = retain && opts.paths.is_none() && history.graph().is_none();
     let mut walk = history.excluding(&sources.tips, &sources.excluded, order)?;
     if retain {
         bodies.collect(&mut walk, &mut commits)?;
@@ -394,7 +399,10 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         commits.push(id?);
     }
     let mut bypass = filter::Bypass::default();
-    bypass.prune(&mut history, &sources, &opts.paths, &mut commits)?;
+    if let Some(spec) = opts.paths.clone() {
+        crate::rev_list::filter_paths(&mut history, &store, spec);
+        bypass.prune(&mut history, &sources, &mut commits)?;
+    }
     // Reuse the pinned pack descriptor and decompression buffers across
     // all tree walks, including both sides of each parent comparison.
     let trees = cache::Roots::new(Trees::new(&store), &replacements);
@@ -570,7 +578,9 @@ impl<H: HashKind> Stream<'_, H> {
         self.changes.clear();
         let base = if self.opts.full { None } else { base };
         tree_to_tree(trees, base, Some(commit.tree), |change| {
-            if !filter::includes(&self.opts.paths, change.path) {
+            if let Some(spec) = &self.opts.paths
+                && !spec.matches(change.path, None)?
+            {
                 return Ok(());
             }
             if let Some(item) = change.after
@@ -585,7 +595,7 @@ impl<H: HashKind> Stream<'_, H> {
             self.changes.copy_sources(
                 trees,
                 base,
-                |path| Ok(filter::includes(&self.opts.paths, path)),
+                |path| self.opts.paths.as_ref().map_or(Ok(true), |spec| spec.matches(path, None)),
                 self.opts.depth,
             )?;
         }

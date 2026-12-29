@@ -224,7 +224,7 @@ fn diff<H: HashKind>(ctx: &mut Context<'_>, entries: Pending<H>) -> Result<()> {
 /// Recreate the old conflict from the index, even after `add` has moved
 /// its stages to REUC. Never overwrite the user's current resolution.
 fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
-    let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("rerere attribute pathspec"));
     }

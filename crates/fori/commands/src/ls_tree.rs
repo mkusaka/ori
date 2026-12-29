@@ -121,13 +121,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn specs(prefix: &[u8], paths: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+fn specs(ctx: &Context<'_>, prefix: &[u8], paths: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
     let mut specs = Vec::new();
     if paths.is_empty() && !prefix.is_empty() {
         specs.push(prefix.to_vec());
     }
     for &arg in paths {
-        let (base, path) = if let Some(raw) = arg.strip_prefix(b":/").or_else(|| arg.strip_prefix(b":(top)")) {
+        let defaults = ctx.repo.config.pathspec_defaults.resolved()?;
+        if defaults.icase || defaults.glob && !arg.starts_with(b":(literal)") {
+            let magic = if defaults.icase { "icase" } else { "glob" };
+            return Err(Error::invalid(format!(
+                "{}: pathspec magic not supported by this command: '{}'",
+                String::from_utf8_lossy(arg),
+                magic
+            )));
+        }
+        let (base, path) = if defaults.literal == Some(true) && !arg.starts_with(b"/") {
+            (prefix, arg)
+        } else if let Some(raw) = arg.strip_prefix(b":/").or_else(|| arg.strip_prefix(b":(top)")) {
             (&[][..], raw)
         } else if let Some(raw) = arg.strip_prefix(b":(literal)") {
             (prefix, raw)
@@ -147,7 +158,7 @@ fn specs(prefix: &[u8], paths: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let prefix = if opts.full_tree { &[][..] } else { &ctx.repo.layout.prefix };
-    let specs = specs(prefix, &opts.paths)?;
+    let specs = specs(ctx, prefix, &opts.paths)?;
     let fields = opts.fields()?;
     let objects = ctx.objects::<H>()?;
     let target = revision::resolve::<H>(ctx, opts.tree.ok_or_else(|| Error::invalid("missing tree"))?)?.id;

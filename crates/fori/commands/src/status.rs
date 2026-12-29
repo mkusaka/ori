@@ -239,7 +239,7 @@ fn report(
         }
     }
     if !paths.is_empty() {
-        let paths = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &paths)?;
+        let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
         if paths.needs_attributes() {
             return Err(Error::unsupported("attribute status pathspec"));
         }

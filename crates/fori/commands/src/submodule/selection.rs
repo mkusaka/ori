@@ -23,7 +23,7 @@ impl Selection {
             // records it as a single leaf, not a tree of files.
             let raw = arg.as_bytes();
             let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
-            let spec = Pathspec::parse(&ctx.repo.layout.prefix, &[OsString::from_vec(trimmed.to_vec())])?;
+            let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &[OsString::from_vec(trimmed.to_vec())])?;
             requested.push((spec, false));
         }
         let mut active = Vec::new();
@@ -35,7 +35,7 @@ impl Selection {
         let active_paths = if active.is_empty() {
             None
         } else {
-            let spec = Pathspec::parse(b"", &active)?;
+            let spec = ctx.repo.config.pathspec(b"", &active)?;
             if spec.needs_attributes() {
                 return Err(Error::unsupported("attribute submodule.active pathspec"));
             }

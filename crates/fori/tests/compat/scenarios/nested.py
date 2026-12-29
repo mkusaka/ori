@@ -182,6 +182,56 @@ def stash_gitlink(r):
     yield step('-C', 'sub', 'status', '--porcelain')
 
 
+def module_worktree(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'dir/sub')
+    r.write('dir/sub/d/file', b'child\n')
+    r.setup('-C', 'dir/sub', 'add', 'd/file')
+    r.setup('-C', 'dir/sub', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './dir/sub', 'dir/sub')
+    r.setup('commit', '-qm', 'parent')
+
+
+def move_parent(r):
+    module_worktree(r)
+    r.setup('submodule', 'absorbgitdirs', 'dir/sub')
+    r.write('dir/sibling', b'staged\n')
+    r.setup('add', 'dir/sibling')
+    r.write('dir/sibling', b'edited\n')
+    (r.cwd / 'new').mkdir()
+    yield step('mv', 'dir', 'new')
+    yield step('-C', 'new/dir/sub', 'status', '--porcelain')
+    yield step('mv', 'new/dir/sub', 'top')
+    yield step('-C', 'top', 'rev-parse', 'HEAD')
+    yield step('ls-files', '--stage')
+
+
+def nested_move_remove(r):
+    module_worktree(r)
+    r.setup('submodule', 'absorbgitdirs', 'dir/sub')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'dir/sub/inner')
+    r.write('dir/sub/inner/leaf', b'original\n')
+    r.setup('-C', 'dir/sub/inner', 'add', 'leaf')
+    r.setup('-C', 'dir/sub/inner', 'commit', '-qm', 'leaf')
+    r.setup('-C', 'dir/sub', 'submodule', 'add', './inner', 'inner')
+    r.setup('-C', 'dir/sub', 'commit', '-qm', 'nested')
+    r.setup('submodule', 'absorbgitdirs')
+    r.setup('commit', '-qam', 'nested')
+    yield step('mv', 'dir/sub', 'dir/new')
+    yield step('-C', 'dir/new/inner', 'status', '--porcelain')
+    r.setup('commit', '-qm', 'move')
+    r.write('dir/new/inner/leaf', b'local edit\n')
+    yield step('rm', 'dir/new')
+    yield step('rm', '-f', 'dir/new')
+    yield step('ls-files', '--stage')
+
+
+def remove_populated(r):
+    module_worktree(r)
+    yield step('rm', 'dir/sub')
+    yield step('ls-files', '--stage')
+    yield step('--git-dir=.git/modules/dir/sub', 'rev-parse', 'HEAD')
+
+
 def move_gitlink(r):
     r.setup('commit', '--allow-empty', '-qm', 'base')
     tip = r.setup('rev-parse', 'HEAD').strip().decode()
@@ -491,6 +541,9 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.replay-rebase': lambda r: directory_collision(r, replay='rebase'),
          'nested.stash-gitlink': stash_gitlink,
          'nested.move-gitlink': move_gitlink,
+         'nested.move-parent': move_parent,
+         'nested.remove-populated': remove_populated,
+         'nested.move-remove': nested_move_remove,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.recursive-update': recursive_update,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,

@@ -16,7 +16,7 @@ pub(super) fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut Options<'_>) -> 
     if let Some(rules) = &recollapse
         && !opts.intent
         && let [original] = opts.paths.as_slice()
-        && std::env::var_os("GIT_ICASE_PATHSPECS").is_none()
+        && !ctx.repo.config.pathspec_defaults.icase()?
         && let Ok(name) = normalize(&ctx.repo.layout.prefix, original)
     {
         // --sparse permits touching excluded paths. A physical leaf or a

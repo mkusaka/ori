@@ -31,14 +31,17 @@ pub(crate) fn gitlink<H: HashKind>(
     Ok(revision::head::<H>(&repo.layout)?.id)
 }
 
-pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+pub(super) fn excludes<H: HashKind>(
     ctx: &Context<'_>,
+    opts: &super::Options,
     base: &Snapshot<H>,
-    output: &mut Output<'_, H, F>,
-) -> Result<Vec<Change>> {
-    let opts = output.opts;
-    let mut dirty = Vec::new();
-    let mut excludes = fori_repo::Ignore::new(ctx.repo.config.boolean("core.ignorecase", false)?);
+    store: &fori_odb::ObjectStore<H>,
+) -> Result<fori_repo::Ignore> {
+    let mut excludes = if opts.exclude {
+        fori_repo::Ignore::open(&ctx.repo)?
+    } else {
+        fori_repo::Ignore::new(ctx.repo.config.boolean("core.ignorecase", false)?)
+    };
     for file in &opts.exclude_files {
         let path = ctx.cwd.join(file);
         let data = std::fs::read(&path).map_err(|e| Error::io("read exclude file", &path, e))?;
@@ -47,36 +50,56 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
         }
         excludes.push(b"", path, &data);
     }
-    if opts.others {
-        let mode = if opts.directory {
-            // Normal collapses wholly untracked directories only after seeing a
-            // non-ignored entry. A selective pathspec needs a finer traversal.
-            if !opts.no_empty_directory
-                || !opts.exclude
-                || !opts.exclude_files.is_empty()
-                || opts.paths.iter().any(|p| !matches!(p.as_bytes(), b":/*" | b"*" | b"?*"))
-            {
-                return Err(Error::unsupported("ls-files directory with empty, unfiltered or selective paths"));
+    if opts.per_directory || opts.exclude && (opts.others || opts.ignored) {
+        let mut data = Vec::new();
+        let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+        for slot in base.index.slots() {
+            let path = base.index.path(slot)?;
+            let Some(prefix) = path.strip_suffix(b".gitignore") else { continue };
+            if !prefix.is_empty() && !prefix.ends_with(b"/") {
+                continue;
             }
-            if !ctx.repo.layout.prefix.is_empty() && !opts.paths.iter().any(|p| p.as_bytes() == b":/*") {
-                Untracked::BelowPrefix
-            } else {
-                Untracked::Normal
-            }
-        } else if opts.exclude {
-            Untracked::All
-        } else {
-            Untracked::Unfiltered
-        };
-        scan_pages(&ctx.repo, &base.index, Selection::All(mode), |page| {
-            for path in page.untracked() {
-                if !opts.exclude_files.is_empty() && excludes.check(path, false).is_some_and(|hit| hit.ignored) {
-                    continue;
+            let entry = base.index.entry(slot)?;
+            if entry.flags.skip_worktree && entry.mode & 0o170000 == 0o100000 && cleaner.stat(path)?.is_none() {
+                if store.read(&entry.id, &mut data)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected ignore blob"));
                 }
-                output.other(path)?;
+                excludes.push(prefix.strip_suffix(b"/").unwrap_or(prefix), OsStr::from_bytes(path).into(), &data);
             }
-            Ok(())
-        })?;
+        }
+    }
+    if !opts.excludes.is_empty() {
+        let patterns = opts.excludes.iter().map(|p| p.as_bytes()).collect::<Vec<_>>().join(&b'\n');
+        excludes.command_line(&patterns);
+    }
+    Ok(excludes)
+}
+
+pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    output: &mut Output<'_, H, F>,
+    rules: &fori_repo::Ignore,
+) -> Result<Vec<Change>> {
+    let opts = output.opts;
+    let mut dirty = Vec::new();
+    if opts.others {
+        let listing = fori_work::Listing {
+            ignored: opts.ignored,
+            directory: opts.directory,
+            include_empty: !opts.no_empty_directory,
+            paths: (!opts.paths.is_empty()).then_some(&output.paths),
+        };
+        let scan = fori_work::scan_listing(
+            &ctx.repo,
+            &base.index,
+            rules.clone(),
+            opts.exclude || opts.per_directory,
+            listing,
+        )?;
+        for path in scan.untracked.iter() {
+            output.other(path)?;
+        }
     }
     let sparse = ctx.repo.layout.worktree.is_some()
         && ctx.repo.config.boolean("core.sparsecheckout", false)?

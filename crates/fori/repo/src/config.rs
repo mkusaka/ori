@@ -50,6 +50,8 @@ impl Selection<'_> {
 
 #[derive(Default, Debug)]
 pub struct Config {
+    /// Invocation overrides, separate from repository configuration keys.
+    pub pathspec_defaults: crate::PathspecDefaults,
     sources: Vec<Source>,
     data: Vec<u8>,
     entries: Vec<Entry>,
@@ -58,6 +60,9 @@ pub struct Config {
     pub(crate) extensions: bool,
 }
 impl Config {
+    pub fn pathspec(&self, prefix: &[u8], args: &[std::ffi::OsString]) -> fori_core::Result<crate::Pathspec> {
+        crate::Pathspec::parse_with(prefix, args, self.pathspec_defaults)
+    }
     pub(crate) fn append(&mut self, other: Self) {
         if self.entries.is_empty() {
             *self = other;

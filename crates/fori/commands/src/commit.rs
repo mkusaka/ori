@@ -199,10 +199,34 @@ impl<H: HashKind> Selection<H> {
         paths: &[OsString],
         include: bool,
     ) -> Result<Option<Self>> {
-        let specs = paths
-            .iter()
-            .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
-            .collect::<Result<Vec<_>>>()?;
+        let patterns = (!paths.is_empty()
+            && (ctx.repo.config.pathspec_defaults.icase()?
+                || paths
+                    .iter()
+                    .any(|p| p.as_bytes().starts_with(b":") || p.as_bytes().iter().any(|b| b"*?[\\".contains(b)))))
+        .then(|| ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths))
+        .transpose()?;
+        let mut hits = Vec::new();
+        let mut specs = if let Some(patterns) = &patterns {
+            if patterns.needs_attributes() || base.index.extension(b"sdir").is_some() {
+                return Err(Error::unsupported("partial commit with attributes or sparse patterns"));
+            }
+            hits = patterns.exclusions();
+            let mut selected = Vec::new();
+            for slot in base.index.slots() {
+                let path = base.index.path(slot)?;
+                patterns.mark_matches(path, None, &mut hits)?;
+                if patterns.matches(path, None)? {
+                    selected.push(path.to_vec());
+                }
+            }
+            selected
+        } else {
+            paths
+                .iter()
+                .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
+                .collect::<Result<Vec<_>>>()?
+        };
         if base.index.conflicts().next().is_some() {
             return Err(Error::unsupported("partial commit with unmerged index"));
         }
@@ -220,7 +244,13 @@ impl<H: HashKind> Selection<H> {
         let mut removed = Vec::new();
         if !include {
             crate::stage::changes(objects, head, &base.index, false, |change| {
-                if specs.iter().any(|spec| add::matches(spec, change.path)) {
+                let selected = if let Some(patterns) = &patterns {
+                    patterns.mark_matches(change.path, None, &mut hits)?;
+                    patterns.matches(change.path, None)?
+                } else {
+                    specs.iter().any(|spec| add::matches(spec, change.path))
+                };
+                if selected {
                     if change.after.is_none() {
                         removed.push(change.path.to_vec());
                     }
@@ -238,14 +268,28 @@ impl<H: HashKind> Selection<H> {
         }
         removed.sort_unstable();
         let mut unmatched = false;
-        for (spec, raw) in specs.iter().zip(paths) {
-            if !spec.is_empty()
-                && base.index.cursor().get(spec, 0)?.is_none()
-                && base.index.directory(spec).is_empty()
-                && !removed.iter().any(|p| add::matches(spec, p))
-            {
-                unmatched = true;
-                crate::work_path::unmatched(raw)?;
+        if patterns.is_some() {
+            for (matched, raw) in hits.into_iter().zip(paths) {
+                if !matched {
+                    unmatched = true;
+                    crate::work_path::unmatched(raw)?;
+                }
+            }
+            specs.extend_from_slice(&removed);
+            // An empty explicit selection must never become add -u without paths.
+            if specs.is_empty() && !unmatched {
+                return Err(Error::unsupported("empty partial commit selection"));
+            }
+        } else {
+            for (spec, raw) in specs.iter().zip(paths) {
+                if !spec.is_empty()
+                    && base.index.cursor().get(spec, 0)?.is_none()
+                    && base.index.directory(spec).is_empty()
+                    && !removed.iter().any(|p| add::matches(spec, p))
+                {
+                    unmatched = true;
+                    crate::work_path::unmatched(raw)?;
+                }
             }
         }
         if unmatched {

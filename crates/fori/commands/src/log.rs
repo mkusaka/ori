@@ -83,7 +83,7 @@ fn magic_paths(ctx: &Context<'_>, args: &mut Vec<OsString>) -> Result<()> {
         } else if let Some(rest) = raw.strip_prefix(b":^").or_else(|| raw.strip_prefix(b":!")) {
             rest
         } else if raw.starts_with(b":(") {
-            if let Err(error) = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, std::slice::from_ref(arg)) {
+            if let Err(error) = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, std::slice::from_ref(arg)) {
                 return match error.reason() {
                     fori_core::Reason::Invalid(_) => Err(Error::invalid("invalid pathspec magic")),
                     _ => Err(error),

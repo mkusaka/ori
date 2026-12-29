@@ -196,7 +196,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     if opts.max == Some(0) {
         return Ok(ExitStatus::Failure);
     }
-    let paths = Pathspec::parse(b"", &opts.paths)?;
+    let paths = ctx.config.pathspec(b"", &opts.paths)?;
     if paths.needs_attributes() {
         return Err(Error::unsupported("grep attribute pathspec"));
     }

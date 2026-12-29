@@ -306,7 +306,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         return Err(Error::unsupported("sparse intent-to-add"));
     }
     if opts.paths.iter().any(|p| p.starts_with(b":") || p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')))
-        || (!opts.paths.is_empty() && std::env::var_os("GIT_ICASE_PATHSPECS").is_some())
+        || (!opts.paths.is_empty() && ctx.repo.config.pathspec_defaults.icase()?)
     {
         if recollapse.is_some() {
             return Err(Error::unsupported("sparse pattern expansion"));
@@ -376,7 +376,7 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     }
     let args: Vec<_> = opts.paths.iter().map(|p| OsStr::from_bytes(p).to_owned()).collect();
     let prefix = &ctx.repo.layout.prefix;
-    let parsed = fori_repo::Pathspec::parse(prefix, &args)?;
+    let parsed = ctx.repo.config.pathspec(prefix, &args)?;
     for (path, original) in parsed.patterns().zip(&opts.paths) {
         guard_gitlinks(&base, path, Some(original))?;
     }

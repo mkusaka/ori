@@ -29,6 +29,28 @@ impl Pointer {
         Ok(pointer)
     }
 
+    pub(crate) fn relocated(
+        &self,
+        repo: &Repository,
+        destination: &Path,
+    ) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        use std::os::unix::fs::MetadataExt;
+        let dot = destination.join(".git");
+        let before = self.0.metadata().map_err(|e| Error::io("inspect", &dot, e))?;
+        let mut replacement = TempFile::new(&repo.layout.git_dir, FileMode::Normal)?;
+        let path = crate::rev_parse::relative(destination, &repo.layout.git_dir);
+        replacement
+            .write_all(&[b"gitdir: ".as_slice(), &path, b"\n"].concat())
+            .map_err(|e| Error::io("write", &dot, e))?;
+        Ok(move || {
+            let now = dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?;
+            if (before.dev(), before.ino()) != (now.dev(), now.ino()) || now.nlink() != 1 {
+                return Err(Error::invalid("submodule pointer changed during move"));
+            }
+            replacement.persist(&dot)
+        })
+    }
+
     pub(crate) fn verify(&self, repo: &Repository) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;

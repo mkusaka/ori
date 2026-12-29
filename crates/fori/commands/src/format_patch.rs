@@ -416,7 +416,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         {
             return Err(Error::unsupported("nonliteral or cover-letter patch paths"));
         }
-        opts.paths = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?
+        opts.paths = ctx
+            .repo
+            .config
+            .pathspec(&ctx.repo.layout.prefix, paths)?
             .literal_prefixes()
             .ok_or_else(|| Error::unsupported("patch paths"))?;
         opts.diff.push("--".into());

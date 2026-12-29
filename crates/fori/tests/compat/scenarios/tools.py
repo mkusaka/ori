@@ -221,6 +221,7 @@ def merge_command(r):
     r.setup('config', 'mergetool.choose.trustExitCode', 'true')
     r.setup('config', 'mergetool.choose.cmd', 'echo discarded >"$MERGED"; cat "$BACKUP" >recovery; false')
     yield step('mergetool', '--no-prompt', '--', name)
+    yield step('--icase-pathspecs', 'mergetool', '--no-prompt', '--', name.upper())
     r.setup('config', 'mergetool.choose.cmd',
             'cat "$BASE" "$LOCAL" "$REMOTE" >"$MERGED"; printf "%s\\n" "$1" "$GIT_PREFIX" >seen')
     yield step('mergetool', '--no-prompt', '--', name)

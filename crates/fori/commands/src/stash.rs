@@ -529,7 +529,7 @@ fn create_inner<H: HashKind>(
         return Ok(ExitStatus::Failure);
     }
     let prefix = &ctx.repo.layout.prefix;
-    let spec = fori_repo::Pathspec::parse(prefix, &paths)?;
+    let spec = ctx.repo.config.pathspec(prefix, &paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("stash pathspec combination"));
     }

@@ -242,7 +242,7 @@ fn parse<'a, H: HashKind>(
         };
         tree = Some(revision::tree(&ctx.objects::<H>()?, id, &mut Vec::new())?);
     }
-    let spec = Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("interactive attribute pathspec"));
     }

@@ -163,7 +163,7 @@ pub(crate) fn plan<H: HashKind>(
         return Err(Error::unsupported("interactive conflicted or sparse index"));
     }
     crate::effects::index::check_write_config(ctx)?;
-    let specs = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, args)?;
+    let specs = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, args)?;
     if specs.needs_attributes() {
         return Err(Error::unsupported("interactive attribute pathspec"));
     }

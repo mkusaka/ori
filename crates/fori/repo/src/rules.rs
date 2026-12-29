@@ -118,6 +118,7 @@ pub struct IgnoreMatch<'a> {
 pub struct Ignore {
     fold: bool,
     layers: Vec<std::sync::Arc<Layer>>,
+    priority: usize,
 }
 impl Ignore {
     pub fn new(fold: bool) -> Self {
@@ -169,10 +170,18 @@ impl Ignore {
                 Some(Rule { matcher: Matcher::new(pattern, self.fold), negative, line, text: text.into() })
             })
             .collect();
-        self.layers.push(std::sync::Arc::new(Layer { base: base.into(), origin, rules }))
+        self.layers
+            .insert(self.layers.len() - self.priority, std::sync::Arc::new(Layer { base: base.into(), origin, rules }))
+    }
+    /// Command-line exclusions outrank even subsequently discovered .gitignore files.
+    pub fn command_line(&mut self, patterns: &[u8]) {
+        self.push(b"", "--exclude".into(), patterns);
+        self.priority += 1;
     }
     pub fn pop(&mut self) {
-        self.layers.pop();
+        if self.layers.len() > self.priority {
+            self.layers.remove(self.layers.len() - self.priority - 1);
+        }
     }
     /// Used by a walk that already checked the parents.
     pub fn direct(&self, path: &[u8], directory: bool) -> Option<IgnoreMatch<'_>> {

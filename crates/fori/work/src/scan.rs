@@ -155,7 +155,17 @@ struct Group<'a, 'image> {
     slots: &'a mut [Option<FileStat>],
     start: usize,
 }
+#[derive(Clone, Copy, Default)]
+pub struct Listing<'a> {
+    pub paths: Option<&'a fori_repo::Pathspec>,
+    pub ignored: bool,
+    pub directory: bool,
+    pub include_empty: bool,
+}
+
 struct Walk<'r, 'a, H: HashKind> {
+    listing: Listing<'r>,
+    visible: bool,
     layout: &'r fori_repo::Layout,
     index: &'a Index<H>,
     cache: Option<crate::cache::Recorder<'a, H>>,
@@ -199,6 +209,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 empty: self.empty.as_ref().map(|_| crate::Paths::default()),
                 pending: Vec::new(),
                 candidates: Vec::new(),
+                listing: self.listing,
+                visible: false,
                 ignore: self.ignore.clone(),
                 local_rules: self.local_rules,
                 mode: self.mode,
@@ -329,7 +341,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
         // A clean subtree never consults the ignore matcher. On a miss, test
         // the parents once for the whole directory, then each candidate.
         if mark < self.candidates.len()
-            && (len == 0 || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
+            && (self.listing.ignored
+                || len == 0
+                || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
         {
             // Normal mode only needs proof that a wholly untracked directory
             // is nonempty. Never stop at the root or in an indexed subtree.
@@ -337,10 +351,19 @@ impl<H: HashKind> Walk<'_, '_, H> {
             for i in mark..self.candidates.len() {
                 let (range, directory, indexed) = self.candidates[i].clone();
                 self.prefix.extend_from_slice(&self.pending[range]);
-                if !self.ignore.direct(&self.prefix, directory).is_some_and(|m| m.ignored) {
+                let ignored = if self.listing.ignored {
+                    self.ignore.check(&self.prefix, directory)
+                } else {
+                    self.ignore.direct(&self.prefix, directory)
+                }
+                .is_some_and(|m| m.ignored);
+                if self.listing.ignored && !directory && !ignored {
+                    self.visible = true;
+                }
+                if ignored == self.listing.ignored || directory && self.listing.ignored {
                     let visible = if directory {
                         if let Some(dir) = child(fd, &self.prefix[base..])? {
-                            self.untracked_dir(dir, depth + 1, indexed)?
+                            self.untracked_dir(dir, depth + 1, indexed, ignored)?
                         } else {
                             false
                         }
@@ -471,16 +494,36 @@ impl<H: HashKind> Walk<'_, '_, H> {
         }
         Ok(has_rules)
     }
-    fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool) -> Result<bool> {
+    fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool, ignored: bool) -> Result<bool> {
         let nested = nested_repo(&fd, &self.layout.git_dir)?;
-        if nested && indexed {
+        if nested && (indexed || ignored != self.listing.ignored) {
+            self.visible |= !ignored;
             return Ok(false);
         }
         let before = self.paths.len();
-        if !nested {
+        let directory = self.listing.directory
+            && match self.listing.paths {
+                Some(paths) => paths.matches_directory(&self.prefix, false)?,
+                None => self.prefix.starts_with(&self.layout.prefix),
+            };
+        let show = directory && self.listing.include_empty && ignored == self.listing.ignored;
+        let previous = std::mem::take(&mut self.visible);
+        if !nested && !show {
             self.visit(fd, &mut Directory::default(), &mut [], depth, 1)?
         }
-        if nested || self.collapse() && before != self.paths.len() {
+        let listed = before != self.paths.len();
+        let only_ignored = self.listing.ignored && !ignored && !self.visible && listed;
+        self.visible |= previous || !listed && !ignored && self.listing.include_empty;
+        // With empty directories enabled Git emits an all-ignored parent
+        // alongside its matching leaves, not in place of them.
+        if directory && only_ignored && self.listing.include_empty {
+            self.paths.push(&self.prefix, true);
+            return Ok(true);
+        }
+        if nested
+            || show
+            || listed && (self.collapse() || directory && (ignored == self.listing.ignored || only_ignored))
+        {
             self.paths.truncate(before);
             self.paths.push(&self.prefix, true);
             return Ok(true);
@@ -558,7 +601,7 @@ pub(crate) fn image_listing<'a, H: HashKind>(
     rules: Ignore,
     cache: Option<&mut crate::cache::Recorder<'a, H>>,
 ) -> Result<Scan> {
-    image_walk(repo, image, mode, rules, cache, None).map(|(scan, _)| scan)
+    image_walk(repo, image, mode, rules, cache, None, Listing::default()).map(|(scan, _)| scan)
 }
 
 /// `clean -x -e` must prune explicit exclusions before opening untracked
@@ -577,8 +620,18 @@ pub fn scan_with_ignore<H: HashKind>(
 ) -> Result<(Scan, bool)> {
     match mode {
         Untracked::No | Untracked::Unfiltered => Ok((scan(repo, image, mode)?, false)),
-        _ => image_walk(repo, image, mode, rules, None, Some(true)),
+        _ => image_walk(repo, image, mode, rules, None, Some(true), Listing::default()),
     }
+}
+pub fn scan_listing<H: HashKind>(
+    repo: &Repository,
+    image: &fori_index::Image<H>,
+    rules: Ignore,
+    per_directory: bool,
+    listing: Listing<'_>,
+) -> Result<Scan> {
+    let mode = if per_directory { Untracked::All } else { Untracked::Unfiltered };
+    image_walk(repo, image, mode, rules, None, None, listing).map(|(scan, _)| scan)
 }
 fn image_walk<'a, H: HashKind>(
     repo: &Repository,
@@ -587,6 +640,7 @@ fn image_walk<'a, H: HashKind>(
     rules: Ignore,
     cache: Option<&mut crate::cache::Recorder<'a, H>>,
     local_rules: Option<bool>,
+    listing: Listing<'_>,
 ) -> Result<(Scan, bool)> {
     if image.extension(b"link").is_some() {
         return Err(Error::unsupported("split worktree scan"));
@@ -598,6 +652,7 @@ fn image_walk<'a, H: HashKind>(
     let mut dirs = Directory::build(image.slots().map(|s| image.path(s)), sparse)?;
     let mut tracked = vec![None; image.len()];
     let mut walk = Walk::new(repo, image, mode, rules)?;
+    walk.listing = listing;
     walk.local_rules = local_rules;
     walk.cache = cache.as_ref().map(|c| c.fork());
     walk.visit(fd, &mut dirs, &mut tracked, 0, crate::tracked::workers(image.len()))?;
@@ -614,6 +669,8 @@ impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
     }
     fn new(repo: &'r Repository, index: &'a Index<H>, untracked: Untracked, ignore: Ignore) -> Result<Self> {
         Ok(Walk {
+            listing: Listing::default(),
+            visible: false,
             layout: &repo.layout,
             index,
             cache: None,

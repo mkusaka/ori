@@ -161,9 +161,6 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--help" | b"-h" => b"help",
             other => other,
         };
-        if pathspec != Default::default() && !name.starts_with(b"-") && name != b"ls-files" {
-            return Err(Error::unsupported("global pathspec outside ls-files"));
-        }
         if matches!(name, b"pack-redundant" | b"whatchanged") && attr_source.is_none() {
             let options = DiscoverOptions {
                 git_dir: git_dir.as_deref().map(Path::new),
@@ -380,7 +377,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         return Err(Error::unsupported("global bare repository override"));
     }
     let standalone = |run: crate::StandaloneDriver, out: &mut dyn Write| {
-        let config = fori_repo::Config::standalone(&cwd, &overrides)?;
+        let mut config = fori_repo::Config::standalone(&cwd, &overrides)?;
+        config.pathspec_defaults = pathspec;
         trace(&config, None, args.as_slice());
         let mut init_args = Vec::new();
         let mut words = args.as_slice();
@@ -549,6 +547,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let optional_locks = if name == b"status" { optional_locks? } else { optional_locks.unwrap_or(true) };
     repo.optional_locks = optional_locks;
     repo.no_replace_objects = no_replace_objects;
+    repo.config.pathspec_defaults = pathspec;
     let root = repo.layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(&cwd);
     let pager = crate::pager::select(&repo.config, name, &args, pagination, root)?;
     let paging = pager.is_some();
@@ -568,9 +567,6 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             let tree =
                 source.as_bytes().strip_prefix(b"--source=").ok_or_else(|| Error::invalid("bad --attr-source"))?;
             return crate::diff_tree::sourced_diff(&mut ctx, &args, tree);
-        }
-        if name == b"ls-files" && pathspec != Default::default() {
-            return crate::ls_files::with_defaults(&mut ctx, &args, pathspec);
         }
         if let Some(file) = shallow_file {
             let path = Some(std::path::Path::new(&file));

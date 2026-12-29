@@ -1,7 +1,7 @@
 use crate::{Context, ExitStatus, hash_object::unquote, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_index::Image;
-use fori_repo::{Ignore, IgnoreMatch, Pathspec};
+use fori_repo::{Ignore, IgnoreMatch};
 use fori_work::Cleaner;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
@@ -161,13 +161,17 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
         }
         // Index suppression uses pathspec matching, but exclude patterns
         // are still applied to the supplied name, not to expanded matches.
-        if !tracked && !o.no_index && raw.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')) {
+        if !tracked
+            && !o.no_index
+            && (ctx.repo.config.pathspec_defaults.icase()?
+                || raw.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')))
+        {
             let (prefix, spec) = if raw.starts_with(b"/") {
                 (b"".as_slice(), path.as_slice())
             } else {
                 (ctx.repo.layout.prefix.as_slice(), raw)
             };
-            let spec = Pathspec::parse(prefix, &[OsStr::from_bytes(spec).into()])?;
+            let spec = ctx.repo.config.pathspec(prefix, &[OsStr::from_bytes(spec).into()])?;
             for slot in image.slots() {
                 if spec.matches(image.path(slot)?, None)? {
                     tracked = true;

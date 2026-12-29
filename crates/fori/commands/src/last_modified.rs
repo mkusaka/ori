@@ -13,7 +13,7 @@ struct Options {
     trees: bool,
     nul: bool,
     limit: Option<usize>,
-    specs: Vec<Vec<u8>>,
+    specs: Option<fori_repo::Pathspec>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -28,6 +28,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let mut history = ranges::history(ctx, &objects)?;
     let mut range = ranges::Range::default();
     let mut opts = Options::default();
+    let mut path_args = Vec::new();
     let mut paths = false;
     let explicit = args.iter().any(|v| v == "--");
     let mut args = args.iter();
@@ -108,10 +109,17 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                 Err(_) => paths = true,
             }
         }
-        if arg.starts_with(b":") || arg.iter().any(|b| b"*?[\\".contains(b)) {
-            return Err(Error::unsupported("last-modified pathspec magic or wildcard"));
+        path_args.push(word.clone());
+    }
+    if !path_args.is_empty() {
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &path_args)?;
+        if spec.needs_attributes() || spec.exclusions().contains(&true) {
+            return Err(Error::unsupported("last-modified attribute or exclude pathspec"));
         }
-        opts.specs.push(revision::prefix_path(&ctx.repo.layout.prefix, arg)?);
+        if opts.depth != usize::MAX && spec.has_wildcards() {
+            return Err(Error::invalid("max-depth cannot be used with wildcard pathspecs"));
+        }
+        opts.specs = Some(spec);
     }
     let tip = match range.tips.as_slice() {
         [] => ranges::commit(ctx, &objects, b"HEAD")?,
@@ -241,20 +249,12 @@ impl Options {
             let entry = entry?;
             path.truncate(base);
             path.extend_from_slice(entry.name);
-            let mut selected = self.specs.is_empty();
-            let mut recurse = selected && level < self.depth;
-            for spec in &self.specs {
-                if spec.strip_prefix(path.as_slice()).is_some_and(|t| t.starts_with(b"/")) {
-                    recurse = true;
-                }
-                if spec.is_empty()
-                    || path.strip_prefix(spec.as_slice()).is_some_and(|t| t.is_empty() || t.starts_with(b"/"))
-                {
-                    selected = true;
-                    let prefix_depth = spec.iter().filter(|&&b| b == b'/').count();
-                    recurse |= level.saturating_sub(prefix_depth) < self.depth;
-                }
-            }
+            let selected = self.specs.as_ref().map_or(Ok(true), |spec| spec.matches(path, None))?;
+            let mut recurse = match &self.specs {
+                None => level < self.depth,
+                Some(spec) if self.depth == usize::MAX => spec.has_wildcards() || spec.matches_directory(path, true)?,
+                Some(spec) => spec.descend_at_depth(path, level, self.depth),
+            };
             recurse &= entry.item.mode == 0o040000;
             if selected && (!recurse || self.trees) {
                 names.push(path.clone());

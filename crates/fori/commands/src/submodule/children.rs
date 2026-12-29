@@ -231,6 +231,26 @@ impl FetchLink {
 
 pub(crate) use super::absorb::Plan as Absorb;
 
+pub(crate) fn removal(ctx: &Context<'_>, path: &[u8], module: Option<&[u8]>) -> Result<Repository> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = ctx.root()?;
+    let dir = super::mapping::directory(root, path)?;
+    let actual =
+        Repository::resolve_child_git_dir(&dir)?.ok_or_else(|| Error::unsupported("rm unverified submodule"))?;
+    let modules = super::mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
+    let name = match module {
+        Some(name) => name,
+        None => actual
+            .strip_prefix(&modules)
+            .map_err(|_| Error::unsupported("rm unmapped embedded repository"))?
+            .as_os_str()
+            .as_bytes(),
+    };
+    super::foreach::populated(&ctx.repo, root, path, name)?
+        .ok_or_else(|| Error::unsupported("rm missing repository"))?;
+    Ok(Child::open(&dir, ctx.repo.layout.format, &ctx.overrides, Check::Exclusive)?.repo)
+}
+
 pub(crate) fn absorb(ctx: &Context<'_>, path: &[u8]) -> Result<Absorb> {
     use std::os::unix::ffi::OsStrExt;
     if ctx.repo.layout.prefix.is_empty() && !path.iter().any(|b| b"*?[:".contains(b)) {

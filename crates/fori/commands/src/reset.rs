@@ -14,7 +14,6 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, h
 use fori_index::{Comparison, StatData};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
-use fori_repo::Pathspec;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -466,7 +465,7 @@ fn mixed<H: HashKind>(
         sparse.as_ref().map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let prefix = &ctx.repo.layout.prefix;
     let paths = crate::ls_files::gitlink_paths(prefix, &physical, opts.paths)?;
-    let spec = Pathspec::parse(prefix, &paths)?;
+    let spec = ctx.repo.config.pathspec(prefix, &paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }

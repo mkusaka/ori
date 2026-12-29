@@ -108,11 +108,51 @@ fn pair(bytes: &mut Vec<u8>, name: &str, field: &str, value: &[u8]) -> Result<()
     Ok(())
 }
 
-// A sibling rename leaves the relative gitfile valid. Prepare the reverse
-// link, manifest and both index entries before moving the directory.
+// A sibling rename preserves relative gitfiles at every depth, but each
+// populated repository still needs a new core.worktree backlink.
+fn backlinks<H: HashKind>(
+    repo: &Repository,
+    root: &std::path::Path,
+    destination: &std::path::Path,
+    depth: u8,
+    edits: &mut std::collections::BTreeMap<std::path::PathBuf, sync::Edits>,
+) -> Result<()> {
+    use super::children::{Check, Child};
+    let admin = &repo.layout.git_dir;
+    if depth >= 32
+        || admin == &root.join(".git")
+        || ["worktrees", "config.worktree"]
+            .iter()
+            .any(|name| !admin.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    {
+        return Err(Error::unsupported("deep, embedded or shared nested submodule move"));
+    }
+    let changes = vec![(b"core.worktree".to_vec(), crate::rev_parse::relative(admin, destination))];
+    if edits.insert(admin.join("config"), changes).is_some() {
+        return Err(Error::invalid("overlapping submodule repositories"));
+    }
+    if !admin.join("modules").try_exists().map_err(|e| Error::io("inspect", admin, e))? {
+        return Ok(());
+    }
+    let manifest = mapping::read(root)?.ok_or_else(|| Error::unsupported("missing nested manifest"))?;
+    let snapshot = Snapshot::<H>::read(&repo.layout.index_file)?;
+    let modules: std::collections::BTreeMap<_, _> = mapping::by_path(&manifest)?.into_iter().collect();
+    for (path, module) in modules {
+        if !snapshot.index.cursor().get(path, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+            return Err(Error::unsupported("untracked nested mapping"));
+        }
+        if let Some(dir) = foreach::populated(repo, root, path, module.name)? {
+            let child = Child::open(&dir, H::FORMAT, &[], Check::Exclusive)?.repo;
+            backlinks::<H>(&child, &dir, &destination.join(OsStr::from_bytes(path)), depth + 1, edits)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn move_link<H: HashKind>(
     ctx: &Context<'_>,
     base: Snapshot<H>,
+    mut edits: Updates<H>,
     from: &[u8],
     dest: &[u8],
     rename: impl FnOnce() -> Result<()>,
@@ -124,42 +164,52 @@ pub(crate) fn move_link<H: HashKind>(
     };
     let root = ctx.root()?;
     let destination = root.join(OsStr::from_bytes(dest));
-    if destination.parent() != root.join(OsStr::from_bytes(from)).parent()
-        || ctx.repo.config.boolean("core.sparsecheckout", false)?
+    if ctx.repo.config.boolean("core.sparsecheckout", false)?
         || base.index.cursor().get(dest, 0)?.is_some()
         || !base.index.directory(dest).is_empty()
     {
-        return Err(Error::unsupported("non-sibling, sparse or overlapping submodule move"));
+        return Err(Error::unsupported("sparse or overlapping submodule move"));
     }
     if dest.starts_with(b"-") {
         return Err(Error::unsupported("move would create an option-like .gitmodules path"));
     }
     mapping::validate(dest)?;
-    let (before, mode) = mapping::contents(root)?.ok_or_else(|| Error::unsupported("missing .gitmodules"))?;
-    let cfg = mapping::parse(&before)?;
+    let original = mapping::contents(root)?;
+    let before = original.as_ref().map_or(&[][..], |(bytes, _)| bytes.as_slice());
+    let cfg = mapping::parse(before)?;
     let modules = mapping::by_path(&cfg)?;
     let mut cursor = base.index.cursor();
-    let manifest = cursor.get(b".gitmodules", 0)?.ok_or_else(|| Error::unsupported("untracked .gitmodules"))?;
+    let manifest = cursor.get(b".gitmodules", 0)?;
+    if manifest.is_some() != original.is_some() {
+        return Err(Error::unsupported("missing or untracked .gitmodules"));
+    }
+    if let Some(entry) = manifest
+        && entry.id != hash_object::<H>(ObjectKind::Blob, before)?
+    {
+        return Err(Error::invalid("Please stage your changes to .gitmodules or stash them to proceed"));
+    }
     let link = cursor.get(from, 0)?.ok_or_else(|| Error::invalid("missing gitlink"))?;
     let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
-    if manifest.mode != 0o100644
-        || manifest.id != hash_object::<H>(ObjectKind::Blob, &before)?
-        || [manifest.flags, link.flags].iter().any(|f| f.skip_worktree || f.assume_valid || f.intent_to_add)
+    if manifest.is_some_and(|m| m.mode != 0o100644)
+        || manifest
+            .iter()
+            .chain([&link])
+            .any(|e| e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add)
         || cleaner.would_convert(b".gitmodules")?
     {
         return Err(Error::unsupported("modified or special submodule move"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
-    let mut edits = Updates::for_image(&base);
     edits.push(from, Action::Remove);
     let mut flags = link.flags;
     flags.fsmonitor_valid = false;
     edits.push(dest, Action::Stage(0, link.id, link.mode, link.stat, flags));
     let tree = Worktree::open(root, &ctx.repo.config)?;
-    let Some(module) = modules.get(from) else {
+    let module = modules.get(from);
+    if module.is_none() && modules.contains_key(dest) {
         // A directory/file conflict can leave an empty gitlink at a temporary name.
         let source = RepoPath::new(from)?;
-        if !modules.contains_key(dest) || !tree.inspect_removals(source, |_, _| false)? {
+        if !tree.inspect_removals(source, |_, _| false)? {
             return Err(Error::unsupported("unmapped gitlink"));
         }
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
@@ -173,32 +223,69 @@ pub(crate) fn move_link<H: HashKind>(
         })?;
         return Ok(ExitStatus::Success);
     };
-    let dir = foreach::populated(&ctx.repo, root, from, module.name)?
+    if modules.contains_key(dest) {
+        return Err(Error::invalid("destination already mapped"));
+    }
+    let dir = foreach::populated(&ctx.repo, root, from, module.map_or(from, |m| m.name))?
         .ok_or_else(|| Error::unsupported("unpopulated gitlink"))?;
     let child = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
     let admin = &child.layout.git_dir;
-    if ["modules", "worktrees", "config.worktree"]
-        .iter()
-        .any(|name| !admin.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-    {
-        return Err(Error::unsupported("nested or shared submodule move"));
+    let embedded = *admin == dir.join(".git");
+    let mut changes = std::collections::BTreeMap::new();
+    if embedded {
+        if child.config.raw("core.worktree").is_some()
+            || ["modules", "worktrees", "config.worktree", "objects/info/alternates"].iter().any(|path| {
+                !admin.join(path).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+        {
+            return Err(Error::unsupported("embedded repository with nested or external storage"));
+        }
+    } else {
+        backlinks::<H>(&child, &dir, &destination, 0, &mut changes)?;
+        if changes.len() > 1 && dir.parent() != destination.parent() {
+            return Err(Error::unsupported("moving nested submodules to a different parent"));
+        }
     }
-    let pointer = Pointer::pin(&child)?;
-    let mut after = before.clone();
-    let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
-    pair(&mut after, name, "path", dest)?;
-    mapping::by_path(&mapping::parse(&after)?)?;
-    let blob = hash_object::<H>(ObjectKind::Blob, &after)?;
-    edits.push(b".gitmodules", Action::Stage(0, blob, manifest.mode, Default::default(), Default::default()));
+    let pointer = (!embedded).then(|| Pointer::pin(&child)).transpose()?;
+    let mut after = before.to_vec();
+    if let Some(module) = module {
+        let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
+        pair(&mut after, name, "path", dest)?;
+        mapping::by_path(&mapping::parse(&after)?)?;
+        let blob = hash_object::<H>(ObjectKind::Blob, &after)?;
+        edits.push(b".gitmodules", Action::Stage(0, blob, 0o100644, Default::default(), Default::default()));
+    }
     let objects = ctx.objects::<H>()?;
     let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
-    let manifest = Manifest::prepare(root, &before, mode, &after)?;
-    let changes = vec![(b"core.worktree".to_vec(), crate::rev_parse::relative(admin, &destination))];
-    let config = Configs::sync(&[(admin.join("config"), changes)].into())?;
+    let manifest = original
+        .as_ref()
+        .filter(|_| module.is_some())
+        .map(|(_, mode)| Manifest::prepare(root, before, mode.clone(), &after))
+        .transpose()?;
+    let config = Configs::sync(&changes)?;
+    let relocate = pointer
+        .as_ref()
+        .filter(|_| dir.parent() != destination.parent())
+        .map(|pin| pin.relocated(&child, &destination))
+        .transpose()?;
     checked.publish_paths(ctx, || {
-        pointer.verify(&child)?;
+        if let Some(pin) = pointer {
+            pin.verify(&child)?;
+        }
         rename()?;
+        if let Some(write) = relocate {
+            write()?;
+        }
         config.publish()?;
+        let Some(manifest) = manifest else {
+            if original.is_some() {
+                eprintln!(
+                    "warning: Could not find section in .gitmodules where path={}",
+                    String::from_utf8_lossy(from)
+                );
+            }
+            return Ok(Vec::new());
+        };
         objects.write(ObjectKind::Blob, &after)?;
         manifest.publish()?;
         let actual = tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;

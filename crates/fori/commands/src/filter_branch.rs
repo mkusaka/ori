@@ -75,7 +75,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--all" if literal => filter.all = true,
             b"--" if !literal => literal = true,
             b"--" => {
-                filter.paths = Some(fori_repo::Pathspec::parse(b"", args.as_slice())?);
+                filter.paths = Some(ctx.repo.config.pathspec(b"", args.as_slice())?);
                 break;
             }
             b"--tag-name-filter" if !literal => {
@@ -99,7 +99,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             name if literal && name.starts_with(b":") => {
                 let mut paths = vec![arg.clone()];
                 paths.extend(args.cloned());
-                filter.paths = Some(fori_repo::Pathspec::parse(b"", &paths)?);
+                filter.paths = Some(ctx.repo.config.pathspec(b"", &paths)?);
                 break;
             }
             name if !name.starts_with(b"-") => filter.branches.push(name),

@@ -354,7 +354,7 @@ fn run<H: HashKind>(
     if !rest.is_empty() && !(left.kind == Kind::Tree && right.kind == Kind::Tree) {
         return Ok(usage());
     }
-    let spec = Pathspec::parse(b"", rest)?;
+    let spec = config.pathspec(b"", rest)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("attribute no-index pathspec"));
     }
