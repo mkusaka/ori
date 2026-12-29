@@ -541,6 +541,41 @@ fn linked_reftable_locks_only_stacks_with_updates() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn replaced_list_lock_cannot_publish_a_prepared_stack() -> Test {
+    let repo = fixture("sha1", true, "replaced-list")?;
+    let git = repo.0.join(".git");
+    let dir = git.join("reftable");
+    let list = dir.join("tables.list");
+    let lock = dir.join("tables.list.lock");
+    let before = fs::read(&list)?;
+    let store = fori_refs::Reftable::<Sha1>::new(git);
+    let target = RefName::new(b"refs/heads/candidate")?;
+    let edits = [Edit {
+        name: target,
+        expected: Expected::Any,
+        change: Change::Set(Id::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?),
+        follow: Follow::Dereference,
+        message: b"candidate",
+    }];
+    let mut hook = Recorder::default();
+    let prepared = store.prepare(Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: Some(&mut hook),
+    })?;
+    fs::rename(&lock, dir.join("displaced"))?;
+    fs::write(&lock, b"peer")?;
+    assert!(prepared.commit().is_err());
+    assert_eq!(fs::read(lock)?, b"peer");
+    assert_eq!(fs::read(list)?, before);
+    assert!(store.resolve(target)?.id.is_none());
+    assert!(!hook.0.split(|b| *b == b'\n').any(|line| line == b"committed"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn empty_reftable_transaction_runs_hooks_without_locking_the_stack() -> Test {
     let repo = fixture("sha1", true, "empty-transaction")?;
     let git_dir = repo.0.join(".git");

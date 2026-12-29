@@ -73,6 +73,7 @@ PRUNE_DECISION = "crates/fori/commands/src/prune_packed/decision.rs"
 RETIREMENT = "crates/fori/commands/src/repack/retirement.rs"
 OWNERSHIP = "crates/fori/commands/src/effects/registration/ownership.rs"
 LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
+TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -229,6 +230,19 @@ PROOFS = [
          "postcondition not satisfied"),
         ("inspect", LOCK_OWNERSHIP, "Ok(value) => Ok(value)", "Ok(_) => retry()",
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+    ]),
+    ("F06", "verus", "compat/verify/fori_reftable.rs", set(), [
+        ("finish", TABLE_PUBLICATION, "Err(error) => Err(error)", "Err(_) => Ok(())", "postcondition not satisfied"),
+        ("finish", TABLE_PUBLICATION, "Err(error) => Err(error)", "Err(_) => validate()",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", TABLE_PUBLICATION, "Ok(()) => validate()", "Ok(()) => Ok(())",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", TABLE_PUBLICATION, "Err(error) => Err(abort(error))", "Err(_) => Ok(())", "postcondition not satisfied"),
+        ("finish", TABLE_PUBLICATION, "Err(error) => Err(abort(error))", "Err(_) => commit()",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", TABLE_PUBLICATION, "Ok(()) => commit()", "Ok(()) => Ok(())", "postcondition not satisfied"),
+        ("finish", TABLE_PUBLICATION, "Ok(()) => commit()", "Ok(()) => { let _ = commit(); Ok(()) }",
+         "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

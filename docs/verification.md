@@ -262,6 +262,36 @@ publication, or the interval between the last check and `unlinkat`. A caller may
 attempt cleanup again with a fresh identity check; the retry bound is per inspection,
 not per operation. Linux confirmation is pending.
 
+### F06 — reftable publication and rollback handoff
+
+`compat/verify/fori_reftable.rs` imports `finish` from the production module
+`crates/fori/refs/src/table/write/publication.rs`. `Publication::publish` calls it
+for one stack after attempting to install and check the immutable tables. The
+transition depends on the installation result and the final list-lock check:
+
+| State | Next action | Result |
+| --- | --- | --- |
+| Installation or table check failed | Run the pre-commit abort callback | Installation error |
+| Installation succeeded but the list lock changed | Run the pre-commit abort callback | Validation error |
+| Both checks succeeded | Transfer the lock to `commit_or_rollback` | Commit result, including any failure |
+
+The abort callback attempts guarded cleanup and returns the original error even if
+cleanup fails. After handoff, `finish` must not try a second rollback. The Rust test
+records validation, abort, commit and release of a captured lock for all four paths.
+A transaction test replaces `tables.list.lock` after preparation and checks that the
+peer lock survives, the list is unchanged and no committed hook is reported.
+
+Verus checks the generic callback contract. The harness supplies arbitrary fixed
+outcomes and tags errors by phase, so the pre-commit and commit paths must remain
+distinct even for equal error values. Seven controls accept failed installs or
+validation, commit too early, bypass validation or commit, or discard a commit error.
+
+The proof starts with the installation result. It does not establish which links
+exist after a partial failure, whether the rollback inventory is complete, whether
+the caller still owns any path, or whether cleanup succeeds. Callback effects,
+lock lifetime, crash recovery and ordering across stacks are not verified. Linux
+confirmation is pending.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
