@@ -39,6 +39,22 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_as(ctx, args, &action(b"fetch", args))
+}
+
+pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
+    if let Some(action) = std::env::var_os("GIT_REFLOG_ACTION") {
+        return action.as_bytes().to_vec();
+    }
+    let mut action = command.to_vec();
+    for arg in args {
+        action.push(b' ');
+        action.extend_from_slice(arg.as_bytes());
+    }
+    action
+}
+
+pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut stdin = false;
     let mut positional = Vec::new();
@@ -188,7 +204,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let peer = transfer::open(config, &ctx.cwd, &remote.url)?;
-    let request = Request { args, opts, remote, specs, configured };
+    let request = Request { action, opts, remote, specs, configured };
     let mut output = Vec::new();
     let status = match layout.format {
         Format::Sha1 => fetch::<Sha1>(ctx, request, peer, &mut output),
@@ -215,7 +231,7 @@ fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
 }
 
 struct Request<'a> {
-    args: &'a [OsString],
+    action: &'a [u8],
     opts: Options,
     remote: Remote<'a>,
     specs: Vec<Spec<'a>>,
@@ -228,7 +244,7 @@ fn fetch<H: HashKind>(
     peer: fori_net::session::Negotiated,
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
-    let Request { args, opts, remote, specs, configured } = request;
+    let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
     let (list, session) = Listing::<H>::read(peer)?;
@@ -267,6 +283,9 @@ fn fetch<H: HashKind>(
     }
     let plan = Plan::select(&list, &remote, &specs, &configured, opts.tags)?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force)?;
+    // Git odb/source-inmemory.c: an empty tree is already available to
+    // FETCH_HEAD. Do not materialize it just because it was named by ID.
+    let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let stale = if opts.prune == Some(true) {
         list.stale(&*refs, if specs.is_empty() { &configured } else { &specs })?
     } else {
@@ -303,7 +322,8 @@ fn fetch<H: HashKind>(
         effects::refs::publish(ctx, &*refs, &deletions, false)?;
         deletions.clear();
     }
-    let installed = receive::fetch(&options, session, opts.depth, &*refs, &store, rows.iter().map(|row| row.new))?;
+    let wants = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new);
+    let installed = receive::fetch(&options, session, opts.depth, &*refs, &store, wants)?;
     let backfill;
     let mut tag_pack = None;
     if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
@@ -322,7 +342,7 @@ fn fetch<H: HashKind>(
             rows.extend(extra);
         }
     }
-    let mut rejected = updates::decide(ctx, &store, &mut rows)?;
+    let mut rejected = updates::decide(ctx, &store, &mut rows, empty_tree)?;
     // Git builtin/fetch.c:fetch_and_consume_refs unlocks its own packs
     // before commit_ref_transaction invokes the reference hooks.
     drop((installed, tag_pack));
@@ -330,33 +350,40 @@ fn fetch<H: HashKind>(
         fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url, opts.append)?;
     }
     if !(rejected && opts.atomic) {
-        // A loose reference lock is acquired during prepare, before any
-        // update can commit. Never replay a commit failure or a hook veto.
-        while let Err(error) = updates::publish(ctx, &*refs, args, &rows, &deletions, opts.dry_run) {
-            let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
-            if opts.atomic || opts.dry_run || ctx.repo.layout.ref_storage != fori_repo::RefStorage::Files {
-                return Err(error);
+        // The transaction owns all attempted edits, including failures,
+        // for all hook phases. Never replay a rejected or uncertain batch.
+        let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, opts.dry_run, opts.atomic) {
+            Ok(paths) => paths,
+            Err(error) if opts.atomic => {
+                let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
+                vec![path.clone()]
             }
-            let Some(name) = path
+            Err(error) => return Err(error),
+        };
+        for path in locked {
+            let name = path
                 .strip_prefix(&ctx.repo.layout.common_dir)
                 .ok()
                 .and_then(|p| p.as_os_str().as_bytes().strip_suffix(b".lock"))
-            else {
-                return Err(error);
-            };
-            let Some(row) = rows.iter_mut().find(|r| {
-                r.dest.is_some_and(|d| d.as_bytes() == name) && !matches!(r.action, Action::Same | Action::Reject)
-            }) else {
-                return Err(error);
-            };
-            row.action = Action::Reject;
-            rejected = true;
+                .ok_or_else(|| Error::invalid("unexpected rejected reference path"))?;
             // Git refs/files-backend.c: lock error, and lockfile.c: stale lock advice.
             eprintln!(
                 "error: cannot lock ref '{}': Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
                 String::from_utf8_lossy(name),
                 path.display()
             );
+            if opts.atomic {
+                // REF_TRANSACTION_ERROR_CREATE_EXISTS: report planned rows,
+                // even though FETCH_HEAD remains empty.
+                report(out, &opts, &rows, &remote.url);
+                return Ok(ExitStatus::Code(253));
+            }
+            let row = rows
+                .iter_mut()
+                .find(|r| r.dest.is_some_and(|d| d.as_bytes() == name))
+                .ok_or_else(|| Error::invalid("unexpected rejected reference"))?;
+            row.action = Action::Reject;
+            rejected = true;
         }
         if write_head && opts.atomic {
             fetch_head(ctx, &rows, &remote.url, opts.append)?;
@@ -410,7 +437,7 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
             } else if let Some(short) = row.source.strip_prefix(b"refs/tags/") {
                 ("tag", short)
             } else {
-                ("ref", row.source)
+                ("branch", row.source)
             };
             let summary = match row.action {
                 Action::New if row.dest.is_none() => kind,

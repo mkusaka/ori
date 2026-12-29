@@ -42,10 +42,28 @@ pub(super) fn compare<H: HashKind>(
     })?;
     let mut bytes = Vec::new();
     let mut conflict = Vec::new();
+    let mut combined = false;
+    let mut stages = base.index.cursor();
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+    let timestamp = base.timestamp();
     scan_pages(repo, &base.index, Selection::All(Untracked::No), |page| {
         for (slot, obs) in page.tracked() {
             let e = base.index.entry(slot)?;
+            // In the usual index/worktree comparison a clean slot cannot
+            // contribute a pair. Skip path matching and object-id copies.
+            let comparison = if let Observation::Present(f) = &obs {
+                let cmp = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false);
+                let clean = e.stage == 0
+                    && !e.flags.intent_to_add
+                    && cmp == Comparison::Clean
+                    && !e.stat.is_racy(e.mode, timestamp, policy.nanoseconds);
+                if tree.is_none() && clean {
+                    continue;
+                }
+                Some((cmp, clean))
+            } else {
+                None
+            };
             let path = e.path;
             let mut before = (!empty_tree && !e.flags.intent_to_add).then_some(Item { mode: e.mode, id: e.id });
             while let Some(p) = changes.peek() {
@@ -69,6 +87,40 @@ pub(super) fn compare<H: HashKind>(
                 if first {
                     conflict.clear();
                     conflict.extend_from_slice(path);
+                    combined = false;
+                }
+                if tree.is_none() && output.opts.patch {
+                    // Modify/delete conflicts have no second comparison. Git
+                    // emits U followed by an ordinary diff against stage 2.
+                    if first && let (Some(ours), Some(theirs)) = (stages.get(path, 2)?, stages.get(path, 3)?) {
+                        combined = true;
+                        let parents = [ours, theirs].map(|side| Item { mode: side.mode, id: side.id });
+                        bytes.clear();
+                        let mode = if let Observation::Present(f) = obs {
+                            cleaner.read(path, &f, &mut bytes)?;
+                            working::mode(&f, Some(e.mode), policy)?
+                        } else {
+                            0
+                        };
+                        output.flush()?;
+                        let result = Item { mode, id: Id::null() };
+                        let combined = super::combined::Combined { path, parents, result, work: Some(&bytes) };
+                        let batch = &output.batches;
+                        combined.render(
+                            output.store,
+                            output.opts,
+                            batch.high,
+                            batch.minimum,
+                            batch.full_raw,
+                            &mut output.render.patch,
+                        )?;
+                        output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
+                        output.render.patch.clear();
+                        output.changed = true;
+                    }
+                    if combined {
+                        continue;
+                    }
                 }
                 if tree.is_none() {
                     if first {
@@ -80,7 +132,7 @@ pub(super) fn compare<H: HashKind>(
                         };
                         output.push(Change { path, before: None, after, unmerged: true })?;
                     }
-                    if command == Command::Diff || e.stage != 2 {
+                    if (command == Command::Diff && !output.opts.summary() && !output.opts.patch) || e.stage != 2 {
                         continue;
                     }
                 } else if !first {
@@ -90,12 +142,7 @@ pub(super) fn compare<H: HashKind>(
             let mut unknown = false;
             let after = if e.flags.skip_worktree || e.flags.assume_valid {
                 Some(Item { mode: e.mode, id: e.id })
-            } else if let Observation::Present(f) = obs {
-                let cmp = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false);
-                let clean = e.stage == 0
-                    && !e.flags.intent_to_add
-                    && cmp == Comparison::Clean
-                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds);
+            } else if let (Observation::Present(f), Some((cmp, clean))) = (obs, comparison) {
                 if clean {
                     Some(Item { mode: e.mode, id: e.id })
                 } else if f.mode & 0o170000 == 0o040000 {

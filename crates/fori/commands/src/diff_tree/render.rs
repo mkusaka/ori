@@ -95,10 +95,15 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], name: &[u8], h
 impl Render {
     pub(super) fn file<H: HashKind>(&mut self, opts: &Options, file: File<'_, H>, full_raw: bool) -> Result<bool> {
         let p = file.pair;
-        if p.status == b'U' && opts.cached && opts.patch && !opts.quiet {
-            self.patch.extend_from_slice(b"* Unmerged path ");
-            self.patch.extend_from_slice(file.path);
-            self.patch.push(b'\n');
+        if p.status == b'U' && !opts.quiet {
+            if opts.summary() {
+                self.stats.record(opts, None, None, file.path, file.high)?;
+            }
+            if opts.patch {
+                self.patch.extend_from_slice(b"* Unmerged path ");
+                self.patch.extend_from_slice(file.path);
+                self.patch.push(b'\n');
+            }
             if opts.names != Names::None {
                 file.names(opts, &mut self.raw, full_raw)?;
             }
@@ -121,7 +126,7 @@ impl Render {
         }
         if !opts.quiet {
             if opts.summary() {
-                self.stats.record(opts, stat, file.from, file.path, file.high)?;
+                self.stats.record(opts, Some(stat), file.from, file.path, file.high)?;
             }
             if opts.patch {
                 let start = self.patch.len();

@@ -31,6 +31,14 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_clone_sources(self):
+        rows = shards.plan("bench", "clone-local clone-ssh")
+        self.assertEqual([r["size"] for r in rows], ["small", "go", "go-200"])
+        self.assertTrue(all(r["ops"] == "clone-local clone-ssh" for r in rows))
+        self.assertNotIn(
+            "go-200", [r["size"] for r in shards.plan("bench", "fetch-ssh-much")]
+        )
+
     def test_peak(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = bench.launcher(Path(tmp))

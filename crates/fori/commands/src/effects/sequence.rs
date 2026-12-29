@@ -24,8 +24,19 @@ pub(crate) fn prepare_strategy<H: HashKind>(ctx: &Context<'_>, objects: &fori_od
 
 /// The sequencer refreshes once before starting the list. Unlike the
 /// merge strategy's stash child this must not publish an unchanged index.
-pub(crate) fn refresh_replay<H: HashKind>(ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
+pub(crate) fn refresh_replay<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+) -> Result<Option<std::path::PathBuf>> {
     let base = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    refresh_snapshot(ctx, objects, base)
+}
+pub(crate) fn refresh_snapshot<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    base: crate::stage::Snapshot<H>,
+) -> Result<Option<std::path::PathBuf>> {
+    let mut blocked = None;
     let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
     let (held, mut updates) = crate::status::refresh_after(
         ctx,
@@ -36,8 +47,13 @@ pub(crate) fn refresh_replay<H: HashKind>(ctx: &Context<'_>, objects: &fori_odb:
         |_, _, _, _| {},
         || match super::index::LockedIndex::reserve(ctx, &base) {
             Ok(reservation) => Ok(Some(reservation)),
-            Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => match e.reason() {
+                fori_core::Reason::Locked(path) => {
+                    blocked = Some(path.clone());
+                    Ok(None)
+                }
+                _ => Err(e),
+            },
         },
     )?;
     // SKIP_IF_UNCHANGED tests cache_changed, not has_racy_timestamp.
@@ -48,7 +64,7 @@ pub(crate) fn refresh_replay<H: HashKind>(ctx: &Context<'_>, objects: &fori_odb:
     {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
-    Ok(())
+    Ok(blocked)
 }
 
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {

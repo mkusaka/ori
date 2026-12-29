@@ -65,7 +65,7 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
         overrides.read_shallow(&shallow)?;
     }
     let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
-        Graph::open(&layout.objects_dir)
+        Graph::open_for_walk(&layout.objects_dir)
     } else {
         None
     };
@@ -141,6 +141,33 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
     peel(store, rev.id, &mut buf)?.ok_or_else(|| Error::invalid("expected commit"))
 }
 
+/// Reuse the walk's pinned reader and interned parents for first-parent
+/// offsets. Resolving the suffix in a separate session would read the
+/// pack indexes twice, then expand the same commits again in merge-base.
+pub(crate) fn walk_tip<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    arg: &[u8],
+) -> Result<Id<H>> {
+    if let Some(at) = arg.iter().position(|&c| c == b'~') {
+        let (base, rest) = arg.split_at(at);
+        if !base.contains(&b':')
+            && let Some(digits) = rest.strip_prefix(b"~")
+            && digits.iter().all(u8::is_ascii_digit)
+        {
+            let n = if digits.is_empty() { 1 } else { revision::number(digits)? };
+            let id = commit(ctx, store, base)?;
+            let mut pos = history.position(id)?;
+            for _ in 0..n {
+                pos = *history.get(pos)?.parents.first().ok_or_else(|| Error::invalid("missing revision parent"))?;
+            }
+            return history.id(pos);
+        }
+    }
+    commit(ctx, store, arg)
+}
+
 #[derive(Default)]
 pub(crate) struct Range<H: HashKind> {
     pub tips: Vec<Id<H>>,
@@ -180,9 +207,9 @@ impl<H: HashKind> Range<H> {
             self.side(false).extend(refs(ctx, store, prefix, glob)?);
         } else if let Some(i) = arg.windows(2).position(|w| w == b"..") {
             let (first, rest) = arg.split_at(i);
-            let left = commit(ctx, store, first)?;
+            let left = walk_tip(ctx, store, history, first)?;
             if let Some(last) = rest.strip_prefix(b"...") {
-                let right = commit(ctx, store, last)?;
+                let right = walk_tip(ctx, store, history, last)?;
                 self.side(true).extend(history.merge_bases(left, &[right])?);
                 self.side(false).extend([left, right]);
                 self.left.push(left);
@@ -209,7 +236,7 @@ impl<H: HashKind> Range<H> {
                 }
             }
         } else {
-            self.side(false).push(commit(ctx, store, arg)?);
+            self.side(false).push(walk_tip(ctx, store, history, arg)?);
         }
         Ok(())
     }

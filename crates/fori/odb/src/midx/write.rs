@@ -36,7 +36,7 @@ impl<H: HashKind> ObjectStore<H> {
         let indexes = catalog.iter().as_slice();
         let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
-        let (body, checksum) = midx.data.split_at(end);
+        let (body, checksum) = midx.data.all()?.split_at(end);
         let mut digest = H::File::default();
         digest.update(body);
         let sum = digest.finish();
@@ -257,16 +257,17 @@ impl<H: HashKind> PackIndex<H> {
 impl MultiIndex {
     fn fanout(&self) -> Result<&[u8]> {
         let mut fan = None;
-        let count = usize::from(*self.data.get(6).ok_or_else(invalid)?);
+        let data = self.data.all()?;
+        let count = usize::from(*data.get(6).ok_or_else(invalid)?);
         for i in 0..count {
             let at = 12 + 12 * i;
-            if bytes::<4>(&self.data, at)? == *b"OIDF" {
-                let start = usize::try_from(wide(&self.data, at + 4)?).map_err(|_| invalid())?;
-                let end = usize::try_from(wide(&self.data, at + 16)?).map_err(|_| invalid())?;
+            if bytes::<4>(data, at)? == *b"OIDF" {
+                let start = usize::try_from(wide(data, at + 4)?).map_err(|_| invalid())?;
+                let end = usize::try_from(wide(data, at + 16)?).map_err(|_| invalid())?;
                 if end.checked_sub(start) != Some(1024) || fan.is_some() {
                     return Err(invalid());
                 }
-                fan = self.data.get(start..end);
+                fan = data.get(start..end);
             }
         }
         fan.ok_or_else(invalid)

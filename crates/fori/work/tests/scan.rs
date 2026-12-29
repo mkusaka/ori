@@ -64,6 +64,7 @@ fn porcelain() {
             .env("FORI_GIT", git)
             .env("FORI_SCAN_CHILD", "1")
             .args(["--exact", "porcelain"])
+            .args(env::args().filter(|arg| arg == "--nocapture"))
             .status()
             .unwrap();
         fs::remove_dir_all(tmp).unwrap();
@@ -113,14 +114,26 @@ fn porcelain() {
         );
     }
     let repo = Repository::discover(Path::new("."), &[]).unwrap();
+    assert_eq!(fori_core::file_threads(index.len()), 1);
+    let mut folders = std::collections::BTreeSet::new();
     let mut seed = 9382u32;
     for i in 0..75 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let dir = if i % 3 == 0 { "tracked" } else { "new" };
-        let folder = format!("{dir}/d{}/s{}", seed % 5, (seed >> 8) % 3);
+        let mut folder = format!("{dir}/d{}/s{}", seed % 5, (seed >> 8) % 3);
+        for depth in 0..((seed >> 16) % 4) {
+            folder.push_str(&format!("/leaf{}", (seed >> (depth * 3)) % 5));
+        }
+        folders.insert(folder.clone());
         fs::create_dir_all(&folder).unwrap();
         fs::write(format!("{folder}/f{i}.{}", if seed.is_multiple_of(3) { "bin" } else { "txt" }), []).unwrap()
     }
+    eprintln!(
+        "random tree seed 9382: 75 files in {} directories, {} tracked slots, {} worker",
+        folders.len(),
+        index.len(),
+        fori_core::file_threads(index.len())
+    );
     use fori_work::{Literal, literal};
     let probe = |p: &[u8]| literal(&repo, &index, p, Untracked::All).unwrap();
     assert!(matches!(probe(b"tracked/a"), Literal::Tracked { stat: Some(_), .. }));
@@ -134,6 +147,14 @@ fn porcelain() {
     assert!(fori_work::ignored_directory(&repo, b"dummy").unwrap());
     assert!(!fori_work::ignored_directory(&repo, b"dummy/file").unwrap());
     assert!(!fori_work::ignored_directory(&repo, b"moved/sub").unwrap());
+    for (mode, flag) in [(Untracked::All, "-uall"), (Untracked::Normal, "-unormal")] {
+        let out = scan(&repo, &index, mode).unwrap();
+        let nested = out.untracked.iter().filter(|p| p.starts_with(b"nested/")).collect::<Vec<_>>();
+        assert_eq!(nested, [b"nested/".as_slice()]);
+        let porcelain = run(&["status", "--porcelain=v2", "-z", flag]);
+        assert!(porcelain.split(|b| *b == 0).any(|r| r == b"? nested/"));
+        eprintln!("{flag}: nested repository matched Git as nested/ without nested/child");
+    }
     random_ignores(&repo, &index, run, seed);
     // The same repository first appeared as an untracked directory. Once
     // represented by a gitlink its untracked child belongs to the submodule.
@@ -160,6 +181,8 @@ fn porcelain() {
         let porcelain = run(&["status", "--porcelain=v2", "-z", flag]);
         let expected = porcelain.split(|b| *b == 0).filter_map(|r| r.strip_prefix(b"? ")).collect::<Vec<_>>();
         assert_eq!(out.untracked.iter().collect::<Vec<_>>(), expected);
+        assert!(!expected.iter().any(|p| p.starts_with(b"nested/")));
+        eprintln!("{flag}: tracked mode 160000 gitlink matched Git; no nested untracked entries");
         let mut cleaner = fori_work::Cleaner::new(&repo, &index).unwrap();
         let mut bytes = Vec::new();
         let mut cursor = index.cursor();

@@ -43,7 +43,9 @@ def plan(mode, text):
             sizes = ["small", "go", "linux"]
             if group == "parallel" or name == "add-thousand-new":
                 sizes = ["small"]
-            elif group in ("linked", "clone", "fetch"):
+            elif group == "clone":
+                sizes = ["small", "go", "go-200"]
+            elif group in ("linked", "fetch"):
                 sizes = ["small", "go"]
             elif name == "pack":
                 sizes = ["go", "linux"]

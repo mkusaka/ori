@@ -107,6 +107,10 @@ pub(super) fn run<H: HashKind>(
         if base == commit.tree {
             // merge_ort_nonrecursive short-circuits before AUTO_MERGE when
             // the stashed tree is the base (typically an untracked-only stash).
+            let updates = Updates::for_image(&local);
+            let mut checked = LockedIndex::after_preflight(ctx, local)?.check(ctx, updates)?;
+            checked.tree(ctx, &objects)?;
+            checked.publish(ctx)?;
             ctx.line(b"Already up to date.")?;
         } else {
             let (result, _) =
@@ -154,7 +158,7 @@ pub(super) fn run<H: HashKind>(
 
 // Keep newly added files staged; restore old index entries (including
 // deleted paths) with invalidated stat information for changed contents.
-pub(super) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
+pub(crate) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
     let saved = Leaves::read(store, Some(tree))?;
     let lock = LockedIndex::<H>::take(ctx)?;
     let base = lock.base();

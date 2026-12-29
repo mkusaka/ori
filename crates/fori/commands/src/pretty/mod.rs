@@ -1,3 +1,4 @@
+mod layout;
 mod mailmap;
 use crate::{for_each_ref::object::date_value, revision};
 use fori_core::{Error, HashKind, Id, Result};
@@ -7,6 +8,7 @@ use fori_odb::ObjectStore;
 #[derive(Default)]
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
+    pub(crate) source: Vec<u8>,
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
@@ -190,6 +192,8 @@ impl<H: HashKind> Entry<'_, H> {
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = fmt.custom() {
             let mut auto = false;
+            let mut padding = None;
+            let mut wrap: Option<layout::Wrap> = None;
             while let Some(i) = pattern.iter().position(|&b| b == b'%') {
                 let (literal, rest) = pattern.split_at(i);
                 out.extend_from_slice(literal);
@@ -208,6 +212,26 @@ impl<H: HashKind> Entry<'_, H> {
                 };
                 pattern = tail;
                 match c {
+                    b'<' | b'>' => {
+                        let (pad, rest) = layout::Padding::parse(c, tail, out)?;
+                        padding = Some(pad);
+                        pattern = rest;
+                        continue;
+                    }
+                    b'w' if tail.starts_with(b"(") => {
+                        if let Some(previous) = wrap.take() {
+                            previous.finish(out);
+                        }
+                        let (spec, next) = layout::arguments(tail)?;
+                        wrap = Some(layout::Wrap::parse(out.len(), spec)?);
+                        pattern = next;
+                        continue;
+                    }
+                    b'g' if matches!(tail.first(), Some(b'D' | b'd' | b's' | b'n' | b'N' | b'e' | b'E')) => {
+                        // These carry data only during a reflog walk.
+                        pattern = tail.get(1..).unwrap_or_default();
+                    }
+                    b'S' => out.extend_from_slice(&fmt.source),
                     b'%' => out.push(b'%'),
                     b'n' => out.push(b'\n'),
                     b'H' | b'h' => {
@@ -221,8 +245,8 @@ impl<H: HashKind> Entry<'_, H> {
                     }
                     b'T' | b't' => self.oid(self.commit.tree, c == b't', out)?,
                     b'P' | b'p' => self.parents(c == b'p', out)?,
-                    b'a' | b'c' => {
-                        let (&code, next) = tail.split_first().ok_or_else(|| Error::unsupported("pretty field"))?;
+                    b'a' | b'c' if tail.first().is_some_and(|v| b"nNeElLtrdDiIs".contains(v)) => {
+                        let (&code, next) = tail.split_first().ok_or_else(|| Error::invalid("pretty field"))?;
                         pattern = next;
                         let person = if c == b'a' { author } else { committer };
                         let person = if matches!(code, b'N' | b'E' | b'L') { fmt.map.apply(person) } else { person };
@@ -230,6 +254,12 @@ impl<H: HashKind> Entry<'_, H> {
                     }
                     b'm' => out.push(b'>'),
                     b'f' => filename(title, out),
+                    b'(' if tail.starts_with(b"trailers") => {
+                        let (spec, next) = layout::arguments(rest)?;
+                        let args = spec.strip_prefix(b"trailers:").unwrap_or_default();
+                        layout::trailers(msg, args, out)?;
+                        pattern = next;
+                    }
                     b'(' if tail.starts_with(b"decorate)") => {
                         self.decorate(auto.then_some(&fmt.colour), out);
                         pattern = tail.strip_prefix(b"decorate)").unwrap_or_default();
@@ -280,7 +310,7 @@ impl<H: HashKind> Entry<'_, H> {
                     b'B' => out.extend_from_slice(msg),
                     b'e' => out.extend_from_slice(self.encoding.unwrap_or_default()),
                     b'N' => out.extend_from_slice(self.notes),
-                    b'x' => {
+                    b'x' if tail.get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) => {
                         let (hex, next) = tail.split_at_checked(2).ok_or_else(|| Error::invalid("hex escape"))?;
                         out.push(
                             std::str::from_utf8(hex)
@@ -290,7 +320,11 @@ impl<H: HashKind> Entry<'_, H> {
                         );
                         pattern = next;
                     }
-                    _ => return Err(Error::unsupported("pretty placeholder")),
+                    b'G' | b'(' => return Err(Error::unsupported("pretty placeholder")),
+                    _ => out.extend_from_slice(&[b'%', c]),
+                }
+                if let Some(pad) = padding.take() {
+                    pad.apply(start, out);
                 }
                 match modifier {
                     b'+' | b' ' if out.len() != start => out.insert(start, if modifier == b'+' { b'\n' } else { b' ' }),
@@ -303,6 +337,9 @@ impl<H: HashKind> Entry<'_, H> {
                 }
             }
             out.extend_from_slice(pattern);
+            if let Some(wrap) = wrap {
+                wrap.finish(out);
+            }
             return Ok(());
         }
         let (author, committer) =
@@ -319,7 +356,7 @@ impl<H: HashKind> Entry<'_, H> {
             out.push(b')');
             return Ok(());
         }
-        if style == b"email" {
+        if matches!(style, b"email" | b"mboxrd") {
             out.extend_from_slice(b"From ");
             self.oid(self.id, false, out)?;
             out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
@@ -329,7 +366,20 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(b"\nSubject: [PATCH] ");
             subject(title, out);
             out.extend_from_slice(b"\n\n");
-            out.extend_from_slice(body);
+            if style == b"mboxrd" {
+                for line in body.split_inclusive(|&b| b == b'\n') {
+                    let mut start = line;
+                    while let Some(tail) = start.strip_prefix(b">") {
+                        start = tail;
+                    }
+                    if start.starts_with(b"From ") {
+                        out.push(b'>');
+                    }
+                    out.extend_from_slice(line);
+                }
+            } else {
+                out.extend_from_slice(body);
+            }
             return Ok(());
         }
         out.extend_from_slice(commit_colour);

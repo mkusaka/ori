@@ -30,7 +30,7 @@ impl<H: HashKind> Paths<H> {
         history: &mut History<'_, H>,
     ) -> Result<Self> {
         let mut paths = Self::default();
-        if !options.paths.is_empty() {
+        if history.tree_filter.is_some() || !options.paths.is_empty() {
             paths.trie = trie::Trie::compile(&options.paths)?;
             paths.irrelevant.clone_from(excluded);
             // Range endpoints still matter when choosing which parent to simplify to.
@@ -54,6 +54,9 @@ impl<H: HashKind> Paths<H> {
         let old = parent.map(|p| history.get(p).map(|r| r.tree)).transpose()?;
         if old == Some(tree) {
             return Ok(true);
+        }
+        if let Some(changed) = &mut history.tree_filter {
+            return changed(old, tree).map(|yes| !yes);
         }
         for (i, path) in paths.iter().enumerate() {
             if path.is_empty() {
@@ -81,7 +84,7 @@ impl<H: HashKind> Paths<H> {
         let n = history.get(pos)?.parents.len();
         let count = if options.first_parent { n.min(1) } else { n };
         let mut choice = Choice { follow: 0..count, show: true };
-        if options.paths.is_empty() {
+        if options.paths.is_empty() && history.tree_filter.is_none() {
             return Ok(choice);
         }
         if n == 0 {

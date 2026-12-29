@@ -6,13 +6,12 @@ use crate::{
         index::{self, Action, LockedIndex, Updates},
         refs,
     },
-    restore::Leaves,
     revision,
     stage::{Snapshot, Store},
     switch,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
-use fori_index::StatData;
+use fori_index::{Comparison, StatData};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use fori_repo::Pathspec;
@@ -96,7 +95,11 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    checked::<H>(ctx, args, None)
+    checked::<H>(ctx, args, None, None)
+}
+
+pub(super) fn after_stash<H: HashKind>(ctx: &mut Context<'_>, scanned: switch::Scanned<H>) -> Result<ExitStatus> {
+    checked(ctx, &["--hard".into(), "-q".into()], None, Some(scanned))
 }
 
 pub(crate) fn replay<H: HashKind>(
@@ -105,13 +108,14 @@ pub(crate) fn replay<H: HashKind>(
     target: Id<H>,
     operation: Option<&[u8]>,
 ) -> Result<ExitStatus> {
-    checked(ctx, &["--merge".into(), target.to_string().into()], Some((expected, operation)))
+    checked(ctx, &["--merge".into(), target.to_string().into()], Some((expected, operation)), None)
 }
 
 fn checked<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     replay: Option<(Id<H>, Option<&[u8]>)>,
+    scanned: Option<switch::Scanned<H>>,
 ) -> Result<ExitStatus> {
     let opts = parse::<H>(ctx, args)?;
     let git = &ctx.repo.layout.git_dir;
@@ -166,7 +170,11 @@ fn checked<H: HashKind>(
                 Kind::Merge => switch::Operation::Merge,
                 _ => switch::Operation::Discard,
             };
-            if !switch::transition(ctx, &objects, from, tree, op, true)? {
+            let applied = match scanned {
+                Some(scanned) => switch::discard_scanned(ctx, &objects, tree, scanned)?,
+                None => switch::transition(ctx, &objects, from, tree, op, true)?,
+            };
+            if !applied {
                 return Err(Error::invalid(format!(
                     "Could not reset index file to revision '{}'.",
                     String::from_utf8_lossy(opts.rev)
@@ -236,12 +244,26 @@ fn mixed<H: HashKind>(
     tree: Option<Id<H>>,
     opts: &Options<'_>,
 ) -> Result<()> {
-    let source = Leaves::read(&Store(objects), tree)?;
     let spec = Pathspec::parse(&ctx.repo.layout.prefix, opts.paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // The cache-tree proves entire unchanged subtrees. Keep only the
+    // target side of differences, including explicit absent entries.
+    let mut names = Vec::new();
+    let mut changes = Vec::new();
+    fori_diff::staged(&Store(objects), tree, &base.index, fori_diff::Intent::Show, |change| {
+        let start = names.len();
+        names.extend_from_slice(change.path);
+        changes.push((start..names.len(), change.before));
+        Ok(())
+    })?;
+    let mut changes = changes.into_iter().map(|(range, target)| {
+        names.get(range).map(|path| (path, target)).ok_or_else(|| Error::corrupt("reset path offset"))
+    });
+    let scan = opts.refresh.then(|| fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)).transpose()?;
+    let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut updates = Updates::for_image(&base);
     updates.force_write = true;
     updates.updated_skipworktree = true;
@@ -254,23 +276,26 @@ fn mixed<H: HashKind>(
     })?;
     let mut data = Vec::new();
     let mut report = Vec::new();
-    let mut cursor = base.index.cursor();
-    let mut entry = cursor.advance()?;
-    let mut pos = 0;
-    let mut leaf = source.get(pos)?;
+    let mut slots = base.index.slots();
+    let mut current = slots.next();
+    let mut entry = current.map(|slot| base.index.entry(slot)).transpose()?;
+    let mut leaf = changes.next().transpose()?;
     while let Some(path) = entry.map(|e| e.path).into_iter().chain(leaf.map(|e| e.0)).min() {
         let cached = entry.filter(|e| e.path == path);
+        let position = current.filter(|_| cached.is_some());
         while entry.is_some_and(|e| e.path == path) {
-            entry = cursor.advance()?;
+            current = slots.next();
+            entry = current.map(|slot| base.index.entry(slot)).transpose()?;
         }
         if cached.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid) {
             return Err(Error::unsupported("reset special index flags"));
         }
-        let target = leaf.filter(|e| e.0 == path).map(|e| e.1);
-        if target.is_some() {
-            pos = pos.saturating_add(1);
-            leaf = source.get(pos)?;
-        }
+        let target = if let Some((_, item)) = leaf.filter(|e| e.0 == path) {
+            leaf = changes.next().transpose()?;
+            item
+        } else {
+            cached.map(|e| fori_diff::Item { id: e.id, mode: e.mode })
+        };
         let selected = opts.paths.is_empty() || spec.matches(path, None)?;
         if !selected && cached.is_some_and(|e| e.stage != 0) {
             continue;
@@ -285,8 +310,19 @@ fn mixed<H: HashKind>(
         let same =
             cached.is_some_and(|e| e.stage == 0 && e.id == item.id && e.mode == item.mode && !e.flags.intent_to_add);
         let mut stat = StatData::default();
-        if opts.refresh {
-            let change = if let Some(file) = cleaner.stat(path)? {
+        if let Some(scan) = &scan {
+            let actual = match position {
+                Some(slot) => *scan.tracked.get(slot.index()).ok_or_else(|| Error::invalid("missing reset stat"))?,
+                None => cleaner.stat(path)?,
+            };
+            let change = if let Some(file) = actual {
+                if same
+                    && let Some(e) = cached
+                    && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
+                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+                {
+                    continue;
+                }
                 if file.mode & 0o170000 == 0o040000 {
                     Some(b'D')
                 } else if index::mode(&file, Some(item.mode), policy)? != item.mode {
@@ -294,10 +330,21 @@ fn mixed<H: HashKind>(
                 } else {
                     data.clear();
                     let cleaned = cleaner.read(path, &file, &mut data)?;
+                    if let Some(slot) = position {
+                        // A replacement already has a fresh stat or an empty
+                        // one. Never re-run its clean filter on the old row.
+                        updates.compared(slot);
+                    }
                     if hash_object::<H>(ObjectKind::Blob, &data)? == item.id {
                         stat = cleaned.stat.stat;
                         None
                     } else {
+                        if same
+                            && let Some(e) = cached
+                            && e.stat.compare(e.mode, &file.stat, file.mode, policy, true, false) == Comparison::Clean
+                        {
+                            updates.push(path, Action::Racy);
+                        }
                         Some(b'M')
                     }
                 }
@@ -312,7 +359,7 @@ fn mixed<H: HashKind>(
         }
         if !same {
             updates.push(path, Action::Stage(0, item.id, item.mode, stat, Default::default()));
-        } else if stat != StatData::default() {
+        } else if stat != StatData::default() && cached.is_some_and(|e| e.stat != stat) {
             updates.push(path, Action::Refresh(stat));
         }
     }

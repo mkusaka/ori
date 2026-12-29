@@ -33,6 +33,7 @@ struct Options {
     bitmap: bool,
     pack: PackOptions,
     expiry: u64,
+    expire_logs: bool,
 }
 
 impl Options {
@@ -41,6 +42,7 @@ impl Options {
         let storage = ctx.storage()?;
         Ok(Options {
             expiry: 0,
+            expire_logs: false,
             selection: Selection::Incremental,
             delete: false,
             quiet: false,
@@ -127,8 +129,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     opts.bitmap = bitmap;
     match ctx.repo.layout.format {
-        Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx),
-        Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx),
+        Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx, None),
+        Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx, None),
     }
 }
 
@@ -138,8 +140,8 @@ pub(super) struct Prepared<H: HashKind> {
     plan: Plan<H>,
 }
 impl<H: HashKind> Prepared<H> {
-    pub(super) fn run(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
-        apply(ctx, &self.store, self.options, self.plan)
+    pub(super) fn run(self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+        apply(ctx, &self.store, self.options, self.plan, horizon)
     }
 }
 
@@ -149,6 +151,7 @@ pub(super) fn gc<H: HashKind>(
     cruft: bool,
     aggressive: bool,
     expiry: u64,
+    expire_logs: bool,
 ) -> Result<Prepared<H>> {
     let mut opts = Options::defaults(ctx)?;
     let cfg = &ctx.repo.config;
@@ -156,6 +159,7 @@ pub(super) fn gc<H: HashKind>(
     opts.delete = true;
     opts.local = true;
     opts.expiry = expiry;
+    opts.expire_logs = expire_logs;
     if full {
         opts.selection = if cruft && expiry != u64::MAX { Selection::Cruft } else { Selection::Loosen };
         opts.bitmap =
@@ -250,7 +254,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut ages = cruft::Ages::<H>::default();
     for mut pack in catalogs::<H>(&dir)? {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
-        if (times.is_some() && opts.selection != Selection::Cruft)
+        if (times.is_some() && !matches!(opts.selection, Selection::Cruft | Selection::Loosen))
             || ["promisor", "bitmap"]
                 .iter()
                 .any(|ext| !Stamp::get(&pack.path.with_extension(ext)).is_ok_and(|s| s.is_none()))
@@ -262,7 +266,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
                 skip.insert(pack.catalog.id(i)?);
             }
         } else {
-            if opts.selection == Selection::Cruft {
+            if opts.selection == Selection::Cruft || times.is_some() {
+                // Loosening an old cruft pack also retires its age sidecar;
+                // do not retire either file if its provenance is in doubt.
                 ages.packed(&pack, times)?;
             }
             if retire {
@@ -273,7 +279,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         }
     }
     let mut seen = HashSet::new();
-    let mut ids = prune::mark(store, prune::roots(ctx)?, &mut seen)?;
+    let mut ids = prune::mark(store, prune::plan_roots(ctx, opts.expire_logs)?, &mut seen)?;
     // Traversal must continue through borrowed commits even for --local:
     // some of their dependencies may only exist here.
     for alternate in store.dirs().skip(1) {
@@ -431,6 +437,7 @@ fn apply<H: HashKind>(
     store: &ObjectStore<H>,
     opts: Options,
     mut plan: Plan<H>,
+    mut horizon: Option<&mut prune::Horizon<H>>,
 ) -> Result<ExitStatus> {
     let dir = ctx.repo.layout.objects_dir.join("pack");
     let installed = if plan.ids.is_empty() {
@@ -467,11 +474,14 @@ fn apply<H: HashKind>(
     #[allow(clippy::iter_over_hash_type)] // Independent loose copies; no output order.
     for id in plan.loose {
         let kind = reader.read(&id, &mut data)?;
+        let mut path = PathBuf::new();
+        prune::loose_path(&ctx.repo.layout.objects_dir, id, &mut path)?;
+        let missing = Stamp::get(&path)?.is_none();
         store.write_loose_copy(id, kind, &data)?;
-        let hex = id.hex();
-        let (first, tail) = hex.as_str().split_at_checked(2).ok_or_else(|| Error::invalid("object name"))?;
-        let path = ctx.repo.layout.objects_dir.join(first).join(tail);
         let stamp = Stamp::get(&path)?.ok_or_else(|| Error::invalid("loose copy vanished"))?;
+        if missing && let Some(limit) = &mut horizon {
+            limit.created(id, stamp);
+        }
         copies.push((path, stamp));
     }
     drop(reader);

@@ -450,6 +450,9 @@ def stash_staged(r):
 
 def stash_extra_paths(r):
     seed(r)
+    # Avoid crossing Git's one-second racy-index boundary on just one side.
+    os.utime(r.root / 'a', (1577880000, 1577880000))
+    r.setup('update-index', '--refresh')
     r.write('a', b'local\n')
     r.write('dir/one', b'one')
     r.write('dir/two', b'two')
@@ -622,6 +625,21 @@ def checkout_paths(r):
     yield step('checkout', 'topic', '--', 'a')
     yield step('checkout', '--no-overlay', 'topic', '--', 'nested')
     yield step('checkout', 'HEAD', '--', 'nested')
+
+
+def reset_filter(r):
+    r.write('.gitattributes', b'*.txt filter=count\n')
+    r.setup('config', 'filter.count.clean', 'echo %f >> seen; cat')
+    r.setup('config', 'filter.count.smudge', 'cat')
+    r.setup('config', 'filter.count.required', 'true')
+    for n in range(8):
+        os.utime(r.write(f'dir/{n}.txt', b'old\n'), (1577880000, 1577880000))
+    r.setup('add', 'dir', '.gitattributes')
+    r.setup('commit', '-qm', 'first')
+    r.write('dir/1.txt', b'changed\n')
+    r.setup('add', 'dir/1.txt')
+    (r.root / 'seen').unlink()
+    yield step('reset')
 
 
 def stale_stat(r):
@@ -993,7 +1011,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
-         'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.mixed': mixed,
+         'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.filter': reset_filter, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,
          'update-ref.batch': ref_batch, 'update-ref.nul': ref_nul, 'update-ref.empty': empty_transaction, 'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

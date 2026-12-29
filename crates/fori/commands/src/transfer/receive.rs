@@ -14,6 +14,14 @@ pub(crate) struct Options<'a> {
     receive: ReceiveOptions,
     algorithm: Algorithm,
     keep: Keep,
+    source: Source,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Fetch,
+    Clone,
+    RejectShallow,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +42,10 @@ impl Keep {
 }
 
 impl Options<'_> {
+    pub(crate) fn clone_source(&mut self, reject_shallow: bool) {
+        self.source = if reject_shallow { Source::RejectShallow } else { Source::Clone };
+    }
+
     pub(crate) fn promisor(&mut self, marker: Vec<u8>) {
         self.receive.promisor = Some(marker);
     }
@@ -74,12 +86,18 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     let limit = config.integer("fetch.unpacklimit", -1)?;
     let limit = if limit < 0 { config.integer("transfer.unpacklimit", 100)? } else { limit };
     let keep = if keep { Keep::Always } else { Keep::Threshold(u32::try_from(limit).unwrap_or(100)) };
-    Ok(Options { dir: &ctx.repo.layout.common_dir, receive: options, algorithm: Algorithm::parse(config)?, keep })
+    Ok(Options {
+        dir: &ctx.repo.layout.common_dir,
+        receive: options,
+        algorithm: Algorithm::parse(config)?,
+        keep,
+        source: Source::Fetch,
+    })
 }
 
 pub(crate) fn fetch<H: HashKind>(
     options: &Options<'_>,
-    session: Session<H>,
+    mut session: Session<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
@@ -113,10 +131,24 @@ pub(crate) fn fetch<H: HashKind>(
         haves.dedup();
     }
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
-    let mut stream = if filtered || depth.is_some() || !boundary.original.is_empty() {
+    let cloning = options.source != Source::Fetch;
+    let mut stream = if cloning && !session.shallow.is_empty() {
+        if options.source == Source::RejectShallow {
+            return Err(Error::invalid("source repository is shallow, reject to clone."));
+        }
+        for id in std::mem::take(&mut session.shallow) {
+            boundary.change(id, true).map_err(transport_error)?;
+        }
+        session.fetch(&wants, &haves).map_err(transport_error)?
+    } else if filtered || depth.is_some() || !boundary.original.is_empty() || cloning && session.supports_depth() {
         let original = std::mem::take(&mut boundary.original);
         let stream = session
-            .fetch_with(&wants, &haves, &original, depth, filtered, |id, add| boundary.change(id, add))
+            .fetch_with(&wants, &haves, &original, depth, filtered, |id, add| {
+                if depth.is_none() && original.is_empty() && options.source != Source::Clone {
+                    return Err(std::io::Error::other("source repository is shallow, reject to clone."));
+                }
+                boundary.change(id, add)
+            })
             .map_err(transport_error)?;
         boundary.original = original;
         if depth.is_some() || !boundary.original.is_empty() {
@@ -151,6 +183,9 @@ pub(crate) fn fetch<H: HashKind>(
     } else {
         Some(verified.install()?)
     };
+    if cloning && depth.is_none() && boundary.original.is_empty() {
+        boundary.prepare_clone(store)?;
+    }
     boundary.commit(store)?;
     Ok(installed)
 }

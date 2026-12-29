@@ -40,13 +40,20 @@ struct Options {
     revision: Option<Vec<u8>>,
     contents: Option<OsString>,
     since: Option<u64>,
+    show_root: bool,
+    blank_boundary: bool,
     path: Vec<u8>,
     ranges: Vec<Vec<u8>>,
 }
 
 impl Options {
     fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
-        let mut opts = Self { email: ctx.repo.config.boolean("blame.showemail", false)?, ..Default::default() };
+        let mut opts = Self {
+            email: ctx.repo.config.boolean("blame.showemail", false)?,
+            show_root: ctx.repo.config.boolean("blame.showroot", false)?,
+            blank_boundary: ctx.repo.config.boolean("blame.blankboundary", false)?,
+            ..Default::default()
+        };
         let mut args = args.iter();
         let mut words = Vec::new();
         while let Some(arg) = args.next() {
@@ -57,6 +64,8 @@ impl Options {
                 }
                 b"--first-parent" => opts.first = true,
                 b"--reverse" => opts.reverse = true,
+                b"--root" => opts.show_root = true,
+                b"--no-root" => opts.show_root = false,
                 b"--ignore-rev" => opts
                     .ignore
                     .push(args.next().ok_or_else(|| Error::invalid("missing ignored revision"))?.as_bytes().to_vec()),
@@ -115,6 +124,7 @@ impl Options {
                 bytes if bytes.starts_with(b"-") => {
                     for key in bytes.iter().skip(1) {
                         match key {
+                            b'b' => opts.blank_boundary = true,
                             b'w' => opts.whitespace = true,
                             b'e' => opts.email = true,
                             b'f' => opts.filename = true,

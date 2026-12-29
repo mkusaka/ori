@@ -125,7 +125,10 @@ impl<H: HashKind> Names<H> {
     }
 }
 
+type TreeFilter<'a, H> = dyn FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a;
+
 pub struct History<'a, H: HashKind> {
+    pub(crate) tree_filter: Option<Box<TreeFilter<'a, H>>>,
     reader: fori_odb::Reader<'a, H>,
     overrides: Overrides<H>,
     graph: Option<Graph<H>>,
@@ -152,6 +155,7 @@ impl<'a, H: HashKind> History<'a, H> {
     pub fn new(store: &'a ObjectStore<H>, overrides: Overrides<H>) -> Self {
         Self {
             reader: store.reader(),
+            tree_filter: None,
             overrides,
             graph: None,
             names: Names::default(),
@@ -169,6 +173,13 @@ impl<'a, H: HashKind> History<'a, H> {
             history.graph = graph;
         }
         history
+    }
+
+    /// For pathspecs that cannot use Bloom filters, let the caller compare
+    /// whole trees under its own selection rules. Keep the revision engine
+    /// independent of worktree and index policy.
+    pub fn filter_trees(&mut self, changed: impl FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a) {
+        self.tree_filter = Some(Box::new(changed));
     }
 
     pub fn graph(&self) -> Option<&Graph<H>> {

@@ -171,6 +171,18 @@ impl<H: HashKind> Snapshot<H> {
     pub(super) fn iter(&self) -> std::slice::Iter<'_, Index<H>> {
         self.indexes.iter()
     }
+    pub(super) fn bulk(&self) -> Result<()> {
+        if self.multi.is_empty() {
+            for index in self.iter() {
+                index.bulk()?;
+            }
+        } else {
+            for multi in &self.multi {
+                multi.bulk()?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         for m in &self.multi {
             if let Some(hit) = m.find(id)? {
@@ -212,10 +224,8 @@ impl<H: HashKind> ObjectStore<H> {
                 if !pack.is_file() {
                     continue;
                 }
-                match fs::read(&idx) {
-                    Ok(bytes) => indexes.push(Index::parse(pack, bytes)?),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(Error::io("read", idx, e)),
+                if let Some(index) = Index::open(pack, &idx)? {
+                    indexes.push(index);
                 }
             }
             if let Some(m) = super::midx::MultiIndex::load(&path, &indexes)? {
@@ -365,9 +375,7 @@ impl<H: HashKind> ObjectStore<H> {
             // Only after a failed chain walk, try replacing a damaged ancestor
             // by its verified loose copy. OFS deltas need the reverse index.
             if RECOVER && !seen.is_empty() {
-                let order = idx.reverse()?;
-                let row = order.binary_search_by_key(&pos, |&(offset, _)| offset).map_err(|_| invalid())?;
-                let base = idx.id(order.get(row).ok_or_else(invalid)?.1)?;
+                let base = idx.id(idx.physical(pos)?.0)?;
                 let mut bytes = Vec::new();
                 for dir in self.dirs() {
                     bytes.clear();

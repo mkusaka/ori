@@ -157,15 +157,16 @@ pub(super) fn run<H: HashKind>(
         return Err(Error::invalid("there is nothing to skip"));
     }
     let resolution = stopped.operation.filter(|_| control == Control::Continue);
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let (tree, pending) = if resolution.is_some() {
-        super::plan::preview(ctx, objects)?
+        super::plan::preview_index(ctx, objects, &image.index)?
     } else {
         (revision::tree(objects, tip, &mut Vec::new())?, Default::default())
     };
     let batch = if multiple {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         let remaining = todo::remaining(ctx, &machine, text)?;
-        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining)?)
+        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining, &image.index)?)
     } else {
         None
     };
@@ -176,7 +177,7 @@ pub(super) fn run<H: HashKind>(
         }
     }
     if multiple || control == Control::Continue {
-        state::refresh_replay(ctx, objects)?;
+        let _ = state::refresh_replay(ctx, objects)?;
     }
     let tip = if let Some(id) = resolution {
         let kind = super::resolution::Kind::Replay(action, id);

@@ -40,12 +40,33 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut negate = false;
     let mut short = None;
     let mut pending = None;
+    let separator = args.iter().any(|arg| arg == "--");
+    let mut paths = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let layout = &ctx.repo.layout;
         match arg.as_bytes() {
+            b"--" => {
+                if !verify {
+                    line(b"--");
+                    for path in args {
+                        line(path.as_bytes());
+                    }
+                }
+                break;
+            }
+            path if paths => {
+                line(path);
+                if !is_path(ctx, arg) {
+                    ctx.out.write_all(&output).map_err(crate::output_error)?;
+                    return Err(Error::invalid(format!("{}: no such path in the working tree", arg.to_string_lossy())));
+                }
+            }
             _ if end && arg.as_bytes().starts_with(b"-") => {
-                return Err(Error::invalid("option after --end-of-options"));
+                if quiet && verify {
+                    return Ok(ExitStatus::Failure);
+                }
+                return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
             }
             b"--verify" => verify = true,
             b"--end-of-options" => {
@@ -209,6 +230,35 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Err(e) if quiet && verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
                         return Ok(ExitStatus::Failure);
                     }
+                    Err(e)
+                        if !verify
+                            && matches!(e.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") =>
+                    {
+                        if separator {
+                            return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
+                        }
+                        if is_path(ctx, arg) {
+                            paths = true;
+                            line(spec);
+                            continue;
+                        }
+                        if !spec.contains(&b':') && !spec.windows(2).any(|s| s == b"@{") {
+                            line(spec);
+                            ctx.out.write_all(&output).map_err(crate::output_error)?;
+                            return Err(Error::invalid(format!(
+                                "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                                arg.to_string_lossy()
+                            )));
+                        }
+                        let mut parts = spec.splitn(2, |&b| b == b':');
+                        if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
+                            match ctx.repo.layout.format {
+                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path)?,
+                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path)?,
+                            }
+                        }
+                        return Err(e);
+                    }
                     Err(e) => return Err(e),
                 };
                 if !value.is_empty() && negate != spec.starts_with(b"^") {
@@ -235,6 +285,83 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(ExitStatus::Success)
+}
+
+// Only do the extra index/tree and disk probes for a failed, nonquiet
+// request. A successful lookup must not pay for spelling suggestions.
+fn diagnose<H: HashKind>(ctx: &Context<'_>, name: &[u8], raw: &[u8]) -> Result<()> {
+    if name.is_empty() && raw.starts_with(b"/") {
+        return Ok(());
+    }
+    let (stage, raw) = match raw {
+        [n @ b'0'..=b'3', b':', tail @ ..] if name.is_empty() => (n - b'0', tail),
+        _ => (0, raw),
+    };
+    let path = revision::revision_path(ctx, raw)?;
+    let text = String::from_utf8_lossy(&path);
+    let object = String::from_utf8_lossy(name);
+    let prefix = &ctx.repo.layout.prefix;
+    let relative = revision::prefix_path(prefix, &path)?;
+    let qualified = String::from_utf8_lossy(&relative);
+    let reason = if name.is_empty() {
+        let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        for candidate in [&*path, relative.as_slice()] {
+            for n in 0..=3 {
+                if snapshot.index.cursor().get(candidate, n)?.is_none() {
+                    continue;
+                }
+                if candidate == path.as_ref() {
+                    return Err(Error::invalid(format!(
+                        "path '{text}' is in the index, but not at stage {stage}\nhint: Did you mean ':{n}:{text}'?"
+                    )));
+                }
+                return Err(Error::invalid(format!(
+                    "path '{qualified}' is in the index, but not '{text}'\nhint: Did you mean ':{n}:{qualified}' aka ':{n}:./{text}'?"
+                )));
+            }
+        }
+        "in the index".to_string()
+    } else {
+        if let Err(err) = revision::resolve::<H>(ctx, name) {
+            if !matches!(err.reason(), fori_core::Reason::Invalid(_)) {
+                return Err(err);
+            }
+            return Err(Error::invalid(format!("invalid object name '{object}'.")));
+        }
+        if !prefix.is_empty() && revision::resolve::<H>(ctx, &[name, b":", &relative].concat()).is_ok() {
+            return Err(Error::invalid(format!(
+                "path '{qualified}' exists, but not '{text}'\nhint: Did you mean '{object}:{qualified}' aka '{object}:./{text}'?"
+            )));
+        }
+        format!("in '{object}'")
+    };
+    let on_disk = ctx
+        .repo
+        .layout
+        .worktree
+        .as_ref()
+        .is_some_and(|root| root.join(std::ffi::OsStr::from_bytes(&path)).symlink_metadata().is_ok());
+    if on_disk {
+        return Err(Error::invalid(format!("path '{text}' exists on disk, but not {reason}")));
+    }
+    if name.is_empty() {
+        return Err(Error::invalid(format!("path '{text}' does not exist (neither on disk nor in the index)")));
+    }
+    Err(Error::invalid(format!("path '{text}' does not exist {reason}")))
+}
+
+fn is_path(ctx: &Context<'_>, arg: &std::ffi::OsStr) -> bool {
+    let mut bytes = arg.as_bytes().iter();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' => {
+                bytes.next();
+            }
+            b'?' | b'*' | b'[' => return true,
+            _ => (),
+        }
+    }
+    std::fs::symlink_metadata(ctx.cwd.join(arg)).is_ok()
 }
 
 fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], negate: bool, line: &mut impl FnMut(&[u8])) -> Result<()> {

@@ -2,6 +2,7 @@
 //! never recomputed: a filter may already have observed the first scan.
 mod long;
 mod renames;
+mod submodules;
 use crate::{
     Context, ExitStatus, output_error, revision,
     stage::{self, Snapshot},
@@ -12,12 +13,14 @@ use fori_diff::{Item, quote_path};
 use fori_index::Comparison;
 use fori_work::{Cleaner, Untracked, scan};
 use std::{ffi::OsString, io::Write, ops::Range, os::unix::ffi::OsStrExt};
+use submodules::Ignore;
 
 struct Options {
     v2: bool,
     long: bool,
     hints: bool,
     ignored: bool,
+    ignore: Option<Ignore>,
     preview: bool,
     colours: crate::colour::Palette,
     nul: bool,
@@ -62,6 +65,7 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<Exi
         long: false,
         hints: true,
         ignored: false,
+        ignore: None,
         colours: Default::default(),
         nul: false,
         branch: false,
@@ -119,7 +123,10 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<Exi
             bytes if bytes.starts_with(b"-u") => {
                 opts.untracked = untracked(bytes.strip_prefix(b"-u").unwrap_or_default())?
             }
-            b"--ignore-submodules=none" => (),
+            b"--ignore-submodules" => opts.ignore = Some(Ignore::All),
+            value if value.starts_with(b"--ignore-submodules=") => {
+                opts.ignore = Some(Ignore::parse(value.strip_prefix(b"--ignore-submodules=").unwrap_or_default())?)
+            }
             _ => return Err(Error::unsupported("status option")),
         }
     }
@@ -181,9 +188,15 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         } else {
             fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?
         };
-        let mut updates = refresh(ctx, &base, &store, &observed, opts.untracked, |slot, y, disk, sub| {
-            dirty.push((slot, y, disk, sub))
-        })?;
+        let (_, mut updates) = refresh_after(
+            ctx,
+            &base,
+            &store,
+            &observed,
+            Some((opts.untracked, opts.ignore)),
+            |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
+            || Ok(()),
+        )?;
         updates.cache = cache;
         if dirty.is_empty() && !updates.filter_ran {
             watch.remember(&base, &observed, opts.untracked);
@@ -198,6 +211,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let empty = Item { mode: 0, id: Id::null() };
     let mut conflicts = base.index.cursor();
     stage::changes(&store, head.id, &base.index, false, |change| {
+        if opts.ignore == Some(Ignore::All)
+            && (change.before.is_some_and(|e| e.mode == 0o160000) || change.after.is_some_and(|e| e.mode == 0o160000))
+        {
+            return Ok(());
+        }
         let start = names.len();
         names.extend_from_slice(change.path);
         let index = change.after.unwrap_or(empty);
@@ -261,7 +279,8 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     }
     let all;
     let visible;
-    let mut listing = Listing { untracked: &observed.untracked, ignored: Vec::new() };
+    let summaries = submodules::summaries(ctx, &base.index, opts, &records, &names)?;
+    let mut listing = Listing { untracked: &observed.untracked, ignored: Vec::new(), summaries };
     if opts.ignored && opts.untracked != Untracked::No {
         all = scan(&ctx.repo, &base.index, Untracked::Unfiltered)?;
         let ordinary = if opts.untracked == Untracked::All {
@@ -354,7 +373,7 @@ pub(super) fn refresh<H: HashKind>(
     untracked: Untracked,
     changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
-    refresh_after(ctx, base, store, scan, Some(untracked), changed, || Ok(())).map(|(_, updates)| updates)
+    refresh_after(ctx, base, store, scan, Some((untracked, None)), changed, || Ok(())).map(|(_, updates)| updates)
 }
 
 // Plain commit refreshes stat data only. It must not run a nested status
@@ -364,7 +383,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     base: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
-    untracked: Option<Untracked>,
+    untracked: Option<(Untracked, Option<Ignore>)>,
     mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
     reserve: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Updates<H>)> {
@@ -395,13 +414,13 @@ pub(super) fn refresh_after<H: HashKind, T>(
             && let Some(file) = actual
             && file.mode & 0o170000 == 0o040000
         {
-            let Some(untracked) = untracked else { continue };
-            let ignore = ctx.repo.config.get("diff.ignoresubmodules");
-            if ignore == Some(b"all") {
+            let Some((untracked, explicit)) = untracked else { continue };
+            let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
+            if ignore == Ignore::All {
                 continue;
             }
-            let listing = if ignore == Some(b"untracked") { Untracked::No } else { untracked };
-            let sub = submodule(ctx, entry.path, entry.id, listing)?;
+            let listing = if ignore == Ignore::Untracked { Untracked::No } else { untracked };
+            let sub = submodule(ctx, entry.path, entry.id, listing, ignore == Ignore::Dirty)?;
             if sub != *b"S..." {
                 changed(slot, b'M', entry.mode, sub);
             }
@@ -462,7 +481,13 @@ pub(super) fn refresh_after<H: HashKind, T>(
     Ok((held, updates))
 }
 
-fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Untracked) -> Result<[u8; 4]> {
+fn submodule<H: HashKind>(
+    ctx: &Context<'_>,
+    path: &[u8],
+    id: Id<H>,
+    listing: Untracked,
+    ignore_dirty: bool,
+) -> Result<[u8; 4]> {
     let cwd = ctx.root()?.join(std::ffi::OsStr::from_bytes(path));
     let mut state = *b"S...";
     if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
@@ -477,6 +502,9 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Un
     }
     repo.optional_locks = false;
     let head = revision::head::<H>(&repo.layout)?;
+    if ignore_dirty {
+        return Ok(if head.id == Some(id) { *b"S..." } else { *b"SC.." });
+    }
     let mut output = std::io::sink();
     let child = Context {
         repo,
@@ -514,6 +542,7 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Un
 }
 
 struct Listing<'a> {
+    summaries: Vec<u8>,
     untracked: &'a fori_work::Paths,
     ignored: Vec<&'a [u8]>,
 }

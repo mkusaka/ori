@@ -90,10 +90,25 @@ pub(super) fn execute<H: HashKind>(
     tip: Id<H>,
     todo: Todo<H>,
 ) -> Result<ExitStatus> {
-    let (tree, pending) = super::plan::start(ctx, machine, tip)?;
-    let batch = Batch::prepare(ctx, machine, tree, pending, todo)?;
-    state::refresh_replay(ctx, machine.objects)?;
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let (tree, pending) = super::plan::start(ctx, machine, tip, &image.index)?;
+    let batch = Batch::prepare(ctx, machine, tree, pending, todo, &image.index)?;
+    let blocked = state::refresh_snapshot(ctx, machine.objects, image)?;
+    if !batch.todo.persist
+        && let Some(path) = blocked
+    {
+        return Err(lock_failure(&path, machine.action));
+    }
     batch.publish(ctx, machine, Ready { tip, tree }, false)
+}
+
+fn lock_failure(path: &std::path::Path, action: super::Action) -> Error {
+    // Git lockfile.c:unable_to_lock_message, before the parent's fatal.
+    eprintln!(
+        "error: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
+        path.display()
+    );
+    Error::invalid(format!("{} failed", action.command()))
 }
 
 pub(super) struct Batch<H: HashKind> {
@@ -109,12 +124,14 @@ impl<H: HashKind> Batch<H> {
         tree: Id<H>,
         mut pending: fori_diff::merge::Plan<H>,
         todo: Todo<H>,
+        index: &fori_index::Image<H>,
     ) -> Result<Self> {
         let initial: Vec<_> = pending.trees.keys().copied().collect();
+        let mut integrate = crate::merge::replay_trees(&ctx.repo, machine.objects, index)?;
         let mut ours = tree;
         let mut plans = Vec::new();
         for &(id, _) in &todo.steps {
-            let plan = super::plan::prepare(ctx, machine, ours, id, &mut pending)?;
+            let plan = super::plan::prepare(ctx, machine, ours, id, &mut pending, &mut integrate)?;
             ours = plan.merged.root;
             let clean = plan.merged.plan.clean();
             plans.push(plan);
@@ -144,10 +161,11 @@ impl<H: HashKind> Batch<H> {
             options(ctx, machine)?;
             state::state(ctx, "sequencer/abort-safety", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
         }
+        let mut blocked = None;
         if todo.persist {
             // Entering a list (including the empty tail after --skip) is
             // observable even when both transient refs are already absent.
-            state::refresh_replay(ctx, machine.objects)?;
+            blocked = state::refresh_replay(ctx, machine.objects)?;
             let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
             state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
             state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
@@ -159,6 +177,9 @@ impl<H: HashKind> Batch<H> {
                     "sequencer/todo",
                     todo.text.get(offset..).ok_or_else(|| Error::corrupt("invalid todo position"))?,
                 )?;
+            }
+            if let Some(path) = blocked.take() {
+                return Err(lock_failure(&path, machine.action));
             }
             plan.install(machine.objects, &pending)?;
             let progress = ready.step(ctx, machine, id, plan)?;

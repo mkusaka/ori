@@ -10,37 +10,47 @@ use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result};
 use fori_index::{Edit, Entry, Image, Index};
 use fori_odb::ObjectStore;
 use fori_work::{
-    Cleaner, FileStat, Paths, Untracked,
+    Cleaner, FileStat, Paths,
     checkout::{Decision, Disk, Mode, PathState, Plan, Trees, Worktree, plan},
 };
 
 pub(super) struct Extras {
     paths: Paths,
-    stats: Vec<FileStat>,
+    stats: Vec<Option<FileStat>>,
 }
 impl Extras {
-    pub(super) fn scan<H: HashKind>(ctx: &Context<'_>, image: &Image<H>, mode: Option<Untracked>) -> Result<Self> {
-        let paths = match mode {
-            Some(mode) => fori_work::scan(&ctx.repo, image, mode)?.untracked,
-            None => Paths::default(),
-        };
+    pub(super) fn scan<H: HashKind>(
+        ctx: &Context<'_>,
+        image: &Image<H>,
+        paths: Paths,
+        spec: Option<&fori_repo::Pathspec>,
+    ) -> Result<Self> {
         let mut stats = Vec::with_capacity(paths.len());
         if !paths.is_empty() {
             let mut cleaner = Cleaner::<H>::new(&ctx.repo, image)?;
             for path in paths.iter() {
+                if let Some(spec) = spec
+                    && !spec.matches(path, None)?
+                {
+                    stats.push(None);
+                    continue;
+                }
                 if path.ends_with(b"/") {
                     return Err(Error::unsupported("stash nested repository"));
                 }
                 cleaner.preflight(path)?;
                 let file = cleaner.stat(path)?.ok_or_else(|| Error::invalid("untracked path vanished"))?;
                 index::mode(&file, None, index::policy(ctx)?)?;
-                stats.push(file);
+                stats.push(Some(file));
             }
         }
         Ok(Self { paths, stats })
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        !self.stats.iter().any(Option::is_some)
+    }
+    pub(super) fn selected(&self) -> impl Iterator<Item = (&[u8], &FileStat)> {
+        self.paths.iter().zip(&self.stats).filter_map(|(name, stat)| Some((name, stat.as_ref()?)))
     }
     pub(super) fn tree<H: HashKind>(
         &self,
@@ -52,7 +62,7 @@ impl Extras {
         let mut edits = Vec::with_capacity(self.paths.len());
         let mut data = Vec::new();
         let policy = index::policy(ctx)?;
-        for (path, file) in self.paths.iter().zip(&self.stats) {
+        for (path, file) in self.selected() {
             data.clear();
             let read = cleaner.read(path, file, &mut data)?;
             if &read.stat != file {
@@ -72,12 +82,12 @@ impl Extras {
         Ok(fori_diff::trees_for_splice(&Store(objects), &empty.splice(&edits, &Default::default())?)?.0)
     }
     pub(super) fn remove<H: HashKind>(&self, ctx: &Context<'_>) -> Result<()> {
-        if self.paths.is_empty() {
+        if self.is_empty() {
             return Ok(());
         }
         let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
         let mut removals = Vec::with_capacity(self.paths.len());
-        for (name, expected) in self.paths.iter().zip(&self.stats) {
+        for (name, expected) in self.selected() {
             let path = RepoPath::new(name)?;
             if work.stat(path)?.as_ref() != Some(expected) {
                 return Err(Error::invalid("untracked file changed after saving stash"));

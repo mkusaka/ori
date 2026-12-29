@@ -108,13 +108,17 @@ impl Widths {
         opts: &Options,
         number: usize,
     ) -> Result<()> {
-        let mut width = self.hash;
-        if credit.boundary {
-            out.push(b'^');
-            width = width.saturating_sub(1);
+        if credit.boundary && opts.blank_boundary {
+            padded(out, b"", self.hash);
+        } else {
+            let mut width = self.hash;
+            if credit.boundary {
+                out.push(b'^');
+                width = width.saturating_sub(1);
+            }
+            let hash = credit.id.hex();
+            out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
         }
-        let hash = credit.id.hex();
-        out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
         if self.filename {
             out.push(b' ');
             padded(out, &credit.path, self.path);
@@ -190,7 +194,7 @@ pub(super) fn render<H: HashKind>(
         let mut lengths = vec![0; ids.len()];
         store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
         let full = Id::<H>::null().hex().as_bytes().len();
-        let extra = usize::from(credits.iter().any(|c| c.boundary));
+        let extra = usize::from(!opts.blank_boundary && credits.iter().any(|c| c.boundary));
         widths.hash =
             if opts.long { full } else { lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full) };
     }

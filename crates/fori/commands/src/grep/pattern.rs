@@ -167,13 +167,36 @@ fn translate(text: &str, settings: Settings) -> Result<String> {
             }
             '[' => {
                 out.push(c);
-                for inner in chars.by_ref() {
-                    if "[\\&~|".contains(inner) {
+                while let Some(inner) = chars.next() {
+                    if inner == '[' && chars.next_if_eq(&':').is_some() {
+                        let name = chars.by_ref().take_while(|&c| c != ':').collect::<String>();
+                        if chars.next() != Some(']') || matches!(chars.peek(), Some('-')) || out.ends_with('-') {
+                            return Err(Error::unsupported("bracket class range"));
+                        }
+                        // Expand in the C locale (or on ASCII-only input).
+                        // In particular POSIX space includes vertical tab.
+                        out.push_str(match name.as_str() {
+                            "alnum" => "A-Za-z0-9",
+                            "alpha" => "A-Za-z",
+                            "blank" => " \t",
+                            "cntrl" => "\x00-\x1f\x7f",
+                            "digit" => "0-9",
+                            "graph" => "!-~",
+                            "lower" => "a-z",
+                            "print" => " -~",
+                            "punct" => r"!-/:-@\x5b-`{-~",
+                            "space" => "\t-\r ",
+                            "upper" => "A-Z",
+                            "xdigit" => "A-Fa-f0-9",
+                            _ => return Err(Error::unsupported("unknown bracket class")),
+                        });
+                    } else if "[\\&~|".contains(inner) {
                         return Err(Error::unsupported("complex bracket expression"));
-                    }
-                    out.push(inner);
-                    if inner == ']' {
-                        break;
+                    } else {
+                        out.push(inner);
+                        if inner == ']' {
+                            break;
+                        }
                     }
                 }
             }
@@ -246,6 +269,12 @@ fn longest_at_first_position() -> Result<()> {
     let pattern = Pattern::compile(b"a|ab|bcdef", settings)?;
     assert_eq!(pattern.find(b"abcdef", 0)?, Some(0..2));
     assert_eq!(pattern.find(b"abcdef", 1)?, Some(1..6));
+    let class = Pattern::compile(b"[[:alpha:]_]+", settings)?;
+    assert_eq!(class.find(b"3ab_C9", 0)?, Some(1..5));
+    let punct = Pattern::compile(b"[[:punct:]]+", settings)?;
+    assert_eq!(punct.find(b"a[]_`!b", 0)?, Some(1..6));
+    let space = Pattern::compile(b"[[:space:]]", settings)?;
+    assert_eq!(space.find(b"x\x0by", 0)?, Some(1..2));
     let optional = Pattern::compile(b"abc?", settings)?;
     assert!(optional.possible(b"ab"));
     assert_eq!(optional.find(b"ab", 0)?, Some(0..2));

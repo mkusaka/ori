@@ -45,6 +45,16 @@ def revisions(r):
     yield step('rev-list', '--all')
 
 
+def pretty_more(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'Longer example\n\nFrom body\n>From next\n\nCo-authored-by: Person <a@b>\nReviewed-by: Bob\n')
+    for fmt in ['mboxrd', 'email', '%S %<(8,trunc)%s %>(8,ltrunc)%s %><(8,mtrunc)%s',
+                '%<(7)%an|%>(7)%an|%><(7)%an', '%(trailers)', '%(trailers:key=Reviewed-by,valueonly)',
+                '%(trailers:separator=%x2C,keyonly)', '%<(10)%h|%>|(24)%s', '%w(10,1,2)%s',
+                '%w(9)%s%w(0)%n%an', '%gD %gd %gs %gn %gN %gE', '%aQ:%Q:%Z:%xww']:
+        yield step('log', '--format='+fmt, '-1')
+
+
 def globs(r):
     seed(r)
     for path in ['top.rs', 'lib/src/mod.rs', 'lib/notes', 'doc/example.txt']:
@@ -286,6 +296,42 @@ def sparse(r):
         yield step('ls-files', *args)
 
 
+def combined(r):
+    seed(r)
+    r.write('a', b'start\nleft\nend\n')
+    r.setup('commit', '-qam', 'left')
+    r.setup('checkout', '-qb', 'right', 'HEAD^')
+    r.write('a', b'start\nright\nend\n')
+    r.setup('commit', '-qam', 'right')
+    r.write('a', b'start\nresult\nend\n')
+    r.setup('add', 'a')
+    tree = r.setup('write-tree').strip().decode()
+    oid = r.setup('commit-tree', tree, '-p', 'main', '-p', 'right', '-m', 'resolution').strip().decode()
+    for flags in [(), ('--raw',), ('--name-status',), ('--name-only',), ('--stat', '-p')]:
+        yield step('show', '--oneline', *flags, oid)
+    ids = [r.setup('hash-object', '-w', '--stdin', data=b).strip().decode()
+           for b in (b'base\n', b'ours\n', b'theirs\n')]
+    records = ''.join(f'100644 {name} {stage}\tconflict\n' for stage, name in enumerate(ids, 1))
+    r.setup('update-index', '--index-info', data=records.encode())
+    for body in [b'ours\n', b'resolved\n', b'<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n', b'\0binary']:
+        r.write('conflict', body)
+        yield step('diff-files', '-p')
+        yield step('diff')
+        yield step('diff', '--raw', '-p')
+        yield step('diff', '--stat')
+        yield step('diff', '--numstat')
+        yield step('diff-files', '--shortstat')
+        yield step('diff', '--cached', '--stat', '-p', '--', 'conflict')
+    for stages in [(1, 2), (1, 3), (2, 3), (1, 2, 3)]:
+        path = 'conflict-' + ''.join(map(str, stages))
+        records = ''.join(f'100644 {ids[i-1]} {i}\t{path}\n' for i in stages)
+        r.setup('update-index', '--index-info', data=records.encode())
+        yield step('diff', '--', path)
+        r.write(path, b'resolved\n')
+        yield step('diff-files', '-p', '--', path)
+        yield step('diff', '--stat', '-p', '--', path)
+
+
 def unmerged(r):
     seed(r)
     ids = [r.setup('hash-object', '-w', '--stdin', data=body).strip().decode()
@@ -505,7 +551,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

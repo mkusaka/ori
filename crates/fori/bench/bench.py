@@ -80,6 +80,25 @@ def environment(root):
             os.environ[f"GIT_{role}_{k}"] = v
 
 
+def rooted_history(store, tip, length):
+    # A depth-limited fetch alone is still shallow. Keep the actual sequence
+    # of first-parent trees, but give the oldest one a genuine root commit.
+    trees = git(
+        "-C", store, "log", "--first-parent", f"-{length}", "--format=%T", tip
+    ).splitlines()
+    if len(trees) != length:
+        raise ValueError(f"expected {length} source trees, got {len(trees)}")
+    parents = []
+    for i, tree in enumerate(reversed(trees)):
+        commit = git(
+            "-C", store, "commit-tree", tree, *parents, "-m", f"snapshot {i}"
+        ).strip()
+        parents = ["-p", commit]
+    git("-C", store, "update-ref", "refs/heads/main", commit)
+    git("-C", store, "repack", "-ad")
+    return commit
+
+
 def fixture(name, root, cache=None):
     repo = root / name
     repo.mkdir()
@@ -91,10 +110,16 @@ def fixture(name, root, cache=None):
         files(Path("src"), 110 if TINY else 1200 if name == "small" else 12000)
         git("add", ".")
         git("commit", "-qm", "base")
+        if name == "go-200":
+            for i in range(3):
+                Path("src/0").write_text(f"snapshot {i}\n")
+                git("commit", "-qam", str(i))
+            rooted_history(repo, "HEAD", 4)
         git("repack", "-ad")
     else:
-        project, oid = SOURCES[name]
-        store = cache / oid
+        rooted = name == "go-200"
+        project, oid = SOURCES["go" if rooted else name]
+        store = cache / (oid + "-200" if rooted else oid)
         if not store.exists():
             store.mkdir(parents=True)
             git("-C", store, "init", "-q", "--bare")
@@ -103,18 +128,28 @@ def fixture(name, root, cache=None):
                 store,
                 "fetch",
                 "--quiet",
-                "--depth=1",
+                "--depth=200" if rooted else "--depth=1",
                 "--no-tags",
                 "https://github.com/" + project,
                 oid,
             )
-            git("-C", store, "update-ref", "refs/heads/main", oid)
-            git("-C", store, "repack", "-ad")
+            if rooted:
+                rooted_history(store, oid, 200)
+            else:
+                git("-C", store, "update-ref", "refs/heads/main", oid)
+                git("-C", store, "repack", "-ad")
         # Reuse the exact pack, without alternates or a network remote.
         for p in (store / "objects/pack").glob("pack-*"):
             shutil.copyfile(p, Path(".git/objects/pack") / p.name)
-        shutil.copyfile(store / "shallow", ".git/shallow")
+        if rooted:
+            oid = git("-C", store, "rev-parse", "refs/heads/main").strip()
+        else:
+            shutil.copyfile(store / "shallow", ".git/shallow")
         git("reset", "-q", "--hard", oid)
+        if rooted:
+            if git("rev-list", "--count", "HEAD").strip() != b"200":
+                raise ValueError("incomplete Go clone source")
+            git("fsck", "--connectivity-only", "--no-dangling")
     return repo
 
 
@@ -185,7 +220,7 @@ def workloads(repo, root, selected):
         os.chdir(repo)
         git("reset", "--hard", "-q", "HEAD")
         git("clean", "-qfdx")
-        if change == "history" and not made_history:
+        if change == "history" and not made_history and repo.name != "go-200":
             cases.history(git, TINY)
             made_history = True
         data = prepare(change, root, tracked)
@@ -266,6 +301,20 @@ def run(row, commands, data, restore, args):
             result = sp.run(cmd, stdin=f, capture_output=True)
             if not result.returncode and "/pack-objects/" in row["name"]:
                 result = pack_members(result)
+            if not result.returncode and row["name"].startswith("go-200/clone-"):
+                # A quiet clone prints nothing even if it loses history. Verify
+                # the complete checkout before starting any timed pairs.
+                actual = sp.run(
+                    [A, "-C", "checkout", "rev-list", "--count", "HEAD"],
+                    capture_output=True,
+                )
+                if (
+                    actual.returncode
+                    or actual.stdout.strip() != (b"4" if TINY else b"200")
+                    or Path("checkout/.git/shallow").exists()
+                ):
+                    row.update(state="invalid", error=f"incomplete clone: {actual!r}")
+                    return
             outputs.append(result)
     a, b = outputs
     if a.returncode or b.returncode or a.stdout != b.stdout:
@@ -320,7 +369,7 @@ def main():
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--ops", nargs="+", choices=LABELS)
-    parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES])
+    parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES, "go-200"])
     args = parser.parse_args()
     if args.pairs < (1 if TINY else 20):
         parser.error("need 20 pairs")
@@ -328,7 +377,13 @@ def main():
     B = args.b.absolute()
     output = args.json.absolute()
     cache = args.cache.absolute()
-    sizes = args.sizes or (["small"] if TINY else ["small", *SOURCES])
+    sizes = args.sizes or (["small"] if TINY else ["small", *SOURCES, "go-200"])
+    if (
+        sizes == ["go-200"]
+        and args.ops
+        and any(not x.startswith("clone-") for x in args.ops)
+    ):
+        parser.error("go-200 is a clone-only fixture")
     host = machine()
     rows = []
     original = Path.cwd()
@@ -337,8 +392,12 @@ def main():
         args.exe = launcher(root)
         environment(root)
         for size in sizes:
-            repo = fixture(size, root, cache)
             selected = args.ops or LABELS
+            if size == "go-200":
+                selected = [label for label in selected if label.startswith("clone-")]
+                if not selected:
+                    continue
+            repo = fixture(size, root, cache)
             if not TINY and not args.ops:
                 skip = (
                     {"pack"} if size == "small" else {"add-thousand-new", "status-20"}

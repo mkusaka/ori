@@ -195,13 +195,12 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         Ok(Self { edits, committer, logs, hook })
     }
 
+    fn transaction(&mut self) -> Transaction<'_, H> {
+        Transaction { edits: self.edits, committer: self.committer, logs: self.logs, hook: Some(&mut self.hook) }
+    }
+
     fn prepare(&mut self, refs: &dyn RefStore<H>) -> Result<PreparedUpdate<'_>> {
-        refs.prepare(Transaction {
-            edits: self.edits,
-            committer: self.committer,
-            logs: self.logs,
-            hook: Some(&mut self.hook),
-        })
+        refs.prepare(self.transaction())
     }
 
     fn apply<S: FnOnce() -> Result<()>>(
@@ -281,6 +280,20 @@ pub(crate) fn publish_named<H: HashKind>(
         // Git lockfile.c:unable_to_lock_message, with files-backend.c's context.
         Error::invalid(format!("cannot lock ref '{}': Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",String::from_utf8_lossy(edit.name.as_bytes()),path.display()))
     })
+}
+
+/// Non-atomic fetch reports rejected loose lock paths only after committing
+/// the other updates. A hook veto or commit error must never trigger a retry.
+pub(crate) fn publish_partial<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+) -> Result<Vec<std::path::PathBuf>> {
+    let committer = ctx.repo.config.committer()?;
+    let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
+    let (prepared, locked) = refs.prepare_partial(proposal.transaction())?;
+    prepared.commit()?;
+    Ok(locked)
 }
 
 pub(crate) fn publish<H: HashKind>(

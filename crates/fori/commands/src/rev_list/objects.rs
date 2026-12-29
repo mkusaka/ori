@@ -12,6 +12,7 @@ pub(super) struct Objects<H: HashKind> {
     tags: Vec<Id<H>>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
+    patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
     bytes: Vec<u8>,
     names: bool,
     count: bool,
@@ -34,6 +35,7 @@ impl<H: HashKind> Objects<H> {
             tags: Vec::new(),
             path: Vec::new(),
             paths: list.walk.paths.clone(),
+            patterns: list.patterns.clone(),
             bytes: Vec::new(),
             names: !list.no_names,
             count: true,
@@ -111,6 +113,12 @@ impl<H: HashKind> Objects<H> {
                 self.path.push(b'/');
             }
             self.path.extend_from_slice(e.name);
+            if let Some(patterns) = &self.patterns
+                && !patterns.matches(&self.path, None)?
+            {
+                self.path.truncate(base);
+                continue;
+            }
             if !self.paths.is_empty()
                 && !self.paths.iter().any(|p| {
                     p.is_empty()

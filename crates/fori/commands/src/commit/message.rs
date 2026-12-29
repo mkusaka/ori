@@ -292,7 +292,7 @@ fn trailer(message: &mut Vec<u8>, line: &[u8]) {
 }
 
 /// Git interprets invalid UTF-8 bytes in the commit buffer as Latin-1.
-pub(super) fn repair_utf8(bytes: &mut Vec<u8>) {
+pub(crate) fn repair_utf8(bytes: &mut Vec<u8>) {
     if std::str::from_utf8(bytes).is_ok() {
         return;
     }

@@ -35,6 +35,14 @@ impl PreparedUpdate<'_> {
 pub trait RefStore<H: HashKind> {
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next>;
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
+    /// Non-atomic fetch may reject individual locked direct destinations.
+    /// A stack-wide lock failure still rejects the whole transaction.
+    fn prepare_partial<'a>(
+        &self,
+        tx: crate::Transaction<'a, H>,
+    ) -> Result<(PreparedUpdate<'a>, Vec<std::path::PathBuf>)> {
+        Ok((self.prepare(tx)?, Vec::new()))
+    }
     /// Sorted log names for this worktree and the shared store, independent of live refs.
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>>;
     fn reflog_exists(&self, name: RefName<'_>) -> Result<bool>;

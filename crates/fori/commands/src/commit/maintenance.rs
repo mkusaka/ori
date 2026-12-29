@@ -1,4 +1,4 @@
-//! Until upkeep can run tasks, only report due work. Never retry the completed commit.
+//! Maintenance is best-effort after publication. Never retry a completed commit.
 use crate::Context;
 use fori_core::{HashKind, Result};
 use std::{fs, io::Write, os::unix::ffi::OsStrExt};
@@ -54,7 +54,12 @@ impl Auto {
                         .is_some()
                 })
         };
-        if self.graph || packs() || loose() {
+        if self.graph
+            && let Err(err) = crate::maintenance::after_commit(ctx)
+        {
+            let _ = writeln!(std::io::stderr(), "warning: commit-graph maintenance failed: {err}");
+        }
+        if packs() || loose() {
             let _ = writeln!(std::io::stderr(), "warning: automatic maintenance is due but not supported by fori yet");
         }
     }

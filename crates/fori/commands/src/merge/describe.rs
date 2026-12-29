@@ -31,7 +31,11 @@ pub(super) fn describe<H: HashKind>(
     let mut title = if let Some(msg) = &opts.message {
         msg.clone()
     } else {
-        let mut title = [b"Merge ".as_slice(), kind, b" '", opts.name, b"'"].concat();
+        let mut title = if let Some(description) = &opts.fetched {
+            [b"Merge ".as_slice(), description].concat()
+        } else {
+            [b"Merge ".as_slice(), kind, b" '", opts.name, b"'"].concat()
+        };
         let dest = opts.into.or_else(|| branch.strip_prefix(b"refs/heads/"));
         if let Some(dest) = dest
             && !matches!(dest, b"main" | b"master")

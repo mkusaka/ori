@@ -114,12 +114,15 @@ impl<H: HashKind> Leaves<H> {
     pub(super) fn read(store: &Store<'_, H>, tree: Option<Id<H>>) -> Result<Self> {
         let mut leaves = Self::default();
         leaves.cache = read_tree::unpack(store, tree, |path, item| {
-            let start = leaves.names.len();
-            leaves.names.extend_from_slice(path);
-            leaves.items.push((start..leaves.names.len(), item));
+            leaves.push(path, item);
             Ok(())
         })?;
         Ok(leaves)
+    }
+    pub(super) fn push(&mut self, path: &[u8], item: Item<H>) {
+        let start = self.names.len();
+        self.names.extend_from_slice(path);
+        self.items.push((start..self.names.len(), item));
     }
     pub(super) fn get(&self, position: usize) -> Result<Option<(&[u8], Item<H>)>> {
         let Some((range, item)) = self.items.get(position) else { return Ok(None) };
@@ -223,7 +226,18 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let source = Leaves::read(&Store(&objects), root)?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let base = &snapshot;
-    let Some(mut paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
+    let all = root.is_none()
+        && !opts.staged
+        && base.index.conflicts().len() == 0
+        && !base.index.is_empty()
+        && ctx.repo.layout.prefix.is_empty()
+        && matches!(opts.paths.as_slice(), [path] if path == ".");
+    let mut paths = if all {
+        Vec::new()
+    } else {
+        let Some(paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
+        paths
+    };
     let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
@@ -231,21 +245,52 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
         let mut data = Vec::new();
         let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
-        for state in &mut paths {
-            let Some(file) = tree.stat(state.path)? else { continue };
-            let entry = cursor.get(state.path.as_bytes(), 0)?;
-            state.disk = Disk::Modified;
-            if let Some(e) = entry
-                && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
-            {
-                if e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) && e.mode != 0o160000 {
-                    data.clear();
-                    cleaner.read(e.path, &file, &mut data)?;
-                    if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
-                        continue;
+        let mut disk = |entry: Option<Entry<'_, H>>, file: Option<fori_work::FileStat>| -> Result<Disk> {
+            let Some(file) = file else { return Ok(Disk::Missing) };
+            let Some(e) = entry else { return Ok(Disk::Modified) };
+            if e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) != Comparison::Clean {
+                return Ok(Disk::Modified);
+            }
+            if e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) && e.mode != 0o160000 {
+                data.clear();
+                cleaner.read(e.path, &file, &mut data)?;
+                if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
+                    return Ok(Disk::Modified);
+                }
+            }
+            Ok(Disk::Clean)
+        };
+        if all {
+            // In an index-wide restore only dirty and missing paths need a
+            // plan entry. Scan in parallel without repeating parent opens.
+            use fori_work::{Observation, Selection, Untracked};
+            fori_work::scan_pages(&ctx.repo, &base.index, Selection::All(Untracked::No), |page| {
+                for (slot, observed) in page.tracked() {
+                    let entry = base.index.entry(slot)?;
+                    if entry.flags.skip_worktree {
+                        return Err(Error::unsupported("restore skip-worktree"));
+                    }
+                    let file = match observed {
+                        Observation::Missing => None,
+                        Observation::Present(f) => Some(f),
+                    };
+                    let state = disk(Some(entry), file)?;
+                    if state != Disk::Clean {
+                        let item = Some(value(entry));
+                        paths.push(PathState {
+                            path: RepoPath::new(entry.path)?,
+                            trees: Trees::One,
+                            index: item,
+                            target: item,
+                            disk: state,
+                        });
                     }
                 }
-                state.disk = Disk::Clean;
+                Ok(())
+            })?;
+        } else {
+            for state in &mut paths {
+                state.disk = disk(cursor.get(state.path.as_bytes(), 0)?, tree.stat(state.path)?)?;
             }
         }
     }

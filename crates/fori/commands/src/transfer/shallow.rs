@@ -61,6 +61,22 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(())
     }
+    pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<()> {
+        // A shallow server advertises roots of unrelated branches as
+        // well. Only record roots present in the verified clone pack.
+        if self.current.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = self.current.iter().copied().collect();
+        let mut present = Vec::new();
+        store.probe(&ids, &mut present)?;
+        for (id, found) in ids.into_iter().zip(present) {
+            if !found {
+                self.current.remove(&id);
+            }
+        }
+        if self.current.is_empty() { Ok(()) } else { self.prepare() }
+    }
     pub(super) fn prepare(&mut self) -> Result<()> {
         let mut lock = Lock::take(&self.path, FileMode::Normal)?;
         if read::<H>(&self.path)? != self.original {

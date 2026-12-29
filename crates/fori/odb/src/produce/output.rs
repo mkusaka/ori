@@ -19,7 +19,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
         output.send(&count.to_be_bytes())?;
         Ok(output)
     }
-    fn send(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(super) fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.pos = self.pos.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
         self.sink.write_all(bytes).map_err(io)?;
         self.hash.update(bytes);
@@ -33,23 +33,32 @@ impl<H: HashKind, W: Write> Output<H, W> {
         compressed: &[u8],
         options: &PackOptions,
     ) -> Result<()> {
-        let mut header = std::mem::take(&mut self.header);
-        header.clear();
-        match base {
-            None => header_bytes(type_code(kind), size, &mut header),
-            Some((_, Some(pos))) if options.delta_base_offset => {
-                header_bytes(6, size, &mut header);
-                let distance = self.pos.checked_sub(pos).filter(|n| *n > 0).ok_or_else(invalid)?;
-                offset(distance, &mut header);
-            }
-            Some((id, _)) => {
-                header_bytes(7, size, &mut header);
-                header.extend_from_slice(id.as_bytes());
-            }
+        if let Some((id, pos)) = base {
+            self.delta_header(id, pos.filter(|_| options.delta_base_offset), size)?;
+        } else {
+            self.header.clear();
+            header_bytes(type_code(kind), size, &mut self.header);
+            self.flush_header()?;
         }
+        self.send(compressed)
+    }
+    pub(super) fn delta_header(&mut self, id: Id<H>, pos: Option<u64>, size: usize) -> Result<()> {
+        self.header.clear();
+        if let Some(pos) = pos {
+            header_bytes(6, size, &mut self.header);
+            let distance = self.pos.checked_sub(pos).filter(|n| *n > 0).ok_or_else(invalid)?;
+            offset(distance, &mut self.header);
+        } else {
+            header_bytes(7, size, &mut self.header);
+            self.header.extend_from_slice(id.as_bytes());
+        }
+        self.flush_header()
+    }
+    fn flush_header(&mut self) -> Result<()> {
+        let header = std::mem::take(&mut self.header);
         self.send(&header)?;
         self.header = header;
-        self.send(compressed)
+        Ok(())
     }
     pub(super) fn finish(mut self) -> Result<Id<H>> {
         let id = self.hash.finish();

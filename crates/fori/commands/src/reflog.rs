@@ -1,4 +1,4 @@
-mod expire;
+pub(super) mod expire;
 use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{LogCut, RefName, RefStore};

@@ -35,6 +35,8 @@ pub(crate) struct Updates<H: HashKind> {
     pub(crate) filter_ran: bool,
     pub(crate) force_write: bool,
     pub(crate) discard_undo: bool,
+    pub(crate) consume_undo: bool,
+    pub(crate) version: Option<u32>,
     pub(crate) discard_tree: bool,
     pub(crate) cache: fori_work::CacheUpdate,
     pub(crate) monitor: Option<fori_index::changes::MonitorUpdate>,
@@ -150,8 +152,15 @@ impl<H: HashKind> Updates<H> {
             racily_dirty: &dirty,
         };
         let plan = base.index.splice(&edits, &options)?;
+        let plan = if let Some(version) = self.version { plan.with_version(version)? } else { plan };
         let plan = if let Some(update) = &self.monitor { plan.with_monitor(update)? } else { plan };
-        let plan = if self.discard_undo { plan.discard_undo() } else { plan };
+        let plan = if self.discard_undo {
+            plan.discard_undo()
+        } else if self.consume_undo {
+            plan.consume_undo()
+        } else {
+            plan
+        };
         let plan = if self.discard_tree { plan.discard_tree() } else { plan };
         use fori_work::CacheUpdate;
         let plan = match &self.cache {
@@ -377,6 +386,27 @@ impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn publish_after(self, ctx: &Context<'_>, edit: impl FnOnce() -> Result<()>) -> Result<()> {
         self.finish(ctx, false, edit)
     }
+    /// Renaming changes ctime. Validate the full splice before moving, then
+    /// encode the same edits with only the verified destination stat changed.
+    pub(crate) fn publish_move(
+        mut self,
+        ctx: &Context<'_>,
+        dest: &[u8],
+        rename: impl FnOnce() -> Result<Option<StatData>>,
+    ) -> Result<()> {
+        self.encode(ctx, None)?;
+        let Some((_, Action::Stage(_, _, _, stat, _))) =
+            self.updates.items.iter_mut().find(|(range, _)| self.updates.names.get(range.clone()) == Some(dest))
+        else {
+            return Err(Error::corrupt("missing move destination"));
+        };
+        if let Some(actual) = rename()? {
+            *stat = actual;
+            self.encode(ctx, None)?;
+        }
+        self.publish(ctx)
+    }
+
     pub(crate) fn refresh(self, ctx: &Context<'_>) -> Result<()> {
         self.finish(ctx, true, || Ok(()))
     }

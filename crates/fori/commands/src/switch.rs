@@ -391,6 +391,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut retry = false;
     let mut conflict = false;
     let extra = Extras {
+        observed: None,
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some(&target),
@@ -530,11 +531,41 @@ pub(super) fn transition_with<H: HashKind>(
         to,
         operation,
         force_write,
-        Extras { overlay, changes: None, destination: None, retry: None, preserve_ignored: false },
+        Extras { overlay, changes: None, destination: None, retry: None, preserve_ignored: false, observed: None },
+    )
+}
+
+pub(super) struct Scanned<H: HashKind> {
+    pub(super) snapshot: crate::stage::Snapshot<H>,
+    pub(super) tracked: Vec<Option<fori_work::FileStat>>,
+}
+
+pub(super) fn discard_scanned<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tree: Id<H>,
+    observed: Scanned<H>,
+) -> Result<bool> {
+    install(
+        ctx,
+        objects,
+        None,
+        tree,
+        Operation::Discard,
+        true,
+        Extras {
+            overlay: None,
+            changes: None,
+            destination: None,
+            retry: None,
+            preserve_ignored: false,
+            observed: Some(observed),
+        },
     )
 }
 
 struct Extras<'a, H: HashKind> {
+    observed: Option<Scanned<H>>,
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
     destination: Option<&'a Destination<H>>,
@@ -549,7 +580,7 @@ fn install<H: HashKind>(
     to: Id<H>,
     operation: Operation,
     force_write: bool,
-    Extras { overlay, mut changes, destination: branch, retry, preserve_ignored }: Extras<'_, H>,
+    Extras { overlay, mut changes, destination: branch, retry, preserve_ignored, observed }: Extras<'_, H>,
 ) -> Result<bool> {
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let force = operation == Operation::Discard;
@@ -558,7 +589,10 @@ fn install<H: HashKind>(
     // index before unpacking. Only a racy stat match warrants rehashing.
     let unrefreshed = matches!(operation, Operation::Keep | Operation::Merge | Operation::ReadTree);
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let (snapshot, observed) = match observed {
+        Some(scanned) => (scanned.snapshot, Some(scanned.tracked)),
+        None => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None),
+    };
     let base = &snapshot;
     let unmerged = base.index.conflicts().len() > 0;
     if unmerged && !discard && operation != Operation::Merge {
@@ -574,8 +608,51 @@ fn install<H: HashKind>(
     }
     let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
     let destination = (to != empty_tree).then_some(to);
-    let old = Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?;
-    let target = Leaves::read(&Store(objects), destination)?;
+    // With a matching cache-tree the index *is* the old tree. The cached
+    // comparison skips equal subtrees and only retains differing names.
+    let incremental = !unmerged
+        && overlay.is_none()
+        && base.index.extension(b"sdir").is_none()
+        && base
+            .index
+            .cache_tree()?
+            .and_then(|root| root.valid)
+            .is_some_and(|(n, id)| n == base.index.len() && (Some(id) == from || discard));
+    let (old, target) = if incremental {
+        let mut old = Leaves::default();
+        let mut target = Leaves::default();
+        fori_diff::staged(&Store(objects), destination, &base.index, fori_diff::Intent::Show, |change| {
+            if let Some(item) = change.after {
+                old.push(change.path, item);
+            }
+            if let Some(item) = change.before {
+                if item.mode == 0o120000
+                    && change
+                        .path
+                        .rsplit(|b| *b == b'/')
+                        .next()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitmodules"))
+                {
+                    return Err(Error::invalid("invalid symbolic link for .gitmodules"));
+                }
+                target.push(change.path, item);
+            }
+            Ok(())
+        })?;
+        (old, target)
+    } else {
+        (
+            Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?,
+            Leaves::read(&Store(objects), destination)?,
+        )
+    };
+    let scan = match observed {
+        Some(tracked) => Some(tracked),
+        None if discard || changes.is_some() => {
+            Some(fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?.tracked)
+        }
+        None => None,
+    };
     let mode = if discard { Mode::Discard } else { Mode::Protect { overwrite_ignored: !preserve_ignored } };
     let policy = crate::effects::index::policy(ctx)?;
     let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
@@ -624,6 +701,25 @@ fn install<H: HashKind>(
                 cached = current.map(|slot| base.index.entry(slot)).transpose()?;
             }
         }
+        let unchanged = incremental && prior.is_none() && next.is_none();
+        let observed = if let (Some(scan), Some(slot), Some(e)) = (&scan, position, entry) {
+            let file = *scan.get(slot.index()).ok_or_else(|| Error::invalid("missing switch stat"))?;
+            if unchanged
+                && file.is_some_and(|f| {
+                    e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false) == Comparison::Clean
+                })
+                && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+            {
+                continue;
+            }
+            Some(file)
+        } else if unchanged {
+            continue;
+        } else {
+            None
+        };
+        let next = if unchanged { entry.map(|e| Item { id: e.id, mode: e.mode }) } else { next };
+        let prior = if unchanged { next } else { prior };
         let trees = if discard || operation == Operation::Merge {
             Trees::One
         } else {
@@ -639,7 +735,7 @@ fn install<H: HashKind>(
             // these before locking so conversion failures are still harmless.
             if let Some(out) = changes.as_deref_mut() {
                 let actual = if let Some(e) = entry {
-                    match work.stat(state.path)? {
+                    match observed.map_or_else(|| work.stat(state.path), Ok)? {
                         None => None,
                         Some(f) if e.mode == 0o160000 && f.mode & 0o170000 == 0o040000 => index,
                         Some(f) if f.mode & 0o170000 == 0o040000 => None,
@@ -689,6 +785,8 @@ fn install<H: HashKind>(
         }
         let actual = if below_removal(path, &paths) {
             None
+        } else if let Some(Some(file)) = observed {
+            Some(file)
         } else {
             match work.stat(state.path) {
                 Ok(actual) => actual,
@@ -816,6 +914,8 @@ fn install<H: HashKind>(
         }
     };
     plan.displace(&displaced)?;
+    let payload =
+        if prime && incremental { Some(checkout_cache(&Store(objects), &base.index, &plan, to)?) } else { None };
     let mut prepared = checkout_index::prepare(ctx, objects, base, destination, &plan)?;
     if let Some(dest) = branch {
         prepared.source = Some(dest.id);
@@ -850,10 +950,56 @@ fn install<H: HashKind>(
     }
     let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
     if prime {
-        checked.prime(ctx, &target.cache)?;
+        checked.prime(ctx, payload.as_deref().unwrap_or(&target.cache))?;
     }
     checked.publish(ctx)?;
     Ok(true)
+}
+
+// Checkout already has the target tree. Compute just the TREE extension,
+// reusing clean subtrees; never write objects (including the empty tree).
+fn checkout_cache<H: HashKind>(
+    store: &Store<'_, H>,
+    index: &fori_index::Image<H>,
+    plan: &fori_work::checkout::Plan<'_, H>,
+    target: Id<H>,
+) -> Result<Vec<u8>> {
+    struct CacheOnly<'a, H: HashKind>(&'a Store<'a, H>);
+    impl<H: HashKind> fori_diff::ReadTrees<H> for CacheOnly<'_, H> {
+        fn read_tree(&self, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
+            self.0.read_tree(id, buf)
+        }
+    }
+    impl<H: HashKind> fori_diff::PublishTrees<H> for CacheOnly<'_, H> {
+        fn verify(&self, _: &[Id<H>]) -> Result<()> {
+            Ok(())
+        }
+        fn store(&self, data: &[u8]) -> Result<Id<H>> {
+            hash_object(ObjectKind::Tree, data)
+        }
+    }
+    let mut edits = Vec::with_capacity(plan.edits.len());
+    for (name, change) in &plan.edits {
+        let path = name.as_bytes();
+        edits.push(match change {
+            Change::Replace(None) => fori_index::Edit::Remove(path),
+            Change::Replace(Some(item)) => fori_index::Edit::Put(fori_index::Entry {
+                path,
+                stage: 0,
+                id: item.id,
+                mode: item.mode,
+                flags: Default::default(),
+                stat: Default::default(),
+            }),
+            _ => return Err(Error::invalid("unexpected checkout cache edit")),
+        });
+    }
+    let splice = index.splice(&edits, &Default::default())?;
+    let (actual, payload) = fori_diff::trees_for_splice(&CacheOnly(store), &splice)?;
+    if actual != target {
+        return Err(Error::corrupt("checkout tree does not match target"));
+    }
+    Ok(payload)
 }
 
 fn untracked_reset(path: &[u8]) -> Error {

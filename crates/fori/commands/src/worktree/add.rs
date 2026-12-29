@@ -1,11 +1,7 @@
 //! Create an independent registration and populate its index through the same
 //! one-tree checkout as reset --hard. Never backdate the new worktree files.
 use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, fs, refs};
-use crate::{
-    branch,
-    effects::hooks::{Hook, Outcome},
-    reset, revision,
-};
+use crate::{branch, effects::hooks::Hook, reset, revision};
 use fori_core::{FileMode, TempFile};
 use fori_refs::{Change, Edit, Expected, Follow};
 use fori_repo::{RefStorage, Repository};
@@ -398,10 +394,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             // Post-checkout failure must retain the finished registration.
             pending.finish(locked)?;
             let old = fori_core::Id::<H>::null().hex();
-            if child.hook(Hook::WorktreeCheckout(old.as_str(), id.hex().as_str()))? == Outcome::Veto {
-                return Ok(ExitStatus::Failure);
-            }
-            return Ok(ExitStatus::Success);
+            let (_, code) = child.hook_status(Hook::WorktreeCheckout(old.as_str(), id.hex().as_str()))?;
+            return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
         }
     }
     pending.finish(locked)?;

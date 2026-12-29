@@ -33,6 +33,7 @@ struct Options<'a> {
     branch: Option<&'a [u8]>,
     mirror: bool,
     filter: bool,
+    reject_shallow: bool,
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
     no_checkout: bool,
@@ -64,7 +65,7 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (cwd, config, out, overrides) = (ctx.cwd.as_path(), &ctx.config, &mut *ctx.out, ctx.overrides.as_slice());
-    let mut opts = Options::default();
+    let mut opts = Options { reject_shallow: config.boolean("clone.rejectshallow", false)?, ..Options::default() };
     let mut single = None;
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     while let Some(arg) = args.next_if(|s| s.starts_with(b"-")) {
@@ -85,7 +86,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--depth" => {
                 opts.depth = Some(fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?))
             }
-            b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
+            b"--ref-storage-format" | b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
+            b"--object-storage-format" => opts.init.object_storage = Some(required()?),
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
             b"--" => break,
             b"--bare" => opts.init.bare = true,
@@ -101,6 +103,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--no-tags" => opts.no_tags = true,
             b"-l" | b"--local" => opts.local = Some(true),
             b"--no-local" => opts.local = Some(false),
+            b"--reject-shallow" => opts.reject_shallow = true,
+            b"--no-reject-shallow" => opts.reject_shallow = false,
             b"--no-hardlinks" => opts.copy = true,
             _ => return Err(Error::unsupported("clone option")),
         }
@@ -134,7 +138,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             if opts.filter {
                 eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
             }
-            if opts.depth.take().is_some() {
+            if opts.depth.is_some() {
                 eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
             }
             let repo = Repository::discover(&dir, &[])?;
@@ -146,11 +150,21 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             if layout.partial_clone.is_some()
                 || !layout.alternates.is_empty()
                 || layout.objects_dir.join("info/alternates").exists()
-                || layout.common_dir.join("shallow").exists()
             {
-                return Err(Error::unsupported("local clone of partial, alternate or shallow database"));
+                return Err(Error::unsupported("local clone of partial or alternate database"));
             }
-            local = Some(layout.objects_dir.clone());
+            // Git builtin/clone.c: never hardlink a shallow object store.
+            if layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))? {
+                if opts.reject_shallow {
+                    return Err(Error::invalid("source repository is shallow, reject to clone."));
+                }
+                if opts.local == Some(true) {
+                    eprintln!("warning: source repository is shallow, ignoring --local");
+                }
+            } else {
+                opts.depth = None;
+                local = Some(layout.objects_dir.clone());
+            }
         }
     }
     let remote = Remote { name, url, merge: Vec::new() };
@@ -178,11 +192,15 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     if opts.depth.is_some() && !session.supports_depth() {
         return Err(Error::unsupported("server lacks v2 shallow support"));
     }
-    if !session.shallow.is_empty() {
-        return Err(Error::unsupported("shallow clone source"));
+    if opts.reject_shallow && !session.shallow.is_empty() {
+        return Err(Error::invalid("source repository is shallow, reject to clone."));
     }
     let find = |name: &[u8]| listing.advertised().find_map(|(key, id)| (key == name).then_some(id));
-    let mut branch = listing.head.clone();
+    let empty = listing.advertised().next().is_none();
+    let mut branch = listing
+        .head
+        .clone()
+        .or_else(|| empty.then(|| [b"refs/heads/".as_slice(), &init::default_branch(config)].concat()));
     let mut tag = None;
     if let Some(short) = opts.branch {
         let full = [b"refs/heads/", short].concat();
@@ -216,11 +234,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     };
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
     let selection = Spec::fetch(&mapping)?;
-    let plan = if listing.advertised().next().is_none() {
-        Plan::default()
-    } else {
-        Plan::select(&listing, &remote, &[], &[selection], tags)?
-    };
+    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags)? };
     let origin = init::Origin {
         name: remote.name,
         url: &remote.url,
@@ -251,6 +265,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     let store = ctx.objects::<H>()?;
     let mut tips: Vec<_> = plan.rows.iter().map(|row| row.id).chain(head).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
+    options.clone_source(opts.reject_shallow);
     if opts.filter {
         receive::register(&ctx, remote.name)?;
         if local.is_none() && !session.supports_filter() {

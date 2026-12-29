@@ -1,4 +1,4 @@
-mod format;
+pub(super) mod format;
 mod worktree;
 use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};

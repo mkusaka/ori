@@ -1,5 +1,7 @@
-//! Foreground housekeeping. Resolve settings and prepare replacements before
+//! Housekeeping. Resolve settings and prepare replacements before
 //! advertising a PID; a competing collector must not inherit our cleanup.
+use crate::effects::hooks::{Hook, Outcome};
+use crate::maintenance::background;
 use crate::prune_packed::{Stamp, catalogs};
 use crate::{Context, ExitStatus, commit_graph, prune, reflog, refs, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
@@ -21,6 +23,19 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    start(ctx, args, None)
+}
+
+pub(super) fn maintenance(ctx: &mut Context<'_>, invocation: crate::maintenance::Invocation) -> Result<ExitStatus> {
+    start(ctx, &[], Some(invocation))
+}
+
+fn start(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    invocation: Option<crate::maintenance::Invocation>,
+) -> Result<ExitStatus> {
+    let (child, args) = background::enter(args)?;
     let cfg = &ctx.repo.config;
     let mut date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago");
     let mut opts = Options {
@@ -52,9 +67,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     opts.expiry = prune::expiry(date)?;
+    if let Some(task) = invocation {
+        opts.auto = task.auto;
+        opts.quiet = task.quiet;
+        opts.detach = Some(false);
+    } else if !child && opts.detach.unwrap_or(opts.auto && cfg.boolean("gc.autodetach", true)?) {
+        if opts.auto
+            && match ctx.repo.layout.format {
+                Format::Sha1 => automatic::<Sha1>(ctx)?.is_none(),
+                Format::Sha256 => automatic::<Sha256>(ctx)?.is_none(),
+            }
+        {
+            return Ok(ExitStatus::Success);
+        }
+        return background::spawn(ctx, "gc", args);
+    }
     match ctx.repo.layout.format {
-        Format::Sha1 => collect::<Sha1>(ctx, opts),
-        Format::Sha256 => collect::<Sha256>(ctx, opts),
+        Format::Sha1 => collect::<Sha1>(ctx, opts, invocation),
+        Format::Sha256 => collect::<Sha256>(ctx, opts, invocation),
     }
 }
 
@@ -91,14 +121,14 @@ fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
     Ok(loose.then_some(false))
 }
 
-fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
+fn collect<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: Options,
+    invocation: Option<crate::maintenance::Invocation>,
+) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let full = if opts.auto {
         let Some(full) = automatic::<H>(ctx)? else { return Ok(ExitStatus::Success) };
-        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-        if hooks.find("pre-auto-gc").is_some() || hooks.configured("pre-auto-gc")?.next().is_some() {
-            return Err(Error::unsupported("pre-auto-gc hook"));
-        }
         full
     } else {
         true
@@ -115,25 +145,34 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStat
             && stamp.seconds() >= 0
             && stamp.seconds() as u64 >= cutoff
         {
+            let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
             eprintln!(
-                "warning: The last gc run reported the following. Please correct the root cause and remove {}",
-                log.display()
+                "warning: The last gc run reported the following. Please correct the root cause\nand remove {}\nAutomatic cleanup will not be performed until the file is removed.\n",
+                log.strip_prefix(base).unwrap_or(&log).display()
             );
             let mut file = fs::File::open(&log).map_err(|e| Error::io("read gc log", &log, e))?;
             std::io::copy(&mut file, &mut std::io::stderr()).map_err(|e| Error::io("report gc log", &log, e))?;
+            eprintln!();
             return Ok(ExitStatus::Success);
         }
-        return Err(Error::unsupported("detached gc"));
     }
     if active(&path, host.as_bytes(), opts.auto)? {
         return Ok(ExitStatus::Success);
     }
-    for name in ["rr-cache", "worktrees"] {
-        let dir = common.join(name);
-        if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))?
-            && fs::read_dir(&dir).map_err(|e| Error::io("list", &dir, e))?.next().is_some()
+    let dir = common.join("rr-cache");
+    if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))?
+        && fs::read_dir(&dir).map_err(|e| Error::io("list", &dir, e))?.next().is_some()
+    {
+        return Err(Error::unsupported("rerere gc"));
+    }
+    // Healthy or locked registrations do not need worktree pruning. Keep
+    // missing registrations and their indexes until we can expire them.
+    let registrations = crate::worktree::registrations(ctx)?;
+    for dir in crate::fsck::worktrees(&ctx.repo.layout)?.into_iter().skip(1) {
+        if Stamp::get(&dir.join("locked"))?.is_none()
+            && !registrations.iter().any(|wt| wt.dir == dir && wt.root.join(".git").is_file())
         {
-            return Err(Error::unsupported("worktree or rerere gc"));
+            return Err(Error::unsupported("stale worktree gc"));
         }
     }
     if cfg.get("gc.bigpackthreshold").is_some()
@@ -142,49 +181,79 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStat
     {
         return Err(Error::unsupported("gc pack tuning"));
     }
-    let pack_refs = cfg.boolean("gc.packrefs", true)?;
+    let pack_refs = match cfg.get("gc.packrefs") {
+        Some(value) if value.eq_ignore_ascii_case(b"notbare") => ctx.repo.layout.worktree.is_some(),
+        _ => cfg.boolean("gc.packrefs", true)?,
+    };
+    let expire_logs = !["gc.reflogexpire", "gc.reflogexpireunreachable"]
+        .iter()
+        .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
     let graph = cfg.boolean("gc.writecommitgraph", true)?;
     if graph {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
     prune::check_layout(ctx)?;
-    refs::verify_stores::<H>(ctx, false)?;
-    let expire = [OsString::from("expire"), "--all".into(), "--dry-run".into()];
-    let status = reflog::run(ctx, &expire)?;
-    if status != ExitStatus::Success {
-        return Ok(status);
-    }
-    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry)?;
+    crate::maintenance::preflight_refs::<H>(ctx)?;
+    let mut horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
+    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs)?;
+    let _maintenance = if let Some(task) = invocation {
+        let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+        Some(lock)
+    } else {
+        if opts.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
+            return Ok(ExitStatus::Success);
+        }
+        None
+    };
     let Some(_pid) = Guard::take(&ctx.repo.layout.common_dir.join("gc.pid"), host.as_bytes(), opts.auto)? else {
         return Ok(ExitStatus::Success);
     };
     if opts.auto && !opts.quiet {
-        eprintln!("Auto packing the repository for optimum performance.\nSee \"git help gc\" for manual housekeeping.");
+        let where_ = if opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?) { " in background" } else { "" };
+        eprintln!(
+            "Auto packing the repository{where_} for optimum performance.\nSee \"git help gc\" for manual housekeeping."
+        );
     }
     if pack_refs {
-        let status = refs::pack(ctx, &["--all".into(), "--prune".into()])?;
+        let mut args = vec!["--all".into(), "--prune".into()];
+        if opts.auto {
+            args.push("--auto".into());
+        }
+        let status = refs::pack(ctx, &args)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
     }
-    let status = reflog::run(ctx, &["expire".into(), "--all".into()])?;
-    if status != ExitStatus::Success {
-        return Ok(status);
+    if expire_logs {
+        let status = reflog::run(ctx, &["expire".into(), "--all".into()])?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
     }
-    let status = prepared.run(ctx)?;
-    if status != ExitStatus::Success {
-        return Ok(status);
-    }
-    if opts.expiry != 0 {
-        prune::gc::<H>(ctx, opts.expiry)?;
-    }
-    if graph && let Err(e) = commit_graph::gc(ctx) {
-        eprintln!("warning: could not write commit-graph: {e}");
-    }
-    if old_log.is_some_and(|s| s.matches(&log)) {
-        let _ = fs::remove_file(log);
-    }
-    Ok(ExitStatus::Success)
+    let log_lock = if invocation.is_some_and(|task| task.child) {
+        background::release(None)?
+    } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
+        background::release(Some(&log))?
+    } else {
+        None
+    };
+    let result = (|| {
+        let status = prepared.run(ctx, Some(&mut horizon))?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+        if opts.expiry != 0 {
+            horizon.prune(ctx, opts.expiry)?;
+        }
+        if graph && let Err(e) = commit_graph::gc(ctx) {
+            eprintln!("warning: could not write commit-graph: {e}");
+        }
+        if old_log.is_some_and(|s| s.matches(&log)) {
+            let _ = fs::remove_file(log);
+        }
+        Ok(ExitStatus::Success)
+    })();
+    background::finish(log_lock, result)
 }
 
 fn active(path: &Path, host: &[u8], auto: bool) -> Result<bool> {

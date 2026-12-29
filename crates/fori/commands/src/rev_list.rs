@@ -19,6 +19,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) sides: bool,
     pub(crate) objects: bool,
     no_names: bool,
+    patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
 fn time(value: &[u8]) -> Result<u64> {
@@ -92,7 +93,17 @@ impl<'a> Listing<'a> {
                 _ => list.revs.push(arg),
             }
         }
-        for path in first_path.into_iter().chain(args) {
+        let paths = first_path.into_iter().chain(args);
+        if paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b))) {
+            let args: Vec<_> = paths.map(|p| OsStr::from_bytes(p).to_owned()).collect();
+            let spec = fori_repo::Pathspec::parse(prefix, &args)?;
+            if spec.needs_attributes() {
+                return Err(Error::unsupported("history attribute pathspec"));
+            }
+            list.patterns = Some(std::sync::Arc::new(spec));
+            return Ok(list);
+        }
+        for path in paths {
             if !explicit
                 && (path.starts_with(b"-") || ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err())
             {
@@ -100,9 +111,6 @@ impl<'a> Listing<'a> {
             }
             if path.is_empty() {
                 return Err(Error::invalid("empty pathspec"));
-            }
-            if path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)) {
-                return Err(Error::unsupported("non-literal pathspec"));
             }
             let full = if path.starts_with(b"/") {
                 let relative = crate::ls_files::within(ctx.root()?, std::path::Path::new(OsStr::from_bytes(path)))?;
@@ -116,6 +124,23 @@ impl<'a> Listing<'a> {
             opts.paths.push(full);
         }
         Ok(list)
+    }
+
+    pub(crate) fn filter<'s, H: HashKind>(
+        &self,
+        history: &mut fori_history::History<'s, H>,
+        store: &'s fori_odb::ObjectStore<H>,
+    ) {
+        if let Some(spec) = self.patterns.clone() {
+            history.filter_trees(move |old, new| {
+                let mut hit = false;
+                fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+                    hit = hit || spec.matches(change.path, None)?;
+                    Ok(())
+                })?;
+                Ok(hit)
+            });
+        }
     }
 }
 
@@ -154,6 +179,7 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     };
     let mut total = 0usize;
     let mut left_count = 0usize;
+    list.filter(&mut history, &store);
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     let mut page = fori_history::Page::default();
     let mut bytes = Vec::new();

@@ -3,6 +3,7 @@
 //! moves we must not roll it back, even if final index publication fails.
 mod maintenance;
 mod message;
+pub(super) use message::repair_utf8;
 pub(crate) mod summary;
 
 use crate::effects::refs;
@@ -357,7 +358,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     body.push(b'\n');
     body.extend_from_slice(&message);
     if encoding.is_none() {
-        message::repair_utf8(&mut body);
+        repair_utf8(&mut body);
     }
     if let Some(key) = signing {
         let signature = crate::signature::sign(ctx, &body, Some(key))?;
@@ -406,7 +407,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     Ok(ExitStatus::Success)
 }
 
-fn insert_signature(body: &mut Vec<u8>, signature: &[u8], format: Format) -> Result<()> {
+pub(super) fn insert_signature(body: &mut Vec<u8>, signature: &[u8], format: Format) -> Result<()> {
     let separator = body.windows(2).position(|w| w == b"\n\n").ok_or_else(|| Error::corrupt("commit headers"))?;
     let text = body.split_off(separator.saturating_add(1));
     body.extend_from_slice(match format {

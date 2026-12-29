@@ -56,7 +56,7 @@ impl Input<'_> {
                 }
             }
         }
-        if self.pop() != Some(b']') {
+        if key.is_empty() || self.pop() != Some(b']') {
             return Err(syntax());
         }
         key.push(b'.');

@@ -3,6 +3,7 @@
 
 mod add;
 mod alias;
+mod apply;
 mod blame;
 mod branch;
 mod cat_file;
@@ -16,6 +17,7 @@ mod clone;
 pub(crate) mod colour;
 mod commit;
 mod commit_graph;
+mod commit_tree;
 mod config;
 mod count_objects;
 mod describe;
@@ -23,6 +25,7 @@ mod diff;
 mod diff_tree;
 mod effects;
 mod fetch;
+mod fetch_pack;
 mod for_each_ref;
 mod fsck;
 mod gc;
@@ -33,6 +36,7 @@ mod init;
 mod log;
 mod ls_files;
 mod ls_remote;
+mod ls_tree;
 mod mail;
 mod maintenance;
 mod merge;
@@ -42,6 +46,7 @@ mod merge_tree;
 mod mktree;
 mod monitor;
 mod multi_pack_index;
+mod mv;
 mod name_rev;
 mod notes;
 mod options;
@@ -51,6 +56,7 @@ mod patch_id;
 mod pretty;
 mod prune;
 mod prune_packed;
+mod pull;
 mod push;
 mod ranges;
 mod read_tree;
@@ -68,6 +74,7 @@ mod rm;
 mod sequence;
 mod shortlog;
 mod show;
+mod show_index;
 mod show_ref;
 mod signature;
 mod stage;
@@ -78,9 +85,11 @@ mod switch;
 mod tag;
 mod transfer;
 mod unpack_objects;
+mod update_index;
 mod update_ref;
 mod var;
 mod verify_pack;
+mod version;
 mod work_path;
 mod working;
 mod worktree;
@@ -210,6 +219,8 @@ fn unsupported_standalone(_: &mut Standalone<'_>, _: &[OsString]) -> Result<Exit
 
 const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"init", init::run, Nothing),
+    (b"init-db", init::run, Nothing),
+    (b"version", version::run, Nothing),
     (b"clone", clone::run, Nothing),
     (b"check-ref-format", refs::check, RepositoryIfThere(refs::standalone)),
     (b"var", var::run, RepositoryIfThere(var::standalone)),
@@ -227,19 +238,25 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"gc", gc::run),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
+    (b"fsck-objects", fsck::run),
     (b"blame", blame::run),
+    (b"pickaxe", blame::run),
     (b"branch", branch::run),
     (b"pack-refs", refs::pack),
     (b"notes", notes::run),
     (b"reflog", reflog::run),
     (b"refs", refs::run),
+    (b"show-index", show_index::run, RepositoryIfThere(show_index::standalone)),
     (b"show-ref", show_ref::run),
     (b"stash", stash::run),
     (b"status", status::run),
     (b"add", add::run),
+    (b"stage", add::run),
+    (b"apply", apply::run),
     (b"read-tree", read_tree::run),
     (b"reset", reset::run),
     (b"restore", restore::run),
+    (b"mv", mv::run),
     (b"rm", rm::run),
     (b"clean", clean::run),
     (b"switch", switch::run),
@@ -250,6 +267,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"shortlog", shortlog::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
     (b"tag", tag::run),
+    (b"update-index", update_index::run),
     (b"update-ref", update_ref::run),
     (b"symbolic-ref", update_ref::symbolic),
     (b"diff", diff_tree::diff, RepositoryIfThere(unsupported_standalone)),
@@ -260,6 +278,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"diff-files", diff_tree::files),
     (b"commit", commit::run),
     (b"commit-graph", commit_graph::run),
+    (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
     (b"verify-pack", verify_pack::run, RepositoryIfThere(verify_pack::standalone)),
     (b"config", config::run, RepositoryIfThere(config::standalone)),
@@ -281,9 +300,13 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"prune-packed", prune_packed::run),
     (b"repack", repack::run),
     (b"ls-files", ls_files::run),
+    (b"ls-tree", ls_tree::run),
     (b"log", log::run),
     (b"show", log::show),
     (b"fetch", fetch::run),
+    (b"fetch-pack", fetch_pack::run),
+    (b"send-pack", push::send_pack),
+    (b"pull", pull::run),
     (b"push", push::run),
     (b"ls-remote", ls_remote::run, RepositoryIfThere(ls_remote::standalone)),
     (b"remote", remote::run),

@@ -12,10 +12,55 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    pull(ctx, args, b"")
+}
+
+pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
+    let action = (!action.is_empty()).then_some(action);
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args),
-        Format::Sha256 => execute::<Sha256>(ctx, args),
+        Format::Sha1 => execute::<Sha1>(ctx, args, action),
+        Format::Sha256 => execute::<Sha256>(ctx, args, action),
     }
+}
+
+pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
+    let opts = options::parse(ctx, args)?;
+    if opts.commit
+        && (ctx.repo.config.boolean("commit.gpgsign", false)? || ctx.repo.config.get("i18n.commitencoding").is_some())
+    {
+        return Err(Error::unsupported("merge commit signing or encoding"));
+    }
+    if opts.stat && !opts.quiet {
+        super::stat::prepare(ctx)?;
+    }
+    crate::rerere::enabled(ctx)?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => check_index::<Sha1>(ctx).map(|_| ()),
+        Format::Sha256 => check_index::<Sha256>(ctx).map(|_| ()),
+    }
+}
+
+fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<(Id<H>, Vec<u8>)> {
+    let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
+    if !path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?.is_file() {
+        return Err(Error::invalid("invalid FETCH_HEAD"));
+    }
+    let raw = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+    let mut selected = None;
+    for line in raw.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+        let mut fields = line.splitn(3, |b| *b == b'\t');
+        let id = Id::parse(fields.next().unwrap_or_default())?;
+        match fields.next() {
+            Some(b"not-for-merge") => continue,
+            Some(b"") => {}
+            _ => return Err(Error::invalid("malformed FETCH_HEAD")),
+        }
+        let description = fields.next().ok_or_else(|| Error::invalid("missing FETCH_HEAD description"))?;
+        if selected.replace((id, description.to_vec())).is_some() {
+            return Err(Error::unsupported("octopus merge"));
+        }
+    }
+    selected.ok_or_else(|| Error::invalid("no merge head in FETCH_HEAD"))
 }
 
 fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, before: Id<H>) -> Result<()> {
@@ -30,7 +75,22 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
     refs::publish(ctx, store, &[edit], false)
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+fn check_index<H: HashKind>(ctx: &Context<'_>) -> Result<stage::Snapshot<H>> {
+    let layout = &ctx.repo.layout;
+    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"] {
+        let path = layout.git_dir.join(file);
+        if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
+            return Err(Error::unsupported("operation in progress"));
+        }
+    }
+    let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
+    super::preflight::index(ctx, &snapshot.index)?;
+    if snapshot.index.conflicts().len() > 0 {
+        return Err(Error::invalid("Merging is not possible because you have unmerged files."));
+    }
+    Ok(snapshot)
+}
+fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option<&[u8]>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     if let [arg] = args
         && arg == "--continue"
@@ -52,26 +112,23 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         sequence::finish_merge(ctx, &*store)?;
         return Ok(ExitStatus::Success);
     }
-    let opts = options::parse(ctx, args)?;
+    let mut opts = options::parse(ctx, args)?;
+    opts.action = action;
     let rerere = crate::rerere::enabled(ctx)?;
+    let hex;
+    if opts.name == b"FETCH_HEAD" {
+        let (id, description) = fetched::<H>(ctx)?;
+        hex = id.hex();
+        opts.name = hex.as_bytes();
+        opts.fetched = Some(description);
+    }
     let name = opts.name;
     let objects = ctx.objects::<H>()?;
     let head = RefName::new(b"HEAD")?;
     let resolved = store.resolve(head)?;
     let before = resolved.id.ok_or_else(|| Error::unsupported("merge into unborn branch"))?;
     let next = ranges::commit(ctx, &objects, name)?;
-    let layout = &ctx.repo.layout;
-    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"] {
-        let path = layout.git_dir.join(file);
-        if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
-            return Err(Error::unsupported("operation in progress"));
-        }
-    }
-    let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
-    super::preflight::index(ctx, &snapshot.index)?;
-    if snapshot.index.conflicts().len() > 0 {
-        return Err(Error::invalid("Merging is not possible because you have unmerged files."));
-    }
+    let snapshot = check_index::<H>(ctx)?;
     let mut graph = ranges::history(ctx, &objects)?;
     if graph.is_ancestor(next, before)? {
         original(ctx, &*store, before)?;
@@ -226,8 +283,11 @@ fn finish<H: HashKind>(
     if !opts.quiet {
         ctx.line(text)?;
     }
-    let action = std::env::var_os("GIT_REFLOG_ACTION")
-        .map_or_else(|| [b"merge ".as_slice(), name].concat(), |s| s.as_bytes().to_vec());
+    let name = if opts.fetched.is_some() { b"FETCH_HEAD".as_slice() } else { name };
+    let action = std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
+        || opts.action.map_or_else(|| [b"merge ".as_slice(), name].concat(), <[u8]>::to_vec),
+        |s| s.as_bytes().to_vec(),
+    );
     let message = [action.as_slice(), b": ", text].concat();
     let update = Edit {
         name: head,

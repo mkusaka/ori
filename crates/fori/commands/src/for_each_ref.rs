@@ -296,8 +296,19 @@ fn list<H: HashKind>(
         Ok(())
     })?;
     let names: Vec<_> = pages.iter().flat_map(RefPage::rows).collect();
-    let objects =
-        Objects { store: &store, minimum: revision::minimum(&ctx.repo.config, &store)?, raw: Vec::new(), loaded: None };
+    // Computing the default abbreviation opens every pack index. A plain
+    // branch listing and the default full-id ref format never use it.
+    let abbreviated = q
+        .format
+        .atoms()
+        .chain(q.sorts.iter().map(|s| s.atom))
+        .any(|a| matches!(a.key, b"objectname" | b"parent" | b"tree") && a.arg == b"short");
+    let minimum = if abbreviated || ctx.repo.config.get("core.abbrev").is_some_and(|v| v != b"auto") {
+        revision::minimum(&ctx.repo.config, &store)?
+    } else {
+        usize::MAX
+    };
+    let objects = Objects { store: &store, minimum, raw: Vec::new(), loaded: None };
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
     let tracking = if needs_tracking { tracking::read(&ctx.repo.config)? } else { Vec::new() };
     let mut worktrees = std::collections::BTreeMap::new();

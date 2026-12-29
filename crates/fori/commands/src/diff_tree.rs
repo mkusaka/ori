@@ -2,6 +2,7 @@
 //! output require a complete queue; raw and patch output can drain by page.
 mod batch;
 mod colour;
+mod combined;
 pub(crate) mod options;
 pub(crate) mod queue;
 mod render;
@@ -89,9 +90,6 @@ impl<H: HashKind> Output<'_, H> {
         self.selected(c, false)
     }
     fn selected(&mut self, c: Change<'_, H>, unknown: bool) -> Result<()> {
-        if c.unmerged && self.opts.bodies() && (!self.opts.cached || self.opts.summary()) {
-            return Err(Error::unsupported("unmerged patch"));
-        }
         self.queue.add(c, self.opts.reverse);
         if let Some(p) = self.queue.pairs.last_mut() {
             p.unknown = unknown;
@@ -293,6 +291,7 @@ impl LogDiff {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut candidates = Queue::default();
+        let mut second = Vec::new();
         let mut data = Vec::new();
         if self.opts.patch || self.opts.names != Names::None {
             for (ordinal, parent) in commit.parents().enumerate() {
@@ -308,38 +307,45 @@ impl LogDiff {
                         candidates.paths.get(a.path.clone()).cmp(&candidates.paths.get(b.path.clone()))
                     });
                 } else {
-                    let mut common = vec![false; candidates.pairs.len()];
+                    let mut common = vec![None; candidates.pairs.len()];
                     tree_to_tree(&stage::Store(store), Some(base), Some(commit.tree), |c| {
                         if let Ok(i) = candidates
                             .pairs
                             .binary_search_by(|p| candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path))
                             && let Some(flag) = common.get_mut(i)
                         {
-                            *flag = true;
+                            *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
                         }
                         Ok(())
                     })?;
+                    second.clear();
                     let mut common = common.into_iter();
-                    candidates.pairs.retain(|_| common.next().unwrap_or(false));
+                    candidates.pairs.retain(|_| {
+                        if let Some(item) = common.next().flatten() {
+                            second.push(item);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
                 if candidates.pairs.is_empty() {
                     break;
                 }
             }
-            if !candidates.pairs.is_empty() {
-                return Err(Error::unsupported("combined merge patch"));
+            if !candidates.pairs.is_empty() && commit.parents().count() > 2 {
+                return Err(Error::unsupported("octopus combined patch"));
             }
         }
         if self.opts.summary() {
             let opts = Options { patch: false, names: Names::None, colour: self.opts.colour.clone(), ..self.opts };
             let base = commit.parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
-            candidates.clear();
             let mut output = Output {
                 store,
                 opts: &opts,
                 paths: &self.paths,
                 batches: Batches::new(store, minimum, false, self.high),
-                queue: candidates,
+                queue: Queue::default(),
                 render: Render::default(),
                 out,
                 header: None,
@@ -347,6 +353,14 @@ impl LogDiff {
             };
             tree_to_tree(&stage::Store(store), base, Some(commit.tree), |c| output.push(c))?;
             output.flush()?;
+        }
+        if !out.is_empty() && !candidates.pairs.is_empty() {
+            out.push(b'\n');
+        }
+        for (pair, other) in candidates.pairs.iter().zip(second) {
+            let path = queue::name(&candidates.paths, pair.path.clone())?;
+            combined::Combined { path, parents: [pair.old, other], result: pair.new, work: None }
+                .render(store, &self.opts, self.high, minimum, false, out)?;
         }
         Ok(())
     }

@@ -22,6 +22,7 @@ fn matrix() {
             .env("FORI_GIT", git)
             .env("FORI_CLEAN_CHILD", "1")
             .args(["--exact", "matrix"])
+            .args(env::args().filter(|arg| arg == "--nocapture"))
             .status()
             .unwrap();
         fs::remove_dir_all(tmp).unwrap();
@@ -63,12 +64,17 @@ fn matrix() {
     }
     drop(worker);
     assert_eq!(fs::read("starts").unwrap(), b"x");
-    let output = Command::new(&git)
-        .args(["-c", proc, "-c", required, "hash-object", "--path=process2", "process2"])
-        .output()
-        .unwrap();
+    let output =
+        Command::new(&git).args(["-c", proc, "-c", required, "hash-object", "process1", "process2"]).output().unwrap();
     assert!(output.status.success());
-    assert_eq!(hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(), output.stdout.trim_ascii_end());
+    let id = hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap();
+    assert_eq!(output.stdout, format!("{id}\n{id}\n").as_bytes());
+    let starts = fs::read("starts").unwrap();
+    assert_eq!(starts, b"xx");
+    eprintln!(
+        "required process v2: clean, reject, clean; {} process starts total (one fori, one Git), both hashes {id}",
+        starts.len()
+    );
     let mut smudge = fori_work::SmudgeFilters::default();
     let meta = fori_work::FilterMeta {
         reference: Some(b"refs/heads/main"),
@@ -223,6 +229,7 @@ fn matrix() {
                 .output()
                 .unwrap();
             assert_eq!(reference.status.success(), result.is_ok(), "{name}, {eol}, {input:?}");
+            eprintln!("{safe} {setting} {name} {input:?}: Git and fori accepted={}", result.is_ok());
             match result {
                 Ok(_) => assert_eq!(
                     hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(),
@@ -260,12 +267,20 @@ fn matrix() {
         hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(),
         reference.stdout.trim_ascii_end()
     );
+    eprintln!(
+        "required clean -> ISO-8859-1 -> LF -> ident: git hash-object matched {}",
+        String::from_utf8_lossy(reference.stdout.trim_ascii_end())
+    );
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";
         let repo = Repository::discover(Path::new("."), &[setting.clone().into(), filter.into()]).unwrap();
         let mut cleaner = Cleaner::new(&repo, &index).unwrap();
-        assert!(cleaner.preflight(b"unsupported").is_err());
+        let error = cleaner.preflight(b"unsupported").unwrap_err();
+        assert!(matches!(error.reason(), fori_core::Reason::Unsupported(_)));
+        assert!(error.to_string().contains("UNKNOWN-TEST"));
+        eprintln!("preflight refused before conversion: {error}");
+        let mut cases = 0;
         for (name, input) in [
             ("forced", b"$Id: here $\r\n$Id: \n$\r\n".as_slice()),
             ("auto", b"a\r\nb\n"),
@@ -294,6 +309,8 @@ fn matrix() {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             let hash = hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap();
             assert_eq!(hash.hex().as_bytes(), out.stdout.trim_ascii_end(), "{name} {mode}");
+            cases += 1;
         }
+        eprintln!("git hash-object --path matched {cases} inputs for {setting}");
     }
 }

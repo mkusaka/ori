@@ -1,0 +1,166 @@
+//! Move the index entry, not the worktree contents: unstaged edits must
+//! remain unstaged at the new path.
+use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path, working};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use rustix::{
+    fs::{self, AtFlags, FileType, RenameFlags},
+    io::Errno,
+};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Options {
+    dry: bool,
+    force: bool,
+    verbose: bool,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut paths = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        let word = arg.as_bytes();
+        if !literal && word.starts_with(b"-") {
+            match word {
+                b"--" => literal = true,
+                b"--force" => opts.force = true,
+                b"--dry-run" => opts.dry = true,
+                b"--verbose" => opts.verbose = true,
+                _ => {
+                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
+                        match ch {
+                            b'f' => opts.force = true,
+                            b'v' => opts.verbose = true,
+                            b'n' => opts.dry = true,
+                            _ => return Err(Error::unsupported("mv option")),
+                        }
+                    }
+                }
+            }
+        } else {
+            paths.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+        }
+    }
+    if paths.len() < 2 {
+        return Ok(ExitStatus::Usage);
+    }
+    let [from, to] = paths.as_slice() else { return Err(Error::unsupported("multiple move sources")) };
+    match ctx.repo.layout.format {
+        Format::Sha1 => rename::<Sha1>(ctx, &opts, from, to),
+        Format::Sha256 => rename::<Sha256>(ctx, &opts, from, to),
+    }
+}
+
+fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &[u8]) -> Result<ExitStatus> {
+    let root = ctx.root()?;
+    if from.is_empty() {
+        return Err(Error::invalid("bad source"));
+    }
+    let src = work_path::parent(root, from)?;
+    let stat =
+        fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+    if !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
+        return Err(Error::unsupported("move directory or submodule"));
+    }
+    let mut dest = to.to_vec();
+    if to.is_empty() {
+        dest.extend_from_slice(src.leaf.as_bytes());
+    } else {
+        let p = work_path::parent(root, to)?;
+        if fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
+        {
+            dest.push(b'/');
+            dest.extend_from_slice(src.leaf.as_bytes());
+        }
+    }
+    if from == dest {
+        return Err(Error::invalid("source and destination are the same"));
+    }
+    let dst = work_path::parent(root, &dest)?;
+    match fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) if s.st_dev == stat.st_dev && s.st_ino == stat.st_ino => {
+            return Err(Error::unsupported("case-only or hardlinked move"));
+        }
+        Ok(s)
+            if opts.force
+                && matches!(FileType::from_raw_mode(s.st_mode), FileType::RegularFile | FileType::Symlink) => {}
+        Ok(_) => return Err(Error::invalid("destination exists")),
+        Err(Errno::NOENT) => (),
+        Err(e) => return Err(Error::io("stat", dst.leaf, e.into())),
+    }
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
+        return Err(Error::unsupported("move with sparse or unmerged index"));
+    }
+    let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;
+    if entry.flags.skip_worktree || entry.mode == 0o160000 || !base.index.directory(&dest).is_empty() {
+        return Err(Error::unsupported("move special index entry"));
+    }
+    if base.index.cursor().get(&dest, 0)?.is_some_and(|e| e.flags.skip_worktree || e.mode == 0o160000) {
+        return Err(Error::unsupported("move onto sparse entry or submodule"));
+    }
+    if opts.dry {
+        ctx.out
+            .write_all(&[b"Checking rename of '".as_slice(), from, b"' to '", &dest, b"'\n"].concat())
+            .map_err(output_error)?;
+    }
+    if opts.dry || opts.verbose {
+        ctx.out.write_all(&[b"Renaming ".as_slice(), from, b" to ", &dest, b"\n"].concat()).map_err(output_error)?;
+    }
+    if opts.dry {
+        return Ok(ExitStatus::Success);
+    }
+    let mut updates = working::Updates::for_image(&base);
+    let mut flags = entry.flags;
+    flags.fsmonitor_valid = false;
+    updates.push(from, working::Action::Remove);
+    updates.push(&dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    for &slot in base.index.racy() {
+        let e = base.index.entry(slot)?;
+        if e.mode & 0o170000 == 0o100000 {
+            cleaner.preflight(e.path)?;
+        }
+    }
+    let original = fori_work::FileStat::from(stat);
+    let mut data = Vec::new();
+    let clean = if !entry.flags.intent_to_add
+        && working::mode(&original, Some(entry.mode), working::policy(ctx)?)? == entry.mode
+    {
+        if entry.mode & 0o170000 == 0o100000 && cleaner.would_convert(&dest)? {
+            return Err(Error::unsupported("move with destination conversion"));
+        }
+        if entry.mode == 0o120000 {
+            cleaner.read(from, &original, &mut data)?;
+        } else if !cleaner.read_raw(from, &mut data)? {
+            return Err(Error::invalid("move source changed"));
+        }
+        fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? == entry.id
+    } else {
+        false
+    };
+    drop(cleaner);
+    let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+    checked.publish_move(ctx, &dest, || {
+        let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+        if fori_work::FileStat::from(now).stat != original.stat {
+            return Err(Error::invalid("move source changed"));
+        }
+        let flags = if opts.force { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
+        fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, flags)
+            .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+        if clean && let Ok(s) = fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            let actual = fori_work::FileStat::from(s);
+            let mut expected = original.stat;
+            expected.ctime = actual.stat.ctime;
+            if actual.mode == original.mode && actual.stat == expected {
+                return Ok(Some(actual.stat));
+            }
+        }
+        Ok(None)
+    })?;
+    Ok(ExitStatus::Success)
+}

@@ -11,6 +11,7 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn all_ids(&self) -> Result<Vec<Id<H>>> {
         let mut ids = Vec::new();
         for idx in self.indexes(true)?.iter() {
+            idx.bulk()?;
             for i in 0..idx.count {
                 ids.push(idx.id(i)?);
             }
@@ -52,11 +53,8 @@ impl<H: HashKind> ObjectStore<H> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let order = idx.reverse()?;
-                let lookup = |offset| order.binary_search_by_key(&offset, |row| row.0).map_err(|_| bad());
-                let i = lookup(pos)?;
-                let end = match order.get(i + 1) {
-                    Some(row) => row.0,
+                let end = match idx.physical(pos)?.1 {
+                    Some(end) => end,
                     None => file
                         .metadata()
                         .map_err(|e| Error::io("stat", &idx.path, e))?
@@ -68,7 +66,7 @@ impl<H: HashKind> ObjectStore<H> {
                 let base = match entry {
                     Entry::Whole(_) => Id::null(),
                     Entry::Ref(id) => id,
-                    Entry::Ofs(offset) => idx.id(order.get(lookup(offset)?).ok_or_else(bad)?.1)?,
+                    Entry::Ofs(offset) => idx.id(idx.physical(offset)?.0)?,
                 };
                 return Ok((end.checked_sub(pos).ok_or_else(bad)?, base));
             }

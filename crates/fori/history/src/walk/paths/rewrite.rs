@@ -47,7 +47,7 @@ impl<H: HashKind> Paths<H> {
         excluded: &mut HashSet<Position>,
         options: &Options,
     ) -> Result<()> {
-        let simplify = options.simplify_merges && !options.paths.is_empty();
+        let simplify = options.simplify_merges && (history.tree_filter.is_some() || !options.paths.is_empty());
         if !simplify && !options.ancestry_path {
             return Ok(());
         }

@@ -290,13 +290,16 @@ cat .git/reported
     def bitmap(self):
         # Hold the hook cursor constant so the entire extension, including
         # dirty ordinals and EWAH framing, can be compared byte for byte.
-        def pair(args, names):
+        def pair(args, names, stamp):
             (self.root / '.git/reported').write_bytes(names)
             observations = []
             for tool in [self.g, self.f]:
                 index = self.root / '.git' / ('bitmap-' + tool.__name__)
                 if not index.exists():
                     shutil.copyfile(self.root / '.git/index', index)
+                # Each preceding command may have rewritten its own index on
+                # a different clock tick. Give both clients the same racy set.
+                os.utime(index, (stamp, stamp))
                 out = tool('-c', 'core.fsmonitor=.git/monitor', '-c', 'core.fsmonitorhookversion=2',
                            *args, index=index)
                 data = index.read_bytes()
@@ -304,22 +307,24 @@ cat .git/reported
                 size = int.from_bytes(data[start-4:start], 'big')
                 observations.append((out, data[start:start+size]))
             assert observations[0] == observations[1], (args, observations)
-        # Force the same racy slot on both clients, independent of the
-        # clock tick between commands. Stage and refresh treat it differently.
-        future = int(time.time()) + 7200
-        os.utime(self.root / 'base', (future, future))
+        # Stage and refresh treat racy entries differently. Exercise both
+        # sides of the second boundary for two slots, leaving base racy.
+        tick = int(time.time()) - 3600
+        for name in ('tracked', 'fresh'):
+            os.utime(self.root / name, (tick, tick))
+        os.utime(self.root / 'base', (tick + 1, tick + 1))
         self.g('update-index', '--refresh')
-        for stage in ('-u', '-A'):
-            pair(['add', stage], b'/\0')
-            pair(STATUS, b'')
-        pair(STATUS, b'')
+        for stage, stamp in [('-u', tick), ('-A', tick + 1)]:
+            pair(['add', stage], b'/\0', stamp)
+            pair(STATUS, b'', stamp)
+        pair(STATUS, b'', tick + 1)
         (self.root / 'base').write_text('changed once\n')
-        pair(STATUS, b'base\0')
-        pair(['add', '-u'], b'base\0')
-        pair(STATUS, b'')
+        pair(STATUS, b'base\0', tick + 1)
+        pair(['add', '-u'], b'base\0', tick + 1)
+        pair(STATUS, b'', tick + 1)
         (self.root / 'new').write_text('new\n')
-        pair(['add', '-A'], b'new\0')
-        pair(STATUS, b'')
+        pair(['add', '-A'], b'new\0', tick + 1)
+        pair(STATUS, b'', tick + 1)
         (self.root / 'new').unlink()
         self.g('reset', '--hard', 'HEAD')
         self.compare('bitmap cleanup', ['/'])

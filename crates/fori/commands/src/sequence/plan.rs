@@ -34,27 +34,38 @@ impl<H: HashKind> PublishTrees<H> for IndexTrees<'_, H> {
 
 pub(super) fn preview<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<(Id<H>, Plan<H>)> {
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    merge::preflight::index(ctx, &image.index)?;
-    if image.index.conflicts().len() > 0 {
+    preview_index(ctx, objects, &image.index)
+}
+pub(super) fn preview_index<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    index: &fori_index::Image<H>,
+) -> Result<(Id<H>, Plan<H>)> {
+    merge::preflight::index(ctx, index)?;
+    if index.conflicts().len() > 0 {
         return Err(Error::invalid("unmerged files"));
     }
     let source = IndexTrees { objects, pending: RefCell::default() };
-    let tree = fori_diff::trees_from_index(&source, &image.index)?;
+    let tree = fori_diff::trees_from_index(&source, index)?;
     Ok((tree, source.pending.into_inner()))
 }
 
-pub(super) fn start<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>) -> Result<(Id<H>, Plan<H>)> {
+pub(super) fn start<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    tip: Id<H>,
+    index: &fori_index::Image<H>,
+) -> Result<(Id<H>, Plan<H>)> {
     if machine.opts.no_commit {
-        return preview(ctx, machine.objects);
+        return preview_index(ctx, machine.objects, index);
     }
-    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    merge::preflight::index(ctx, &image.index)?;
-    if image.index.conflicts().len() > 0 {
+    merge::preflight::index(ctx, index)?;
+    if index.conflicts().len() > 0 {
         return Err(Error::invalid("unmerged files"));
     }
     let objects = machine.objects;
     let tree = revision::tree(objects, tip, &mut Vec::new())?;
-    if !fori_diff::merge::staged_paths(&stage::Store(objects), tree, &image.index)?.is_empty() {
+    if !fori_diff::merge::staged_paths(&stage::Store(objects), tree, index)?.is_empty() {
         return Err(Error::invalid("local changes would be overwritten by replay"));
     }
     Ok((tree, Plan::default()))
@@ -88,6 +99,7 @@ pub(super) fn prepare<H: HashKind>(
     ours: Id<H>,
     id: Id<H>,
     pending: &mut Plan<H>,
+    integrate: &mut impl FnMut([Id<H>; 3], &fori_diff::merge::Options<'_>, &Plan<H>) -> Result<Merged<H>>,
 ) -> Result<Prepared<H>> {
     let store = machine.objects;
     let mut raw = Vec::new();
@@ -111,7 +123,7 @@ pub(super) fn prepare<H: HashKind>(
     } else {
         let empty = hash_object(ObjectKind::Tree, b"")?;
         pending.trees.entry(empty).or_default();
-        objects.push((ObjectKind::Tree, empty));
+        // The synthetic base is a read-only input, not a merge result.
         empty
     };
     let hex = id.hex();
@@ -123,8 +135,7 @@ pub(super) fn prepare<H: HashKind>(
         Action::Revert => (commit.tree, base, label, ancestor),
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
-    let (mut merged, _) =
-        merge::integrate_over(ctx, store, merge::Input::Trees([base_tree, ours, target]), &options, Some(pending))?;
+    let mut merged = integrate([base_tree, ours, target], &options, pending)?;
     let mut text = message::prepare(machine, id, &commit, parent);
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;

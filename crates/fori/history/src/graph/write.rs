@@ -489,9 +489,11 @@ fn invalid() -> Error {
 impl<H: HashKind> Layer<H> {
     pub(super) fn checksum_matches(&self) -> bool {
         let Some(len) = self.bytes.len().checked_sub(H::LEN) else { return false };
-        let Some(body) = self.bytes.get(..len) else { return false };
         let mut digest = H::File::default();
-        digest.update(body);
+        for start in (0..len).step_by(4096) {
+            let Some(body) = self.bytes.get(start..start.saturating_add(4096).min(len)) else { return false };
+            digest.update(body);
+        }
         digest.finish() == self.checksum
     }
 }

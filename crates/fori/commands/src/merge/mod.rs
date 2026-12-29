@@ -18,7 +18,7 @@ pub(crate) use checkout::Overlay;
 mod forward;
 mod options;
 pub(crate) mod preflight;
-pub(crate) use forward::run;
+pub(crate) use forward::{preflight_pull, pull, run};
 mod messages;
 pub(super) use messages::{display, submodule_advice};
 
@@ -134,16 +134,6 @@ pub(super) fn integrate<H: HashKind>(
     input: Input<H>,
     options: &Options<'_>,
 ) -> Result<(Merged<H>, Vec<u8>)> {
-    integrate_over(ctx, objects, input, options, None)
-}
-
-pub(crate) fn integrate_over<H: HashKind>(
-    ctx: &Context<'_>,
-    objects: &ObjectStore<H>,
-    input: Input<H>,
-    options: &Options<'_>,
-    pending: Option<&merge::Plan<H>>,
-) -> Result<(Merged<H>, Vec<u8>)> {
     let index = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut cleaner = ctx
         .repo
@@ -155,7 +145,7 @@ pub(crate) fn integrate_over<H: HashKind>(
     let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
     let source = Source {
         objects,
-        pending,
+        pending: None,
         attrs: RefCell::new(|path: &[u8]| {
             let attrs = match (&mut cleaner, &mut bare) {
                 (Some(c), _) => c.attributes(path, false)?,
@@ -198,6 +188,27 @@ pub(crate) fn integrate_over<H: HashKind>(
         _ => b"merged common ancestors".to_vec(),
     };
     Ok((merged, label))
+}
+
+/// The index and attribute cursor are stable until a replay stops or a
+/// hook takes control. Carry rename evidence across adjacent tree triples;
+/// trees_with_cache invalidates it at a conflict or unrelated base.
+#[expect(clippy::type_complexity, reason = "keep the borrowing replay closure unboxed and statically dispatched")]
+pub(crate) fn replay_trees<'a, H: HashKind>(
+    repo: &'a fori_repo::Repository,
+    objects: &'a ObjectStore<H>,
+    index: &'a fori_index::Image<H>,
+) -> Result<impl FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>> + 'a> {
+    let mut cleaner = fori_work::Cleaner::with_blobs(repo, index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+    let mut renames = merge::RenameCache::default();
+    Ok(move |trees: [Id<H>; 3], options: &Options<'_>, pending: &merge::Plan<H>| {
+        let source = Source {
+            objects,
+            pending: Some(pending),
+            attrs: RefCell::new(|path: &[u8]| select(&cleaner.attributes(path, false)?, &repo.config)),
+        };
+        merge::trees_with_cache(&source, trees, options, &mut renames)
+    })
 }
 
 pub(super) fn install<H: HashKind>(objects: &ObjectStore<H>, plan: &merge::Plan<H>) -> Result<()> {

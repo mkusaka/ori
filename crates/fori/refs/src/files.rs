@@ -311,6 +311,15 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
         self.prepare(tx).map(crate::PreparedUpdate::Files)
     }
+    fn prepare_partial<'a>(
+        &self,
+        tx: crate::Transaction<'a, H>,
+    ) -> Result<(crate::PreparedUpdate<'a>, Vec<std::path::PathBuf>)> {
+        let count = tx.edits.len();
+        let mut locked = Vec::new();
+        let prepared = self.prepare_inner(tx, count, Some(&mut locked))?;
+        Ok((crate::PreparedUpdate::Files(prepared), locked))
+    }
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)
     }

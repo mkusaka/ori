@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+mod binary_patch;
+pub use binary_patch::BinaryPatch;
 mod bitmap;
 pub use bitmap::{encode_bitmap, verify_checksum as verify_bitmap_checksum};
 mod delta;
@@ -13,6 +15,7 @@ mod pack;
 mod page;
 mod probe;
 mod produce;
+mod table;
 pub use pack::Reader;
 pub use page::{Batch, Body};
 pub use produce::PackOptions;
@@ -212,7 +215,9 @@ impl<H: HashKind> ObjectStore<H> {
                 return Ok(true);
             }
         }
-        for idx in self.indexes(true)?.iter() {
+        let catalog = self.indexes(false)?;
+        let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
+        for idx in catalog.iter() {
             if idx.find(id)?.is_some() {
                 return Ok(true);
             }

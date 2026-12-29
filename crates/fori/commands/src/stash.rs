@@ -14,7 +14,7 @@ use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, Follow, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
-mod apply;
+pub(crate) mod apply;
 mod autosave;
 pub(super) use autosave::switch_with_local;
 mod staged;
@@ -120,7 +120,7 @@ fn clear<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>) -> 
     };
     refs::publish(ctx, store, &[edit], false)
 }
-fn save<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>, message: &[u8]) -> Result<()> {
+pub(crate) fn save<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>, message: &[u8]) -> Result<()> {
     let edit = fori_refs::Edit {
         name: RefName::new(STASH)?,
         change: Change::Set(id),
@@ -147,7 +147,7 @@ fn commit<H: HashKind>(
     body.extend_from_slice(message);
     objects.write(ObjectKind::Commit, &body)
 }
-fn create<H: HashKind>(
+pub(crate) fn create<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn RefStore<H>,
     push: bool,
@@ -189,7 +189,7 @@ fn create<H: HashKind>(
     }
     let prefix = &ctx.repo.layout.prefix;
     let spec = fori_repo::Pathspec::parse(prefix, &paths)?;
-    if spec.needs_attributes() || (!paths.is_empty() && (staged || include.is_some())) {
+    if spec.needs_attributes() {
         return Err(Error::unsupported("stash pathspec combination"));
     }
     index::check_write_config(ctx)?;
@@ -220,15 +220,19 @@ fn create<H: HashKind>(
     if ctx.repo.config.boolean("core.sparsecheckout", false)? || ctx.repo.config.boolean("submodule.recurse", false)? {
         return Err(Error::unsupported("sparse or recursive stash"));
     }
+    let reuse_scan = push
+        && !keep
+        && !staged
+        && paths.is_empty()
+        && include.is_none()
+        && hooks.find("reference-transaction").is_none()
+        && hooks.configured("reference-transaction")?.next().is_none();
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let id = head.id.ok_or_else(|| Error::invalid("You do not have the initial commit yet"))?;
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     objects.read(&id, &mut buf)?;
     let base = Commit::<H>::parse(&buf)?;
-    if push {
-        crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;
-    }
     let branch = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"(no branch)");
     let hex = id.hex();
     let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
@@ -247,9 +251,18 @@ fn create<H: HashKind>(
     if index.conflicts().len() != 0 {
         return Ok(ExitStatus::Failure);
     }
-    if !paths.is_empty() {
+    let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree));
+    if push && !exact {
+        crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;
+    }
+    let scoped = !paths.is_empty();
+    let mut selected = Vec::new();
+    let mut positive = false;
+    let mut matched = false;
+    if scoped {
         for arg in &paths {
             if arg.as_bytes().starts_with(b":!") || arg.as_bytes().starts_with(b":(exclude") {
+                selected.push(arg.clone());
                 continue;
             }
             let single = fori_repo::Pathspec::parse(prefix, std::slice::from_ref(arg))?;
@@ -261,32 +274,59 @@ fn create<H: HashKind>(
                     break;
                 }
             }
-            if !found {
+            positive = true;
+            if found {
+                matched = true;
+                selected.push(arg.clone());
+            } else if include.is_none() {
                 return Err(Error::unsupported("stash path not present in index"));
             }
         }
     }
     let policy = index::policy(ctx)?;
-    let extras = untracked::Extras::scan(ctx, index, include)?;
+    let scan = fori_work::scan(&ctx.repo, index, include.unwrap_or(fori_work::Untracked::No))?;
+    let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec))?;
+    let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+    let mut candidates = Vec::new();
+    let mut attrs = (push && exact)
+        .then(|| fori_work::SnapshotAttributes::from_index(&ctx.repo, index, |id, buf| objects.read(id, buf)))
+        .transpose()?;
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
     let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, index, |id, data| {
         objects.read(id, data)?;
         Ok(())
     })?;
-    let mut cursor = index.cursor();
-    while let Some(e) = cursor.advance()? {
+    for (slot, actual) in index.slots().zip(scan.tracked.iter().copied()) {
+        let e = index.entry(slot)?;
         if e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
             return Err(Error::unsupported("stash special index entry"));
         }
         if !paths.is_empty() && !spec.matches(e.path, None)? {
             continue;
         }
-        cleaner.preflight(e.path)?;
-        if keep || !paths.is_empty() {
+        if keep || scoped {
             fori_work::checkout::Smudge::preflight(&cleaner.checkout_attributes(e.path)?)?;
         }
-        if !staged && let Some(file) = cleaner.stat(e.path)? {
+        if let Some(file) = actual {
+            if e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false)
+                == fori_index::Comparison::Clean
+                && !e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds)
+            {
+                continue;
+            }
+            cleaner.preflight(e.path)?;
             index::mode(&file, Some(e.mode), policy)?;
         }
+        if let Some(attrs) = &mut attrs {
+            // This index already names the reset tree. Only a file which
+            // reset may replace needs a checkout conversion preflight.
+            fori_core::RepoPath::checked(e.path, hfs, ntfs)?;
+            if e.mode & 0o170000 == 0o100000 {
+                fori_work::checkout::Smudge::preflight(&attrs.query(e.path, false)?)?;
+            }
+        }
+        candidates.push((slot, actual));
     }
     let original;
     let reverse = if staged {
@@ -295,26 +335,35 @@ fn create<H: HashKind>(
     } else {
         None
     };
-    let mut cursor = index.cursor();
     let mut data = Vec::new();
     let mut edits = Vec::new();
-    while !staged && let Some(entry) = cursor.advance()? {
-        if !paths.is_empty() && !spec.matches(entry.path, None)? {
-            continue;
-        }
-        let Some(file) = cleaner.stat(entry.path)? else {
+    let mut transaction = objects.transaction();
+    let mut filter_ran = false;
+    let mut unstaged_match = false;
+    for (slot, actual) in candidates {
+        let entry = index.entry(slot)?;
+        let Some(file) = actual else {
+            if staged {
+                unstaged_match = true;
+                break;
+            }
             edits.push(Edit::Remove(entry.path));
             continue;
         };
         let mode = index::mode(&file, Some(entry.mode), policy)?;
         data.clear();
-        cleaner.read(entry.path, &file, &mut data)?;
+        filter_ran |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
         if mode == entry.mode && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
             continue;
         }
-        let oid = objects.write(ObjectKind::Blob, &data)?;
+        if staged {
+            unstaged_match = true;
+            break;
+        }
+        let oid = transaction.write(ObjectKind::Blob, &data)?;
         edits.push(Edit::Put(Entry { mode, id: oid, stat: StatData::default(), ..entry }));
     }
+    transaction.commit()?;
     let tree_store = Store(&objects);
     let index_tree = fori_diff::trees_from_index(&tree_store, index)?;
     let staged_match = if paths.is_empty() {
@@ -329,7 +378,7 @@ fn create<H: HashKind>(
         }
         changed
     };
-    if edits.is_empty() && !staged_match && extras.is_empty() {
+    if edits.is_empty() && !unstaged_match && !staged_match && extras.is_empty() {
         if push && !quiet {
             ctx.line(b"No local changes to save")?;
         }
@@ -341,6 +390,12 @@ fn create<H: HashKind>(
         fori_diff::trees_for_splice(&tree_store, &index.splice(&edits, &Default::default())?)?.0
     };
     let index_commit = commit(&objects, index_tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat())?;
+    if staged && index_tree == base.tree {
+        if !quiet {
+            eprintln!("No staged changes");
+        }
+        return Ok(ExitStatus::Fatal);
+    }
     let mut parents = vec![id, index_commit];
     if include.is_some() {
         let tree = extras.tree(ctx, &objects, index)?;
@@ -368,10 +423,32 @@ fn create<H: HashKind>(
         return if keep {
             Ok(ExitStatus::Success)
         } else {
-            reset::run(ctx, &["-q".into(), "--refresh".into(), "--".into()])
+            let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
+            args.extend(paths);
+            reset::run(ctx, &args)
         };
     }
+    if positive && !matched {
+        // Git adds the selected paths to the index, then removes them
+        // with the reverse patch. Invalidate the same cache-tree nodes.
+        let mut updates = index::Updates::for_image(&snapshot);
+        for (path, _) in extras.selected() {
+            updates.push(path, index::Action::Remove);
+        }
+        updates.force_write = true;
+        let lock = index::LockedIndex::after_preflight(ctx, snapshot)?;
+        let checked = lock.check(ctx, updates)?;
+        extras.remove::<H>(ctx)?;
+        checked.publish(ctx)?;
+        return Ok(ExitStatus::Success);
+    }
     extras.remove::<H>(ctx)?;
+    // A hook or filter can replace paths after the scan. With neither,
+    // reuse the very same index image and observations for reset --hard.
+    if reuse_scan && !filter_ran {
+        return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
+    }
+    paths = selected;
     let status = if paths.is_empty() {
         reset::run(ctx, &["--hard".into(), "-q".into()])?
     } else {

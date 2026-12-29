@@ -112,7 +112,7 @@ pub(crate) fn enabled(ctx: &Context<'_>) -> Result<bool> {
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let enabled = ctx.repo.config.boolean("rerere.enabled", regular(&cache, true)?)?;
     if enabled && ctx.repo.config.boolean("rerere.autoupdate", false)? {
-        return Err(Error::unsupported("rerere autoupdate"));
+        crate::working::check_write_config(ctx)?;
     }
     Ok(enabled)
 }
@@ -359,6 +359,8 @@ pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let mut entries = load::<H>(&path)?;
     let before = entries.clone();
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let auto = ctx.repo.config.boolean("rerere.autoupdate", false)?;
+    let mut resolved = Vec::new();
     let conflicts = conflicts(&image.index)?;
     let mut names: BTreeSet<_> = before.keys().map(Vec::as_slice).collect();
     names.extend(conflicts.into_iter().filter_map(|(name, mask)| (mask == 3).then_some(name)));
@@ -371,6 +373,9 @@ pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
             }
             _ => 7,
         };
+        if auto {
+            cleaner.preflight(name)?;
+        }
         files.push((RepoPath::new(name)?, width));
     }
     let lock = Lock::take(&path, FileMode::Normal)?;
@@ -424,7 +429,11 @@ pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))
                 .map_err(|e| Error::io("touch", &post, e))?;
             entries.remove(name);
-            eprintln!("Resolved '{display}' using previous resolution.");
+            if auto {
+                resolved.push(name.to_vec());
+            } else {
+                eprintln!("Resolved '{display}' using previous resolution.");
+            }
             reused = true;
             break;
         }
@@ -437,5 +446,32 @@ pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
             eprintln!("Recorded preimage for '{display}'");
         }
     }
+    if !resolved.is_empty() {
+        autoupdate(ctx, image, &resolved)?;
+    }
     save(lock, &entries)
+}
+
+// These are exact repository paths, not user pathspecs. Stage all reused
+// resolutions under one index lock, before publishing the new MERGE_RR.
+fn autoupdate<H: HashKind>(ctx: &Context<'_>, image: stage::Snapshot<H>, names: &[Vec<u8>]) -> Result<()> {
+    use crate::working::{self, Action, LockedIndex, Updates};
+    let objects = ctx.objects::<H>()?;
+    let policy = working::policy(ctx)?;
+    let lock = LockedIndex::after_preflight(ctx, image)?;
+    let base = lock.base();
+    let mut updates = Updates::for_image(base);
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?.for_add();
+    let mut data = Vec::new();
+    let mut cursor = base.index.cursor();
+    for name in names {
+        let file = cleaner.stat(name)?.ok_or_else(|| Error::invalid("missing rerere resolution"))?;
+        let read = cleaner.read(name, &file, &mut data)?;
+        let mode = working::mode(&read.stat, cursor.get(name, 2)?.map(|ours| ours.mode), policy)?;
+        let id = objects.write(fori_core::ObjectKind::Blob, &data)?;
+        updates.filter_ran |= read.filter_ran;
+        updates.push(name, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
+        eprintln!("Staged '{}' using previous resolution.", String::from_utf8_lossy(name));
+    }
+    lock.check(ctx, updates)?.publish(ctx)
 }

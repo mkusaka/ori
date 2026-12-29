@@ -6,6 +6,7 @@ use std::path::Path;
 use fori_core::{Format, HashKind, Id};
 
 mod bloom;
+mod pages;
 mod write;
 pub use bloom::Filter;
 pub use write::{GraphCheck, GraphImage};
@@ -19,10 +20,6 @@ fn word(bytes: &[u8], index: usize) -> Option<u32> {
 
 fn wide(bytes: &[u8], index: usize) -> Option<u64> {
     Some(u64::from_be_bytes(*bytes.get(index.checked_mul(8)?..)?.first_chunk()?))
-}
-
-fn record(bytes: &[u8], index: usize, width: usize) -> Option<&[u8]> {
-    bytes.get(index.checked_mul(width)?..)?.get(..width)
 }
 
 #[derive(Default)]
@@ -39,19 +36,19 @@ struct Chunks {
 }
 
 impl Chunks {
-    fn parse(bytes: &[u8], count: u8) -> Option<Self> {
+    fn parse(bytes: &[u8], count: u8, len: usize) -> Option<Self> {
         let mut out = Self::default();
         let table_len = 12 * (usize::from(count) + 1);
         let table = bytes.get(8..)?.get(..table_len)?;
         let mut from = 8 + table_len;
         for entry in table.as_chunks::<12>().0 {
             let offset = usize::try_from(wide(entry.get(4..)?, 0)?).ok()?;
-            if offset < from || offset > bytes.len() {
+            if offset < from || offset > len {
                 return None;
             }
             from = offset;
         }
-        if from != bytes.len() || table.last_chunk::<12>()?.get(..4)? != [0; 4] {
+        if from != len || table.last_chunk::<12>()?.get(..4)? != [0; 4] {
             return None;
         }
         for pair in table.windows(24).step_by(12) {
@@ -78,8 +75,36 @@ impl Chunks {
     }
 }
 
+enum Image {
+    Full(Vec<u8>),
+    Paged(pages::Pages),
+}
+
+impl Image {
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(bytes) => bytes.len(),
+            Self::Paged(pages) => pages.len(),
+        }
+    }
+    fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        match self {
+            Self::Full(bytes) => bytes.get(range),
+            Self::Paged(pages) => pages.get(range),
+        }
+    }
+    fn row(&self, chunk: &Range<usize>, index: usize, width: usize) -> Option<&[u8]> {
+        let start = chunk.start.checked_add(index.checked_mul(width)?)?;
+        let end = start.checked_add(width)?;
+        if end > chunk.end {
+            return None;
+        }
+        self.get(start..end)
+    }
+}
+
 struct Layer<H: HashKind> {
-    bytes: Vec<u8>,
+    bytes: Image,
     chunks: Chunks,
     checksum: Id<H>,
     start: usize,
@@ -90,7 +115,6 @@ pub(crate) struct Entry<'a, H: HashKind> {
     pub tree: Id<H>,
     pub time: u64,
     pub generation: u64,
-    pub filter: Option<Filter<'a>>,
     first: u32,
     second: u32,
     extra: &'a [u8],
@@ -114,8 +138,12 @@ impl<H: HashKind> Entry<'_, H> {
 
 impl<H: HashKind> Layer<H> {
     fn parse(bytes: Vec<u8>, bases: &[Self]) -> Option<Self> {
-        let (body, trailer) = bytes.split_at_checked(bytes.len().checked_sub(H::LEN)?)?;
-        let [b'C', b'G', b'P', b'H', 1, hash, count, depth] = *body.first_chunk()? else { return None };
+        Self::load(Image::Full(bytes), bases)
+    }
+
+    fn load(bytes: Image, bases: &[Self]) -> Option<Self> {
+        let len = bytes.len().checked_sub(H::LEN)?;
+        let [b'C', b'G', b'P', b'H', 1, hash, count, depth] = *bytes.get(0..8)?.first_chunk()? else { return None };
         let expected = match H::FORMAT {
             Format::Sha1 => 1,
             Format::Sha256 => 2,
@@ -123,15 +151,17 @@ impl<H: HashKind> Layer<H> {
         if hash != expected || usize::from(depth) != bases.len() {
             return None;
         }
-        let chunks = Chunks::parse(body, count)?;
-        let checksum = Id::from_bytes(trailer)?;
-        let base_ids = body.get(chunks.base.clone())?;
-        if base_ids.len() != bases.len().checked_mul(H::LEN)?
-            || bases.iter().zip(base_ids.chunks_exact(H::LEN)).any(|(layer, id)| layer.checksum.as_bytes() != id)
-        {
+        let chunks = Chunks::parse(bytes.get(0..8 + 12 * (usize::from(count) + 1))?, count, len)?;
+        let checksum = Id::from_bytes(bytes.get(len..bytes.len())?)?;
+        if chunks.base.len() != bases.len().checked_mul(H::LEN)? {
             return None;
         }
-        let fanout = body.get(chunks.fanout.clone())?;
+        for (index, layer) in bases.iter().enumerate() {
+            if bytes.row(&chunks.base, index, H::LEN)? != layer.checksum.as_bytes() {
+                return None;
+            }
+        }
+        let fanout = bytes.get(chunks.fanout.clone())?;
         let n = word(fanout, 255)? as usize;
         if fanout.len() != 1024
             || n == 0
@@ -147,7 +177,11 @@ impl<H: HashKind> Layer<H> {
             return None;
         }
         let layer = Self { bytes, chunks, checksum, start, end };
-        layer.validate()?;
+        if matches!(layer.bytes, Image::Full(_)) {
+            layer.validate()?;
+        } else if !layer.chunk(&layer.chunks.fanout)?.as_chunks::<4>().0.is_sorted() {
+            return None;
+        }
         Some(layer)
     }
 
@@ -199,7 +233,7 @@ impl<H: HashKind> Layer<H> {
     }
 
     fn id(&self, local: usize) -> Option<&[u8]> {
-        record(self.chunk(&self.chunks.ids)?, local, H::LEN)
+        self.bytes.row(&self.chunks.ids, local, H::LEN)
     }
 
     fn locate(&self, id: Id<H>) -> Option<usize> {
@@ -220,13 +254,13 @@ impl<H: HashKind> Layer<H> {
 
     fn entry(&self, local: usize, corrected: bool) -> Option<Entry<'_, H>> {
         let c = &self.chunks;
-        let data = record(self.chunk(&c.data)?, local, H::LEN + 16)?;
+        let data = self.bytes.row(&c.data, local, H::LEN + 16)?;
         let (tree, data) = data.split_at_checked(H::LEN)?;
         let time = wide(data, 1)? & ((1u64 << 34) - 1);
         let generation = if corrected {
-            let offset = word(self.chunk(&c.dates)?, local)?;
+            let offset = word(self.bytes.row(&c.dates, local, 4)?, 0)?;
             let delta = if offset >= HIGH {
-                wide(self.chunk(&c.overflow)?, (offset & !HIGH) as usize)?
+                wide(self.bytes.row(&c.overflow, (offset & !HIGH) as usize, 8)?, 0)?
             } else {
                 u64::from(offset)
             };
@@ -236,12 +270,31 @@ impl<H: HashKind> Layer<H> {
         };
         let second = word(data, 1)?;
         let extra = if second >= HIGH {
-            self.chunk(&c.extra)?.get(((second & !HIGH) as usize).checked_mul(4)?..)?
+            let start = c.extra.start.checked_add(((second & !HIGH) as usize).checked_mul(4)?)?;
+            let mut end = start;
+            loop {
+                end = end.checked_add(4)?;
+                if end > c.extra.end {
+                    return None;
+                }
+                let edges = self.bytes.get(start..end)?;
+                if u32::from_be_bytes(*edges.last_chunk()?) >= HIGH {
+                    break edges;
+                }
+            }
         } else {
             &[]
         };
-        let filter = Filter::at(self.chunk(&c.index)?, self.chunk(&c.filters)?, local);
-        Some(Entry { tree: Id::from_bytes(tree)?, time, generation, filter, first: word(data, 0)?, second, extra })
+        let entry = Entry { tree: Id::from_bytes(tree)?, time, generation, first: word(data, 0)?, second, extra };
+        if matches!(self.bytes, Image::Paged(_))
+            && (entry.first > NONE
+                || (entry.first == NONE && second != NONE)
+                || (second > NONE && second < HIGH)
+                || entry.parents().any(|p| p >= self.end || Some(p) == self.start.checked_add(local)))
+        {
+            return None;
+        }
+        Some(entry)
     }
 }
 
@@ -263,10 +316,23 @@ impl<H: HashKind> Graph<H> {
 
     /// A graph is optional. Never expose part of an inconsistent chain.
     pub fn open(objects: &Path) -> Option<Self> {
+        Self::read(objects, false)
+    }
+
+    /// Walks touch only selected rows. Maintenance and explicit verification
+    /// keep the eager open above, including its full structural validation.
+    pub fn open_for_walk(objects: &Path) -> Option<Self> {
+        Self::read(objects, true)
+    }
+
+    fn read(objects: &Path, paged: bool) -> Option<Self> {
+        let image = |path: &Path| {
+            if paged { Some(Image::Paged(pages::Pages::open(path)?)) } else { Some(Image::Full(fs::read(path).ok()?)) }
+        };
         let info = objects.join("info");
         let single = info.join("commit-graph");
         if single.exists() {
-            return Self::parse(fs::read(single).ok()?);
+            return Self::from_layers(vec![Layer::load(image(&single)?, &[])?]);
         }
         let dir = info.join("commit-graphs");
         let chain = dir.join("commit-graph-chain");
@@ -277,7 +343,7 @@ impl<H: HashKind> Graph<H> {
         let mut layers = Vec::new();
         for line in list.strip_suffix(b"\n").unwrap_or(&list).split(|&b| b == b'\n') {
             let id = Id::<H>::from_hex(line)?;
-            let layer = Layer::parse(fs::read(dir.join(format!("graph-{id}.graph"))).ok()?, &layers)?;
+            let layer = Layer::load(image(&dir.join(format!("graph-{id}.graph")))?, &layers)?;
             if id != layer.checksum {
                 return None;
             }
@@ -290,6 +356,18 @@ impl<H: HashKind> Graph<H> {
     /// needs to hash the full contents of every layer.
     pub fn verify_checksums(&self) -> bool {
         self.verify_layer_checksums(false)
+    }
+
+    /// Data bytes fetched from all layers, including overlaps. Calculated
+    /// on demand so the walk does not maintain statistics per lookup.
+    pub fn bytes_read(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.bytes {
+                Image::Full(bytes) => bytes.len(),
+                Image::Paged(pages) => pages.bytes_read(),
+            })
+            .fold(0, usize::saturating_add)
     }
 
     pub fn layer_count(&self) -> usize {
@@ -307,7 +385,17 @@ impl<H: HashKind> Graph<H> {
     }
 
     pub fn filter(&self, id: Id<H>) -> Option<Filter<'_>> {
-        self.find(id)?.filter
+        let (layer, local) = self.layers.iter().rev().find_map(|l| Some((l, l.locate(id)?)))?;
+        let c = &layer.chunks;
+        let offset = |i| Some(word(layer.bytes.row(&c.index, i, 4)?, 0)? as usize);
+        let start = if local == 0 { 0 } else { offset(local - 1)? };
+        let end = offset(local)?;
+        let base = c.filters.start.checked_add(12)?;
+        let range = base.checked_add(start)?..base.checked_add(end)?;
+        if range.end > c.filters.end {
+            return None;
+        }
+        Filter::from_bits(layer.bytes.row(&c.filters, 0, 12)?, layer.bytes.get(range)?)
     }
 
     pub(crate) fn parents<'a>(&'a self, entry: &'a Entry<'a, H>) -> impl Iterator<Item = Option<Id<H>>> + 'a {

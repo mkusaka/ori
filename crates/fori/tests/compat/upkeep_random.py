@@ -85,6 +85,11 @@ def trial(base, git, fori, number, commands):
             shutil.rmtree(repo.root)
             shutil.copytree(saved, repo.root, symlinks=True)
             candidate(repo, tool, *command)
+            if command[0] != 'prune':
+                root = repo.root / '.git/objects'
+                advertised = (root / 'info/packs').read_bytes().splitlines()
+                packs = sorted(b'P ' + os.fsencode(p.name) for p in (root / 'pack').glob('*.pack'))
+                assert sorted(filter(None, advertised)) == packs, (number, command, advertised, packs)
             repo.setup('fsck', '--full')
             graph = repo.root / '.git/objects/info/commit-graph'
             if graph.exists():

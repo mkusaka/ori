@@ -55,6 +55,7 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
         repo.git(&["update-index", &format!("--index-version={version}")]);
         let index = Image::<H>::open(fs::read(&file)?, Timestamp { sec: 1, nsec: 0 }, true)?;
         assert_eq!(index.version(), version);
+        convert::<H>(&repo, &index, if version == 4 { 2 } else { 4 }, 1)?;
         assert_eq!(index.racy().len(), 140);
         let mut names = Vec::new();
         for s in index.slots() {
@@ -103,10 +104,36 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
     repo.git(&["sparse-checkout", "disable"]);
     large::<H>(&repo)?;
     conflicts::<H>(&repo)?;
+    unresolve::<H>(&repo)?;
     eprintln!(
         "{}: matched stages 1/2/3, D/F, resolve-undo, unmerged write-tree failure; intent, assume-valid, skip-worktree, skipHash, split expansion, sparse, UNTR, FSMN and 10000 common-prefix v4 entries with IEOT/EOIE passed",
         H::FORMAT.name()
     );
+    Ok(())
+}
+fn convert<H: HashKind>(
+    repo: &Repo,
+    index: &Index<H>,
+    version: u32,
+    threads: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = repo.0.join(".git/index");
+    let original = fs::read(&path)?;
+    assert!(index.splice(&[], &Default::default())?.with_version(5).is_err());
+    let mut encoded = Vec::new();
+    let plan = index.splice(&[], &Default::default())?.with_version(version)?;
+    let offsets = plan.write_with_offsets(None, &mut encoded)?;
+    assert_eq!(offsets.len(), index.len());
+    repo.git(&[
+        "-c",
+        &format!("index.threads={threads}"),
+        "update-index",
+        &format!("--index-version={version}"),
+        "--force-write-index",
+    ]);
+    let expected = fs::read(&path)?;
+    assert!(expected == encoded, "index v{} -> {version}, {threads} threads", index.version());
+    fs::write(path, original)?;
     Ok(())
 }
 fn large<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
@@ -127,6 +154,7 @@ fn large<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(index.version(), 4);
     let file = repo.0.join(".git/index");
     fs::write(&file, index.as_bytes())?;
+    convert::<H>(repo, &index, 2, 2)?;
     let removed = format!("{prefix}00017");
     repo.git(&["-c", "index.threads=2", "update-index", "--force-remove", &removed]);
     let expected = repo.git(&["ls-files", "--stage", "-z"]);
@@ -227,6 +255,55 @@ fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     assert!(expected.is_empty());
     fs::write(&file, emptied)?;
     assert_eq!(repo.git(&list), expected);
+    Ok(())
+}
+fn unresolve<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
+    use fori_index::{Edit, Entry};
+    use std::io::Write;
+    repo.git(&["read-tree", "--empty"]);
+    let file = repo.0.join(".git/index");
+    let mut input = Vec::new();
+    let ids =
+        [repo.input(&["hash-object", "-w", "--stdin"], b"x"), repo.input(&["hash-object", "-w", "--stdin"], b"y")];
+    for path in ["a", "b", "c"] {
+        for (stage, id) in (1..=2).zip(&ids) {
+            writeln!(input, "100644 {} {stage}\t{path}", std::str::from_utf8(id)?.trim())?;
+        }
+    }
+    repo.input(&["update-index", "--index-info"], &input);
+    for path in ["a", "b", "c"] {
+        repo.git(&["update-index", "--add", "--cacheinfo", "100644", std::str::from_utf8(&ids[0])?.trim(), path]);
+    }
+    // Consume a middle record, then both ends, including the empty REUC header.
+    for (path, remaining) in [("b", 2), ("a", 1), ("c", 0)] {
+        let before = Index::<H>::parse(fs::read(&file)?)?;
+        let mut edits = Vec::new();
+        for saved in before.resolve_undo() {
+            let saved = saved?;
+            if saved.path == path.as_bytes() {
+                for (stage, pair) in (1..=3).zip(saved.stages) {
+                    if let Some((mode, id)) = pair {
+                        edits.push(Edit::Put(Entry {
+                            path: saved.path,
+                            stage,
+                            id,
+                            mode,
+                            flags: Default::default(),
+                            stat: Default::default(),
+                        }));
+                    }
+                }
+            }
+        }
+        assert_eq!(edits.len(), 2);
+        repo.git(&["update-index", "--unresolve", path]);
+        let expected = fs::read(&file)?;
+        let mut encoded = Vec::new();
+        before.splice(&edits, &Default::default())?.consume_undo().write(None, &mut encoded)?;
+        assert_eq!(encoded, expected);
+        fs::write(&file, encoded)?;
+        assert_eq!(repo.git(&["ls-files", "--resolve-undo", "-z"]).iter().filter(|&&b| b == 0).count(), 2 * remaining);
+    }
     Ok(())
 }
 fn roundtrip<H: HashKind>(repo: &Repo, tag: Option<&[u8; 4]>) -> Result<Index<H>, Box<dyn std::error::Error>> {

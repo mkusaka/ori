@@ -171,9 +171,13 @@ pub(super) struct Trace<'a, H: HashKind> {
 impl<H: HashKind> Trace<'_, H> {
     fn parents(&mut self, origin: &Origin<H>, data: &[u8], scratch: &mut Vec<u8>) -> Result<(bool, Vec<Origin<H>>)> {
         let commit = self.history.get(origin.position)?;
-        if self.reverse.is_none() && (commit.parents.is_empty() || self.opts.since.is_some_and(|cut| commit.time < cut))
-        {
-            return Ok((true, Vec::new()));
+        if self.reverse.is_none() {
+            if self.opts.since.is_some_and(|cut| commit.time < cut) {
+                return Ok((true, Vec::new()));
+            }
+            if commit.parents.is_empty() {
+                return Ok((!self.opts.show_root, Vec::new()));
+            }
         }
         let tree = commit.tree;
         let id = commit.id;
@@ -255,7 +259,11 @@ impl<H: HashKind> Trace<'_, H> {
                     let mut body = Vec::new();
                     read(&mut self.reader, parent.blob, ObjectKind::Blob, &mut body)?;
                     let current = job.data.as_deref().unwrap_or(data);
-                    let edits = workspace.diff(&body, current, diff);
+                    let appended = if self.opts.whitespace { None } else { spans::append(&body, current) };
+                    let edits = match &appended {
+                        Some(edit) => std::slice::from_ref(edit),
+                        None => workspace.diff(&body, current, diff),
+                    };
                     let passed = if ignored {
                         super::ignore::pass(&mut job.lines, &body, current, edits)?
                     } else {

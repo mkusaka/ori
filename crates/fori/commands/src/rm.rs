@@ -157,10 +157,15 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         let checked = reservation.bind(base)?.check(ctx, updates)?;
         checked.publish_after(ctx, || {
             if !opts.cached {
-                for (range, actual) in plan {
+                // Git builtin/rm.c:403: a missing file is a successful removal.
+                // After the first success we must publish even if a later unlink fails.
+                for (i, (range, actual)) in plan.into_iter().enumerate() {
                     if let Some(file) = actual {
                         let name = names.get(range).ok_or_else(|| Error::corrupt("removal path"))?;
-                        crate::work_path::remove(&root, name, file, &ctx.repo.layout.prefix)?;
+                        let removed = crate::work_path::remove(&root, name, file, &ctx.repo.layout.prefix);
+                        if i == 0 {
+                            removed?;
+                        }
                     }
                 }
             }

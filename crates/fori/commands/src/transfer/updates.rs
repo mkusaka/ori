@@ -4,7 +4,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::History;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, Query, RefName, RefPage, RefStore};
-use std::{collections::HashMap, env, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -105,6 +105,10 @@ pub(crate) fn prepare<'a, H: HashKind>(
 }
 
 impl<H: HashKind> Update<'_, H> {
+    pub(crate) fn virtual_tree(&self, empty: Id<H>) -> bool {
+        self.dest.is_none() && self.new == empty && Id::<H>::from_hex(self.source) == Some(empty)
+    }
+
     fn decide(&self, history: &mut History<'_, H>, store: &ObjectStore<H>) -> Result<Action> {
         let kind = store.header(&self.new)?.0;
         if self.source.starts_with(b"refs/heads/") && kind != ObjectKind::Commit {
@@ -141,11 +145,17 @@ pub(crate) fn decide<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     rows: &mut [Update<'_, H>],
+    empty_tree: Id<H>,
 ) -> Result<bool> {
     let mut history = ranges::history(ctx, store)?;
     let mut rejected = false;
     let mut scratch = Vec::new();
     for row in rows {
+        if row.virtual_tree(empty_tree) {
+            row.action = Action::New;
+            row.entry = Entry::Other;
+            continue;
+        }
         row.action = row.decide(&mut history, store)?;
         if row.entry == Entry::Merge
             && !row.source.starts_with(b"refs/heads/")
@@ -161,22 +171,13 @@ pub(crate) fn decide<H: HashKind>(
 pub(crate) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
-    args: &[OsString],
+    prefix: &[u8],
     rows: &[Update<'_, H>],
     deletions: &[Edit<'_, H>],
     dry_run: bool,
-) -> Result<()> {
-    let prefix = if let Some(action) = env::var_os("GIT_REFLOG_ACTION") {
-        action.as_bytes().to_vec()
-    } else {
-        let mut action = b"fetch".to_vec();
-        for arg in args {
-            action.push(b' ');
-            action.extend_from_slice(arg.as_bytes());
-        }
-        action
-    };
-    let message = |detail: &[u8]| [prefix.as_slice(), b": ", detail].concat();
+    atomic: bool,
+) -> Result<Vec<std::path::PathBuf>> {
+    let message = |detail: &[u8]| [prefix, b": ", detail].concat();
     let head = message(b"storing head");
     let tag = message(b"storing tag");
     let other = message(b"storing ref");
@@ -207,7 +208,11 @@ pub(crate) fn publish<H: HashKind>(
         }
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
-    effects::refs::publish(ctx, refs, &edits, false)
+    if atomic || dry_run {
+        effects::refs::publish(ctx, refs, &edits, false).map(|()| Vec::new())
+    } else {
+        effects::refs::publish_partial(ctx, refs, &edits)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

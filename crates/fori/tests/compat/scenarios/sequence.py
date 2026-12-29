@@ -161,6 +161,16 @@ def described_merge(r):
     yield step('merge', '--no-edit', '--log=1', '--into-name', 'destination', 'topic')
 
 
+def fetched_merge(r):
+    divergence(r, False)
+    topic = r.setup('rev-parse', 'topic').strip()
+    old = r.setup('rev-parse', 'main').strip()
+    r.write('.git/FETCH_HEAD', topic + b"\t\tbranch 'topic' of test\n" +
+            old + b"\tnot-for-merge\tbranch 'main' of test\n")
+    r.env['GIT_REFLOG_ACTION'] = 'pull origin topic'
+    yield step('merge', '--no-edit', 'FETCH_HEAD')
+
+
 def ours_merge(r):
     divergence(r, True)
     yield step('merge', '-s', 'ours', '--no-edit', 'topic')
@@ -342,6 +352,16 @@ def rebase_root_onto(r):
     yield step('rebase', '--root', '--onto', 'new-base')
 
 
+def rebase_hooks(r):
+    divergence(r, False)
+    r.write('.git/hooks/pre-rebase', b'#!/bin/sh\necho "base: $*" >&2\nexit 1\n')
+    r.write('.git/hooks/post-rewrite', b'#!/bin/sh\necho "$1" >&2\nwhile read a b; do echo "$a -> $b" >&2; done\n')
+    for hook in ('pre-rebase', 'post-rewrite'):
+        (r.root / '.git/hooks' / hook).chmod(0o755)
+    yield step('rebase', 'topic')
+    yield step('rebase', '--no-verify', 'topic')
+
+
 def rebase_series(r):
     divergence(r, False)
     r.write('more', b'addition\n')
@@ -405,6 +425,20 @@ def rerere(r):
     yield step('rerere', 'forget', 'file')
     yield step('rerere', 'status')
     yield step('rerere', 'clear')
+
+
+def rerere_auto(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    r.setup('config', 'rerere.autoupdate', 'true')
+    interrupted(r, 'merge', 'topic')
+    r.write('file', b'fixed\n')
+    r.setup('rerere')
+    r.setup('merge', '--abort')
+    yield step('merge', 'topic')
+    assert r.setup('ls-files', '-u') == b''
+    assert r.setup('show', ':file') == b'fixed\n'
+    yield step('merge', '--continue')
 
 
 def rerere_continue(r):
@@ -516,7 +550,7 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
+cases = {'sequence.rebase-hooks': rebase_hooks, 'merge.fetched': fetched_merge, 'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.lock': locked_replay,
          'merge.described': described_merge, 'merge.ours': ours_merge,
@@ -540,6 +574,7 @@ cases = {'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': reb
          'sequence.revert-refresh': replay_refresh('revert', True),
          'sequence.revert-untouched': replay_refresh('revert', False),
          'sequence.rerere': rerere, 'sequence.rerere-continue': rerere_continue,
+         'sequence.rerere-auto': rerere_auto,
          'sequence.empty': replay_empty, 'merge.squash-ff': squash('forward'), 'merge.squash': squash('clean'),
          'merge.squash-conflict': squash('conflict'), 'merge.rename': rename_merge, 'merge.editor': edit_merge,
          'sequence.continue': resolved('cherry-pick'), 'sequence.range-continue': range_continue,

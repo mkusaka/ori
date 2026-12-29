@@ -642,7 +642,7 @@ fn recover<H: HashKind>(dir: &Path, store: &ObjectStore<H>, id: Id<H>, kind: Obj
     file.persist(&dir.join(id.hex().as_str()))
 }
 
-fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn RefStore<H>> {
+pub(super) fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn RefStore<H>> {
     match layout.ref_storage {
         RefStorage::Files => Box::new(Files::new(dir, &layout.common_dir)),
         RefStorage::Reftable => Box::new(Reftable::with_common_dir(dir, &layout.common_dir)),

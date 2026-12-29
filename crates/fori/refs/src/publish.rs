@@ -304,7 +304,7 @@ impl<H: HashKind> Files<H> {
         let rename = source.change == Change::Delete;
         let saved = if rename { SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))? } else { None };
         // Only the old branch deletion is a transaction in the files backend.
-        let mut prepared = self.prepare_inner(tx, usize::from(rename))?;
+        let mut prepared = self.prepare_inner(tx, usize::from(rename), None)?;
         prepared.created = created;
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
@@ -350,10 +350,15 @@ impl<H: HashKind> Files<H> {
 
     pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
         let count = tx.edits.len();
-        self.prepare_inner(tx, count)
+        self.prepare_inner(tx, count, None)
     }
 
-    fn prepare_inner<'a>(&self, mut tx: Transaction<'a, H>, hook_count: usize) -> Result<Prepared<'a>> {
+    pub(crate) fn prepare_inner<'a>(
+        &self,
+        mut tx: Transaction<'a, H>,
+        hook_count: usize,
+        mut rejected: Option<&mut Vec<PathBuf>>,
+    ) -> Result<Prepared<'a>> {
         tx.validate()?;
         if hook_count == 0 && !tx.edits.is_empty() {
             tx.hook = None;
@@ -380,7 +385,7 @@ impl<H: HashKind> Files<H> {
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
-        for (slot, edit) in tx.edits.iter().enumerate() {
+        'edits: for (slot, edit) in tx.edits.iter().enumerate() {
             let mut current = edit.name.as_bytes().to_vec();
             let mut chain = Vec::new();
             let (mut lock, raw) = loop {
@@ -405,7 +410,23 @@ impl<H: HashKind> Files<H> {
                 }
                 let path = self.path(name, false)?;
                 parents(&path)?;
-                let lock = self.loose_timeout.take(&path)?;
+                let lock = match self.loose_timeout.take(&path) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        // A rejected fetch row remains part of every hook payload.
+                        // Never retry prepare, or release any earlier successful lock.
+                        if let Some(locked) = rejected.as_deref_mut()
+                            && edit.follow == Follow::NoDeref
+                            && matches!(edit.change, Change::Set(_))
+                            && let fori_core::Reason::Locked(path) = error.reason()
+                        {
+                            locked.push(path.clone());
+                            hook_line(&mut prepared.lines, edit, &current);
+                            continue 'edits;
+                        }
+                        return Err(error);
+                    }
+                };
                 let raw = self.read(name)?;
                 if edit.follow == Follow::Dereference
                     && let Some(Target::Symbolic(next)) = raw

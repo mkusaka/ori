@@ -4,7 +4,7 @@ use fori_index::Entry;
 use fori_odb::ObjectStore;
 use std::io::Write;
 
-pub(super) enum Field {
+pub(crate) enum Field {
     Text(Vec<u8>),
     Mode,
     Name,
@@ -14,7 +14,7 @@ pub(super) enum Field {
     Path,
 }
 
-pub(super) fn parse(mut raw: &[u8]) -> Result<Vec<Field>> {
+pub(crate) fn parse(mut raw: &[u8]) -> Result<Vec<Field>> {
     let mut parts = Vec::new();
     let mut text = Vec::new();
     while let Some((&c, rest)) = raw.split_first() {

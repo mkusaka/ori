@@ -18,7 +18,9 @@ pub struct Source {
 struct Entry {
     source: usize,
     key: Range<usize>,
-    collision: Option<usize>,
+    collision: usize,
+    // A ring lets the last-value lookup also yield all values in file order.
+    next: usize,
     value: Option<Range<usize>>,
 }
 #[derive(Default, Debug)]
@@ -63,16 +65,16 @@ impl Config {
     pub(crate) fn push(&mut self, source: usize, key: &[u8], value: Option<&[u8]>) {
         let i = self.entries.len();
         let hash = self.last.hasher().hash_one(key);
-        let previous = self.last.insert(hash, i);
-        let (key, collision) = if let Some(old) = previous.map(|j| &self.entries[j])
-            && &self.data[old.key.clone()] == key
-        {
-            (old.key.clone(), old.collision)
+        let head = self.last.insert(hash, i).unwrap_or(usize::MAX);
+        let (key, collision, next) = if let Some(j) = self.find(head, key) {
+            let old = &mut self.entries[j];
+            let next = std::mem::replace(&mut old.next, i);
+            (old.key.clone(), if j == head { old.collision } else { head }, next)
         } else {
-            (self.store(key), previous)
+            (self.store(key), head, i)
         };
         let value = value.map(|v| self.store(v));
-        self.entries.push(Entry { source, key, collision, value });
+        self.entries.push(Entry { source, key, collision, next, value });
     }
     fn value(&self, e: &Entry) -> Option<&[u8]> {
         e.value.clone().map(|r| &self.data[r])
@@ -80,21 +82,32 @@ impl Config {
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = (&Source, &[u8], Option<&[u8]>)> {
         self.entries.iter().map(|e| (&self.sources[e.source], &self.data[e.key.clone()], self.value(e)))
     }
-    pub fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Option<&'a [u8]>> {
-        let key = canonical(key.as_bytes());
-        self.entries().filter_map(move |(_, k, v)| (key.as_ref() == k).then_some(v))
+    fn find(&self, mut pos: usize, key: &[u8]) -> Option<usize> {
+        while let Some(e) = self.entries.get(pos) {
+            if &self.data[e.key.clone()] == key {
+                return Some(pos);
+            }
+            pos = e.collision;
+        }
+        None
     }
-    pub fn raw(&self, key: &str) -> Option<Option<&[u8]>> {
+    fn lookup(&self, key: &str) -> Option<usize> {
         let key = canonical(key.as_bytes());
         let hash = self.last.hasher().hash_one(key.as_ref());
-        let mut pos = *self.last.get(&hash)?;
-        loop {
-            let e = &self.entries[pos];
-            if &self.data[e.key.clone()] == key.as_ref() {
-                return Some(self.value(e));
-            }
-            pos = e.collision?;
-        }
+        self.find(*self.last.get(&hash)?, &key)
+    }
+    pub fn all<'a>(&'a self, key: &str) -> impl Iterator<Item = Option<&'a [u8]>> + use<'a> {
+        let last = self.lookup(key);
+        let mut next = last.map(|i| self.entries[i].next);
+        std::iter::from_fn(move || {
+            let i = next?;
+            let entry = &self.entries[i];
+            next = (Some(i) != last).then_some(entry.next);
+            Some(self.value(entry))
+        })
+    }
+    pub fn raw(&self, key: &str) -> Option<Option<&[u8]>> {
+        Some(self.value(&self.entries[self.lookup(key)?]))
     }
     pub fn get(&self, key: &str) -> Option<&[u8]> {
         self.raw(key).flatten()
@@ -113,6 +126,21 @@ impl Config {
         }
     }
 }
+#[test]
+fn unqueried_entries_share_key_and_value_storage() {
+    let mut config = Config::default();
+    let input = b"[demo]\nunused=unchanged\n".repeat(4096);
+    config.parse(Source { scope: Scope::Local, file: None }, &input).unwrap();
+    assert_eq!(config.last.len(), 1);
+    assert_eq!(config.entries.len(), 4096);
+    assert_eq!(config.data.len(), b"demo.unused".len() + 4096 * b"unchanged".len());
+    let arena = config.data.as_ptr_range();
+    for (_, key, value) in config.entries() {
+        assert_eq!(key.as_ptr(), config.data.as_ptr());
+        assert!(arena.contains(&value.unwrap().as_ptr()));
+    }
+}
+
 fn canonical(key: &[u8]) -> Cow<'_, [u8]> {
     let first = memchr::memchr(b'.', key).unwrap_or(key.len());
     let last = memchr::memrchr(b'.', key).unwrap_or(first);

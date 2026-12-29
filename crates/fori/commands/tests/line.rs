@@ -22,6 +22,8 @@ fn main() -> Test {
         Fixture::new(hash)?.commit_options()?;
         Fixture::new(hash)?.dispatch_and_status()?;
         Fixture::new(hash)?.partial_commit()?;
+        Fixture::new(hash)?.worktree_edits()?;
+        Fixture::new(hash)?.index_info()?;
         println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
@@ -118,6 +120,37 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    fn index_info(&self) -> Test {
+        use std::io::Write;
+        let id = String::from_utf8(self.setup(&["rev-parse", "HEAD:a"])?.stdout)?;
+        let id = id.trim();
+        self.driver(&["update-index", "--add", "--cacheinfo", &format!("100755,{id},b")])?;
+        self.driver(&["update-index", "--skip-worktree", "b"])?;
+        assert_eq!(self.setup(&["ls-files", "-t", "b"])?.stdout, b"S b\n");
+        self.driver(&["update-index", "--index-version=4"])?;
+        assert_eq!(self.setup(&["update-index", "--show-index-version"])?.stdout, b"4\n");
+        self.driver(&["update-index", "--index-version", "2"])?;
+        // The skip-worktree bit requires an extended entry even with v2 requested.
+        assert_eq!(self.driver(&["update-index", "--show-index-version"])?.stdout, b"3\n");
+        let mut child =
+            self.command(true)?.args(["update-index", "--index-info"]).stdin(std::process::Stdio::piped()).spawn()?;
+        let mut pipe = child.stdin.take().ok_or("missing index-info stdin")?;
+        writeln!(pipe, "0 {id}\ta\n100644 {id} 1\ta\n100755 {id} 2\ta\n100644 {id} 3\ta")?;
+        drop(pipe);
+        assert!(child.wait()?.success());
+        let expected = format!("100644 {id} 1\ta\n100755 {id} 2\ta\n100644 {id} 3\ta\n");
+        assert_eq!(self.setup(&["ls-files", "--unmerged"])?.stdout, expected.as_bytes());
+        self.setup(&["add", "a"])?;
+        assert_eq!(self.setup(&["ls-files", "--resolve-undo"])?.stdout, expected.as_bytes());
+        self.driver(&["update-index", "--unresolve", "a", "absent"])?;
+        assert!(self.setup(&["ls-files", "--resolve-undo"])?.stdout.is_empty());
+        assert_eq!(self.setup(&["ls-files", "--unmerged"])?.stdout, expected.as_bytes());
+        self.driver(&["update-index", "--force-remove", "a"])?;
+        assert!(self.dir.join("a").exists());
+        assert!(self.setup(&["ls-files", "--unmerged"])?.stdout.is_empty());
+        Ok(())
     }
 
     fn partial_commit(&self) -> Test {

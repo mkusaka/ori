@@ -23,6 +23,38 @@ fn invalid() -> Error {
     Error::corrupt("invalid blame line range")
 }
 
+/// A complete, unchanged prefix needs no line interning or Myers pass.
+/// If its last line recurs in the suffix the insertion may slide; leave
+/// that case to the normal hunk compaction rules.
+pub(super) fn append(old: &[u8], new: &[u8]) -> Option<Edit> {
+    let prefix = old.strip_suffix(b"\n")?;
+    let added = new.strip_prefix(old)?;
+    if added.is_empty() {
+        return None;
+    }
+    let last = memchr::memrchr(b'\n', prefix).map_or(0, |at| at.saturating_add(1));
+    if memchr::memmem::find(added, old.get(last..)?).is_some() {
+        return None;
+    }
+    let start = memchr::memchr_iter(b'\n', old).count();
+    let lines = memchr::memchr_iter(b'\n', added).count().checked_add(usize::from(!added.ends_with(b"\n")))?;
+    Some(Edit { old: start..start, new: start..start.checked_add(lines)?, ignorable: false })
+}
+
+#[test]
+fn append_requires_a_stable_boundary() {
+    assert!(append(b"a", b"ab\n").is_none());
+    assert!(append(b"a\n", b"a\nb\na\n").is_none());
+    let mut workspace = fori_diff::text::Workspace::default();
+    for suffix in [b"c\nd".as_slice(), b"a\n", b"\n\n", b"b", b"a\na\n"] {
+        let old = b"a\nb\n";
+        let new = [old.as_slice(), suffix].concat();
+        let edit = append(old, &new);
+        assert!(edit.is_some());
+        assert_eq!(edit.as_slice(), workspace.diff(old, &new, Default::default()));
+    }
+}
+
 /// Split only at hunk boundaries. After this pass the remaining spans can
 /// still be offered to the other parents of a merge, in parent order.
 pub(super) fn pass(suspects: &mut Vec<Span>, edits: &[Edit]) -> Result<Vec<Span>> {

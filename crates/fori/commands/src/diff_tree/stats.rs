@@ -10,7 +10,7 @@ use std::{io::Write, ops::Range};
 #[derive(Default)]
 pub(super) struct Stats {
     names: Vec<u8>,
-    rows: Vec<(Range<usize>, Stat, usize)>,
+    rows: Vec<(Range<usize>, Option<Stat>, usize)>,
     total: ShortStat,
     longest: usize,
     largest: usize,
@@ -65,12 +65,14 @@ impl Stats {
     pub(super) fn record(
         &mut self,
         opts: &Options,
-        stat: Stat,
+        stat: Option<Stat>,
         old: Option<&[u8]>,
         path: &[u8],
         high: bool,
     ) -> Result<()> {
-        self.total.record(stat);
+        if let Some(stat) = stat {
+            self.total.record(stat);
+        }
         let offset = self.names.len();
         if let Some(from) = old {
             compact(&mut self.names, from, path, high);
@@ -80,7 +82,7 @@ impl Stats {
         let display = self.names.get(offset..).unwrap_or_default();
         let width = std::str::from_utf8(display).map_or(display.len(), |s| s.chars().count());
         self.longest = self.longest.max(width);
-        match stat {
+        match stat.unwrap_or(Stat::Text { added: 0, deleted: 0 }) {
             Stat::Text { added, deleted } => {
                 self.largest = self.largest.max(added.saturating_add(deleted));
                 if opts.numstat {
@@ -141,7 +143,11 @@ impl Stats {
                     out.extend(std::iter::repeat_n(b' ', longest.saturating_sub(*width)));
                 }
                 out.extend_from_slice(b" | ");
-                match *stat {
+                let Some(stat) = *stat else {
+                    out.extend_from_slice(b"Unmerged\n");
+                    continue;
+                };
+                match stat {
                     Stat::Binary { old, new } => {
                         write!(out, "{:>digits$} ", "Bin").map_err(output_error)?;
                         out.extend_from_slice(red);
@@ -203,10 +209,10 @@ impl Stats {
         let ShortStat { files, added, deleted } = self.total;
         let plural = |n| if n == 1 { "" } else { "s" };
         write!(out, " {files} file{} changed", plural(files)).map_err(output_error)?;
-        if added != 0 || deleted == 0 {
+        if files != 0 && (added != 0 || deleted == 0) {
             write!(out, ", {added} insertion{}(+)", plural(added)).map_err(output_error)?;
         }
-        if deleted != 0 || added == 0 {
+        if files != 0 && (deleted != 0 || added == 0) {
             write!(out, ", {deleted} deletion{}(-)", plural(deleted)).map_err(output_error)?;
         }
         out.push(b'\n');

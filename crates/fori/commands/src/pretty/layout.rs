@@ -1,0 +1,193 @@
+use crate::revision::number;
+use fori_core::{Error, Result};
+
+pub(super) struct Wrap {
+    start: usize,
+    width: usize,
+    first: usize,
+    later: usize,
+}
+
+impl Wrap {
+    pub(super) fn parse(start: usize, spec: &[u8]) -> Result<Self> {
+        let mut fields = spec.split(|&c| c == b',');
+        let mut next = || match fields.next() {
+            None | Some(b"") => Ok(0),
+            Some(s) => {
+                number(s).and_then(|n| if n <= 16_384 { Ok(n) } else { Err(Error::invalid("excessive wrap width")) })
+            }
+        };
+        Ok(Self { start, width: next()?, first: next()?, later: next()? })
+    }
+
+    pub(super) fn finish(self, out: &mut Vec<u8>) {
+        if self.width == 0 && self.first == 0 && self.later == 0 {
+            return;
+        }
+        let data = out.split_off(self.start.min(out.len()));
+        let mut column = 0usize;
+        let mut indent = self.first;
+        let mut lines = data.split_inclusive(|&c| c == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let text = line.strip_suffix(b"\n").unwrap_or(line);
+            if self.width == 0 {
+                out.extend(std::iter::repeat_n(b' ', indent));
+                out.extend_from_slice(line);
+                indent = self.later;
+                continue;
+            }
+            for word in text.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty()) {
+                let len = std::str::from_utf8(word).map_or(word.len(), |s| s.chars().count());
+                if column != 0 && column.saturating_add(len).saturating_add(1) > self.width {
+                    out.push(b'\n');
+                    column = 0;
+                }
+                if column == 0 {
+                    out.extend(std::iter::repeat_n(b' ', indent));
+                    column = indent;
+                    indent = self.later;
+                } else {
+                    out.push(b' ');
+                    column = column.saturating_add(1);
+                }
+                out.extend_from_slice(word);
+                column = column.saturating_add(len);
+            }
+            if line.ends_with(b"\n")
+                && (text.is_empty() || lines.peek().is_none_or(|s| s.first().is_some_and(u8::is_ascii_whitespace)))
+            {
+                out.push(b'\n');
+                column = 0;
+            }
+        }
+    }
+}
+
+enum Align {
+    Left,
+    Right,
+    Centre,
+}
+pub(super) struct Padding<'a> {
+    align: Align,
+    width: usize,
+    cut: &'a [u8],
+}
+
+pub(super) fn arguments(s: &[u8]) -> Result<(&[u8], &[u8])> {
+    let s = s.strip_prefix(b"(").ok_or_else(|| Error::invalid("expected opening parenthesis"))?;
+    let mut parts = s.splitn(2, |&c| c == b')');
+    Ok((parts.next().unwrap_or_default(), parts.next().ok_or_else(|| Error::invalid("unterminated format field"))?))
+}
+
+impl<'a> Padding<'a> {
+    pub(super) fn parse(first: u8, tail: &'a [u8], out: &[u8]) -> Result<(Self, &'a [u8])> {
+        let (align, rest) = if first == b'<' {
+            (Align::Left, tail)
+        } else if let Some(rest) = tail.strip_prefix(b"<") {
+            (Align::Centre, rest)
+        } else {
+            (Align::Right, tail)
+        };
+        let (spec, next) = arguments(rest.strip_prefix(b"|").unwrap_or(rest))?;
+        let mut fields = spec.split(|&c| c == b',');
+        let mut width = number(fields.next().unwrap_or_default())?;
+        if width > 16_384 {
+            return Err(Error::invalid("excessive pretty field width"));
+        }
+        if rest.starts_with(b"|") {
+            let line = out.rsplit(|&c| c == b'\n').next().unwrap_or_default();
+            width = width.saturating_sub(line.len());
+        }
+        let cut = fields.next().unwrap_or_default();
+        if !matches!(cut, b"" | b"trunc" | b"mtrunc" | b"ltrunc") {
+            return Err(Error::invalid("invalid truncation mode"));
+        }
+        Ok((Self { align, width, cut }, next))
+    }
+
+    pub(super) fn apply(&self, start: usize, out: &mut Vec<u8>) {
+        let bytes = out.get(start..).unwrap_or_default();
+        let text = std::str::from_utf8(bytes).ok();
+        let n = text.map_or(bytes.len(), |s| s.chars().count());
+        if n > self.width && self.width >= 2 && !self.cut.is_empty() {
+            let keep = self.width.saturating_sub(2);
+            let left = match self.cut {
+                b"ltrunc" => 0,
+                b"mtrunc" => keep / 2,
+                _ => keep,
+            };
+            let right = n.saturating_sub(keep.saturating_sub(left));
+            let at = |i| text.map_or(i, |s| s.char_indices().nth(i).map_or(s.len(), |p| p.0));
+            let range = start.saturating_add(at(left))..start.saturating_add(at(right));
+            out.splice(range, *b"..");
+        } else if n < self.width {
+            let extra = self.width.saturating_sub(n);
+            let before = match self.align {
+                Align::Left => 0,
+                Align::Right => extra,
+                Align::Centre => extra / 2,
+            };
+            out.extend(std::iter::repeat_n(b' ', extra));
+            if before != 0
+                && let Some(field) = out.get_mut(start..)
+            {
+                field.rotate_right(before);
+            }
+        }
+    }
+}
+
+pub(super) fn trailers(msg: &[u8], options: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let mut only_value = false;
+    let mut only_key = false;
+    let mut key = None;
+    let mut separator = None;
+    for arg in options.split(|&b| b == b',') {
+        match arg {
+            b"" | b"only" => (),
+            b"valueonly" => only_value = true,
+            b"keyonly" => only_key = true,
+            _ if arg.starts_with(b"key=") => key = arg.strip_prefix(b"key="),
+            _ if arg.starts_with(b"separator=") => separator = arg.strip_prefix(b"separator="),
+            _ => return Err(Error::invalid("invalid trailer option")),
+        }
+    }
+    let msg = msg.trim_ascii_end();
+    let Some(at) = msg.windows(2).rposition(|w| w == b"\n\n") else { return Ok(()) };
+    let block = msg.get(at.saturating_add(2)..).unwrap_or_default();
+    let start = out.len();
+    for line in block.split(|&c| c == b'\n') {
+        let Some(colon) = line.iter().position(|&c| c == b':') else { continue };
+        let (name, value) = line.split_at(colon);
+        if name.is_empty()
+            || !name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+            || key.is_some_and(|k| !name.eq_ignore_ascii_case(k.strip_suffix(b":").unwrap_or(k)))
+        {
+            continue;
+        }
+        if out.len() != start
+            && let Some(sep) = separator
+        {
+            out.extend_from_slice(match sep {
+                b"%x2C" | b"%x2c" => b",",
+                b"%x00" => b"\0",
+                b"%x0a" | b"%x0A" => b"\n",
+                _ => sep,
+            });
+        }
+        if !only_value {
+            out.extend_from_slice(name);
+        }
+        if !only_key {
+            if !only_value {
+                out.extend_from_slice(b": ");
+            }
+            out.extend_from_slice(value.strip_prefix(b":").unwrap_or(value).trim_ascii());
+        }
+        if separator.is_none() {
+            out.push(b'\n');
+        }
+    }
+    Ok(())
+}

@@ -78,9 +78,8 @@ impl<H: HashKind> Session<H> {
         let mut reader = Reader::new(&mut self.upload.output);
         let mut section = Section::Header;
         if matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Shallow)) {
-            if depth.is_none() && shallow.is_empty() {
-                return Err(invalid("unexpected shallow boundary"));
-            }
+            // A shallow server can send this section even to a full
+            // clone. The caller decides which boundaries it can accept.
             loop {
                 match section.accept::<H>(reader.read()?)? {
                     Event::Shallow(id) => change(id, true)?,

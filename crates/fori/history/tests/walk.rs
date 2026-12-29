@@ -186,6 +186,21 @@ fn first_page() -> Test {
     assert_eq!(ids, expected);
     assert_eq!(history.object_reads(), 11);
     println!("10 bodies in four pages / 20,000: {} object reads", history.object_reads());
+    repo.git(&["commit-graph", "write", "--reachable", "--changed-paths"], "")?;
+    let objects = repo.0.join(".git/objects");
+    let size = std::fs::metadata(objects.join("info/commit-graph"))?.len();
+    let graph = Graph::<Sha1>::open_for_walk(&objects).ok_or("no paged graph")?;
+    let initial = graph.bytes_read();
+    let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+    let ids = history
+        .walk(tips, Options { max_count: Some(10), ..Default::default() })?
+        .collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(ids, expected);
+    let fetched = history.graph().ok_or("missing graph")?.bytes_read();
+    println!("paged graph / 20,000: {initial} bytes on open, {fetched} after 10 commits of {size} bytes");
+    assert!(initial <= 2 * 4160);
+    assert!((fetched as u64) < size / 4);
+    assert_eq!(history.object_reads(), 0);
     Ok(())
 }
 
@@ -261,6 +276,7 @@ fn random_history<H: HashKind>() -> Test {
     assert!(chain.verify_checksums());
     assert!(chain.corrected_dates());
     compare(&repo, Some(chain))?;
+    compare(&repo, Some(Graph::<H>::open_for_walk(&objects).ok_or("missing paged chain")?))?;
     repo.git(&["-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable"], "")?;
     let whole = Graph::<H>::open(&objects).ok_or("missing whole graph")?;
     assert!(!whole.corrected_dates());
@@ -278,7 +294,7 @@ fn random_history<H: HashKind>() -> Test {
             ],
             "",
         )?;
-        let graph = Graph::<H>::open(&objects).ok_or("missing filtered graph")?;
+        let graph = Graph::<H>::open_for_walk(&objects).ok_or("missing filtered graph")?;
         let tip = Id::<H>::parse(repo.git(&["rev-parse", "b80"], "")?.trim().as_bytes())?;
         let filter = graph.filter(tip).ok_or("missing filter")?;
         assert_eq!(filter.version(), version);

@@ -1,0 +1,90 @@
+//! Protect the user's changes with a reference before resetting anything.
+//! On interruption the marker remains available for recovery.
+use crate::{
+    Context, ExitStatus,
+    effects::{index, refs},
+    merge, revision,
+    stage::{Snapshot, Store},
+    stash, switch,
+};
+use fori_core::{Error, HashKind, Id, Result};
+use fori_odb::ObjectStore;
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
+
+pub(super) struct Saved<H: HashKind> {
+    id: Id<H>,
+    base: Id<H>,
+    saved: Id<H>,
+}
+
+pub(super) fn check(ctx: &Context<'_>) -> Result<()> {
+    index::check_write_config(ctx)?;
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    if hooks.find("post-index-change").is_some() || hooks.configured("post-index-change")?.next().is_some() {
+        return Err(Error::unsupported("autostash temporary-index hooks"));
+    }
+    if ctx.repo.config.boolean("core.sparsecheckout", false)? || ctx.repo.config.boolean("submodule.recurse", false)? {
+        return Err(Error::unsupported("sparse or recursive autostash"));
+    }
+    merge::settings(&ctx.repo.config)?;
+    Ok(())
+}
+
+impl<H: HashKind> Saved<H> {
+    pub(super) fn create(ctx: &mut Context<'_>, objects: &ObjectStore<H>, head: Id<H>) -> Result<Option<Self>> {
+        let store = refs::store::<H>(ctx)?;
+        let name = RefName::new(b"MERGE_AUTOSTASH")?;
+        if store.resolve(name)?.id.is_some() {
+            return Err(Error::invalid("autostash already exists"));
+        }
+        let base = revision::tree(objects, head, &mut Vec::new())?;
+        let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut captured = None;
+        if stash::create(ctx, &*store, false, &["autostash".into()], Some(&mut captured))? != ExitStatus::Success {
+            return Err(Error::invalid("cannot create autostash"));
+        }
+        let Some(id) = captured else { return Ok(None) };
+        let saved = revision::tree(objects, id, &mut Vec::new())?;
+        let hex = id.hex();
+        let short = revision::abbreviated(objects, id, &hex, revision::minimum(&ctx.repo.config, objects)?)?;
+        if !snapshot.unchanged(&ctx.repo.layout.index_file) || store.resolve(RefName::new(b"HEAD")?)?.id != Some(head) {
+            return Err(Error::invalid("repository changed while stashing"));
+        }
+        let edit =
+            Edit { name, expected: Expected::Missing, change: Change::Set(id), follow: Follow::NoDeref, message: b"" };
+        refs::publish(ctx, &*store, &[edit], false)?;
+        if !switch::transition(ctx, objects, None, base, switch::Operation::Discard, true)? {
+            return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
+        }
+        ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
+        Ok(Some(Self { id, base, saved }))
+    }
+
+    pub(super) fn apply(self, ctx: &Context<'_>) -> Result<()> {
+        let store = refs::store::<H>(ctx)?;
+        let objects = ctx.objects::<H>()?;
+        let mut options = merge::settings(&ctx.repo.config)?;
+        let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let target = fori_diff::trees_from_index(&Store(&objects), &snapshot.index)?;
+        options.labels = [b"Stash base", b"Updated upstream", b"Stashed changes"];
+        let (result, _) =
+            merge::integrate(ctx, &objects, merge::Input::Trees([self.base, target, self.saved]), &options)?;
+        if merge::checkout::publish(ctx, &objects, target, &result, options.labels)? && result.plan.clean() {
+            stash::apply::unstage(ctx, &Store(&objects), target)?;
+            eprintln!("Applied autostash.");
+        } else {
+            stash::save(ctx, &*store, self.id, b"autostash")?;
+            eprintln!(
+                "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+            );
+        }
+        let edit = Edit {
+            name: RefName::new(b"MERGE_AUTOSTASH")?,
+            expected: Expected::Id(self.id),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"",
+        };
+        refs::publish(ctx, &*store, &[edit], false)
+    }
+}

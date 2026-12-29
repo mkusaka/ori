@@ -14,6 +14,8 @@ pub(super) struct Resume<H: HashKind> {
     pub onto: Id<H>,
     pub completed: usize,
     pub skip: bool,
+    pub rewritten: Vec<u8>,
+    pub resolved: Option<Id<H>>,
 }
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
@@ -86,13 +88,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let (journal, ids, completed) = Journal::resume::<H>(required("done")?, &required("git-rebase-todo")?)?;
     let request = Request {
-        onto: b"",
-        upstream: b"",
-        signoff: false,
-        author_date: false,
+        action: b"rebase",
         quiet: read(&dir, "quiet")?.is_some(),
         reapply: true,
-        force: false,
+        force: true,
+        ..Default::default()
     };
     let machine = Replay {
         objects: &objects,
@@ -104,9 +104,15 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         rerere: crate::rerere::enabled(ctx)?,
     };
     let skip = command == b"--skip";
-    let (base, pending) =
-        if skip { (tree, Default::default()) } else { crate::sequence::plan::preview(ctx, &objects)? };
-    let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, &ids)?;
+    let rewritten = read(&dir, "rewritten-list")?.unwrap_or_default();
+    let resolved =
+        if skip { None } else { read(&dir, "stopped-sha")?.map(|s| Id::<H>::parse(s.trim_ascii_end())).transpose()? };
+    let (base, pending) = if skip {
+        (tree, Default::default())
+    } else {
+        crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?
+    };
+    let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, &ids, &snapshot.index)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
     if !skip && tree != base {
         let resolution = super::continue_pick::Resolution::prepare(
@@ -129,6 +135,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         super::Original { before: Ready { tip: original, tree: base }, branch },
         journal,
-        Some(Resume { onto, completed, skip }),
+        Some(Resume { onto, completed, skip, rewritten, resolved }),
     )
 }

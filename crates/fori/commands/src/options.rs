@@ -9,6 +9,19 @@ use std::{
     path::Path,
 };
 
+fn config_env(pair: &[u8]) -> Result<OsString> {
+    let mut parts = pair.rsplitn(2, |&b| b == b'=');
+    let variable =
+        parts.next().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("missing config environment variable"))?;
+    let key = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("missing config key"))?;
+    let value = env::var_os(OsStr::from_bytes(variable))
+        .ok_or_else(|| Error::invalid("missing environment variable for config"))?;
+    let mut setting = OsStr::from_bytes(key).to_owned();
+    setting.push("=");
+    setting.push(value);
+    Ok(setting)
+}
+
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
     // Consumers parse these streams. Refuse before discovery rather than
     // silently running a command with a missing or partial trace. GIT_TRACE_BARE
@@ -44,7 +57,25 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let mut pagination = None;
     let (name, driver) = loop {
         let Some(arg) = args.next() else { return Ok(ExitStatus::Usage) };
-        match arg.as_bytes() {
+        let name = match arg.as_bytes() {
+            b"-v" | b"--version" => b"version".as_slice(),
+            other => other,
+        };
+        match name {
+            b"--exec-path" => {
+                let Some(path) = env::var_os("GIT_EXEC_PATH").filter(|p| !p.is_empty()) else {
+                    return Err(Error::unsupported("installation exec path"));
+                };
+                out.write_all(path.as_bytes()).and_then(|_| out.write_all(b"\n")).map_err(crate::output_error)?;
+                return Ok(ExitStatus::Success);
+            }
+            b"--config-env" => {
+                let Some(pair) = args.next() else { return Ok(ExitStatus::Usage) };
+                overrides.push(config_env(pair.as_bytes())?);
+            }
+            value if value.starts_with(b"--config-env=") => {
+                overrides.push(config_env(value.strip_prefix(b"--config-env=").unwrap_or_default())?);
+            }
             b"-C" => {
                 let Some(dir) = args.next() else { return Ok(ExitStatus::Usage) };
                 if !dir.is_empty() {

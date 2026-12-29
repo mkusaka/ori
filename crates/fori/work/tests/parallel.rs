@@ -68,11 +68,19 @@ fn ranges() {
             std::os::unix::fs::symlink("../.git/hidden", "root/z").unwrap();
             let replaced = scan(&repo, &index, mode).unwrap();
             let mut cursor = index.cursor();
+            let mut missing = 0;
             for observed in replaced.tracked {
+                missing += usize::from(observed.is_none());
                 let path = cursor.advance().unwrap().unwrap().path;
                 assert_eq!(observed.is_none(), path.starts_with(b"root/z/"));
             }
             assert!(!replaced.untracked.iter().any(|path| path.starts_with(b"root/z/")));
+            assert_eq!(missing, 64 + 11 * 24 + 1);
+            eprintln!(
+                "{mode:?}: {} workers, {} slots, leading symlink: {missing} missing, no descendants listed",
+                fori_core::file_threads(index.len()),
+                index.len()
+            );
             fs::remove_file("root/z").unwrap();
             fs::rename(".git/hidden", "root/z").unwrap();
         }
@@ -124,6 +132,7 @@ fn ranges() {
             c.env("FORI_RANGES_CHILD", "1")
                 .env("FORI_RANGES_VERIFY", "1")
                 .args(["--exact", "ranges"])
+                .args(env::args().filter(|arg| arg == "--nocapture"))
                 .status()
                 .unwrap()
                 .success()

@@ -13,6 +13,23 @@ impl Fixture {
         Ok(())
     }
 
+    pub(super) fn worktree_edits(&self) -> Test {
+        self.write("a", b"unstaged\n")?;
+        self.compare(&["mv", "-n", "a", "b"])?;
+        self.driver(&["mv", "a", "b"])?;
+        assert_eq!(self.setup(&["show", ":b"])?.stdout, b"one\n");
+        assert_eq!(fs::read(self.dir.join("b"))?, b"unstaged\n");
+        self.write("loose", b"untracked")?;
+        self.compare(&["clean", "-n"])?;
+        self.driver(&["clean", "-f"])?;
+        assert!(!self.dir.join("loose").exists());
+        assert!(self.dir.join("b").exists());
+        self.install("post-index-change", r#"test ! -e .git/index.lock && test ! -e b && test -z "$("$FORI_GIT" ls-files)" && echo ok >.git/rm-order"#)?;
+        self.driver(&["rm", "-f", "b"])?;
+        assert_eq!(fs::read(self.dir.join(".git/rm-order"))?, b"ok\n");
+        Ok(())
+    }
+
     pub(super) fn hooks(&self) -> Test {
         self.install(
             "pre-commit",

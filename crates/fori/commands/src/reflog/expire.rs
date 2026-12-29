@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) struct Policy<'a> {
+pub(crate) struct Policy<'a> {
     explicit: [Option<u64>; 2],
     defaults: [u64; 2],
     patterns: Vec<(&'a [u8], [u64; 2])>,
@@ -43,7 +43,7 @@ fn date(raw: &[u8], now: u64) -> Result<u64> {
 }
 
 impl<'a> Policy<'a> {
-    pub(super) fn new(ctx: &'a Context<'_>, args: [Option<&[u8]>; 2]) -> Result<Self> {
+    pub(crate) fn new(ctx: &'a Context<'_>, args: [Option<&[u8]>; 2]) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs();
         let mut policy = Self {
             explicit: [None; 2],
@@ -81,7 +81,7 @@ impl<'a> Policy<'a> {
         Ok(policy)
     }
 
-    pub(super) fn cut<H: HashKind>(
+    pub(crate) fn cut<H: HashKind>(
         &self,
         ctx: &Context<'_>,
         refs: &dyn RefStore<H>,

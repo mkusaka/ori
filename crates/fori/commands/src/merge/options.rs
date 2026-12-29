@@ -11,6 +11,8 @@ pub(super) enum FastForward {
 
 pub(super) struct Options<'a> {
     pub name: &'a [u8],
+    pub action: Option<&'a [u8]>,
+    pub fetched: Option<Vec<u8>>,
     pub ff: FastForward,
     pub commit: bool,
     pub squash: bool,
@@ -152,5 +154,22 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         ff = FastForward::Never;
     }
     let commit = commit.unwrap_or(!squash);
-    Ok(Options { name, ff, commit, squash, edit, verify, quiet, stat, log, ours, unrelated, into, message, strategy })
+    Ok(Options {
+        name,
+        action: None,
+        fetched: None,
+        ff,
+        commit,
+        squash,
+        edit,
+        verify,
+        quiet,
+        stat,
+        log,
+        ours,
+        unrelated,
+        into,
+        message,
+        strategy,
+    })
 }

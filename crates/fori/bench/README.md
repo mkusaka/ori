@@ -30,7 +30,13 @@ History panels add 128 linear revisions (24 for tiny) above each fixture,
 including a bulk addition 24 commits before the tip. Near and far switches
 start from the same tip. Fetch clients start zero, one or 24 revisions
 behind. SSH uses a local transport script and the pinned upload-pack, not an
-SSH daemon. `status-20` launches all children before waiting; its timing
+SSH daemon. Clone also runs on `--sizes go-200`: the latest 200 first-parent
+Go trees at the pinned revision, committed as a fresh linear history so the
+oldest snapshot is a real root. This is **not** a shallow clone or a history
+with the original commit IDs. The 128 synthetic changes are not added here.
+Both clone transports check the history length and absence of a shallow
+boundary before timing. Tiny mode substitutes four synthetic snapshots.
+`status-20` launches all children before waiting; its timing
 panel uses small to limit disk space. Network and linked checkout timing
 panels omit the kernel for the same reason. Pack output is checked by indexing
 and comparing object IDs, not by requiring identical compression.

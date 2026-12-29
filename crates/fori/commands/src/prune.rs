@@ -18,6 +18,8 @@ const SPECIAL: &[&str] = &[
     "MERGE_HEAD",
     "AUTO_MERGE",
     "MERGE_AUTOSTASH",
+    "NOTES_MERGE_PARTIAL",
+    "NOTES_MERGE_REF",
     "REBASE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -76,13 +78,46 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn roots<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<Id<H>>> {
+fn roots<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<Id<H>>> {
+    plan_roots(ctx, false)
+}
+
+pub(super) fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool) -> Result<Vec<Id<H>>> {
+    let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
     let mut roots = Vec::new();
     let layout = &ctx.repo.layout;
     let dirs = fsck::worktrees(layout)?;
-    fsck::reference_roots(ctx, &dirs, true, |id, _| roots.push(id))?;
+    fsck::reference_roots(ctx, &dirs, !expire_logs, |id, _| roots.push(id))?;
     for dir in dirs {
         operation_ids(&dir, &mut roots)?;
+        // Root refs may have no loose file (notably ORIG_HEAD in reftable).
+        let refs = fsck::worktree_refs::<H>(layout, &dir);
+        // GC expires logs before repacking. Project the same cuts for planning
+        // without changing a log yet. Actual prune always rereads every root.
+        if let Some(policy) = &expiry {
+            for name in refs.reflog_names()? {
+                let key = fori_refs::RefName::new(&name)?;
+                if dir != layout.git_dir && key.split_scope().0 == fori_refs::Scope::Shared {
+                    continue;
+                }
+                let cut = policy.cut(ctx, refs.as_ref(), key)?;
+                let log = refs.reflog(key)?;
+                for (pos, entry) in log.checked_entries().rev().enumerate() {
+                    let entry = entry?;
+                    if !cut.removes(pos, &entry) {
+                        roots.extend([entry.old, entry.new].into_iter().filter(|id| !id.is_null()));
+                    }
+                }
+            }
+        }
+        for name in SPECIAL.iter().take_while(|name| !name.contains('/')) {
+            let key = fori_refs::RefName::new(name.as_bytes())?;
+            if key.is_root()
+                && let Some(id) = refs.resolve(key)?.id
+            {
+                roots.push(id);
+            }
+        }
         let index = dir.join("index");
         fsck::index_roots(&dir, &index, |id, _, _| roots.push(id))?;
         if dir == layout.git_dir && layout.index_file != index {
@@ -189,8 +224,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     check_layout(ctx)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, opts),
-        Format::Sha256 => execute::<Sha256>(ctx, opts),
+        Format::Sha1 => execute::<Sha1>(ctx, opts, None),
+        Format::Sha256 => execute::<Sha256>(ctx, opts, None),
     }
 }
 
@@ -217,8 +252,33 @@ pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn gc<H: HashKind>(ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
-    execute::<H>(ctx, Options { expiry, dry: false, verbose: false, tips: Vec::new() })
+// Bound GC's later loose scan to the files present before repacking, plus
+// copies GC itself had to materialize. In particular, --prune=now must not
+// sweep new loose objects written during an expensive pack construction.
+pub(super) struct Horizon<H: HashKind>(HashMap<Id<H>, Stamp>);
+impl<H: HashKind> Horizon<H> {
+    pub(super) fn capture(ctx: &Context<'_>, expiry: u64) -> Result<Self> {
+        let mut files = HashMap::new();
+        if expiry != 0 {
+            count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
+                if let Some(id) = id
+                    && let Some(stamp) = Stamp::get(path)?
+                    && stamp.older_than_or_equal(expiry)
+                    && available(path)
+                {
+                    files.insert(id, stamp);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Self(files))
+    }
+    pub(super) fn created(&mut self, id: Id<H>, stamp: Stamp) {
+        self.0.entry(id).or_insert(stamp);
+    }
+    pub(super) fn prune(self, ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
+        execute::<H>(ctx, Options { expiry, dry: false, verbose: false, tips: Vec::new() }, Some(self))
+    }
 }
 
 fn available(path: &Path) -> bool {
@@ -226,7 +286,7 @@ fn available(path: &Path) -> bool {
         && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Option<Horizon<H>>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
@@ -243,6 +303,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         let Some(id) = id else { return Ok(()) };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
         if stamp.older_than_or_equal(opts.expiry)
+            && horizon.as_ref().is_none_or(|h| h.0.get(&id) == Some(&stamp))
             && available(path)
             && path.file_name().is_some_and(|n| !n.as_bytes().iter().any(u8::is_ascii_uppercase))
         {
@@ -253,10 +314,24 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         }
         Ok(())
     })?;
+    if possible.is_empty() {
+        return prune_packed::duplicates::<H>(ctx, opts.dry);
+    }
     // Include dependencies of borrowed and packed objects. A pack is not
     // retired by prune, so a loose object it depends on must survive too.
     for dir in store.dirs() {
-        for pack in prune_packed::catalogs::<H>(&dir.join("pack"))? {
+        let pack_dir = dir.join("pack");
+        let packs = prune_packed::catalogs::<H>(&pack_dir)?;
+        if pack_dir.try_exists().map_err(|e| Error::io("stat", &pack_dir, e))? {
+            let known: HashSet<_> = packs.iter().map(|p| &p.path).collect();
+            for entry in fs::read_dir(&pack_dir).map_err(|e| Error::io("list packs", &pack_dir, e))? {
+                let file = entry.map_err(|e| Error::io("read pack directory", &pack_dir, e))?.path();
+                if file.extension().is_some_and(|e| e == "pack") && !known.contains(&file) {
+                    return Err(Error::invalid("unindexed pack during prune"));
+                }
+            }
+        }
+        for pack in packs {
             for row in 0..pack.catalog.count() {
                 pending.push(pack.catalog.id(row)?);
             }

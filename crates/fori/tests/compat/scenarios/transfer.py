@@ -203,6 +203,22 @@ def filtered_branch(r, ssh=False):
     r.setup('-C', '../selected', 'fsck', '--full', '--strict')
 
 
+def shallow_source(r, ssh=False):
+    seed(r)
+    for i in range(3):
+        r.setup('commit', '-q', '--allow-empty', '-m', str(i))
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '--template=', '--depth=1', '--no-local', '-q', '.', '../source')
+    if ssh:
+        ssh_script(r)
+    url = 'fixture:../source' if ssh else '../source'
+    for name, extra in [('copy', []), ('wire', ['--no-local']), ('depth', ['--depth=1', '--no-local'])]:
+        dest = '../'+name
+        yield step('clone', '-q', '--template=', '--ref-format='+refs, *extra, url, dest)
+        assert r.setup('-C', dest, 'rev-list', '--count', 'HEAD').strip() == b'1'
+        r.setup('-C', dest, 'fsck', '--full', '--strict')
+
+
 def depth(r, ssh=False):
     seed(r)
     for i in range(3):
@@ -302,6 +318,27 @@ def fetch_lock(r):
     yield step('fetch', '--porcelain', 'origin')
     yield step('ls-remote', '--symref', '.')
     r.setup('fsck', '--full', '--strict')
+
+
+def fetch_lock_hooks(r):
+    seed(r)
+    r.setup('clone', '--no-local', '-q', '.', '../source')
+    r.setup('-C', '../source', 'branch', 'topic')
+    r.setup('-C', '../source', 'commit', '-q', '--allow-empty', '-m', 'main')
+    r.setup('config', 'core.filesRefLockTimeout', '0')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+state=empty; test ! -s .git/FETCH_HEAD || state=filled
+while read old new ref; do echo "$1:$ref:$state" >>hook-log; done
+''').chmod(0o755)
+    for name in ('first', 'second', 'both'):
+        prefix = 'refs/remotes/'+name+'/'
+        for row in ('main', 'topic'):
+            if name == 'both' or (row == 'main') == (name == 'first'):
+                r.write('.git/'+prefix+row+'.lock', b'foreign')
+        specs = ['main:'+prefix+'main', 'topic:'+prefix+'topic']
+        yield step('fetch', '--porcelain', '--atomic', '--no-tags', '../source', *specs)
+        yield step('fetch', '--porcelain', '--no-tags', '../source', *specs)
+        r.setup('fsck', '--full', '--strict')
 
 
 def fetch_options(r):
@@ -489,6 +526,81 @@ def mapped(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def pull_changes(r, ssh=False, unborn=False):
+    if unborn:
+        r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../source')
+    else:
+        seed(r)
+        r.setup('clone', '-q', '--no-local', '.', '../source')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../source' if ssh else '../source')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.write('../source/new', b'new file\n')
+    r.setup('-C', '../source', 'add', 'new')
+    r.setup('-C', '../source', 'commit', '-qm', 'second')
+    yield step('pull', '-q', '--ff-only', 'origin', 'main')
+    yield step('pull', '-q')
+    r.setup('config', 'pull.rebase', 'true')
+    r.setup('-C', '../source', 'commit', '-qm', 'next', '--allow-empty')
+    yield step('pull', '-q')
+    r.setup('config', 'pull.ff', 'only')
+    r.setup('config', 'branch.main.rebase', 'false')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'remote')
+    yield step('pull', '-q')
+    yield step('pull', '-q', '--no-rebase', '--no-edit')
+    r.setup('fsck', '--full', '--strict')
+
+
+def pull_dirty(r, ssh=False):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../source' if ssh else '../source')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.write('../source/remote', b'upstream\n')
+    r.setup('-C', '../source', 'add', 'remote')
+    r.setup('-C', '../source', 'commit', '-qm', 'upstream')
+    r.write('a', b'local unstaged\n')
+    yield step('pull', '--ff-only', '-q', '--autostash')
+    assert (r.root/'a').read_bytes() == b'local unstaged\n'
+    r.setup('commit', '-qam', 'local')
+    r.write('../source/remote', b'next upstream\n')
+    r.setup('-C', '../source', 'commit', '-qam', 'third')
+    r.setup('config', 'pull.rebase', 'false')
+    r.setup('config', 'branch.main.rebase', 'true')
+    yield step('pull', '-q')
+    r.setup('fsck', '--full', '--strict')
+
+
+def plumbing(r, ssh=False):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'config', '--remove-section', 'remote.origin')
+    r.setup('-C', '../peer', 'config', 'gc.auto', '0')
+    r.setup('-C', '../peer', 'config', 'maintenance.auto', 'false')
+    if ssh:
+        ssh_script(r)
+    url = 'fixture:../peer' if ssh else '../peer'
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('send-pack', '--helper-status', '--thin', url, 'main')
+    yield step('send-pack', '--helper-status', '--stdin', url, data=b'main:refs/heads/topic\n')
+    yield step('send-pack', '--helper-status', url, 'main')
+    yield step('send-pack', '--helper-status', '--atomic', url, ':refs/heads/topic')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+    r.setup('-C', '../peer', 'branch', 'side')
+    yield step('fetch-pack', '--no-progress', url, 'refs/heads/main')
+    yield step('fetch-pack', '--no-progress', '--stdin', url, data=b'refs/heads/side\nHEAD\n')
+    yield step('fetch-pack', '--no-progress', '--all', url)
+    yield step('fetch-pack', '--no-progress', url, 'missing')
+    r.setup('fsck', '--full', '--strict')
+
+
 def push_defaults(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../new-peer')
@@ -547,12 +659,18 @@ if test -f veto; then exit 1; fi
 cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
+         'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
+         'fetch.lock-hooks': fetch_lock_hooks,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
+         'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
+         'pull.unborn': lambda r: pull_changes(r, unborn=True),
+         'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
+         'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'remote.track': remote_track, 'push.defaults': push_defaults,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),

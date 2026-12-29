@@ -1,0 +1,96 @@
+//! Fetch objects and print the requested advertised names. Unlike fetch,
+//! this plumbing command never publishes tracking refs or FETCH_HEAD.
+use crate::{
+    Context, ExitStatus,
+    effects::refs,
+    transfer::{self, map::Listing, receive, shallow},
+};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
+use fori_net::{protocol::Depth, session::Negotiated};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io::{self, Read},
+    os::unix::ffi::OsStrExt,
+};
+
+#[derive(Default)]
+struct Options<'a> {
+    all: bool,
+    keep: bool,
+    cloning: bool,
+    depth: Option<Depth>,
+    refs: BTreeSet<&'a [u8]>,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut stdin = false;
+    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
+    while let Some(arg) = args.next_if(|a| a.starts_with(b"-")) {
+        match arg {
+            b"--" => break,
+            b"--all" => opts.all = true,
+            b"--stdin" => stdin = true,
+            b"--cloning" => opts.cloning = true,
+            b"--keep" | b"-k" if !opts.keep => opts.keep = true,
+            b"--no-progress" | b"-q" | b"--quiet" | b"--thin" => (),
+            _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
+                opts.depth = Some(Depth::Absolute(shallow::number(value)?))
+            }
+            _ => return Err(Error::unsupported("fetch-pack option")),
+        }
+    }
+    let Some(url) = args.next() else { return Ok(ExitStatus::Usage) };
+    opts.refs.extend(args);
+    let mut data = Vec::new();
+    if stdin {
+        const MAX: u64 = 64 << 20;
+        let size =
+            io::stdin().lock().take(MAX + 1).read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
+        if size as u64 > MAX {
+            return Err(Error::invalid("fetch-pack input too large"));
+        }
+        opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
+    }
+    let peer = transfer::open(&ctx.repo.config, &ctx.cwd, url)?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => fetch::<Sha1>(ctx, opts, peer),
+        Format::Sha256 => fetch::<Sha256>(ctx, opts, peer),
+    }
+}
+
+fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Negotiated) -> Result<ExitStatus> {
+    let (listing, session) = Listing::<H>::read(peer)?;
+    let store = ctx.objects::<H>()?;
+    let refs = refs::store::<H>(ctx)?;
+    let mut options = receive::options::<H>(ctx, opts.keep)?;
+    if opts.cloning {
+        options.clone_source(false);
+    }
+    let mut selected = Vec::new();
+    for (name, id) in listing.advertised() {
+        if opts.refs.remove(name) || opts.all {
+            selected.push((name, id));
+        }
+    }
+    let mut failed = false;
+    for name in opts.refs {
+        if let Some(id) = Id::<H>::from_hex(name) {
+            selected.push((name, id));
+        } else {
+            eprintln!("error: no such remote ref {}", String::from_utf8_lossy(name));
+            failed = true;
+        }
+    }
+    receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;
+    if selected.is_empty() {
+        return Ok(ExitStatus::Failure);
+    }
+    for (name, id) in selected {
+        for part in [id.hex().as_bytes(), b" ", name, b"\n"] {
+            ctx.out.write_all(part).map_err(crate::output_error)?;
+        }
+    }
+    Ok(if failed { ExitStatus::Failure } else { ExitStatus::Success })
+}

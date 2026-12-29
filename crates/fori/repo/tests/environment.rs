@@ -95,7 +95,10 @@ fn layouts() {
             "{cwd} {vars:?}: {} {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
-        )
+        );
+        if !vars.is_empty() {
+            eprintln!("rev-parse matched {cwd} {vars:?}: {expected}");
+        }
     };
     let safe = |cwd: &str, key: &str, value: &str, expected: &str| {
         check(
@@ -154,6 +157,7 @@ fn layouts() {
     safe("normal", "core.bare", "foo", "error");
     run(&["-C", "normal", "config", "core.worktree", "../../separate"]);
     check("normal", &[], "ok");
+    eprintln!("rev-parse matched core.worktree=../../separate");
     for (version, extension, expected) in [
         (0, "noop", "ok"),
         (1, "noop-v1", "ok"),
@@ -181,7 +185,8 @@ fn layouts() {
             format!("[core]\nrepositoryformatversion={version}\nbare=true\n[extensions]\n{extension}\n"),
         )
         .unwrap();
-        check("bare", &[], expected)
+        check("bare", &[], expected);
+        eprintln!("rev-parse matched format v{version} {extension}: {expected}");
     }
     fs::remove_dir_all(root).unwrap();
 }

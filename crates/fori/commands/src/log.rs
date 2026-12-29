@@ -124,7 +124,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                     || value.starts_with(b"tformat:")
                     || matches!(
                         value,
-                        b"oneline" | b"medium" | b"short" | b"full" | b"fuller" | b"raw" | b"reference" | b"email"
+                        b"oneline"
+                            | b"medium"
+                            | b"short"
+                            | b"full"
+                            | b"fuller"
+                            | b"raw"
+                            | b"reference"
+                            | b"email"
+                            | b"mboxrd"
                     ) {
                     value.to_vec()
                 } else if value.contains(&b'%') || value.is_empty() {
@@ -137,6 +145,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         }
     }
     let list = Listing::parse(ctx, &walk)?;
+    if fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
+        let source = list.revs.first().copied().unwrap_or(b"HEAD");
+        let source = source
+            .windows(2)
+            .rposition(|s| s == b"..")
+            .and_then(|i| source.get(i.saturating_add(2)..))
+            .unwrap_or(source);
+        fmt.source.extend_from_slice(if source.is_empty() { b"HEAD" } else { source });
+    }
     if fmt.use_map || fmt.custom().is_some() {
         fmt.map.load(ctx)?;
     }
@@ -284,7 +301,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
         list.walk.max_count = Some(1);
         list.walk.paths.clear();
     } else {
-        for arg in list.revs {
+        for &arg in &list.revs {
             range.add(ctx, &store, &mut history, arg)?;
         }
     }
@@ -293,6 +310,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     } else {
         (None, 0, usize::MAX)
     };
+    if !opts.show {
+        list.filter(&mut history, &store);
+    }
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     let mut page = Page::default();
     let mut limit = 1;

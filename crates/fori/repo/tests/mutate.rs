@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-use fori_repo::parse;
+use fori_repo::{Config, Scope, Source};
+use std::os::unix::ffi::OsStrExt;
 use std::{env, fs, path::Path, process::Command};
 
 #[test]
@@ -17,19 +18,24 @@ fn mutations() {
             .env("HOME", &root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["config", "--file=fixture", "--no-includes", "--list", "-z"])
+            .args(["config", "--file=fixture", "--no-includes", "--list", "-z", "--show-origin", "--show-scope"])
             .output()
             .expect("set FORI_GIT to upstream git");
         let mut values = Vec::new();
-        let result = parse(input, |k, v| {
+        let mut config = Config::default();
+        let result = config.parse(Source { scope: Scope::Command, file: Some("fixture".into()) }, input);
+        for (source, k, v) in config.entries() {
+            assert!(matches!(source.scope, Scope::Command));
+            values.extend_from_slice(b"command\0file:");
+            values.extend_from_slice(source.file.as_ref().unwrap().as_os_str().as_bytes());
+            values.push(0);
             values.extend_from_slice(k);
             if let Some(v) = v {
                 values.push(b'\n');
                 values.extend_from_slice(v)
             }
             values.push(0);
-            Ok(())
-        });
+        }
         assert_eq!(out.status.success(), result.is_ok(), "{}", String::from_utf8_lossy(input));
         if valid {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr))
@@ -44,6 +50,31 @@ fn mutations() {
             )
         }
     };
+    for (syntax, input) in [
+        ("BOM CRLF legacy subsection", b"\xef\xbb\xbf[CoRe.SubPart]\r\n Foo-2 = bar\r\n".as_slice()),
+        ("partial BOM", b"\xef\xbb[demo]\nflag"),
+        ("escaped subsection", b"[demo \"a\\\"b\\\\c\\q\"]\nk=v"),
+        ("empty subsection", b"[demo \"\"]\nk=\n"),
+        ("empty section", b"[]\nflag"),
+        ("section whitespace", b"[demo ]\nflag"),
+        ("unclosed section", b"[demo\nk=v"),
+        ("missing section", b"key=value"),
+        ("implicit bool at EOF", b"[demo]flag"),
+        ("bare key comment", b"[demo]\nflag # trailing"),
+        ("invalid key", b"[demo]\n1key=x"),
+        ("mixed comments", b"; skip\n# skip\n[demo]key= a # b\nother=a;b"),
+        ("quoted comment and spaces", b"[demo]\nkey = \" #; \" b \" \" ;x"),
+        ("invalid escape", b"[demo]\nkey=\\q"),
+        ("unterminated quote", b"[demo]\nkey=\"value"),
+        ("embedded NUL", b"[demo]\nkey=a\0b\nnext=z"),
+        ("escaped EOF", b"[demo]\nkey=a\\"),
+        ("continuation after empty value", b"[demo]\nkey=\\\r\n  second"),
+        ("whitespace and escapes", b"[demo]\nkey= a  b\\t\\b\\n\\\\\\\" "),
+        ("non-UTF8", b"[demo \"\xff\"]\nkey=\xfe"),
+    ] {
+        check(input, false);
+        eprintln!("config syntax matched: {syntax}");
+    }
     let mut seed = 0x871d01u32;
     let mut pick = |len: usize| {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -123,7 +154,7 @@ fn mutations() {
     }
     check(&batch, true);
     eprintln!(
-        "git config -z matched {edits} random byte mutations, 3072 generated sections and {count} isolated unrestricted mutations"
+        "git config --list -z --show-origin --show-scope matched {edits} random byte mutations, 3072 generated sections and {count} isolated unrestricted mutations"
     );
     fs::remove_dir_all(root).unwrap();
 }

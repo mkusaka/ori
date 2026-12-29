@@ -69,7 +69,8 @@ fn magic() {
                 actual.push(0)
             }
         }
-        assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected), "{specs:?}")
+        assert_eq!(actual, expected, "{specs:?}");
+        eprintln!("ls-files matched {specs:?}: {} paths", actual.iter().filter(|&&b| b == 0).count());
     }
     fs::remove_dir_all(root).unwrap();
 }

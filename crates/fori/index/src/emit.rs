@@ -36,7 +36,8 @@ impl<H: HashKind> Splice<'_, H> {
         }
         let start = out.len();
         out.extend_from_slice(b"DIRC");
-        out.extend_from_slice(&self.version.to_be_bytes());
+        let version = if self.compressed { 4 } else { self.plain_version };
+        out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&(self.len() as u32).to_be_bytes());
         let mut previous: &[u8] = b"";
         let mut dirty = Vec::new();
@@ -52,7 +53,7 @@ impl<H: HashKind> Splice<'_, H> {
                         v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
                     }
                     let (_, restart) = blocks.run(piece.first, 1, out.len() - start)?;
-                    encode::entry_at(out, *e, self.version == 4, previous, restart)?;
+                    encode::entry_at(out, *e, self.compressed, previous, restart)?;
                     previous = e.path;
                 }
                 Source::Raw(range) => {
@@ -64,7 +65,7 @@ impl<H: HashKind> Splice<'_, H> {
                         let ordinal = piece.first + (cursor - range.start);
                         let mut end = range.end;
                         let mut was_restart = false;
-                        if self.version == 4 && !self.old_blocks.is_empty() {
+                        if self.compressed && index.version == 4 && !self.old_blocks.is_empty() {
                             let i = self.old_blocks.partition_point(|&n| n <= cursor);
                             was_restart = i > 0 && self.old_blocks.get(i - 1) == Some(&cursor);
                             if let Some(&next) = self.old_blocks.get(i) {
@@ -74,7 +75,18 @@ impl<H: HashKind> Splice<'_, H> {
                         let (len, restart) = blocks.run(ordinal, end - cursor, out.len() - start)?;
                         let mut first = cursor;
                         cursor += len;
-                        if self.version == 4 {
+                        if self.compressed != (index.version == 4) {
+                            for n in first..cursor {
+                                if let Some(v) = &mut offsets {
+                                    v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                                }
+                                let e = index.row(n)?;
+                                encode::entry_at(out, e, self.compressed, previous, restart && n == first)?;
+                                previous = e.path;
+                            }
+                            continue;
+                        }
+                        if self.compressed {
                             let old = if first == 0 { b"".as_slice() } else { index.row(first - 1)?.path };
                             // A changed predecessor or a thread boundary needs a fresh prefix.
                             if old != previous || (restart != was_restart && first != 0) {
@@ -124,7 +136,8 @@ impl<H: HashKind> Splice<'_, H> {
             out.get_mut(size..begin).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
         }
         if let Some(stages) = &self.undo {
-            let mut undo = Undo::<H>::new(self.index.extension(b"REUC"));
+            let restored = if self.consume_undo { self.edits } else { &[] };
+            let mut undo = Undo::<H>::new(self.index.extension(b"REUC"), restored);
             for &n in stages {
                 undo.record(self.index.row(n)?)?;
             }

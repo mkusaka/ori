@@ -164,6 +164,56 @@ fn relocation_veto_preserves_only_existing_parents() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
+    for both in [false, true] {
+        let repo = fixture("sha1", false, if both { "all-locked" } else { "one-locked" })?;
+        let root = repo.0.join(".git");
+        let store = Files::<Sha1>::new(&root, &root);
+        let dir = root.join("refs/remotes/o");
+        fs::create_dir_all(&dir)?;
+        let main = RefName::new(b"refs/remotes/o/main")?;
+        let topic = RefName::new(b"refs/remotes/o/topic")?;
+        let id = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing test ref")?;
+        let mut held = vec![dir.join("main.lock")];
+        if both {
+            held.push(dir.join("topic.lock"));
+        }
+        for path in &held {
+            fs::write(path, b"other writer")?;
+        }
+        let edits = [main, topic].map(|name| Edit {
+            name,
+            expected: Expected::Missing,
+            change: Change::Set(id),
+            follow: Follow::NoDeref,
+            message: b"fetch",
+        });
+        let mut hook = Recorder::default();
+        let tx = Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(&mut hook),
+        };
+        let (prepared, locked) = store.prepare_partial(tx)?;
+        assert_eq!(locked, held);
+        assert!(dir.join("topic.lock").is_file());
+        assert!(store.read(topic)?.is_none());
+        prepared.commit()?;
+        let null = Id::<Sha1>::null();
+        let lines = format!("{null} {id} refs/remotes/o/main\n{null} {id} refs/remotes/o/topic\n");
+        assert_eq!(hook.0, format!("preparing\n{lines}prepared\n{lines}committed\n{lines}").as_bytes());
+        assert!(store.read(main)?.is_none());
+        assert_eq!(store.resolve(topic)?.id, (!both).then_some(id));
+        for path in held {
+            assert_eq!(fs::read(path)?, b"other writer");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn checked_log_roots() -> Test {
     for tables in [false, true] {
         let repo = fixture("sha1", tables, "log-roots")?;

@@ -252,6 +252,9 @@ def midx(r):
 
 def garbage_collect(r):
     seed(r)
+    # Different valid pack layouts have different names. The randomized
+    # tests compare the default server inventory against each actual pack.
+    r.setup('config', 'repack.updateServerInfo', 'false')
     r.setup('config', 'gc.reflogExpire', 'never')
     r.setup('config', 'gc.reflogExpireUnreachable', 'never')
     old = r.setup('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
@@ -273,6 +276,49 @@ def garbage_collect(r):
     r.setup('hash-object', '-w', '--stdin', data=b'prune immediately')
     yield step('gc', '--aggressive', '--no-cruft', '--prune=now', '-q')
     r.setup('fsck', '--full')
+
+
+def gc_expiry(r):
+    seed(r)
+    r.setup('config', 'repack.updateServerInfo', 'false')
+    r.write('a', b'expiring history\n')
+    r.setup('commit', '-qam', 'old')
+    orphan = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('reset', '--hard', 'HEAD^')
+    r.setup('update-ref', '-d', 'ORIG_HEAD')
+    r.setup('config', 'gc.reflogExpire', 'all')
+    yield step('gc', '--prune=now', '--no-detach')
+    assert r.call(r.git, ['cat-file', '-e', orphan])[0] != 0
+    r.setup('fsck', '--full')
+
+
+def register(r):
+    seed(r)
+    file = '--config-file=.git/registered'
+    yield step('maintenance', 'register', file)
+    assert r.setup('config', '--get', 'maintenance.strategy') == b'incremental\n'
+    assert r.setup('config', '--get', 'maintenance.auto') == b'false\n'
+    assert r.setup('config', '--file=.git/registered', '--get', 'maintenance.repo').strip() == os.fsencode(r.root.resolve())
+    yield step('maintenance', 'unregister', file)
+    yield step('maintenance', 'unregister', '--force', file)
+
+
+def maintain_refs(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('tag', 'saved')
+    r.setup('config', 'repack.updateServerInfo', 'false')
+    task = ('maintenance', 'run', '--no-detach')
+    yield step(*task, '--task=pack-refs')
+    yield step(*task, '--task=reflog-expire')
+    yield step(*task, '--task=gc', '--auto')
+    lock = r.write('.git/objects/maintenance.lock', b'held')
+    yield step(*task, '--task=gc')
+    assert lock.read_bytes() == b'held'
+    lock.unlink()
+    yield step(*task, '--task=gc')
+    r.setup('fsck', '--full')
+    r.setup('commit-graph', 'verify')
 
 
 def maintain_graph(r):
@@ -321,5 +367,6 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.midx': midx, 'upkeep.repack': repack, 'upkeep.prune': prune,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
-         'upkeep.gc': garbage_collect,
+         'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
+         'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
          'upkeep.fsck': fsck, 'upkeep.missing': missing}

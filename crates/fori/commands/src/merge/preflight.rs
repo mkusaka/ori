@@ -10,6 +10,11 @@ pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>
     if config.boolean("core.sparsecheckout", false)? || config.boolean("submodule.recurse", false)? {
         return Err(Error::unsupported("sparse or recursive checkout"));
     }
+    if (cfg!(target_os = "macos") && !config.boolean("core.protecthfs", true)?)
+        || !config.boolean("core.protectntfs", true)?
+    {
+        return Err(Error::unsupported("checkout relaxed filesystem protection"));
+    }
     ctx.repo.policies()?;
     ctx.root()?;
     for slot in image.slots() {
@@ -58,8 +63,21 @@ pub(crate) fn target<H: HashKind>(
         objects.read(id, buf)
     })?;
     let conversion = &ctx.repo.policies()?.conversion;
+    let mut work = None;
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
         if let Some(item) = change.after {
+            if item.mode != 0o160000 && change.before.is_some_and(|old| old.mode == 0o160000) {
+                let path = fori_core::RepoPath::new(change.path)?;
+                let work = match &work {
+                    Some(tree) => tree,
+                    None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
+                };
+                if work.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000)
+                    && !work.vacant_after(path, |_| false)?
+                {
+                    return Err(Error::unsupported("checkout over populated submodule"));
+                }
+            }
             match item.mode & 0o170000 {
                 0o100000 => {
                     Smudge::select(&attrs.query(change.path, false)?, conversion)?;

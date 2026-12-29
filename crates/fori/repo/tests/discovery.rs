@@ -27,7 +27,7 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
 #[test]
 fn layouts() {
     if let Some(root) = env::var_os("FORI_LAYOUT_FIXTURE") {
-        let root = PathBuf::from(root);
+        let root = fs::canonicalize(root).unwrap();
         let cwd = root.join("normal/sub");
         let layout = Repository::discover_with(
             &cwd,
@@ -69,9 +69,16 @@ fn layouts() {
             } else {
                 assert_eq!(
                     git(&cwd, &["rev-parse", "--show-toplevel"]).trim_ascii_end(),
-                    l.worktree.unwrap().as_os_str().as_bytes()
+                    l.worktree.as_ref().unwrap().as_os_str().as_bytes()
                 )
             }
+            eprintln!(
+                "rev-parse matched {name}: git={:?} common={:?} worktree={:?} prefix={:?}",
+                l.git_dir.strip_prefix(&root).unwrap(),
+                l.common_dir.strip_prefix(&root).unwrap(),
+                l.worktree.as_ref().map(|w| w.strip_prefix(&root).unwrap()),
+                String::from_utf8_lossy(&l.prefix)
+            );
         }
         return;
     }
@@ -98,6 +105,7 @@ fn layouts() {
         .env("FORI_GIT", upstream())
         .env("FORI_LAYOUT_FIXTURE", &root)
         .args(["--exact", "layouts"])
+        .args(env::args().filter(|arg| arg == "--nocapture"))
         .status()
         .unwrap();
     fs::remove_dir_all(root).unwrap();

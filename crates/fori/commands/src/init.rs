@@ -31,6 +31,7 @@ pub(crate) struct Options<'a> {
     pub branch: Option<&'a [u8]>,
     pub hash: Option<Format>,
     pub refs: Option<RefStorage>,
+    pub object_storage: Option<&'a [u8]>,
     pub template: Option<&'a Path>,
     pub separate: Option<&'a Path>,
     pub shared: Option<&'a [u8]>,
@@ -66,7 +67,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
             b"--initial-branch" | b"-b" => options.branch = Some(required()?),
             b"--object-format" => options.hash = Some(hash(required()?)?),
-            b"--ref-format" => options.refs = Some(storage(required()?)?),
+            b"--ref-storage-format" | b"--ref-format" => options.refs = Some(storage(required()?)?),
+            b"--object-storage-format" => options.object_storage = Some(required()?),
             b"--template" => options.template = Some(path(required()?)),
             b"--separate-git-dir" => options.separate = Some(path(required()?)),
             _ => return Err(Error::unsupported("init option")),
@@ -259,6 +261,13 @@ impl Drop for PendingClone {
     }
 }
 
+// Git refs.c:repo_default_branch_name, also used for unborn clone HEAD.
+pub(crate) fn default_branch(config: &Config) -> Vec<u8> {
+    env::var_os("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| config.get("init.defaultbranch").unwrap_or(b"master").to_vec(), |s| s.as_bytes().to_vec())
+}
+
 impl Options<'_> {
     pub(crate) fn create(
         &self,
@@ -269,9 +278,6 @@ impl Options<'_> {
         if self.bare && self.separate.is_some() {
             return Err(Error::invalid("--bare and --separate-git-dir are incompatible"));
         }
-        let branch = self.branch.or_else(|| config.get("init.defaultbranch")).unwrap_or(b"master");
-        let full = [b"refs/heads/".as_slice(), branch].concat();
-        let head = RefName::qualified(&full)?;
         let dot = if self.bare { root.to_owned() } else { root.join(".git") };
         let target = self.separate.map(|dir| cwd.join(dir));
         let mut git = target.clone().unwrap_or_else(|| dot.clone());
@@ -295,12 +301,44 @@ impl Options<'_> {
             return Err(Error::invalid("invalid existing git directory"));
         }
         let existing = git.join("HEAD").try_exists().map_err(|e| Error::io("stat", &git, e))?;
+        // A reinit keeps its HEAD and ignores the initial branch option.
+        let default;
+        let branch = if existing {
+            b"master".as_slice()
+        } else if let Some(name) = self.branch {
+            name
+        } else {
+            default = default_branch(config);
+            &default
+        };
+        let full = [b"refs/heads/".as_slice(), branch].concat();
+        let head = RefName::qualified(&full)?;
         let old = existing_config(&git)?;
         let shared = self.shared.map(shared).transpose()?.unwrap_or(0);
         let hash_env = env::var_os("GIT_DEFAULT_HASH");
         let ref_env = env::var_os("GIT_DEFAULT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_DEFAULT_REF_FORMAT"));
-        let required = env::var_os("GIT_REF_STORAGE_FORMAT");
-        let requested = self.refs.or(required.as_deref().map(|v| storage(v.as_bytes())).transpose()?);
+        // Git setup.c: explicit storage overrides apply even on reinit;
+        // environment defaults only apply to newly created repositories.
+        let required = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"));
+        let requested = match self.refs {
+            Some(refs) => Some(refs),
+            None => required.as_deref().map(|v| storage(v.as_bytes())).transpose()?,
+        };
+        let object_env = env::var_os("GIT_OBJECT_STORAGE_FORMAT");
+        let object_default = env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT");
+        let objects = self.object_storage.or_else(|| object_env.as_deref().map(OsStrExt::as_bytes)).or_else(|| {
+            if existing {
+                old.get("extensions.objectstorage")
+            } else {
+                object_default
+                    .as_deref()
+                    .map(OsStrExt::as_bytes)
+                    .or_else(|| config.get("init.defaultobjectstorageformat"))
+            }
+        });
+        if objects.is_some_and(|value| value != b"files") {
+            return Err(Error::unsupported("non-files object storage"));
+        }
         let format = if existing {
             hash(old.get("extensions.objectformat").unwrap_or(b"sha1"))?
         } else if let Some(format) = self.hash {

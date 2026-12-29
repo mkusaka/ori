@@ -1,6 +1,7 @@
 mod matches;
 pub(crate) mod output;
 mod reuse;
+mod runs;
 use crate::{ObjectStore, Reader, write::compress};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use matches::Seeds;
@@ -201,20 +202,66 @@ impl<H: HashKind> Window<H> {
 impl<H: HashKind> ObjectStore<H> {
     /// Pack exactly these IDs. External bases are never emitted.
     pub fn write_pack(&self, ids: &[Id<H>], bases: &[Id<H>], options: &PackOptions, out: impl Write) -> Result<Id<H>> {
+        if !(-1..=9).contains(&options.compression) {
+            return Err(Error::invalid("invalid compression level"));
+        }
+        let mut wanted: HashSet<_> = ids.iter().copied().collect();
+        let count = wanted.len();
+        let catalog = self.indexes(false)?;
+        let mut sources = Vec::new();
+        if options.reuse_objects && options.reuse_deltas {
+            for index in catalog.iter() {
+                if wanted.is_empty() {
+                    break;
+                }
+                if let Some(source) = runs::Source::select(index, &mut wanted)? {
+                    sources.push(source);
+                }
+            }
+        }
         let mut reader = self.reader();
-        let mut seen = HashSet::new();
         let mut plan = Vec::new();
-        for (&id, external) in ids.iter().map(|id| (id, false)).chain(bases.iter().map(|id| (id, true))) {
-            if (external && !options.thin) || !seen.insert(id) {
-                continue;
+        for &id in ids {
+            if wanted.remove(&id) {
+                let (kind, size) = reader.header(&id)?;
+                plan.push(Request { id, kind, size, external: false, data: None });
             }
-            let (kind, size) = reader.header(&id)?;
+        }
+        let mut out = Output::start(out, count)?;
+        if !sources.is_empty() {
+            let mut buf = runs::buffer();
+            let mut fallback = Vec::new();
+            for source in sources {
+                source.copy(options, &mut out, &mut fallback, &mut buf)?;
+            }
+            for id in fallback {
+                let (kind, size) = reader.header(&id)?;
+                plan.push(Request { id, kind, size, external: false, data: None });
+            }
+        }
+        if plan.is_empty() {
+            return out.finish();
+        }
+        if options.thin && options.window != 0 && options.depth != 0 && !bases.is_empty() {
             // Preferred bases come from the trees on the other side of the
-            // boundary, never from the excluded commits or tags themselves.
-            if external && (!matches!(kind, ObjectKind::Tree | ObjectKind::Blob) || size < 50) {
-                continue;
+            // boundary, never from excluded commits or tags. Don't inflate
+            // excluded blobs when every requested blob was already copied.
+            let need = |kind| plan.iter().any(|r| r.kind == kind && r.size >= 50);
+            let (trees, blobs) = (need(ObjectKind::Tree), need(ObjectKind::Blob));
+            if trees || blobs {
+                wanted.extend(ids.iter().copied());
+                for &id in bases {
+                    if !wanted.insert(id) {
+                        continue;
+                    }
+                    let (kind, size) = reader.header(&id)?;
+                    if (50..=32 << 20).contains(&size)
+                        && (trees && kind == ObjectKind::Tree || blobs && kind == ObjectKind::Blob)
+                    {
+                        plan.push(Request { id, kind, size, external: true, data: None });
+                    }
+                }
             }
-            plan.push(Request { id, kind, size, external, data: None });
         }
         self.produce(plan, options, out)
     }
@@ -228,18 +275,23 @@ impl<H: HashKind> ObjectStore<H> {
                 plan.push(Request { id, kind, size: data.len() as u64, external: false, data: Some(data) });
             }
         }
-        self.produce(plan, options, out)
-    }
-    fn produce(&self, mut plan: Vec<Request<'_, H>>, options: &PackOptions, sink: impl Write) -> Result<Id<H>> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
+        let out = Output::start(out, plan.len())?;
+        self.produce(plan, options, out)
+    }
+    fn produce(
+        &self,
+        mut plan: Vec<Request<'_, H>>,
+        options: &PackOptions,
+        mut out: Output<H, impl Write>,
+    ) -> Result<Id<H>> {
         // Let a preferred base precede slightly larger descendants in the same window.
         plan.sort_by_key(|r| {
             let rank = if r.external { r.size.saturating_add(r.size / 4) } else { r.size };
             (r.kind, std::cmp::Reverse(rank), !r.external)
         });
-        let mut out = Output::start(sink, plan.iter().filter(|r| !r.external).count())?;
         let mut window = Window::new(options);
         let workers = fori_core::threads(plan.len() / 128).min(if options.threads == 0 { 4 } else { options.threads });
         let mut reader = self.reader();

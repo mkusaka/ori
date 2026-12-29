@@ -23,10 +23,24 @@ struct Options<'a> {
     force: bool,
     intent: bool,
     chmod: Option<bool>,
+    refresh: bool,
+    renormalize: bool,
     paths: Vec<&'a [u8]>,
 }
 
 impl Options<'_> {
+    fn check_chmod(&self, path: &[u8], status: &mut ExitStatus) {
+        if let Some(on) = self.chmod {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "error: cannot chmod {}x '{}'",
+                if on { '+' } else { '-' },
+                String::from_utf8_lossy(path)
+            );
+            *status = ExitStatus::Failure;
+        }
+    }
     fn mode(&self, mode: u32) -> u32 {
         match (self.chmod, mode & 0o170000) {
             (Some(true), 0o100000) => 0o100755,
@@ -60,6 +74,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-n" | b"--dry-run" => opts.dry = true,
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-f" | b"--force" => opts.force = true,
+            b"--refresh" => opts.refresh = true,
+            b"--renormalize" => opts.renormalize = true,
             b"--chmod=+x" => opts.chmod = Some(true),
             b"--chmod=-x" => opts.chmod = Some(false),
             b"--pathspec-file-nul" => nul = true,
@@ -75,6 +91,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let mut input = Vec::new();
+    let mut decoded = Vec::new();
     if let Some(file) = from_file {
         use std::io::{self, Read};
         if !opts.paths.is_empty() {
@@ -91,13 +108,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if input.len() as u64 > LIMIT {
             return Err(Error::unsupported("large pathspec file"));
         }
-        let sep = if nul { 0 } else { b'\n' };
         if !input.is_empty() {
-            for raw in input.strip_suffix(&[sep]).unwrap_or(&input).split(|&c| c == sep) {
-                let path = if nul { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
-                if !nul && path.starts_with(b"\"") {
-                    return Err(Error::unsupported("quoted pathspec"));
+            let paths = if nul {
+                input.as_slice()
+            } else {
+                for raw in input.strip_suffix(b"\n").unwrap_or(&input).split(|&c| c == b'\n') {
+                    let path = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    let start = decoded.len();
+                    crate::update_index::decode(path, false, &mut decoded)?;
+                    if decoded.get(start..).is_none_or(|s| s.contains(&0)) {
+                        return Err(Error::invalid("NUL in pathspec"));
+                    }
+                    decoded.push(0);
                 }
+                decoded.as_slice()
+            };
+            for path in paths.strip_suffix(&[0]).unwrap_or(paths).split(|&c| c == 0) {
                 if path.is_empty() {
                     return Err(Error::invalid("empty pathspec"));
                 }
@@ -106,6 +132,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     } else if nul {
         return Err(Error::invalid("--pathspec-file-nul requires --pathspec-from-file"));
+    }
+    if opts.refresh && (opts.intent || opts.renormalize || opts.chmod.is_some()) {
+        return Err(Error::unsupported("combined add --refresh"));
     }
     if opts.update && opts.all {
         return Err(Error::invalid("options '-u' and '-A' cannot be used together"));
@@ -129,6 +158,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
         return Ok(ExitStatus::Success);
     }
+    let mut opts = opts;
+    opts.update |= opts.refresh || opts.renormalize;
     let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
     let root = ctx.root()?;
     let recursive = !opts.update
@@ -145,7 +176,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let sparse = base.index.extension(b"sdir").is_some();
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     // An ordinary status never proves the absence of ignored files.
-    watch.reuse &= opts.listing() != Untracked::Unfiltered && opts.chmod.is_none();
+    watch.reuse &=
+        opts.listing() != Untracked::Unfiltered && opts.chmod.is_none() && !opts.renormalize && !opts.refresh;
     let preview = if (recursive || sparse) && !(watch.reuse && specs.is_empty()) {
         let listing = scan(&ctx.repo, &base.index, opts.listing())?;
         if sparse
@@ -228,6 +260,23 @@ pub(super) fn selected<H: HashKind>(
         return Err(Error::invalid("cannot stage selected paths"));
     }
     Ok((reservation.bind(base)?, updates))
+}
+
+pub(super) fn update_paths<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+    specs: &[Vec<u8>],
+    add: bool,
+) -> Result<ExitStatus> {
+    let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    watch.reuse = false;
+    let opts = Options { update: !add, force: add, ..Default::default() };
+    let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
+    updates.updated_skipworktree = true;
+    if !updates.is_empty() {
+        reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
+    }
+    Ok(status)
 }
 
 fn plan<H: HashKind>(
@@ -338,7 +387,14 @@ fn plan<H: HashKind>(
     let mut links = Vec::new();
     let mut tracked_links = Vec::new();
     let store = ctx.objects::<H>()?;
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?.for_add();
+    let cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+        // Renormalization deliberately ignores the previous blob's CRLFs.
+        if opts.renormalize {
+            return Ok(());
+        }
+        store.read(id, buf).map(|_| ())
+    })?;
+    let mut cleaner = if opts.refresh { cleaner } else { cleaner.for_add() };
     let mut preflight = base.index.cursor();
     preflight.seek(start)?;
     for file in &scan.tracked {
@@ -375,8 +431,21 @@ fn plan<H: HashKind>(
                 .stat(name)?
                 .filter(|f| f.mode & 0o170000 == 0o040000)
                 .ok_or_else(|| Error::invalid("embedded repository changed during add"))?;
-            let id =
-                gitlink(ctx, name)?.ok_or_else(|| Error::invalid("embedded repository has no commit checked out"))?;
+            let Some(id) = gitlink(ctx, name)? else {
+                use std::io::Write;
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(
+                    &[
+                        b"error: '".as_slice(),
+                        path,
+                        b"' does not have a commit checked out\nerror: unable to index file '",
+                        path,
+                        b"'\n",
+                    ]
+                    .concat(),
+                );
+                return Err(Error::invalid("adding files failed"));
+            };
             links.push((name, id, file.stat));
         } else if !opts.intent {
             cleaner.preflight(path)?;
@@ -398,20 +467,27 @@ fn plan<H: HashKind>(
             cleaner.preflight(entry.path)?;
         }
     }
+    let mut advice = !links.is_empty() && ctx.repo.config.boolean("advice.addembeddedrepo", true)?;
     // Unsupported conversions must not even change the directory timestamp.
     // Reserve only after every selected path passes, before the first clean filter.
     let reservation = working::LockedIndex::reserve(ctx, base)?;
     let mut transaction = store.transaction();
     let mut updates = Updates::for_image(base);
     for (path, id, stat) in links {
+        opts.check_chmod(path, &mut status);
         if opts.dry {
             show(ctx.out, path, false)?;
         } else {
             updates.push(path, Action::Stage(0, id, 0o160000, stat, Default::default()));
         }
         use std::io::Write;
-        let _ =
-            writeln!(std::io::stderr(), "warning: adding embedded git repository: {}", String::from_utf8_lossy(path));
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(&[b"warning: adding embedded git repository: ".as_slice(), path, b"\n"].concat());
+        if advice {
+            advice = false;
+            // Git builtin/add.c: check_embedded_repo, advice.c: advise_if_enabled.
+            let _ = err.write_all(&[b"hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> ".as_slice(),path,b"\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached ",path,b"\nhint:\nhint: See \"git help submodule\" for more information.\nhint: Disable this message with \"git config set --global advice.addEmbeddedRepo false\"\n"].concat());
+        }
     }
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
@@ -434,6 +510,10 @@ fn plan<H: HashKind>(
         }
         if let Some(dir) = actual.as_ref().filter(|f| f.mode & 0o170000 == 0o040000) {
             if let Some((_, id)) = tracked_links.next_if(|(path, _)| *path == entry.path) {
+                if opts.refresh || opts.renormalize {
+                    continue;
+                }
+                opts.check_chmod(entry.path, &mut status);
                 if entry.mode != 0o160000 || id != entry.id {
                     if opts.dry {
                         show(ctx.out, entry.path, false)?;
@@ -449,6 +529,9 @@ fn plan<H: HashKind>(
             }
         }
         let Some(file) = actual.as_ref().filter(|f| f.mode & 0o170000 != 0o040000) else {
+            if opts.refresh || opts.renormalize {
+                continue;
+            }
             if opts.dry {
                 show(ctx.out, entry.path, true)?;
             } else {
@@ -459,7 +542,11 @@ fn plan<H: HashKind>(
         if opts.intent {
             continue;
         }
+        if file.mode & 0o170000 != 0o100000 {
+            opts.check_chmod(entry.path, &mut status);
+        }
         if entry.stage == 0
+            && !opts.renormalize
             && opts.mode(entry.mode) == entry.mode
             && !entry.flags.intent_to_add
             && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false)
@@ -479,7 +566,7 @@ fn plan<H: HashKind>(
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
             updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
         }
-        let id = if opts.dry {
+        let id = if opts.dry || opts.refresh {
             hash_object(ObjectKind::Blob, &data)?
         } else {
             transaction.write(ObjectKind::Blob, &data)?
@@ -488,6 +575,8 @@ fn plan<H: HashKind>(
             if entry.stat != read.stat.stat {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));
             }
+        } else if opts.refresh {
+            continue;
         } else if opts.dry {
             show(ctx.out, entry.path, false)?;
         } else {
@@ -502,6 +591,9 @@ fn plan<H: HashKind>(
             let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
             FileStat { mode: meta.mode(), stat: StatData::from(&meta), nlink: meta.nlink() }
         };
+        if file.mode & 0o170000 != 0o100000 {
+            opts.check_chmod(path, &mut status);
+        }
         if opts.intent {
             if opts.dry {
                 show(ctx.out, path, false)?;

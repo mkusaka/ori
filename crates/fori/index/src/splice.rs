@@ -19,12 +19,14 @@ pub struct Splice<'a, H: HashKind> {
     pub(super) monitor: Option<&'a crate::bitmap::Monitor>,
     pub(super) pieces: Vec<Piece<'a, H>>,
     pub(super) undo: Option<Vec<usize>>,
+    pub(super) consume_undo: bool,
     pub(super) skip_hash: bool,
     pub(super) changed: bool,
     pub(super) eoie: bool,
     pub(super) blocks: usize,
     pub(super) old_blocks: Vec<usize>,
-    pub(super) version: u32,
+    pub(super) compressed: bool,
+    pub(super) plain_version: u32,
     count: usize,
     discard_tree: bool,
 }
@@ -44,12 +46,14 @@ impl<'a, H: HashKind> Splice<'a, H> {
             untracked: None,
             monitor: index.monitor.as_ref(),
             undo: Some(undo),
+            consume_undo: false,
             skip_hash,
             changed: !cuts.is_empty(),
             eoie: index.extension(b"EOIE").is_some(),
             blocks: old_blocks.len(),
             old_blocks,
-            version: if index.version == 4 { 4 } else { 2 },
+            compressed: index.version == 4,
+            plain_version: 2,
             count: 0,
             discard_tree: false,
         };
@@ -64,7 +68,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
             next = next.max(cut.range.end);
             if let Some(e) = cut.entry {
                 if e.flags.skip_worktree || e.flags.intent_to_add {
-                    plan.version = plan.version.max(3);
+                    plan.plain_version = 3;
                 }
                 plan.pieces.push(Piece { first: plan.count, source: Source::Changed(e) });
                 plan.count = plan.count.checked_add(1).ok_or_else(bad)?;
@@ -79,17 +83,27 @@ impl<'a, H: HashKind> Splice<'a, H> {
         Ok(plan)
     }
     fn raw(&mut self, range: Range<usize>) -> Result<()> {
-        if self.version == 2 {
+        if self.plain_version == 2 {
             let extended = &self.index.layout.extended;
             let i = extended.partition_point(|&n| (n as usize) < range.start);
             if extended.get(i).is_some_and(|&n| (n as usize) < range.end) {
-                self.version = 3;
+                self.plain_version = 3;
             }
         }
         let first = self.count;
         self.count = first.checked_add(range.len()).ok_or_else(bad)?;
         self.pieces.push(Piece { first, source: Source::Raw(range) });
         Ok(())
+    }
+    /// Git chooses between 2 and 3 from the flags present in the result;
+    /// only version 4 requests a different encoding of the names.
+    pub fn with_version(mut self, version: u32) -> Result<Self> {
+        if !(2..=4).contains(&version) {
+            return Err(Error::unsupported("index write version"));
+        }
+        self.compressed = version == 4;
+        self.changed |= version != self.index.version;
+        Ok(self)
     }
     /// Override the existing index's thread hints. Zero or one block
     /// suppresses IEOT; EOIE is independently configurable.
@@ -109,6 +123,13 @@ impl<'a, H: HashKind> Splice<'a, H> {
         self.untracked = Some(payload);
         self.changed |= self.index.extension(b"UNTR") != payload;
         Ok(self)
+    }
+    /// `update-index --unresolve` consumes only the saved names whose
+    /// conflict stages this plan restores. Ordinary stage puts do not.
+    #[must_use]
+    pub fn consume_undo(mut self) -> Self {
+        self.consume_undo = true;
+        self
     }
     /// `read-tree` starts new conflict history. Drop both existing REUC
     /// records and stages displaced by this operation.

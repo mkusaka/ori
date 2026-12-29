@@ -130,7 +130,14 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         let Some(mut id) = resolved.id else { continue };
         if let Some(n) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            id = store.reflog(log_ref)?.at_index(n).ok_or_else(missing)?;
+            let log = store.reflog(log_ref)?;
+            id = log.at_index(n).ok_or_else(|| {
+                Error::invalid(format!(
+                    "log for '{}' only has {} entries",
+                    String::from_utf8_lossy(&resolved.name),
+                    log.entries().count()
+                ))
+            })?;
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
@@ -181,9 +188,7 @@ fn peel<H: HashKind>(objects: &ObjectStore<H>, mut id: Id<H>, want: &[u8], buf: 
 }
 
 fn parent<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, n: usize, buf: &mut Vec<u8>) -> Result<Id<H>> {
-    if objects.read(&id, buf)? != ObjectKind::Commit {
-        return Err(missing());
-    }
+    let id = peel(objects, id, b"commit", buf)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
     let mut lines = buf.split(|c| *c == b'\n');
     lines.next();
@@ -209,7 +214,7 @@ pub(super) fn prefix_path(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     Ok(name)
 }
 
-fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+pub(super) fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
     if !path.starts_with(b"./") && !path.starts_with(b"../") {
         return Ok(path.into());
     }
@@ -317,6 +322,7 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
             b'^' => rev.id = parent(&objects, rev.id, n, &mut buf)?,
+            b'~' if n == 0 => rev.id = peel(&objects, rev.id, b"commit", &mut buf)?,
             b'~' => {
                 for _ in 0..n {
                     rev.id = parent(&objects, rev.id, 1, &mut buf)?;

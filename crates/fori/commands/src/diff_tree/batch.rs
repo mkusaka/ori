@@ -82,6 +82,9 @@ impl<'a, H: HashKind> Batches<'a, H> {
             }
             if opts.bodies() {
                 for p in group {
+                    if p.status == b'U' {
+                        continue;
+                    }
                     for item in [p.old, p.new] {
                         if !blob(item) {
                             continue;
@@ -103,7 +106,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);
                 let path = name(&q.paths, pair.path.clone())?;
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
-                let (old, new) = if opts.bodies() && pair.old.id != pair.new.id {
+                let (old, new) = if opts.bodies() && pair.status != b'U' && pair.old.id != pair.new.id {
                     (
                         body(&mut self.reader, q, pair.old, &mut self.old, &mut results)?,
                         body(&mut self.reader, q, pair.new, &mut self.new, &mut results)?,

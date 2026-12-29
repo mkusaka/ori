@@ -6,6 +6,7 @@ use fori_repo::Hooks;
 use std::{ffi::OsStr, path::Path, process::Command};
 
 pub(crate) enum Hook<'a> {
+    PreAutoGc,
     PreCommit(&'a Path),
     PrePush(&'a OsStr, &'a OsStr, &'a [u8]),
     PrepareMessage(&'a Path, &'a OsStr),
@@ -21,6 +22,8 @@ pub(crate) enum Hook<'a> {
     PrepareMergeMessage(&'a OsStr, bool),
     MergeMessage(&'a OsStr, bool),
     Rewrite(&'a [u8]),
+    PreRebase(&'a OsStr),
+    Rebased(&'a [u8]),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -30,6 +33,10 @@ pub(crate) enum Outcome {
 }
 impl Context<'_> {
     pub(crate) fn hook(&self, event: Hook<'_>) -> Result<Outcome> {
+        Ok(self.hook_status(event)?.0)
+    }
+
+    pub(crate) fn hook_status(&self, event: Hook<'_>) -> Result<(Outcome, u8)> {
         let flag = |b| OsStr::new(if b { "1" } else { "0" });
         let editing = matches!(
             event,
@@ -37,6 +44,7 @@ impl Context<'_> {
         );
         let merge_index = Some(self.repo.layout.index_file.as_path());
         let (name, args, index, input, veto): (&str, &[&OsStr], Option<&Path>, Option<&[u8]>, bool) = match event {
+            Hook::PreAutoGc => ("pre-auto-gc", &[], None, None, true),
             Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
             Hook::PrePush(name, url, data) => ("pre-push", &[name, url], None, Some(data), true),
             Hook::PrepareMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("message")], Some(p), None, true),
@@ -52,6 +60,8 @@ impl Context<'_> {
             }
             Hook::MergeMessage(m, _) => ("commit-msg", &[m], merge_index, None, true),
             Hook::Rewrite(data) => ("post-rewrite", &[OsStr::new("amend")], None, Some(data), false),
+            Hook::PreRebase(base) => ("pre-rebase", &[base], None, None, true),
+            Hook::Rebased(data) => ("post-rewrite", &[OsStr::new("rebase")], None, Some(data), false),
             Hook::PostIndex(work, skip) => ("post-index-change", &[flag(work), flag(skip)], None, None, false),
             Hook::PostCheckout(old, new, branch) => {
                 ("post-checkout", &[OsStr::new(old), OsStr::new(new), flag(branch)], None, None, true)
@@ -76,6 +86,7 @@ impl Context<'_> {
         let hooks = Hooks::new(&self.repo)?;
         let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
         let mut outcome = Outcome::Absent;
+        let mut status = 0u8;
         let mut run = |mut cmd: Command| -> Result<()> {
             self.repo.child_env(&mut cmd);
             if matches!(event, Hook::WorktreeCheckout(..)) {
@@ -92,7 +103,10 @@ impl Context<'_> {
                     cmd.env("GIT_EDITOR", ":");
                 }
             }
-            if child::hook(cmd, input)? != 0 && veto {
+            let code = child::hook(cmd, input)?;
+            // Git hook.c combines the exit codes of all hooks for this event.
+            status |= u8::try_from(code).unwrap_or(1);
+            if code != 0 && veto {
                 outcome = Outcome::Veto;
             } else if outcome == Outcome::Absent {
                 outcome = Outcome::Passed;
@@ -112,7 +126,7 @@ impl Context<'_> {
         if let Some(path) = hooks.find(name) {
             run(Command::new(path.strip_prefix(root).unwrap_or(&path)))?;
         }
-        Ok(outcome)
+        Ok((outcome, status))
     }
     pub(crate) fn post_index_change(&self, workdir: bool, skip: bool) -> Result<()> {
         if let Err(e) = self.hook(Hook::PostIndex(workdir, skip)) {

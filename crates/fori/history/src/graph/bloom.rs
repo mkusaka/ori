@@ -8,15 +8,12 @@ pub struct Filter<'a> {
 }
 
 impl<'a> Filter<'a> {
-    pub(super) fn at(index: &[u8], data: &'a [u8], i: usize) -> Option<Self> {
+    pub(super) fn from_bits(data: &[u8], bits: &'a [u8]) -> Option<Self> {
         let version = word(data, 0)?;
         let hashes = word(data, 1)?;
         if !matches!(version, 1 | 2) || !(1..=64).contains(&hashes) {
             return None;
         }
-        let start = if i == 0 { 0 } else { word(index, i - 1)? as usize };
-        let end = word(index, i)? as usize;
-        let bits = data.get(12..)?.get(start..end)?;
         if bits.is_empty() {
             return None;
         }

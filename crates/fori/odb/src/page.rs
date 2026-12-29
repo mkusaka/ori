@@ -52,6 +52,12 @@ impl<H: HashKind> Reader<'_, H> {
         // so never move a request across one. The ordinary read still handles
         // loose copies, replacement packs and corrupt deltas.
         let catalog = self.store.indexes(false).ok();
+        if ids.len() >= 64
+            && let Some(packs) = &catalog
+        {
+            // Placement is a hint. The actual reads below report failures.
+            let _ = packs.bulk();
+        }
         let mut run = 0;
         for (ordinal, id) in ids.iter().enumerate() {
             batch.slots.push(Ok(Slot::Stream(*id)));

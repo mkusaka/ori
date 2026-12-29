@@ -34,6 +34,11 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
+        if ids.len() >= 64 {
+            for index in catalog.iter() {
+                index.bulk()?;
+            }
+        }
         let mut loose = None;
         'id: for id in ids {
             for index in catalog.iter() {

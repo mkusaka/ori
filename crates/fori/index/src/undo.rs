@@ -1,6 +1,6 @@
 //! Merge saved conflict stages into the sorted resolve-undo stream.
 use super::{
-    Entry,
+    Edit, Entry,
     decode::{bad, take},
 };
 use fori_core::{HashKind, Id, Result};
@@ -55,13 +55,26 @@ impl<H: HashKind> super::Index<H> {
 }
 pub(super) struct Undo<'a, H: HashKind> {
     old: &'a [u8],
+    existing: bool,
+    restored: &'a [Edit<'a, H>],
     path: Vec<u8>,
     stages: Stages<H>,
     data: Vec<u8>,
 }
 impl<'a, H: HashKind> Undo<'a, H> {
-    pub(super) fn new(old: Option<&'a [u8]>) -> Self {
-        Self { old: old.unwrap_or_default(), path: Vec::new(), stages: [None; 3], data: Vec::new() }
+    pub(super) fn new(old: Option<&'a [u8]>, restored: &'a [Edit<'a, H>]) -> Self {
+        Self {
+            old: old.unwrap_or_default(),
+            existing: old.is_some(),
+            restored,
+            path: Vec::new(),
+            stages: [None; 3],
+            data: Vec::new(),
+        }
+    }
+    fn consumed(&self, name: &[u8]) -> bool {
+        let i = self.restored.partition_point(|edit| edit.path() < name);
+        matches!(self.restored.get(i), Some(Edit::Put(e)) if e.path == name && e.stage != 0)
     }
     fn flush(&mut self) -> Result<()> {
         if self.path.is_empty() {
@@ -78,7 +91,7 @@ impl<'a, H: HashKind> Undo<'a, H> {
                 for (slot, saved) in self.stages.iter_mut().zip(stages) {
                     *slot = slot.or(saved);
                 }
-            } else {
+            } else if !self.consumed(name) {
                 self.data.extend_from_slice(self.old.get(..self.old.len() - data.len()).ok_or_else(bad)?);
             }
             self.old = data;
@@ -96,7 +109,7 @@ impl<'a, H: HashKind> Undo<'a, H> {
         Ok(())
     }
     pub(super) fn record(&mut self, e: Entry<'_, H>) -> Result<()> {
-        if e.stage == 0 {
+        if e.stage == 0 || self.consumed(e.path) {
             return Ok(());
         }
         if self.path != e.path {
@@ -108,8 +121,19 @@ impl<'a, H: HashKind> Undo<'a, H> {
     }
     pub(super) fn write(mut self, out: &mut Vec<u8>) -> Result<()> {
         self.flush()?;
+        if !self.restored.is_empty() {
+            while !self.old.is_empty() {
+                let record = self.old;
+                let name = field(&mut self.old)?;
+                read_stages::<H>(&mut self.old)?;
+                if !self.consumed(name) {
+                    self.data.extend_from_slice(record.get(..record.len() - self.old.len()).ok_or_else(bad)?);
+                }
+            }
+        }
         let size = self.data.len().checked_add(self.old.len()).and_then(|n| u32::try_from(n).ok()).ok_or_else(bad)?;
-        if size != 0 {
+        // Git writes a zero-length extension after consuming the last item.
+        if size != 0 || self.existing {
             out.extend_from_slice(b"REUC");
             out.extend_from_slice(&size.to_be_bytes());
             out.extend_from_slice(&self.data);

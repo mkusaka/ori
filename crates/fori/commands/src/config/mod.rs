@@ -126,6 +126,12 @@ struct File {
     scope: Scope,
 }
 
+pub(crate) fn global_path(ctx: &Context<'_>) -> Result<PathBuf> {
+    let cmd =
+        Command { config: &ctx.repo.config, layout: Some(&ctx.repo.layout), cwd: &ctx.cwd, out: &mut std::io::sink() };
+    location(&cmd, Location::Global)?.map(|f| f.path).ok_or_else(|| Error::invalid("missing global config"))
+}
+
 fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
     let (path, scope) = match select {
         Location::Default => match env::var_os("GIT_CONFIG") {

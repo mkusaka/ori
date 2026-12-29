@@ -172,6 +172,11 @@ pub(super) fn display<H: HashKind>(
                         buf.extend_from_slice(
                             b"  (use \"git restore <file>...\" to discard changes in working directory)\n",
                         );
+                        if records.iter().any(|r| matches!(r.sub, [b'S', _, b'M', _] | [b'S', _, _, b'U'])) {
+                            buf.extend_from_slice(
+                                b"  (commit or discard the untracked or modified content in submodules)\n",
+                            );
+                        }
                     } else if section == b'U' {
                         buf.extend_from_slice(b"  (use \"git add <file>...\" to mark resolution)\n");
                     }
@@ -213,6 +218,7 @@ pub(super) fn display<H: HashKind>(
             out.write_all(b"\n").map_err(output_error)?;
         }
     }
+    out.write_all(&scan.summaries).map_err(output_error)?;
     let untracked = scan.untracked.iter().next().is_some();
     if untracked {
         out.write_all(b"Untracked files:\n").map_err(output_error)?;

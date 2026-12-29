@@ -1,0 +1,229 @@
+//! Random access to immutable index files without mapping or a shared
+//! seek position. A lookup pins the file it opened across pack rotation.
+use fori_core::{Error, Result};
+use std::{
+    fs::File,
+    io,
+    ops::Range,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+const SMALL: usize = 64 * 1024;
+const MAX_BUCKET: usize = 1024 * 1024;
+const PROMOTE: usize = 48;
+fn bad() -> Error {
+    Error::corrupt("invalid index range")
+}
+
+struct Backing {
+    file: File,
+    path: PathBuf,
+}
+#[derive(Default)]
+struct Cache {
+    pages: Vec<(usize, Vec<u8>)>,
+    misses: usize,
+    bytes: usize,
+}
+pub(super) struct Table {
+    len: usize,
+    backing: Option<Backing>,
+    full: OnceLock<Vec<u8>>,
+    cache: Mutex<Cache>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+}
+impl Table {
+    pub(super) fn memory(bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len(),
+            backing: None,
+            full: OnceLock::from(bytes),
+            cache: Default::default(),
+            #[cfg(test)]
+            reads: Default::default(),
+        }
+    }
+    pub(super) fn open(path: &Path) -> Result<Option<Self>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("open index", path, e)),
+        };
+        let len =
+            usize::try_from(file.metadata().map_err(|e| Error::io("stat index", path, e))?.len()).map_err(|_| bad())?;
+        let mut table = Self {
+            len,
+            backing: Some(Backing { file, path: path.to_owned() }),
+            full: OnceLock::new(),
+            cache: Default::default(),
+            #[cfg(test)]
+            reads: Default::default(),
+        };
+        if len <= SMALL {
+            table.all()?;
+            table.backing = None;
+        }
+        Ok(Some(table))
+    }
+    pub(super) fn resident(&self) -> bool {
+        self.full.get().is_some()
+    }
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+    fn pread(&self, at: usize, buf: &mut [u8]) -> Result<()> {
+        if at.checked_add(buf.len()).is_none_or(|end| end > self.len) {
+            return Err(bad());
+        }
+        let file = self.backing.as_ref().ok_or_else(bad)?;
+        file.file.read_exact_at(buf, at as u64).map_err(|e| Error::io("read index", &file.path, e))?;
+        #[cfg(test)]
+        self.reads.fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    pub(super) fn copy(&self, at: usize, out: &mut [u8]) -> Result<()> {
+        if let Some(all) = self.full.get() {
+            out.copy_from_slice(all.get(at..).and_then(|s| s.get(..out.len())).ok_or_else(bad)?);
+            Ok(())
+        } else {
+            self.pread(at, out)
+        }
+    }
+    pub(super) fn read<const N: usize>(&self, at: usize) -> Result<[u8; N]> {
+        if let Some(all) = self.full.get() {
+            return all.get(at..).and_then(|s| s.first_chunk()).copied().ok_or_else(bad);
+        }
+        let mut result = [0; N];
+        self.pread(at, &mut result)?;
+        Ok(result)
+    }
+    pub(super) fn word(&self, at: usize) -> Result<usize> {
+        Ok(u32::from_be_bytes(self.read(at)?) as usize)
+    }
+    pub(super) fn all(&self) -> Result<&[u8]> {
+        if let Some(all) = self.full.get() {
+            return Ok(all);
+        }
+        let mut cache = self.cache.lock().map_err(|_| bad())?;
+        self.promote(&mut cache)
+    }
+    fn promote(&self, cache: &mut Cache) -> Result<&[u8]> {
+        if let Some(all) = self.full.get() {
+            return Ok(all);
+        }
+        *cache = Cache::default();
+        let mut bytes = Vec::new();
+        while bytes.len() < self.len {
+            let at = bytes.len();
+            let n = (self.len - at).min(MAX_BUCKET);
+            bytes.try_reserve(n).map_err(|_| bad())?;
+            bytes.resize(at + n, 0);
+            self.pread(at, bytes.get_mut(at..).ok_or_else(bad)?)?;
+        }
+        Ok(self.full.get_or_init(|| bytes))
+    }
+    // The range is a fanout bucket, a reverse-index page, or a small
+    // metadata chunk. Never size a buffer from an unchecked fanout count.
+    pub(super) fn with<T>(&self, range: Range<usize>, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        if range.start > range.end || range.end > self.len {
+            return Err(bad());
+        }
+        if range.is_empty() {
+            return read(&[]);
+        }
+        if let Some(full) = self.full.get() {
+            return read(full.get(range).ok_or_else(bad)?);
+        }
+        let mut cache = self.cache.lock().map_err(|_| bad())?;
+        if let Some((_, data)) = cache.pages.iter().find(|(at, bytes)| *at == range.start && bytes.len() == range.len())
+        {
+            return read(data);
+        }
+        if cache.misses >= PROMOTE || range.len() > MAX_BUCKET || self.full.get().is_some() {
+            return read(self.promote(&mut cache)?.get(range).ok_or_else(bad)?);
+        }
+        cache.misses += 1;
+        while cache.pages.len() >= 32 || cache.bytes.saturating_add(range.len()) > MAX_BUCKET {
+            if cache.pages.is_empty() {
+                break;
+            }
+            let (_, old) = cache.pages.remove(0);
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+        let mut data = vec![0; range.len()];
+        self.pread(range.start, &mut data)?;
+        let value = read(&data)?;
+        cache.bytes += data.len();
+        cache.pages.push((range.start, data));
+        Ok(value)
+    }
+    #[cfg(test)]
+    pub(super) fn bytes_read(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+pub(super) struct Fanout([usize; 257]);
+impl Fanout {
+    pub(super) fn parse(data: &[u8]) -> Result<Self> {
+        let bytes = data.first_chunk::<1024>().ok_or_else(bad)?;
+        let mut limits = [0; 257];
+        for (slot, word) in limits.iter_mut().skip(1).zip(bytes.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word) as usize;
+        }
+        if !limits.is_sorted() {
+            return Err(bad());
+        }
+        Ok(Self(limits))
+    }
+    pub(super) fn count(&self) -> usize {
+        self.0[256]
+    }
+    pub(super) fn search(&self, data: &Table, key: &[u8], first: usize, stride: usize) -> Result<(usize, bool)> {
+        let bucket = usize::from(*key.first().ok_or_else(bad)?);
+        let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;
+        if lo == hi {
+            return Ok((lo, false));
+        }
+        let start = lo.checked_mul(stride).and_then(|n| first.checked_add(n)).ok_or_else(bad)?;
+        let len = (hi - lo - 1).checked_mul(stride).and_then(|n| n.checked_add(key.len())).ok_or_else(bad)?;
+        let end = start.checked_add(len).filter(|&n| n <= data.len()).ok_or_else(bad)?;
+        // Large or skewed buckets can be bigger than the entire cache.
+        // Use scalar probes rather than reading the whole index for one ID.
+        if len > MAX_BUCKET && data.full.get().is_none() {
+            let mut buf = [0u8; 32];
+            let item = buf.get_mut(..key.len()).ok_or_else(bad)?;
+            let (mut left, mut right) = (0, hi - lo);
+            while left < right {
+                let mid = left + (right - left) / 2;
+                data.copy(start + mid * stride, item)?;
+                if &*item < key {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            if left == hi - lo {
+                return Ok((hi, false));
+            }
+            data.copy(start + left * stride, item)?;
+            return Ok((lo + left, item == key));
+        }
+        data.with(start..end, |names| {
+            let at = |i: usize| names.get(i * stride..).and_then(|tail| tail.get(..key.len())).ok_or_else(bad);
+            let (mut left, mut right) = (0, hi - lo);
+            while left < right {
+                let mid = left + (right - left) / 2;
+                if at(mid)? < key {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            Ok((lo + left, left < hi - lo && at(left)? == key))
+        })
+    }
+}

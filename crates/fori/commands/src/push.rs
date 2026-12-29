@@ -25,6 +25,9 @@ use std::{
 
 #[derive(Default)]
 struct Options<'a> {
+    plumbing: bool,
+    helper_status: bool,
+    thin: bool,
     atomic: bool,
     dry: bool,
     force: bool,
@@ -39,7 +42,16 @@ struct Options<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options::default();
+    run_mode(ctx, args, false)
+}
+
+pub(crate) fn send_pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_mode(ctx, args, true)
+}
+
+fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
+    let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
+    let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
     for arg in args.iter().map(|a| a.as_bytes()) {
@@ -51,6 +63,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--" => options = false,
             b"--all" | b"--branches" => opts.all = true,
             b"--atomic" => opts.atomic = true,
+            b"--thin" => opts.thin = true,
+            b"--no-thin" => opts.thin = false,
+            b"--helper-status" if plumbing => opts.helper_status = true,
+            b"--stdin" if plumbing => stdin = true,
             b"--force" | b"-f" => opts.force = true,
             b"--force-with-lease" => opts.lease_all = true,
             b"--dry-run" | b"-n" => opts.dry = true,
@@ -65,7 +81,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut rest = positional.into_iter();
     let requested = rest.next();
-    let specs = rest.collect::<Vec<_>>();
+    let mut specs = rest.collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    if plumbing && requested.is_none() {
+        return Ok(ExitStatus::Usage);
+    }
+    if stdin {
+        use std::io::Read;
+        const MAX: u64 = 64 << 20;
+        let size =
+            io::stdin().lock().take(MAX + 1).read_to_end(&mut lines).map_err(|e| Error::io("read", "stdin", e))?;
+        if size as u64 > MAX {
+            return Err(Error::invalid("send-pack input too large"));
+        }
+        specs.extend(lines.split(|&b| b == b'\n').filter(|s| !s.is_empty()));
+    }
+    if plumbing && specs.is_empty() && !opts.all {
+        specs.push(b":");
+    }
     if opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty()) {
         return Ok(ExitStatus::Usage);
     }
@@ -271,7 +304,7 @@ fn push<'a, H: HashKind>(
         let bases = crate::pack_objects::closure(&store, &mut history, &bases, &mut visited)?;
         let ids = crate::pack_objects::closure(&store, &mut history, &tips, &mut visited)?;
         let options = PackOptions {
-            thin: true,
+            thin: opts.thin,
             compression: storage.pack_compression,
             threads: storage.pack_threads.unwrap_or_default(),
             ..Default::default()
@@ -289,7 +322,7 @@ fn push<'a, H: HashKind>(
             }
         }
     }
-    if !opts.dry {
+    if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
         for row in &rows {
@@ -309,7 +342,13 @@ fn push<'a, H: HashKind>(
             }
         }
     }
+    if opts.helper_status {
+        return Ok(helper_status(&listing, &rows, out));
+    }
     let result = report(minimum, &store, url, &rows, &opts, out)?;
+    if opts.plumbing {
+        return Ok(result);
+    }
     if let Some(row) = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward")) {
         let current = row.change.name == head.name;
         let key = if current { "advice.pushnonffcurrent" } else { "advice.pushnonffmatching" };
@@ -331,6 +370,46 @@ fn push<'a, H: HashKind>(
         }
     }
     Ok(result)
+}
+
+fn helper_status<H: HashKind>(listing: &Listing<H>, rows: &[Row<'_, H>], out: &mut Vec<u8>) -> ExitStatus {
+    let mut remaining: HashMap<_, _> = rows.iter().map(|r| (r.change.name, r)).collect();
+    let mut failure = false;
+    let mut emit = |name: &[u8], row: Option<&Row<'_, H>>| {
+        let (ok, message): (bool, &[u8]) = match row {
+            None => (false, b"no match"),
+            Some(row) => {
+                let result = match (&row.refusal, row.decision) {
+                    (Some(reason), _) => (false, reason.as_slice()),
+                    (_, Decision::Reject(b"non-fast-forward")) => (false, b"non-fast forward".as_slice()),
+                    (_, Decision::Reject(reason)) => (false, reason),
+                    (_, Decision::Same) => (true, b"up to date".as_slice()),
+                    _ => (true, b"".as_slice()),
+                };
+                failure |= !result.0;
+                result
+            }
+        };
+        out.extend_from_slice(if ok { b"ok " } else { b"error " });
+        out.extend_from_slice(name);
+        if !message.is_empty() {
+            out.push(b' ');
+            fori_diff::quote_path(out, message, true);
+        }
+        out.push(b'\n');
+    };
+    for (name, _) in listing.advertised() {
+        emit(name, remaining.remove(name));
+    }
+    for row in rows {
+        if remaining.contains_key(row.change.name) {
+            emit(row.change.name, Some(row));
+        }
+    }
+    if !failure && rows.iter().all(|row| row.decision == Decision::Same) {
+        eprintln!("Everything up-to-date");
+    }
+    if failure { ExitStatus::Failure } else { ExitStatus::Success }
 }
 
 fn pretty(name: &[u8]) -> &[u8] {
@@ -449,7 +528,7 @@ fn report<H: HashKind>(
         }
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
     }
-    if failure {
+    if failure && !opts.plumbing {
         eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(url));
     }
     Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })

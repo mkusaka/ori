@@ -17,6 +17,19 @@ fn plain_values_borrow_the_input() {
     assert!(seen);
 }
 
+#[test]
+fn indexed_all_preserves_unset_empty_and_interleaved_values() {
+    let mut config = fori_repo::Config::default();
+    for scope in [Scope::System, Scope::Command] {
+        config.parse(fori_repo::Source { scope, file: None }, b"[A]\nK\nother=1\nk=\nother=2\nK=three\n").unwrap();
+    }
+    let group = [None, Some(b"".as_slice()), Some(b"three".as_slice())];
+    assert!(config.all("a.K").eq(group.into_iter().chain(group)));
+    assert_eq!(config.raw("A.k"), Some(group[2]));
+    assert_eq!(config.all("a.other").count(), 4);
+    assert_eq!(config.all("a.missing").next(), None);
+}
+
 fn git() -> Command {
     Command::new(
         env::var_os("FORI_GIT")
@@ -69,6 +82,19 @@ fn list() {
             out.push(0)
         }
         assert_eq!(out, result.stdout);
+        let entry_count = repo.config.entries().count();
+        assert_eq!(repo.config.all("demo.Case.v").count(), 7);
+        assert!(repo.config.get("demo.unexpected").is_none());
+        let precedence =
+            repo.config.all("demo.v").flatten().map(|v| std::str::from_utf8(v).unwrap()).collect::<Vec<_>>();
+        eprintln!(
+            "git config --list -z --show-origin --show-scope matched {} entries; demo.v: {}",
+            repo.config.entries().count(),
+            precedence.join(" -> ")
+        );
+        eprintln!(
+            "include + gitdir, gitdir/i (canonical and logical), onbranch and hasconfig matched; negative controls excluded"
+        );
         assert_eq!(
             repo.config.all("DEMO.v").flatten().collect::<Vec<_>>(),
             [
@@ -89,19 +115,52 @@ fn list() {
         assert!(repo.config.boolean("demo.flag", false).unwrap());
         assert!(!repo.config.boolean("demo.empty", true).unwrap());
         assert_eq!(repo.config.path("demo.path").unwrap(), Some(cwd.join("folder")));
+        for (kind, values) in [
+            ("--bool", &["yes", "On", "TRUE", "off", "No", "false", "", "0", "-2", "invalid"][..]),
+            ("--int", &["0", "+17", "-2M", "1k", "3G", "0x10k", "010", "08", "12kb", "9223372036854775808"]),
+        ] {
+            for value in values {
+                let arg = format!("demo.typed={value}");
+                let upstream = git().args(["-c", &arg, "config", kind, "demo.typed"]).output().unwrap();
+                let config = fori_repo::Config::standalone(&cwd, &[arg.into()]).unwrap();
+                let actual = if kind == "--bool" {
+                    config.boolean("demo.typed", false).map(|v| v.to_string())
+                } else {
+                    config.integer("demo.typed", 0).map(|v| v.to_string())
+                };
+                assert_eq!(actual.is_ok(), upstream.status.success(), "{kind} {value}");
+                if let Ok(v) = actual {
+                    assert_eq!(v.as_bytes(), upstream.stdout.trim_ascii_end(), "{kind} {value}");
+                }
+            }
+            eprintln!("git config {kind} matched {values:?}");
+        }
         for path in ["~", "~//sub", "~root/.config", "~fori-no-such-user/test"] {
             let setting = format!("demo.path={path}");
             let result = git().args(["-c", &setting, "config", "--path", "demo.path"]).output().unwrap();
             let repo = Repository::discover(&cwd, &[setting.into()]).unwrap();
             let actual = repo.config.path("demo.path");
             assert_eq!(actual.is_ok(), result.status.success(), "{path}");
+            eprintln!("git config --path {path} matched: success={}", actual.is_ok());
             if let Ok(Some(value)) = actual {
                 assert_eq!(value.as_os_str().as_bytes(), result.stdout.trim_ascii_end())
             }
         }
+        // A fresh discovery below must see the bad include. The existing
+        // command must resolve even its lazy policy reads from its snapshot.
         fs::write(".git/more", b"[remote \"bad\"]\nurl=bad\n").unwrap();
         assert!(Repository::discover(&cwd, &[]).is_err());
         assert!(!git().args(["config", "--list"]).output().unwrap().status.success());
+        for path in
+            ["system", "xdg/git/config", ".gitconfig", "extra", ".git/config", ".git/config.worktree", ".git/more"]
+        {
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!(repo.config.entries().count(), entry_count);
+        assert_eq!(repo.config.all("demo.Case.v").count(), 7);
+        assert_eq!(repo.config.integer("demo.size", 0).unwrap(), -2 * 1024 * 1024);
+        assert!(std::ptr::eq(repo.policies().unwrap(), repo.policies().unwrap()));
+        eprintln!("command snapshot retained all scopes and lazy policies after removal of all seven config files");
         return;
     }
     let root = env::temp_dir().join(format!("fori-list-[{}]", std::process::id()));
@@ -141,6 +200,14 @@ fn list() {
  path = more
 [includeIf "hasconfig:remote.*.url:https://example.org/**"]
  path = more
+[includeIf "gitdir:unrelated/"]
+ path = unexpected
+[includeIf "gitdir/i:unrelated/"]
+ path = unexpected
+[includeIf "onbranch:topic/**"]
+ path = unexpected
+[includeIf "hasconfig:remote.*.url:https://other.example/**"]
+ path = unexpected
 [remote "Origin"]
  url = https://example.org/a/b
 "#,
@@ -148,6 +215,7 @@ fn list() {
     .unwrap();
     fs::write(root.join(".git/more"), b"[Demo \"Case\"]\r\n V = a  b \"#;\" \\n \\t \\b \\\n continued ; comment\n")
         .unwrap();
+    fs::write(root.join(".git/unexpected"), b"[demo]\nunexpected=yes\n").unwrap();
     fs::write(root.join(".git/config.worktree"), b"[demo]\nv=tree\n").unwrap();
     fs::create_dir_all(root.join("xdg/git")).unwrap();
     fs::write(root.join("system"), b"[demo]\nv=system\nsize=-2M\n").unwrap();
@@ -170,6 +238,7 @@ fn list() {
         .env("GIT_CONFIG_VALUE_0", "count")
         .env("GIT_CONFIG_PARAMETERS", "'demo.v=old' 'demo.v'='new'")
         .args(["--exact", "list"])
+        .args(env::args().filter(|arg| arg == "--nocapture"))
         .status()
         .unwrap();
     fs::remove_dir_all(root).unwrap();
