@@ -139,7 +139,9 @@ fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
         plan.files.push((RepoPath::new(name.as_bytes())?, Item { mode: 0o100644, id: fori_core::Id::null() }));
     }
     assert_eq!(cut(&plan.files, 2), 7);
-    assert_eq!(Worktree::open(Path::new("."), &Config::default())?.initial_population().writers(512), 1);
+    let unset = Config::default();
+    assert_eq!(Worktree::open(Path::new("."), &unset)?.writers(512), 1);
+    assert_eq!(Worktree::open(Path::new("."), &unset)?.initial_population(&unset).writers(512), 4);
     let mut config = Config::default();
     config.parse(
         fori_repo::Source { scope: fori_repo::Scope::Local, file: None },
@@ -256,9 +258,13 @@ impl Worktree {
         self
     }
 
-    /// Initial population can use larger pages without changing the worker policy.
-    pub fn initial_population(mut self) -> Self {
+    /// Initial population has no removals or already-installed files. Amortize
+    /// worker startup across larger contiguous runs, respecting explicit limits.
+    pub fn initial_population(mut self, config: &Config) -> Self {
         self.bulk = true;
+        if config.get("checkout.workers").is_none() {
+            self.workers = 4;
+        }
         self
     }
 

@@ -2114,7 +2114,7 @@ fn install_checked<H: HashKind>(
             return Ok(true);
         }
     }
-    let work = if fresh && !prepared.has_filters() { work.initial_population() } else { work };
+    let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     // A hard reset still removes these paths after the sparse check warns.
     let before_checkout = || -> Result<()> {
         if let Some(verify) = verify {
