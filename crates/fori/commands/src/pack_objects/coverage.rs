@@ -3,9 +3,35 @@
 //! reachability and the writer reports only records it actually copied.
 use fori_core::{FileDigest, HashKind, Id};
 use fori_odb::ObjectStore;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+
+pub(super) fn owners<H: HashKind>(
+    store: &ObjectStore<H>,
+    objects: &Path,
+    ids: &[Id<H>],
+    multi: bool,
+) -> Option<HashMap<Id<H>, Id<H>>> {
+    let dir = objects.join("pack");
+    let midx = dir.join("multi-pack-index");
+    let binding = trailer::<H>(&midx)?;
+    let path = dir.join(format!("multi-pack-index-{binding}.bitmap"));
+    if !path.is_file() {
+        return None;
+    }
+    let wanted: HashSet<_> = ids.iter().collect();
+    let mut owners = HashMap::new();
+    let (checked, count) = store
+        .visit_bitmap_sources(&dir, |id, pack, preferred| {
+            if (multi || preferred) && wanted.contains(&id) {
+                owners.insert(id, pack);
+            }
+        })
+        .ok()?;
+    (binding == checked && valid(&path, binding, count)? && !owners.is_empty()).then_some(owners)
+}
 
 pub(super) fn covered<H: HashKind>(store: &ObjectStore<H>, objects: &Path, pack: Id<H>, count: usize) -> bool {
     let dir = objects.join("pack");

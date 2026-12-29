@@ -76,6 +76,40 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(packs)
     }
 
+    /// Visit the actual owner of each flat MIDX row. The first pseudo-pack
+    /// position identifies the preferred pack, not the first PNAM slot.
+    pub fn visit_bitmap_sources(
+        &self,
+        dir: &Path,
+        mut visit: impl FnMut(Id<H>, Id<H>, bool),
+    ) -> Result<(Id<H>, usize)> {
+        let catalog = self.indexes(false)?;
+        let indexes = catalog.iter().as_slice();
+        let midx = MultiIndex::load(dir, indexes)?.ok_or_else(invalid)?;
+        let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
+        if midx.incremental {
+            return Err(invalid());
+        }
+        let reverse = layer.chunk(b"RIDX", layer.count.checked_mul(4).ok_or_else(invalid)?)?;
+        let mut seen = vec![false; layer.count];
+        for row in reverse.as_chunks::<4>().0 {
+            if std::mem::replace(seen.get_mut(u32::from_be_bytes(*row) as usize).ok_or_else(invalid)?, true) {
+                return Err(invalid());
+            }
+        }
+        let data = layer.data.all()?;
+        let offsets = data.get(layer.offsets.clone()).ok_or_else(invalid)?;
+        let slot = word(offsets, word(reverse, 0)?.checked_mul(8).ok_or_else(invalid)?)?;
+        let first = layer.packs.get(slot).copied().flatten().ok_or_else(invalid)?;
+        let preferred = indexes.get(first).ok_or_else(invalid)?;
+        Self::verify_layer(layer, indexes, dir, &mut |id, index| {
+            visit(id, index.checksum(), index.path == preferred.path);
+        })?;
+        let binding =
+            Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?).ok_or_else(invalid)?;
+        Ok((binding, layer.count))
+    }
+
     /// Expiry is by pack name, not checksum: two names may have identical bytes.
     pub fn unused_multi_pack_paths(
         &self,

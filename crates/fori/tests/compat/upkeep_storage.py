@@ -1496,6 +1496,113 @@ def check_pack_damage(repo, tool):
     assert repo.call(tool, ['cat-file', 'blob', oid])[:2] == (128, b'')
 
 
+def check_sparse_edges(repo, tool):
+    repo.write('one/sub/file', b'copied')
+    repo.write('two/other', b'unchanged')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    repo.write('two/new/file', b'copied')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'copy a subtree from an unchanged sibling')
+    for flag in ('--no-sparse', '--sparse'):
+        ids = pack_members(repo, tool, '--revs', flag, data=b'HEAD\n^HEAD^\n')
+        assert len(ids) == (3 if flag == '--no-sparse' else 5), ids
+
+
+def check_pack_runs(repo, tool):
+    # Each fixed thin pack ends with a second, whole copy of the prior blob.
+    directory = repo.root/'.git/objects/pack'
+    previous = b''
+    for i in range(4):
+        repo.write('file', hashlib.shake_256(b'base').digest(4096)+bytes([i]))
+        repo.setup('add', 'file')
+        repo.setup('commit', '-qm', str(i))
+        tree = repo.setup('rev-parse', 'HEAD^{tree}')
+        data = previous+tree+repo.setup('rev-parse', ':file').strip()+b' file\n'
+        status, packed, err = repo.call(tool, ['pack-objects', '--stdout'], data)
+        assert not status, err
+        repo.setup('index-pack', '--stdin', '--fix-thin', data=packed)
+        previous = b'-'+tree
+    for depth in (3, 2, 0):
+        status, packed, err = repo.call(tool, ['pack-objects', '--stdout', '--all', '--window=0', f'--depth={depth}'])
+        assert not status, err
+        path = repo.write('result.pack', packed)
+        repo.setup('index-pack', '--strict', str(path))
+        rows = repo.setup('verify-pack', '-v', str(path)).splitlines()
+        assert max([int(r.split()[3][:-1]) for r in rows if r.startswith(b'chain length = ')] or [0]) == depth
+    assert len(list(directory.glob('*.pack'))) == 4
+
+
+def check_bitmap_runs(repo, tool):
+    seed(repo)
+    repo.setup('commit', '--allow-empty', '-qm', 'make the first pack larger')
+    repo.setup('repack', '-ad')
+    directory = repo.root/'.git/objects/pack'
+    first, = directory.glob('*.idx')
+    repo.write('other', b'other\n')
+    repo.setup('add', 'other')
+    repo.setup('commit', '-qm', 'other')
+    repo.setup('repack', '-d')
+    preferred, = set(directory.glob('*.idx'))-{first}
+    candidate(repo, tool, 'multi-pack-index', 'write', '--bitmap', '--preferred-pack='+preferred.name)
+    for mode, count in [('single', 1), ('multi', 2)]:
+        trace = repo.base/mode
+        repo.env['GIT_TRACE2_EVENT'] = str(trace)
+        status, packed, err = repo.call(tool, ['-c', 'pack.allowPackReuse='+mode, 'pack-objects', '--stdout', '--revs', '--all'])
+        del repo.env['GIT_TRACE2_EVENT']
+        assert not status, err
+        repo.setup('index-pack', '--strict', str(repo.write(mode+'.pack', packed)))
+        metrics = {e['key']: int(e['value']) for e in map(json.loads, trace.read_text().splitlines())
+                   if e.get('category') == 'pack-objects' and e.get('event') == 'data'}
+        assert metrics['packs-reused'] == count and metrics['range-bytes'] > 0, metrics
+        assert metrics['pack-reused'] == (3 if count == 1 else len(objects(repo))), metrics
+    # The MIDX and bitmap still match their trailers; an entry CRC does not.
+    blob = repo.setup('rev-parse', 'HEAD:other').strip()
+    rows = repo.setup('show-index', data=preferred.read_bytes()).splitlines()
+    pos, = [int(row.split()[0]) for row in rows if row.split()[1] == blob]
+    source = preferred.with_suffix('.pack')
+    damaged = bytearray(source.read_bytes())
+    damaged[pos+2] ^= 1
+    source.chmod(0o644)
+    source.write_bytes(damaged)
+    status, _, err = repo.call(tool, ['-c', 'pack.allowPackReuse=multi', 'pack-objects', '--stdout', '--revs', '--all'])
+    assert status and b'CRC' in err, (status, err)
+
+
+def check_group_bitmap(repo, tool):
+    seed(repo)
+    repo.setup('tag', 'v1')
+    repo.setup('commit', '--allow-empty', '-qm', 'second')
+    repo.setup('tag', 'v2')
+    for options, message in [(['-c', 'bitmapPseudoMerge.tags.pattern'], b'missing value'),
+                             (['-c', 'bitmapPseudoMerge.tags.pattern=refs/', '-c', 'bitmapPseudoMerge.tags.threshold=never'],
+                              b'unstable threshold before stable one')]:
+        code, _, err = repo.call(tool, [*options, 'repack', '-adb'])
+        assert code == 128 and message in err, (code, err)
+        assert not list((repo.root/'.git/objects/pack').iterdir())
+    trace = repo.base/'trace'
+    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+    candidate(repo, tool, '-c', 'bitmapPseudoMerge.tags.pattern=refs/tags/',
+              '-c', 'bitmapPseudoMerge.all.pattern=refs/', '-c', 'pack.writeBitmapLookupTable=true',
+              '-c', 'pack.writeBitmapHashCache=false', 'repack', '-adbn')
+    del repo.env['GIT_TRACE2_EVENT']
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    assert any(e.get('label') == 'writing_lookup_table' for e in events)
+    bitmap, = (repo.root/'.git/objects/pack').glob('*.bitmap')
+    data = bitmap.read_bytes()
+    count = int.from_bytes(data[8:12], 'big')
+    assert any(e.get('key') == 'num_selected_commits' and int(e['value']) == count for e in events)
+    end = len(data)-hashlib.new(repo.algo).digest_size-16*count
+    assert data[7] & 0x30 == 0x30 and int.from_bytes(data[end-24:end-20], 'big') == 2
+    assert int.from_bytes(data[end-20:end-16], 'big') == 2
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    args = ['rev-list', '--objects', '--no-object-names', '--all']
+    expected = sorted(repo.setup(*args).splitlines())
+    for binary in (repo.git, tool):
+        code, out, err = repo.call(binary, [*args, '--use-bitmap-index'])
+        assert not code and sorted(out.splitlines()) == expected, (code, err)
+
+
 def check_named_bitmap(repo, tool):
     seed(repo)
     repo.setup('commit', '--allow-empty', '-qm', 'second')
@@ -2022,6 +2129,10 @@ def main():
                   'standalone-index',
                   'pack-v3',
                   'pack-damage',
+                  'sparse-edges',
+                  'pack-runs',
+                  'bitmap-runs',
+                  'group-bitmap',
                   'cruft-options',
                   'cruft-split',
                   'cruft-refresh',
@@ -2057,6 +2168,14 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'sparse-edges':
+                check_sparse_edges(repo, args.fori.resolve())
+            elif case == 'pack-runs':
+                check_pack_runs(repo, args.fori.resolve())
+            elif case == 'bitmap-runs':
+                check_bitmap_runs(repo, args.fori.resolve())
+            elif case == 'group-bitmap':
+                check_group_bitmap(repo, args.fori.resolve())
             elif case == 'cruft-split':
                 check_cruft_split(repo, args.fori.resolve())
             elif case == 'cruft-options':

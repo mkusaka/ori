@@ -187,6 +187,12 @@ impl<'a, H: HashKind> Source<'a, H> {
     pub(super) fn checks(&self, index: &PackIndex<H>) -> bool {
         self.complete.is_some() && std::ptr::eq(self.index, index)
     }
+    pub(super) fn remove_selected(&self, wanted: &mut HashSet<&Id<H>>) -> Result<()> {
+        for rec in &self.records {
+            wanted.remove(&self.index.id(rec.row as usize)?);
+        }
+        Ok(())
+    }
     pub(super) fn full_run(&self) -> Option<Id<H>> {
         (self.complete.is_some() || self.records.len() == self.index.count()).then(|| self.index.checksum())
     }
@@ -196,15 +202,22 @@ impl<'a, H: HashKind> Source<'a, H> {
         out: &mut Output<H, impl Write>,
         fallback: &mut Fallbacks<H>,
         buf: &mut Vec<u8>,
+        earlier: Option<&mut std::collections::HashMap<Id<H>, usize>>,
     ) -> Result<()> {
         fallback.next_source();
+        // Only retain depth, not bodies or offsets. REF_DELTA names its base.
+        const MAX_BASES: usize = 16384;
+        let earlier = earlier.filter(|seen| seen.len() < MAX_BASES);
         // Only a guarded repack source can use the v2 check. Other
         // installed rows still require a full scan of the pinned file.
         if out.rows.is_some() {
             self.index.check_pinned(&self.file)?;
         }
         if let Some(run) = &self.complete {
-            return self.complete_run(out, buf, run, opts.threads);
+            let start = out.pos;
+            self.complete_run(out, buf, run, opts.threads)?;
+            out.stats.range_bytes += out.pos - start;
+            return Ok(());
         }
         // Rows are already in physical order. Only a delta needs a
         // lookup, and its base must precede it in the destination.
@@ -239,8 +252,13 @@ impl<'a, H: HashKind> Source<'a, H> {
             self.file.read_exact_at(bytes, start).map_err(|e| Error::io("read pack", &self.index.path, e))?;
             // A contiguous selection of whole objects can be sent in
             // one write without building a table of destination offsets.
-            if group.len() == self.records.len() && out.rows.is_none() && self.whole_span(bytes, start)? {
+            if earlier.is_none()
+                && group.len() == self.records.len()
+                && out.rows.is_none()
+                && self.whole_span(bytes, start)?
+            {
                 out.stats.reused += group.len();
+                out.stats.range_bytes += bytes.len() as u64;
                 return out.send(bytes);
             }
             written.reserve(group.len() + rest.len());
@@ -254,7 +272,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                     span = a..a;
                 }
                 let pos = out.pos.checked_add(span.len() as u64).ok_or_else(invalid)?;
-                let Some(item) = self.locate(rec, raw, opts, pos, &written)? else {
+                let Some(item) = self.locate(rec, raw, opts, pos, &written, earlier.as_deref())? else {
                     written.push(None);
                     fallback.miss(self.index, self.index.id(rec.row as usize)?, rec.start, raw, opts.depth)?;
                     flush(out, bytes, &mut span)?;
@@ -277,6 +295,13 @@ impl<'a, H: HashKind> Source<'a, H> {
             }
             flush(out, bytes, &mut span)?;
         }
+        if let Some(seen) = earlier {
+            for (rec, location) in self.records.iter().zip(written).take(MAX_BASES - seen.len()) {
+                if let Some(location) = location {
+                    seen.insert(self.index.id(rec.row as usize)?, location.depth);
+                }
+            }
+        }
         Ok(())
     }
     fn whole_span(&self, bytes: &[u8], start: u64) -> Result<bool> {
@@ -296,6 +321,7 @@ impl<'a, H: HashKind> Source<'a, H> {
         opts: &PackOptions,
         pos: u64,
         written: &[Option<Written>],
+        earlier: Option<&std::collections::HashMap<Id<H>, usize>>,
     ) -> Result<Option<CopyEntry<H>>> {
         let length = raw.len();
         let (entry, size) = pack::header::<H>(&mut raw, rec.start)?;
@@ -304,7 +330,16 @@ impl<'a, H: HashKind> Source<'a, H> {
         let (base, ofs) = match entry {
             Entry::Whole(_) => return Ok(Some(item)),
             Entry::Ofs(at) => (at, true),
-            Entry::Ref(id) => (self.index.find(&id)?.ok_or_else(invalid)?, false),
+            Entry::Ref(id) => {
+                let base = self.index.find(&id)?.ok_or_else(invalid)?;
+                if let Some(&depth) = earlier.and_then(|seen| seen.get(&id))
+                    && depth < opts.depth
+                {
+                    item.location.depth = depth + 1;
+                    return Ok(Some(item));
+                }
+                (base, false)
+            }
         };
         let prior = self.records.get(..written.len()).ok_or_else(invalid)?;
         let Ok(slot) = prior.binary_search_by_key(&base, |r| r.start) else { return Ok(None) };
@@ -344,7 +379,7 @@ impl<'a, H: HashKind> Source<'a, H> {
             crc.update(bytes);
             let mut skip = 0;
             if at == rec.start {
-                if let Some(item) = self.locate(rec, bytes, opts, out.pos, written)? {
+                if let Some(item) = self.locate(rec, bytes, opts, out.pos, written, None)? {
                     if let Some(delta) = item.rewrite {
                         out.delta_header(delta.id, delta.pos, delta.size)?;
                         rewritten = out.header_crc();
@@ -366,6 +401,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                     hash.update(payload);
                 }
                 out.send(payload)?;
+                out.stats.range_bytes += payload.len() as u64;
             }
             at += n as u64;
         }
@@ -391,6 +427,7 @@ struct Rewrite<H: HashKind> {
 fn flush<H: HashKind>(out: &mut Output<H, impl Write>, bytes: &[u8], span: &mut std::ops::Range<usize>) -> Result<()> {
     if span.start < span.end {
         out.send(bytes.get(span.clone()).ok_or_else(invalid)?)?;
+        out.stats.range_bytes += span.len() as u64;
         span.start = span.end;
     }
     Ok(())

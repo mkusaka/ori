@@ -39,6 +39,72 @@ fn ewah(out: &mut Vec<u8>, count: usize, words: &[u64]) -> Result<()> {
     put(out, last)
 }
 
+fn write_groups(
+    out: &mut Vec<u8>,
+    kinds: &[ObjectKind],
+    groups: &[Vec<u32>],
+    masks: &mut [u64],
+    propagate: &mut impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<()> {
+    let start = out.len();
+    let mut entries = std::collections::BTreeMap::<u32, Vec<u64>>::new();
+    let mut offsets = Vec::new();
+    let mut words = vec![0u64; kinds.len().div_ceil(64)];
+    for batch in groups.chunks(64) {
+        masks.fill(0);
+        for (i, group) in batch.iter().enumerate() {
+            for &pos in group {
+                if kinds.get(pos as usize) != Some(&ObjectKind::Commit) {
+                    return Err(invalid());
+                }
+                *masks.get_mut(pos as usize).ok_or_else(invalid)? |= 1 << i;
+            }
+        }
+        propagate(&[], masks)?;
+        for (i, group) in batch.iter().enumerate() {
+            let at = out.len() as u64;
+            offsets.push(at);
+            words.fill(0);
+            for &pos in group {
+                entries.entry(pos).or_default().push(at);
+                *words.get_mut(pos as usize / 64).ok_or_else(invalid)? |= 1 << (pos % 64);
+            }
+            ewah(out, kinds.len(), &words)?;
+            for (word, block) in words.iter_mut().zip(masks.chunks(64)) {
+                *word = block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1));
+            }
+            ewah(out, kinds.len(), &words)?;
+        }
+    }
+    let table = out.len();
+    let mut extended = table as u64 + 12 * entries.len() as u64;
+    for (pos, rows) in &entries {
+        out.extend_from_slice(&pos.to_be_bytes());
+        let at = if let [row] = rows.as_slice() {
+            *row
+        } else {
+            let at = extended | (1 << 63);
+            extended += 4 + 8 * rows.len() as u64;
+            at
+        };
+        out.extend_from_slice(&at.to_be_bytes());
+    }
+    for rows in entries.values().filter(|rows| rows.len() > 1) {
+        put(out, rows.len())?;
+        for at in rows {
+            out.extend_from_slice(&at.to_be_bytes());
+        }
+    }
+    for at in offsets {
+        out.extend_from_slice(&at.to_be_bytes());
+    }
+    put(out, groups.len())?;
+    put(out, entries.len())?;
+    out.extend_from_slice(&((table - start) as u64).to_be_bytes());
+    out.extend_from_slice(&((out.len() - start + 8) as u64).to_be_bytes());
+    Ok(())
+}
+
 /// Request closures in batches of at most 64 commits. The callback gets
 /// one cleared word per object in bitmap order. Bit i marks membership in
 /// the closure of batch[i], whose value is the commit's index position.
@@ -62,6 +128,32 @@ pub fn encode_bitmap_layer<H: HashKind>(
     commits: &[u32],
     lookup: bool,
     hashes: Option<&[u32]>,
+    propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    encode(checksum, (base, &[]), kinds, commits, lookup, hashes, propagate)
+}
+
+/// Group members are physical commit positions. An empty callback batch
+/// means the group masks are already seeded; propagate these in place.
+pub fn encode_grouped_bitmap<H: HashKind>(
+    checksum: Id<H>,
+    groups: &[Vec<u32>],
+    kinds: &[ObjectKind],
+    commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
+    propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    encode(checksum, (0, groups), kinds, commits, lookup, hashes, propagate)
+}
+
+fn encode<H: HashKind>(
+    checksum: Id<H>,
+    (base, groups): (usize, &[Vec<u32>]),
+    kinds: &[ObjectKind],
+    commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
     mut propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let total = base.checked_add(kinds.len()).ok_or_else(invalid)?;
@@ -71,7 +163,8 @@ pub fn encode_bitmap_layer<H: HashKind>(
     if hashes.is_some_and(|values| values.len() != kinds.len()) {
         return Err(invalid());
     }
-    let options = 1 | (u16::from(lookup) << 4) | (u16::from(hashes.is_some()) << 2);
+    let options =
+        1 | (u16::from(lookup) << 4) | (u16::from(hashes.is_some()) << 2) | (u16::from(!groups.is_empty()) << 5);
     let mut out = b"BITM\0\x01".to_vec();
     out.extend_from_slice(&options.to_be_bytes());
     let mut table = Vec::new();
@@ -132,8 +225,12 @@ pub fn encode_bitmap_layer<H: HashKind>(
             std::mem::swap(&mut previous, &mut words);
         }
     }
+    if !groups.is_empty() {
+        write_groups(&mut out, kinds, groups, &mut masks, &mut propagate)?;
+    }
     // The lookup index is sorted by commit OID position. Its XOR column
     // refers to a table row, not to a file offset or an object position.
+    let trace = lookup.then(|| fori_core::trace::region("pack-bitmap-write", "writing_lookup_table"));
     table.sort_unstable_by_key(|entry| entry.0);
     for &(row, offset, base) in &table {
         let xor = match base {
@@ -144,6 +241,7 @@ pub fn encode_bitmap_layer<H: HashKind>(
         out.extend_from_slice(&(offset as u64).to_be_bytes());
         out.extend_from_slice(&xor.to_be_bytes());
     }
+    drop(trace);
     if let Some(values) = hashes {
         for hash in values {
             out.extend_from_slice(&hash.to_be_bytes());

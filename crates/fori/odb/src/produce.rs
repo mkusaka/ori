@@ -24,6 +24,11 @@ pub struct PackStats<H: HashKind> {
     pub deltas: usize,
     pub reused: usize,
     pub reused_deltas: usize,
+    /// Verified source ranges, excluding entries rebuilt after a missing base.
+    pub range_bytes: u64,
+    pub bitmap_objects: usize,
+    pub bitmap_deltas: usize,
+    pub bitmap_packs: usize,
     /// Source checksum when exactly one pack was reused in full, including
     /// any OFS/REF conversions. `reused` and `reused_deltas` count just it.
     pub full_run: Option<Id<H>>,
@@ -34,6 +39,11 @@ impl<H: HashKind> PackStats<H> {
         self.reused += usize::from(reused);
         self.reused_deltas += usize::from(reused && delta);
     }
+}
+
+enum Input<'a, H: HashKind> {
+    Indexed(&'a [&'a crate::PackIndex<H>]),
+    Bitmap(&'a HashMap<Id<H>, Id<H>>),
 }
 
 #[derive(Clone, Debug)]
@@ -349,7 +359,19 @@ impl<H: HashKind> ObjectStore<H> {
         options: &PackOptions,
         out: impl Write,
     ) -> Result<(Id<H>, PackStats<H>)> {
-        let result = self.pack_ids(ids, bases, names, options, out, None)?;
+        self.write_bitmap_pack_stats(ids, bases, names, options, out, None)
+    }
+    /// Restrict the first copy pass to selected IDs in their bitmap-owning packs.
+    pub fn write_bitmap_pack_stats(
+        &self,
+        ids: &[Id<H>],
+        bases: &[Id<H>],
+        names: &HashMap<Id<H>, u32>,
+        options: &PackOptions,
+        out: impl Write,
+        owners: Option<&HashMap<Id<H>, Id<H>>>,
+    ) -> Result<(Id<H>, PackStats<H>)> {
+        let result = self.pack_ids(ids, bases, names, options, out, owners.map(Input::Bitmap))?;
         Ok((result.checksum, result.stats))
     }
     fn pack_ids(
@@ -359,8 +381,12 @@ impl<H: HashKind> ObjectStore<H> {
         names: &HashMap<Id<H>, u32>,
         options: &PackOptions,
         out: impl Write,
-        prior: Option<&[&crate::PackIndex<H>]>,
+        input: Option<Input<'_, H>>,
     ) -> Result<Finished<H>> {
+        let prior = match input {
+            Some(Input::Indexed(packs)) => Some(packs),
+            _ => None,
+        };
         let indexed = prior.is_some();
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
@@ -369,12 +395,13 @@ impl<H: HashKind> ObjectStore<H> {
         let catalog = self.indexes(false)?;
         let reuse = !options.preserve_order && options.reuse_objects && options.reuse_deltas;
         if reuse
-            && !indexed
+            && input.is_none()
             && let Some(index) = catalog.iter().next()
             && let Some(bytes) = runs::Source::ordered(index, ids)?
         {
             let mut out = Output::start(out, ids.len(), options.version_three)?;
             out.stats.reused = ids.len();
+            out.stats.range_bytes = bytes.len() as u64;
             if ids.len() == index.count() {
                 out.stats.full_run = Some(index.checksum());
             }
@@ -386,11 +413,34 @@ impl<H: HashKind> ObjectStore<H> {
         let mut wanted: HashSet<_> = ids.iter().collect();
         let count = wanted.len();
         let mut sources = Vec::new();
-        if reuse {
+        if reuse && let Some(Input::Bitmap(owners)) = input {
+            let mut groups = HashMap::<_, HashSet<_>>::new();
+            for id in ids {
+                if let Some(pack) = owners.get(id) {
+                    groups.entry(pack).or_default().insert(id);
+                }
+            }
+            for index in catalog.iter() {
+                if let Some(mut group) = groups.remove(&index.checksum())
+                    && let Some(source) = runs::Source::select(index, &mut group, None)?
+                {
+                    source.remove_selected(&mut wanted)?;
+                    sources.push(source);
+                }
+            }
+        }
+        let bitmap_runs = sources.len();
+        if reuse && !wanted.is_empty() {
             // Reuse the exact index from the retirement check when it is
             // still in the catalog. Source::copy checks the pinned file.
             let checked: HashMap<_, _> = prior.unwrap_or_default().iter().map(|&idx| (&idx.path, idx)).collect();
-            for index in catalog.iter() {
+            let mut indexes = catalog.iter().collect::<Vec<_>>();
+            // A fixed thin pack appends a whole copy of an older base.
+            // Select the original first so its own delta remains reusable.
+            if input.is_none() && indexes.len() > 1 && options.depth > 0 {
+                indexes.sort_by_cached_key(|index| index.path.metadata().and_then(|m| m.modified()).ok());
+            }
+            for index in indexes {
                 if wanted.is_empty() {
                     break;
                 }
@@ -462,8 +512,15 @@ impl<H: HashKind> ObjectStore<H> {
         if !sources.is_empty() {
             let mut buf = runs::buffer(&sources);
             let single = sources.len() == 1;
-            for source in sources {
-                source.copy(options, &mut out, &mut fallback, &mut buf)?;
+            let mut earlier = (!single && input.is_none() && options.depth > 0).then(HashMap::new);
+            for (i, source) in sources.into_iter().enumerate() {
+                let before = out.stats;
+                source.copy(options, &mut out, &mut fallback, &mut buf, earlier.as_mut())?;
+                if i < bitmap_runs && out.stats.reused > before.reused {
+                    out.stats.bitmap_objects += out.stats.reused - before.reused;
+                    out.stats.bitmap_deltas += out.stats.reused_deltas - before.reused_deltas;
+                    out.stats.bitmap_packs += 1;
+                }
                 if single && fallback.roots.is_empty() {
                     out.stats.full_run = source.full_run();
                 }

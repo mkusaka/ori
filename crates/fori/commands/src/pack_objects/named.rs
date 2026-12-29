@@ -113,6 +113,7 @@ pub(super) fn write<H: HashKind>(
             total.deltas += stats.deltas;
             total.reused += stats.reused;
             total.reused_deltas += stats.reused_deltas;
+            total.range_bytes += stats.range_bytes;
             remaining = rest;
             break;
         }

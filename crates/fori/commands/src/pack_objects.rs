@@ -37,6 +37,7 @@ struct Plan {
     index_v1: bool,
     index_offset_limit: Option<u32>,
     bitmaps: bool,
+    sparse: bool,
     write_bitmap: bool,
     progress: bool,
     prefix: Option<OsString>,
@@ -80,6 +81,7 @@ pub(super) fn run_with_boundary(
     let mut plan = Plan {
         ignore_shallow_file,
         bitmaps: ctx.repo.config.boolean("pack.usebitmaps", true)?,
+        sparse: ctx.repo.config.boolean("pack.usesparse", true)?,
         index_v1: match ctx.repo.config.integer("pack.indexversion", 2)? {
             0 | 1 => true,
             2 => false,
@@ -100,6 +102,8 @@ pub(super) fn run_with_boundary(
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
             b"--shallow" => plan.shallow = true,
+            b"--sparse" => plan.sparse = true,
+            b"--no-sparse" => plan.sparse = false,
             b"--use-bitmap-index" => plan.bitmaps = true,
             b"--no-use-bitmap-index" => plan.bitmaps = false,
             b"--write-bitmap-index" | b"--write-bitmap-index-quiet" => write_bitmap = true,
@@ -341,8 +345,7 @@ fn version_two_hash_carries_directories() {
 fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let metrics = fori_core::trace::wants_metrics();
-    let bitmap_reuse = (plan.progress || metrics)
-        && plan.stdout
+    let bitmap_reuse = plan.stdout
         && plan.revs
         && !plan.unpacked
         && !plan.incremental
@@ -357,6 +360,10 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         let _enumerate = fori_core::trace::region("pack-objects", "enumerate-objects");
         select(ctx, &store, &plan, io::stdin().lock())?
     };
+    if plan.stdout && !plan.revs && !plan.stdin_packs && !selection.bases.is_empty() {
+        // A leading -tree in the object list advertises preferred bases.
+        plan.opts.thin = true;
+    }
     if selection.no_delta {
         // The producer currently controls delta search per output, not per path.
         plan.opts.window = 0;
@@ -375,12 +382,26 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         named::write(ctx, &store, &plan, name, selection)?
     } else {
         let mut output = PackOutput { sink: &mut ctx.out, bytes: 0 };
-        let (_, stats) = store.write_named_pack_stats(
+        let multi = match ctx.repo.config.get("pack.allowpackreuse") {
+            Some(value) => value.eq_ignore_ascii_case(b"multi"),
+            None => ctx.repo.config.boolean("feature.experimental", false).unwrap_or(false),
+        };
+        let owners = if bitmap_reuse
+            && plan.opts.reuse_objects
+            && plan.opts.reuse_deltas
+            && ctx.repo.config.boolean("core.multipackindex", true)?
+        {
+            coverage::owners(&store, &ctx.repo.layout.objects_dir, &selection.ids, multi)
+        } else {
+            None
+        };
+        let (_, stats) = store.write_bitmap_pack_stats(
             &selection.ids,
             &selection.bases,
             &selection.hints.names,
             &plan.opts,
             &mut output,
+            owners.as_ref(),
         )?;
         (stats, output.bytes)
     };
@@ -393,18 +414,18 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         } else if plan.progress && stats.candidates > 1 {
             progress("Compressing", stats.candidates);
         }
-        // Whole-pack reuse is disjoint from ordinary compressed entry
-        // reuse. Only count bytes the writer actually copied, and only
-        // when a complete type bitmap covers that exact source pack.
+        // A complete single-pack bitmap needs no MIDX ownership map.
         let full = bitmap_reuse
+            && stats.bitmap_packs == 0
             && stats
                 .full_run
                 .is_some_and(|sum| coverage::covered(&store, &ctx.repo.layout.objects_dir, sum, stats.reused));
-        let (packed, deltas) = if full { (stats.reused, stats.reused_deltas) } else { (0, 0) };
+        let (packed, deltas) =
+            if full { (stats.reused, stats.reused_deltas) } else { (stats.bitmap_objects, stats.bitmap_deltas) };
         let written_deltas = stats.deltas.saturating_sub(deltas);
         let reused = stats.reused.saturating_sub(packed);
         let reused_deltas = stats.reused_deltas.saturating_sub(deltas);
-        let packs = usize::from(full);
+        let packs = stats.bitmap_packs + usize::from(full);
         if plan.progress {
             eprintln!(
                 "Total {} (delta {written_deltas}), reused {reused} (delta {reused_deltas}), pack-reused {packed} (from {packs})",
@@ -417,6 +438,7 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
                 ("written/delta", written_deltas),
                 ("reused", reused),
                 ("reused/delta", reused_deltas),
+                ("range-bytes", stats.range_bytes as usize),
                 ("pack-reused", packed),
                 ("packs-reused", packs),
             ] {
@@ -477,6 +499,7 @@ fn select<H: HashKind>(
     }
     let mut line = Vec::new();
     let mut inverted = false;
+    let mut preferred = Vec::new();
     loop {
         line.clear();
         if plan.stdin_packs
@@ -547,11 +570,21 @@ fn select<H: HashKind>(
                 continue;
             }
             if !name.is_empty() {
-                selection
-                    .hints
-                    .names
-                    .entry(id)
-                    .or_insert_with(|| if plan.name_hash_v2 { name_hash_v2(0, name) } else { name_hash(0, name) });
+                let hash = if plan.name_hash_v2 { name_hash_v2(0, name) } else { name_hash(0, name) };
+                selection.hints.names.entry(id).or_insert(hash);
+                if plan.stdout
+                    && base.is_none()
+                    && let Some(path) = name.strip_prefix(b" ")
+                    && !path.is_empty()
+                {
+                    for tree in selection.bases.iter().take(plan.opts.window) {
+                        let spec = [tree.hex().as_bytes(), b":", path].concat();
+                        if let Ok(old) = revision::resolve_in(ctx, &spec, store) {
+                            preferred.push(old.id);
+                            selection.hints.names.entry(old.id).or_insert(hash);
+                        }
+                    }
+                }
             }
             if base.is_some() {
                 selection.bases.push(id);
@@ -560,6 +593,7 @@ fn select<H: HashKind>(
             }
         }
     }
+    selection.bases.extend(preferred);
     if let Some(mut history) = history.or_else(|| shallow.map(|boundary| History::new(store, boundary))) {
         selection.ids.extend(range.tips);
         selection.bases.extend(range.negative);
@@ -594,6 +628,16 @@ fn select<H: HashKind>(
         }
         let mut seen = if plan.exclude_promisor { std::mem::take(&mut sources.promised) } else { HashSet::new() };
         let haves = std::mem::take(&mut selection.bases);
+        // The sparse walk only supplies negative marks, not a list of
+        // external bases. Keep the complete walk for thin and filtered packs.
+        let sparse = plan.sparse
+            && !haves.is_empty()
+            && !plan.opts.thin
+            && !plan.unpacked
+            && !plan.incremental
+            && !plan.exclude_promisor
+            && plan.filter.is_none()
+            && haves.iter().chain(&selection.ids).all(|id| matches!(store.header(id), Ok((ObjectKind::Commit, _))));
         let excluded = walk(
             store,
             &mut history,
@@ -601,9 +645,9 @@ fn select<H: HashKind>(
             &mut seen,
             (plan.opts.thin && plan.bitmaps).then_some(&mut selection.hints),
             |_| Ok(true),
-            Walk::Have,
+            if sparse { Walk::SparseHave } else { Walk::Have },
         )?;
-        // Exclusion needs the entire HAVE closure. Without bitmap reuse,
+        // Thin exclusion needs the entire HAVE closure. Without bitmap reuse,
         // only the boundary trees are candidates for external deltas; do
         // not let an unrelated buried ancestor influence compression.
         selection.bases = if plan.opts.thin && !plan.bitmaps {
@@ -626,6 +670,7 @@ fn select<H: HashKind>(
         let mode = match &plan.filter {
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
+            None if sparse => Walk::Sparse,
             None => Walk::Required,
         };
         selection.ids =
@@ -771,6 +816,8 @@ enum Walk<'a> {
     Required,
     Filtered(&'a Filters),
     Unpacked,
+    Sparse,
+    SparseHave,
     Have,
     Follow(&'a mut dyn FnMut(&[u8]) -> Result<()>),
     Boundary,
@@ -780,9 +827,49 @@ impl Walk<'_> {
     // not nominate an absent ancestor as a thin base, or suppress errors
     // if the same object is required by a positive traversal.
     fn unavailable(&self, error: &Error) -> bool {
-        matches!(self, Self::Have | Self::Boundary | Self::Follow(_))
+        matches!(self, Self::Have | Self::SparseHave | Self::Boundary | Self::Follow(_))
             && matches!(error.reason(), fori_core::Reason::Missing(_))
     }
+}
+
+// Only descend where both sides have distinct trees at the same path.
+// A subtree copied from an unchanged directory can therefore be sent again.
+fn sparse_edges<H: HashKind>(store: &ObjectStore<H>, roots: Vec<Id<H>>, seen: &mut HashSet<Id<H>>) -> Result<()> {
+    let mut stack = vec![roots];
+    let mut reader = store.reader();
+    let mut bytes = Vec::new();
+    let mut visited = HashSet::new();
+    while let Some(mut trees) = stack.pop() {
+        trees.sort_unstable();
+        trees.dedup();
+        if !trees.iter().any(|id| seen.contains(id)) || trees.iter().all(|id| seen.contains(id)) {
+            continue;
+        }
+        if !visited.insert(trees.clone()) {
+            continue;
+        }
+        let mut children = std::collections::BTreeMap::new();
+        for tree in trees {
+            let excluded = seen.contains(&tree);
+            match reader.read(&tree, &mut bytes) {
+                Ok(ObjectKind::Tree) => (),
+                Ok(_) => return Err(Error::corrupt("expected tree")),
+                Err(err) if excluded && Walk::Have.unavailable(&err) => continue,
+                Err(err) => return Err(err),
+            }
+            for entry in fori_diff::TreeIter::<H>::new(&bytes) {
+                let entry = entry?;
+                if entry.item.mode == 0o040000 {
+                    children.entry(entry.name.to_vec()).or_insert_with(Vec::new).push(entry.item.id);
+                }
+                if excluded && entry.item.mode != 0o160000 {
+                    seen.insert(entry.item.id);
+                }
+            }
+        }
+        stack.extend(children.into_values());
+    }
+    Ok(())
 }
 
 fn walk<H: HashKind>(
@@ -839,6 +926,8 @@ fn walk<H: HashKind>(
             }
         }
     }
+    let negative = matches!(mode, Walk::Sparse).then(|| std::mem::take(seen));
+    let mut boundary = Vec::new();
     while let Some(pos) = commits.pop() {
         let id = history.id(pos)?;
         if !seen.insert(id) {
@@ -851,6 +940,15 @@ fn walk<H: HashKind>(
             }
             result => result?,
         };
+        if negative.as_ref().is_some_and(|have| have.contains(&id)) {
+            seen.insert(commit.tree);
+            boundary.push(commit.tree);
+            continue;
+        }
+        if matches!(mode, Walk::SparseHave) {
+            commits.extend(commit.parents.iter().copied());
+            continue;
+        }
         let show = include(&id)?;
         if show && (explicit.contains(&id) || filter.is_none_or(|f| f.accepts(ObjectKind::Commit, 0))) {
             result.push(id);
@@ -863,6 +961,10 @@ fn walk<H: HashKind>(
         if !matches!(mode, Walk::Boundary) {
             commits.extend(commit.parents.iter().copied());
         }
+    }
+    if !boundary.is_empty() {
+        boundary.extend(trees.iter().map(|row| row.0));
+        sparse_edges(store, boundary, seen)?;
     }
     if names.is_none() {
         trees.make_contiguous().reverse();

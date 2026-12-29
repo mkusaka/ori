@@ -1,7 +1,8 @@
 use crate::{Context, effects::bitmap::Sidecar, fsck};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Peel, peel};
-use fori_odb::{ObjectStore, PackIndex, encode_bitmap};
+use fori_odb::{ObjectStore, PackIndex, encode_grouped_bitmap};
+mod pseudo;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -194,6 +195,7 @@ pub(crate) struct Bitmaps {
     commits: Vec<u32>,
     anchor: Option<Anchor>,
     lookup: bool,
+    groups: Vec<Vec<u32>>,
     hashes: Option<Vec<u32>>,
 }
 enum Source<'a, H: HashKind> {
@@ -312,8 +314,6 @@ impl Bitmaps {
             Source::Repack(Some(pack)) if candidates.len() >= 128 => Anchor::candidate(pack, &positions, &kinds),
             _ => None,
         };
-        drop(positions);
-        drop(sorted);
         let mut commits = Vec::new();
         let mut start = 0usize;
         while start < candidates.len() {
@@ -332,6 +332,9 @@ impl Bitmaps {
         // Selection scans from newest to oldest, but the bitmap stream
         // starts at the oldest selected commit for backward XOR references.
         commits.reverse();
+        let groups = pseudo::select(ctx, store, &positions, &candidates, &commits)?;
+        drop(positions);
+        drop(sorted);
         drop(candidates);
         let mut ready = incoming.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect::<Vec<_>>();
         let mut traversal = Vec::with_capacity(ids.len());
@@ -355,8 +358,33 @@ impl Bitmaps {
         if traversal.len() != ids.len() {
             return Err(invalid());
         }
+        if fori_core::trace::wants_metrics() {
+            // In the first-parent forest a selected tip or a join of two
+            // independent walks starts a new maximal commit mask.
+            let mut paths = vec![0u8; ids.len()];
+            for &pos in &commits {
+                *paths.get_mut(pos as usize).ok_or_else(invalid)? = 2;
+            }
+            let mut maximal = 0;
+            for &pos in &traversal {
+                let pos = pos as usize;
+                let n = *paths.get(pos).ok_or_else(invalid)?;
+                if n == 0 {
+                    continue;
+                }
+                maximal += usize::from(n >= 2);
+                let start = pos.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
+                if start + 1 < *ends.get(pos).ok_or_else(invalid)? {
+                    let parent = *edges.get(start + 1).ok_or_else(invalid)? as usize;
+                    let count = paths.get_mut(parent).ok_or_else(invalid)?;
+                    *count = count.saturating_add(1);
+                }
+            }
+            fori_core::trace::number("pack-bitmap-write", "num_selected_commits", commits.len());
+            fori_core::trace::number("pack-bitmap-write", "num_maximal_commits", maximal);
+        }
         let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, lookup, hashes }))
+        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, lookup, groups, hashes }))
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
@@ -375,39 +403,52 @@ impl Bitmaps {
             return Err(invalid());
         }
         let offset = |row: u32| offsets.get(row as usize).map(|&n| n as usize).ok_or_else(invalid);
-        encode_bitmap(sum, &kinds, &self.commits, self.lookup, self.hashes.as_deref(), |batch, masks| {
-            for (bit, &row) in batch.iter().enumerate() {
-                *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
-            }
-            let mut inherited = 0;
-            for &row in &self.traversal {
-                let pos = row as usize;
-                let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
-                let mut mask = *slot;
-                if let Some(anchor) = &self.anchor {
-                    if pos == anchor.root {
-                        inherited = mask;
+        let groups = self
+            .groups
+            .iter()
+            .map(|group| group.iter().map(|&row| offsets.get(row as usize).copied().ok_or_else(invalid)).collect())
+            .collect::<Result<Vec<_>>>()?;
+        encode_grouped_bitmap(
+            sum,
+            &groups,
+            &kinds,
+            &self.commits,
+            self.lookup,
+            self.hashes.as_deref(),
+            |batch, masks| {
+                for (bit, &row) in batch.iter().enumerate() {
+                    *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
+                }
+                let mut inherited = 0;
+                for &row in &self.traversal {
+                    let pos = row as usize;
+                    let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
+                    let mut mask = *slot;
+                    if let Some(anchor) = &self.anchor {
+                        if pos == anchor.root {
+                            inherited = mask;
+                            continue;
+                        }
+                        // Rows in the old closure follow its root. Inherit the
+                        // root's entire batch at once; only propagate independent
+                        // paths (including tips selected inside that closure).
+                        if inherited != 0 && anchor.members.get(pos) == Some(&3) {
+                            *slot |= inherited;
+                            mask &= !inherited;
+                        }
+                    }
+                    if mask == 0 {
                         continue;
                     }
-                    // Rows in the old closure follow its root. Inherit the
-                    // root's entire batch at once; only propagate independent
-                    // paths (including tips selected inside that closure).
-                    if inherited != 0 && anchor.members.get(pos) == Some(&3) {
-                        *slot |= inherited;
-                        mask &= !inherited;
+                    let start = pos.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
+                    let end = *self.ends.get(pos).ok_or_else(invalid)?;
+                    for &child in self.edges.get(start..end).ok_or_else(invalid)? {
+                        *masks.get_mut(offset(child)?).ok_or_else(invalid)? |= mask;
                     }
                 }
-                if mask == 0 {
-                    continue;
-                }
-                let start = pos.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
-                let end = *self.ends.get(pos).ok_or_else(invalid)?;
-                for &child in self.edges.get(start..end).ok_or_else(invalid)? {
-                    *masks.get_mut(offset(child)?).ok_or_else(invalid)? |= mask;
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn publish<H: HashKind>(
@@ -449,6 +490,7 @@ mod tests {
             commits: (0..5).collect(),
             anchor: Some(anchor),
             lookup: true,
+            groups: Vec::new(),
             hashes: None,
         };
         let encode = |bitmap: &Bitmaps| bitmap.encode(Id::<Sha1>::null(), [4, 1, 3, 0, 2].into_iter());
