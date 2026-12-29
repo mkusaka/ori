@@ -1650,6 +1650,42 @@ def force_obstructions(r):
     yield step('switch', '-f', 'main')
 
 
+def switch_removed_child(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'sub')
+    r.setup('commit', '-qm', 'link')
+    r.setup('switch', '-qc', 'folder', 'HEAD^')
+    r.write('sub/plain', b'tracked\n')
+    r.setup('add', 'sub/plain')
+    r.setup('commit', '-qm', 'folder')
+    r.setup('rm', '--cached', 'sub/plain')
+    loose = r.write('sub/plain', b'local\n')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('switch', '-q', 'main')
+    assert r.setup('branch', '--show-current') == b'folder\n'
+    assert (r.root / '.git/index').read_bytes() == before and loose.read_bytes() == b'local\n'
+    r.write('.git/info/exclude', b'sub/plain\n')
+    yield step('switch', '-q', 'main')
+    assert r.setup('branch', '--show-current') == b'main\n' and loose.read_bytes() == b'local\n'
+
+
+def restore_staged_link(r):
+    seed(r)
+    ids = [r.setup('rev-parse', 'HEAD').strip()]
+    for name in ('ours', 'theirs'):
+        r.setup('commit', '--allow-empty', '-qm', name)
+        ids.append(r.setup('rev-parse', 'HEAD').strip())
+    r.setup('update-index', '--add', '--cacheinfo', '160000', ids[1].decode(), 'sub')
+    r.setup('commit', '-qm', 'link')
+    stages = b''.join(b'160000 ' + oid + b' %d\tsub\n' % i for i, oid in enumerate(ids, 1))
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(ids[0]) + b'\tsub\n' + stages)
+    loose = r.write('sub/plain', b'local\n')
+    yield step('restore', '--staged', 'sub')
+    assert r.setup('ls-files', '--stage', 'sub') == b'160000 ' + ids[1] + b' 0\tsub\n'
+    assert r.setup('ls-files', '--resolve-undo', 'sub') == stages and loose.read_bytes() == b'local\n'
+
+
 def gitlinks(r):
     seed(r)
     r.setup('branch', 'empty')
@@ -3024,6 +3060,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.locked': stash_locked, 'stash.refresh': stash_refresh, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
          'stash.push': stash_push, 'stash.create': stash_create, 'stash.autostash': stash_autostash,
+         'switch.removed-child': switch_removed_child,
+         'restore.staged-link': restore_staged_link,
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),

@@ -757,6 +757,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         if let Some(index) = unresolved {
             crate::stage::needs_merge(ctx.out, &index)?;
             eprintln!("error: you need to resolve your current index first");
+            // A conflicted retry may have saved the edit and cleared its marker before HEAD failed.
+            if opts.merge && store.resolve(RefName::new(b"refs/stash")?)?.id.is_some() {
+                eprintln!("Check 'git stash list' for changes saved by an earlier checkout.");
+            }
             return Ok(ExitStatus::Failure);
         }
         let Some(base) = from.filter(|_| retry) else {
@@ -1245,6 +1249,16 @@ fn install_checked<H: HashKind>(
     {
         return Err(Error::unsupported("sparse checkout operation"));
     }
+    let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
+    let destination = (to != empty_tree).then_some(to);
+    // A treeless clone needs the incoming tree before even the sparse path walk.
+    // Never send unpublished overlay IDs to the remote.
+    let refreshed = if overlay.is_none() && operation != Operation::Integrate {
+        checkout_index::promised(ctx, objects, || Ok(destination.into_iter().collect()))?
+    } else {
+        None
+    };
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let reapply = sparse_checkout && operation == Operation::Merge && from.is_none() && branch.is_none();
     let mut had_sparse_dirs = false;
     let mut physical_target = None;
@@ -1334,8 +1348,6 @@ fn install_checked<H: HashKind>(
         overlay.check(&trees, &base.index)?;
     }
     let (hfs, ntfs) = checkout_index::protection(ctx)?;
-    let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
-    let destination = (to != empty_tree).then_some(to);
     // With a matching cache-tree the index *is* the old tree. The cached
     // comparison skips equal subtrees and only retains differing names.
     let mut nested = match recursion {
@@ -1437,6 +1449,7 @@ fn install_checked<H: HashKind>(
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
+    let mut untracked_removals = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     let mut parents = std::collections::BTreeMap::new();
     let ignore_case = ctx.repo.config.boolean("core.ignorecase", false)?;
@@ -1714,6 +1727,23 @@ fn install_checked<H: HashKind>(
             batch.record(ctx, path, index, next)?;
         }
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
+            // A staged deletion can leave an untracked file behind, even
+            // beneath a gitlink that the destination is about to introduce.
+            if operation == Operation::Switch
+                && prior.is_some_and(|item| item.mode != 0o160000)
+                && index.is_none()
+                && next.is_none()
+                && work.blocker(state.path)?.is_none()
+                && work.stat(state.path)?.is_some_and(|file| file.mode & 0o170000 != 0o040000)
+            {
+                let global = match &rules {
+                    Some(global) => global,
+                    None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
+                };
+                if preserve_ignored || !work.ignored(global, state.path, false)? {
+                    untracked_removals.push(path);
+                }
+            }
             // A staged addition survives a two-tree checkout. If an incoming
             // file would replace its parent, the directory cannot be vacated.
             // Refuse before deleting any of the other tracked children.
@@ -2038,6 +2068,17 @@ fn install_checked<H: HashKind>(
         }
         state.disk = Disk::Untracked;
     }
+    if !untracked_removals.is_empty() {
+        eprintln!("error: The following untracked working tree files would be removed by checkout:");
+        for path in untracked_removals {
+            eprintln!("\t{}", String::from_utf8_lossy(path));
+        }
+        if ctx.repo.config.boolean("advice.commitbeforemerge", true)? {
+            eprintln!("Please move or remove them before you switch branches.");
+        }
+        eprintln!("Aborting");
+        return Ok(false);
+    }
     let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
         Decision::Refused(reasons) => {
@@ -2065,14 +2106,16 @@ fn install_checked<H: HashKind>(
     crate::effects::index::check_checkout(ctx, &plan)?;
     plan.displace(&displaced)?;
     // Removal order is by depth, not the index order used during inspection.
-    if !observed_files.is_empty() {
+    if plan.removals.iter().eq(observed_files.iter().map(|(path, _)| path)) {
+        plan.expected = observed_files.into_iter().map(|(_, stat)| Some(stat)).collect();
+    } else if !observed_files.is_empty() {
         plan.expected = plan
             .removals
             .iter()
             .map(|name| observed_files.binary_search_by_key(name, |(path, _)| *path).ok().map(|i| observed_files[i].1))
             .collect();
+        drop(observed_files);
     }
-    drop(observed_files);
     if recursion.is_some() && crate::submodule::children::partial(&ctx.repo) {
         return Err(Error::unsupported("recursive partial checkout"));
     }
@@ -2290,7 +2333,7 @@ fn install_checked<H: HashKind>(
 
 // Checkout already has the target tree. Compute just the TREE extension,
 // reusing clean subtrees; never write objects (including the empty tree).
-fn checkout_cache<H: HashKind>(
+pub(super) fn checkout_cache<H: HashKind>(
     store: &Store<'_, H>,
     index: &fori_index::Image<H>,
     plan: &fori_work::checkout::Plan<'_, H>,

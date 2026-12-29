@@ -27,6 +27,7 @@ struct Options<'a> {
     count: bool,
     merge: bool,
     ignore_unmerged: bool,
+    ignore_skip: bool,
     quiet: bool,
     style: Option<fori_diff::text::merge::Style>,
     paths: Vec<OsString>,
@@ -93,6 +94,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"--theirs" | b"-3" if checkout || opts.stage == 0 => opts.stage = 3,
             b"--quiet" | b"-q" => (opts.quiet, opts.count) = (true, false),
             b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
+            b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
             b"--no-overlay" => opts.overlay = false,
             b"--merge" | b"-m" => opts.merge = true,
@@ -120,6 +122,9 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     opts.merge |= opts.style.is_some();
     if (opts.stage != 0 || opts.merge) && (opts.staged || opts.source.is_some()) || opts.merge && opts.stage != 0 {
         return Err(Error::invalid("merge options cannot be used with a stage or tree source"));
+    }
+    if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
+        return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
     }
     if !checkout && opts.overlay && (opts.source.is_none() || !opts.staged) {
         return Err(Error::unsupported("overlay restore without staged source"));
@@ -160,6 +165,7 @@ pub(super) struct Leaves<H: HashKind> {
     pub(super) cache: Vec<u8>,
     names: Vec<u8>,
     items: Vec<(Range<usize>, Item<H>)>,
+    matched_dirs: Vec<bool>,
 }
 impl<H: HashKind> Leaves<H> {
     pub(super) fn read(store: &impl fori_diff::ReadTrees<H>, tree: Option<Id<H>>) -> Result<Self> {
@@ -256,13 +262,14 @@ fn select<'a, H: HashKind>(
     if spec.needs_attributes() {
         return Err(Error::unsupported("restore attribute pathspec"));
     }
-    let mut checks = vec![false; opts.paths.len()];
+    let mut checks = source.matched_dirs.clone();
+    checks.resize(opts.paths.len(), false);
     let mut paths = Vec::new();
     let mut failed = false;
     let mut cursor = index.cursor();
     let mut current = cursor.advance()?;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
-    let work = sparse.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let work = (sparse || opts.ignore_skip).then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let rules = index.extension(b"sdir").map(|_| crate::sparse_checkout::Rules::open(ctx)).transpose()?.flatten();
     let mut candidates = work.as_ref().map(|tree| tree.candidates(true));
     let mut position = 0;
@@ -295,18 +302,33 @@ fn select<'a, H: HashKind>(
             if probe(RepoPath::new(name)?)?.is_some() {
                 return Err(Error::unsupported("materialized sparse restore"));
             }
-            // Only a worktree overlay can displace skipped descendants.
-            // Check the D/F selection below, together with ordinary entries.
-            if target == Some(value(entry))
-                || target.is_none() && !(opts.overlay && opts.staged && opts.work && rules.is_none())
-                || target.is_some() && !spec.matches(path, None)?
-            {
-                continue;
-            }
-            // Replacing a skipped leaf from a tree clears its skip bit. A
-            // worktree-only restore must not change the index this way.
-            if !opts.staged || index.extension(b"sdir").is_some() || entry.mode == 0o160000 {
-                return Err(Error::unsupported("restore changed skipped entry"));
+            if opts.ignore_skip {
+                if !spec.matches(path, None)? {
+                    continue;
+                }
+                if entry.mode == fori_diff::DIRECTORY {
+                    if opts.source.is_none() {
+                        return Err(Error::unsupported("restore collapsed directory from index"));
+                    }
+                    continue;
+                }
+                if entry.mode == 0o160000 || target.is_some_and(|item| item.mode == 0o160000) {
+                    return Err(Error::unsupported("restore skipped submodule"));
+                }
+            } else {
+                // Only a worktree overlay can displace skipped descendants.
+                // Check the D/F selection below, together with ordinary entries.
+                if target == Some(value(entry))
+                    || target.is_none() && !(opts.overlay && opts.staged && opts.work && rules.is_none())
+                    || target.is_some() && !spec.matches(path, None)?
+                {
+                    continue;
+                }
+                // Replacing a skipped leaf from a tree clears its skip bit. A
+                // worktree-only restore must not change the index this way.
+                if !opts.staged || index.extension(b"sdir").is_some() || entry.mode == 0o160000 {
+                    return Err(Error::unsupported("restore changed skipped entry"));
+                }
             }
         }
         if opts.work && cached.is_some_and(|e| e.mode == 0o160000) && source.first_descendant(path)?.is_some() {
@@ -356,7 +378,8 @@ fn select<'a, H: HashKind>(
         }
         if conflict
             && opts.staged
-            && (!opts.work || opts.source.is_none() || target.is_none_or(|item| item.mode & 0o170000 != 0o100000))
+            && (target.is_none()
+                || opts.work && (opts.source.is_none() || target.is_some_and(|item| item.mode & 0o170000 != 0o100000)))
         {
             return Err(Error::unsupported("restore conflicted index"));
         }
@@ -386,6 +409,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let root = from
         .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
         .transpose()?;
+    let objects = checkout_index::promised(ctx, &objects, || Ok(root.into_iter().collect()))?.unwrap_or(objects);
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if opts.merge {
         return conflict::recreate(ctx, &opts, snapshot, &objects, head);
@@ -404,7 +428,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
         }
         let mut leaves = Leaves::default();
-        let prefixes = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &opts.paths)?.literal_prefixes();
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &opts.paths)?;
+        let prefixes = spec.literal_prefixes();
+        let mut matched_dirs = Vec::new();
         let mut cursor = base.index.cursor();
         read_tree::unpack_except(
             &trees,
@@ -431,6 +457,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     return Ok(true);
                 }
                 let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
+                if opts.ignore_skip && spec.matches(dir, None)? {
+                    if entry.id != id {
+                        return Err(Error::unsupported("restore changed collapsed directory into worktree"));
+                    }
+                    // A matching tree satisfies the pathspec without checking out its children.
+                    matched_dirs.resize(opts.paths.len(), false);
+                    spec.mark_matches(dir, None, &mut matched_dirs)?;
+                }
                 if entry.id != id {
                     if !whole {
                         if !opts.paths.iter().all(|p| {
@@ -466,6 +500,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 Ok(true)
             },
         )?;
+        leaves.matched_dirs = matched_dirs;
         leaves
     } else {
         Leaves::read(&trees, root)?
@@ -487,6 +522,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     let base = &snapshot;
     let all = !sparse
+        && !opts.ignore_skip
         && root.is_none()
         && !opts.staged
         && base.index.conflicts().len() == 0
@@ -595,6 +631,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 } else {
                     tree.stat(state.path)?
                 };
+                if opts.ignore_skip && file.is_some() && entry.is_none_or(|e| e.flags.skip_worktree) {
+                    return Err(Error::unsupported("obstructed skip-worktree restore"));
+                }
                 if file.is_some()
                     && entry.is_none()
                     && rules.as_ref().is_some_and(|r| !r.includes(state.path.as_bytes()))

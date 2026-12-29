@@ -5,6 +5,7 @@
 -2 --ours -3 --theirs|choose a side of an unmerged entry
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
 --ignore-unmerged|leave unmerged entries alone
+--ignore-skip-worktree-bits|include skipped files in a worktree restore
 -m --merge|recreate conflicts from the index
 --conflict=<style>|choose conflict marker style
 --overlay --no-overlay|control deletion of absent paths

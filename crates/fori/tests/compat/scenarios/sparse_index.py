@@ -79,6 +79,9 @@ def move_batch(collapsed):
         r.setup('add', 'in/dir/file')
         r.write('in/dir/file', b'local\n')
         r.write('in/dir/untracked', b'keep\n')
+        # Force both clean sources to refresh even within the cached ctime second.
+        for name in ('in/a', 'in/b'):
+            os.utime(r.root / name, (1700000000,) * 2)
         yield step('mv', 'in/a', 'in/b', 'in/dest')
         yield step('mv', 'in/dir', 'in/second', 'in/dest')
         yield step('ls-files', '--sparse', '-st')
@@ -561,6 +564,25 @@ def manually_skipped(version, dirty):
     return scenario
 
 
+def read_prefix(r):
+    r.write('nested/file', b'original\n')
+    r.write('tool', b'#!/bin/sh\n')
+    (r.root / 'tool').chmod(0o755)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.write('nested/file', b'staged\n')
+    r.setup('add', 'nested/file')
+    r.write('nested/file', b'local\n')
+    # A retry can find empty directories left by a failed checkout.
+    (r.root / 'vendor/lib/nested').mkdir(parents=True)
+    yield step('read-tree', '--prefix=vendor/lib/', '-u', 'HEAD')
+    yield step('ls-files', '--stage')
+    assert r.setup('show', ':nested/file') == b'staged\n'
+    assert (r.root / 'nested/file').read_bytes() == b'local\n'
+    assert (r.root / 'vendor/lib/nested/file').read_bytes() == b'original\n'
+    assert (r.root / 'vendor/lib/tool').stat().st_mode & 0o111
+
+
 def read_patterns(version, collapsed):
     def scenario(r):
         for name in ('inside/a', 'outside/b', 'other/c'):
@@ -933,6 +955,36 @@ def reset_blocked_child(r):
     r.setup('add', '--sparse', 'outside/parent')
     yield step('reset', '--hard')
     yield step('ls-files', '-t')
+
+
+def restore_skipped(r):
+    for text in (b'before\n', b'after\n'):
+        for path in ('inside/a', 'outside/b', 'outside/c'):
+            r.write(path, text)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', text.decode().strip())
+    r.setup('sparse-checkout', 'set', '--no-sparse-index', 'inside')
+    assert not (r.root / 'outside').exists()
+    yield step('restore', '--source=HEAD^', '--ignore-skip-worktree-bits', '--', 'outside/b')
+    assert (r.root / 'outside/b').read_bytes() == b'before\n'
+    assert not (r.root / 'outside/c').exists()
+    (r.root / 'outside/b').unlink()
+    yield step('restore', '--ignore-skip-worktree-bits', '--', 'outside/c')
+    assert (r.root / 'outside/c').read_bytes() == b'after\n'
+    yield step('ls-files', '-st')
+
+
+def restore_collapsed_match(r):
+    for path in ('inside/a', 'outside/b'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    r.write('inside/a', b'edited\n')
+    yield step('restore', '--source=HEAD', '--ignore-skip-worktree-bits', '--', 'outside', 'inside/a')
+    assert (r.root / 'inside/a').read_bytes() == b'base\n'
+    assert not (r.root / 'outside').exists()
+    yield step('ls-files', '--sparse', '-st')
 
 
 def restore_source(r):
@@ -1430,7 +1482,10 @@ cases['sparse.delta'] = sparse_delta
 cases['sparse.cone-change'] = sparse_cone_change
 cases['sparse.cached-attributes'] = cached_sparse_attributes
 cases['sparse.racy-source-checkout'] = racy_source_checkout
+cases['read-tree.prefix-update'] = read_prefix
 cases['sparse.restore-source'] = restore_source
+cases['sparse.restore-skipped'] = restore_skipped
+cases['sparse.restore-collapsed-match'] = restore_collapsed_match
 cases['sparse.stash-create'] = stash_create(False)
 cases['sparse.stash-create-index'] = stash_create(True)
 cases['sparse.apply-outside'] = apply_outside
