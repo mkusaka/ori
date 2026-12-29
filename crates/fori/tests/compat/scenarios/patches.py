@@ -1190,6 +1190,52 @@ def patch_encoding(r):
         yield step(*config, 'request-pull', 'HEAD^', '.', 'latin')
 
 
+def reroll_mail(r):
+    for n in range(4):
+        for name in ('a', 'b'):
+            r.write(name, f'{name} {n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'commit {n}', '-m', 'body')
+    previous = '--range-diff=HEAD~2..HEAD^'
+    both = ('--interdiff=HEAD~2', previous, '-v2')
+    for flags in (('-1',), ('--cover-letter', '-1'), ('HEAD~2..HEAD',), ('-1', '--', 'a'),
+                  ('--attach=x', '--base=HEAD^', '-1'), ('--inline=x', '--no-stat', '-1')):
+        yield step('format-patch', '--stdout', *both, *flags)
+    for prior in ('HEAD~2', 'HEAD~1^!', 'HEAD~1^-'):
+        yield step('format-patch', '--stdout', '--range-diff=' + prior, '-1')
+    yield step('format-patch', '--stdout', '--root', '--range-diff=HEAD~2')
+    yield step('format-patch', '--stdout', '--root', previous)
+    yield step('format-patch', '--stdout', '--no-cover-letter', *both, '-2')
+
+
+def sender_mail(r):
+    for n in range(3):
+        r.write('a', f'line {n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'commit {n}', *(['-m', 'body'] if n == 1 else []))
+    other = '--from=Other <other@example.org>'
+    force = '--force-in-body-from'
+    for flags in ((other,), ('--from', force), (force,), ('--no-from', force)):
+        yield step('format-patch', '--stdout', '--attach=x', *flags, '-1')
+        yield step('format-patch', '--stdout', '--inline=x', *flags, '--no-stat', '-1', 'HEAD^')
+    yield step('format-patch', '--stdout', '--attach=x', other, '--no-stat', '-1')
+    yield step('format-patch', '--stdout', '--attach=x', other, '--cover-letter', '-2')
+    yield step('format-patch', '--stdout', force, '-1')
+
+
+def signature_mail(r):
+    for n in range(3):
+        r.write('a', f'line {n}\n'.encode())
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', f'commit {n}')
+    r.write('sig', b'first\n-- \nlast\n')
+    r.setup('config', 'format.signature', 'default')
+    r.setup('config', 'format.signatureFile', 'unused')
+    for flags in ((), ('--signature-file=sig',), ('--signature-file=sig', '--cover-letter'),
+                  ('--no-signature', '--signature-file=missing'), ('--signature=first\n-- \nlast',)):
+        yield step('format-patch', '--stdout', '--interdiff=HEAD~2', '--base=HEAD^', '-1', *flags)
+
+
 def selected_mail(r):
     r.write('a.rs', b'old\n')
     r.setup('add', '.')
@@ -1630,6 +1676,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-upkeep': am_upkeep,
          'patches.am-copy-rules': am_copy_rules,
          'patches.selected-mail': selected_mail,
+         'patches.reroll-mail': reroll_mail,
+         'patches.sender-mail': sender_mail,
+         'patches.signature-mail': signature_mail,
          'patches.patch-encoding': patch_encoding,
          'patches.am-no-utf8': am_no_utf8,
          'patches.mail-latin1': mail_latin1,

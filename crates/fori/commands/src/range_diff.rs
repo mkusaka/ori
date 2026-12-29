@@ -42,21 +42,21 @@ impl Patch {
 fn span(base: &[u8], tip: &[u8]) -> Vec<u8> {
     [base, b"..", tip].concat()
 }
-fn series(arg: &[u8]) -> Result<Vec<u8>> {
+fn series(arg: &[u8]) -> Option<Vec<u8>> {
     // A message-search expression may itself contain two dots.
     let revision = arg.windows(3).position(|w| w == b"^{/").and_then(|at| arg.get(..at)).unwrap_or(arg);
     if revision.windows(2).any(|w| w == b"..") || arg.ends_with(b"^!") {
-        return Ok(arg.to_vec());
+        return Some(arg.to_vec());
     }
     if let Some(at) = arg.windows(2).rposition(|w| w == b"^-") {
         let (tip, suffix) = arg.split_at(at);
         let n = suffix.strip_prefix(b"^-").unwrap_or_default();
         if !tip.is_empty() && n.iter().all(u8::is_ascii_digit) && n != b"0" {
             let parent = if n.is_empty() { b"1".as_slice() } else { n };
-            return Ok([tip, b"^", parent, b"..", tip].concat());
+            return Some([tip, b"^", parent, b"..", tip].concat());
         }
     }
-    Err(Error::invalid(format!("not a commit range: '{}'", String::from_utf8_lossy(arg))))
+    None
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Settings {
@@ -120,7 +120,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let (a, b) = match names.as_slice() {
         [base, first, second] => (span(base, first), span(base, second)),
-        [a, b] => (series(a)?, series(b)?),
+        [a, b] => {
+            let required = |arg: &[u8]| {
+                series(arg)
+                    .ok_or_else(|| Error::invalid(format!("not a commit range: '{}'", String::from_utf8_lossy(arg))))
+            };
+            (required(a)?, required(b)?)
+        }
         [both] if let Some(i) = both.windows(3).position(|s| s == b"...") => {
             let (a, b) = both.split_at(i);
             let b = b.strip_prefix(b"...").unwrap_or_default();
@@ -141,16 +147,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 pub(crate) fn commentary<H: HashKind>(
     ctx: &Context<'_>,
     prior: &[u8],
-    base: &[u8],
+    base: Option<fori_core::Id<H>>,
     tip: &[u8],
     notes: &crate::log::notes::Selection,
     factor: usize,
 ) -> Result<Vec<u8>> {
-    let (a, b) = if prior.windows(2).any(|w| w == b"..") {
-        (series(prior)?, span(base, tip))
+    let previous = series(prior);
+    let b = if let Some(base) = base {
+        span(base.hex().as_bytes(), tip)
+    } else if previous.is_some() {
+        return Err(Error::invalid("failed to infer range-diff origin of current series"));
     } else {
-        (span(tip, prior), span(prior, tip))
+        eprintln!("warning: using '{}' as range-diff origin of current series", String::from_utf8_lossy(prior));
+        span(prior, tip)
     };
+    let a = previous.unwrap_or_else(|| span(tip, prior));
     let settings = Settings {
         notes: crate::log::notes::Selection {
             enabled: notes.enabled,

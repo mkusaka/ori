@@ -121,7 +121,7 @@ impl Sender {
 }
 
 /// Do this after constructing the shortlog, which groups by original author.
-pub(super) fn sender(header: &mut Vec<u8>, body: &mut Vec<u8>, from: &[u8], cover: bool, force: bool) -> Result<()> {
+pub(super) fn sender(header: &mut Vec<u8>, from: &[u8]) -> Result<()> {
     let marker = b"\nFrom: ";
     let start = header
         .windows(marker.len())
@@ -132,11 +132,6 @@ pub(super) fn sender(header: &mut Vec<u8>, body: &mut Vec<u8>, from: &[u8], cove
         .get(start..)
         .and_then(|tail| tail.split(|&b| b == b'\n').next())
         .ok_or_else(|| Error::invalid("missing From identity"))?;
-    if !cover && (force || original != from) {
-        let line = [b"From: ".as_slice(), original, b"\n\n"].concat();
-        body.try_reserve(line.len()).map_err(|_| Error::invalid("patch allocation"))?;
-        body.splice(..0, line);
-    }
     let end = start + original.len();
     header.splice(start..end, from.iter().copied());
     Ok(())
