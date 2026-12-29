@@ -1,7 +1,9 @@
 //! Branch setup follows the submitted ref, not proc-receive's tracking destinations.
 use super::{Context, Decision, Error, HashKind, Options, Result, Row};
-use crate::config::{self, Matcher, Outcome, Request};
-use std::collections::HashSet;
+use crate::config::{
+    self,
+    LocalPair::{Append, Check, Single},
+};
 
 pub(super) fn rebase(config: &fori_repo::Config) -> Result<bool> {
     // An explicit push destination counts as a remote, even when it is a local path.
@@ -43,63 +45,47 @@ pub(super) fn install(
     remote: &[u8],
     branches: &[(&[u8], &[u8])],
     rebase: bool,
-    out: &mut Vec<u8>,
+    receipts: &mut super::Receipts,
 ) -> Result<()> {
     if branches.is_empty() {
         return Ok(());
     }
-    let mut existing = HashSet::new();
-    if !opts.dry && !opts.multiple {
-        for (source, key, _) in ctx.repo.config.entries() {
-            if source.scope == fori_repo::Scope::Local
-                && let Some(key) = key.strip_prefix(b"branch.")
-                && let Some(at) = key.iter().rposition(|&b| b == b'.')
-            {
-                existing.insert(&key[..at]);
+    if !opts.dry {
+        // Validate the entire accepted set before publishing any branch for this destination.
+        let keys: Vec<_> = branches
+            .iter()
+            .map(|&(branch, target)| {
+                let key = |suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
+                (key(b".remote"), key(b".merge"), key(b".rebase"), [b"refs/heads/".as_slice(), target].concat())
+            })
+            .collect();
+        let mut changes = vec![Check(b"branch.autosetuprebase")];
+        if !opts.set_upstream {
+            changes.push(Check(b"push.autosetupremote"));
+        }
+        for (origin, merge, mode, target) in &keys {
+            // Git branch.c still appends after an unset warns about multiple values.
+            changes.extend([Single(origin, Some(remote)), Single(merge, None), Append(merge, target)]);
+            if rebase {
+                changes.push(Single(mode, Some(b"true")));
             }
+        }
+        if opts.multiple {
+            receipts.upstream.publish(ctx, &changes)?;
+        } else {
+            config::set_local_checked(ctx, &changes)?;
         }
     }
+    if opts.quiet {
+        return Ok(());
+    }
+    let out = &mut receipts.output;
     for &(branch, target) in branches {
         if opts.dry {
-            if !opts.quiet {
-                out.extend_from_slice(
-                    &[b"Would set upstream of '".as_slice(), branch, b"' to '", target, b"' of '", remote, b"'\n"]
-                        .concat(),
-                );
-            }
-            continue;
-        }
-        let section = [b"branch.".as_slice(), branch].concat();
-        let merge = [b"refs/heads/".as_slice(), target].concat();
-        // The first setup is one locked edit. A hook or competing writer may
-        // have created the section since discovery. Never replace it on conflict.
-        if !opts.multiple && existing.insert(branch) {
-            let fields: &[(&[u8], &[Vec<u8>])] =
-                &[(b"remote", &[remote.to_vec()]), (b"merge", &[merge]), (b"rebase", &[b"true".to_vec()])];
-            let fields = if rebase { fields } else { &fields[..2] };
-            config::edit_local(ctx, Request::AddSection { name: &section, fields })?;
+            out.extend_from_slice(
+                &[b"Would set upstream of '".as_slice(), branch, b"' to '", target, b"' of '", remote, b"'\n"].concat(),
+            );
         } else {
-            // Multiple destinations can already have written this branch in this process.
-            let key = |suffix: &[u8]| [section.as_slice(), suffix].concat();
-            let set = |key: &[u8], value: &[u8], merge: bool| -> Result<()> {
-                let pair =
-                    |append| Request::Pair { key, value: Some(value), matcher: Matcher::Any, all: false, append };
-                if config::edit_local(ctx, pair(false))? == Outcome::Multiple {
-                    eprintln!("warning: {} has multiple values", String::from_utf8_lossy(key));
-                    // Git branch.c appends the new merge even if the old list could not be unset.
-                    if merge {
-                        config::edit_local(ctx, pair(true))?;
-                    }
-                }
-                Ok(())
-            };
-            set(&key(b".remote"), remote, false)?;
-            set(&key(b".merge"), &merge, true)?;
-            if rebase {
-                set(&key(b".rebase"), b"true", false)?;
-            }
-        }
-        if !opts.quiet {
             let end = if rebase { b"' by rebasing.\n".as_slice() } else { b"'.\n" };
             out.extend_from_slice(
                 &[b"branch '".as_slice(), branch, b"' set up to track '", remote, b"/", target, end].concat(),

@@ -260,8 +260,14 @@ impl<'a, H: HashKind> Plan<'a, H> {
         if !preview {
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
         }
-        if super::push::<H>(&child, opts, self.name, self.specs.clone(), &mut Vec::new(), &task.required)?
-            != ExitStatus::Success
+        if super::push::<H>(
+            &child,
+            opts,
+            self.name,
+            self.specs.clone(),
+            &mut super::Receipts::default(),
+            &task.required,
+        )? != ExitStatus::Success
         {
             return Err(Error::invalid(format!("failed to push submodule '{}'", String::from_utf8_lossy(&task.path))));
         }

@@ -35,17 +35,42 @@ impl Transition<'_> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum LocalPair<'a> {
+    Check(&'a [u8]),
     ReplaceAll(&'a [u8], Option<&'a [u8]>),
     Single(&'a [u8], Option<&'a [u8]>),
     Append(&'a [u8], &'a [u8]),
 }
 
+/// Direct local values installed by earlier transactions in this command.
+#[derive(Default)]
+pub(crate) struct LocalWrites(pub(super) std::collections::HashMap<Vec<u8>, Vec<Option<Vec<u8>>>>);
+
 pub(crate) enum Request<'a> {
-    Batch { path: &'a Path, expected: &'a Config, pairs: &'a [LocalPair<'a>] },
-    Pair { key: &'a [u8], value: Option<&'a [u8]>, matcher: Matcher<'a>, all: bool, append: bool },
-    Section { old: &'a [u8], new: Option<&'a [u8]> },
-    Copy { old: &'a [u8], new: &'a [u8] },
-    AddSection { name: &'a [u8], fields: &'a [(&'a [u8], &'a [Vec<u8>])] },
+    Batch {
+        path: &'a Path,
+        expected: &'a Config,
+        pairs: &'a [LocalPair<'a>],
+        series: Option<(&'a LocalWrites, &'a mut LocalWrites)>,
+    },
+    Pair {
+        key: &'a [u8],
+        value: Option<&'a [u8]>,
+        matcher: Matcher<'a>,
+        all: bool,
+        append: bool,
+    },
+    Section {
+        old: &'a [u8],
+        new: Option<&'a [u8]>,
+    },
+    Copy {
+        old: &'a [u8],
+        new: &'a [u8],
+    },
+    AddSection {
+        name: &'a [u8],
+        fields: &'a [(&'a [u8], &'a [Vec<u8>])],
+    },
 }
 
 #[derive(PartialEq, Debug)]
@@ -207,7 +232,7 @@ pub(crate) fn rewrite_annotated(
     comment: Option<&[u8]>,
 ) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
-        Request::Batch { path, expected, pairs } => return batch(bytes, path, expected, pairs, out),
+        Request::Batch { path, expected, pairs, series } => return batch(bytes, path, expected, pairs, series, out),
         Request::AddSection { name, fields } => {
             fori_repo::parse(bytes, |key, _| {
                 if key.rsplitn(2, |&b| b == b'.').nth(1) == Some(name) {
@@ -287,17 +312,41 @@ pub(crate) fn rewrite_annotated(
 }
 
 // Compare every key against the same locked image, even for unset followed by set.
-fn batch(bytes: &[u8], path: &Path, expected: &Config, pairs: &[LocalPair<'_>], out: &mut Vec<u8>) -> Result<Outcome> {
+fn batch(
+    bytes: &[u8],
+    path: &Path,
+    expected: &Config,
+    pairs: &[LocalPair<'_>],
+    mut series: Option<(&LocalWrites, &mut LocalWrites)>,
+    out: &mut Vec<u8>,
+) -> Result<Outcome> {
     let mut current = Config::default();
     current.parse(Source { scope: Scope::Local, file: None }, bytes)?;
-    use LocalPair::{Append, ReplaceAll, Single};
-    for &(ReplaceAll(key, _) | Single(key, _) | Append(key, _)) in pairs {
-        let key = canonical(key)?;
-        let before = expected.entries().filter_map(|(src, k, v)| {
-            (src.scope == Scope::Local && src.file.as_deref() == Some(path) && k == key).then_some(v)
-        });
-        let now = current.entries().filter_map(|(_, k, v)| (k == key).then_some(v));
-        if !before.eq(now) {
+    use LocalPair::{Append, Check, ReplaceAll, Single};
+    // A push can update many branches. Project both images once, not once per pair.
+    let mut touched = std::collections::BTreeMap::new();
+    for &(Check(key) | ReplaceAll(key, _) | Single(key, _) | Append(key, _)) in pairs {
+        touched.insert(canonical(key)?, (Vec::new(), Vec::new()));
+    }
+    for (src, key, value) in expected.entries() {
+        if src.scope == Scope::Local
+            && src.file.as_deref() == Some(path)
+            && let Some((before, _)) = touched.get_mut(key)
+        {
+            before.push(value);
+        }
+    }
+    for (_, key, value) in current.entries() {
+        if let Some((_, now)) = touched.get_mut(key) {
+            now.push(value);
+        }
+    }
+    for (key, (before, now)) in touched {
+        let unchanged = match series.as_ref().and_then(|(prior, _)| prior.0.get(&key)) {
+            Some(values) => values.iter().map(Option::as_deref).eq(now),
+            None => before == now,
+        };
+        if !unchanged {
             return Err(Error::invalid(format!("config changed before updating '{}'", String::from_utf8_lossy(&key))));
         }
     }
@@ -305,6 +354,7 @@ fn batch(bytes: &[u8], path: &Path, expected: &Config, pairs: &[LocalPair<'_>], 
     let mut result = Outcome::Missing;
     for &pair in pairs {
         let (key, value, all, append) = match pair {
+            Check(_) => continue,
             ReplaceAll(k, v) => (k, v, true, false),
             Single(k, v) => (k, v, false, false),
             Append(k, v) => (k, Some(v), false, true),
@@ -314,6 +364,9 @@ fn batch(bytes: &[u8], path: &Path, expected: &Config, pairs: &[LocalPair<'_>], 
         scratch.clear();
         match rewrite(input, request, &mut scratch)? {
             Outcome::Changed => {
+                if let Some((_, next)) = series.as_mut() {
+                    next.0.entry(canonical(key)?).or_default();
+                }
                 std::mem::swap(out, &mut scratch);
                 result = Outcome::Changed;
             }
@@ -321,7 +374,79 @@ fn batch(bytes: &[u8], path: &Path, expected: &Config, pairs: &[LocalPair<'_>], 
             Outcome::Missing => (),
         }
     }
+    // Only the rendered values are authoritative: Single may warn without
+    // replacing duplicates, and an append may follow a rejected unset.
+    if let Some((_, next)) = series
+        && result == Outcome::Changed
+    {
+        fori_repo::parse(out, |key, value| {
+            if let Some(values) = next.0.get_mut(key) {
+                values.push(value.map(<[u8]>::to_vec));
+            }
+            Ok(())
+        })?;
+    }
     Ok(result)
+}
+
+#[test]
+fn checked_batch_guards_dependencies_without_writing_them() -> Result<()> {
+    use LocalPair::{Check, ReplaceAll};
+    let path = Path::new("config");
+    let pairs = [Check(b"fetch.bundleURI"), ReplaceAll(b"fetch.bundleCreationToken", Some(b"2"))];
+    for uri in [b"".as_slice(), b"\tbundleURI = original # keep\n"] {
+        let base = [b"[fetch]\n".as_slice(), uri, b"\tbundleCreationToken = 1\n"].concat();
+        let mut expected = Config::default();
+        expected.parse(Source { scope: Scope::Local, file: Some(path.into()) }, &base)?;
+        expected.parse(
+            Source { scope: Scope::Local, file: Some("included".into()) },
+            b"[fetch]\nbundleURI = inherited\n",
+        )?;
+        let mut out = Vec::new();
+        let peer = [base.as_slice(), b"\tbundleURI = peer\n"].concat();
+        assert!(batch(&peer, path, &expected, &pairs, None, &mut out).is_err());
+        assert!(out.is_empty());
+        assert_eq!(batch(&base, path, &expected, &pairs, None, &mut out)?, Outcome::Changed);
+        assert_eq!(out, [b"[fetch]\n".as_slice(), uri, b"\tbundleCreationToken = 2\n"].concat());
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_batch_series_trusts_only_its_own_keys() -> Result<()> {
+    use LocalPair::{Append, Check, Single};
+    let path = Path::new("config");
+    let base = b"[branch \"Topic\"]\nremote = old\nmerge\nmerge =\nmerge = tip\n";
+    let mut expected = Config::default();
+    expected.parse(Source { scope: Scope::Local, file: Some(path.into()) }, base)?;
+    let pairs = [
+        Check(b"branch.Topic.policy"),
+        Single(b"branch.Topic.remote", Some(b"first")),
+        Single(b"branch.Topic.merge", None),
+        Append(b"branch.Topic.merge", b"new"),
+    ];
+    let mut first = LocalWrites::default();
+    let mut written = Vec::new();
+    let bytes = [base.as_slice(), b"other = peer\n"].concat();
+    let prior = LocalWrites::default();
+    let series = Some((&prior, &mut first));
+    assert_eq!(batch(&bytes, path, &expected, &pairs, series, &mut written)?, Outcome::Changed);
+    assert_eq!(first.0.len(), 2);
+    let retry = |input: &[u8], changes: &[LocalPair<'_>]| {
+        let mut out = Vec::new();
+        let mut next = LocalWrites::default();
+        batch(input, path, &expected, changes, Some((&first, &mut next)), &mut out)?;
+        Ok::<_, Error>(out)
+    };
+    let next = retry(&written, &pairs)?;
+    assert!(next.windows(12).any(|s| s == b"other = peer"));
+    assert!(retry(&written, &[Single(b"branch.Topic.other", Some(b"late"))]).is_err());
+    for tail in [b"remote = peer\n".as_slice(), b"merge = peer\n", b"policy\n"] {
+        assert!(retry(&[written.as_slice(), tail].concat(), &pairs).is_err());
+    }
+    let swapped = String::from_utf8_lossy(&written).replace("merge\nmerge =\n", "merge =\nmerge\n");
+    assert!(retry(swapped.as_bytes(), &pairs).is_err());
+    Ok(())
 }
 
 #[test]
@@ -345,7 +470,8 @@ fn checked_batch_preserves_concurrent_settings() -> std::result::Result<(), Box<
         Append(b"branch.Topic.merge", b"refs/heads/main"),
         ReplaceAll(b"branch.Topic.missing", None),
     ];
-    let update = |pairs| apply_with(&path, Request::Batch { path: &path, expected: &expected, pairs }, 0, &path);
+    let update =
+        |pairs| apply_with(&path, Request::Batch { path: &path, expected: &expected, pairs, series: None }, 0, &path);
     for tail in ["merge = peer\n", "missing\n", "remote = old\n"] {
         let peer = [base.as_slice(), tail.as_bytes()].concat();
         fs::write(&target, &peer)?;

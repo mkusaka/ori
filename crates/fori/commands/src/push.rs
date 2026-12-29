@@ -29,6 +29,13 @@ mod upstream;
 use certificate::Signing;
 use children::{Recursion, parse as push_recursion};
 
+/// One command can publish to several URLs, including nested remote groups.
+#[derive(Default)]
+struct Receipts {
+    output: Vec<u8>,
+    upstream: crate::config::LocalWrites,
+}
+
 #[derive(Clone, Default)]
 struct Options<'a> {
     signed: Signing,
@@ -208,13 +215,13 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     if plumbing && (opts.delete && (opts.tags || specs.is_empty()) || opts.all && opts.tags) {
         return crate::help::usage_error(b"send-pack");
     }
-    let mut output = Vec::new();
+    let mut receipts = Receipts::default();
     let status = match ctx.repo.layout.format {
-        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
-        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
+        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new()),
+        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new()),
     };
     // A later local error must not discard the receiver's porcelain rows.
-    ctx.out.write_all(&output).map_err(crate::output_error)?;
+    ctx.out.write_all(&receipts.output).map_err(crate::output_error)?;
     status
 }
 
@@ -246,7 +253,7 @@ fn push_targets<'a, H: HashKind>(
     opts: Options<'_>,
     requested: Option<&'a [u8]>,
     specs: Vec<&[u8]>,
-    out: &mut Vec<u8>,
+    out: &mut Receipts,
     groups: &mut Vec<&'a [u8]>,
 ) -> Result<ExitStatus> {
     let mut targets = Vec::new();
@@ -316,9 +323,9 @@ fn push_targets<'a, H: HashKind>(
 fn push_many<'a, 'b>(
     opts: Options<'a>,
     targets: impl IntoIterator<Item = &'b [u8]>,
-    out: &mut Vec<u8>,
+    out: &mut Receipts,
     group: bool,
-    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Vec<u8>) -> Result<ExitStatus>,
+    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Receipts) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     let mut ready = Vec::new();
     for name in targets {
@@ -336,9 +343,9 @@ fn push_many<'a, 'b>(
     let mut result = ExitStatus::Success;
     for (name, check) in ready {
         if group && !opts.quiet {
-            out.extend_from_slice(b"Pushing to ");
-            out.extend_from_slice(&transfer::anonymize(name));
-            out.push(b'\n');
+            out.output.extend_from_slice(b"Pushing to ");
+            out.output.extend_from_slice(&transfer::anonymize(name));
+            out.output.push(b'\n');
         }
         let status = match check {
             Ok(ExitStatus::Success) => send(name, Options { multiple: true, ..opts.clone() }, out),
@@ -432,13 +439,25 @@ fn push<'a, H: HashKind>(
     opts: Options<'_>,
     requested: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
-    out: &mut Vec<u8>,
+    out: &mut Receipts,
     required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
-    if let Some((_, key, _)) = config.entries().find(|(_, key, _)| key.starts_with(b"branch..")) {
-        return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
+    // Git reads every branch's remote settings, not just the selected source.
+    for (_, key, value) in config.entries() {
+        if key.starts_with(b"branch..") {
+            return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
+        }
+        if !opts.plumbing
+            && value.is_none()
+            && (key == b"remote.pushdefault"
+                || key.strip_prefix(b"branch.").is_some_and(|field| {
+                    field.ends_with(b".remote") || field.ends_with(b".pushremote") || field.ends_with(b".merge")
+                }))
+        {
+            return Err(Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(key))));
+        }
     }
     let head = revision::head::<H>(layout)?;
     let branch = head.name.strip_prefix(b"refs/heads/");
@@ -470,7 +489,7 @@ fn push_url<H: HashKind>(
     (remote, url): (&config::Remote<'_>, &[u8]),
     selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
-    out: &mut Vec<u8>,
+    receipts: &mut Receipts,
     required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
@@ -1111,6 +1130,7 @@ fn push_url<H: HashKind>(
     if let Some(rewrites) = rewrites {
         rows = rewritten(rows, rewrites)?;
     }
+    let out = &mut receipts.output;
     if opts.helper_status {
         let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
         return Ok(if exit_failed { ExitStatus::Failure } else { status });
@@ -1119,7 +1139,7 @@ fn push_url<H: HashKind>(
     // rows, but withhold Done until local bookkeeping succeeds.
     let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed);
     if let Some(branches) = branches {
-        upstream::install(ctx, &opts, remote.name, &branches, rebase, out)?;
+        upstream::install(ctx, &opts, remote.name, &branches, rebase, receipts)?;
     }
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
@@ -1148,7 +1168,7 @@ fn push_url<H: HashKind>(
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
     if opts.porcelain && !exit_failed {
-        out.extend_from_slice(b"Done\n");
+        receipts.output.extend_from_slice(b"Done\n");
     }
     if opts.plumbing {
         return Ok(result);

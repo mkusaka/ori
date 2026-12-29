@@ -7,7 +7,7 @@ mod query;
 
 use crate::{Context, ExitStatus};
 use args::{Action, Args, Location};
-pub(crate) use edit::{LocalPair, Outcome, Request};
+pub(crate) use edit::{LocalPair, LocalWrites, Outcome, Request};
 use fori_core::{Error, Result};
 use fori_repo::Scope;
 use std::{
@@ -260,8 +260,22 @@ pub(crate) fn set_local(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>) -> 
 /// Publish related edits together, provided their direct local values still match discovery.
 pub(crate) fn set_local_checked(ctx: &Context<'_>, pairs: &[LocalPair<'_>]) -> Result<()> {
     let path = ctx.repo.layout.common_dir.join("config");
-    edit_local(ctx, Request::Batch { path: &path, expected: &ctx.repo.config, pairs })?;
+    edit_local(ctx, Request::Batch { path: &path, expected: &ctx.repo.config, pairs, series: None })?;
     Ok(())
+}
+
+impl LocalWrites {
+    pub(crate) fn publish(&mut self, ctx: &Context<'_>, pairs: &[LocalPair<'_>]) -> Result<()> {
+        let path = ctx.repo.layout.common_dir.join("config");
+        let mut next = Self::default();
+        let request =
+            Request::Batch { path: &path, expected: &ctx.repo.config, pairs, series: Some((self, &mut next)) };
+        // Never adopt an unlocked reread or a failed publication as our own.
+        if edit_local(ctx, request)? == Outcome::Changed {
+            self.0.extend(next.0);
+        }
+        Ok(())
+    }
 }
 
 /// Recheck direct local entries under config.lock when installing a default.
