@@ -51,6 +51,53 @@ def selectors(r):
     yield step('rev-parse', 'topic@{0}')
 
 
+def split_failure(r):
+    seed(r)
+    r.setup('tag', 'parent')
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    objects = r.root / '.git/objects'
+    parent = objects / oid[:2] / oid[2:]
+    saved = parent.read_bytes()
+    parent.unlink()
+    yield step('commit-graph', 'write', '--reachable', '--split')
+    assert list((objects / 'info/commit-graphs').iterdir()) == []
+    parent.write_bytes(saved)
+    parent.chmod(0o444)
+
+
+def short_reverse(r):
+    seed(r)
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    r.setup('repack', '-ad', '--no-write-bitmap-index')
+    r.setup('multi-pack-index', 'write', '--bitmap')
+    path = r.root / '.git/objects/pack/multi-pack-index'
+    original = path.read_bytes()
+    data = bytearray(original)
+    table = range(12, 12 + 12 * data[6], 12)
+    row = next(i for i in table if data[i:i+4] == b'RIDX')
+    def offset(i):
+        return int.from_bytes(data[i+4:i+12], 'big')
+    start, end = offset(row), offset(row + 12)
+    for i in range(row + 12, table.stop + 1, 12):
+        data[i+4:i+12] = (offset(i) - (end - start) + 4).to_bytes(8, 'big')
+    data[start:end] = bytes(4)
+    path.chmod(0o600)
+    path.write_bytes(data)
+    yield step('rev-list', '--all', '--use-bitmap-index')
+    path.write_bytes(original)
+
+
+def approx_dates(r):
+    r.env['GIT_TEST_DATE_NOW'] = '1251660000'
+    seed(r)
+    for date in ('noon yesterday', 'last friday', '2009-08-28 12:34:56 PST', '@1251500000 +0530'):
+        yield step('rev-parse', '--since=' + date)
+        yield step('commit', '--allow-empty', '-qm', 'dated', '--date=' + date)
+    yield step('log', '--since=Friday', '--until=last Sunday', '--format=%at')
+    yield step('commit', '--allow-empty', '-qm', 'invalid', '--date=Friday')
+
+
 def graph_tracking(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -246,6 +293,20 @@ def cherry(r):
     yield step('log', '--format=%P %s', '--parents', '--ancestry-path', 'main^..main', '--', 'a')
 
 
+def missing_fields(r):
+    seed(r)
+    r.write('foo bar', b'missing\n')
+    r.setup('add', 'foo bar')
+    r.setup('commit', '-qm', 'second')
+    oid = r.setup('rev-parse', 'HEAD:foo bar').strip().decode()
+    path = r.root / '.git/objects' / oid[:2] / oid[2:]
+    hidden = path.with_suffix('.hidden')
+    path.rename(hidden)
+    yield step('rev-list', '-z', '--objects', '--no-object-names', '--missing=print-info', 'HEAD')
+    yield step('rev-list', '-z', '--objects', '--missing-only', '--missing=print', 'HEAD')
+    hidden.rename(path)
+
+
 def object_modes(r):
     seed(r)
     r.setup('repack', '-ad')
@@ -254,6 +315,8 @@ def object_modes(r):
     r.setup('commit', '-qm', 'new')
     for arg in ('--unpacked', '--in-commit-order', '-z', '--verify-objects'):
         yield step('rev-list', '--objects', arg, 'HEAD')
+    yield step('rev-list', '--objects', 'HEAD', '--disk-usage=human')
+    yield step('rev-list', '--objects', 'HEAD', '--disk-usage=typo')
     yield step('rev-list', '--objects', '--indexed-objects')
     yield step('rev-list', '--objects', 'HEAD', '--not', '--indexed-objects')
 
@@ -365,6 +428,9 @@ cases = {
     'revision.reflog-patches': reflog_patches,
     'revision.pretty-headers': pretty_headers,
     'revision.graph-tracking': graph_tracking,
+    'revision.split-failure': split_failure,
+    'revision.short-reverse': short_reverse,
+    'revision.approx-dates': approx_dates,
     'revision.display-modes': display_modes,
     'revision.bitmap-damage': bitmap_damage,
     'revision.pseudo-count': pseudo_count,
@@ -377,6 +443,7 @@ cases = {
     'revision.lines': lines,
     'revision.cherry': cherry,
     'revision.object-modes': object_modes,
+    'revision.missing-fields': missing_fields,
     'revision.alternate': alternate,
     'revision.broken-quote': broken_quote,
     'revision.promised': promised,

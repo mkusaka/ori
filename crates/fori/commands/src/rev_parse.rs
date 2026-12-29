@@ -396,13 +396,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .or_else(|| value.strip_prefix(b"--until="))
                     .or_else(|| value.strip_prefix(b"--before=")) =>
             {
-                let seconds = if raw.ends_with(b".ago") || raw.ends_with(b" ago") {
-                    crate::rev_list::time(raw)?
-                } else {
-                    let stamp = fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| Error::invalid("date"))?)
-                        .map_err(|_| Error::unsupported("revision date"))?;
-                    stamp.split_once(' ').and_then(|(s, _)| s.parse().ok()).ok_or_else(|| Error::invalid("date"))?
-                };
+                let seconds = crate::rev_list::time(raw)?;
                 let key = if value.starts_with(b"--since=") || value.starts_with(b"--after=") {
                     "max-age"
                 } else {

@@ -47,6 +47,7 @@ pub(crate) struct Listing<'a> {
     bitmap: bool,
     test_bitmap: bool,
     disk_usage: bool,
+    human: bool,
     quiet: bool,
     header: Option<crate::log::Encoding>,
     search: Option<crate::log::MessageFilter>,
@@ -57,6 +58,23 @@ pub(crate) struct Listing<'a> {
     abbrev: Option<usize>,
     children: bool,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
+}
+
+fn human_size(bytes: u64) -> String {
+    // Git uses strict unit thresholds and truncates rather than rounds GiB.
+    if bytes > 1 << 30 {
+        return format!("{}.{:02} GiB", bytes >> 30, (bytes % (1 << 30)) / 10_737_419);
+    }
+    let (n, shift, unit) = if bytes > 1 << 20 {
+        (bytes + 5243, 20, "MiB")
+    } else if bytes > 1024 {
+        (bytes + 5, 10, "KiB")
+    } else if bytes == 1 {
+        return "1 byte".into();
+    } else {
+        return format!("{bytes} bytes");
+    };
+    format!("{}.{:02} {unit}", n >> shift, ((n % (1 << shift)) * 100) >> shift)
 }
 
 // Revision limits are signed int options. Any negative ceiling is
@@ -72,10 +90,25 @@ fn limit(value: &[u8]) -> Result<Option<usize>> {
 pub(crate) fn time(value: &[u8]) -> Result<u64> {
     let invalid = || Error::unsupported("revision date format");
     let text = std::str::from_utf8(value).map_err(|_| invalid())?;
+    if !text.is_empty()
+        && let Ok(date) = fori_repo::parse_date(text)
+    {
+        return date.split_once(' ').and_then(|(n, _)| n.parse().ok()).ok_or_else(invalid);
+    }
+    approximate(text, false)
+}
+
+// Like date.c:approxidate_careful, use the local clock only after strict parsing failed.
+pub(crate) fn approximate(text: &str, author: bool) -> Result<u64> {
+    let invalid = || Error::unsupported("revision date format");
+    let lower = text.trim().to_ascii_lowercase();
+    let text = lower.as_str();
     if let Some(seconds) = text.strip_prefix('@') {
         return seconds.parse().map_err(|_| invalid());
     }
-    if let Ok(seconds) = text.parse::<u64>() {
+    if !text.starts_with('+')
+        && let Ok(seconds) = text.parse::<u64>()
+    {
         return (seconds >= 100_000_000).then_some(seconds).ok_or_else(invalid);
     }
     if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
@@ -86,14 +119,17 @@ pub(crate) fn time(value: &[u8]) -> Result<u64> {
         return now.as_second().try_into().map_err(|_| invalid());
     }
     let mut words = text.split(['.', ' ']);
-    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
-        let unit = unit.trim_end_matches('s');
+    if let (Some(amount), Some(unit), Some("ago") | None, None) =
+        (words.next(), words.next(), words.next(), words.next())
+        && let Some(amount) = if amount == "last" { Some(1) } else { amount.parse::<u32>().ok() }
+        && let unit = unit.trim_end_matches('s')
+        && (matches!(unit, "month" | "year") || fori_repo::unit_seconds(unit.as_bytes()).is_some())
+    {
         if matches!(unit, "month" | "year") {
-            let n = amount.parse::<u32>().map_err(|_| invalid())?;
             let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
             let local = now.to_zoned_datetime(zone.clone()).datetime();
             // Normalize overflow like mktime (March 31 minus a month can land in March).
-            let months = i64::from(n) * if unit == "year" { 12 } else { 1 };
+            let months = i64::from(amount) * if unit == "year" { 12 } else { 1 };
             let span = jiff::Span::new().try_months(months).map_err(|_| invalid())?;
             let first = local.with().day(1).build().map_err(|_| invalid())?;
             let then = first
@@ -104,16 +140,56 @@ pub(crate) fn time(value: &[u8]) -> Result<u64> {
             return then.timestamp().as_second().try_into().map_err(|_| invalid());
         }
         let seconds = fori_repo::unit_seconds(unit.as_bytes()).ok_or_else(invalid)?;
-        let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
+        let age = u64::from(amount).checked_mul(seconds).ok_or_else(invalid)?;
         return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
     }
     let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let current = now.to_zoned_datetime(zone.clone()).datetime();
+    let weekday = |name: &str| {
+        ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+            .iter()
+            .position(|day| name.len() >= 3 && day.starts_with(name))
+    };
+    if weekday(text).is_some() && author {
+        return Err(Error::invalid("invalid date format"));
+    }
+    let offset = |s: &str| matches!(s.as_bytes(), [b'+' | b'-', digits @ ..] if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit));
     let local = if let Ok(day) = text.parse::<jiff::civil::Date>()
         && text.len() == 10
     {
-        day.to_datetime(now.to_zoned_datetime(zone.clone()).time())
+        day.to_datetime(current.time())
+    } else if let Ok(date) = text.parse::<jiff::civil::DateTime>() {
+        date
+    } else if weekday(text).is_some() || offset(text) {
+        current
     } else {
-        text.parse::<jiff::civil::DateTime>().map_err(|_| invalid())?
+        let mut day = None;
+        let mut clock = None;
+        let mut words = text.split_ascii_whitespace();
+        while let Some(word) = words.next() {
+            match word {
+                "at" => continue,
+                "today" => day = Some(0),
+                "yesterday" => day = Some(1),
+                "last" => {
+                    let target = weekday(words.next().ok_or_else(invalid)?).ok_or_else(invalid)? as i64;
+                    let today = i64::from(current.weekday().to_sunday_zero_offset());
+                    day = Some((today - target - 1).rem_euclid(7) + 1);
+                }
+                "midnight" => clock = Some(jiff::civil::time(0, 0, 0, 0)),
+                "noon" => clock = Some(jiff::civil::time(12, 0, 0, 0)),
+                "tea" => clock = Some(jiff::civil::time(17, 0, 0, 0)),
+                s if s.contains(':') => clock = Some(s.parse::<jiff::civil::Time>().map_err(|_| invalid())?),
+                s if clock.is_some() && offset(s) => (),
+                _ => return Err(invalid()),
+            }
+        }
+        if day.is_none() && clock.is_none() {
+            return Err(invalid());
+        }
+        let clock = clock.unwrap_or_else(|| if text == "today" { jiff::civil::Time::MIN } else { current.time() });
+        let days = day.unwrap_or_else(|| i64::from(clock.hour() > current.hour() && !text.contains(':')));
+        current.date().to_datetime(clock).checked_sub(jiff::Span::new().days(days)).map_err(|_| invalid())?
     };
     let stamp = local.to_zoned_datetime(zone).map_err(|_| invalid())?.timestamp();
     stamp.as_second().try_into().map_err(|_| invalid())
@@ -420,7 +496,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let bitmap = flags.clone().any(|a| a == "--use-bitmap-index");
     let test_bitmap = flags.clone().any(|a| a == "--test-bitmap");
-    let disk_usage = flags.clone().any(|a| a == "--disk-usage");
+    let mut human = false;
+    for format in flags.clone().filter_map(|a| a.as_bytes().strip_prefix(b"--disk-usage=")) {
+        if format != b"human" {
+            return Err(Error::invalid(format!(
+                "invalid value for '--disk-usage=<format>': '{}', the only allowed format is 'human'",
+                String::from_utf8_lossy(format)
+            )));
+        }
+        human = true;
+    }
+    let disk_usage = human || flags.clone().any(|a| a == "--disk-usage");
     let mut fallback = None;
     let mut modes = Listing::default();
     if flags.clone().any(|a| a == "--boundary") && flags.clone().any(|a| a == "--maximal-only") {
@@ -453,7 +539,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut missing = objects::Missing::Error;
     let fetch_missing = flags.clone().any(|a| a == "--missing=error");
     let missing_only = flags.clone().any(|s| s == "--missing-only");
-    if missing_only && flags.clone().any(|s| matches!(s.as_bytes(), b"--count" | b"--disk-usage")) {
+    if missing_only && (disk_usage || flags.clone().any(|s| s == "--count")) {
         return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
     }
     if filtered && !flags.clone().any(|a| a == "--objects") {
@@ -557,7 +643,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     input_paths = input::read(ctx, &mut expanded)?;
                 }
                 b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
-                b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" => (),
+                b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
                 b"--no-commit-header" => modes.no_commit_header = true,
                 b"--commit-header" => modes.no_commit_header = false,
                 b"--color" | b"--color=always" => colour = Some(true),
@@ -676,6 +762,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.test_bitmap = test_bitmap;
     list.objects |= test_bitmap;
     list.disk_usage = disk_usage;
+    list.human = human;
     list.bitmap = bitmap
         && list.search.is_none()
         && !print_omitted
@@ -1193,7 +1280,8 @@ fn show<H: HashKind>(
         for id in ids {
             size = size.checked_add(store.storage(&id)?.0).ok_or_else(|| Error::corrupt("disk usage overflow"))?;
         }
-        writeln!(ctx.out, "{size}").map_err(output_error)?;
+        let text = if list.human { human_size(size) } else { size.to_string() };
+        ctx.line(text.as_bytes())?;
     } else if list.count {
         if list.sides {
             write!(ctx.out, "{left_count}\t").map_err(output_error)?;

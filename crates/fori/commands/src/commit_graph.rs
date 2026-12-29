@@ -344,6 +344,7 @@ fn generate<H: HashKind>(
     let mut tips = Vec::new();
     let mut scratch = Vec::new();
     let packs = dir.join("pack");
+    let mut missing_tip = None;
     if let Some(updated) = updated {
         for &id in updated {
             let (commit, kind) = peel(&store, id, Peel::Tags, &mut scratch)?;
@@ -352,7 +353,14 @@ fn generate<H: HashKind>(
             }
         }
     } else if opts.reachable {
-        referenced(&store, refs.as_ref(), &mut tips)?;
+        // A missing parent can also be named by a tag. Defer that failure
+        // until the split layout and configuration have been validated.
+        if let Err(err) = referenced(&store, refs.as_ref(), &mut tips) {
+            if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
+                return Err(err);
+            }
+            missing_tip = Some(err);
+        }
     } else if opts.stdin_commits || opts.stdin_packs {
         let mut input = io::stdin().lock();
         let mut line = Vec::new();
@@ -520,7 +528,15 @@ fn generate<H: HashKind>(
     // as a source of filter bits indexed by the same immutable commit ID.
     let prior = if matches!(opts.shape, Shape::Replace | Shape::Whole) { base.take() } else { None };
     if let Some(settings) = &mut filters {
+        settings.validate()?;
         settings.prior = prior.as_ref();
+    }
+    // A failed explicit split write leaves the directory, never a lock or layer.
+    if split && opts.maintenance.is_none() && updated.is_none() && (!tips.is_empty() || missing_tip.is_some()) {
+        crate::effects::commit_graph::ensure_directory(&split_dir)?;
+    }
+    if let Some(err) = missing_tip {
+        return Err(err);
     }
     let Some(mut layer) = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)? else {
         return Ok(ExitStatus::Success);

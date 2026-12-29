@@ -67,44 +67,68 @@ fn xor(mut data: &[u8], mut dest: &mut [u64]) -> Result<()> {
     Ok(())
 }
 
+type MidxOrder<H> = (Vec<Id<H>>, Vec<usize>);
+
 fn midx<H: HashKind>(
     store: &ObjectStore<H>,
     dir: &Path,
     checksum: Id<H>,
     read_ridx: bool,
-) -> Result<(Vec<Id<H>>, Vec<usize>)> {
+    data: &[u8],
+) -> Result<Option<MidxOrder<H>>> {
     let pack = dir.join("pack");
-    let data = checked::<H>(&pack.join("multi-pack-index"))?;
-    let names = store.bitmap_names(dir, checksum)?;
+    let mut count = None;
     let chunks = usize::from(*data.get(6).ok_or_else(invalid)?);
     let mut table = data.get(12..).ok_or_else(invalid)?;
     let mut reverse = None;
     for _ in 0..chunks {
         let tag = take::<4>(&mut table)?;
         let offset = usize::try_from(u64::from_be_bytes(take(&mut table)?)).map_err(|_| invalid())?;
+        if &tag == b"OIDF" {
+            let mut fanout = data.get(offset..).and_then(|s| s.get(1020..)).ok_or_else(invalid)?;
+            count = Some(word(&mut fanout)?);
+        }
         if read_ridx && &tag == b"RIDX" {
             let mut next = table.get(4..).ok_or_else(invalid)?;
             let end = usize::try_from(u64::from_be_bytes(take(&mut next)?)).map_err(|_| invalid())?;
             reverse = Some(data.get(offset..end).ok_or_else(invalid)?);
         }
     }
+    // Check the chunk extent before the digest so a truncated RIDX can be
+    // diagnosed. No order is consumed until the store verifies the MIDX.
+    let expected = count.and_then(|n| n.checked_mul(4)).ok_or_else(invalid)?;
+    if reverse.is_some_and(|bytes| bytes.len() != expected) {
+        eprintln!("error: multi-pack-index reverse-index chunk is the wrong size");
+        reverse = None;
+    }
     let external;
     let (mut bytes, source) = if let Some(bytes) = reverse {
         (bytes, "midx")
     } else {
-        external = checked::<H>(&pack.join(format!("multi-pack-index-{checksum}.rev")))?;
+        let path = pack.join(format!("multi-pack-index-{checksum}.rev"));
+        if !path.is_file() {
+            eprintln!("warning: multi-pack bitmap is missing required reverse index");
+            return Ok(None);
+        }
+        external = checked::<H>(&path)?;
         let mut input = external.as_slice();
         if &take::<8>(&mut input)? != b"RIDX\0\0\0\x01" || word(&mut input)? != if H::LEN == 20 { 1 } else { 2 } {
             return Err(invalid());
         }
         (input.strip_suffix(checksum.as_bytes()).ok_or_else(invalid)?, "rev")
     };
+    let mut digest = H::File::default();
+    digest.update(data.strip_suffix(checksum.as_bytes()).ok_or_else(invalid)?);
+    if digest.finish() != checksum {
+        return Err(invalid());
+    }
+    let names = store.bitmap_names(dir, checksum)?;
     if bytes.len() != names.len() * 4 {
         return Err(invalid());
     }
     let order = (0..names.len()).map(|_| word(&mut bytes)).collect::<Result<_>>()?;
     fori_core::trace::data("load_midx_revindex", "source", source);
-    Ok((names, order))
+    Ok(Some((names, order)))
 }
 
 fn header<H: HashKind>(input: &mut &[u8]) -> Result<(usize, Id<H>)> {
@@ -266,7 +290,8 @@ impl<H: HashKind> Bitmap<H> {
                     if !bytes.ends_with(checksum.as_bytes()) {
                         continue;
                     }
-                    midx(store, dir, checksum, read_ridx)?
+                    let Some(index) = midx(store, dir, checksum, read_ridx, &bytes)? else { continue };
+                    index
                 };
                 let mut bitmap = Self::default();
                 let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);

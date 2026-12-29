@@ -265,6 +265,17 @@ pub struct BloomWrite<'a, H: HashKind> {
 }
 
 impl<H: HashKind> BloomWrite<'_, H> {
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.version, 1 | 2)
+            || !(1..=64).contains(&self.hashes)
+            || !(1..=64).contains(&self.bits)
+            || self.max_paths > 65536
+        {
+            return Err(Error::unsupported("Bloom filter settings"));
+        }
+        Ok(())
+    }
+
     pub fn new(version: u32) -> Self {
         Self { version, hashes: 7, bits: 10, max_paths: 512, limit: None, prior: None }
     }
@@ -404,10 +415,8 @@ impl<H: HashKind> Plan<'_, H> {
     }
 
     fn filters(&self, store: &ObjectStore<H>, settings: BloomWrite<'_, H>, corrected: bool) -> Result<Filters> {
+        settings.validate()?;
         let BloomWrite { version, hashes, bits, max_paths, limit, prior } = settings;
-        if !matches!(version, 1 | 2) || !(1..=64).contains(&hashes) || !(1..=64).contains(&bits) || max_paths > 65536 {
-            return Err(Error::unsupported("Bloom filter settings"));
-        }
         let mut filters = Filters::default();
         for value in [version, hashes, bits] {
             put(&mut filters.data, value);

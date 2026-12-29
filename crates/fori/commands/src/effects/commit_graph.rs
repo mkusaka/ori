@@ -14,6 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn ensure_directory(parent: &Path) -> Result<()> {
+    fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))
+}
+
 pub(crate) struct Prepared<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     dir: &'a Path,
@@ -38,8 +42,7 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         let single = info.join("commit-graph");
         let split_dir = info.join("commit-graphs");
         let chain = split_dir.join("commit-graph-chain");
-        let parent = if split { &split_dir } else { &info };
-        fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;
+        ensure_directory(if split { &split_dir } else { &info })?;
         let lock = Lock::take(if split { &chain } else { &single }, FileMode::ReadOnly)?;
         let retiring = if split { old_single.map(|_| &single) } else { old_chain.map(|_| &chain) };
         let old_lock = retiring.map(|path| Lock::take(path, FileMode::ReadOnly)).transpose()?;

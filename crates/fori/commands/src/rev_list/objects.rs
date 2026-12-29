@@ -366,7 +366,10 @@ impl<H: HashKind> Objects<H> {
         if self.missing != Missing::Info || !info.is_empty() {
             return;
         }
-        if !self.path.is_empty() {
+        if self.nul && !self.path.is_empty() {
+            info.extend_from_slice(b"\0path=");
+            info.extend_from_slice(&self.path);
+        } else if !self.path.is_empty() {
             info.extend_from_slice(b" path=");
             let start = info.len();
             fori_diff::quote_path(info, &self.path, true);
@@ -375,7 +378,7 @@ impl<H: HashKind> Objects<H> {
                 info.push(b'"');
             }
         }
-        info.extend_from_slice(b" type=");
+        info.extend_from_slice(if self.nul { b"\0type=" } else { b" type=" });
         info.extend_from_slice(kind.name().as_bytes());
     }
     fn verify_one(store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind, direct: bool) -> Result<()> {
@@ -756,12 +759,15 @@ impl<H: HashKind> Objects<H> {
                 (hash as usize & (buckets - 1), std::cmp::Reverse(*serial))
             });
             for (id, (_, info)) in absent {
-                if !self.missing_only {
+                if !self.missing_only && !self.nul {
                     self.bytes.push(b'?');
                 }
                 self.bytes.extend_from_slice(id.hex().as_bytes());
+                if self.nul {
+                    self.bytes.extend_from_slice(b"\0missing=yes");
+                }
                 self.bytes.extend_from_slice(&info);
-                self.bytes.push(b'\n');
+                self.bytes.push(if self.nul { 0 } else { b'\n' });
             }
         }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;

@@ -526,15 +526,27 @@ fn find_author<H: fori_core::HashKind>(ctx: &Context<'_>, pattern: &OsStr) -> Re
 // Unlike GIT_AUTHOR_DATE, --date accepts informal time words. Leave
 // calendar validation and local offset calculation to the shared parser.
 fn author_date(value: &str) -> Result<String> {
-    if value.eq_ignore_ascii_case("now") {
-        return fori_repo::parse_date("");
-    }
     let error = match fori_repo::parse_date(value) {
         Ok(date) => return Ok(date),
         Err(err) => err,
     };
     if !matches!(error.reason(), fori_core::Reason::Invalid(_)) {
         return Err(error);
+    }
+    match crate::rev_list::approximate(value, true) {
+        Ok(seconds) => {
+            let stamp =
+                jiff::Timestamp::from_second(i64::try_from(seconds).map_err(|_| Error::invalid("invalid date"))?)
+                    .map_err(|_| Error::invalid("invalid date"))?;
+            let local = stamp.to_zoned_datetime(
+                jiff::tz::TimeZone::try_system().map_err(|_| Error::unsupported("system time zone"))?,
+            );
+            return Ok(format!("{seconds} {}", local.strftime("%z")));
+        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+            return Err(Error::invalid(format!("invalid date format: {value}")));
+        }
+        Err(_) => (),
     }
     let mut clock = None;
     let mut date = String::new();
