@@ -797,6 +797,14 @@ def random_history(action):
     return run
 
 
+def rebase_shared_branch(r):
+    divergence(r, False)
+    r.setup('worktree', 'add', '-q', '-f', '../linked', 'main')
+    for cwd in (r.root, r.base / 'linked'):
+        r.cwd = cwd
+        yield step('rebase', 'main', 'main')
+
+
 def linked_replay(r):
     divergence(r, True)
     r.setup('worktree', 'add', '-q', '-b', 'linked', '../linked', 'main')
@@ -1704,6 +1712,22 @@ def rebase_skip_mapping(r):
     assert (r.root / 'rewrites').read_bytes() == source + b' ' + r.setup('rev-parse', 'topic')
 
 
+def invalid_instruction_format(r):
+    divergence(r, False)
+    r.setup('config', 'rebase.instructionFormat', 'literal')
+    yield step('rebase', '-i', '--force-rebase', 'HEAD^')
+    assert not (r.root / '.git/rebase-merge').exists()
+
+
+def autosquash_subject(r):
+    divergence(r, False)
+    r.setup('commit', '--amend', '-qm', 'wrapped\nsubject')
+    r.write('file', b'changed\n')
+    r.setup('commit', '-qam', 'squash! wrapped subject', '-m', 'keep this paragraph')
+    yield step('rebase', '--autosquash', 'HEAD~2')
+    assert r.setup('log', '-1', '--format=%B').strip() == b'wrapped\nsubject\n\nkeep this paragraph'
+
+
 def rebase_fixup(autosquash):
     def run(r):
         divergence(r, False)
@@ -1858,6 +1882,9 @@ def reschedule_merge(r):
     for n, path in enumerate(('side-file', 'G', 'H', 'I')):
         yield step('rebase', *(['-i', 'D', 'D'] if not n else ['--continue']))
         assert (r.root / path).read_bytes() == b''
+        if not n:
+            assert (r.root / '.git/MERGE_HEAD').read_bytes() == r.setup('rev-parse', 'E').strip()
+            assert (r.root / '.git/MERGE_MODE').read_bytes() == b'no-ff'
         (r.root / path).unlink()
     yield step('rebase', '--continue')
     expected = b''.join(r.setup('rev-parse', source).strip() + b' ' + r.setup('rev-parse', target)
@@ -2087,6 +2114,29 @@ def rebase_conflict(control):
     return run
 
 
+def rebase_abort_untracked(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', 'topic')
+    r.setup('rm', 'file')
+    r.write('file', b'precious\n')
+    yield step('rebase', '--abort')
+    assert (r.root / 'file').read_bytes() == b'precious\n'
+    assert (r.root / '.git/rebase-merge').is_dir()
+
+
+def rebase_broken_author(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    script = '.git/rebase-merge/author-script'
+    original = (r.root / script).read_bytes()
+    for data in (original.split(b'\n', 1)[1], original * 2, original + b"UNKNOWN='value'\n"):
+        r.write(script, data)
+        yield step('rebase', '--continue')
+        assert (r.root / '.git/rebase-merge').is_dir()
+
+
 def rebase_from_git(control):
     def run(r):
         divergence(r, True)
@@ -2200,6 +2250,107 @@ def replay_refresh(command, touch):
     return run
 
 
+def am_empty_stop(r):
+    divergence(r, False)
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    mail = r.setup('format-patch', '--stdout', '--always', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('am', data=mail)
+    assert (r.root / '.git/rebase-apply/patch').read_bytes() == b''
+    yield step('am', '--skip')
+    assert not (r.root / '.git/rebase-apply').exists()
+
+
+def am_separator_only(r):
+    divergence(r, False)
+    mail = (b'From: Test <test@example.org>\nDate: Tue, 14 Nov 2023 22:13:20 +0000\n'
+            b'Subject: missing diff\n\nbody\n---\n')
+    yield step('am', data=mail)
+    assert (r.root / '.git/rebase-apply/patch').read_bytes() == b'---\n'
+    yield step('am', '--abort')
+
+
+def am_folder_metadata(r):
+    divergence(r, False)
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    header = (b'From MAILER-DAEMON Tue Nov 14 22:13:20 2023\n'
+              b'From: Mail System Internal Data <mail@example.org>\n'
+              b'Date: Tue, 14 Nov 2023 22:13:20 +0000\nSubject: metadata\n\nfolder data\n\n')
+    yield step('am', data=header + mail)
+    assert r.setup('log', '-1', '--format=%s') == b'main\n'
+
+
+def am_quit_incomplete(r):
+    divergence(r, False)
+    for name in ('next', 'last'):
+        r.write('.git/rebase-apply/' + name, b'')
+    yield step('am', '--quit')
+    assert not (r.root / '.git/rebase-apply').exists()
+
+
+def apply_add_add(r):
+    divergence(r, False)
+    patch = r.setup('diff', 'topic^', 'topic')
+    r.write('topic', b'local\n')
+    r.setup('add', 'topic')
+    yield step('apply', '--3way', data=patch)
+    assert len(r.setup('ls-files', '-u', '--', 'topic').splitlines()) == 2
+
+
+def apply_recreate(r):
+    divergence(r, False)
+    r.write('new', b'replacement\n')
+    r.setup('add', 'new')
+    add = r.setup('diff', '--cached')
+    r.write('new', b'old\n')
+    r.setup('add', 'new')
+    (r.root / 'new').unlink()
+    delete = r.setup('diff')
+    r.setup('checkout', '--', 'new')
+    yield step('apply', '--3way', data=delete + add)
+    assert (r.root / 'new').read_bytes() == b'replacement\n'
+
+
+def am_apply_rerere(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    patch = r.setup('diff', 'topic^', 'topic')
+    assert r.call(r.git, ('am', '-3'), mail)[0] == 128
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('am', '--continue')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('apply', '--3way', data=patch)
+    assert (r.root / 'file').read_bytes() == b'resolved\n'
+
+
+def am_keep_abort(r):
+    divergence(r, True)
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    assert r.call(r.git, ('am', '-k', '-3'), mail)[0] == 128
+    yield step('am', '--abort')
+    assert not (r.root / '.git/rebase-apply').exists()
+
+
+def replay_nil(r):
+    divergence(r, True)
+    interrupted(r, 'cherry-pick', 'topic')
+    r.setup('checkout', 'HEAD', '--', 'file')
+    yield step('cherry-pick', '--continue')
+    assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == r.setup('rev-parse', 'topic')
+
+
+def continue_revert(r):
+    divergence(r, True)
+    interrupted(r, 'revert', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('cherry-pick', '--continue')
+    assert r.setup('log', '-1', '--format=%s') == b'Revert "topic"\n'
+
+
 def replay_empty(r):
     divergence(r, False)
     yield step('cherry-pick', 'HEAD')
@@ -2301,6 +2452,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-reschedule-merge': reschedule_merge,
          'sequence.rebase-fixup-edit': rebase_message('fixup -c'),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
+         'sequence.rebase-autosquash-subject': autosquash_subject,
+         'sequence.rebase-invalid-instruction': invalid_instruction_format,
          'sequence.rebase-skip-mapping': rebase_skip_mapping,
          'sequence.rebase-squash-resolution': rebase_squash_resolution,
          **{'sequence.rebase-fold-' + k: rebase_multi_fold(k) for k in ('sss', 'fsf', 'sff', 'fff')},
@@ -2368,6 +2521,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.middle-touched': replay_middle('--abort', True),
          'sequence.rebase-from-git-continue': rebase_from_git('--continue'),
          'sequence.rebase-from-git-skip': rebase_from_git('--skip'),
+         'sequence.rebase-shared-branch': rebase_shared_branch,
+         'sequence.rebase-abort-untracked': rebase_abort_untracked,
+         'sequence.rebase-broken-author': rebase_broken_author,
          'sequence.rebase-from-git-abort': rebase_from_git('--abort'),
          'sequence.rebase-from-git-quit': rebase_from_git('--quit'),
          'sequence.rebase-to-git-continue': rebase_conflict('--continue'),
@@ -2393,6 +2549,12 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.last-pick': last_pick,
          'sequence.revert-continue': resolved('revert'), 'merge.continue': resolved('merge'),
          **{'merge.continue-scissors-' + k: scissors_continue(k) for k in ('clean', 'conflict', 'late')},
+         'sequence.am-empty-stop': am_empty_stop, 'sequence.am-folder-metadata': am_folder_metadata,
+         'sequence.am-quit-incomplete': am_quit_incomplete, 'sequence.am-separator-only': am_separator_only,
+         'sequence.am-apply-rerere': am_apply_rerere,
+         'sequence.apply-add-add': apply_add_add, 'sequence.apply-recreate': apply_recreate,
+         'sequence.am-keep-abort': am_keep_abort, 'sequence.continue-revert': continue_revert,
+         'sequence.continue-nil': replay_nil,
          'sequence.abort': replay_abort, 'sequence.range-abort': range_abort, 'sequence.range-skip': range_skip,
          'merge.abort': abort_merge, 'sequence.replay': replay, 'sequence.conflict': replay_conflict, 'sequence.range': replay_range,
          'merge.pending-hooks': pending_hooks, 'merge.refused': ff_refused, 'merge.forced': forced_merge,

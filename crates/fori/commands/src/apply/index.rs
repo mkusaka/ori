@@ -42,16 +42,15 @@ impl Source {
         patch: &Patch<'_>,
         target: Target,
         vacated: bool,
-        mail_merge: bool,
+        three: bool,
     ) -> Result<Option<Self>> {
         let root = ctx.root()?;
         if target == Target::Worktree {
             return Self::local(root, patch, vacated);
         }
         let mut cursor = index.index.cursor();
-        // On am's three-way retry a tracked add/add pair can be identical.
-        // Read the indexed side under the usual clean-worktree checks.
-        let addition = if mail_merge
+        // An add/add merge still requires a clean indexed side.
+        let addition = if three
             && patch.old.is_none()
             && patch.binary.is_none()
             && !vacated
@@ -80,7 +79,7 @@ impl Source {
             source.mode = Some(id.mode());
         }
         let Some(entry) = cursor.get(name, 0)? else {
-            let deleted = mail_merge && patch.old == patch.new && patch.index.is_some();
+            let deleted = three && patch.old == patch.new && patch.index.is_some();
             return Ok(((patch.may_create || deleted) && source.identity.is_none()).then_some(source));
         };
         if entry.flags.intent_to_add && target == Target::Both {
@@ -213,12 +212,15 @@ pub(super) fn publish<H: HashKind>(
         let action = if let Some((data, mode)) = &change.result {
             if let Some(sides) = &change.sides {
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
-                blobs.push((incoming, &sides.incoming));
+                blobs.push((incoming, sides.incoming.as_slice()));
+                // Git stores the synthetic empty preimage but has no stage one for add/add.
+                if sides.addition {
+                    blobs.push((hash_object::<H>(ObjectKind::Blob, b"")?, b""));
+                }
                 if let Some((base, ours)) = &sides.conflict {
+                    let base = (!sides.addition).then(|| hash_object::<H>(ObjectKind::Blob, base)).transpose()?;
                     let ours = ours.as_ref().map(|bytes| hash_object::<H>(ObjectKind::Blob, bytes)).transpose()?;
-                    for (stage, id) in
-                        [(1, Some(hash_object::<H>(ObjectKind::Blob, base)?)), (2, ours), (3, Some(incoming))]
-                    {
+                    for (stage, id) in [(1, base), (2, ours), (3, Some(incoming))] {
                         let Some(id) = id else { continue };
                         updates.push(
                             &change.name,

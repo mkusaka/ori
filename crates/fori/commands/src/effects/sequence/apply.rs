@@ -16,8 +16,39 @@ impl Apply {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
-    pub(crate) fn remove_empty(self) -> bool {
-        fs::remove_dir(self.0).is_ok()
+    // An interrupted setup can leave an empty directory or just the two counters.
+    // Inspect before locking: even a transient lock changes .git on refusal.
+    pub(crate) fn remove_stray(ctx: &Context<'_>, quit: bool) -> Result<bool> {
+        let state = Self::at(ctx);
+        let matches = || -> Result<bool> {
+            if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Ok(false);
+            }
+            let files = state.journal()?;
+            if !quit {
+                return Ok(files.is_empty());
+            }
+            Ok(files.len() == 2
+                && ["next", "last"].iter().all(|name| {
+                    let path = state.0.join(name);
+                    files.contains(&path) && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                }))
+        };
+        if !matches()? {
+            return Ok(false);
+        }
+        let _guard = Self::lock(ctx)?;
+        if !matches()? {
+            return Err(bad());
+        }
+        if quit {
+            for name in ["next", "last"] {
+                let path = state.0.join(name);
+                fs::remove_file(&path).map_err(|e| Error::io("remove am counter", path, e))?;
+            }
+        }
+        fs::remove_dir(&state.0).map_err(|e| Error::io("remove am directory", &state.0, e))?;
+        Ok(true)
     }
     pub(crate) fn create(ctx: &Context<'_>) -> Result<Self> {
         let journal = Self::at(ctx);

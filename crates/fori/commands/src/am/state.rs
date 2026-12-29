@@ -41,7 +41,7 @@ pub(super) struct State {
     pub three: bool,
 }
 impl State {
-    pub(super) fn find(ctx: &Context<'_>) -> Result<Option<Self>> {
+    pub(super) fn find(ctx: &Context<'_>, abort: bool) -> Result<Option<Self>> {
         let journal = Apply::at(ctx);
         let dir = journal.path();
         match dir.symlink_metadata() {
@@ -50,7 +50,9 @@ impl State {
             _ => return Err(bad()),
         }
         for &(name, value) in DEFAULTS {
-            if load(dir, name)? != value {
+            let saved = load(dir, name)?;
+            // Keeping the subject affects mail parsing, never abort's restoration.
+            if saved != value && !(abort && name == "keep" && saved == b"t\n") {
                 return Err(Error::unsupported("other am state options"));
             }
         }

@@ -7,6 +7,7 @@ use fori_odb::{ObjectStore, Prefix};
 // paths additionally need the two original sides for stages one and two.
 pub(super) struct Sides {
     pub incoming: Vec<u8>,
+    pub addition: bool,
     pub conflict: Option<(Vec<u8>, Option<Vec<u8>>)>,
 }
 pub(super) struct Merged {
@@ -20,17 +21,19 @@ pub(super) fn attempt<H: HashKind>(
     ours: Option<&[u8]>,
     opts: &Options,
 ) -> Result<Option<Merged>> {
-    if !opts.three || patch.old.is_none() || patch.new.is_none() || patch.hunks.is_empty() && patch.binary.is_none() {
+    if !opts.three || patch.new.is_none() || patch.hunks.is_empty() && patch.binary.is_none() {
         return Ok(None);
     }
-    let Some((prefix, _)) = patch.index else { return Ok(None) };
-    if prefix.len() < 4 || prefix.len() > 2 * H::LEN {
-        return Ok(None);
-    }
-    let Prefix::One(id) = store.find_prefix(prefix)? else { return Ok(None) };
     let mut base = Vec::new();
-    if store.read(&id, &mut base)? != ObjectKind::Blob {
-        return Err(Error::invalid("three-way base is not a blob"));
+    if patch.old.is_some() {
+        let Some((prefix, _)) = patch.index else { return Ok(None) };
+        if prefix.len() < 4 || prefix.len() > 2 * H::LEN {
+            return Ok(None);
+        }
+        let Prefix::One(id) = store.find_prefix(prefix)? else { return Ok(None) };
+        if store.read(&id, &mut base)? != ObjectKind::Blob {
+            return Err(Error::invalid("three-way base is not a blob"));
+        }
     }
     let (incoming, errors) = if let Some(binary) = &patch.binary {
         let Some(data) = binary.apply(Some(store), patch, &base)? else { return Ok(None) };
@@ -50,7 +53,7 @@ pub(super) fn attempt<H: HashKind>(
         // version in the worktree so the user can resolve it explicitly.
         return Ok(Some(Merged {
             data: incoming.clone(),
-            sides: Sides { incoming, conflict: Some((base, None)) },
+            sides: Sides { incoming, addition: false, conflict: Some((base, None)) },
             errors,
         }));
     };
@@ -75,5 +78,5 @@ pub(super) fn attempt<H: HashKind>(
         let status = if conflict.is_some() { "with conflicts" } else { "cleanly" };
         eprintln!("Applied patch to '{name}' {status}.");
     }
-    Ok(Some(Merged { data: result.data, sides: Sides { incoming, conflict }, errors }))
+    Ok(Some(Merged { data: result.data, sides: Sides { incoming, addition: patch.old.is_none(), conflict }, errors }))
 }

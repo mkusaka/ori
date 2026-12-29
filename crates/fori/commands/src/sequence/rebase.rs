@@ -690,7 +690,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         if let Ok(reference) = RefName::new(&local)
             && let Some(id) = refs.resolve(reference)?.id
         {
-            if local != resolved.name && crate::branch::change::in_use(ctx, &*refs, &local)?.is_some() {
+            if local == resolved.name {
+                // A forced worktree checkout can have the same branch in two places.
+                crate::worktree::check_branch(ctx, &*refs, &local, false)?;
+            } else if crate::branch::change::in_use(ctx, &*refs, &local)?.is_some() {
                 return Err(Error::invalid("cannot rebase a branch checked out in another worktree"));
             }
             (id, local.as_slice())
@@ -928,6 +931,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         revision::tree(&objects, onto, &mut Vec::new())?
     };
     let start = Ready { tip: onto, tree };
+    // Git prefixes the instruction format with a comment marker, so a nonempty
+    // literal cannot name a built-in pretty format.
+    if !request.apply
+        && let Some(format) = ctx.repo.config.get("rebase.instructionformat")
+        && !format.is_empty()
+        && !format.contains(&b'%')
+    {
+        return Err(Error::invalid("invalid --pretty format"));
+    }
     let (mut journal, steps) = if request.merges {
         let text = topology::generate(&objects, &ids, before, join)?;
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;
@@ -1487,6 +1499,16 @@ impl<H: HashKind> Chain<H> {
                             fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?;
                         }
                         if pick.mode == fold::Mode::Merge {
+                            // Git leaves the planned second parent and mode, but no message, on retry.
+                            let Outcome::Commit(_, body) = &pick.commit else {
+                                return Err(Error::corrupt("missing planned merge commit"));
+                            };
+                            let parent = Commit::<H>::parse(body)?
+                                .parents()
+                                .nth(1)
+                                .ok_or_else(|| Error::corrupt("missing planned merge parent"))?;
+                            state::state(ctx, "MERGE_HEAD", parent.hex().as_bytes())?;
+                            state::state(ctx, "MERGE_MODE", b"no-ff")?;
                             let name = line
                                 .split(u8::is_ascii_whitespace)
                                 .filter(|s| !s.is_empty())

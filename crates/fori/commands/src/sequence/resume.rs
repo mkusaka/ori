@@ -146,9 +146,18 @@ pub(super) fn run<H: HashKind>(
     action: Action,
     control: Control,
 ) -> Result<ExitStatus> {
-    let stopped = Stopped::observe(ctx, refs, action)?;
+    let mut stopped = Stopped::observe(ctx, refs, action)?;
     let tip = stopped.tip;
     let multiple = stopped.start.is_some();
+    // A single --continue commits the pending operation, even via the other command.
+    let mut action = action;
+    if !multiple && control == Control::Continue && stopped.operation.is_none() {
+        action = match action {
+            Action::Pick => Action::Revert,
+            Action::Revert => Action::Pick,
+        };
+        stopped.operation = refs.resolve(RefName::new(action.head())?)?.id;
+    }
     if !multiple && stopped.operation.is_none() {
         return Err(Error::invalid("no cherry-pick or revert in progress"));
     }
@@ -202,6 +211,13 @@ pub(super) fn run<H: HashKind>(
     } else {
         (revision::tree(objects, tip, &mut Vec::new())?, Default::default())
     };
+    if let Some(id) = resolution
+        && tree == revision::tree(objects, tip, &mut Vec::new())?
+    {
+        let text = crate::effects::message::Message::merge_text(ctx)?;
+        super::record::empty(ctx, &machine, id, &text)?;
+        return Ok(ExitStatus::Failure);
+    }
     let batch = if multiple {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         let remaining = todo::remaining(ctx, &machine, text)?;

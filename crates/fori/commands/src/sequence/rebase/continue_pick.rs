@@ -160,7 +160,7 @@ impl<H: HashKind> Resolution<H> {
         ready: Ready<H>,
         position: Position<'_, H>,
         amend: Option<Id<H>>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
         let required =
             |name| crate::sequence::resume::read(&dir, name)?.ok_or_else(|| Error::invalid("missing replay metadata"));
@@ -170,6 +170,13 @@ impl<H: HashKind> Resolution<H> {
         };
         let mut raw = Vec::new();
         machine.objects.read(&source, &mut raw)?;
+        // Never silently substitute the original author for a damaged replay journal.
+        if amend.is_none()
+            && crate::sequence::resume::read(&dir, "author-script")?.as_deref() != Some(&super::Pause::author(&raw))
+        {
+            eprintln!("error: missing or changed rebase author-script");
+            return Ok(None);
+        }
         let commit = Commit::<H>::parse(&raw)?;
         let author =
             commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
@@ -193,7 +200,9 @@ impl<H: HashKind> Resolution<H> {
             let raw = std::mem::take(&mut template);
             editor::strip(&raw, None, &mut template);
         }
-        Self { tree: ready.tree, author, template, purpose, parent, second: None }.describe(ctx, machine, position)
+        Self { tree: ready.tree, author, template, purpose, parent, second: None }
+            .describe(ctx, machine, position)
+            .map(Some)
     }
     pub(super) fn amend(
         ctx: &mut Context<'_>,
@@ -340,7 +349,9 @@ impl<H: HashKind> Resolution<H> {
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
         let author = if self.purpose == Purpose::Continue { b"".as_slice() } else { &self.author };
-        record::summary(ctx, machine.objects, old, self.tree, id, author, title)?;
+        let mut subject = Vec::new();
+        crate::pretty::commit_subject(&text, &mut subject);
+        record::summary(ctx, machine.objects, old, self.tree, id, author, &subject)?;
         Ok(Some(id))
     }
 }

@@ -17,18 +17,25 @@ pub(crate) struct MailPatch<'a> {
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
-        Self::for_am::<H>(ctx, raw, false)
+        Self::prepare::<H>(ctx, raw, false, false)
     }
     pub(crate) fn for_am<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8], three: bool) -> Result<Self> {
+        Self::prepare::<H>(ctx, raw, three, true)
+    }
+    fn prepare<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8], three: bool, resumable: bool) -> Result<Self> {
         let (mut opts, _) = options(&ctx.repo.config, &[])?;
         opts.target = Target::Both;
-        let fallback = if three {
+        let mut fallback = if three {
             opts.quiet = true;
             Some(options(&ctx.repo.config, &["--3way".into()])?.0)
         } else {
             None
         };
-        let patches = parse::parse(raw, fallback.as_ref().unwrap_or(&opts))?;
+        // A nonempty mail part with no diff fails at application, leaving am resumable.
+        let parser = fallback.as_mut().unwrap_or(&mut opts);
+        parser.allow_empty = resumable;
+        let patches = parse::parse(raw, parser)?;
+        parser.allow_empty = false;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let store = ctx.objects::<H>()?;
         super::preflight(ctx, &opts, &patches, &index, &store)?;
@@ -62,6 +69,10 @@ impl<'a> MailPatch<'a> {
         }
     }
     pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<MailResult> {
+        if self.patches.is_empty() {
+            eprintln!("error: No valid patches in input (allow with \"--allow-empty\")");
+            return Ok(MailResult::Direct(ExitStatus::Failure));
+        }
         let status = execute::<H>(ctx, self.opts, &self.patches)?;
         if status == ExitStatus::Failure
             && let Some(mut opts) = self.fallback

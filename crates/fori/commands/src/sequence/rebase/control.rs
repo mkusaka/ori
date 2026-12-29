@@ -121,10 +121,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             &objects,
             Some(tree),
             old,
-            (switch::Operation::Discard, switch::Ignored::Overwrite),
+            (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
             true,
         )? {
-            return Ok(ExitStatus::Failure);
+            return Err(Error::invalid(format!("could not move back to {original}")));
         }
         let hex = original.hex();
         let dest = if target.is_some() { branch } else { hex.as_bytes() };
@@ -290,13 +290,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if skip {
         crate::rerere::run(ctx, &["clear".into()])?;
     } else if tree != base {
-        let resolution = super::continue_pick::Resolution::prepare(
+        let Some(resolution) = super::continue_pick::Resolution::prepare(
             ctx,
             &machine,
             Ready { tip, tree: base },
             super::continue_pick::Position { branch, onto, journal: &journal, completed },
             amend,
-        )?;
+        )?
+        else {
+            return Ok(ExitStatus::Failure);
+        };
         let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree })? else {
             return Ok(ExitStatus::Failure);
         };

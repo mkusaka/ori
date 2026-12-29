@@ -2,7 +2,6 @@ use super::{
     Request,
     edit::Edited,
     fold::{Mode, Step},
-    message,
 };
 use crate::{Context, diff_tree::LogDiff, effects::sequence as state, pretty, revision};
 use fori_core::{Error, HashKind, Id, Result};
@@ -71,7 +70,7 @@ impl Journal {
             text.extend_from_slice(step.verb());
             text.extend_from_slice(id.hex().as_bytes());
             text.extend_from_slice(b" # ");
-            text.extend_from_slice(message::subject(commit.message()));
+            pretty::commit_subject(commit.message(), &mut text);
             if let Some(id) = commit.parents().next()
                 && revision::tree(objects, id, &mut parent)? == commit.tree
             {

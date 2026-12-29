@@ -1,6 +1,6 @@
 //! Autosquash changes replay order, not the graph being traversed. Keep
 //! the destination and all its amendments together in original order.
-use super::{Outcome, Pick, message, record};
+use super::{Outcome, Pick, record};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
@@ -54,7 +54,9 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
     for &id in ids {
         objects.read(&id, &mut raw)?;
         let commit = Commit::<H>::parse(&raw)?;
-        let subject = message::subject(commit.message());
+        let mut title = Vec::new();
+        crate::pretty::commit_subject(commit.message(), &mut title);
+        let subject = title.as_slice();
         let mut key = subject;
         while let Some(rest) = key
             .strip_prefix(b"fixup! ")
@@ -87,11 +89,25 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
                 continue;
             }
         }
-        subjects.entry(subject.to_vec()).or_insert(groups.len());
+        subjects.entry(title).or_insert(groups.len());
         targets.insert(id, groups.len());
         groups.push(vec![Step { id, mode: Mode::Pick }]);
     }
     Ok(groups.into_iter().flatten().collect())
+}
+
+// Git sequencer.c:squash_subject_comment_len keeps the marker visible only to the editor.
+fn squash_message(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut subject = text.starts_with(b"squash!") || text.starts_with(b"fixup!") || text.starts_with(b"amend!");
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        subject &= !line.trim_ascii().is_empty();
+        if subject {
+            out.extend_from_slice(b"# ");
+        }
+        out.extend_from_slice(line);
+    }
+    out
 }
 
 /// A failed amendment exposes a combined message even for a plain fixup.
@@ -128,7 +144,7 @@ pub(super) fn stop<H: HashKind>(
         }
     } else {
         text.extend_from_slice(b"\n\n# This is the commit message #2:\n\n");
-        text.extend_from_slice(incoming);
+        text.extend_from_slice(&squash_message(incoming));
         text.push(b'\n');
         if last {
             state(ctx, "SQUASH_MSG", &text)?;
@@ -233,6 +249,8 @@ pub(super) fn amend<H: HashKind>(
     if mode == Mode::Fixup {
         text.clear();
         text.extend_from_slice(base.message());
+    } else if mode == Mode::Squash {
+        *text = squash_message(text);
     } else if matches!(mode, Mode::Replace | Mode::EditFixup)
         && text.starts_with(b"amend! ")
         && let Some(pos) = text.windows(2).position(|w| w == b"\n\n")

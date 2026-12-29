@@ -424,7 +424,12 @@ impl Plan {
             self.missing.push((old.clone(), data.clone(), mode));
         }
         let deleted = opts.mail_subject.is_some() && prior.is_none() && p.old.is_some();
+        let add_add = opts.three && p.old.is_none() && prior.is_some();
+        if add_add && opts.mail_subject.is_none() && p.after.is_some() && p.after != prior {
+            return Err(Error::unsupported("three-way addition with different modes"));
+        }
         if let Some(store) = store
+            && (p.old.is_some() || add_add && opts.mail_subject.is_none())
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts)?
         {
             self.errors = self.errors.saturating_add(merged.errors);
@@ -434,7 +439,7 @@ impl Plan {
             {
                 self.changes.push(Change { name: old.clone(), expected: before, result: None, sides: None });
             }
-            let expected = if p.old == p.new { before } else { None };
+            let expected = if p.old == p.new || add_add { before } else { None };
             self.changes.push(Change {
                 name: name.to_vec(),
                 expected,
@@ -443,11 +448,13 @@ impl Plan {
             });
             return Ok(());
         }
+        if opts.three && !opts.quiet && !add_add {
+            self.notes.extend_from_slice(b"Falling back to direct application...\n");
+        }
         if deleted {
             self.reject(name, opts);
             return Ok(());
         }
-        let add_add = opts.mail_subject.is_some() && p.old.is_none() && prior.is_some();
         let mut image = Image::new(if p.binary.is_some() || add_add { &[] } else { &data });
         let mut rejects = Vec::new();
         let mut failed = Vec::new();
@@ -726,8 +733,10 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     }
     let attrs = preflight(ctx, &options, patches, &index, &store)?;
     let mail_merge = options.mail_subject.is_some();
+    let three = options.three;
     let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated| {
-        let mut source = Source::load(ctx, &index, &store, patch, target, vacated, mail_merge)?;
+        let merge = mail_merge || (three && patch.old.is_none());
+        let mut source = Source::load(ctx, &index, &store, patch, target, vacated, merge)?;
         if let Some(name) = &patch.old
             && attrs.text.contains_key(name)
             && let Some(data) = &mut source
@@ -756,6 +765,10 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
             smudge.apply(fori_core::Id::<H>::null(), bytes, &mut Vec::new(), true)?;
         }
     }
+    // Rerere needs both the published stages and worktree conflict markers.
+    let rerere = target != Target::Cached
+        && plan.changes.iter().any(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()))
+        && crate::rerere::enabled(ctx)?;
     // Lock failure takes precedence over a dirty preimage, but no lock
     // may be created until every unsupported case has been ruled out.
     let locked = if (target != Target::Worktree || options.intent) && (!options.check || options.apply) {
@@ -763,7 +776,13 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     } else {
         None
     };
-    plan.finish(root, &options, |changes| index::publish(ctx, locked, &store, &options, changes))
+    plan.finish(root, &options, |changes| {
+        index::publish(ctx, locked, &store, &options, changes)?;
+        if rerere {
+            crate::rerere::record::<H>(ctx)?;
+        }
+        Ok(())
+    })
 }
 fn check_links(
     patches: &[parse::Patch<'_>],
@@ -848,7 +867,10 @@ fn prepare<H: HashKind>(
         let opts = &*options;
         let prior = patch.old.as_ref().filter(|_| !cycle).and_then(|name| staged.get(name)).copied();
         let target = patch.new.as_ref().and_then(|name| staged.get(name)).copied();
-        if (prior.is_some() || target.is_some()) && (opts.three || opts.reject || patch.copy) {
+        // A deletion followed by a fresh addition has no three-way base to carry forward.
+        let recreate =
+            patch.old.is_none() && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_none());
+        if (prior.is_some() || target.is_some()) && (opts.three && !recreate || opts.reject || patch.copy) {
             return Err(Error::unsupported("overlapping three-way, reject or copy patch"));
         }
         if patch.new != patch.old && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_some()) {
@@ -872,7 +894,7 @@ fn prepare<H: HashKind>(
         if prior.is_some() {
             plan.missing.truncate(checkouts);
         }
-        if patches.len() > 1 && !opts.reject && !opts.three {
+        if patches.len() > 1 && !opts.reject {
             let pending = plan.changes.split_off(start);
             for change in pending {
                 if let Some(&i) = staged.get(&change.name) {

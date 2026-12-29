@@ -43,6 +43,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let action = match arg.as_bytes() {
             b"--continue" | b"--resolved" | b"-r" => Action::Continue,
             b"--skip" => Action::Skip,
+            b"--empty=stop" => continue,
             b"--abort" => Action::Abort,
             b"--quit" => Action::Quit,
             b"--show-current-patch" | b"--show-current-patch=raw" => Action::Show(false),
@@ -156,15 +157,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?.id;
-    // Only remove an empty stray directory; never consume an unknown
-    // sequencer's files or follow a symlink to another state directory.
-    if opts.action == Action::Abort {
-        let _guard = State::lock(ctx, None)?;
-        if crate::effects::sequence::Apply::at(ctx).remove_empty() {
-            return Ok(ExitStatus::Success);
-        }
+    if matches!(opts.action, Action::Abort | Action::Quit)
+        && sequence::Apply::remove_stray(ctx, opts.action == Action::Quit)?
+    {
+        return Ok(ExitStatus::Success);
     }
-    let current = State::find(ctx)?;
+    let current = State::find(ctx, opts.action == Action::Abort)?;
     let three =
         current.as_ref().map(|s| s.three).or(opts.three).unwrap_or(ctx.repo.config.boolean("am.threeway", false)?);
     let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
@@ -187,7 +185,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                     }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, original)?;
+                    restore(ctx, &objects, &*refs, original)?;
                     if let Some(before) = head {
                         let edit = Edit {
                             name: RefName::new(b"HEAD")?,
@@ -239,15 +237,23 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let mut steps = Vec::new();
     for (n, letter) in letters.iter().enumerate() {
         let patch = if n == 0 && current.is_some() {
-            None
+            Step::Resume
+        } else if letter.author.starts_with(b"Mail System Internal Data <") {
+            Step::FolderMetadata
+        } else if letter.info.patch.is_empty() {
+            Step::Empty
         } else {
-            Some(MailPatch::for_am::<H>(ctx, &letter.info.patch, three)?)
+            Step::Patch(Box::new(MailPatch::for_am::<H>(ctx, &letter.info.patch, three)?))
         };
         steps.push((letter, patch));
     }
+    let record_resolution = opts.action == Action::Continue && crate::rerere::enabled(ctx)?;
     let _guard = State::lock(ctx, current.as_ref())?;
     if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
         return Err(Error::invalid("HEAD changed while preparing am"));
+    }
+    if record_resolution {
+        crate::rerere::record::<H>(ctx)?;
     }
     let state = if let Some(state) = current {
         state
@@ -272,7 +278,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
 }
 // A skip only restores paths. Unlike reset, neither operation replaces
 // ORIG_HEAD or removes another sequencer's state.
-fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Option<Id<H>>) -> Result<()> {
+fn restore<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    refs: &dyn RefStore<H>,
+    target: Option<Id<H>>,
+) -> Result<()> {
     let tree = match target {
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
@@ -287,7 +298,13 @@ fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Opt
     )? {
         return Err(Error::invalid("failed to clean index"));
     }
-    Ok(())
+    crate::effects::sequence::finish_merge(ctx, refs)
+}
+enum Step<'a> {
+    Resume,
+    FolderMetadata,
+    Empty,
+    Patch(Box<MailPatch<'a>>),
 }
 struct Session<'a, H: HashKind> {
     state: State,
@@ -299,14 +316,45 @@ struct Session<'a, H: HashKind> {
     verify: bool,
 }
 impl<H: HashKind> Session<'_, H> {
-    fn play(
-        mut self,
-        ctx: &mut Context<'_>,
-        steps: Vec<(&Letter, Option<MailPatch<'_>>)>,
-        action: Action,
-    ) -> Result<ExitStatus> {
+    fn advise(&self, ctx: &Context<'_>, empty: bool) {
+        // Git builtin/am.c:die_user_resolve and am_run.
+        if self.work_dir_advice && !empty {
+            eprintln!("hint: Use 'git am --show-current-patch=diff' to see the failed patch");
+        }
+        if self.conflict_advice {
+            eprintln!("hint: When you have resolved this problem, run \"git am --continue\".");
+            eprintln!("hint: If you prefer to skip this patch, run \"git am --skip\" instead.");
+            if self.work_dir_advice && empty {
+                eprintln!("hint: To record the empty patch as an empty commit, run \"git am --allow-empty\".");
+            }
+            eprintln!("hint: To restore the original branch and stop patching, run \"git am --abort\".");
+            if ctx.repo.config.get("advice.mergeconflict").is_none() {
+                eprintln!("hint: Disable this message with \"git config set --global advice.mergeConflict false\"");
+            }
+        }
+    }
+    fn play(mut self, ctx: &mut Context<'_>, steps: Vec<(&Letter, Step<'_>)>, action: Action) -> Result<ExitStatus> {
         for (letter, patch) in steps {
             let mut message = std::borrow::Cow::Borrowed(letter.message.as_slice());
+            let patch = match patch {
+                Step::FolderMetadata => {
+                    self.state.advance(ctx, self.head)?;
+                    continue;
+                }
+                Step::Empty => {
+                    self.state.prepare(ctx, letter)?;
+                    ctx.line(b"Patch is empty.")?;
+                    self.advise(ctx, true);
+                    return Ok(ExitStatus::Fatal);
+                }
+                Step::Resume if action == Action::Skip => {
+                    restore(ctx, self.objects, self.refs, self.head)?;
+                    self.state.advance(ctx, self.head)?;
+                    continue;
+                }
+                Step::Resume => None,
+                Step::Patch(patch) => Some(patch),
+            };
             if let Some(patch) = patch {
                 self.state.prepare(ctx, letter)?;
                 if self.verify {
@@ -348,26 +396,9 @@ impl<H: HashKind> Session<'_, H> {
                 if status != ExitStatus::Success {
                     let failed = format!("Patch failed at {:04} ", self.state.next);
                     ctx.line(&[failed.as_bytes(), subject].concat())?;
-                    // Advice from Git builtin/am.c:die_user_resolve and am_run.
-                    if self.work_dir_advice {
-                        eprintln!("hint: Use 'git am --show-current-patch=diff' to see the failed patch");
-                    }
-                    if self.conflict_advice {
-                        eprintln!("hint: When you have resolved this problem, run \"git am --continue\".");
-                        eprintln!("hint: If you prefer to skip this patch, run \"git am --skip\" instead.");
-                        eprintln!("hint: To restore the original branch and stop patching, run \"git am --abort\".");
-                        if ctx.repo.config.get("advice.mergeconflict").is_none() {
-                            eprintln!(
-                                "hint: Disable this message with \"git config set --global advice.mergeConflict false\""
-                            );
-                        }
-                    }
+                    self.advise(ctx, false);
                     return Ok(ExitStatus::Fatal);
                 }
-            } else if action == Action::Skip {
-                restore(ctx, self.objects, self.head)?;
-                self.state.advance(ctx, self.head)?;
-                continue;
             } else if !self.state.quiet {
                 ctx.line(&[b"Applying: ".as_slice(), letter.subject()].concat())?;
             }
