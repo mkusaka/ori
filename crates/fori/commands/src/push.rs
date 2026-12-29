@@ -885,8 +885,20 @@ fn push_url<H: HashKind>(
         };
         if partial {
             crate::pack_objects::available_bases(&store, &mut objects.bases)?;
-            if opts.depth == 0 && transfer::promisor::ensure(ctx, &store, objects.ids.clone())? {
-                refreshed = Some(ctx.objects::<H>()?);
+            if opts.depth == 0 {
+                match transfer::promisor::ensure(ctx, &store, objects.ids.clone()) {
+                    Ok(true) => refreshed = Some(ctx.objects::<H>()?),
+                    Ok(false) => (),
+                    Err(error) => {
+                        session.finish().map_err(transfer::transport_error)?;
+                        let status = selection_failure(error, partial)?;
+                        eprintln!(
+                            "error: failed to push some refs to '{}'",
+                            String::from_utf8_lossy(&transfer::anonymize(url))
+                        );
+                        return Ok(status);
+                    }
+                }
             }
         }
         verify_loose(refreshed.as_ref().unwrap_or(&store), &mut objects.ids)?;

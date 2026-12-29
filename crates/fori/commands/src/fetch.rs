@@ -441,7 +441,9 @@ fn execute_for<H: HashKind>(
                 return Err(Error::invalid("invalid remote name"));
             }
             transfer::check_url(config, &remote.url)?;
-            if let Some(value) = remote.field(config, b".partialclonefilter")?.last() {
+            if let Some(value) = remote.field(config, b".partialclonefilter")?.last()
+                && *value != b"auto"
+            {
                 receive::blob_filter(value)?;
             }
             if remote.field(config, b".tagopt")?.last().is_some_and(|v| !matches!(*v, b"--tags" | b"--no-tags")) {
@@ -470,63 +472,7 @@ fn execute_for<H: HashKind>(
     if opts.include.is_empty() {
         opts.include = remote.field(config, b".negotiationinclude")?.into_iter().map(<[u8]>::to_vec).collect();
     }
-    let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
-    let configured_filter = configured_filter.filter(|_| !opts.no_filter);
-    let promisor = layout.partial_clone.as_deref() == Some(remote.name)
-        || std::str::from_utf8(remote.name)
-            .ok()
-            .map(|name| config.boolean(&format!("remote.{name}.promisor"), false))
-            .transpose()?
-            .unwrap_or(false);
-    // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
-    if (opts.filter.is_some() || opts.auto_filter)
-        && !config::names(config).contains(remote.name)
-        && (!transfer::promisor::literal_url(remote.name) || remote.name != remote.url)
-    {
-        return Err(Error::unsupported("filtered fetch without a safe remote URL"));
-    }
-    opts.register = (opts.filter.is_some() || opts.auto_filter) && (!promisor || configured_filter.is_none());
-    if opts.register && !promisor && !opts.dry_run {
-        receive::check_upgrade(config)?;
-    }
-    if promisor
-        && opts.filter.is_none()
-        && !opts.auto_filter
-        && let Some(raw) = configured_filter
-    {
-        opts.auto_filter = raw == b"auto";
-        if !opts.auto_filter {
-            opts.filter = Some(receive::blob_filter(raw)?);
-        }
-    }
-    // A secondary promisor can have no default filter. A normal fetch
-    // from it must still accept previously promised, unchanged blobs.
-    opts.existing_promises = !opts.auto_filter && opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
-    if opts.prune_tags.is_none() {
-        let default = config.boolean("fetch.prunetags", false)?;
-        opts.prune_tags = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
-            config.boolean(&format!("remote.{name}.prunetags"), default)?
-        } else {
-            default
-        });
-    }
-    if opts.prune.is_none() {
-        let default = config.boolean("fetch.prune", false)?;
-        opts.prune = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
-            config.boolean(&format!("remote.{name}.prune"), default)?
-        } else {
-            default
-        });
-    }
-    if opts.tags == Tags::Auto
-        && let Some(value) = remote.field(config, b".tagopt")?.last()
-    {
-        opts.tags = match *value {
-            b"--tags" => Tags::All,
-            b"--no-tags" => Tags::None,
-            _ => return Err(Error::unsupported("remote tag policy")),
-        };
-    }
+    remote_policy(ctx, &remote, &mut opts)?;
     // The two arguments `tag NAME` are one explicit, updating refspec.
     let mut expanded = Vec::new();
     let mut specs = if rest.as_slice().contains(&b"tag".as_slice()) {
@@ -584,20 +530,13 @@ fn execute_for<H: HashKind>(
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
-    let Some(mut peer) =
-        transfer::contact(config, &ctx.cwd, (remote.name, &remote.url), upload, None, None, opts.verbose)?
+    let Some(peer) = transfer::contact(config, &ctx.cwd, (remote.name, &remote.url), upload, None, None, opts.verbose)?
     else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return failed_transfer::<H>(ctx, &opts, error);
     };
-    if opts.auto_filter {
-        let offered = match &mut peer {
-            transfer::source::Peer::Wire(wire) => transfer::promisor::negotiate(config, wire, None)?,
-            _ => None,
-        };
-        opts.filter = Some(transfer::promisor::automatic(offered)?);
-    }
-    let peer = server.apply(peer)?;
+    let mut peer = server.apply(peer)?;
+    automatic_filter(config, &mut opts, &mut peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured, observed };
     let mut output = Vec::new();
     let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
@@ -609,6 +548,69 @@ fn execute_for<H: HashKind>(
         maintain(ctx, maintenance);
     }
     Ok(status)
+}
+
+fn automatic_filter(config: &fori_repo::Config, opts: &mut Options, peer: &mut transfer::source::Peer) -> Result<()> {
+    if opts.auto_filter {
+        let offered = match peer {
+            transfer::source::Peer::Wire(wire) => transfer::promisor::negotiate(config, wire, None)?,
+            _ => None,
+        };
+        opts.filter = Some(transfer::promisor::automatic(offered)?);
+    }
+    Ok(())
+}
+
+fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> Result<()> {
+    let config = &ctx.repo.config;
+    let name = std::str::from_utf8(remote.name).ok();
+    let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied().filter(|_| !opts.no_filter);
+    let promisor = ctx.repo.layout.partial_clone.as_deref() == Some(remote.name)
+        || name.map(|name| config.boolean(&format!("remote.{name}.promisor"), false)).transpose()?.unwrap_or(false);
+    // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
+    if (opts.filter.is_some() || opts.auto_filter)
+        && !config::names(config).contains(remote.name)
+        && (!transfer::promisor::literal_url(remote.name) || remote.name != remote.url)
+    {
+        return Err(Error::unsupported("filtered fetch without a safe remote URL"));
+    }
+    opts.register = (opts.filter.is_some() || opts.auto_filter) && (!promisor || configured_filter.is_none());
+    if opts.register && !promisor && !opts.dry_run {
+        receive::check_upgrade(config)?;
+    }
+    if promisor
+        && opts.filter.is_none()
+        && !opts.auto_filter
+        && let Some(raw) = configured_filter
+    {
+        opts.auto_filter = raw == b"auto";
+        if !opts.auto_filter {
+            opts.filter = Some(receive::blob_filter(raw)?);
+        }
+    }
+    // A secondary promisor can have no default filter. A normal fetch
+    // from it must still accept previously promised, unchanged blobs.
+    opts.existing_promises = !opts.auto_filter && opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
+    for (key, setting) in [("prune", &mut opts.prune), ("prunetags", &mut opts.prune_tags)] {
+        if setting.is_none() {
+            let default = config.boolean(&format!("fetch.{key}"), false)?;
+            *setting = Some(if let Some(name) = name {
+                config.boolean(&format!("remote.{name}.{key}"), default)?
+            } else {
+                default
+            });
+        }
+    }
+    if opts.tags == Tags::Auto
+        && let Some(value) = remote.field(config, b".tagopt")?.last()
+    {
+        opts.tags = match *value {
+            b"--tags" => Tags::All,
+            b"--no-tags" => Tags::None,
+            _ => return Err(Error::unsupported("remote tag policy")),
+        };
+    }
+    Ok(())
 }
 
 fn maintenance_options(ctx: &Context<'_>, opts: &Options) -> Result<Option<(bool, bool)>> {
@@ -702,38 +704,7 @@ fn fetch_many(
             Format::Sha256 => fetch_head::<Sha256>(ctx, &[], b"", false)?,
         }
     }
-    let mut child: Vec<OsString> = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
-    // Git builtin/fetch.c:add_options_to_argv canonicalizes aliases and
-    // flag order. The resulting command is visible in tracking reflogs.
-    for (enabled, flag) in [
-        (opts.dry_run, "--dry-run"),
-        (opts.prune == Some(true), "--prune"),
-        (opts.prune == Some(false), "--no-prune"),
-        (opts.prune_tags == Some(true), "--prune-tags"),
-        (opts.prune_tags == Some(false), "--no-prune-tags"),
-        (opts.update_head, "--update-head-ok"),
-        (opts.force, "--force"),
-        (opts.keep, "--keep"),
-        (opts.no_recurse, "--no-recurse-submodules"),
-        (opts.tags == Tags::All, "--tags"),
-        (opts.tags == Tags::None, "--no-tags"),
-        (opts.verbose, "-v"),
-        (opts.quiet, "-q"),
-        (opts.no_head, "--no-write-fetch-head"),
-        (opts.porcelain, "--porcelain"),
-    ] {
-        if enabled {
-            child.push(flag.into());
-        }
-    }
-    for value in &opts.server {
-        let mut arg = OsString::from("--server-option=");
-        arg.push(OsStr::from_bytes(value));
-        child.push(arg);
-    }
-    if parallel {
-        child.push("--end-of-options".into());
-    }
+    let child = child_args(opts, parallel);
     if !opts.quiet && !opts.porcelain {
         for name in names {
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
@@ -768,6 +739,44 @@ fn fetch_many(
         status = ExitStatus::Failure;
     }
     Ok(status)
+}
+
+fn child_args(opts: &Options, parallel: bool) -> Vec<OsString> {
+    let mut child: Vec<OsString> = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
+    // Git builtin/fetch.c:add_options_to_argv canonicalizes aliases and
+    // flag order. The resulting command is visible in tracking reflogs.
+    for (enabled, flag) in [
+        (opts.dry_run, "--dry-run"),
+        (opts.prune == Some(true), "--prune"),
+        (opts.prune == Some(false), "--no-prune"),
+        (opts.prune_tags == Some(true), "--prune-tags"),
+        (opts.prune_tags == Some(false), "--no-prune-tags"),
+        (opts.update_head, "--update-head-ok"),
+        (opts.force, "--force"),
+        (opts.keep, "--keep"),
+        (opts.recursion == Some(Mode::Yes), "--recurse-submodules"),
+        (opts.no_recurse, "--no-recurse-submodules"),
+        (opts.recursion == Some(Mode::Demand), "--recurse-submodules=on-demand"),
+        (opts.tags == Tags::All, "--tags"),
+        (opts.tags == Tags::None, "--no-tags"),
+        (opts.verbose, "-v"),
+        (opts.quiet, "-q"),
+        (opts.no_head, "--no-write-fetch-head"),
+        (opts.porcelain, "--porcelain"),
+    ] {
+        if enabled {
+            child.push(flag.into());
+        }
+    }
+    for value in &opts.server {
+        let mut arg = OsString::from("--server-option=");
+        arg.push(OsStr::from_bytes(value));
+        child.push(arg);
+    }
+    if parallel {
+        child.push("--end-of-options".into());
+    }
+    child
 }
 
 fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
@@ -946,8 +955,7 @@ fn fetch<H: HashKind>(
         Vec::new()
     };
     let mut deletions = Vec::with_capacity(stale.len());
-    let mut displayed = false;
-    for (name, id) in &stale {
+    for (name, _) in &stale {
         let name = RefName::qualified(name)?;
         deletions.push(Edit {
             name,
@@ -956,32 +964,8 @@ fn fetch<H: HashKind>(
             follow: Follow::NoDeref,
             message: b"fetch: prune",
         });
-        if !opts.quiet {
-            if opts.porcelain {
-                porcelain(out, b'-', *id, Id::null(), name.as_bytes());
-            } else {
-                let mut err = io::stderr().lock();
-                if !displayed {
-                    let _ = writeln!(
-                        err,
-                        "From {}",
-                        String::from_utf8_lossy(display_url(&transfer::anonymize(&remote.url)))
-                    );
-                    displayed = true;
-                }
-                let _ = writeln!(
-                    err,
-                    " - [deleted]         (none)     -> {}",
-                    String::from_utf8_lossy(pretty_ref(name.as_bytes()))
-                );
-            }
-        }
     }
-    if !opts.quiet && !stale.is_empty() {
-        let mut warnings = Vec::new();
-        transfer::map::dangling(&*refs, &stale, opts.dry_run, b"   ", &mut warnings)?;
-        let _ = io::stderr().write_all(&warnings);
-    }
+    let displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
     // A graph row is not proof that the commit still exists after an alternate changes.
     if (opts.existing_promises || opts.filter.is_some()) && !opts.refetch {
         let history = crate::ranges::history(ctx, &store)?;
@@ -1341,6 +1325,33 @@ fn display_url(mut url: &[u8]) -> &[u8] {
         url = shorter;
     }
     if url.len() > 5 { url.strip_suffix(b".git").unwrap_or(url) } else { url }
+}
+
+fn report_prune<H: HashKind>(
+    out: &mut Vec<u8>,
+    opts: &Options,
+    url: &[u8],
+    refs: &dyn fori_refs::RefStore<H>,
+    stale: &[(Vec<u8>, Id<H>)],
+) -> Result<bool> {
+    if opts.quiet || stale.is_empty() {
+        return Ok(false);
+    }
+    let mut err = io::stderr().lock();
+    if !opts.porcelain {
+        let _ = writeln!(err, "From {}", String::from_utf8_lossy(display_url(&transfer::anonymize(url))));
+    }
+    for (name, id) in stale {
+        if opts.porcelain {
+            porcelain(out, b'-', *id, Id::null(), name);
+        } else {
+            let _ = writeln!(err, " - [deleted]         (none)     -> {}", String::from_utf8_lossy(pretty_ref(name)));
+        }
+    }
+    let mut warnings = Vec::new();
+    transfer::map::dangling(refs, stale, opts.dry_run, b"   ", &mut warnings)?;
+    let _ = err.write_all(&warnings);
+    Ok(!opts.porcelain)
 }
 
 fn report<H: HashKind>(

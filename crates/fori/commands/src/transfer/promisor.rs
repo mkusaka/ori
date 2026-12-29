@@ -187,11 +187,12 @@ pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids
 /// Collect before opening a connection. A reader may pass repeated IDs or
 /// objects already available through an alternate.
 pub(crate) fn missing<H: HashKind>(store: &ObjectStore<H>, mut ids: Vec<Id<H>>) -> Result<Vec<Id<H>>> {
-    if ids.is_empty() {
-        return Ok(ids);
-    }
     ids.sort_unstable();
     ids.dedup();
+    missing_in_order(store, ids)
+}
+
+fn missing_in_order<H: HashKind>(store: &ObjectStore<H>, mut ids: Vec<Id<H>>) -> Result<Vec<Id<H>>> {
     let mut present = Vec::new();
     store.probe(&ids, &mut present)?;
     let mut present = present.into_iter();
@@ -222,8 +223,11 @@ pub(crate) fn download_from<H: HashKind>(
     ids: Vec<Id<H>>,
     accepted: &[u8],
 ) -> Result<Option<fori_odb::ReceivedPack<H>>> {
-    let ids = missing(store, ids)?;
+    // Report the first missing object in traversal order, but send sorted wants.
+    let mut ids = missing_in_order(store, ids)?;
     let Some(&first) = ids.first() else { return Ok(None) };
+    ids.sort_unstable();
+    ids.dedup();
     if ids.len() > 50_000 {
         return Err(Error::unsupported("multiple lazy fetch batches"));
     }
@@ -282,10 +286,10 @@ pub(crate) fn download_from<H: HashKind>(
         match fori_core::trace::with_packet_identity("fetch", attempt) {
             Ok(pack) => return Ok(pack),
             Err(error) if matches!(error.reason(), Reason::Unsupported(_)) => return Err(error),
-            Err(error) => last = Some((name, error)),
+            Err(error) => last = Some(error),
         }
     }
-    let Some((name, error)) = last else { return Ok(None) };
+    let Some(error) = last else { return Ok(None) };
     eprintln!("fatal: {error}");
-    Err(Error::invalid(format!("could not fetch {first} from promisor remote '{}'", String::from_utf8_lossy(name))))
+    Err(Error::invalid(format!("could not fetch {first} from promisor remote")))
 }

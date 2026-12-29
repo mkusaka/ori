@@ -431,6 +431,22 @@ def manual_wants(r):
                        data=blob+b'--not\n'+r.setup('rev-parse', negative)+b'\n')
 
 
+def offline_promisor(r):
+    seed(r)
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--no-local', '--filter=blob:none', '.', '../lazy')
+    r.setup('-C', '../lazy', 'remote', 'set-url', 'origin', '../absent')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    assert b'?' in r.setup('-C', '../lazy', 'rev-list', '--objects', '--missing=print', 'HEAD')
+    yield step('-C', '../lazy', 'diff', 'HEAD^', 'HEAD')
+    yield step('-C', '../lazy', 'push', '../sink', 'main')
+    assert not r.setup('-C', '../sink', 'for-each-ref')
+    assert not r.setup('-C', '../sink', 'cat-file', '--batch-all-objects', '--batch-check')
+    yield step('-C', '../lazy', 'push', 'origin', 'main')
+
+
 def lazy_diff(r):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -1238,6 +1254,39 @@ def fetch_renamed_default(r):
     yield step('fetch', '--prune', '--dry-run', 'source')
     yield step('fetch', '--prune', 'source')
     yield step('pull', '--ff-only', 'source', 'main')
+
+
+def recursive_policy(r, all_remotes=False):
+    seed(r)
+    r.env.update(GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_REF_FORMAT=r.setup('rev-parse', '--show-ref-format').decode().strip())
+    r.setup('init', '-q', '-b', 'main', 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--no-local', '--filter=blob:none',
+            '--recurse-submodules', '.', '../client')
+    r.setup('clone', '-q', '.', '../other')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    r.setup(*client, 'remote', 'add', 'other', '../other')
+    for name, prune, tags in [('origin', 'true', '--no-tags'), ('other', 'false', '--tags')]:
+        r.setup(*client, 'config', 'remote.'+name+'.prune', prune)
+        r.setup(*client, 'config', 'remote.'+name+'.tagOpt', tags)
+        r.setup(*client, 'update-ref', 'refs/remotes/'+name+'/old', 'HEAD')
+    assert r.setup(*client, 'config', 'remote.origin.partialclonefilter').strip() == b'blob:none'
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'second')
+    r.write('a', b'promised\n')
+    r.setup('commit', '-qam', 'update')
+    r.setup('tag', 'omit')
+    r.setup('-C', '../other', 'tag', 'take')
+    flags = ['--all'] if all_remotes else ['--multiple', 'origin', 'other']
+    yield step(*client, 'fetch', '--recurse-submodules', *flags)
+    assert r.setup(*client, 'tag').splitlines() == [b'take']
+    assert r.setup(*client, 'for-each-ref', '--format=%(refname)', 'refs/remotes/*/old').splitlines() == [b'refs/remotes/other/old']
+    assert r.setup(*client, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../client/sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+    assert b'?'+r.setup('rev-parse', 'HEAD:a').strip() in r.setup(*client, 'rev-list', '--objects', '--missing=print', 'origin/main')
 
 
 def fetch_parallel_actions(r):
@@ -2987,6 +3036,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
          'fetch.maintenance': fetch_maintenance,
+         'fetch.recursive-policy': recursive_policy,
+         'fetch.recursive-all': lambda r: recursive_policy(r, True),
+         'push.offline-promisor': offline_promisor,
          'fetch.linked-branch': fetch_linked_branch,
          'fetch.readonly': fetch_readonly,
          'fetch.renamed-default': fetch_renamed_default,

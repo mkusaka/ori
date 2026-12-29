@@ -174,7 +174,13 @@ pub(crate) fn open_push(
         }
         return helper::start(config, cwd, &name, &address, alias)?.connect(true);
     }
-    endpoint.open_push_version(cwd, &ssh, version, receive).map_err(transport_error)
+    endpoint.open_push_version(cwd, &ssh, version, receive).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            Error::invalid(INITIAL_CONTACT)
+        } else {
+            transport_error(error)
+        }
+    })
 }
 
 pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {

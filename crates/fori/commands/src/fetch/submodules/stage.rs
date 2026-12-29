@@ -52,6 +52,7 @@ pub(crate) struct Pending<H: HashKind> {
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
+    stale: Vec<(Vec<u8>, Id<H>)>,
     action: Vec<u8>,
     name: Vec<u8>,
     url: Vec<u8>,
@@ -115,12 +116,12 @@ pub(super) fn prepare<H: HashKind>(
     let Request { action, opts, remote, specs, configured, observed } = request;
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
-        || opts.filter.is_some()
+        || opts.integrate != crate::fetch::Integration::None
+            && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
+        || opts.auto_filter && opts.filter.is_none()
         || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
-        || opts.prune == Some(true)
         || opts.prefetch
         || opts.set_upstream
-        || opts.existing_promises
         || opts.register
         || opts.refetch
     {
@@ -140,7 +141,28 @@ pub(super) fn prepare<H: HashKind>(
     }
     let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
+    let stale = if opts.prune == Some(true) {
+        list.stale(
+            &*refs,
+            if specs.is_empty() { &configured } else { &specs },
+            false,
+            opts.refmap && configured.is_empty(),
+        )?
+    } else {
+        Vec::new()
+    };
+    if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
+        return Err(Error::invalid("tracking reference changed during transfer"));
+    }
     let mut options = receive::options::<H>(ctx, true)?;
+    options.existing_promises = opts.existing_promises;
+    if let Some(filter) = opts.filter {
+        options.filter = filter;
+        if !session.supports_filter() {
+            eprintln!("warning: filtering not recognized by server, ignoring");
+        }
+        options.promisor(Vec::new());
+    }
     if opts.update_shallow {
         options.stage_shallow(scratch.path());
     }
@@ -155,7 +177,11 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    packs.extend(receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied())?);
+    let received = receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied());
+    if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
+        invalidate_head::<H>(ctx, &opts)?;
+    }
+    packs.extend(received?);
     let backfill;
     if plan.follow_tags {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
@@ -322,6 +348,7 @@ pub(super) fn prepare<H: HashKind>(
         shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
+        stale,
         action: action.to_vec(),
         name: remote.name.to_vec(),
         url: remote.url.clone(),
@@ -397,6 +424,14 @@ fn staged_store<H: HashKind>(ctx: &Context<'_>, scratch: &Claimed) -> Result<Obj
     ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })
 }
 
+// Only a failed transfer invalidates the receipt, never an unsupported preflight.
+fn invalidate_head<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<()> {
+    if !opts.append && !opts.no_head && !opts.dry_run && opts.integrate == crate::fetch::Integration::None {
+        fetch_head::<H>(ctx, &[], b"", false)?;
+    }
+    Ok(())
+}
+
 impl<H: HashKind> Pending<H> {
     pub(crate) fn store(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
         staged_store(ctx, &self.scratch)
@@ -424,15 +459,25 @@ impl<H: HashKind> Pending<H> {
         }
         let mut options = receive::options::<H>(ctx, self.opts.keep)?;
         options.explicit_keep(self.opts.keep);
+        if self.opts.filter.is_some() {
+            options.promisor(Vec::new());
+        }
         let prepared = if let Some(boundary) = &self.shallow {
             options.stage_shallow(self.scratch.path());
             Some(effects::shallow::prepare(boundary)?)
         } else {
             None
         };
+        let mut installed = Vec::new();
         for pack in &self.packs {
             let path = self.scratch.path().join("pack").join(format!("pack-{}.pack", pack.checksum));
-            receive::install_staged(&options, &store, pack, &path)?;
+            match receive::install_staged(&options, &store, pack, &path) {
+                Err(error) if super::super::wire_failure(&error) => {
+                    invalidate_head::<H>(ctx, &self.opts)?;
+                    return Err(error);
+                }
+                result => installed.extend(result?),
+            }
         }
         if let Some(prepared) = prepared {
             prepared.commit(&store)?;
@@ -441,11 +486,29 @@ impl<H: HashKind> Pending<H> {
             fetch_head(ctx, &rows, &self.url, self.opts.append)?;
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
-        updates::publish(ctx, &*refs, &self.action, &rows, &[], mode)?;
+        let mut deletions = self
+            .stale
+            .iter()
+            .map(|(name, id)| {
+                Ok(fori_refs::Edit {
+                    name: RefName::qualified(name)?,
+                    change: fori_refs::Change::Delete,
+                    expected: fori_refs::Expected::Id(*id),
+                    follow: fori_refs::Follow::NoDeref,
+                    message: b"fetch: prune",
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let displayed = super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale)?;
+        if !self.opts.atomic && !self.opts.dry_run && !deletions.is_empty() {
+            updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
+            deletions.clear();
+        }
+        updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode)?;
         if let Some(head) = self.head {
             updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
         }
-        report(out, &self.opts, &rows, &self.url, false, &self.widths, &Default::default());
+        report(out, &self.opts, &rows, &self.url, displayed, &self.widths, &Default::default());
         for child in self.children {
             child.publish(out)?;
         }

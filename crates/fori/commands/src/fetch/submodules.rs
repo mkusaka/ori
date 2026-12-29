@@ -135,8 +135,8 @@ fn task_args(opts: &Options, mode: Mode) -> Vec<OsString> {
     let mut args = Vec::new();
     for (enabled, flag) in [
         (opts.dry_run, "--dry-run"),
-        (true, "--no-prune"),
-        (true, "--no-prune-tags"),
+        (true, if opts.prune == Some(true) { "--prune" } else { "--no-prune" }),
+        (true, if opts.prune_tags == Some(true) { "--prune-tags" } else { "--no-prune-tags" }),
         (opts.update_head, "--update-head-ok"),
         (opts.force, "--force"),
         (opts.keep, "--keep"),
@@ -192,20 +192,18 @@ impl<H: HashKind> Task<H> {
         let action = super::action(b"fetch", &args);
         opts.default_mode = Some(configured(&ctx, opts.default_mode)?);
         let config = &ctx.repo.config;
-        if config.boolean("fetch.writecommitgraph", false)?
-            || config.boolean("fetch.prune", false)?
-            || children::partial(&ctx.repo)
-        {
+        if config.boolean("fetch.writecommitgraph", false)? {
             return Err(Error::unsupported("recursive child fetch policy"));
         }
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), None)?;
         if !config::names(config).contains(remote.name) {
             return Err(Error::invalid("missing configured submodule remote"));
         }
-        let configured =
-            remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
+        super::remote_policy(&ctx, &remote, &mut opts)?;
+        let configured = configured_specs(config, &remote, &opts)?;
         let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
-        let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        super::automatic_filter(config, &mut opts, &mut peer)?;
         let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed };
         let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?
             .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
@@ -324,6 +322,8 @@ fn children<H: HashKind>(
                 }
             }),
             default_mode: Some(mode),
+            prune: opts.prune,
+            prune_tags: opts.prune_tags,
             tags: opts.tags,
             force: opts.force,
             keep: opts.keep,
@@ -363,6 +363,19 @@ fn children<H: HashKind>(
     Ok(planned)
 }
 
+fn configured_specs<'a>(
+    config: &'a fori_repo::Config,
+    remote: &'a config::Remote<'a>,
+    opts: &Options,
+) -> Result<Vec<super::Spec<'a>>> {
+    let mut configured =
+        remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
+    if opts.prune_tags == Some(true) {
+        configured.push(super::Spec::fetch(b"refs/tags/*:refs/tags/*")?);
+    }
+    Ok(configured)
+}
+
 /// --multiple must not truncate FETCH_HEAD or print the first remote
 /// until every child of every selected remote has been checked.
 pub(super) fn multiple<H: HashKind>(
@@ -373,38 +386,27 @@ pub(super) fn multiple<H: HashKind>(
     jobs: usize,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
-    for name in names {
-        let config = &ctx.repo.config;
-        let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
-        if opts.prune.unwrap_or(config.boolean("fetch.prune", false)?)
-            || !remote.field(config, b".prune")?.is_empty()
-            || !remote.field(config, b".partialclonefilter")?.is_empty()
-            || !remote.field(config, b".tagopt")?.is_empty()
-        {
-            return Err(Error::unsupported("recursive multiple fetch policy"));
-        }
-    }
     let results = super::parallel::remotes(ctx, names, jobs, |ctx, name| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
-        let configured =
-            remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
-        let child = opts.clone();
-        let mut args = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
-        if jobs > 1 {
-            args.push("--end-of-options".into());
-        }
+        let mut child = opts.clone();
+        child.append = true;
+        super::remote_policy(ctx, &remote, &mut child)?;
+        let configured = configured_specs(config, &remote, &child)?;
+        let mut args = super::child_args(opts, jobs > 1);
         args.push(name.clone());
         let action = super::action(b"fetch", &args);
+        let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
+        let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {
-            observed: updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?,
+            observed,
             action: inherited.unwrap_or(&action),
             opts: child,
             remote: &remote,
             specs: Vec::new(),
             configured,
         };
-        let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
         stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)
     })?;
     let mut plans = Vec::new();
