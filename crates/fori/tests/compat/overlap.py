@@ -220,12 +220,14 @@ FOPEN(fopen64)
 '''
 
 
-def build_trace(base, *, io_errors=False):
+def build_trace(base, *, io_errors=False, durability=False):
     lib = base / 'trace.so'
     darwin = sys.platform == 'darwin'
     flags = ['-dynamiclib'] if darwin else ['-shared', '-ldl']
-    if io_errors:
+    if io_errors or durability:
         flags += ['-DIO_ERRORS', '-I', str(Path(__file__).resolve().parent)]
+    if durability:
+        flags += ['-DDURABILITY']
     sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
     return {'DYLD_INSERT_LIBRARIES' if darwin else 'LD_PRELOAD': str(lib)}
 

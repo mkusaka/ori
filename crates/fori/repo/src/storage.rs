@@ -112,7 +112,6 @@ fn fsync_method(config: &Config) -> Result<FsyncMethod> {
         None => Ok(FsyncMethod::default()),
         Some(Some(s)) if s.eq_ignore_ascii_case(b"fsync") => Ok(FsyncMethod::Fsync),
         Some(Some(s)) if s.eq_ignore_ascii_case(b"batch") => Ok(FsyncMethod::Batch),
-        #[cfg(target_os = "macos")]
         Some(Some(s)) if s.eq_ignore_ascii_case(b"writeout-only") => Ok(FsyncMethod::WriteoutOnly),
         _ => Err(Error::unsupported("core.fsyncMethod")),
     }
@@ -159,11 +158,7 @@ mod tests {
         assert_eq!(storage.fsync_method, FsyncMethod::Batch);
         assert!(storage.fsync_loose && storage.fsync_index && storage.fsync_reference);
         c.parse(source(), b"[core]\nfsyncMethod=writeout-only\n")?;
-        if cfg!(target_os = "macos") {
-            assert_eq!(Storage::new(&c)?.fsync_method, FsyncMethod::WriteoutOnly);
-        } else {
-            assert!(Storage::new(&c).is_err());
-        }
+        assert_eq!(Storage::new(&c)?.fsync_method, FsyncMethod::WriteoutOnly);
         for invalid in [b"fsyncMethod=other".as_slice(), b"fsyncMethod"] {
             c.parse(source(), &[b"[core]\n", invalid].concat())?;
             assert!(Storage::new(&c).is_err());

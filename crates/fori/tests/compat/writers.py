@@ -128,6 +128,7 @@ LOCAL_WRITERS = {
 }
 
 IO_COMMANDS = {
+    'archive-remote': 'archive --remote=. --format=tar -o out/head.tar HEAD',
     **LOCAL_WRITERS,
     'mv-batch': 'mv -f two three out',
     'module-move': 'mv sub out',
@@ -288,7 +289,10 @@ def retry_state(r, algorithm):
 
 
 def check_first_failure(r, writer, result):
-    if writer in STASH_PUSH + STASH_POP + ('stash-save', 'stash-pop'):
+    if writer == 'reset-hard' and r.git('reflog -1 --format=%gs HEAD') == b'reset: moving to HEAD':
+        check_publication(r, writer)
+        r.reset_published = r.oid('ORIG_HEAD') == r.oid('HEAD') == r.oid('keep-tip')
+    elif writer in STASH_PUSH + STASH_POP + ('stash-save', 'stash-pop'):
         tip = r.run('rev-parse --verify refs/stash')
         if not tip.returncode and tip.stdout.strip() in result.stderr and b'stash@{0}' in result.stderr:
             if r.git('rev-parse stash@{0}') != tip.stdout.strip() or r.run('show stash@{0}:two').stdout != b'saved\n':
@@ -312,10 +316,12 @@ ACCEPTED_RETRY = {
     'stash-reset': 'A clean retry need not repeat the interrupted reset metadata update.',
     'pop-staged': 'The restored file can remain staged if the first unstage failed.',
     'reset-log': 'Retry can repeat the HEAD line written before the branch log failed.',
+    'reset-table': 'Retry after table publication can repeat the same HEAD reset record during compaction.',
+    'rebase-detached': 'With the same pending journal both clients require explicit continuation of the original branch.',
 }
 
 
-def stash_view(image):
+def logical_refs(image):
     # Compare logical records across different compaction boundaries, including unrelated logs.
     view = image.copy()
     root = 'repo/.git/reftable/'
@@ -342,7 +348,7 @@ def stash_view(image):
 
 
 def stash_difference(r, expected, actual, path):
-    old, new = stash_view(expected), stash_view(actual)
+    old, new = logical_refs(expected), logical_refs(actual)
     saved = old['references'][b'refs/stash'][1]
     if r.first_stash != saved or saved not in r.git('reflog show --format=%H stash').splitlines():
         return None
@@ -380,6 +386,14 @@ def retry_difference(r, writer, path, changed, expected, actual):
         mode, lines = expected[log]
         if actual[log] == (mode, lines + lines.splitlines(keepends=True)[-1]):
             return 'reset-log'
+    if (writer == 'reset-hard' and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock')
+            and getattr(r, 'reset_published', False)):
+        old, new = logical_refs(expected), logical_refs(actual)
+        mode, lines = old[log]
+        if lines[-1] and lines[-1][-1].strip() == b'reset: moving to HEAD':
+            old[log] = mode, lines + [lines[-1]]
+            if old == new:
+                return 'reset-table'
     if not hasattr(r, 'first_stash'):
         return None
     if writer in STASH_PUSH + ('stash-save',):
@@ -817,7 +831,9 @@ def prepare(r, name):
             (r.root/path).write_bytes(content)
         return IO_COMMANDS[name], data
     if name in IO_COMMANDS and not name.startswith('module-'):
-        if name in LOCAL_WRITERS:
+        if name == 'archive-remote':
+            (r.root/'out').mkdir()
+        elif name in LOCAL_WRITERS:
             if name in STASH_PUSH + STASH_POP:
                 (r.root/'two').write_bytes(b'saved\n')
                 (r.root/'extra').write_bytes(b'untracked edit\n')

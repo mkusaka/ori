@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -524,6 +525,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+            if io_site and io_site[0] in ('close', 'unlink', 'rmdir') and not p.returncode:
+                print('successful fault', 'Git' if oracle else 'fori', writer, io_site, flush=True)
             if io_site and writer == 'fetch' and not p.returncode and (
                     (writer, io_site[0], io_site[2]) in io_errors.EQUIVALENT
                     or io_site[2] == '.git/refs/remotes/origin/HEAD'):
@@ -631,6 +634,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_publication(r, writer)
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
                     writers.check_first_failure(r, writer, p)
+                    if io_site and io_site[0] in ('write', 'close') and io_site[2] == '.git/reftable/tables.list.lock':
+                        tables = r.dot/'reftable'
+                        listed = (tables/'tables.list').read_text().splitlines()
+                        if any(path.name not in listed for path in tables.glob('*.ref')):
+                            raise RuntimeError('failed list draft stranded a table')
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
@@ -645,12 +653,26 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('missing late deletion warning')
                     print(writer, 'deletion committed; verified surviving stash, no second deletion', flush=True)
                 elif interrupted_io:
+                    # Compare a fresh invocation from the very same interrupted state.
+                    detached = (not oracle and writer == 'rebase-ff' and io_site
+                                and io_site[2].startswith('.git/reftable/') and p.returncode == 128
+                                and observed == published and r.oid('main') == r.oid('ORIG_HEAD') == tip
+                                and r.run('symbolic-ref -q HEAD').returncode == 1
+                                and r.git('reflog -1 --format=%gs HEAD') == b'rebase (start): checkout topic'
+                                and b'rebase --continue' in p.stderr and b'rebase --abort' in p.stderr)
+                    if detached:
+                        copy = shutil.copytree(r.root, base/'restart', symlinks=True)
+                        peer = r.run(cmd, data, cwd=copy)
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if retry.returncode < 0:
                         raise RuntimeError(('retry signal', retry.returncode))
                     if retry.returncode:
-                        retry_error = ('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160])
+                        reason = 'retry'
+                        if (detached and retry.returncode == peer.returncode == 128 and b'rebase-merge' in peer.stderr
+                                and b'operation in progress' in retry.stderr and r.oid() == published and r.oid('main') == tip):
+                            reason = 'rebase-detached'
+                        retry_error = (reason, retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160])
                         if r.oid() not in (observed, published):
                             raise RuntimeError(('unexpected retry tip', r.oid()))
                     elif r.oid() != published:

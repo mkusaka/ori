@@ -304,7 +304,9 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     }
     if let Some(path) = opts.output {
         let path = ctx.cwd.join(path);
-        std::fs::write(&path, output).map_err(|e| Error::io("write archive", path, e))?;
+        let mut file = std::fs::File::create(&path).map_err(|e| Error::io("create archive", &path, e))?;
+        file.write_all(&output).map_err(|e| Error::io("write archive", &path, e))?;
+        fori_core::close(file).map_err(|e| Error::io("close archive", path, e))?;
     } else {
         ctx.out.write_all(&output).map_err(output_error)?;
     }

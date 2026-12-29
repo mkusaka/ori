@@ -39,22 +39,26 @@ def unordered_leaf(op, path):
     return op == 'unlink' and (path == 'tables.list' or re.fullmatch(r'0x[0-9a-f]+-0x[0-9a-f]+-#\.ref', path))
 
 
-def sites(log, root):
+def records(log, root):
     # The interposer appends fixed-size records across threads and subprocesses.
     raw = log.read_bytes()
     if len(raw) % 1024:
         raise RuntimeError('short I/O trace')
-    counts = Counter()
     for i in range(0, len(raw), 1024):
         op, path = os.fsdecode(raw[i:i+1024].rstrip(b'\0')).split(' ', 1)
-        if path.startswith('/'):
-            path = os.path.relpath(path, root)
+        yield op, os.path.relpath(path, root) if path.startswith('/') else path
+
+
+def sites(log, root):
+    counts = Counter()
+    for op, path in records(log, root):
         path = re.sub(r'/tmp_objdir-incoming-\w+/', '/tmp_objdir-incoming/', path)
         path = re.sub(r'tmp_objdir-(?:fori-\d+-\d+|transaction-\w+)', 'tmp_objdir', path)
         path = re.sub(r'(^|/)(?:tmp_fori_\d+_\d+|tmp_(?:graph|obj)_\w+)(?= \(deleted\)$|$)', r'\1tmp', path)
         path = re.sub(r'^(two_(?:BASE|LOCAL|REMOTE|BACKUP)_)\d+(?= \(deleted\)$|$)', r'\1#', path)
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
+        path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}\.temp\.\w+$', r'\1#.temp', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
         path = re.sub(r'(^|/)(\.fori-(?:apply|resolution|old|new)-)[0-9a-f]+(?:-\d+)?$', r'\1\2#', path)
         path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
@@ -230,7 +234,7 @@ def purposes(events, writer=None):
     index = 0
     counts = Counter()
     before_patch = writer in ('am-apply', 'pop-untracked', 'stash-pop')
-    for op, _, path in events:
+    for pos, (op, _, path) in enumerate(events):
         if before_patch and op == 'write' and path == 'two':
             before_patch = False
         if before_patch and path in ('.git/index.lock', '.git/index'):
@@ -249,6 +253,10 @@ def purposes(events, writer=None):
             path = '../linked/' + path
         if op in ('link', 'rename') and path.startswith('.git/reftable/0x') and path.endswith('.ref'):
             table = path
+        if not table and op == 'write' and path == '.git/reftable/tables.list.lock':
+            # The native draft is closed before its table is linked into place.
+            table = next((p for action, _, p in events[pos+1:] if action == 'link'
+                          and p.startswith('.git/reftable/0x') and p.endswith('.ref')), None)
         if path in ('.git/reftable/tables.list.lock', '.git/reftable/tables.list') and table:
             yield op, path, table
             if op == 'rename':
@@ -306,6 +314,27 @@ def replays(writer, events):
         yield event, purpose, False
 
 
+def check_edge_output(opts, base, table):
+    import overlap
+    # A small import normally unpacks loose objects and never writes the edge file.
+    site = None
+    for error in (None, *ERRORS):
+        r = overlap.Repo(base/str(error), opts.fori, {}, table, seed=opts.io_seed)
+        cmd, data = writers.prepare(r, 'import-checkpoint')
+        args = overlap.argv(opts.fori, '-c fastimport.unpacklimit=0 ' + cmd + ' --export-pack-edges=../edges')
+        result, events = run(opts.trace_env, r.base, r.root, args, r.env, data,
+                             (*site, error) if error else None, 'import-checkpoint')
+        if not error:
+            if result.returncode or not (r.base/'edges').read_bytes():
+                raise RuntimeError('missing pack edges')
+            site, = [s for s in events if s[0] == 'close' and s[2] == '../edges']
+        elif result.returncode != 128 or b'close pack edges' not in result.stderr:
+            raise RuntimeError(('ignored pack edges close', result.stderr[:160]))
+        writers.check_locks(r)
+        r.git('fsck --full --strict')
+    print('PASS import-checkpoint pack edges close', flush=True)
+
+
 def effects(opts, trial):
     import overlap
     failures = planned = passed = 0
@@ -320,6 +349,8 @@ def effects(opts, trial):
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         for writer in opts.effects:
             try:
+                if writer == 'import-checkpoint':
+                    check_edge_output(opts, base/'edges', refs == 'reftable')
                 baseline = {}
                 candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
@@ -331,6 +362,14 @@ def effects(opts, trial):
                 if writer == 'multi-pick' and sum(
                         op == 'rename' and path == '.git/sequencer/todo' for op, _, path in candidate) != 2:
                     raise RuntimeError('missing initial or advanced sequencer todo')
+                required = {
+                    'archive': ('close', 'out/head.tar'),
+                    'archive-remote': ('close', 'out/head.tar'),
+                    'gc-full': ('fsync', '.git/objects/info/commit-graph.lock'),
+                    'write-tree': ('write', '.git/index.lock'),
+                }.get(writer)
+                if required and not any((op, path) == required for op, _, path in candidate):
+                    raise RuntimeError(('missing mandatory publication site', required))
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
                 if writer == 'repack-bitmap' and not any(op == 'link' and path.endswith('.bitmap')
@@ -355,6 +394,8 @@ def effects(opts, trial):
                         diagnostics = []
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if op == 'write' else None)
+                        if not code and (op, path) == required:
+                            raise RuntimeError('ignored mandatory publication error')
                         if not code and writer == 'clone-claimed' and op == 'close' and path.endswith('/ä'):
                             raise RuntimeError('ignored pathname probe close')
                         if not code and writer == 'clone-claimed' and op == 'link' and '/modules/sub/objects/' in path:
@@ -371,7 +412,10 @@ def effects(opts, trial):
                             raise RuntimeError('ignored journal close')
                         if writer == 'module-add' and path in ('.git/index', '.git/index.lock') and (not code or retry_error):
                             raise RuntimeError(('submodule registration retry failed', code, retry_error))
-                        if writer in ('stash-drop', 'stash-pop') and op == 'rename' and path == '.git/refs/stash':
+                        if retry_error and retry_error[0] == 'rebase-detached':
+                            # check_rebase_restart already verified the original branch and explicit continuation.
+                            retries[writers.ACCEPTED_RETRY['rebase-detached']] += 1
+                        elif writer in ('stash-drop', 'stash-pop') and op == 'rename' and path == '.git/refs/stash':
                             if not code or (writer == 'stash-drop' and retry_error):
                                 raise RuntimeError(('stash rollback failed', code, retry_error))
                             retries['stash rollback verified'] += 1

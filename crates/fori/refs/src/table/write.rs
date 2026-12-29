@@ -36,8 +36,6 @@ impl Publication {
         let sync = settings.sync;
         adjust(self.table.file(), self.table.path(), settings.shared)?;
         adjust(list.file(), list.path(), settings.shared)?;
-        self.table.persist_new(&self.path)?;
-        crate::published();
         list.write_all(prefix)
             .and_then(|()| writeln!(list, "{}", self.name))
             .map_err(|e| Error::io("write tables.list", list.path(), e))?;
@@ -47,6 +45,10 @@ impl Publication {
         if let Some(method) = sync {
             fori_core::fsync_with(list.file(), method).map_err(|e| Error::io("sync tables.list", list.path(), e))?;
         }
+        // A failed list write or close must not strand an unlisted immutable table.
+        let list = list.close()?;
+        self.table.persist_new(&self.path)?;
+        crate::published();
         list.commit()?;
         crate::published();
         Ok(())
