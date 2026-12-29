@@ -99,6 +99,7 @@ impl<H: HashKind> Objects<H> {
                 && !name.ends_with(b"^!")
                 && !name.ends_with(b"^@")
                 && !name.windows(2).any(|p| p == b"..")
+                && (name.contains(&b':') || ranges::parent_range(name)?.is_none())
             {
                 if list.missing != Missing::Error
                     && let Ok(id) = Id::<H>::parse(name)
@@ -185,6 +186,10 @@ impl<H: HashKind> Objects<H> {
                         result.tag_end(ctx, store, name, excluded, &mut buf)?;
                     }
                 }
+                continue;
+            }
+            if let Some((name, _)) = ranges::parent_range(arg)? {
+                result.tag_end(ctx, store, name, inverted, &mut buf)?;
                 continue;
             }
             if let Some(name) = arg.strip_prefix(b"^") {

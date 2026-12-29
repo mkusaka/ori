@@ -192,7 +192,7 @@ fn current<H: HashKind>(refs: &dyn RefStore<H>, name: RefName<'_>) -> Result<Opt
 }
 
 fn resolve<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Id<H>>> {
-    match revision::resolve::<H>(ctx, name) {
+    match revision::original::<H>(ctx, name) {
         Ok(value) => Ok(Some(value.id)),
         Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
             eprintln!("error: failed to resolve '{}' as a valid ref", String::from_utf8_lossy(name));

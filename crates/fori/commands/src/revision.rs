@@ -107,12 +107,20 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
         return Ok(Revision { id, name: None, mode: None });
     }
     let previous;
-    let name = if let Some(count) = name.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
-        let n = number(count)?.checked_sub(1).ok_or_else(missing)?;
-        previous = crate::refs::previous::<H>(ctx, n)?.ok_or_else(missing)?;
-        if let Some(id) = Id::from_hex(&previous) {
-            return Ok(Revision { id, name: None, mode: None });
+    let name = if let Some(rest) = name.strip_prefix(b"@{-") {
+        let end = rest.iter().position(|&b| b == b'}').ok_or_else(missing)?;
+        let (count, tail) = rest.split_at(end);
+        let tail = tail.strip_prefix(b"}").ok_or_else(missing)?;
+        if !tail.is_empty() && !tail.starts_with(b"@{") {
+            return Err(missing());
         }
+        let n = number(count)?.checked_sub(1).ok_or_else(missing)?;
+        let mut branch = crate::refs::previous::<H>(ctx, n)?.ok_or_else(missing)?;
+        if let Some(id) = Id::from_hex(&branch) {
+            return if tail.is_empty() { Ok(Revision { id, name: None, mode: None }) } else { Err(missing()) };
+        }
+        branch.extend_from_slice(tail);
+        previous = branch;
         previous.as_slice()
     } else {
         name
@@ -127,7 +135,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
         let push = suffix.eq_ignore_ascii_case(b"p") || suffix.eq_ignore_ascii_case(b"push");
         if push || suffix.eq_ignore_ascii_case(b"u") || suffix.eq_ignore_ascii_case(b"upstream") {
             let current;
-            let branch = if matches!(branch, b"" | b"HEAD") {
+            let branch = if matches!(branch, b"" | b"@" | b"HEAD") {
                 current = store.resolve(RefName::new(b"HEAD")?)?;
                 current
                     .name
@@ -297,6 +305,9 @@ fn parent<H: HashKind>(
 ) -> Result<Id<H>> {
     let id = peel(objects, replacements, id, b"commit", buf)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
+    if let Some(parents) = replacements.parents(id) {
+        return parents.get(index).copied().ok_or_else(missing);
+    }
     let mut lines = buf.split(|c| *c == b'\n');
     lines.next();
     let parent = lines.map_while(|l| l.strip_prefix(b"parent ")).nth(index).ok_or_else(missing)?;
@@ -470,16 +481,16 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     resolve_as(ctx, arg, Hint::Any, false)
 }
 pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, Source::Original)
+    resolve_using(ctx, arg, hint, report, Source::Logical)
 }
 
-pub(super) fn for_output<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, Source::RevParse)
+pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, Hint::Any, false, Source::Original)
 }
 
 enum Source<'a, H: HashKind> {
     Original,
-    RevParse,
+    Logical,
     Display(&'a ObjectStore<H>),
 }
 
@@ -530,10 +541,14 @@ fn resolve_using<H: HashKind>(
     }
     rev.name = None;
     let owned;
-    let replacements = match source {
-        Source::RevParse => crate::ranges::replacements(ctx)?,
-        _ => Overrides::default(),
+    let mut replacements = match source {
+        Source::Original => Overrides::default(),
+        Source::Logical => crate::ranges::replacements(ctx)?,
+        Source::Display(_) => crate::ranges::display_overrides(ctx)?,
     };
+    if !suffix.is_empty() && !matches!(source, Source::Original) {
+        crate::ranges::read_ancestry(ctx, &mut replacements)?;
+    }
     let objects = if let Source::Display(objects) = source {
         objects
     } else {
@@ -567,7 +582,7 @@ fn resolve_using<H: HashKind>(
                 let mut seen = std::collections::HashMap::new();
                 let mut remaining = n;
                 while remaining != 0 {
-                    if replacements.resolve(rev.id)? != rev.id
+                    if (replacements.parents(rev.id).is_some() || replacements.resolve(rev.id)? != rev.id)
                         && let Some(previous) = seen.insert(rev.id, remaining)
                     {
                         let period = previous.checked_sub(remaining).ok_or_else(missing)?;

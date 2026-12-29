@@ -27,6 +27,10 @@ impl<H: HashKind> Overrides<H> {
         self.grafts.entry(id).or_insert(Some(parents));
     }
 
+    pub fn parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
+        self.grafts.get(&id).map(|parents| parents.as_deref().unwrap_or_default())
+    }
+
     pub fn shallow(&mut self, id: Id<H>) {
         self.grafts.insert(id, None);
     }

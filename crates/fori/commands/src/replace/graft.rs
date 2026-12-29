@@ -11,7 +11,7 @@ pub(super) fn prepare<H: HashKind>(ctx: &Context<'_>, source: &[u8], parents: &[
     let store = ctx.objects::<H>()?;
     let mut scratch = Vec::new();
     let mut commit_id = |id| peel(&store, id, Peel::To(ObjectKind::Commit), &mut scratch).map(|(id, _)| id);
-    let old = commit_id(revision::resolve::<H>(ctx, source)?.id)?;
+    let old = commit_id(revision::original::<H>(ctx, source)?.id)?;
     let mut raw = Vec::new();
     store.read(&old, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
@@ -23,7 +23,7 @@ pub(super) fn prepare<H: HashKind>(ctx: &Context<'_>, source: &[u8], parents: &[
     let mut body = tree.bytes.to_vec();
     for parent in parents {
         body.extend_from_slice(b"parent ");
-        let id = revision::resolve::<H>(ctx, parent)?.id;
+        let id = revision::original::<H>(ctx, parent)?.id;
         if let Some(ids) = &mut named {
             ids.push(id);
         }

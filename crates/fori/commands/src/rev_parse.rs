@@ -443,6 +443,42 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     continue;
                 }
+                if !verify && !spec.contains(&b':') && !spec.starts_with(b"^") {
+                    let selected = crate::ranges::parent_range(spec)?;
+                    if let Some(name) = selected
+                        .map(|(name, _)| name)
+                        .or_else(|| spec.strip_suffix(b"^!"))
+                        .or_else(|| spec.strip_suffix(b"^@"))
+                    {
+                        let count = match layout.format {
+                            Format::Sha1 => parent_count::<Sha1>(ctx, name)?,
+                            Format::Sha256 => parent_count::<Sha256>(ctx, name)?,
+                        };
+                        if selected.is_some_and(|(_, i)| i >= count) {
+                            return Err(Error::invalid("invalid parent number"));
+                        }
+                        let exclude = !spec.ends_with(b"^@");
+                        let mut emit = |name: &[u8], negative: bool| -> Result<()> {
+                            let mut value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
+                            if !value.is_empty() {
+                                if negative != negate {
+                                    value.insert(0, b'^');
+                                }
+                                line(&value);
+                            }
+                            Ok(())
+                        };
+                        if exclude {
+                            emit(name, false)?;
+                        }
+                        for i in 0..count {
+                            if selected.is_none_or(|(_, index)| index == i) {
+                                emit(&[name, format!("^{}", i + 1).as_bytes()].concat(), exclude)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let arg_spec = spec.strip_prefix(b"^").unwrap_or(spec);
                 let resolved = match ctx.repo.layout.format {
                     Format::Sha1 => render::<Sha1>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha1_index),
@@ -751,6 +787,14 @@ fn cached_ancestor<H: HashKind>(ctx: &Context<'_>, spec: &[u8], err: Error, veri
     Ok(history.id(pos)?.hex().as_bytes().to_vec())
 }
 
+fn parent_count<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<usize> {
+    let store = ctx.objects::<H>()?;
+    let tip = crate::ranges::commit(ctx, &store, name)?;
+    let mut history = crate::ranges::history(ctx, &store)?;
+    let pos = history.position(tip)?;
+    Ok(history.get(pos)?.parents.len())
+}
+
 fn resolve(
     ctx: &Context<'_>,
     spec: &[u8],
@@ -776,7 +820,7 @@ fn render<H: HashKind>(
 ) -> Result<Vec<u8>> {
     let rev = match spec.strip_prefix(b":") {
         Some(path) => revision::index_path(ctx, path, index)?,
-        None => revision::for_output::<H>(ctx, spec, hint, report)?,
+        None => revision::resolve_as::<H>(ctx, spec, hint, report)?,
     };
     if report
         && spec.len() >= 4

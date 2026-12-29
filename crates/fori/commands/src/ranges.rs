@@ -108,7 +108,20 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
 }
 
 pub(crate) fn display_history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
-    history_with(ctx, store, replacements_with(ctx, Access::Display)?)
+    history_with(ctx, store, display_overrides(ctx)?)
+}
+
+pub(super) fn display_overrides<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
+    replacements_with(ctx, Access::Display)
+}
+
+pub(super) fn read_ancestry<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overrides<H>) -> Result<()> {
+    read_grafts(ctx, overrides)?;
+    let shallow = optional(&ctx.repo.layout.common_dir.join("shallow"))?;
+    if !shallow.is_empty() {
+        overrides.read_shallow(&shallow)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn history_with<'a, H: HashKind>(
@@ -117,11 +130,7 @@ pub(crate) fn history_with<'a, H: HashKind>(
     mut overrides: Overrides<H>,
 ) -> Result<History<'a, H>> {
     let layout = &ctx.repo.layout;
-    read_grafts(ctx, &mut overrides)?;
-    let shallow = optional(&layout.common_dir.join("shallow"))?;
-    if !shallow.is_empty() {
-        overrides.read_shallow(&shallow)?;
-    }
+    read_ancestry(ctx, &mut overrides)?;
     let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
         Graph::open_for_walk_with_warnings(&layout.objects_dir, |message| eprintln!("{message}"))
     } else {
@@ -136,7 +145,7 @@ pub(crate) fn history_with<'a, H: HashKind>(
     Ok(history)
 }
 
-fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+pub(super) fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
     let (id, kind) = fori_history::peel(store, id, Peel::Tags, buf)?;
     Ok((kind == ObjectKind::Commit).then_some(id))
 }
@@ -174,6 +183,14 @@ fn refs<H: HashKind>(
         tips.push(id);
     }
     Ok(tips)
+}
+
+pub(super) fn parent_range(arg: &[u8]) -> Result<Option<(&[u8], usize)>> {
+    let Some(at) = arg.iter().rposition(|&b| b == b'^') else { return Ok(None) };
+    let (name, suffix) = arg.split_at(at);
+    let Some(digits) = suffix.strip_prefix(b"^-") else { return Ok(None) };
+    let n = if digits.is_empty() { 1 } else { revision::number(digits)? };
+    Ok(Some((name, n.checked_sub(1).ok_or_else(|| Error::invalid("invalid parent number"))?)))
 }
 
 pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
@@ -283,7 +300,7 @@ impl<H: HashKind> Range<H> {
         self.access.refs(ctx)
     }
 
-    fn side(&mut self, negative: bool) -> &mut Vec<Id<H>> {
+    pub(super) fn side(&mut self, negative: bool) -> &mut Vec<Id<H>> {
         if self.inverted ^ negative { &mut self.negative } else { &mut self.tips }
     }
 
@@ -393,6 +410,13 @@ impl<H: HashKind> Range<H> {
             }
         } else if let Some(name) = arg.strip_prefix(b"^") {
             self.side(true).push(commit(ctx, store, name)?);
+        } else if let Some((name, index)) = parent_range(arg)? {
+            let tip = commit(ctx, store, name)?;
+            let pos = history.position(tip)?;
+            let parent =
+                *history.get(pos)?.parents.get(index).ok_or_else(|| Error::invalid("invalid parent number"))?;
+            self.side(false).push(tip);
+            self.side(true).push(history.id(parent)?);
         } else if let Some(name) = arg.strip_suffix(b"^!").or_else(|| arg.strip_suffix(b"^@")) {
             let tip = commit(ctx, store, name)?;
             let exclude = arg.ends_with(b"!");

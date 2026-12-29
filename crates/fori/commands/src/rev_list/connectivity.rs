@@ -17,6 +17,62 @@ fn collect<H: HashKind>(refs: &dyn RefStore<H>, rules: &[&[u8]], ids: &mut Vec<I
     })
 }
 
+pub(super) fn alternate_refs<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    target: &mut Vec<Id<H>>,
+) -> Result<()> {
+    let config = &ctx.repo.config;
+    for key in ["core.alternateRefsCommand", "core.alternateRefsPrefixes"] {
+        if config.raw(&key.to_ascii_lowercase()) == Some(None) {
+            return Err(Error::invalid(format!("missing value for '{key}'")));
+        }
+    }
+    let prefixes = config.get("core.alternaterefsprefixes").unwrap_or_default();
+    let mut dirs = store.dirs().skip(1).peekable();
+    if dirs.peek().is_none() {
+        return Ok(());
+    }
+    let common =
+        ctx.repo.layout.common_dir.canonicalize().map_err(|e| Error::io("resolve", &ctx.repo.layout.common_dir, e))?;
+    for dir in dirs {
+        let Ok(path) = dir.canonicalize() else { continue };
+        let Some(base) = path.parent().filter(|p| path.ends_with("objects") && p.join("refs").is_dir()) else {
+            continue;
+        };
+        // A shallow or grafted alternate cannot vouch for physical ancestry.
+        if base == common || ["shallow", "info/grafts"].iter().any(|name| base.join(name).try_exists().unwrap_or(true))
+        {
+            continue;
+        }
+        if config.get("core.alternaterefscommand").is_some() || prefixes.iter().any(|b| b"*?[".contains(b)) {
+            return Err(Error::unsupported("custom alternate ref enumeration"));
+        }
+        let refs: Box<dyn RefStore<H>> = if base.join("reftable").is_dir() {
+            Box::new(fori_refs::Reftable::with_common_dir(base, base))
+        } else {
+            Box::new(fori_refs::Files::new(base, base))
+        };
+        ranges::ref_pages(&*refs, b"refs/", |page| {
+            for row in page.rows() {
+                if prefixes.trim_ascii().is_empty()
+                    || prefixes.split(u8::is_ascii_whitespace).any(|prefix| {
+                        !prefix.is_empty()
+                            && row
+                                .name
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/") || prefix.ends_with(b"/"))
+                    })
+                {
+                    target.push(row.id);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// The incoming pack is verified independently. For a configured incremental
 /// fetch, also walk the installed tips against the pre-update ref boundary
 /// before the fetch can publish them. Never treat a promised object as local.
@@ -142,22 +198,8 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
                 }
                 rules.clear();
             }
-            b"--alternate-refs" => {
-                for dir in store.dirs().skip(1) {
-                    if ctx.repo.config.get("core.alternaterefscommand").is_some()
-                        || ctx.repo.config.get("core.alternaterefsprefixes").is_some()
-                    {
-                        return Err(Error::unsupported("custom alternate ref enumeration"));
-                    }
-                    let Some(base) = dir.parent().filter(|p| p.join("refs").is_dir()) else { continue };
-                    if base.join("reftable").is_dir() {
-                        collect(&fori_refs::Reftable::with_common_dir(base, base), &[], target)?;
-                    } else {
-                        collect(&fori_refs::Files::new(base, base), &[], target)?;
-                    }
-                }
-            }
-            name if !name.starts_with(b"-") => target.push(revision::resolve::<H>(ctx, name)?.id),
+            b"--alternate-refs" => alternate_refs(ctx, &store, target)?,
+            name if !name.starts_with(b"-") => target.push(revision::original::<H>(ctx, name)?.id),
             _ => return Err(Error::unsupported("connectivity option")),
         }
     }
@@ -173,7 +215,7 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             } else {
                 (&mut positive, line.as_slice())
             };
-            target.push(revision::resolve::<H>(ctx, name)?.id);
+            target.push(revision::original::<H>(ctx, name)?.id);
         }
     }
     if let Some(limit) = cutoff

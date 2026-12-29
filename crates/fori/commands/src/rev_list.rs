@@ -101,6 +101,7 @@ impl<'a> Listing<'a> {
                 b"--count" => list.count = true,
                 b"--objects" => list.objects = true,
                 b"--no-object-names" => list.no_names = true,
+                b"--object-names" => list.no_names = false,
                 b"--left-right" => list.sides = true,
                 b"--reverse" => opts.reverse = true,
                 b"--no-walk" | b"--no-walk=sorted" => list.no_walk = Some(true),
@@ -151,7 +152,8 @@ impl<'a> Listing<'a> {
                     && (arg.starts_with(b":(")
                         || arg.iter().any(|&c| b"*?[".contains(&c))
                             && !arg.starts_with(b"-")
-                            && !arg.contains(&b':')) =>
+                            && !arg.contains(&b':')
+                            && !(arg.ends_with(b"}") && arg.windows(2).any(|w| matches!(w, b"^{" | b"@{")))) =>
                 {
                     first_path = Some(arg);
                     break;
@@ -296,6 +298,10 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let single = match args {
+        [arg] => Some(arg.as_bytes()),
+        _ => None,
+    };
     let bound = bind_options(ctx, args)?;
     let args = bound.as_ref();
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
@@ -327,6 +333,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
         };
     }
+    // A bitmap is optional for counts. For listings it can change both
+    // traversal order and whether object names appear.
+    let bitmap = flags.clone().any(|a| a == "--use-bitmap-index");
+    if bitmap && !flags.clone().any(|a| a == "--count") {
+        return Err(Error::unsupported("bitmap traversal output"));
+    }
+    if let Some(arg) = flags.clone().find(|a| matches!(a.as_bytes(), b"--maximal-only" | b"--default")) {
+        return Err(Error::refused_option("rev-list", arg.as_bytes()));
+    }
     let mut quiet = false;
     let mut stdin = false;
     let mut input_paths = Vec::new();
@@ -351,7 +366,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut abbrev_commit = false;
     let mut abbrev = None;
-    let special = header
+    let special = bitmap
+        || header
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--abbrev") || a.as_bytes().starts_with(b"--no-abbrev"))
         || children
         || parents
@@ -370,7 +386,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     stdin = true;
                     input_paths = input::read(ctx, &mut expanded)?;
                 }
-                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
+                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" | b"--use-bitmap-index" => (),
                 b"--abbrev-commit" => abbrev_commit = true,
                 b"--no-abbrev-commit" => abbrev_commit = false,
                 b"--no-abbrev" => abbrev = Some(usize::MAX),
@@ -479,8 +495,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => show::<Sha1>(ctx, list, checking, incremental),
-        Format::Sha256 => show::<Sha256>(ctx, list, checking, incremental),
+        Format::Sha1 => show::<Sha1>(ctx, list, checking, incremental, single),
+        Format::Sha256 => show::<Sha256>(ctx, list, checking, incremental, single),
     }
 }
 
@@ -489,8 +505,22 @@ fn show<H: HashKind>(
     list: Listing<'_>,
     checking: bool,
     incremental: bool,
+    single: Option<&[u8]>,
 ) -> Result<ExitStatus> {
-    let store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
+    let mut store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
+    // Only a plain object argument can trigger this fetch: in particular,
+    // --missing and physical connectivity walks must never install a pack.
+    if let Some(id) = single.and_then(fori_core::Id::<H>::from_hex)
+        && crate::submodule::children::partial(&ctx.repo)
+    {
+        let id = ranges::display_overrides(ctx)?.resolve(id)?;
+        if crate::transfer::promisor::ensure(ctx, &store, vec![id])? {
+            store = ctx.display_objects()?;
+        }
+        if matches!(store.header(&id)?.0, fori_core::ObjectKind::Blob | fori_core::ObjectKind::Tree) {
+            return Ok(ExitStatus::Success);
+        }
+    }
     if incremental && let Some(status) = incremental::verify(ctx, &store, &list)? {
         return Ok(status);
     }
@@ -524,6 +554,17 @@ fn show<H: HashKind>(
                 if !store.contains(&id)? {
                     continue;
                 }
+            }
+            if arg == b"--alternate-refs" {
+                let mut ids = Vec::new();
+                connectivity::alternate_refs(ctx, &store, &mut ids)?;
+                let mut buf = Vec::new();
+                for id in ids {
+                    if let Some(commit) = ranges::peel(&store, id, &mut buf)? {
+                        range.side(false).push(commit);
+                    }
+                }
+                continue;
             }
             if range.exclusions.incompatible(arg) {
                 return Ok(ExitStatus::Usage);

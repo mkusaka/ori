@@ -296,9 +296,9 @@ fn alternates(base: &Path) -> Result<Vec<PathBuf>> {
     let Some(value) = env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") else { return Ok(dirs) };
     let mut rest = value.as_bytes();
     while !rest.is_empty() {
-        if rest.starts_with(b"\"") {
-            let (bytes, tail) =
-                crate::attributes::quoted(rest).ok_or_else(|| Error::invalid("quoted alternate directory"))?;
+        if rest.starts_with(b"\"")
+            && let Some((bytes, tail)) = crate::attributes::quoted(rest)
+        {
             if !bytes.is_empty() {
                 dirs.push(base.join(path(&bytes)))
             }

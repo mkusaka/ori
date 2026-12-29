@@ -50,6 +50,7 @@ impl Selector {
     pub(super) fn select<H: HashKind>(self, log: &Reflog<H>, tip: Id<H>, name: &[u8], full: &[u8]) -> Result<Id<H>> {
         let seconds = match self {
             Self::Time(seconds) => seconds,
+            Self::Index(0) if log.entries().next().is_none() => return Ok(tip),
             Self::Index(n) => {
                 return log.at_index(n).ok_or_else(|| {
                     Error::invalid(format!(

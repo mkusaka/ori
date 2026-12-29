@@ -157,21 +157,21 @@ impl<'a> Person<'a> {
     }
 }
 fn message(raw: &[u8]) -> (&[u8], &[u8]) {
-    let mut msg = raw;
-    while let Some(i) = msg.iter().position(|&b| b == b'\n') {
-        let (line, tail) = msg.split_at(i);
-        if !line.trim_ascii().is_empty() {
-            break;
+    fn skip_blank(mut text: &[u8]) -> &[u8] {
+        while let Some(i) = text.iter().position(|&b| b == b'\n') {
+            let (line, tail) = text.split_at(i + 1);
+            if !line.trim_ascii().is_empty() {
+                break;
+            }
+            text = tail;
         }
-        msg = tail.strip_prefix(b"\n").unwrap_or_default();
+        text
     }
-    if let Some(i) = msg.windows(2).position(|p| p == b"\n\n") {
-        let (subject, body) = msg.split_at(i);
-        let first = body.iter().position(|&b| b != b'\n').unwrap_or(body.len());
-        (subject, body.get(first..).unwrap_or_default())
-    } else {
-        (msg.trim_ascii_end(), b"")
-    }
+    let msg = skip_blank(raw);
+    let end =
+        msg.split_inclusive(|&b| b == b'\n').take_while(|line| !line.trim_ascii().is_empty()).map(<[u8]>::len).sum();
+    let (title, body) = msg.split_at(end);
+    (title.trim_ascii_end(), skip_blank(body))
 }
 pub(crate) fn filename(s: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
