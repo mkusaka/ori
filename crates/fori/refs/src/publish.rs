@@ -31,41 +31,129 @@ enum Action {
 struct SavedLog {
     original: PathBuf,
     saved: PathBuf,
-    published: bool,
+    restore: bool,
+    stamp: fs::Metadata,
     shared: i32,
     depth: usize,
 }
 impl SavedLog {
-    fn hide(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
-        match fs::hard_link(original, &saved) {
-            Ok(()) => (),
+    fn backup(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
+        let stamp = match original.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Err(Error::invalid("expected a regular reflog")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::io("save reflog", original, e)),
-        }
-        if let Err(e) = fs::remove_file(original) {
-            let _ = fs::remove_file(&saved);
-            return Err(Error::io("move reflog", original, e));
-        }
-        Ok(Some(Self { original: original.to_owned(), saved, published: false, shared, depth: depth(name, true) }))
+            Err(e) => return Err(Error::io("inspect reflog", original, e)),
+        };
+        fs::hard_link(original, &saved).map_err(|e| Error::io("save reflog", original, e))?;
+        let backup =
+            Self { original: original.to_owned(), saved, restore: false, stamp, shared, depth: depth(name, true) };
+        check_draft(&backup.saved, &backup.stamp)?;
+        Ok(Some(backup))
+    }
+
+    fn hide(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
+        let Some(mut backup) = Self::backup(original, saved, shared, name)? else { return Ok(None) };
+        check_draft(original, &backup.stamp)?;
+        fs::remove_file(original).map_err(|e| Error::io("move reflog", original, e))?;
+        backup.restore = true;
+        Ok(Some(backup))
     }
 }
 impl Drop for SavedLog {
     fn drop(&mut self) {
-        if self.published
-            || create_in(&self.original, self.depth, true, self.shared, || {
-                fs::hard_link(&self.saved, &self.original).map_err(|e| Error::io("restore reflog", &self.original, e))
-            })
-            .is_ok()
-        {
-            let _ = fs::remove_file(&self.saved);
+        let cleanup = || {
+            if self.restore {
+                create_in(&self.original, self.depth, true, self.shared, || {
+                    check_draft(&self.saved, &self.stamp)?;
+                    fs::hard_link(&self.saved, &self.original)
+                        .map_err(|e| Error::io("restore reflog", &self.original, e))
+                })?;
+            }
+            check_draft(&self.saved, &self.stamp)?;
+            unlink(&self.saved)
+        };
+        if let Err(error) = cleanup() {
+            eprintln!("warning: saved reflog at {}: {error}", self.saved.display());
         }
     }
 }
+#[derive(Default)]
 struct Destination {
     saved: Option<SavedLog>,
-    log: Option<ClosedLock>,
-    reference: Option<ClosedLock>,
+    restore: Option<(Draft, usize)>,
+    log: Option<(ClosedLock, PathBuf, fs::Metadata)>,
+    replaced: Option<SavedLog>,
+    reference: Option<(ClosedLock, fs::Metadata)>,
+    // Equal tips still need the destination guard while replacing the log.
+    hold: Option<ClosedLock>,
     nested: Option<Nested>,
+}
+
+impl Destination {
+    fn rollback(&mut self, shared: i32, installed: Option<(PathBuf, fs::Metadata)>) {
+        if let Some((draft, depth)) = self.restore.take()
+            && let Err(e) = create_in(&draft.path, depth, false, shared, || draft.link(&draft.path))
+        {
+            eprintln!("warning: rollback failed: {e}; reference draft at {}", draft.file.path().display());
+            draft.file.keep();
+        }
+        if let Some((path, stamp)) = installed {
+            if let Some(prior) = &mut self.replaced {
+                prior.restore = true;
+            }
+            if let Err(e) = check_draft(&path, &stamp).and_then(|()| unlink(&path)) {
+                eprintln!("warning: rollback failed: {e}");
+            }
+        }
+        // Restore both logs before releasing the reference locks.
+        drop(self.replaced.take());
+        drop(self.saved.take());
+    }
+
+    fn publish_log(&mut self) -> Result<Option<(PathBuf, fs::Metadata)>> {
+        let Some((log, path, stamp)) = self.log.take() else { return Ok(None) };
+        check_draft(log.path(), &stamp)?;
+        if let Some(prior) = &self.replaced {
+            check_draft(&prior.saved, &prior.stamp)?;
+            check_draft(&path, &prior.stamp)?;
+        } else {
+            expect_absent(&path)?;
+        }
+        log.commit()?;
+        crate::published();
+        Ok(Some((path, stamp)))
+    }
+
+    fn publish(mut self, shared: i32) -> Result<()> {
+        if let Some(nested) = self.nested.take() {
+            nested.publish(shared)?;
+        }
+        let installed = self.publish_log().inspect_err(|_| self.rollback(shared, None))?;
+        let validate = || {
+            if let Some((path, stamp)) = &installed {
+                check_draft(path, stamp)?;
+            }
+            if let Some((reference, stamp)) = &self.reference {
+                check_draft(reference.path(), stamp)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = validate() {
+            self.rollback(shared, installed);
+            return Err(error);
+        }
+        if let Some((reference, _)) = self.reference.take() {
+            reference.commit_or_rollback(|| {
+                self.rollback(shared, installed);
+                Ok(())
+            })?;
+            crate::published();
+        }
+        if let Some(saved) = &mut self.saved {
+            saved.restore = false;
+        }
+        Ok(())
+    }
 }
 
 // For m -> m/m neither destination lock fits beneath the old loose file.
@@ -353,6 +441,14 @@ pub(crate) fn check_draft(path: &Path, expected: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+fn expect_absent(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("inspect reflog", path, e)),
+        Ok(_) => Err(Error::invalid(format!("reflog appeared during relocation: {}", path.display()))),
+    }
+}
+
 fn unlink(path: &Path) -> Result<()> {
     // A directory can coexist with a packed ref of the same name. It is
     // not a loose ref and its children must survive deletion of the ref.
@@ -435,6 +531,14 @@ impl Prepared<'_> {
         drop(self);
     }
     pub fn commit(mut self) -> Result<()> {
+        if let Some(dest) = &self.destination {
+            if let Some((draft, _)) = &dest.restore {
+                check_draft(draft.file.path(), &draft.stamp)?;
+            }
+            if let Some(saved) = &dest.saved {
+                check_draft(&saved.saved, &saved.stamp)?;
+            }
+        }
         if let Some(nested) = self.destination.as_ref().and_then(|d| d.nested.as_ref()) {
             for draft in std::iter::once(&nested.reference).chain(&nested.log) {
                 check_draft(draft.file.path(), &draft.stamp)?;
@@ -466,8 +570,13 @@ impl Prepared<'_> {
         }
         for item in &self.updates {
             if let Action::Delete(depth) = item.action {
-                unlink(&item.log)?;
-                crate::published();
+                if self.destination.is_some() {
+                    // The old log was already hidden. A new entry belongs to a peer.
+                    expect_absent(&item.log)?;
+                } else {
+                    unlink(&item.log)?;
+                    crate::published();
+                }
                 prune(&item.log, depth);
             }
         }
@@ -486,11 +595,16 @@ impl Prepared<'_> {
         }
         // Keep x.lock until x/y is installed or x is restored. In the reverse
         // direction x/y.lock must disappear before x can become a file.
-        let mut _source_guard = None;
-        let expansion = self.destination.as_ref().and_then(|d| d.nested.as_ref()).filter(|n| n.collapse.is_none());
+        let mut source_guard = None;
+        let source = self.destination.as_ref().and_then(|d| {
+            d.restore
+                .as_ref()
+                .map(|(draft, _)| &draft.path)
+                .or_else(|| d.nested.as_ref().filter(|n| n.collapse.is_none()).map(|n| &n.source))
+        });
         for item in self.updates.drain(..) {
-            if expansion.is_some_and(|n| n.source == item.path) {
-                _source_guard = item.lock;
+            if source == Some(&item.path) {
+                source_guard = Some(item);
                 continue;
             }
             drop(item.lock);
@@ -501,19 +615,12 @@ impl Prepared<'_> {
         self.packed = None;
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         if let Some(dest) = self.destination.take() {
-            if let Some(nested) = dest.nested {
-                nested.publish(self.shared)?;
-            }
-            if let Some(log) = dest.log {
-                log.commit()?;
-                crate::published();
-            }
-            if let Some(reference) = dest.reference {
-                reference.commit()?;
-                crate::published();
-            }
-            if let Some(mut saved) = dest.saved {
-                saved.published = true;
+            dest.publish(self.shared)?;
+        }
+        if let Some(item) = source_guard {
+            drop(item.lock);
+            if let Action::Delete(depth) = item.action {
+                prune(&item.path, depth);
             }
         }
         self.created.0.clear();
@@ -665,13 +772,20 @@ impl<H: HashKind> Files<H> {
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
         }
-        let mut destination = Destination { saved, log: None, reference: None, nested: None };
+        let mut destination = Destination { saved, ..Destination::default() };
+        if rename {
+            destination.restore = Some((self.branch_draft(source.name, id)?, depth(source.name, false)));
+        }
         for item in &mut prepared.updates {
-            if item.log == src && same && rename {
-                destination.reference = item.lock.take();
-            } else if item.log == dst && matches!(item.action, Action::Publish) {
-                destination.reference = item.lock.take();
-                item.action = Action::Hold;
+            if item.log == src && same && rename || item.log == dst && matches!(item.action, Action::Publish) {
+                let lock = item.lock.take().ok_or_else(|| Error::invalid("missing destination lock"))?;
+                let stamp = lock.path().symlink_metadata().map_err(|e| Error::io("inspect lock", lock.path(), e))?;
+                destination.reference = Some((lock, stamp));
+                if matches!(item.action, Action::Publish) {
+                    item.action = Action::Hold;
+                }
+            } else if item.log == dst {
+                destination.hold = item.lock.take();
             }
             if same && !rename && item.log != dst {
                 if let Some((_, line)) = &mut item.record {
@@ -681,13 +795,18 @@ impl<H: HashKind> Files<H> {
                 item.record = None;
             }
         }
-        destination.log = self.transfer_log(
+        if let Some(log) = self.transfer_log(
             destination.saved.as_ref().map_or(&src, |s| &s.saved),
             &dst,
             dest.name,
             create,
             &log_record(id, id, committer, dest.message),
-        )?;
+        )? {
+            let stamp = log.path().symlink_metadata().map_err(|e| Error::io("inspect reflog lock", log.path(), e))?;
+            destination.replaced =
+                SavedLog::backup(&dst, self.common.join("logs/refs/.tmp-replaced-log"), self.shared, dest.name)?;
+            destination.log = Some((log, dst, stamp));
+        }
         prepared.destination = Some(Box::new(destination));
         Ok(prepared)
     }
@@ -699,6 +818,17 @@ impl<H: HashKind> Files<H> {
         let lock = self.loose_timeout.take_loose(&path, name, false, self.shared)?;
         let saved = SavedLog::hide(src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, name)?;
         Ok((Some(lock), saved))
+    }
+
+    fn branch_draft(&self, name: RefName<'_>, id: Id<H>) -> Result<Draft> {
+        let mut reference = TempFile::new(&self.common, FileMode::Normal)?;
+        adjust(reference.file(), reference.path(), self.shared)?;
+        writeln!(reference, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", reference.path(), e))?;
+        if let Some(method) = self.sync {
+            fori_core::fsync_with(reference.file(), method)
+                .map_err(|e| Error::io("sync reference", reference.path(), e))?;
+        }
+        Draft::close(self.path(name, false)?, reference)
     }
 
     fn prepare_nested<'a>(
@@ -750,14 +880,7 @@ impl<H: HashKind> Files<H> {
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
         }
-        let mut reference = TempFile::new(&self.common, FileMode::Normal)?;
-        adjust(reference.file(), reference.path(), self.shared)?;
-        writeln!(reference, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", reference.path(), e))?;
-        if let Some(method) = self.sync {
-            fori_core::fsync_with(reference.file(), method)
-                .map_err(|e| Error::io("sync reference", reference.path(), e))?;
-        }
-        let reference = Draft::close(self.path(dest.name, false)?, reference)?;
+        let reference = self.branch_draft(dest.name, id)?;
         let log = if saved.is_some() || create {
             let mut file = TempFile::new(&self.common, FileMode::Normal)?;
             adjust(file.file(), file.path(), self.shared)?;
@@ -778,7 +901,7 @@ impl<H: HashKind> Files<H> {
             log,
             collapse,
         };
-        prepared.destination = Some(Box::new(Destination { saved, log: None, reference: None, nested: Some(nested) }));
+        prepared.destination = Some(Box::new(Destination { saved, nested: Some(nested), ..Destination::default() }));
         Ok(prepared)
     }
 

@@ -233,6 +233,83 @@ def compaction_suffix(base, trace, duplicate):
     r.git('fsck --full --strict')
 
 
+def relocation_failure(base, trace, case):
+    r = Repo(base, FORI, trace, False)
+    source = 'main' if case == 'checked' else 'old'
+    dest = source if case == 'same' else 'new'
+    if source != 'main':
+        r.git('branch old')
+    r.git(f'config branch.{source}.description original')
+    option = '-m'
+    if case in ('force', 'copy', 'equal'):
+        r.git('branch new ' + (r.b if case == 'equal' else r.a))
+        option = '-C' if case == 'copy' else '-M'
+    if case == 'packed':
+        r.git('pack-refs --all')
+    command = f'branch {option} {source} {dest}'
+    logs = r.dot / 'logs/refs'
+
+    def state():
+        return (r.git('for-each-ref --format=%(refname):%(objectname)'), (r.dot / 'HEAD').read_bytes(),
+                (r.dot / 'config').read_bytes(), {p: p.read_bytes() for p in logs.rglob('*') if p.is_file()})
+
+    before = state()
+    for i, prefix in enumerate(('logs/', '') if case != 'equal' else ('logs/',)):
+        events, hit = base / f'events{i}', base / f'hit{i}'
+        events.touch()
+        path = r.dot / f'{prefix}refs/heads/{dest}'
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_LEAF=str(path),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            p = r.run(command, exe=FORI)
+        check(hit.is_dir() and p.returncode == 128 and os.fsencode(path) in p.stderr, (case, p))
+        check(state() == before and r.oid(source) == r.b and r.oid() == r.b, (case, prefix))
+        check(not list(r.dot.rglob('*.lock')) and not list(r.dot.glob('tmp_fori_*')), case)
+    r.run(command, exe=FORI).check_returncode()
+    check(r.oid(dest) == r.b and r.git(f'config branch.{dest}.description') == b'original', case)
+    check((logs / 'heads' / dest).read_bytes().startswith(before[3][logs / 'heads' / source]), case)
+    r.git('fsck --full --strict')
+
+
+def relocation_peer(base, trace, target):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch old')
+    r.git('branch new HEAD' if target == 'equal' else 'branch new HEAD^')
+    logs = r.dot / 'logs/refs'
+    old, new = logs / 'heads/old', logs / 'heads/new'
+    original, previous = old.read_bytes(), new.read_bytes()
+    peer = base / 'peer'
+    peer.write_bytes(previous)
+    gate = 'after-unlink logs/refs/heads/old'
+    path = old
+    if target in ('destination', 'equal', 'lock'):
+        gate = 'after-rename logs/refs/heads/new'
+        path = r.dot / 'refs/heads/new.lock' if target == 'lock' else new
+    elif target == 'backup':
+        path = logs / '.tmp-renamed-log'
+
+    def replace():
+        if path.exists():
+            peer.write_bytes(path.read_bytes())
+            path.unlink()
+        path.hardlink_to(peer)
+
+    held = ['refs/heads/old.lock']
+    if target in ('destination', 'equal'):
+        held.append('refs/heads/new.lock')
+    r.overlap('branch -M old new', gate, 'show-ref --verify refs/heads/main', pause_candidate=True,
+              held=held, receipt=replace, success=(False, True))
+    check(not r.errors and path.samefile(peer), (target, r.errors))
+    check(r.oid('old') == r.b and r.oid('new') == (r.b if target == 'equal' else r.a), target)
+    check(list(r.dot.rglob('*.lock')) == ([path] if target == 'lock' else []), target)
+    if target in ('destination', 'equal'):
+        check(old.read_bytes() == original and new.read_bytes().startswith(original), target)
+        check((logs / '.tmp-replaced-log').read_bytes() == previous, target)
+    elif target == 'lock':
+        check(old.read_bytes() == original and new.read_bytes() == previous, target)
+    elif target == 'source':
+        check((logs / '.tmp-renamed-log').read_bytes() == original, target)
+
+
 def nested_failure(base, trace, source, dest, *, packed=False):
     r = Repo(base, FORI, trace, False)
     r.git(f'branch {source}')
@@ -398,6 +475,10 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        for case in ('rename', 'force', 'packed', 'copy', 'same', 'equal', 'checked'):
+            relocation_failure(root / 'relocate' / case, injection, case)
+        for target in ('source', 'backup', 'destination', 'equal', 'lock'):
+            relocation_peer(root / 'relocate-peer' / target, injection, target)
         nested_failure(root / 'collapse', injection, 'topic/old', 'topic')
         nested_failure(root / 'expand', injection, 'topic', 'topic/new')
         nested_failure(root / 'packed', injection, 'topic', 'topic/deep/new', packed=True)
