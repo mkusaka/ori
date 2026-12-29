@@ -45,6 +45,60 @@ def conflicted_retry(base, trace):
     r.git('fsck --strict')
 
 
+def merge_addition(base, trace):
+    seed = Repo(base/'seed', FORI, trace, False)
+    oid = seed.oid(':two')
+    seed.git('update-index --index-info', f'100644 {oid} 3\tthree\n'.encode())
+    args = ['merge-index', '-o', 'git-merge-one-file', '-a']
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, [FORI, *args], control.env, b'', None, 'merge-index')
+    check(not p.returncode, p.stderr)
+    site = next(s for s in sites if s[0] == 'write' and s[2] == 'three')
+    for peer in (False, True):
+        r = Repo(base/str(peer), FORI, trace, False, seed=seed)
+        dest = r.root/'three'
+        before = (r.dot/'index').read_bytes()
+        p, _ = io_errors.run(trace, r.base, r.root, [FORI, *args], r.env, b'', (*site, errno.ENOSPC),
+                             'merge-index', full=True)
+        check(p.returncode and not dest.exists() and (r.dot/'index').read_bytes() == before, p.stderr)
+        if peer:
+            dest.touch()
+        retry = r.run(args, exe=FORI)
+        if peer:
+            check(retry.returncode and dest.read_bytes() == b'' and r.oid(':3:three') == oid, retry.stderr)
+        else:
+            check(not retry.returncode and dest.read_bytes() == b'two\n' and r.oid(':three') == oid, retry.stderr)
+        r.git('fsck --strict')
+
+
+def reset_cleanup(base, trace):
+    seed = Repo(base/'seed', FORI, trace, True)
+    seed.git('switch -qc topic')
+    new = seed.commit('three')
+    seed.git('switch -q main')
+    old = seed.oid()
+    (seed.root/'two').write_bytes(b'local edit\n')
+    warning = f'warning: HEAD was updated to {new} (previously {old}); do not retry'.encode()
+    for mode in ('--keep', '--merge'):
+        args = [FORI, 'reset', mode, 'topic']
+        control = Repo(base/mode/'control', FORI, trace, True, seed=seed)
+        p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'reset')
+        check(not p.returncode and control.oid() == new, p.stderr)
+        closes = [s for s in sites if s[0] == 'close' and s[2] == '.git/reftable/tables.list.lock']
+        # The final two locks clear AUTO_MERGE after HEAD publication.
+        check(len(closes) >= 3, sites)
+        for site in (closes[0], *closes[-2:]):
+            r = Repo(base/mode/str(site[1]), FORI, trace, True, seed=seed)
+            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'reset')
+            published = site != closes[0]
+            check(p.returncode == 128 and b'cannot close' in p.stderr, (site, p.stderr))
+            check((warning in p.stderr) == published, (site, p.stderr))
+            check(r.oid() == (new if published else old), site)
+            check(not published or r.oid('ORIG_HEAD') == old, site)
+            check((r.root/'two').read_bytes() == b'local edit\n', site)
+            r.git('fsck --strict')
+
+
 def interrupted_output(base, trace):
     seed = Repo(base/'seed', FORI, trace, False)
     seed.git('checkout -qb topic')
@@ -100,6 +154,10 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        merge_addition(root/'addition', trace)
+        print('merge addition retried without replacing an empty peer file')
+        reset_cleanup(root/'reset', trace)
+        print('reset cleanup distinguished failed and committed HEAD updates')
         conflicted_retry(root/'conflict', trace)
         print('conflicted checkout retry named the saved edit')
         interrupted_output(root/'output', trace)

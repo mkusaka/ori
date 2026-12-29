@@ -397,35 +397,54 @@ fn checked<H: HashKind>(
         if let Err(error) = refs::try_publish_as(ctx, &*store, &[edit], &committer)? {
             report_ref("HEAD", &error);
             status = ExitStatus::Failure;
-        } else if opts.kind == Kind::Hard && !opts.quiet {
-            let mut buf = Vec::new();
-            objects.read(&id, &mut buf)?;
-            let title = buf
-                .windows(2)
-                .position(|s| s == b"\n\n")
-                .and_then(|pos| buf.get(pos.saturating_add(2)..))
-                .and_then(|s| s.split(|b| *b == b'\n').next())
-                .unwrap_or_default();
-            let hex = id.hex();
-            let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
-            ctx.line(&[b"HEAD is now at ".as_slice(), short, b" ", title].concat())?;
         }
     }
-    if let Some((_, Some(name))) = replay {
-        crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
-    }
-    for name in cancel {
-        crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
-    }
-    if finished {
-        crate::effects::sequence::forget(ctx)?;
-    }
-    // Leave the marker recoverable until the stash reflog is published.
-    if let Some(saved) = autostash {
-        saved.save(ctx)?;
-    }
-    switch::clear_state(ctx, &*store, &committer)?;
-    Ok(status)
+    let published = next.filter(|_| status == ExitStatus::Success);
+    (|| {
+        if let Some(id) = published.filter(|_| opts.kind == Kind::Hard && !opts.quiet) {
+            let mut raw = Vec::new();
+            objects.read(&id, &mut raw)?;
+            let encoding = fori_history::Commit::<H>::parse(&raw)?.encoding();
+            let mut converted = Vec::new();
+            let output = crate::log::Encoding::configured(&ctx.repo.config)?;
+            let raw = output.convert(encoding, &raw, &mut converted)?;
+            let mut title = Vec::new();
+            crate::pretty::commit_subject(fori_history::Commit::<H>::parse(raw)?.message(), &mut title);
+            let hex = id.hex();
+            let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
+            let mut line = [b"HEAD is now at ".as_slice(), short].concat();
+            if !title.is_empty() {
+                line.push(b' ');
+                line.extend_from_slice(&title);
+            }
+            ctx.line(&line)?;
+        }
+        if let Some((_, Some(name))) = replay {
+            crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
+        }
+        for name in cancel {
+            crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
+        }
+        if finished {
+            crate::effects::sequence::forget(ctx)?;
+        }
+        // Leave the marker recoverable until the stash reflog is published.
+        if let Some(saved) = autostash {
+            saved.save(ctx)?;
+        }
+        switch::clear_state(ctx, &*store, &committer)?;
+        Ok(status)
+    })()
+    .inspect_err(|_| {
+        // A retry could replace ORIG_HEAD. Report the committed edit, not a later peer's HEAD.
+        if let (Some(id), Some(old)) = (published, old) {
+            eprintln!(
+                "warning: HEAD was updated to {} (previously {}); do not retry",
+                id.hex().as_str(),
+                old.hex().as_str()
+            );
+        }
+    })
 }
 
 // Git sequencer.c:have_finished_the_last_pick retains the sequencer for

@@ -1943,6 +1943,14 @@ fn install_checked<H: HashKind>(
                     directories.insert(path);
                     Disk::Untracked
                 }
+            } else if unrefreshed
+                && file.mode & 0o170000 == 0o040000
+                && entry.is_some()
+                && !work.vacant_after(state.path, |_| false)?
+            {
+                // A conflicted file can have been replaced by an unrelated directory.
+                directories.insert(path);
+                Disk::Untracked
             } else if entry.is_some_and(|e| e.stage != 0) {
                 // reset --merge discards conflict markers without treating
                 // them as unstaged changes to a resolved file.
@@ -1976,7 +1984,15 @@ fn install_checked<H: HashKind>(
                         // A stat-only change must not expose unchanged bytes to a failed reset write.
                         let actual = content_id(path, &file, discard && comparison == Comparison::CheckContent)?;
                         updates.compared(position.ok_or_else(|| Error::corrupt("missing checkout slot"))?);
-                        if actual == Some(e.id) { Disk::Clean } else { Disk::Modified }
+                        if actual == Some(e.id) {
+                            // A hard reset can keep the bytes but must refresh a copied file's stat.
+                            if force && index == next && comparison == Comparison::CheckContent {
+                                updates.push(path, Action::Refresh(file.stat));
+                            }
+                            Disk::Clean
+                        } else {
+                            Disk::Modified
+                        }
                     }
                     _ => Disk::Modified,
                 }
@@ -2087,6 +2103,14 @@ fn install_checked<H: HashKind>(
             {
                 eprintln!(
                     "error: Entry '{}' would be overwritten by merge. Cannot merge.",
+                    String::from_utf8_lossy(path.as_bytes())
+                );
+            } else if unrefreshed
+                && let Some((path, Refusal::Untracked)) = reasons.first()
+                && directories.contains(path.as_bytes())
+            {
+                eprintln!(
+                    "error: Updating '{}' would lose untracked files in it",
                     String::from_utf8_lossy(path.as_bytes())
                 );
             } else if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
