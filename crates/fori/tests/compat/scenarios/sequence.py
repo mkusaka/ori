@@ -1398,6 +1398,27 @@ def apply_second_conflict(control):
     return run
 
 
+def rebase_apply_obstructed(control):
+    def run(r):
+        divergence(r, True)
+        r.write('cow', b'moo\n')
+        r.setup('add', 'cow')
+        r.setup('commit', '-qm', 'second', '--author=Other <other@example.org>')
+        interrupted(r, 'rebase', '--apply', 'topic')
+        r.write('cow', b'local\n')
+        if control == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        yield step('rebase', control)
+        assert (r.root / 'cow').read_bytes() == b'local\n'
+        assert (r.root / '.git/rebase-apply/final-commit').read_bytes() == b'second\n'
+        r.write('cow', b'moo\n')
+        r.setup('add', 'cow')
+        yield step('rebase', '--continue')
+        assert r.setup('log', '-1', '--format=%s %an') == b'second Other\n'
+    return run
+
+
 def rebase_apply_recover(control, start=False):
     def run(r):
         divergence(r, True)
@@ -3063,6 +3084,14 @@ test -e seen || {
     assert r.setup('log', '-3', '--format=%s') == b'last\nreplacement\ntopic\n'
 
 
+def rebase_reword_staged(r):
+    divergence(r, False)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo reword main > "$1"; :'
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho staged >extra && git add extra\n').chmod(0o755)
+    yield step('rebase', '-i', 'HEAD~')
+    assert r.setup('show', 'HEAD:extra') == b'staged\n' and not r.setup('status', '--porcelain')
+
+
 def rebase_reword_hooks(r):
     divergence(r, False)
     r.env['GIT_SEQUENCE_EDITOR'] = 'echo reword main > "$1"; :'
@@ -3512,6 +3541,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.apply-next-' + c: apply_second_conflict('--' + c) for c in ('skip', 'continue')},
          **{'sequence.apply-stop-' + c: rebase_apply_recover('--' + c, True)
             for c in ('abort', 'quit', 'skip', 'continue')},
+         'sequence.rebase-apply-obstructed-skip': rebase_apply_obstructed('--skip'),
+         'sequence.rebase-apply-obstructed-continue': rebase_apply_obstructed('--continue'),
          'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
          'sequence.rebase-apply-quit': rebase_apply_recover('--quit'),
          'sequence.rebase-apply-skip': rebase_apply_recover('--skip'),
@@ -3683,6 +3714,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-prepare-change': rebase_prepare_hook(False),
          'sequence.rebase-prepare-veto': rebase_prepare_hook(True),
          'sequence.rebase-post-replace': rebase_post_replace,
+         'sequence.rebase-reword-staged': rebase_reword_staged,
          'sequence.rebase-reword-hooks': rebase_reword_hooks,
          'sequence.rebase-empty-rr': rebase_empty_rr,
          'sequence.rebase-repaired-name': rebase_repaired_name,

@@ -138,7 +138,7 @@ fn template<H: HashKind>(
         text.extend_from_slice(heading.unwrap_or(b"Not currently on any branch."));
     }
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
-    append_changes(ctx, objects, Some(tip), text, true)
+    append_changes(ctx, objects, Some(tip), text, true, None)
 }
 
 pub(super) fn changes<H: HashKind>(
@@ -147,17 +147,21 @@ pub(super) fn changes<H: HashKind>(
     tip: Option<Id<H>>,
     text: &mut Vec<u8>,
 ) -> Result<()> {
-    append_changes(ctx, objects, tip, text, false)
+    append_changes(ctx, objects, tip, text, false, None)
 }
 
-fn append_changes<H: HashKind>(
+pub(super) fn append_changes<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     tip: Option<Id<H>>,
     text: &mut Vec<u8>,
     merge: bool,
+    before_hook: Option<stage::Snapshot<H>>,
 ) -> Result<()> {
-    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let image = match before_hook {
+        Some(image) => image,
+        None => stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?,
+    };
     let mode = match ctx.repo.config.get("status.showuntrackedfiles") {
         Some(b"no") => fori_work::Untracked::No,
         Some(b"all") => fori_work::Untracked::All,

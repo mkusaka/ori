@@ -58,6 +58,61 @@ pub(super) fn clean<H: HashKind>(
     Ok(())
 }
 
+type PatchPath<H> = (Vec<u8>, [Option<fori_diff::Item<H>>; 2]);
+
+fn reconstruct<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    paths: &[PatchPath<H>],
+    quiet: bool,
+) -> Result<()> {
+    let index = Index::empty();
+    for side in 0..2 {
+        let edits = paths
+            .iter()
+            .filter_map(|(path, items)| {
+                let item = items[side]?;
+                Some(Edit::Put(Entry {
+                    path,
+                    stage: 0,
+                    id: item.id,
+                    mode: item.mode,
+                    flags: Default::default(),
+                    stat: Default::default(),
+                }))
+            })
+            .collect::<Vec<_>>();
+        let splice = index.splice(&edits, &Default::default())?;
+        let (_, cache) = stage::build_trees(machine.objects, &splice)?;
+        let mut encoded = Vec::new();
+        splice.write(Some(&cache), &mut encoded)?;
+        Apply::save(ctx, "patch-merge-index", &encoded)?;
+    }
+    if !quiet {
+        fallback(ctx, paths.iter().filter(|(_, items)| items[0].is_some()).map(|(path, _)| path.as_slice()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn obstructed<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    step: &plan::Prepared<H>,
+    id: Id<H>,
+    number: usize,
+    quiet: bool,
+) -> Result<ExitStatus> {
+    let source = crate::revision::tree(machine.objects, id, &mut Vec::new())?;
+    let mut paths = Vec::new();
+    fori_diff::tree_to_tree(&stage::Store(machine.objects), Some(step.base), Some(source), |change| {
+        paths.push((change.path.to_vec(), [change.before, change.after]));
+        Ok(())
+    })?;
+    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    reconstruct(ctx, machine, &paths, quiet)?;
+    failed(ctx, step, number)
+}
+
 pub(super) fn stop<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
@@ -68,28 +123,7 @@ pub(super) fn stop<H: HashKind>(
     let Some((path, [base, _, Some(theirs)])) = step.merged.plan.conflicts.first_key_value() else {
         return Err(Error::corrupt("missing apply stages"));
     };
-    let index = Index::empty();
-    // For add/add the fake ancestor index has no entries. Git still
-    // writes its tree before reconstructing the incoming side.
-    if base.is_none() {
-        machine.objects.write(fori_core::ObjectKind::Tree, b"")?;
-    }
-    for item in base.iter().chain([theirs]) {
-        let edits = [Edit::Put(Entry {
-            path,
-            stage: 0,
-            id: item.id,
-            mode: item.mode,
-            flags: Default::default(),
-            stat: Default::default(),
-        })];
-        let splice = index.splice(&edits, &Default::default())?;
-        let (_, cache) = stage::build_trees(machine.objects, &splice)?;
-        let mut encoded = Vec::new();
-        splice.write(Some(&cache), &mut encoded)?;
-        Apply::save(ctx, "patch-merge-index", &encoded)?;
-    }
-    fallback(ctx, base.iter().map(|_| path.as_slice()))?;
+    reconstruct(ctx, machine, &[(path.clone(), [*base, Some(*theirs)])], false)?;
     if !merge::checkout::installed(ctx, machine.objects, tree, &step.merged, [&step.ancestor, b"HEAD", &step.label])? {
         return Ok(ExitStatus::Failure);
     }
@@ -97,6 +131,10 @@ pub(super) fn stop<H: HashKind>(
     if machine.rerere {
         crate::rerere::record_with::<H>(ctx, machine.opts.rerere_auto)?;
     }
+    failed(ctx, step, number)
+}
+
+fn failed<H: HashKind>(ctx: &mut Context<'_>, step: &plan::Prepared<H>, number: usize) -> Result<ExitStatus> {
     eprintln!("error: Failed to merge in the changes.");
     ctx.line(&[format!("Patch failed at {number:04} ").as_bytes(), message::subject(&step.text)].concat())?;
     // Git builtin/am.c:die_user_resolve and builtin/rebase.c:run_am.

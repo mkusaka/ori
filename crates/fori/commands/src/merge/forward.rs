@@ -47,7 +47,7 @@ impl PullDefaults {
         }
         let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
         crate::rerere::enabled(ctx)?;
-        let snapshot = pending_index::<H>(ctx, false, "Pulling")?;
+        let snapshot = pending_index::<H>(ctx, false, "Pulling", opts.autostash)?;
         if ctx.repo.config.boolean("core.sparsecheckout", false)? {
             let index = &snapshot.index;
             if opts.ours || opts.squash || opts.autostash || !opts.methods.is_empty() || opts.ff == FastForward::Never {
@@ -191,13 +191,12 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
     refs::publish(ctx, store, &[edit], false)
 }
 
-fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bool) -> Result<stage::Snapshot<H>> {
-    let snapshot = pending_index(ctx, pull, "Merging")?;
-    super::preflight::checked_index(ctx, &snapshot.index, checked_recursion)?;
-    Ok(snapshot)
-}
-
-fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool, action: &str) -> Result<stage::Snapshot<H>> {
+fn pending_index<H: HashKind>(
+    ctx: &Context<'_>,
+    pull: bool,
+    action: &str,
+    autostash: bool,
+) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
     let store = refs::store::<H>(ctx)?;
     if !pull && let Some(id) = store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id {
@@ -207,6 +206,9 @@ fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool, action: &str) -> Re
     let advice = ctx.repo.config.boolean("advice.resolveconflict", true)?;
     if snapshot.index.conflicts().len() > 0 {
         eprintln!("error: {action} is not possible because you have unmerged files.");
+        if autostash && store.resolve(RefName::new(b"refs/stash")?)?.id.is_some() {
+            eprintln!("hint: If a previous autostash conflicted, check 'git stash list' for saved changes.");
+        }
         if advice {
             eprintln!(
                 "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit."
@@ -409,11 +411,13 @@ fn execute<H: HashKind>(
         && resolved.id.is_some()
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let snapshot = if sparse_merge || sparse_forward {
-        let snapshot = pending_index::<H>(ctx, false, "Merging")?;
+        let snapshot = pending_index::<H>(ctx, false, "Merging", autostash)?;
         super::preflight::sparse_merge(ctx, &snapshot.index)?;
         snapshot
     } else {
-        check_index::<H>(ctx, action.is_some(), action.is_some())?
+        let snapshot = pending_index::<H>(ctx, action.is_some(), "Merging", autostash)?;
+        super::preflight::checked_index(ctx, &snapshot.index, action.is_some())?;
+        snapshot
     };
     if requires_staged_refusal(&opts) && (autostash || resolved.id.is_none()) {
         return Err(Error::unsupported("merge strategy"));
