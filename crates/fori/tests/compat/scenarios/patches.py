@@ -300,8 +300,111 @@ def am_sparse_structural(r):
     mail = r.setup('format-patch', '-2', '--stdout')
     r.setup('reset', '-q', '--hard', 'HEAD~2')
     r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
-    # The runner checks the original raw state on refusal, including the first letter.
     yield step('am', data=mail)
+    assert r.setup('show', 'HEAD^:in/a') == b'new\n'
+    assert (r.root / 'out/new').read_bytes() == b'new\n'
+    assert not (r.root / 'out/b').exists()
+    yield step('ls-files', '-st', '--sparse')
+
+
+def sparse_patch_base(r):
+    for path in ('in/a', 'out/b', 'out/sub/c', 'last/d', 'other/e'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+
+
+def sparse_patch_input(r, mail=False):
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'change')
+    if mail:
+        data = r.setup('format-patch', '-1', '--stdout')
+    else:
+        data = r.setup('diff', '-M', '--binary', 'HEAD^', 'HEAD')
+    r.setup('reset', '-q', '--hard', 'HEAD^')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    return data
+
+
+def apply_sparse_delete(r):
+    sparse_patch_base(r)
+    r.setup('rm', '-q', 'out/b', 'last/d')
+    patch = sparse_patch_input(r)
+    yield step('apply', '--index', data=patch)
+    yield step('ls-files', '-st', '--sparse')
+    assert r.setup('ls-files', '-t', '--sparse') == b'H in/a\nS other/\nS out/\n'
+    assert not (r.root / 'out').exists() and not (r.root / 'last').exists()
+    yield step('diff', '--cached', '--name-status')
+    yield step('write-tree')
+
+
+def apply_sparse_cached(r):
+    sparse_patch_base(r)
+    r.setup('mv', 'out/b', 'in/moved')
+    r.write('out/sub/new', b'new\0bytes\n').chmod(0o755)
+    patch = sparse_patch_input(r)
+    yield step('apply', '--cached', data=patch)
+    assert not (r.root / 'out').exists() and not (r.root / 'in/moved').exists()
+    assert r.setup('show', ':out/sub/new') == b'new\0bytes\n'
+    assert r.setup('show', ':in/moved') == b'out/b\n'
+    yield step('ls-files', '-st', '--sparse')
+    yield step('diff', '--cached', '--name-status', '-M')
+    yield step('write-tree')
+
+
+def apply_sparse_check(r):
+    sparse_patch_base(r)
+    r.setup('mv', 'out/b', 'in/moved')
+    patch = sparse_patch_input(r)
+    yield step('apply', '--check', '--cached', data=patch)
+    assert not (r.root / 'out').exists()
+    yield step('apply', '--check', '--index', data=patch)
+    # Git checks out the missing preimage but does not stage the rename.
+    assert (r.root / 'out/b').read_bytes() == b'out/b\n'
+    assert not (r.root / 'in/moved').exists()
+    yield step('diff', '--cached', '--name-status')
+
+
+def apply_sparse_sibling(r):
+    sparse_patch_base(r)
+    r.write('out/new', b'new\n')
+    patch = sparse_patch_input(r)
+    r.write('out/b', b'unstaged\n')
+    yield step('apply', '--index', data=patch)
+    assert (r.root / 'out/b').read_bytes() == b'unstaged\n'
+    assert r.setup('show', ':out/b') == b'out/b\n'
+    yield step('ls-files', '-st', '--sparse')
+    yield step('diff', '--name-only')
+    yield step('diff', '--cached', '--name-only')
+
+
+def diff_sparse_present(r):
+    sparse_patch_base(r)
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    r.write('out/b', b'unstaged\n')
+    for prefix in ((), ('-c', 'sparse.expectFilesOutsideOfPatterns=true'),
+                   ('-c', 'advice.sparseIndexExpanded=false')):
+        yield step(*prefix, 'diff', '--cached', '--name-status')
+        yield step(*prefix, 'diff', '--name-status')
+        yield step(*prefix, 'diff-files', '--name-status')
+        yield step(*prefix, 'diff-index', '--cached', '--name-status', 'HEAD')
+        yield step(*prefix, 'diff-index', '--name-status', 'HEAD')
+    assert (r.root / 'out/b').read_bytes() == b'unstaged\n'
+
+
+def am_sparse_move(r):
+    sparse_patch_base(r)
+    r.setup('mv', 'out/b', 'in/moved')
+    r.setup('mv', 'in/a', 'out/moved')
+    r.setup('rm', '-q', 'last/d')
+    mail = sparse_patch_input(r, mail=True)
+    yield step('am', data=mail)
+    assert (r.root / 'out/moved').read_bytes() == b'in/a\n'
+    assert (r.root / 'in/moved').read_bytes() == b'out/b\n'
+    assert not (r.root / 'in/a').exists() and not (r.root / 'last').exists()
+    assert not (r.root / 'out/sub').exists()
+    yield step('ls-files', '-st', '--sparse')
+    yield step('show', '--format=', '--name-status', '-M')
 
 
 def patch_worktrees(r):
@@ -1908,6 +2011,12 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-attributes': am_attributes,
          'patches.worktrees': patch_worktrees,
          'patches.am-sparse-structural': am_sparse_structural,
+         'patches.am-sparse-move': am_sparse_move,
+         'patches.apply-sparse-delete': apply_sparse_delete,
+         'patches.apply-sparse-cached': apply_sparse_cached,
+         'patches.apply-sparse-check': apply_sparse_check,
+         'patches.apply-sparse-sibling': apply_sparse_sibling,
+         'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
          'patches.commit-trailers': commit_trailers,
          'patches.everyday': everyday,

@@ -387,7 +387,7 @@ impl<'a> MailPatch<'a> {
                             && (!resumable
                                 || three
                                 || opts.reject
-                                || patch.old != patch.new
+                                || patch.copy
                                 || patch.gitlink()
                                 || !ctx.repo.config.boolean("core.sparsecheckout", false)?
                                 || super::files::stat(ctx.root()?, name)?.is_some())

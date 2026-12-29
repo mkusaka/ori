@@ -247,6 +247,8 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
                 || k == b"diff.renames" && v == Some(b"copies")
                 || k.starts_with(b"submodule.") && k.ends_with(b".ignore")
         })
+        // The short staged walk never checks for populated sparse boundaries.
+        && !ctx.repo.config.boolean("index.sparse", false)?
         && !ctx.repo.layout.worktree.as_ref().is_some_and(|root| root.join(".gitmodules").is_file())
     {
         // The short staged path buffers all output until the walk finishes.
@@ -916,13 +918,22 @@ fn compare<H: HashKind>(
         // Staged comparisons already walk changed directory IDs. Only a populated
         // boundary or the special empty-tree worktree walk needs logical rows.
         let mut expand = false;
-        if policy.is_some() && base.index.extension(b"sdir").is_some() {
-            expand = before == Some(fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
-            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+        let collapsed = base.index.has_sparse_directories();
+        let reveal =
+            collapsed && standalone && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
+        if collapsed
+            && (policy.is_some() || reveal)
+            && let Some(root) = &ctx.repo.layout.worktree
+        {
+            expand = policy.is_some() && before == Some(fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
+            let work = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
             for slot in base.index.slots() {
                 if let Some(dir) = base.index.path(slot)?.strip_suffix(b"/")
                     && work.stat(fori_core::RepoPath::new(dir)?)?.is_some()
                 {
+                    if reveal && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                        crate::sparse_checkout::expansion_advice(ctx);
+                    }
                     expand = true;
                     break;
                 }

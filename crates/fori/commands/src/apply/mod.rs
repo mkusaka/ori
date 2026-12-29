@@ -878,7 +878,9 @@ fn sparse_plan<H: HashKind>(
             || options.reject
             || options.intent
             || options.mail_subject.is_some()
-            || patches.iter().any(|p| p.old != p.new))
+            || patches.iter().any(|p| {
+                p.old != p.new && (p.copy || p.gitlink() || p.before == Some(0o120000) || p.after == Some(0o120000))
+            }))
     {
         return Err(Error::unsupported("structural patch in a sparse directory"));
     }
@@ -1014,6 +1016,10 @@ fn execute<H: HashKind>(
     if let Some(rules) = sparse {
         if plan.completed > 0 {
             return Err(Error::unsupported("partial application in a sparse directory"));
+        }
+        // The lookup expanded the index even for --check or a failed hunk.
+        if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+            crate::sparse_checkout::expansion_advice(ctx);
         }
         return plan
             .finish(root, &options, |changes| index::publish_sparse(ctx, index, &store, &options, changes, &rules));

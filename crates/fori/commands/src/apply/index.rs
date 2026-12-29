@@ -349,7 +349,7 @@ impl<H: HashKind> fori_diff::PublishTrees<H> for SparseTrees<'_, H> {
     }
 }
 
-fn recovery<'a>(names: impl Iterator<Item = &'a [u8]>, am: bool) -> String {
+fn recovery_step<'a>(names: impl Iterator<Item = &'a [u8]>, command: &str) -> Option<String> {
     use std::os::unix::ffi::OsStringExt;
     // Quote twice: the pathspec reader decodes C escapes, the shell sees only literal arguments.
     let paths = names
@@ -359,16 +359,36 @@ fn recovery<'a>(names: impl Iterator<Item = &'a [u8]>, am: bool) -> String {
             std::ffi::OsString::from_vec(path)
         })
         .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return None;
+    }
     let args = crate::am::encode_options(&paths);
-    let then = if am { " && git am --continue" } else { "" };
-    format!(
-        "printf '%s\\n'{} | git --literal-pathspecs add -A --pathspec-from-file=-{then}",
+    Some(format!(
+        "printf '%s\\n'{} | git --literal-pathspecs {command} --pathspec-from-file=-",
         String::from_utf8_lossy(&args).trim_end()
-    )
+    ))
 }
 
-fn advise(changes: &[Change], am: bool) {
-    let command = recovery(changes.iter().map(|change| change.name.as_slice()), am);
+fn recovery(changes: &[Change], am: bool, sparse: bool) -> String {
+    let mut steps = Vec::new();
+    if sparse {
+        // Even add --sparse cannot stage the removal of an absent skip-worktree leaf.
+        let removed = changes.iter().filter(|c| c.result.is_none()).map(|c| c.name.as_slice());
+        steps.extend(recovery_step(removed, "rm --cached --sparse"));
+    }
+    let paths = changes.iter().filter(|c| !sparse || c.result.is_some()).map(|c| c.name.as_slice());
+    steps.extend(recovery_step(paths, if sparse { "add -A --sparse" } else { "add -A" }));
+    if am && !steps.is_empty() {
+        steps.push("git am --continue".into());
+    }
+    steps.join(" && ")
+}
+
+fn advise(changes: &[Change], am: bool, sparse: bool) {
+    if changes.is_empty() {
+        return;
+    }
+    let command = recovery(changes, am, sparse);
     eprintln!(
         "warning: worktree changed but index publication failed. Review the paths below and resolve any conflicts.\nhint: To finish from the repository root, run:\nhint: {command}"
     );
@@ -376,12 +396,24 @@ fn advise(changes: &[Change], am: bool) {
 
 #[test]
 fn recovery_quotes_literal_paths() {
-    let paths = [b"a b".as_slice(), b"-x'", b"a\nb", b":(glob)*"];
+    let changes = [b"a b".as_slice(), b"-x'", b"a\nb", b":(glob)*"]
+        .map(|path| Change { name: path.to_vec(), ..Default::default() });
     assert_eq!(
-        recovery(paths.into_iter(), true),
+        recovery(&changes, true, false),
         r#"printf '%s\n' 'a b' '-x'\''' '"a\nb"' ':(glob)*' | git --literal-pathspecs add -A --pathspec-from-file=- && git am --continue"#
     );
-    assert!(!recovery(paths.into_iter(), false).contains("am --continue"));
+    assert!(!recovery(&changes, false, false).contains("am --continue"));
+}
+
+#[test]
+fn sparse_recovery_separates_absent_paths() {
+    let removed = Change { name: b"out/old".to_vec(), ..Default::default() };
+    let added = Change { name: b"out/new".to_vec(), result: Some((Vec::new(), 0o100644)), ..Default::default() };
+    let rm = r#"printf '%s\n' 'out/old' | git --literal-pathspecs rm --cached --sparse --pathspec-from-file=-"#;
+    let add = r#"printf '%s\n' 'out/new' | git --literal-pathspecs add -A --sparse --pathspec-from-file=-"#;
+    assert_eq!(recovery(std::slice::from_ref(&removed), false, true), rm);
+    assert_eq!(recovery(std::slice::from_ref(&added), false, true), add);
+    assert_eq!(recovery(&[added, removed], true, true), format!("{rm} && {add} && git am --continue"));
 }
 
 pub(super) fn publish_sparse<H: HashKind>(
@@ -392,19 +424,39 @@ pub(super) fn publish_sparse<H: HashKind>(
     changes: &[Change],
     rules: &crate::sparse_checkout::Rules,
 ) -> Result<()> {
-    let warn_expansion = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
     let mut trees = SparseTrees::new(store);
     let mut updates = Updates::for_image(&base);
+    // Expansion also reveals tracked siblings that are already present. Keep
+    // their indexed blobs, even when the files on disk have local edits.
+    if let Some(root) = &ctx.repo.layout.worktree
+        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+    {
+        let work = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
+        let mut stat = work.candidates(true);
+        let changed: std::collections::HashSet<_> = changes.iter().map(|c| c.name.as_slice()).collect();
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.flags.skip_worktree
+                && !changed.contains(entry.path)
+                && stat(fori_core::RepoPath::new(entry.path)?)?.is_some()
+            {
+                let flags = fori_index::Flags { skip_worktree: false, ..entry.flags };
+                updates.push(entry.path, Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+                updates.updated_skipworktree = true;
+            }
+        }
+    }
     for change in changes {
-        let Some((bytes, mode)) = &change.result else { return Err(Error::unsupported("sparse patch deletion")) };
-        let id = trees.leaf(ObjectKind::Blob, bytes)?;
-        updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
+        let action = if let Some((bytes, mode)) = &change.result {
+            let id = trees.leaf(ObjectKind::Blob, bytes)?;
+            Action::Stage(0, id, *mode, Default::default(), Default::default())
+        } else {
+            Action::Remove
+        };
+        updates.push(&change.name, action);
     }
     let mut replaced = false;
     let result = trees.publish(ctx, base, updates, rules, || {
-        if warn_expansion {
-            crate::sparse_checkout::expansion_advice(ctx);
-        }
         if opts.target != Target::Both {
             return Ok(Vec::new());
         }
@@ -413,7 +465,7 @@ pub(super) fn publish_sparse<H: HashKind>(
         Ok(stats)
     });
     if replaced && result.is_err() {
-        advise(changes, opts.am);
+        advise(changes, opts.am, true);
     }
     result
 }
@@ -422,7 +474,7 @@ impl<H: HashKind> SparseTrees<'_, H> {
     pub(crate) fn publish(
         self,
         ctx: &Context<'_>,
-        mut base: Snapshot<H>,
+        base: Snapshot<H>,
         updates: Updates<H>,
         rules: &crate::sparse_checkout::Rules,
         apply: impl FnOnce() -> Result<Vec<(Vec<u8>, fori_index::StatData)>>,
@@ -430,14 +482,10 @@ impl<H: HashKind> SparseTrees<'_, H> {
         let image = updates.project(ctx, &base)?;
         let plan = image.splice(&[], &Default::default())?.discard_tree();
         let (_, payload) = fori_diff::trees_for_splice(&self, &plan)?;
-        let mut bytes = Vec::new();
-        plan.write(Some(&payload), &mut bytes)?;
-        let collapsed = fori_index::Index::<H>::parse(bytes)?.collapse_sparse(|dir| !rules.includes(dir))?;
-        let reservation = LockedIndex::reserve(ctx, &base)?;
-        base.index = fori_index::Image::open(collapsed, base.timestamp(), false)?;
-        // Replaying the same stages on this projection only fills in stat data.
-        let checked = reservation.bind(base)?.check(ctx, updates)?;
-        checked.publish_sparse(ctx, None, || {
+        // Apply removals to the expanded base, not to an already collapsed
+        // projection where the deleted leaf may now be hidden by its parent.
+        let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_paths_with_tree(ctx, Some(&payload), Some(|dir: &[u8]| !rules.includes(dir)), || {
             self.commit()?;
             apply()
         })
@@ -468,6 +516,7 @@ pub(super) fn publish<H: HashKind>(
         return worktree(root, changes, &opts.prefix, false).map(|_| ());
     }
     let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
+    let sparse = locked.base().index.extension(b"sdir").is_some();
     // Git writes the file and blob before trying to add the cache entry.
     // A gitlink is a leaf in the index even when its worktree is a directory.
     let mut cursor = locked.base().index.cursor();
@@ -654,7 +703,7 @@ pub(super) fn publish<H: HashKind>(
     if opts.target == Target::Both {
         let result = checked.publish_paths_with_tree(ctx, cache.as_deref(), None::<fn(&[u8]) -> bool>, edit);
         if replaced && result.is_err() {
-            advise(changes, opts.am);
+            advise(changes, opts.am, sparse);
         }
         result
     } else {
