@@ -78,6 +78,7 @@ PACK_ORDER = "crates/fori/odb/src/receive/publish/order.rs"
 DELTA_SEGMENT = "crates/fori/odb/src/delta/segment.rs"
 TABLE_SEARCH = "crates/fori/odb/src/table/search.rs"
 SEEK_BLOCK = "crates/fori/refs/src/table/decode/seek/block.rs"
+CACHE_DECISION = "crates/fori/index/src/cache/decision.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -364,6 +365,31 @@ PROOFS = [
          "postcondition not satisfied"),
         ("descend", SEEK_BLOCK, "if selected {", "if !selected {", "postcondition not satisfied"),
         ("descend", SEEK_BLOCK, "*pos = child;", "*pos = 0;", "postcondition not satisfied"),
+    ]),
+    ("F12", "verus", "compat/verify/fori_cache.rs", set(), [
+        ("invalidate", CACHE_DECISION, "    *valid = None;", "    let _ = valid;", "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "    *valid = None;\n    let (i, rest) = find(children.as_slice())?;",
+         "    let (i, rest) = find(children.as_slice())?;\n    *valid = None;", "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "return Some((i, path));", "return None;", "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "return Some((i, path));", "return Some((0, path));", "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "return Some((i, path));", "children.remove(i); return Some((i, path));",
+         "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "children.remove(i);", "let _ = i;", "postcondition not satisfied"),
+        ("invalidate", CACHE_DECISION, "children.remove(i);", "children.remove(0);", "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "first.checked_add(count) else { return Ok(false)",
+         "first.checked_add(count) else { return Ok(true)", "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "count > 0 && end <= total && inside", "count == 0 || end <= total && inside",
+         "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "end <= total && inside", "end < total && inside", "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "inside(end - 1)?", "inside(first)?",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("covers", CACHE_DECISION, "(end == total || !inside(end)?)", "true", "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "end == total || !inside(end)?", "end == total || inside(end)?",
+         "postcondition not satisfied"),
+        ("covers", CACHE_DECISION, "end == total || !inside(end)?", "!inside(end)? || end == total",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("covers", CACHE_DECISION, "inside(end - 1)?", "matches!(inside(end - 1), Ok(true))",
+         "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

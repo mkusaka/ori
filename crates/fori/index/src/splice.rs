@@ -169,11 +169,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
     /// Confirm the two boundaries of an untouched cached directory without
     /// walking its children. The caller is at the first row of the directory.
     pub fn covers(&self, first: usize, count: usize, prefix: &[u8]) -> Result<bool> {
-        let Some(end) = first.checked_add(count) else { return Ok(false) };
-        Ok(count > 0
-            && end <= self.count
-            && self.entry(end - 1)?.path.starts_with(prefix)
-            && (end == self.count || !self.entry(end)?.path.starts_with(prefix)))
+        super::cache::decision::covers(first, count, self.count, |i| Ok(self.entry(i)?.path.starts_with(prefix)))
     }
     /// Stat-only edits and smudges do not invalidate object names.
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'a, H>>> {
