@@ -231,6 +231,10 @@ def recover(repo, tool, command, names, expected, done):
     effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
+        graph_lock = repo.dot / 'objects/info/commit-graph.lock'
+        if command == COMMANDS['gc'] and graph_lock in dead:
+            check(retry.returncode == 128 and os.fsencode(graph_lock.resolve()) in retry.stderr,
+                  ('GC ignored a blocked graph publication', retry.returncode, retry.stderr))
         if not retry.returncode or not any(os.fsencode(p.name) in retry.stderr for p in dead):
             for p in dead:
                 effects.append(('skip' if not retry.returncode else 'unnamed', pattern(p.name)))
@@ -240,6 +244,10 @@ def recover(repo, tool, command, names, expected, done):
             path.unlink()
         retry = repo.run(command, exe=tool)
         verify(repo, names, expected)
+        if command == COMMANDS['gc'] and graph_lock in dead:
+            graph = graph_lock.with_suffix('')
+            check(not retry.returncode and graph.is_file(), ('missing graph after retry', retry.stderr))
+            repo.git('commit-graph verify')
     check(not locks(repo), 'new lock after retry')
     repo.git('fsck --full --strict --no-dangling')
     # Only an unchanged staging file can explain a matched obstruction. A
