@@ -212,7 +212,15 @@ fn execute(
             b"--dry-run" => opts.dry_run = true,
             b"--no-tags" | b"-n" => opts.tags = Tags::None,
             b"--negotiate-only" => probe = true,
-            _ if let Some(tip) = opt.strip_prefix(b"--negotiation-tip=") => tips.push(tip),
+            b"--negotiation-restrict" | b"--negotiation-tip" => {
+                let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
+                tips.push(tip);
+            }
+            _ if let Some(tip) =
+                opt.strip_prefix(b"--negotiation-restrict=").or_else(|| opt.strip_prefix(b"--negotiation-tip=")) =>
+            {
+                tips.push(tip)
+            }
             b"--tags" | b"-t" => opts.tags = Tags::All,
             b"--force" | b"-f" => opts.force = true,
             b"--prune" | b"-p" => opts.prune = Some(true),
@@ -277,7 +285,10 @@ fn execute(
             || args.iter().any(|arg| {
                 let opt = arg.as_bytes();
                 opt.starts_with(b"-")
-                    && !opt.starts_with(b"--negotiation-tip=")
+                    && !matches!(
+                        opt.split(|&b| b == b'=').next(),
+                        Some(b"--negotiation-restrict" | b"--negotiation-tip")
+                    )
                     && !matches!(opt, b"--negotiate-only" | b"--no-tags" | b"-n" | b"--no-recurse-submodules")
             })
         {

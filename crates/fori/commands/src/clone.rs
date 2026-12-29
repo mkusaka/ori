@@ -707,7 +707,14 @@ fn download<'a, H: HashKind>(
             wire.request_tags();
         }
         let haves = seeds.iter().map(|(_, id)| *id).collect();
-        receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.drain(..), haves)?
+        receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.drain(..), haves).map_err(
+            |error| match error.reason() {
+                fori_core::Reason::Missing(_) => {
+                    Error::invalid(format!("remote did not send all necessary objects: {error}"))
+                }
+                _ => error,
+            },
+        )?
     };
     if opts.filter.is_some() {
         options.promisor(Vec::new());

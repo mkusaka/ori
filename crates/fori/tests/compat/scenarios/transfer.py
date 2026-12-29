@@ -788,6 +788,26 @@ def stale_promisor_graph(r):
     yield step('-C', '../client', 'cat-file', '-e', oid)
 
 
+def missing_clone_tip(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'not in the pack\n').decode().strip()
+    r.setup('tag', 'blob-tip', blob)
+    r.write('.git/partial.pack', r.setup('pack-objects', '--stdout', data=r.setup('rev-parse', 'HEAD', 'HEAD:')))
+    r.write('.git/send-pack', b'#!/bin/sh\ncat >/dev/null\ncat partial.pack\n').chmod(0o755)
+    upload = 'git -c uploadpack.packObjectsHook=./send-pack upload-pack'
+    yield step('clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', '--upload-pack='+upload,
+               '.', '../missing-tip')
+    assert not (r.base/'missing-tip').exists()
+
+
+def negotiation_restrict(r):
+    seed(r)
+    for args in [('--negotiation-restrict=HEAD',), ('--negotiation-restrict', 'HEAD', '--negotiation-tip=main')]:
+        yield step('fetch', '--negotiate-only', *args, '.')
+    assert not (r.root/'.git/FETCH_HEAD').exists()
+
+
 def negotiation_config(r):
     r.write('.git/FETCH_HEAD', b'old\n')
     yield step('-c', 'fetch.negotiationAlgorithm', 'fetch')
@@ -2215,7 +2235,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.set-upstream': fetch_set_upstream,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
-         'fetch.negotiation-config': negotiation_config,
+         'clone.missing-tip': missing_clone_tip,
+         'fetch.negotiation-config': negotiation_config, 'fetch.negotiation-restrict': negotiation_restrict,
          'fetch.stale-promisor-graph': stale_promisor_graph,
          'fetch.unpromised-blob': lambda r: partial_closure(r, False),
          'fetch.promised-blob': lambda r: partial_closure(r, True),

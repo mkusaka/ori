@@ -1,29 +1,26 @@
 //! An unfiltered fetch can reuse an unchanged file from an earlier filtered
 //! tree. Unlike a new filtered pack, it may omit only *existing* promises.
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
-use fori_odb::{Connectivity, ObjectStore};
+use fori_odb::{Connectivity, ObjectStore, PackIndex};
 use std::{collections::HashSet, fs, io::ErrorKind};
 
 pub(super) struct Promises<'a, H: HashKind, C> {
     store: &'a ObjectStore<H>,
     links: C,
+    indexes: Option<Vec<PackIndex<H>>>,
     blobs: Option<HashSet<Id<H>>>,
 }
 
 impl<'a, H: HashKind, C> Promises<'a, H, C> {
     pub(super) fn new(store: &'a ObjectStore<H>, links: C) -> Self {
-        Self { store, links, blobs: None }
+        Self { store, links, indexes: None, blobs: None }
     }
 
-    // Only scan if a blob is actually absent. Never infer a promise from
-    // reachability through non-promisor commits or the incoming pack.
-    pub(super) fn promised(&mut self, id: &Id<H>) -> Result<bool> {
-        if let Some(blobs) = &self.blobs {
-            return Ok(blobs.contains(id));
+    fn indexes(&mut self) -> Result<&[PackIndex<H>]> {
+        if let Some(ref indexes) = self.indexes {
+            return Ok(indexes);
         }
-        let mut blobs = HashSet::new();
-        let mut reader = self.store.reader();
-        let mut bytes = Vec::new();
+        let mut indexes = Vec::new();
         for dir in self.store.dirs() {
             let packs = dir.join("pack");
             let entries = match fs::read_dir(&packs) {
@@ -42,18 +39,41 @@ impl<'a, H: HashKind, C> Promises<'a, H, C> {
                 }
                 let index = crate::verify_pack::index::<H>(&pack)?;
                 index.verify_checksum()?;
-                for row in 0..index.count() {
-                    let member = index.id(row)?;
-                    if !matches!(reader.header(&member)?.0, ObjectKind::Tree | ObjectKind::Tag) {
-                        continue;
-                    }
-                    let kind = reader.read(&member, &mut bytes)?;
-                    crate::fsck::links::<H>(kind, &bytes, false, |child, expected| {
-                        if expected == ObjectKind::Blob {
-                            blobs.insert(child);
-                        }
-                    })?;
+                indexes.push(index);
+            }
+        }
+        Ok(self.indexes.insert(indexes))
+    }
+
+    pub(super) fn promised(&mut self, id: &Id<H>, kind: ObjectKind) -> Result<bool> {
+        // A stored promisor commit or tree promises its outgoing links. A local ref
+        // alone proves nothing; a missing blob needs an explicit edge from a promisor.
+        if kind != ObjectKind::Blob {
+            for index in self.indexes()? {
+                if index.find(id)?.is_some() {
+                    return Ok(true);
                 }
+            }
+            return Ok(false);
+        }
+        if let Some(blobs) = &self.blobs {
+            return Ok(blobs.contains(id));
+        }
+        let mut blobs = HashSet::new();
+        let mut reader = self.store.reader();
+        let mut bytes = Vec::new();
+        for index in self.indexes()? {
+            for row in 0..index.count() {
+                let member = index.id(row)?;
+                if !matches!(reader.header(&member)?.0, ObjectKind::Tree | ObjectKind::Tag) {
+                    continue;
+                }
+                let kind = reader.read(&member, &mut bytes)?;
+                crate::fsck::links::<H>(kind, &bytes, false, |child, expected| {
+                    if expected == ObjectKind::Blob {
+                        blobs.insert(child);
+                    }
+                })?;
             }
         }
         let found = blobs.contains(id);
@@ -69,7 +89,9 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for Promises<'_, H, &mut C
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         match self.links.check(id, expected) {
             Err(e)
-                if expected == ObjectKind::Blob && matches!(e.reason(), Reason::Missing(_)) && self.promised(id)? =>
+                if expected == ObjectKind::Blob
+                    && matches!(e.reason(), Reason::Missing(_))
+                    && self.promised(id, expected)? =>
             {
                 Ok(())
             }

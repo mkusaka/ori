@@ -278,7 +278,7 @@ fn receive<H: HashKind>(
     let updating = options.source == Source::UpdateShallow && depth.is_none();
     let check_objects = (ordinary || updating) && options.receive.promisor.is_none();
     let mut promises = promises::Promises::new(store, ());
-    let mut promised = |id: &Id<H>| Ok(options.existing_promises && promises.promised(id)?);
+    let mut promised = |id: &Id<H>, kind| Ok(options.existing_promises && promises.promised(id, kind)?);
     if options.refetch || options.algorithm == Algorithm::Noop {
         haves.clear();
     } else {

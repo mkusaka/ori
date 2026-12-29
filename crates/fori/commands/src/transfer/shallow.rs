@@ -126,7 +126,7 @@ impl<H: HashKind> Boundary<H> {
         store: &ObjectStore<H>,
         tips: &[Id<H>],
         haves: &[Id<H>],
-        promised: impl FnMut(&Id<H>) -> Result<bool>,
+        promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, promised)
     }
@@ -135,7 +135,7 @@ impl<H: HashKind> Boundary<H> {
         store: &ObjectStore<H>,
         mut pending: Vec<(Id<H>, Option<ObjectKind>)>,
         haves: &[Id<H>],
-        mut promised: impl FnMut(&Id<H>) -> Result<bool>,
+        mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
         let mut reader = store.reader();
@@ -148,7 +148,7 @@ impl<H: HashKind> Boundary<H> {
                 Err(err)
                     if expected == Some(ObjectKind::Blob)
                         && matches!(err.reason(), fori_core::Reason::Missing(_))
-                        && promised(&id)? =>
+                        && promised(&id, ObjectKind::Blob)? =>
                 {
                     continue;
                 }
@@ -157,6 +157,9 @@ impl<H: HashKind> Boundary<H> {
             if expected.is_some_and(|want| want != kind) {
                 return Err(Error::corrupt(format!("unexpected object type for {id}")));
             }
+            if matches!(kind, ObjectKind::Commit | ObjectKind::Tree) && promised(&id, kind)? {
+                continue;
+            }
             if kind != ObjectKind::Blob {
                 reader.read(&id, &mut data)?;
                 crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
@@ -164,6 +167,7 @@ impl<H: HashKind> Boundary<H> {
                 })?;
             }
         }
+        fori_core::trace::number("fetch", "closure_objects", seen.len());
         Ok(())
     }
     pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Option<Prepared<'_, H>>> {
@@ -191,7 +195,7 @@ impl<H: HashKind> Boundary<H> {
         links: Links<'_, H>,
         tips: &[Id<H>],
         haves: &[Id<H>],
-        mut promised: impl FnMut(&Id<H>) -> Result<bool>,
+        mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         // An unrelated pack member may lead to an incomplete local subtree.
         // On failure walk only the requested tips, as before.
