@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{FileTypeExt, MetadataExt},
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
     process::{CommandExt, ExitStatusExt},
 };
 use std::path::{Path, PathBuf};
@@ -191,7 +191,13 @@ fn main() -> io::Result<()> {
     let mut err = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
     // Independent append offsets preserve write order and still tell us
     // whether stdout was used, even if stderr began with a refusal.
-    let mut merged = if combined_output()? { Some(OpenOptions::new().append(true).open(&path)?) } else { None };
+    let mut merged = if combined_output()? {
+        // A script's umask can deny even the owner a second open (t1301).
+        err.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Some(OpenOptions::new().append(true).open(&path)?)
+    } else {
+        None
+    };
     fs::remove_file(path)?;
     let stdout = match &merged {
         Some(file) => Stdio::from(file.try_clone()?),

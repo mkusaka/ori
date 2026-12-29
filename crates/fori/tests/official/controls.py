@@ -78,9 +78,10 @@ exit 128
             assert (actual, last[2], p.returncode) == (expected, reason, code), (mode, actual, last)
         p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'), capture_output=True)
         assert (p.stdout, p.stderr) == (b'middle\n', b'before\nafter\n'), p
-        p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'),
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        assert p.stdout == b'before\nmiddle\nafter\n', p
+        for mask in (-1, 0o277):
+            p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, umask=mask)
+            assert p.stdout == b'before\nmiddle\nafter\n', p
         with (root / 'same').open('wb') as out, (root / 'same').open('wb') as err:
             subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'), stdout=out, stderr=err)
             assert (out.tell(), err.tell()) == (len(b'middle\n'), len(b'before\nafter\n'))

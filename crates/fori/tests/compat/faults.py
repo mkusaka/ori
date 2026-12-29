@@ -357,7 +357,7 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
     stages = [path for path in r.dot.glob('ref_migration.*') if path.name != 'ref_migration.foreign']
     current = r.git('rev-parse --show-ref-format')
     if p.returncode < 0 or (not p.returncode and (stages or current == original)):
-        raise RuntimeError(('unexpected migration result', p.returncode, current, stages))
+        raise RuntimeError(('unexpected migration result', p.returncode, current, stages, p.stderr[-600:]))
     if key in ('cleanup', 'rollback-cleanup'):
         if not stages or b'remove migration stage' not in p.stderr:
             raise RuntimeError(('unreported cleanup failure', p.stderr))
@@ -411,6 +411,13 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             initial.a, initial.b = initial.setup('rev-parse', 'HEAD^', 'HEAD').decode().splitlines()
         r = overlap.Repo(base, opts.upstream if oracle else opts.fori, {}, False, seed=initial)
         cmd, data = stack.enter_context(writers.fixture(r, writer))
+        if writer == 'pull':
+            # Racy entries add content opens before the fast-forward's lock sites.
+            for name in ('one', 'two'):
+                os.utime(r.root / name, (1000000000,) * 2)
+            r.git('update-index --refresh')
+            index_time = (r.dot / 'index').stat().st_mtime_ns
+            assert all((r.root / name).stat().st_mtime_ns < index_time for name in ('one', 'two'))
         tip = r.oid()
         if kind:
             r.git('tag first HEAD^')

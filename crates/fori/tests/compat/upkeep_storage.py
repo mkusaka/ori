@@ -531,10 +531,18 @@ def check_retention(repo, tool):
         repo.setup('hash-object', '-w', '--stdin', data=payload)
         if name == 'packed':
             repo.setup('pack-objects', '.git/objects/pack/pack', data=oid.encode() + b'\n')
+            # Batch object reads still succeed from the pack if the pending name is lost.
+            receipt = loose.stat()
+            assert repo.call(tool, [*args, '-n']) == (0, b'', b'')
             candidate(repo, tool, *args)
             assert loose.is_file() and dest.stat().st_ino == prior.st_ino
+            current = loose.stat()
+            assert os.path.samestat(current, receipt) and current.st_mtime_ns == receipt.st_mtime_ns
             os.utime(loose, (1000000000, 1000000000))
-        candidate(repo, tool, *args, '-n')
+            removal = b'rm -f ' + os.fsencode(loose.relative_to(repo.root)) + b'\n'
+            assert repo.call(tool, [*args, '-n']) == (0, removal, b'')
+        else:
+            candidate(repo, tool, *args, '-n')
         assert loose.exists() and dest.stat().st_ino == prior.st_ino
         candidate(repo, tool, *args)
         assert not loose.parent.exists() and dest.stat().st_ino == prior.st_ino
