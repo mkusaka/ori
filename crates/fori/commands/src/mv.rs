@@ -72,7 +72,7 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     let rules = crate::sparse_checkout::Rules::open(ctx)?;
     let rebuild = base.index.extension(b"sdir").is_some() && base.index.cache_tree()?.is_none_or(|t| t.valid.is_none());
     let (base, collapsed) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
-    if collapsed && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+    if collapsed && crate::advice(&ctx.repo.config, "advice.sparseindexexpanded")? {
         crate::sparse_checkout::expansion_advice(ctx);
     }
     let mut selected = Vec::new();

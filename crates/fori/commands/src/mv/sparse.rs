@@ -20,6 +20,19 @@ pub(super) fn check<H: HashKind>(
     if base.index.conflicts().next().is_some() {
         return Err(fori_core::Error::unsupported("move with unmerged sparse index"));
     }
+    // A missing source can be a file or subtree hidden behind a single dir/ row.
+    // Keep the original snapshot identity for the locked publication check.
+    let (base, expanded) = if base.index.extension(b"sdir").is_some()
+        && Worktree::open(ctx.root()?, &ctx.repo.config)?.stat(RepoPath::new(from)?)?.is_none()
+    {
+        let expanded = crate::sparse_checkout::expand_snapshot(ctx, base)?;
+        if crate::advice(&ctx.repo.config, "advice.sparseindexexpanded")? {
+            crate::sparse_checkout::expansion_advice(ctx);
+        }
+        expanded
+    } else {
+        (base, false)
+    };
     let mut dest = to.to_vec();
     let directory = to.is_empty()
         || work_path::parent(ctx.root()?, to).is_ok_and(|p| {
@@ -40,6 +53,18 @@ pub(super) fn check<H: HashKind>(
     if opts.sparse {
         if base.index.extension(b"sdir").is_some() {
             return Err(Error::unsupported("move outside sparse index"));
+        }
+        if opts.verbose || opts.dry || opts.keep_going || from == dest || dest.is_empty() {
+            return Err(Error::unsupported("sparse move options"));
+        }
+        if expanded {
+            if !directory && (opts.destination_dir || base.index.cursor().get(from, 0)?.is_none()) {
+                return Err(move_error("not under version control", from, &dest));
+            }
+            if !opts.force && base.index.cursor().get(&dest, 0)?.is_some() {
+                return Err(move_error("destination exists", from, &dest));
+            }
+            return directory::explicit(ctx, opts, base, &rules, from, &dest, true);
         }
         return explicit(ctx, opts, base, &rules, from, &dest);
     }
@@ -78,6 +103,14 @@ pub(super) fn outside<H: HashKind>(base: &Snapshot<H>, rules: &Rules, from: &[u8
     Ok(rejected)
 }
 
+fn move_error(reason: &str, from: &[u8], dest: &[u8]) -> Error {
+    Error::invalid(format!(
+        "{reason}, source={}, destination={}",
+        String::from_utf8_lossy(from),
+        String::from_utf8_lossy(dest)
+    ))
+}
+
 // A materialized file in pattern mode still uses the ordinary rename.
 // In cone mode only one side may need a worktree operation.
 fn explicit<H: HashKind>(
@@ -88,12 +121,9 @@ fn explicit<H: HashKind>(
     from: &[u8],
     dest: &[u8],
 ) -> Result<Option<ExitStatus>> {
-    if opts.verbose || opts.dry || opts.keep_going || from == dest || dest.is_empty() {
-        return Err(Error::unsupported("sparse move options"));
-    }
     let mut cursor = base.index.cursor();
     let Some(entry) = cursor.get(from, 0)? else {
-        return directory::explicit(ctx, opts, base, rules, from, dest);
+        return directory::explicit(ctx, opts, base, rules, from, dest, false);
     };
     let other = cursor.get(dest, 0)?;
     if entry.mode == 0o160000
@@ -113,19 +143,12 @@ fn explicit<H: HashKind>(
     if actual.is_some() && !excluded {
         return Ok(None);
     }
-    let exists = |reason: &str| {
-        Error::invalid(format!(
-            "{reason}, source={}, destination={}",
-            String::from_utf8_lossy(from),
-            String::from_utf8_lossy(dest)
-        ))
-    };
     if !opts.force {
         if target.is_some() {
-            return Err(exists("destination exists"));
+            return Err(move_error("destination exists", from, dest));
         }
         if excluded && other.is_some() {
-            return Err(exists("destination exists in the index"));
+            return Err(move_error("destination exists in the index", from, dest));
         }
     }
     if target.is_some_and(|f| excluded || !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
@@ -160,7 +183,7 @@ fn explicit<H: HashKind>(
     updates.push(from, working::Action::Remove);
     updates.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
     if dirty {
-        let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
+        let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
         let root = ctx.root()?;
         let expected = actual.ok_or_else(|| Error::invalid("missing move source"))?;
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;

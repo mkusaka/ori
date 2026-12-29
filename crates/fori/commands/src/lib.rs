@@ -243,6 +243,15 @@ impl Context<'_> {
     }
 }
 
+fn advice(config: &fori_repo::Config, key: &str) -> Result<bool> {
+    if let Some(value) = std::env::var_os("GIT_ADVICE")
+        && !fori_repo::config_boolean(Some(value.as_encoded_bytes()))?
+    {
+        return Ok(false);
+    }
+    config.boolean(key, true)
+}
+
 fn output_error(e: io::Error) -> Error {
     Error::io("write", "stdout", e)
 }

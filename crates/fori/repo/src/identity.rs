@@ -25,6 +25,7 @@ fn account_name(user: &User) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
     Object,
+    Listing,
     Reflog,
 }
 
@@ -85,18 +86,27 @@ fn append(out: &mut Vec<u8>, s: &[u8]) {
 }
 impl Config {
     pub fn author(&self) -> Result<Vec<u8>> {
-        self.ident("AUTHOR", "author.name", "author.email", Purpose::Object)
+        self.ident(true, Purpose::Object)
     }
     pub fn committer(&self) -> Result<Vec<u8>> {
-        self.ident("COMMITTER", "committer.name", "committer.email", Purpose::Object)
+        self.ident(false, Purpose::Object)
+    }
+    /// `var -l` probes identities without diagnosing unavailable values.
+    pub fn listed_ident(&self, author: bool) -> Result<Vec<u8>> {
+        self.ident(author, Purpose::Listing)
     }
     /// Git's git_committer_info(0): local logs need no configured author.
     /// Never embed this fallback in a commit or annotated tag.
     pub fn reflog_ident(&self) -> Result<Vec<u8>> {
-        self.ident("COMMITTER", "committer.name", "committer.email", Purpose::Reflog)
+        self.ident(false, Purpose::Reflog)
     }
-    fn ident(&self, role: &str, name_key: &str, email_key: &str, purpose: Purpose) -> Result<Vec<u8>> {
-        let config_only = self.boolean("user.useconfigonly", false)? && purpose == Purpose::Object;
+    fn ident(&self, author: bool, purpose: Purpose) -> Result<Vec<u8>> {
+        let (role, name_key, email_key) = if author {
+            ("AUTHOR", "author.name", "author.email")
+        } else {
+            ("COMMITTER", "committer.name", "committer.email")
+        };
+        let config_only = self.boolean("user.useconfigonly", false)? && purpose != Purpose::Reflog;
         let n = env::var_os(format!("GIT_{role}_NAME"));
         let e = env::var_os(format!("GIT_{role}_EMAIL"));
         let fallback = env::var_os("EMAIL");
@@ -112,7 +122,8 @@ impl Config {
             .or_else(|| self.get(email_key).filter(|s| !s.is_empty()))
             .or_else(|| self.get("user.email"))
             .or_else(|| fallback.as_deref().map(OsStrExt::as_bytes).filter(|s| !s.is_empty() && !config_only));
-        let account = if !config_only && (name.is_none_or(<[u8]>::is_empty) || email.is_none()) {
+        let needs_name = name.is_none() || (purpose == Purpose::Reflog && name == Some(b""));
+        let account = if !config_only && (needs_name || email.is_none()) {
             match User::from_uid(Uid::current()) {
                 Ok(user) => user,
                 Err(_) if purpose == Purpose::Reflog => None,
@@ -132,17 +143,36 @@ impl Config {
         let email = match email {
             Some(email) => email,
             None => {
-                if account.is_none() && purpose == Purpose::Object {
+                if account.is_none() && purpose != Purpose::Reflog {
                     return Err(Error::invalid("missing identity email"));
                 }
                 default_email = account_email(login, purpose)?;
                 &default_email
             }
         };
+        if name.is_empty() && purpose != Purpose::Reflog {
+            if n.is_none() && purpose == Purpose::Object {
+                let who = if author { "Author" } else { "Committer" };
+                eprintln!(
+                    "{who} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  \
+                     git config --global user.email \"you@example.com\"\n  \
+                     git config --global user.name \"Your Name\"\n\n\
+                     to set your account's default identity.\n\
+                     Omit --global to set the identity only in this repository.\n"
+                );
+            }
+            return Err(Error::invalid(format!(
+                "empty ident name (for <{}>) not allowed",
+                String::from_utf8_lossy(email)
+            )));
+        }
         let mut out = Vec::new();
         append(&mut out, name);
-        if out.is_empty() && purpose == Purpose::Object {
-            return Err(Error::invalid("empty identity name"));
+        if out.is_empty() && purpose != Purpose::Reflog {
+            return Err(Error::invalid(format!(
+                "name consists only of disallowed characters: {}",
+                String::from_utf8_lossy(name)
+            )));
         }
         out.extend_from_slice(b" <");
         append(&mut out, email);

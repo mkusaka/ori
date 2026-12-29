@@ -31,7 +31,7 @@ pub(super) fn move_out<H: HashKind>(
     let objects = ctx.objects::<H>()?;
     let mut reader = objects.reader();
     let policy = working::policy(ctx)?;
-    let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
+    let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
     let mut updates = working::Updates::for_image(&base);
     let mut names = Vec::new();

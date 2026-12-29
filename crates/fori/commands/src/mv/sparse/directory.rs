@@ -1,4 +1,4 @@
-//! A skipped directory has no inode to rename. Move its index entries
+//! A skipped subtree has no inode to rename. Move its index entries
 //! and check out the new paths in one preflighted checkout plan.
 use super::{
     Context, Decision, Disk, Error, ExitStatus, HashKind, Mode, Options, PathState, RepoPath, Result, Rules, Snapshot,
@@ -13,24 +13,35 @@ pub(super) fn explicit<H: HashKind>(
     rules: &Rules,
     from: &[u8],
     dest: &[u8],
+    expanded: bool,
 ) -> Result<Option<ExitStatus>> {
     let index = &base.index;
-    let entries = index.directory(from);
+    let mut cursor = index.cursor();
+    let entries = if expanded && cursor.get(from, 0)?.is_some() {
+        cursor.position() - 1..cursor.position()
+    } else {
+        index.directory(from)
+    };
     if entries.is_empty() || dest.strip_prefix(from).is_some_and(|p| p.starts_with(b"/")) {
         return Err(Error::unsupported("untracked or overlapping sparse directory move"));
     }
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let cone = ctx.repo.config.boolean("core.sparsecheckoutcone", false)?;
-    if tree.blocker(RepoPath::new(dest)?)?.is_some() {
-        return Err(Error::unsupported("obstructed sparse directory destination"));
+    let source = RepoPath::new(from)?;
+    let target = RepoPath::new(dest)?;
+    if tree.blocker(source)?.is_some() || tree.blocker(target)?.is_some() {
+        return Err(Error::unsupported("obstructed sparse move path"));
     }
     for (i, _) in dest.iter().enumerate().filter(|(_, b)| **b == b'/') {
         if index.cursor().get(dest.split_at(i).0, 0)?.is_some() {
             return Err(Error::unsupported("tracked ancestor of sparse move destination"));
         }
     }
-    if let Some(source) = tree.stat(RepoPath::new(from)?)? {
-        if source.mode & 0o170000 != 0o040000 {
+    if let Some(file) = tree.stat(source)? {
+        if expanded {
+            return Err(Error::invalid("sparse move source appeared"));
+        }
+        if file.mode & 0o170000 != 0o040000 {
             return Err(Error::unsupported("sparse directory source obstruction"));
         }
         if cone && !rules.includes(dest) {
@@ -43,7 +54,7 @@ pub(super) fn explicit<H: HashKind>(
         || opts.force
         || !index.directory(dest).is_empty()
         || index.cursor().get(dest, 0)?.is_some()
-        || tree.stat(RepoPath::new(dest)?)?.is_some()
+        || tree.stat(target)?.is_some()
     {
         return Err(Error::unsupported("skipped directory move with options or obstruction"));
     }
@@ -63,7 +74,7 @@ pub(super) fn explicit<H: HashKind>(
         let suffix = entry
             .path
             .strip_prefix(from)
-            .filter(|s| s.starts_with(b"/"))
+            .filter(|s| s.is_empty() || s.starts_with(b"/"))
             .ok_or_else(|| Error::corrupt("move source path"))?;
         let start = names.len();
         names.extend_from_slice(dest);
@@ -89,12 +100,21 @@ pub(super) fn explicit<H: HashKind>(
         return Err(Error::unsupported("skipped directory move with filters"));
     }
     working::preflight_racy(&base, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
-    let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-    checked.publish_after(ctx, || {
-        if tree.stat(RepoPath::new(from)?)?.is_some() || tree.stat(RepoPath::new(dest)?)?.is_some() {
+    let apply = || {
+        if tree.blocker(source)?.is_some()
+            || tree.blocker(target)?.is_some()
+            || tree.stat(source)?.is_some()
+            || tree.stat(target)?.is_some()
+        {
             return Err(Error::invalid("sparse move path changed"));
         }
-        crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan).map(|_| ())
-    })?;
+        // mv leaves the stat fields of incoming skipped entries unrefreshed.
+        crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan).map(drop)
+    };
+    if expanded {
+        updates.sparse_reset(ctx, base, |dir| !rules.includes(dir), || apply().map(|()| Vec::new()))?;
+    } else {
+        working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish_after(ctx, apply)?;
+    }
     Ok(Some(ExitStatus::Success))
 }

@@ -6,7 +6,7 @@ mod progress;
 mod renames;
 pub(crate) mod submodules;
 use crate::{
-    Context, ExitStatus, output_error, revision,
+    Context, ExitStatus, advice, output_error, revision,
     stage::{self, Snapshot},
     working::{self, Action, Updates},
 };
@@ -267,7 +267,7 @@ fn report(
     opts.long = !short && !porcelain && !opts.nul;
     opts.short_submodules = short && !porcelain;
     if opts.long {
-        opts.hints = hints && ctx.repo.config.boolean("advice.statushints", true)?;
+        opts.hints = hints && advice(&ctx.repo.config, "advice.statushints")?;
         opts.progress = progress::Progress::detect(ctx)?;
     }
     if draft.is_none() && !porcelain && !opts.nul {
@@ -345,7 +345,7 @@ fn collect<H: HashKind>(
             sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
         }
     }
-    let advise_expansion = expanded && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    let advise_expansion = expanded && advice(&ctx.repo.config, "advice.sparseindexexpanded")?;
     let prepare_commit = (opts.preview || opts.stash_refresh) && draft.is_none();
     if prepare_commit {
         crate::effects::index::check_write_config(ctx)?;
@@ -387,8 +387,7 @@ fn collect<H: HashKind>(
     watch.reuse &= !opts.ignored && opts.paths.is_none();
     let requested =
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
-    let timed =
-        opts.long && opts.untracked != Untracked::No && ctx.repo.config.boolean("advice.statusuoption", true)?;
+    let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
     let started = timed.then(std::time::Instant::now);
     let status_scan = || {
         fori_work::CacheUpdate::scan(&ctx.repo, &base.index, requested, base.timestamp(), &|id, data| {

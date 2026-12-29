@@ -89,7 +89,7 @@ pub(crate) fn tracking<H: HashKind>(
     if upstream.is_none() && comparisons.is_none() {
         return Ok(());
     }
-    let hints = config.boolean("advice.statushints", true)?;
+    let hints = super::advice(config, "advice.statushints")?;
     let start = out.len();
     let mapped = revision::push::destination(config, name).ok();
     let push = mapped.as_ref().map(|(_, target)| target.as_slice());
@@ -373,7 +373,9 @@ pub(super) fn display<H: HashKind>(
         _ if opts.draft => b"",
         (_, true, ..) if opts.hints => b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
         (_, true, ..) => b"no changes added to commit\n",
+        (_, _, true, ..) if !opts.hints => b"nothing added to commit but untracked files present\n",
         (_, _, true, ..) => b"nothing added to commit but untracked files present (use \"git add\" to track)\n",
+        (_, _, _, true, _) | (_, _, _, _, Untracked::No) if !opts.hints => b"nothing to commit\n",
         (_, _, _, true, _) => b"nothing to commit (create/copy files and use \"git add\" to track)\n",
         (_, _, _, _, Untracked::No) => b"nothing to commit (use -u to show untracked files)\n",
         _ => b"nothing to commit, working tree clean\n",

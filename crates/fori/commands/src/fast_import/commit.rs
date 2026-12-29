@@ -38,7 +38,9 @@ impl CommitSignatures {
             match self {
                 Self::AbortInvalid => return Err(Error::invalid("aborting due to invalid signature")),
                 Self::SignInvalid(key) => {
-                    eprintln!("warning: replacing invalid signature");
+                    if !tag {
+                        eprintln!("warning: replacing invalid signature");
+                    }
                     let signed = crate::signature::sign(ctx, &payload, Some(key))?;
                     if tag {
                         payload.extend_from_slice(&signed);
@@ -46,7 +48,8 @@ impl CommitSignatures {
                         crate::commit::insert_signature(&mut payload, &signed, H::FORMAT)?;
                     }
                 }
-                _ => eprintln!("warning: stripping invalid signature"),
+                Self::StripInvalid if !tag => eprintln!("warning: stripping invalid signature"),
+                _ => (),
             }
         }
         Ok(Some(payload))

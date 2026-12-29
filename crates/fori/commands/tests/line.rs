@@ -45,6 +45,7 @@ fn main() -> Test {
         Fixture::new(hash)?.fixup_reword()?;
         Fixture::new(hash)?.dry_run_tree()?;
         Fixture::new(hash)?.commit_noncharacters()?;
+        Fixture::new(hash)?.refusal_diagnostics()?;
         Fixture::new(hash)?.select_patch()?;
         Fixture::new(hash)?.menu()?;
         Fixture::new(hash)?.racy_cache_tree()?;
@@ -320,6 +321,39 @@ impl Fixture {
             assert!(out.status.success(), "{out:?}");
             assert_eq!(self.setup(&["ls-files", "empty"])?.stdout.is_empty(), accept);
         }
+        Ok(())
+    }
+
+    fn refusal_diagnostics(&self) -> Test {
+        let head = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        self.write("empty", b"")?;
+        for args in [&["--shallow-file"][..], &["--trace"], &["rm"], &["rm", "--pathspec-from-file=empty"]] {
+            let expected = self.command(false)?.args(args).output()?;
+            assert!(!expected.status.success());
+            assert_eq!(self.command(true)?.args(args).output()?, expected, "{args:?}");
+        }
+        for role in ["AUTHOR", "COMMITTER"] {
+            let key = format!("GIT_{role}_NAME");
+            for name in [None, Some(""), Some(" ,;<>")] {
+                let run = |driver| -> Test<Output> {
+                    let mut cmd = self.command(driver)?;
+                    cmd.env_remove(&key);
+                    if let Some(name) = name {
+                        cmd.env(&key, name);
+                    }
+                    Ok(cmd.args(["-c", "user.name=", "commit", "--allow-empty", "-m", "invalid"]).output()?)
+                };
+                let expected = run(false)?;
+                assert_eq!(expected.status.code(), Some(128));
+                assert_eq!(run(true)?, expected, "{role} {name:?}");
+            }
+            let list = self.command(true)?.env_remove(key).args(["-c", "user.name=", "var", "-l"]).output()?;
+            assert!(list.status.success() && list.stderr.is_empty());
+        }
+        assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, head);
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+        assert!(!self.dir.join(".git/index.lock").exists());
         Ok(())
     }
 
