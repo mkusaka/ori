@@ -224,7 +224,7 @@ impl<H: HashKind> Tip<H> {
         for (path, data) in [(layer.clone(), Some(bytes)), (layer.with_extension("bitmap"), maps)] {
             if let Some(data) = data {
                 if Stamp::get(&path)?.is_none() {
-                    bitmap::install(&path, &data, sync)?;
+                    Sidecar::stage(&path, None, &data, sync)?.publish()?;
                 }
                 self.proof.pin(path.clone())?.ok_or_else(changed)?;
                 if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != data {
