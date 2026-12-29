@@ -75,10 +75,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let Some((mode, base)) = mode else {
-        eprintln!(
-            "error: exactly one of --onto, --advance, or --revert is required\nusage: git replay [<options>] <revision-range>"
-        );
-        return Ok(ExitStatus::Usage);
+        eprintln!("error: exactly one of --onto, --advance, or --revert is required");
+        return crate::help::usage_error(b"replay");
     };
     if contained && (mode != Mode::Onto || target.is_some() || linear) {
         let other = if linear {

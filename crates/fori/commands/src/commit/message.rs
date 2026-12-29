@@ -260,13 +260,21 @@ impl Options {
             }
         }
         opts.patch_settings.check(opts.patch)?;
-        if (opts.interactive || opts.patch) && (only || opts.include || opts.all || path_file.is_some() || opts.dry) {
+        if path_file.is_some() {
+            if opts.interactive || opts.patch || opts.all {
+                let other = if opts.interactive || opts.patch { "--interactive/--patch" } else { "-a" };
+                return Err(Error::invalid(format!(
+                    "options '--pathspec-from-file' and '{other}' cannot be used together"
+                )));
+            }
+            if !opts.paths.is_empty() {
+                return Err(Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together"));
+            }
+        }
+        if (opts.interactive || opts.patch) && (only || opts.include || opts.all || opts.dry) {
             return Err(Error::unsupported("combined interactive commit"));
         }
         if path_file.is_some() || nul {
-            if !opts.paths.is_empty() || opts.all {
-                return Err(Error::invalid("incompatible pathspec file options"));
-            }
             let (mut input, mut decoded, mut paths) = (Vec::new(), Vec::new(), Vec::new());
             crate::add::file_paths(ctx, path_file, nul, &mut input, &mut decoded, &mut paths)?;
             opts.paths.extend(paths.into_iter().map(|p| OsStr::from_bytes(p).to_owned()));
@@ -303,7 +311,7 @@ impl Options {
         }
         opts.amend_only = only && (opts.amend || opts.allow_empty) && opts.paths.is_empty();
         if (opts.include || only) && opts.paths.is_empty() && !opts.amend_only {
-            return Err(Error::invalid("no paths specified for partial commit"));
+            return Err(Error::invalid("No paths with --include/--only does not make sense."));
         }
         opts.verbose = match verbose {
             Some(n) => n,

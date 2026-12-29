@@ -1,6 +1,4 @@
-//! am reconstructs the touched paths, not the whole source tree. For
-//! a single added or modified regular file the conflict stages give the
-//! inputs to that reconstruction and the current checkout.
+//! am reconstructs all touched paths, including clean additions beside a conflict.
 use crate::{
     Context, ExitStatus,
     effects::sequence::Apply,
@@ -24,7 +22,11 @@ pub(super) fn check<H: HashKind>(machine: &Replay<'_, H>, step: &plan::Prepared<
         return Err(Error::unsupported("apply conflict modes or paths"));
     }
     fori_diff::tree_to_tree(&stage::Store(machine.objects), Some(step.base), Some(source), |change| {
-        if change.path != path.as_slice() || change.before != *base || change.after != Some(*theirs) {
+        if change.path == path.as_slice() {
+            if change.before != *base || change.after != Some(*theirs) {
+                return Err(Error::unsupported("apply conflict stages"));
+            }
+        } else if change.before.is_some() || !change.after.is_some_and(|item| item.mode == 0o100644) {
             return Err(Error::unsupported("apply conflict with other changes"));
         }
         Ok(())
@@ -58,14 +60,20 @@ pub(super) fn clean<H: HashKind>(
     Ok(())
 }
 
-type PatchPath<H> = (Vec<u8>, [Option<fori_diff::Item<H>>; 2]);
-
 fn reconstruct<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
-    paths: &[PatchPath<H>],
+    step: &plan::Prepared<H>,
+    id: Id<H>,
     quiet: bool,
 ) -> Result<()> {
+    let source = crate::revision::tree(machine.objects, id, &mut Vec::new())?;
+    let mut paths = Vec::new();
+    fori_diff::tree_to_tree(&stage::Store(machine.objects), Some(step.base), Some(source), |change| {
+        paths.push((change.path.to_vec(), [change.before, change.after]));
+        Ok(())
+    })?;
+    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let index = Index::empty();
     for side in 0..2 {
         let edits = paths
@@ -102,14 +110,7 @@ pub(super) fn obstructed<H: HashKind>(
     number: usize,
     quiet: bool,
 ) -> Result<ExitStatus> {
-    let source = crate::revision::tree(machine.objects, id, &mut Vec::new())?;
-    let mut paths = Vec::new();
-    fori_diff::tree_to_tree(&stage::Store(machine.objects), Some(step.base), Some(source), |change| {
-        paths.push((change.path.to_vec(), [change.before, change.after]));
-        Ok(())
-    })?;
-    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    reconstruct(ctx, machine, &paths, quiet)?;
+    reconstruct(ctx, machine, step, id, quiet)?;
     failed(ctx, step, number)
 }
 
@@ -118,12 +119,10 @@ pub(super) fn stop<H: HashKind>(
     machine: &Replay<'_, H>,
     tree: Id<H>,
     step: &plan::Prepared<H>,
+    id: Id<H>,
     number: usize,
 ) -> Result<ExitStatus> {
-    let Some((path, [base, _, Some(theirs)])) = step.merged.plan.conflicts.first_key_value() else {
-        return Err(Error::corrupt("missing apply stages"));
-    };
-    reconstruct(ctx, machine, &[(path.clone(), [*base, Some(*theirs)])], false)?;
+    reconstruct(ctx, machine, step, id, false)?;
     if !merge::checkout::installed(ctx, machine.objects, tree, &step.merged, [&step.ancestor, b"HEAD", &step.label])? {
         return Ok(ExitStatus::Failure);
     }

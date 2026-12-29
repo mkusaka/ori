@@ -1,5 +1,5 @@
 use crate::{output_error, show::Trees};
-use fori_core::{HashKind, Id, Result};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{
     text::{Options, ShortStat, Stat, Workspace, is_binary},
     tree_to_tree,
@@ -34,13 +34,28 @@ fn content<H: HashKind>(
     objects: &mut fori_odb::Reader<'_, H>,
     item: fori_diff::Item<H>,
     out: &mut Vec<u8>,
-) -> Result<()> {
+    limit: u64,
+) -> Result<bool> {
     if item.mode == 0o160000 {
         writeln!(out, "Subproject commit {}", item.id).map_err(output_error)?;
-    } else {
-        objects.read(&item.id, out)?;
+        return Ok(true);
     }
-    Ok(())
+    // Like diff_populate_filespec, stop at the header for oversized binary stats.
+    let mut oversized = false;
+    let result = objects.display(&item.id, out, |_, kind, size| {
+        if kind != ObjectKind::Blob {
+            return Err(Error::corrupt("expected commit summary blob"));
+        }
+        if size > limit {
+            oversized = true;
+            return Err(Error::unsupported("blob exceeds shortstat limit"));
+        }
+        Ok(())
+    });
+    if oversized {
+        return Ok(false);
+    }
+    result.map(|_| true)
 }
 
 // Amending the root still diffs against an empty tree, but HEAD was not
@@ -80,8 +95,11 @@ pub(crate) fn print_configured<H: HashKind>(
     for pair in &queue.pairs {
         before.clear();
         after.clear();
-        if pair.old.mode != 0 {
-            content(&mut reader, pair.old, &mut before)?;
+        // Index writes currently reject a non-default core.bigFileThreshold.
+        const LIMIT: u64 = 512 << 20;
+        if pair.old.mode != 0 && !content(&mut reader, pair.old, &mut before, LIMIT)? {
+            stat.files = stat.files.saturating_add(1);
+            continue;
         }
         let after = match (pair.new.mode != 0).then_some(pair.new) {
             Some(b)
@@ -91,7 +109,10 @@ pub(crate) fn print_configured<H: HashKind>(
                 bytes
             }
             Some(b) => {
-                content(&mut reader, b, &mut after)?;
+                if !content(&mut reader, b, &mut after, LIMIT)? {
+                    stat.files = stat.files.saturating_add(1);
+                    continue;
+                }
                 after.as_slice()
             }
             None => &[],
@@ -128,4 +149,18 @@ pub(crate) fn print_configured<H: HashKind>(
         crate::merge::stat::summary(&queue, &mut line, quote)?;
     }
     out.write_all(&line).map_err(output_error)
+}
+
+#[test]
+fn summary_stops_at_blob_limit() -> Result<()> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let store = ObjectStore::<fori_core::Sha1>::open(root.path(), &Default::default())?;
+    let id = store.write(ObjectKind::Blob, b"line\n")?;
+    let item = fori_diff::Item { id, mode: 0o100644 };
+    let mut buf = Vec::new();
+    assert!(!content(&mut store.reader(), item, &mut buf, 4)?);
+    assert!(buf.is_empty());
+    assert!(content(&mut store.reader(), item, &mut buf, 5)?);
+    assert_eq!(buf, b"line\n");
+    Ok(())
 }

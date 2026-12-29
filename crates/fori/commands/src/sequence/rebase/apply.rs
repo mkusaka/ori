@@ -158,7 +158,7 @@ impl<H: HashKind> Session<'_, H> {
             }
             step.install(objects, &pending)?;
             if !step.merged.plan.clean() {
-                return conflict::stop(ctx, &machine, visible, &step, number);
+                return conflict::stop(ctx, &machine, visible, &step, id, number);
             }
             if !switch::transition(
                 ctx,
@@ -182,9 +182,7 @@ impl<H: HashKind> Session<'_, H> {
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
-        if let Some(saved) = saved {
-            saved.apply_detached(ctx)?;
-        }
+        restore(ctx, saved)?;
         state::retire_rebase(dir)?;
         Ok(ExitStatus::Success)
     }
@@ -195,11 +193,18 @@ fn saved<H: HashKind>(ctx: &Context<'_>, dir: &Path) -> Result<Option<crate::pul
         .transpose()
 }
 
-pub(super) fn finish<H: HashKind>(ctx: &Context<'_>, dir: &Path) -> Result<()> {
-    if let Some(saved) = saved::<H>(ctx, dir)? {
+pub(super) fn finish<H: HashKind>(ctx: &mut Context<'_>, dir: &Path) -> Result<()> {
+    restore(ctx, saved::<H>(ctx, dir)?)?;
+    state::retire_rebase(dir)
+}
+
+fn restore<H: HashKind>(ctx: &mut Context<'_>, saved: Option<crate::pull::autostash::Saved<H>>) -> Result<()> {
+    if let Some(saved) = saved {
+        // Applying progress on stdout precedes the autostash result on stderr.
+        ctx.out.flush().map_err(crate::output_error)?;
         saved.apply_detached(ctx)?;
     }
-    state::retire_rebase(dir)
+    Ok(())
 }
 
 fn publish<H: HashKind>(

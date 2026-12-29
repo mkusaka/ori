@@ -1205,6 +1205,16 @@ fn start<H: HashKind>(
         };
         (Journal::plan(&objects, &steps, (upstream, before), onto, machine.minimum, &request.exec, &branches)?, steps)
     };
+    let inputs = match steps.as_slice() {
+        [step] if !pull && !request.apply && !request.merges && synthetic.is_none() => {
+            super::promised::Inputs::prepare(ctx, &machine, tree, step.id)?
+        }
+        _ => None,
+    };
+    let mut machine = machine;
+    if let Some(inputs) = &inputs {
+        machine.objects = &inputs.objects;
+    }
     let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), old)?;
     let transaction = has_hook(ctx, "reference-transaction")?;
     if (transaction || has_hook(ctx, "post-index-change")?)
@@ -1265,7 +1275,6 @@ fn start<H: HashKind>(
     let _apply_lock = mails.as_ref().map(|_| state::Apply::lock(ctx)).transpose()?;
     // Keep the validated chain and mails, but install their objects in the real repository.
     let installed;
-    let mut machine = machine;
     if let Some(fetch) = deferred {
         fetch.publish_pull(ctx)?;
         installed = ctx.objects::<H>()?;
@@ -1274,6 +1283,11 @@ fn start<H: HashKind>(
     // Capture can reject an unsupported index. Do this before creating
     // rebase-merge so that a refusal never leaves a live journal.
     let captured = capture(ctx, &machine, request.autostash)?;
+    let fetched;
+    if let Some(inputs) = &inputs {
+        fetched = inputs.install(ctx, &objects)?;
+        machine.objects = &fetched;
+    }
     // The pre-rebase hook sees the clean checkout and only the stash receipt.
     if let Some(id) = captured {
         clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id, mails.is_some())?;

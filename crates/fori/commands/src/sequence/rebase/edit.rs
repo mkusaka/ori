@@ -87,11 +87,11 @@ pub(super) fn reload<H: HashKind>(
     if old == head && todo == expected {
         return Ok(None);
     }
-    let (journal, steps, _) = super::Journal::resume(done.to_vec(), &todo)?;
+    let (journal, steps, completed) = super::Journal::resume(done.to_vec(), &todo)?;
     let saved = crate::sequence::resume::read(&dir, "update-refs")?;
     let updates = super::updates::Updates::prepare(ctx, machine.refs, &journal, saved.as_deref())?;
     let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
-    let chain = super::prepare(
+    let mut chain = super::prepare(
         ctx,
         machine,
         request,
@@ -100,6 +100,11 @@ pub(super) fn reload<H: HashKind>(
         (&steps, &journal),
         tree,
     )?;
+    // The edited HEAD, not a pick in the remaining todo, starts this fold group.
+    if steps.first().is_some_and(|s| s.mode.edits_fold()) && super::starts_fold(&journal, completed.saturating_add(1))?
+    {
+        super::fold::resume(machine.objects, head, b"", &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+    }
     super::merge::preflight::target(ctx, machine.objects, tree, chain.end.tree, Some(&chain.pending))?;
     journal.begin(ctx)?;
     Ok(Some(Replacement { journal, chain, updates }))
