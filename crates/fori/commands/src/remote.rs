@@ -1,4 +1,5 @@
 mod head;
+mod query;
 
 use crate::{
     Context, ExitStatus, config,
@@ -32,6 +33,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"set-head") => head::run(ctx, args),
         Some(b"set-branches") => set_branches(ctx, args),
         Some(b"update") => update(ctx, verbose, args),
+        Some(b"show") if args.peek().is_none() => show(ctx, verbose),
+        Some(op @ (b"show" | b"prune")) => query::run(ctx, op, args),
         Some(b"rename") => {
             use std::io::IsTerminal;
             let mut progress = io::stderr().is_terminal();
@@ -75,7 +78,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             Ok(ExitStatus::Success)
         }
-        Some(_) => Err(Error::unsupported("remote subcommand")),
+        Some(name) => {
+            eprintln!("error: unknown subcommand: `{}`", String::from_utf8_lossy(name));
+            Ok(ExitStatus::Usage)
+        }
     }?;
     Ok(if status == ExitStatus::Usage { usage(command) } else { status })
 }
@@ -261,6 +267,10 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
                 break;
             }
             b"--no-tags" | b"--tags" => tags = Some(arg),
+            b"--no-no-tags" => {
+                eprintln!("error: unknown option `no-no-tags'");
+                return Ok(ExitStatus::Usage);
+            }
             b"-f" | b"--fetch" => fetch = true,
             b"--no-fetch" => fetch = false,
             b"--mirror" => {
@@ -469,15 +479,33 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
     let default = |name: &[u8]| [b"+refs/heads/*:refs/remotes/", name, b"/*"].concat();
     let prefix = [b"refs/remotes/", old, b"/"].concat();
     let mut tracking = false;
+    let mut mappings = Vec::new();
     let mut push_default = false;
     let mut settings = Vec::new();
     for (source, key, value) in ctx.repo.config.entries() {
         if key == fetch {
-            if tracking || value != Some(&default(old)) {
-                return Err(Error::unsupported("changing a remote with custom fetch mappings"));
+            if let Some(new) = new {
+                let raw = value.ok_or_else(|| Error::invalid("missing fetch refspec"))?;
+                let spec = crate::transfer::refspec::Spec::fetch(raw)?;
+                if let Some(suffix) = spec.destination.and_then(|d| d.strip_prefix(&prefix[..])) {
+                    let source = raw.split(|&c| c == b':').next().unwrap_or_default();
+                    mappings.push([source, b":refs/remotes/", new, b"/", suffix].concat());
+                    tracking = true;
+                } else {
+                    eprintln!(
+                        "warning: Not updating non-default fetch refspec\n\t{}\n\tPlease update the configuration manually if necessary.",
+                        String::from_utf8_lossy(raw)
+                    );
+                    mappings.push(raw.to_vec());
+                }
+            } else {
+                if tracking || value != Some(&default(old)) {
+                    return Err(Error::unsupported("removing a remote with custom fetch mappings"));
+                }
+                tracking = true;
             }
-            tracking = true;
-        } else if key.starts_with(b"remote.")
+        } else if new.is_none()
+            && key.starts_with(b"remote.")
             && key.ends_with(b".fetch")
             && let Some(raw) = value
         {
@@ -527,7 +555,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
                 let key = [b"remote.", new, b".fetch"].concat();
                 // Upstream removes the old multivar then appends its replacements.
                 config::set_local(ctx, &key, None)?;
-                config::set_local(ctx, &key, Some(&default(new)))?;
+                append_specs(ctx, new, &mappings)?;
             }
             for key in &settings {
                 config::set_local(ctx, key, Some(new))?;

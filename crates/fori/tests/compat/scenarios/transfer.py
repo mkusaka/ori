@@ -126,6 +126,26 @@ def rename_progress(r):
         r.setup('rev-parse', '--verify', 'refs/remotes/parent/child')
 
 
+def remote_query(r):
+    seed(r)
+    r.setup('remote', 'add', 'peer', '.')
+    r.setup('fetch', '-q', 'peer')
+    r.setup('update-ref', 'refs/remotes/peer/obsolete', 'HEAD')
+    yield step('remote', 'show', 'peer')
+    yield step('remote', 'prune', '--dry-run', 'peer')
+    yield step('remote', 'prune', 'peer')
+    r.setup('config', '--add', 'remote.peer.fetch', 'refs/heads/main:refs/heads/upstream')
+    r.setup('update-ref', 'refs/heads/upstream', 'HEAD')
+    yield step('remote', 'show', '-n', 'peer')
+    r.setup('remote', 'add', 'shared', '.')
+    r.setup('config', '--add', 'remote.shared.fetch', '+refs/heads/main:refs/remotes/peer/main')
+    yield step('remote', 'rename', 'peer', 'other')
+    yield step('config', '--get-all', 'remote.shared.fetch')
+    yield step('config', '--get-all', 'remote.other.fetch')
+    yield step('remote', 'add', '-f', '--no-no-tags', 'invalid', '.')
+    yield step('remote', 'other')
+
+
 def set_branches(r):
     r.setup('remote', 'add', 'peer', '.')
     yield step('remote', 'set-branches', 'peer', 'main', 'topic/*')
@@ -1103,6 +1123,27 @@ def init_templates(r):
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
 
 
+def bundle_inspect(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('bundle', 'create', '../tip.bundle', '-1', 'main')
+    yield step('bundle', 'list-heads', '../tip.bundle', 'refs/heads/main')
+    yield step('bundle', 'verify', '../tip.bundle')
+    r.setup('bundle', 'create', '../filtered.bundle', '--filter=blob:none', 'main')
+    yield step('bundle', 'verify', '../filtered.bundle')
+    r.setup('init', '-q', '--object-format='+r.algo, '../unpacked')
+    yield step('-C', '../unpacked', 'bundle', 'unbundle', '../filtered.bundle')
+    assert len(list((r.root.parent/'unpacked/.git/objects/pack').glob('*.promisor'))) == 1
+
+
+def bundle_limits(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('bundle', 'create', '-', '-1', 'main')
+    yield step('bundle', 'create', '-', '--since=1.Jan.2000.00:00:00.+0000', 'main')
+    yield step('bundle', 'create', '-', '--filter=tree:0', 'main')
+
+
 def bundle_revisions(r):
     seed(r)
     r.setup('branch', 'base')
@@ -1122,6 +1163,7 @@ def observe_revisions(r, args, data):
     return bundle_records(data, r.algo)
 
 
+bundle_limits.observe = observe_revisions
 bundle_revisions.observe = observe_revisions
 
 
@@ -1660,6 +1702,28 @@ def pull_pending_after_fetch(r):
     yield step('pull', '--no-rebase', 'up', 'main')
     assert (r.root/'.git/MERGE_HEAD').read_bytes() == tip
     assert not (r.root/'.git/ORIG_HEAD').exists()
+
+
+def pull_options(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('checkout', '-q', 'main')
+    yield step('pull', '--no-write-fetch-head', '.', 'side')
+    yield step('pull', '--no-ff', '--no-edit', '--log=1', '--cleanup=strip', '--signoff', '.', 'side')
+    yield step('log', '-1', '--format=%B')
+
+
+def pull_nonlinear(r):
+    seed(r)
+    for branch in ('incoming', 'other', 'main'):
+        r.setup('checkout', '-qB', branch, 'main')
+        r.write(branch, b'change\n')
+        r.setup('add', branch)
+        r.setup('commit', '-qm', branch)
+    r.setup('merge', '-q', '--no-edit', 'other')
+    yield step('pull', '--rebase', '.', 'incoming')
+    yield step('log', '--format=%s', 'incoming..')
 
 
 def pull_rebase_verify(r):
@@ -2415,11 +2479,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.set-upstream': fetch_set_upstream,
          'fetch.refmap': fetch_refmap,
          'remote.set-branches': set_branches,
+         'remote.query': remote_query,
          'fetch.detached-upstream': fetch_detached,
          'bundle.revisions': bundle_revisions,
+         'bundle.limits': bundle_limits,
+         'bundle.inspect': bundle_inspect,
          'push.auto-upstream': auto_upstream,
          'push.upstream': push_upstream,
          'pull.rebase-verify': pull_rebase_verify,
+         'pull.options': pull_options,
+         'pull.nonlinear': pull_nonlinear,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'clone.missing-tip': missing_clone_tip,

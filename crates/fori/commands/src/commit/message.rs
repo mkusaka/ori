@@ -17,7 +17,7 @@ pub(super) enum Autosquash {
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
-pub(super) enum Cleanup {
+pub(crate) enum Cleanup {
     Verbatim,
     #[default]
     Whitespace,
@@ -26,7 +26,7 @@ pub(super) enum Cleanup {
 }
 
 impl Cleanup {
-    fn parse(value: &[u8], edit: bool) -> Result<Self> {
+    pub(crate) fn parse(value: &[u8], edit: bool) -> Result<Self> {
         match value {
             b"default" if edit => Ok(Self::Strip),
             b"scissors" if edit => Ok(Self::Scissors),

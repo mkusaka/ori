@@ -47,7 +47,8 @@ impl PullDefaults {
         }
         let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
         crate::rerere::enabled(ctx)?;
-        check_index::<H>(ctx, false, true)?;
+        let snapshot = pending_index::<H>(ctx, false, "Pulling")?;
+        super::preflight::checked_index(ctx, &snapshot.index, true)?;
         Ok(CheckedPull { opts, diff })
     }
 }
@@ -179,12 +180,12 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
 }
 
 fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bool) -> Result<stage::Snapshot<H>> {
-    let snapshot = pending_index(ctx, pull)?;
+    let snapshot = pending_index(ctx, pull, "Merging")?;
     super::preflight::checked_index(ctx, &snapshot.index, checked_recursion)?;
     Ok(snapshot)
 }
 
-fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snapshot<H>> {
+fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool, action: &str) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
     let store = refs::store::<H>(ctx)?;
     if !pull && store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
@@ -193,7 +194,7 @@ fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Sn
     let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
     let advice = ctx.repo.config.boolean("advice.resolveconflict", true)?;
     if snapshot.index.conflicts().len() > 0 {
-        eprintln!("error: Merging is not possible because you have unmerged files.");
+        eprintln!("error: {action} is not possible because you have unmerged files.");
         if advice {
             eprintln!(
                 "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit."
@@ -380,7 +381,7 @@ fn execute<H: HashKind>(
         && resolved.id.is_some()
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let snapshot = if sparse_merge || sparse_forward {
-        let snapshot = pending_index::<H>(ctx, false)?;
+        let snapshot = pending_index::<H>(ctx, false, "Merging")?;
         super::preflight::sparse_merge(ctx, &snapshot.index)?;
         snapshot
     } else {

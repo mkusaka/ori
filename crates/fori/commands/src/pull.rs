@@ -29,16 +29,19 @@ struct Options {
     verify_initial: bool,
 }
 
-fn rebase_mode(value: Option<&[u8]>) -> Result<bool> {
+fn rebase_mode(value: Option<&[u8]>, interactive: &mut bool) -> Result<bool> {
+    *interactive = matches!(value, Some(b"interactive" | b"i"));
     match value {
-        Some(b"merges" | b"m" | b"interactive" | b"i") => Err(Error::unsupported("pull rebase mode")),
+        _ if *interactive => Ok(true),
+        Some(b"merges" | b"m") => Err(Error::unsupported("pull rebase mode")),
         _ => fori_repo::config_boolean(value),
     }
 }
 
 impl Options {
-    fn parse(ctx: &Context<'_>, args: &[OsString], branch: Option<&[u8]>) -> Result<Self> {
+    fn parse(ctx: &Context<'_>, args: &[OsString], branch: Option<&[u8]>) -> Result<Option<Self>> {
         let mut opts = Self { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Self::default() };
+        let mut interactive = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -63,8 +66,10 @@ impl Options {
                 b"--ff-only" => opts.ff = Some(Ff::Only),
                 b"--no-ff" => opts.ff = Some(Ff::Never),
                 b"--ff" => opts.ff = Some(Ff::Allow),
-                b"--rebase" | b"-r" => opts.rebase = Some(true),
-                b"--no-rebase" => opts.rebase = Some(false),
+                b"--rebase" | b"-r" | b"--no-rebase" => {
+                    interactive = false;
+                    opts.rebase = Some(arg != "--no-rebase");
+                }
                 b"--autostash" => opts.autostash = Some(true),
                 b"--no-autostash" => opts.autostash = Some(false),
                 b"--dry-run" => {
@@ -81,22 +86,38 @@ impl Options {
                 | b"--no-edit"
                 | b"--edit"
                 | b"--allow-unrelated-histories"
-                | b"--signoff"
+                | b"--log"
+                | b"--no-log"
+                | b"--verify"
                 | b"--no-verify" => opts.merge.push(arg.clone()),
+                b"--signoff" | b"--no-signoff" => {
+                    opts.merge.push(arg.clone());
+                    opts.rebase_args.push(arg.clone());
+                }
                 b"--verify-signatures" | b"--no-verify-signatures" => {
                     // builtin/pull.c:pull_into_void tests option presence, not merge defaults.
                     opts.verify_initial = true;
                     opts.merge.push(arg.clone());
                 }
-                b"--strategy" | b"-s" | b"-X" | b"--strategy-option" => {
+                b"--strategy" | b"-s" | b"-X" | b"--strategy-option" | b"--cleanup" => {
                     opts.merge.push(arg.clone());
-                    opts.merge.push(args.next().ok_or_else(|| Error::invalid("missing strategy"))?.clone());
+                    opts.merge.push(args.next().ok_or_else(|| Error::invalid("missing option value"))?.clone());
                 }
-                raw if raw.starts_with(b"--strategy=") || raw.starts_with(b"-X") => opts.merge.push(arg.clone()),
+                raw if raw.starts_with(b"--strategy=")
+                    || raw.starts_with(b"-X")
+                    || raw.starts_with(b"--log=")
+                    || raw.starts_with(b"--cleanup=") =>
+                {
+                    opts.merge.push(arg.clone())
+                }
                 raw if let Some(value) = raw.strip_prefix(b"--rebase=") => {
-                    opts.rebase = Some(rebase_mode(Some(value))?)
+                    opts.rebase = Some(rebase_mode(Some(value), &mut interactive)?)
                 }
-                b"--no-write-fetch-head" | b"--prefetch" | b"--porcelain" | b"--stdin" => {
+                b"--no-write-fetch-head" => {
+                    eprintln!("error: unknown option `no-write-fetch-head'");
+                    return Ok(None);
+                }
+                b"--prefetch" | b"--porcelain" | b"--stdin" => {
                     return Err(Error::unsupported("pull fetch option"));
                 }
                 _ => opts.fetch.push(arg.clone()),
@@ -120,7 +141,10 @@ impl Options {
                     config.entries().rev().find(|(_, k, _)| *k == key).map(|(_, _, v)| v)
                 })
                 .or_else(|| config.raw("pull.rebase"));
-            opts.rebase = setting.map(rebase_mode).transpose()?;
+            opts.rebase = setting.map(|value| rebase_mode(value, &mut interactive)).transpose()?;
+        }
+        if interactive {
+            opts.rebase_args.push("--interactive".into());
         }
         if opts.ff == Some(Ff::Only) {
             opts.rebase = Some(false);
@@ -151,7 +175,7 @@ impl Options {
         opts.merge.push(stash.into());
         opts.rebase_args.push(stash.into());
         opts.merge.push("FETCH_HEAD".into());
-        Ok(opts)
+        Ok(Some(opts))
     }
 }
 
@@ -272,7 +296,9 @@ fn after_fetch(error: Error) -> Error {
 
 fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let head = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
-    let mut opts = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))?;
+    let Some(mut opts) = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))? else {
+        return Ok(ExitStatus::Usage);
+    };
     let action = fetch::action(b"pull", args);
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;

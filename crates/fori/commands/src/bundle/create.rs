@@ -13,6 +13,8 @@ struct Selection<H: HashKind> {
     refs: Vec<(Vec<u8>, Id<H>)>,
     tips: Vec<Id<H>>,
     exclude: Vec<Id<H>>,
+    filter: Option<Vec<u8>>,
+    shown: Option<HashSet<Id<H>>>,
 }
 impl<H: HashKind> Selection<H> {
     fn add(&mut self, ctx: &Context<'_>, name: &[u8]) -> Result<()> {
@@ -51,13 +53,40 @@ impl<H: HashKind> Selection<H> {
         Ok(())
     }
     fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
-        let mut result = Self { refs: Vec::new(), tips: Vec::new(), exclude: Vec::new() };
+        let mut result = Self { refs: Vec::new(), tips: Vec::new(), exclude: Vec::new(), filter: None, shown: None };
+        let mut options = fori_history::Options::default();
         let mut stdin = false;
         let mut ignore_missing = false;
         let mut pending = args.iter().cloned().rev().collect::<Vec<_>>();
         while let Some(arg) = pending.pop() {
             match arg.as_bytes() {
                 b"--objects" => (),
+                b"--max-count" | b"--since" => {
+                    let value = pending.pop().ok_or_else(|| Error::invalid("missing bundle option value"))?;
+                    pending.push(OsString::from_vec([arg.as_bytes(), b"=", value.as_bytes()].concat()));
+                }
+                raw if let Some(n) = raw.strip_prefix(b"--max-count=") => {
+                    options.max_count = Some(revision::number(n)?)
+                }
+                [b'-', n @ ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {
+                    options.max_count = Some(revision::number(n)?)
+                }
+                raw if let Some(date) = raw.strip_prefix(b"--since=") => {
+                    let date = std::str::from_utf8(date).map_err(|_| Error::invalid("invalid date"))?;
+                    let stamp = fori_repo::parse_date(&date.replace('.', " "))
+                        .map_err(|_| Error::unsupported("bundle date"))?;
+                    options.since = Some(
+                        stamp
+                            .split_once(' ')
+                            .and_then(|(n, _)| n.parse().ok())
+                            .ok_or_else(|| Error::invalid("invalid date"))?,
+                    );
+                }
+                raw if let Some(spec) = raw.strip_prefix(b"--filter=") => {
+                    if spec.iter().any(|b| b.is_ascii_control()) || result.filter.replace(spec.to_vec()).is_some() {
+                        return Err(Error::unsupported("bundle filter combination"));
+                    }
+                }
                 b"--ignore-missing" => ignore_missing = true,
                 b"--stdin" => {
                     if stdin {
@@ -126,7 +155,55 @@ impl<H: HashKind> Selection<H> {
                 name => result.add(ctx, name)?,
             }
         }
+        if options.max_count.is_some() || options.since.is_some() {
+            result.limit(ctx, options)?;
+        }
         Ok(result)
+    }
+
+    fn limit(&mut self, ctx: &Context<'_>, options: fori_history::Options) -> Result<()> {
+        let store = ctx.objects::<H>()?;
+        let mut history = ranges::history(ctx, &store)?;
+        let mut buf = Vec::new();
+        let mut peel = |ids: &[Id<H>]| {
+            ids.iter().filter_map(|&id| ranges::peel(&store, id, &mut buf).transpose()).collect::<Result<Vec<_>>>()
+        };
+        let tips = peel(&self.tips)?;
+        let exclude = peel(&self.exclude)?;
+        let since = options.since;
+        let selected = history.excluding(&tips, &exclude, options)?.collect::<Result<Vec<_>>>()?;
+        let shown: HashSet<_> = selected.iter().copied().collect();
+        // Stop the object walk at the parents just beyond the revision limit.
+        for &id in &selected {
+            let pos = history.position(id)?;
+            for parent in history.get(pos)?.parents.to_vec() {
+                let parent = history.id(parent)?;
+                if !shown.contains(&parent) {
+                    self.exclude.push(parent);
+                }
+            }
+        }
+        let mut keep = shown;
+        // An unshown commit still seeds packing; an out-of-date tag does not.
+        let mut old_tags = HashSet::new();
+        for &id in &self.tips {
+            match store.header(&id)?.0 {
+                ObjectKind::Commit => continue,
+                ObjectKind::Tag if let Some(min) = since => {
+                    store.read(&id, &mut buf)?;
+                    if fori_history::Tag::<H>::parse(&buf)?.time < min {
+                        old_tags.insert(id);
+                        continue;
+                    }
+                }
+                _ => (),
+            }
+            keep.insert(id);
+        }
+        self.refs.retain(|(_, id)| keep.contains(id));
+        self.tips.retain(|id| !old_tags.contains(id));
+        self.shown = Some(keep);
+        Ok(())
     }
 }
 pub(super) fn run<H: HashKind>(
@@ -137,11 +214,14 @@ pub(super) fn run<H: HashKind>(
     progress: bool,
 ) -> Result<ExitStatus> {
     let format = ctx.repo.layout.format;
-    let version = version.unwrap_or(if format == Format::Sha1 { 2 } else { 3 });
+    let selection = Selection::<H>::parse(ctx, args)?;
+    let version = version.unwrap_or(if format == Format::Sha1 && selection.filter.is_none() { 2 } else { 3 });
+    if version == 2 && selection.filter.is_some() {
+        return Err(Error::invalid("filtered bundles require version 3"));
+    }
     if version == 2 && format != Format::Sha1 {
         return Err(Error::invalid("cannot write a v2 bundle using SHA-256"));
     }
-    let selection = Selection::<H>::parse(ctx, args)?;
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut seen = HashSet::new();
@@ -160,10 +240,18 @@ pub(super) fn run<H: HashKind>(
     if refs.is_empty() {
         return Err(Error::invalid("Refusing to create empty bundle."));
     }
-    let ids = pack_objects::closure(&store, &mut history, &selection.tips, &mut seen)?;
+    let ids = match &selection.filter {
+        Some(filter) => pack_objects::filtered_closure(ctx, &store, &mut history, &selection.tips, &mut seen, filter)?,
+        None => pack_objects::closure(&store, &mut history, &selection.tips, &mut seen)?,
+    };
     let mut header = format!("# v{version} git bundle\n").into_bytes();
     if version == 3 {
         writeln!(header, "@object-format={}", format.name()).map_err(output_error)?;
+        if let Some(spec) = selection.filter {
+            header.extend_from_slice(b"@filter=");
+            header.extend_from_slice(&spec);
+            header.push(b'\n');
+        }
     }
     if !bases.is_empty() {
         // A cut is a parent of a selected commit, not necessarily the
@@ -173,6 +261,9 @@ pub(super) fn run<H: HashKind>(
         let mut buf = Vec::new();
         let mut cut = Vec::new();
         for id in &ids {
+            if selection.shown.as_ref().is_some_and(|shown| !shown.contains(id)) {
+                continue;
+            }
             if reader.header(id)?.0 == ObjectKind::Commit {
                 reader.read(id, &mut buf)?;
                 for parent in Commit::<H>::parse(&buf)?.parents() {

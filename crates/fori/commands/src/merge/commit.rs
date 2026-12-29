@@ -1,6 +1,7 @@
 use super::options::{FastForward, Options};
 use crate::{
     Context,
+    commit::{Cleanup, trailer},
     config::editor,
     effects::{
         hooks::{Hook, Outcome},
@@ -21,7 +22,25 @@ fn prepare<H: HashKind>(
     }
     let mut template = title.to_vec();
     let comment = editor::comment(ctx)?;
+    if !template.ends_with(b"\n") {
+        template.push(b'\n');
+    }
+    if opts.signoff {
+        let committer = ctx.repo.config.committer()?;
+        if let Some(end) = committer.iter().rposition(|&c| c == b'>') {
+            trailer(
+                &mut template,
+                &[b"Signed-off-by: ".as_slice(), &committer[..=end], b"\n"].concat(),
+                &ctx.repo.config,
+            );
+        }
+    }
+    const CUT: &[u8] = b" ------------------------ >8 ------------------------\n";
     if opts.edit {
+        if opts.cleanup == Cleanup::Scissors {
+            template.extend_from_slice(comment);
+            template.extend_from_slice(CUT);
+        }
         // Editor instructions from Git builtin/merge.c:prepare_to_commit.
         template.extend_from_slice(
             &[
@@ -55,8 +74,23 @@ fn prepare<H: HashKind>(
     if opts.verify && draft.verify_merge(ctx, opts.edit)? == Outcome::Veto {
         return Ok(None);
     }
+    let mut raw = draft.read()?;
+    if opts.cleanup == Cleanup::Scissors {
+        let mut end = 0;
+        for line in raw.split_inclusive(|&c| c == b'\n') {
+            if line.strip_prefix(comment) == Some(CUT) {
+                break;
+            }
+            end += line.len();
+        }
+        raw.truncate(end);
+    }
     let mut message = Vec::new();
-    editor::strip(&draft.read()?, opts.edit.then_some(comment), &mut message);
+    if opts.cleanup == Cleanup::Verbatim {
+        message = raw;
+    } else {
+        editor::strip(&raw, (opts.cleanup == Cleanup::Strip).then_some(comment), &mut message);
+    }
     if message.is_empty() {
         eprintln!("error: Empty commit message.");
         return Ok(None);

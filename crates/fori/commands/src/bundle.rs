@@ -33,6 +33,13 @@ impl Source {
         connected(&self.header, store, &mut history, false)
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        let source = Self::read(path)?;
+        if source.header.filter.is_some() {
+            return Err(Error::invalid("cannot clone from filtered bundle"));
+        }
+        Ok(source)
+    }
+    fn read(path: &Path) -> Result<Self> {
         let mut pack = BufReader::new(File::open(path).map_err(|e| Error::io("open bundle", path, e))?);
         let header = Header::read(&mut pack)?;
         Ok(Self { header, pack })
@@ -90,7 +97,7 @@ fn read<T>(cwd: &Path, path: &OsStr, consume: impl FnOnce(Header, &mut dyn BufRe
         let header = Header::read(&mut input)?;
         consume(header, &mut input)
     } else {
-        let mut source = Source::open(&cwd.join(path))?;
+        let mut source = Source::read(&cwd.join(path))?;
         consume(source.header, &mut source.pack)
     }
 }
@@ -166,8 +173,14 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
             }
             return Ok(ExitStatus::Success);
         }
+        if let Some(spec) = &header.filter
+            && fori_net::protocol::BlobFilter::parse(spec)?.omits_trees()
+        {
+            return Err(Error::unsupported("bundle import with promised trees"));
+        }
         let storage = ctx.storage()?;
         let options = ReceiveOptions {
+            promisor: header.filter.as_ref().map(|_| b"from-bundle\n".to_vec()),
             fix_thin: true,
             pipe: true,
             no_reverse_index: !storage.write_reverse_index,

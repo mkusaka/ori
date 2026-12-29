@@ -729,6 +729,19 @@ pub(crate) fn closure<H: HashKind>(
     closure_with_hints(store, history, roots, seen, None)
 }
 
+pub(crate) fn filtered_closure<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    roots: &[Id<H>],
+    seen: &mut HashSet<Id<H>>,
+    spec: &[u8],
+) -> Result<Vec<Id<H>>> {
+    let mut filter = Filters::default();
+    filter.add(ctx, spec)?;
+    walk(store, history, roots, seen, None, |_| Ok(true), Walk::Filtered(&filter))
+}
+
 pub(crate) fn closure_with_hints<H: HashKind>(
     store: &ObjectStore<H>,
     history: &mut History<'_, H>,

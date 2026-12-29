@@ -1,6 +1,6 @@
 //! Identify the replay boundary before fetch changes the tracking ref.
 use crate::{Context, effects::refs, ranges, revision, transfer::refspec::Spec};
-use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_core::{HashKind, Id, ObjectKind, Result};
 use fori_refs::RefName;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -76,21 +76,6 @@ pub(super) fn preflight<H: HashKind>(
             }
         }
         fork = graph.fork_point(tip, reference.id, &candidates)?;
-    }
-    // A shared merge isn't a local replay operation. Check only the
-    // segment that would be replayed, before any transfer can publish.
-    let bases = match (fork, tracked) {
-        (Some(id), _) => vec![id],
-        (_, Some(reference)) => graph.merge_bases(tip, &[reference.id])?,
-        _ => Vec::new(),
-    };
-    let mut pos = graph.position(tip)?;
-    while !bases.contains(&graph.id(pos)?) {
-        match graph.get(pos)?.parents {
-            [] => break,
-            [parent] => pos = *parent,
-            _ => return Err(Error::unsupported("nonlinear rebase history")),
-        }
     }
     Ok(fork)
 }

@@ -22,6 +22,8 @@ pub(super) struct Options<'a> {
     pub edit: bool,
     pub verify: bool,
     pub verify_signatures: bool,
+    pub signoff: bool,
+    pub cleanup: crate::commit::Cleanup,
     pub rerere_auto: Option<bool>,
     pub quiet: bool,
     pub stat: bool,
@@ -112,6 +114,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let mut squash = false;
     let mut edit = None;
     let mut verify = true;
+    let mut signoff = false;
+    let mut cleanup = config.get("commit.cleanup").unwrap_or(b"default");
     let mut verify_signatures = config.boolean("merge.verifysignatures", false)?;
     let mut rerere_auto = None;
     let mut unrelated = false;
@@ -156,6 +160,9 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             b"--no-autostash" => autostash = false,
             b"--no-edit" => edit = Some(false),
             b"--edit" | b"-e" => edit = Some(true),
+            b"--signoff" | b"--no-signoff" => signoff = arg == b"--signoff",
+            b"--cleanup" => cleanup = next()?,
+            _ if let Some(mode) = arg.strip_prefix(b"--cleanup=") => cleanup = mode,
             b"--no-verify" => verify = false,
             b"--verify" => verify = true,
             b"--verify-signatures" => verify_signatures = true,
@@ -251,6 +258,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         edit,
         verify,
         verify_signatures,
+        signoff,
+        cleanup: crate::commit::Cleanup::parse(cleanup, edit)?,
         rerere_auto,
         quiet,
         stat,

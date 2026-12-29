@@ -199,7 +199,14 @@ pub(super) fn describe<H: HashKind>(
             }
         }
         title.extend_from_slice(b"\n\n* ");
-        if kind == b"tag" {
+        if let Some(description) = &opts.fetched {
+            let label = description
+                .strip_prefix(b"branch '")
+                .and_then(|s| s.strip_suffix(b"' of ."))
+                .or_else(|| description.strip_prefix(b"branch "))
+                .unwrap_or(description);
+            title.extend_from_slice(label);
+        } else if kind == b"tag" {
             title.extend_from_slice(b"tag '");
             title.extend_from_slice(name);
             title.push(b'\'');

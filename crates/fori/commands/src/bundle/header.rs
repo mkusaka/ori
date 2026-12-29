@@ -10,6 +10,7 @@ pub(crate) struct Header {
     pub(crate) format: Format,
     pub(crate) refs: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) prerequisites: Vec<Vec<u8>>,
+    pub(super) filter: Option<Vec<u8>>,
 }
 fn bad() -> Error {
     Error::invalid("invalid bundle header")
@@ -31,7 +32,7 @@ impl Header {
             b"# v3 git bundle" => true,
             _ => return Err(bad()),
         };
-        let mut header = Self { format: Format::Sha1, refs: Vec::new(), prerequisites: Vec::new() };
+        let mut header = Self { format: Format::Sha1, refs: Vec::new(), prerequisites: Vec::new(), filter: None };
         let mut declarations = true;
         loop {
             next(&mut line)?;
@@ -43,7 +44,19 @@ impl Header {
                 header.format = match line {
                     b"@object-format=sha1" => Format::Sha1,
                     b"@object-format=sha256" => Format::Sha256,
-                    _ => return Err(Error::unsupported("bundle capability")),
+                    _ if let Some(value) = line.strip_prefix(b"@filter=") => {
+                        for part in fori_net::protocol::BlobFilter::parts(value) {
+                            part?;
+                        }
+                        if header.filter.replace(value.to_vec()).is_some() {
+                            return Err(bad());
+                        }
+                        continue;
+                    }
+                    [b'@', value @ ..] => {
+                        return Err(Error::invalid(format!("unknown capability '{}'", String::from_utf8_lossy(value))));
+                    }
+                    _ => return Err(bad()),
                 };
                 continue;
             }
@@ -99,7 +112,11 @@ impl Header {
                 out.write_all(id).and_then(|_| out.write_all(b" \n")).map_err(output_error)?;
             }
         }
-        writeln!(out, "The bundle uses this hash algorithm: {}", self.format.name()).map_err(output_error)
+        writeln!(out, "The bundle uses this hash algorithm: {}", self.format.name()).map_err(output_error)?;
+        if let Some(filter) = &self.filter {
+            writeln!(out, "The bundle uses this filter: {}", String::from_utf8_lossy(filter)).map_err(output_error)?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

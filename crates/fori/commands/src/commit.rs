@@ -5,7 +5,7 @@ mod editor;
 mod maintenance;
 mod message;
 pub(super) use message::repair_utf8;
-pub(crate) use message::trailer;
+pub(crate) use message::{Cleanup, trailer};
 pub(crate) mod summary;
 
 use crate::effects::refs;
