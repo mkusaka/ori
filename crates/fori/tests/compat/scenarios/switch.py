@@ -912,6 +912,54 @@ def switch_merging(r):
     assert (r.root / '.git/MERGE_HEAD').exists()
 
 
+def reset_copied_stat(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.write('a', b'main\n')
+    r.write('other', b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'main')
+    # A copied worktree has clean bytes under new inodes and stale cached stats.
+    for name in ('a', 'other'):
+        path = r.root / name
+        r.write('copy', path.read_bytes()).replace(path)
+        os.utime(path, (1700000000,) * 2)
+    yield step('reset', '--hard')
+    yield step('diff-files', '--name-only')
+    yield step('checkout-index', '--all')
+    yield step('reset', '--merge', 'topic')
+    assert (r.root / 'a').read_bytes() == b'first\n' and not (r.root / 'other').exists()
+
+
+def reset_directory_obstruction(r):
+    seed(r)
+    r.setup('switch', '-qc', 'work')
+    r.write('a', b'changed\n')
+    r.write('z', b'incoming\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'work')
+    r.setup('switch', '-q', 'main')
+    child = r.write('z/keep', b'precious\n')
+    for mode in ('--merge', '--keep'):
+        yield step('reset', mode, 'work')
+        assert child.read_bytes() == b'precious\n' and (r.root / 'a').read_bytes() == b'first\n'
+    oid = r.setup('rev-parse', 'work:z').strip()
+    r.setup('update-index', '--index-info', data=b'100644 ' + oid + b' 3\tz\n')
+    yield step('reset', '--merge', 'work')
+    assert child.read_bytes() == b'precious\n' and r.setup('ls-files', '-u', 'z')
+    assert (r.root / 'a').read_bytes() == b'first\n'
+
+
+def reset_summary(r):
+    seed(r)
+    r.setup('-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '-q', '--allow-empty', '-F', '-',
+            data=b'caf\xe9\ncontinued\n\nbody\n')
+    yield step('reset', '--hard')
+    yield step('-c', 'i18n.logOutputEncoding=ISO-8859-1', 'reset', '--hard')
+    r.setup('commit', '--allow-empty', '--allow-empty-message', '-qm', '')
+    yield step('reset', '--hard')
+
+
 def reset_keep_staged(r):
     branches(r)
     r.write('a', b'staged')
@@ -2975,6 +3023,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.special': checkout_special, 'checkout.unmerged': checkout_unmerged,
          'checkout.unresolved': checkout_unresolved,
          'switch.merging': switch_merging,
+         'reset.copied-stat': reset_copied_stat,
+         'reset.directory-obstruction': reset_directory_obstruction,
+         'reset.summary': reset_summary,
          'reset.keep-staged': reset_keep_staged,
          'clean.refusals': clean_refusals,
          'stash.empty-index': stash_empty_index,
