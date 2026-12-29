@@ -16,6 +16,8 @@ use std::{ffi::OsStr, fs::File, io::Read, os::unix::ffi::OsStrExt, path::Path};
 pub enum Untracked {
     No,
     Normal,
+    /// Collapse directories only below the invocation prefix.
+    BelowPrefix,
     All,
     /// `ls-files --others` without any exclude sources.
     Unfiltered,
@@ -94,11 +96,19 @@ fn marker(fd: &OwnedFd, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-pub(crate) fn nested_repo(fd: &OwnedFd) -> Result<bool> {
+pub(crate) fn nested_repo(fd: &OwnedFd, own: &Path) -> Result<bool> {
     // Most candidates have no .git at all. A single nofollow lookup rules
     // out both gitfiles and repositories before we open anything.
     let kind = match fs::statat(fd, ".git", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(s) => FileType::from_raw_mode(s.st_mode),
+        Ok(s) => {
+            if FileType::from_raw_mode(s.st_mode) == FileType::Directory {
+                let here = fs::stat(own).map_err(|e| Error::io("stat git directory", own, e.into()))?;
+                if (here.st_dev, here.st_ino) == (s.st_dev, s.st_ino) {
+                    return Ok(false);
+                }
+            }
+            FileType::from_raw_mode(s.st_mode)
+        }
         Err(Errno::NOENT) => return Ok(false),
         Err(e) => return Err(Error::io("stat", ".git", e.into())),
     };
@@ -145,7 +155,8 @@ struct Group<'a, 'image> {
     slots: &'a mut [Option<FileStat>],
     start: usize,
 }
-struct Walk<'a, H: HashKind> {
+struct Walk<'r, 'a, H: HashKind> {
+    layout: &'r fori_repo::Layout,
     index: &'a Index<H>,
     cache: Option<crate::cache::Recorder<'a, H>>,
     paths: crate::Paths,
@@ -165,7 +176,7 @@ struct Walk<'a, H: HashKind> {
     #[cfg(target_os = "linux")]
     dirbuf: Vec<std::mem::MaybeUninit<u8>>,
 }
-impl<H: HashKind> Walk<'_, H> {
+impl<H: HashKind> Walk<'_, '_, H> {
     fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_, '_>, depth: usize, budget: usize) -> Result<()> {
         let Group { dirs, slots, start } = group;
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
@@ -181,6 +192,7 @@ impl<H: HashKind> Walk<'_, H> {
             let (a, b) = dirs.split_at_mut(pivot);
             let (left, right) = slots.split_at_mut(boundary - start);
             let mut other = Self {
+                layout: self.layout,
                 index: self.index,
                 cache: self.cache.as_ref().map(|c| c.fork()),
                 paths: Default::default(),
@@ -250,7 +262,7 @@ impl<H: HashKind> Walk<'_, H> {
         let len = self.prefix.len();
         let mark = self.candidates.len();
         let offset = self.pending.len();
-        let collapse = len != 0 && self.mode == Untracked::Normal && tracked.start == tracked.end;
+        let collapse = len != 0 && self.collapse() && tracked.start == tracked.end;
         // A wholly untracked directory can stop after one visible leaf. Read
         // its rules first, as readdir may return .gitignore after that leaf.
         let mut visit = self.cache.as_mut().map(|c| c.enter(&fd, &self.prefix, collapse)).transpose()?;
@@ -460,7 +472,7 @@ impl<H: HashKind> Walk<'_, H> {
         Ok(has_rules)
     }
     fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool) -> Result<bool> {
-        let nested = nested_repo(&fd)?;
+        let nested = nested_repo(&fd, &self.layout.git_dir)?;
         if nested && indexed {
             return Ok(false);
         }
@@ -468,7 +480,7 @@ impl<H: HashKind> Walk<'_, H> {
         if !nested {
             self.visit(fd, &mut Directory::default(), &mut [], depth, 1)?
         }
-        if nested || self.mode == Untracked::Normal && before != self.paths.len() {
+        if nested || self.collapse() && before != self.paths.len() {
             self.paths.truncate(before);
             self.paths.push(&self.prefix, true);
             return Ok(true);
@@ -595,9 +607,14 @@ fn image_walk<'a, H: HashKind>(
     walk.paths.sort();
     Ok((Scan { tracked, untracked: walk.paths }, walk.local_rules == Some(true)))
 }
-impl<'a, H: HashKind> Walk<'a, H> {
-    fn new(repo: &Repository, index: &'a Index<H>, untracked: Untracked, ignore: Ignore) -> Result<Self> {
+impl<'r, 'a, H: HashKind> Walk<'r, 'a, H> {
+    fn collapse(&self) -> bool {
+        self.mode == Untracked::Normal
+            || self.mode == Untracked::BelowPrefix && self.prefix.starts_with(&self.layout.prefix)
+    }
+    fn new(repo: &'r Repository, index: &'a Index<H>, untracked: Untracked, ignore: Ignore) -> Result<Self> {
         Ok(Walk {
+            layout: &repo.layout,
             index,
             cache: None,
             paths: Default::default(),

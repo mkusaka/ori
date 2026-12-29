@@ -69,6 +69,28 @@ fn comparisons() {
     );
 }
 #[test]
+fn null_id_requires_override_until_removed() -> Result<()> {
+    let index = Index::<Sha1>::empty();
+    let edits = [Edit::Put(Entry {
+        path: b"broken",
+        mode: 0o100644,
+        stage: 0,
+        flags: Default::default(),
+        stat: Default::default(),
+        id: fori_core::Id::null(),
+    })];
+    assert!(index.splice(&edits, &Default::default()).is_err());
+    let opts = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    index.splice(&edits, &opts)?.write(Some(b"ignored"), &mut bytes)?;
+    let broken = Index::<Sha1>::parse(bytes)?;
+    assert!(broken.extension(b"TREE").is_none());
+    assert!(broken.splice(&[], &Default::default()).is_err());
+    assert!(broken.splice(&[Edit::Remove(b"broken")], &Default::default())?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn racy_stat_update() -> Result<()> {
     let t = Timestamp { sec: 7, nsec: 1 };
     let stat = StatData { size: 7, mtime: t, ..Default::default() };
@@ -82,7 +104,8 @@ fn racy_stat_update() -> Result<()> {
             &Default::default(),
         )?
         .write(None, &mut bytes)?;
-    let opts = WriteOptions { timestamp: t, nanoseconds: true, racily_dirty: &[b"a", b"c", b"d"], skip_hash: false };
+    let opts =
+        WriteOptions { timestamp: t, nanoseconds: true, racily_dirty: &[b"a", b"c", b"d"], ..Default::default() };
     let mut out = Vec::new();
     Index::<Sha1>::parse(bytes)?
         .splice(&[Edit::Stat(b"d", StatData { mtime: Timestamp { sec: 7, nsec: 0 }, ..stat })], &opts)?

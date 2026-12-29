@@ -100,6 +100,10 @@ impl<'a, H: HashKind> Batch<'a, H> {
         Ok(())
     }
 
+    pub(super) fn reconnects(&self, path: &[u8]) -> bool {
+        self.moves.iter().any(|task| task.reconnect && task.path == path)
+    }
+
     pub(crate) fn removes(&self, path: &[u8]) -> bool {
         self.moves.last().is_some_and(|task| task.path == path && task.commit.is_none())
     }
@@ -156,6 +160,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         old: Option<Item<H>>,
         next: Option<Item<H>>,
     ) -> Result<()> {
+        let replaces_link = old.is_some_and(|item| item.mode == 0o120000);
         let old = old.filter(|item| item.mode == 0o160000);
         let next = next.filter(|item| item.mode == 0o160000);
         if (old.is_none() && next.is_none()) || !self.active.contains(path) {
@@ -169,7 +174,16 @@ impl<'a, H: HashKind> Batch<'a, H> {
         let empty;
         let mut child = if reconnect || repair.is_some() {
             let mut repo = self.active.reconnect(ctx, path)?;
-            let cwd = if reconnect {
+            let cwd = if reconnect
+                && replaces_link
+                && fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?
+                    .stat(fori_core::RepoPath::new(path)?)?
+                    .is_some_and(|file| file.mode & 0o170000 == 0o120000)
+            {
+                // The parent checks and removes the tracked symlink. Never probe its target.
+                empty = Claimed::scratch(Some(ctx.root()?))?;
+                empty.path().to_owned()
+            } else if reconnect {
                 let destination = connect::destination(ctx, path, false)?;
                 let exists = destination.is_dir();
                 if exists

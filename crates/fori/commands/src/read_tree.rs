@@ -145,7 +145,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let ours = earlier.pop().flatten();
         return multi(ctx, &Store(&objects), earlier.pop(), ours, root, &opts);
     }
-    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let snapshot =
+        crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, !opts.merge && !opts.reset)?;
     let base = &snapshot;
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();

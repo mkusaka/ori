@@ -39,6 +39,10 @@ impl<H: HashKind> Image<H> {
     pub fn empty() -> Self {
         Self { index: Index::empty(), delta: None, shared: None }
     }
+    /// Plain read-tree can replace a zero-byte file. Retain its exact lock-check image.
+    pub fn empty_file() -> Self {
+        Self { delta: Some(Vec::new()), ..Self::empty() }
+    }
     pub fn open(bytes: Vec<u8>, timestamp: Timestamp, nanoseconds: bool) -> Result<Self> {
         Self::open_with(bytes, timestamp, nanoseconds, |_| Err(Error::unsupported("split index requires shared base")))
     }

@@ -28,6 +28,7 @@ impl<'a, H: HashKind> Edit<'a, H> {
 #[derive(Clone, Copy, Default)]
 pub struct WriteOptions<'a> {
     pub skip_hash: bool,
+    pub allow_null: bool,
     pub timestamp: Timestamp,
     pub nanoseconds: bool,
     /// Sorted paths where basic stat matched but the caller compared content and found a difference.
@@ -51,7 +52,7 @@ fn validate<H: HashKind>(edits: &[Edit<'_, H>], sparse: bool) -> Result<()> {
             RepoPath::new(path)?;
         }
         if let Edit::Put(e) = edit
-            && (e.stage > 3 || !matches!(e.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) || e.id.is_null())
+            && (e.stage > 3 || !matches!(e.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000))
         {
             return Err(Error::invalid("invalid index entry"));
         }
@@ -253,6 +254,24 @@ impl<H: HashKind> Index<H> {
         cuts.sort_by_key(|c| c.range.start);
         undo.sort_unstable();
         undo.dedup();
-        Splice::compile(self, edits, opts.skip_hash, cuts, undo)
+        let mut plan = Splice::compile(self, edits, opts.skip_hash, cuts, undo)?;
+        // Validate retained rows too, but allow repairs that remove the last null ID.
+        if self.layout.has_null || edits.iter().any(|e| matches!(e, Edit::Put(row) if row.id.is_null())) {
+            for n in 0..plan.len() {
+                let row = plan.entry(n)?;
+                if row.id.is_null() {
+                    if !opts.allow_null {
+                        return Err(Error::invalid(format!(
+                            "cache entry has null sha1: {}",
+                            String::from_utf8_lossy(row.path)
+                        )));
+                    }
+                    plan = plan.discard_tree();
+                    plan.has_null = true;
+                    break;
+                }
+            }
+        }
+        Ok(plan)
     }
 }

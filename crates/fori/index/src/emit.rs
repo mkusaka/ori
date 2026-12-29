@@ -25,6 +25,7 @@ impl<H: HashKind> Splice<'_, H> {
     }
     fn emit(&self, tree: Option<&[u8]>, out: &mut Vec<u8>, mut offsets: Option<&mut Vec<u32>>) -> Result<()> {
         let index = self.index;
+        let tree = tree.filter(|_| !self.has_null);
         if !self.changed {
             if let Some(offsets) = offsets {
                 offsets.extend(index.layout.rows.iter().map(|s| s.offset));

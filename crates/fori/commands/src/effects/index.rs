@@ -3,9 +3,31 @@ use crate::{Context, stage::Snapshot};
 use fori_core::{Error, HashKind, Id, Lock, Result};
 use fori_index::{Edit, Entry, Flags, StatData, StatOptions, Timestamp, WriteOptions};
 use fori_work::FileStat;
-use std::{io::Write, ops::Range};
+use std::{io::Write, ops::Range, os::unix::ffi::OsStrExt};
+
+fn max_path_len(ctx: &Context<'_>) -> Result<usize> {
+    let limit = ctx.repo.config.integer("index.maxpathlen", i64::from(i32::MAX / 2 - 1024))?;
+    if limit < 0 {
+        return Err(Error::invalid("bad numeric config value for index.maxpathlen"));
+    }
+    if limit > i64::from(i32::MAX) {
+        return Err(Error::invalid("value for 'index.maxpathlen' exceeds maximum of 2147483647"));
+    }
+    Ok(limit as usize)
+}
+
+pub(crate) fn check_checkout<H: HashKind>(ctx: &Context<'_>, plan: &fori_work::checkout::Plan<'_, H>) -> Result<()> {
+    let limit = max_path_len(ctx)?;
+    for (path, change) in &plan.edits {
+        if path.as_bytes().len() > limit && matches!(change, fori_work::checkout::Change::Replace(Some(_))) {
+            return Err(Error::invalid(format!("invalid path '{}'", String::from_utf8_lossy(path.as_bytes()))));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn policy(ctx: &Context<'_>) -> Result<StatOptions> {
+    max_path_len(ctx)?;
     Ok(ctx.repo.policies()?.stat)
 }
 
@@ -178,12 +200,24 @@ impl<H: HashKind> Updates<H> {
         fori_index::Image::open(bytes, base.timestamp(), false)
     }
 
+    pub(crate) fn check_paths(&self, ctx: &Context<'_>) -> Result<()> {
+        let limit = max_path_len(ctx)?;
+        if let Some((range, _)) =
+            self.items.iter().find(|(range, action)| range.len() > limit && matches!(action, Action::Stage(..)))
+        {
+            let path = self.names.get(range.clone()).ok_or_else(|| Error::invalid("index edit path"))?;
+            return Err(Error::invalid(format!("invalid path '{}'", String::from_utf8_lossy(path))));
+        }
+        Ok(())
+    }
+
     fn splice<T>(
         &self,
         ctx: &Context<'_>,
         base: &Snapshot<H>,
         consume: impl FnOnce(&fori_index::Splice<'_, H>) -> Result<T>,
     ) -> Result<T> {
+        self.check_paths(ctx)?;
         let mut edits = Vec::with_capacity(self.items.len());
         let mut dirty = Vec::new();
         for (range, action) in &self.items {
@@ -204,6 +238,10 @@ impl<H: HashKind> Updates<H> {
         });
         dirty.sort_unstable();
         let options = WriteOptions {
+            allow_null: std::env::var_os("GIT_ALLOW_NULL_SHA1")
+                .map(|v| fori_repo::config_boolean(Some(v.as_bytes())))
+                .transpose()?
+                .unwrap_or(false),
             skip_hash: skip_hash(&ctx.repo.config)?,
             timestamp: base.timestamp(),
             nanoseconds: ctx.repo.config.boolean("core.usenanosec", false)?,

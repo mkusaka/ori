@@ -113,7 +113,7 @@ fn probe(repo: &Repository, name: &[u8], untracked: bool, filtered: bool) -> Res
         let Some(next) = child(&fd, &tail[..i])? else {
             return Ok(Probe::Missing);
         };
-        if untracked && nested_repo(&next)? {
+        if untracked && nested_repo(&next, &repo.layout.git_dir)? {
             return Ok(Probe::Nested);
         }
         fd = next;

@@ -278,21 +278,21 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     checked_switch(ctx, opts)
 }
 
-fn check_operation(ctx: &Context<'_>, checkout: bool) -> Result<()> {
+fn check_operation<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, checkout: bool) -> Result<()> {
+    if store.read(RefName::new(b"MERGE_AUTOSTASH")?)?.is_some() {
+        return Err(Error::unsupported("checkout during another operation"));
+    }
+    if !checkout {
+        for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
+            if store.read(RefName::new(name)?)?.is_some() {
+                return Err(Error::invalid("cannot switch branch during a cherry-pick or revert"));
+            }
+        }
+    }
     // Checkout clears merge state and leaves rebase journals alone. A
     // sequencer or merge autostash needs additional recovery handling.
-    for file in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-        "sequencer",
-        "MERGE_AUTOSTASH",
-        "MERGE_MSG",
-        "SQUASH_MSG",
-    ] {
-        if checkout && !matches!(file, "sequencer" | "MERGE_AUTOSTASH") {
+    for file in ["MERGE_HEAD", "rebase-apply", "rebase-merge", "sequencer", "MERGE_MSG", "SQUASH_MSG"] {
+        if checkout && file != "sequencer" {
             continue;
         }
         if ctx.repo.layout.git_dir.join(file).try_exists().map_err(|e| Error::io("inspect operation", file, e))? {
@@ -303,7 +303,6 @@ fn check_operation(ctx: &Context<'_>, checkout: bool) -> Result<()> {
 }
 
 fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    check_operation(ctx, opts.checkout && opts.bisect.is_none())?;
     // Bisect drives checkout itself. Its state belongs to bisect, not to
     // the branch transition; only switch warns about it.
     if !opts.checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
@@ -466,7 +465,11 @@ pub(super) fn remote_for<H: HashKind>(
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
-    let old = store.resolve(RefName::new(b"HEAD")?)?;
+    check_operation(ctx, &*store, opts.checkout && opts.bisect.is_none())?;
+    let mut old = store.resolve(RefName::new(b"HEAD")?)?;
+    if old.name == b"HEAD" && opts.name.is_some() {
+        old.id = old.id.filter(|id| !id.is_null());
+    }
     let remote = guess(ctx, &*store, &opts)?;
     let opts = if let Some(start) = remote.as_deref() {
         Options { create: opts.name, name: Some(start), ..opts }
@@ -607,8 +610,17 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         ctx.out.write_all(&changes).map_err(crate::output_error)?;
     }
     let cancel_pick = |ctx: &Context<'_>| -> Result<()> {
-        if !cancel.is_empty() {
-            refs::publish_as(ctx, &*store, &cancel, &committer)?;
+        if !cancel.is_empty()
+            && let Err(error) = refs::publish_as(ctx, &*store, &cancel, &committer)
+        {
+            // HEAD already moved. A foreign pick lock must not prevent journal cleanup.
+            if !matches!(error.reason(), fori_core::Reason::Locked(path)
+                if path == &ctx.repo.layout.git_dir.join("CHERRY_PICK_HEAD.lock")
+                || path == &ctx.repo.layout.git_dir.join("REVERT_HEAD.lock"))
+            {
+                return Err(error);
+            }
+            eprintln!("error: {error}");
         }
         Ok(())
     };
@@ -625,7 +637,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         eprintln!();
     }
     let old_hex = old.id.unwrap_or_else(Id::null).hex();
-    let old_label = old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes());
+    let old_label = if old.name == b"HEAD" && old.id.is_none() {
+        b"(invalid)".as_slice()
+    } else {
+        old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes())
+    };
     if opts.create.is_some() && !opts.orphan {
         let name = RefName::new(target.branch.as_deref().ok_or_else(|| Error::invalid("missing branch name"))?)?;
         let reason = if target.existing.is_some() { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
@@ -810,7 +826,7 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<bool> {
-    check_operation(ctx, false)?;
+    check_operation(ctx, &*refs::store::<H>(ctx)?, false)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();
@@ -1565,7 +1581,37 @@ fn install_checked<H: HashKind>(
                 Disk::VacatedDirectory
             } else if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
                 let mut cursor = base.index.cursor();
-                if work.vacant_after(state.path, |leaf| cursor.get(leaf, 0).is_ok_and(|e| e.is_some()))? {
+                let mut ignored = Vec::new();
+                let vacant = work.inspect_removals(state.path, |leaf, dir| {
+                    if dir {
+                        return true;
+                    }
+                    match cursor.get(leaf, 0) {
+                        Ok(Some(_)) => return true,
+                        Err(_) => return false,
+                        Ok(None) => (),
+                    }
+                    if preserve_ignored {
+                        return false;
+                    }
+                    ignored.push(leaf.to_vec());
+                    true
+                })?;
+                let mut safe = vacant;
+                if vacant && !ignored.is_empty() {
+                    let global = match &rules {
+                        Some(global) => global,
+                        None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
+                    };
+                    for leaf in &ignored {
+                        if !work.ignored(global, RepoPath::checked(leaf, hfs, ntfs)?, false)? {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+                if safe {
+                    displaced.extend(ignored);
                     Disk::VacatedDirectory
                 } else {
                     directories.insert(path);
@@ -1712,6 +1758,8 @@ fn install_checked<H: HashKind>(
             return Ok(false);
         }
     };
+    updates.check_paths(ctx)?;
+    crate::effects::index::check_checkout(ctx, &plan)?;
     plan.displace(&displaced)?;
     // A filtered clone may have trees but no checkout blobs. Do not
     // discover this after removing paths or creating the first file.
@@ -1845,11 +1893,17 @@ fn install_checked<H: HashKind>(
     if let Some(batch) = &mut nested {
         batch.apply(ctx, false)?;
     }
-    let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+    let mut stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
     for path in retained_gitlinks {
         eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
     }
     if let Some(batch) = &mut nested {
+        // Reconnecting populates the directory after the parent measured it.
+        for ((path, item), stat) in plan.files.iter().zip(&mut stats) {
+            if item.mode == 0o160000 && batch.reconnects(path.as_bytes()) {
+                *stat = Default::default();
+            }
+        }
         batch.apply(ctx, true)?;
     }
     // Switching to an existing branch writes even an unchanged index. A

@@ -222,17 +222,13 @@ fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
     Ok(status != ExitStatus::Success || output.0)
 }
 pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
-    let trees = registrations(ctx)?;
     if cmd == b"prune" {
         let dry = match args {
             [] => false,
             [arg] if arg == "-n" || arg == "--dry-run" => true,
             _ => return Err(Error::unsupported("worktree prune option")),
         };
-        for wt in trees.iter().filter(|wt| !wt.main) {
-            if exists(&wt.dir.join("locked"))? {
-                continue;
-            }
+        for wt in super::enumerate(ctx, true)?.iter().filter(|wt| !wt.main) {
             let file = wt.root.join(".git");
             if let Err(err) = file.symlink_metadata() {
                 if !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
@@ -250,6 +246,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         }
         return Ok(ExitStatus::Success);
     }
+    let trees = registrations(ctx)?;
     if cmd == b"repair" {
         let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
         let mut explicit = std::collections::BTreeMap::new();

@@ -1107,6 +1107,7 @@ fn plan<H: HashKind>(
         }
     }
     watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Stage { start }, &mut updates)?;
+    updates.check_paths(ctx)?;
     transaction.commit()?;
     Ok((reservation, updates, status))
 }

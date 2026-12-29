@@ -89,8 +89,15 @@ impl<H: HashKind> Snapshot<H> {
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
+        Self::read_for_replacement(path, false)
+    }
+
+    pub(super) fn read_for_replacement(path: &Path, allow_empty: bool) -> Result<Self> {
         // Coarse racy slots form a superset; refine under the configured stat policy.
         Self::read_with(path, |bytes, before| {
+            if allow_empty && bytes.is_empty() {
+                return Ok(Image::empty_file());
+            }
             let image = Image::open_with(bytes, StatData::from(before).mtime, false, |id| read_shared(path, id))?;
             if let Some(shared) = image.shared_base() {
                 shared.verify_checksum()?;

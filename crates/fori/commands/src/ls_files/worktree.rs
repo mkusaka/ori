@@ -58,7 +58,11 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             {
                 return Err(Error::unsupported("ls-files directory with empty, unfiltered or selective paths"));
             }
-            Untracked::Normal
+            if !ctx.repo.layout.prefix.is_empty() && !opts.paths.iter().any(|p| p.as_bytes() == b":/*") {
+                Untracked::BelowPrefix
+            } else {
+                Untracked::Normal
+            }
         } else if opts.exclude {
             Untracked::All
         } else {

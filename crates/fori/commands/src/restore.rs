@@ -284,7 +284,8 @@ fn select<'a, H: HashKind>(
         paths.push(PathState {
             path: RepoPath::new(path)?,
             trees: Trees::One,
-            index: cached.map(value),
+            // An intent entry is not a staged empty blob, even when the IDs match.
+            index: cached.filter(|e| !(opts.staged && target.is_some() && e.flags.intent_to_add)).map(value),
             target,
             disk: Disk::Missing,
         });
@@ -468,6 +469,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(mut plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
+    if opts.staged || opts.stage != 0 {
+        crate::effects::index::check_checkout(ctx, &plan)?;
+    }
     if !plan.files.is_empty() {
         // Resolve checkout bytes without replacing the logical IDs in index edits.
         let replacements = crate::ranges::replacements(ctx)?;

@@ -77,6 +77,10 @@ fn per_tree_config(dir: &Path) -> Result<Option<(fori_repo::Config, Vec<u8>)>> {
 }
 
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
+    enumerate(ctx, false)
+}
+
+fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
     // A linked worktree sees the shared config, but not the main worktree's
@@ -96,6 +100,14 @@ pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     let main_head = if layout.git_dir == dir { b"HEAD".to_vec() } else { b"main-worktree/HEAD".to_vec() };
     let directory = dir.join("worktrees");
     let mut out = vec![Registration { dir, root, head: main_head, main: true, bare }];
+    if pruning {
+        match directory.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(Error::invalid("unsafe worktrees directory")),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(Error::io("inspect worktrees", &directory, e)),
+        }
+    }
     let entries = match fs::read_dir(&directory) {
         Ok(items) => items,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
@@ -107,13 +119,31 @@ pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
         if !item.file_type().map_err(|e| Error::io("inspect worktree", &dir, e))?.is_dir() {
             continue;
         }
-        let Some(link) = read(&dir.join("gitdir"))? else { continue };
+        let link = if pruning {
+            // A stray directory or backlink alone is not proof of ownership.
+            if ["locked", "HEAD.lock", "gitdir.lock"]
+                .iter()
+                .any(|name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound))
+            {
+                continue;
+            }
+            let regular = crate::effects::registration::link_data;
+            if regular(&dir.join("commondir"))?.as_deref() != Some(b"../..") {
+                continue;
+            }
+            regular(&dir.join("gitdir"))?
+        } else {
+            read(&dir.join("gitdir"))?
+        };
+        let Some(link) = link else { continue };
         if link.is_empty() {
             continue;
         }
         let mut root = PathBuf::from(OsStr::from_bytes(&link));
         if root.file_name() == Some(OsStr::new(".git")) {
             root.pop();
+        } else if pruning {
+            continue;
         }
         if root.is_relative() {
             root = resolve_root(&dir.join(root))?;

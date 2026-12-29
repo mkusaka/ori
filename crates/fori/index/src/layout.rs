@@ -63,6 +63,7 @@ pub(super) struct Layout {
     pub racy: Vec<Slot>,
     pub extended: Vec<u32>,
     pub conflicts: Vec<u32>,
+    pub has_null: bool,
     pub unnamed: bool,
     pub sparse: bool,
 }
@@ -204,6 +205,7 @@ impl Layout {
             };
             let mtime = Timestamp { sec: u32::from_be_bytes(*sec), nsec: u32::from_be_bytes(*nsec) };
             let mode = u32::from_be_bytes(*mode);
+            layout.has_null |= fields.get(40..40 + H::LEN).ok_or_else(bad)?.iter().all(|&b| b == 0);
             let Some(flags) = fields.last_chunk() else { return Err(bad()) };
             let bits = u16::from_be_bytes(*flags);
             let extra = if bits & 0x4000 != 0 {

@@ -595,6 +595,66 @@ def read_undo(r):
     yield step('read-tree', 'HEAD')
 
 
+def restore_empty_intent(r):
+    r.write('empty', b'')
+    r.setup('add', 'empty')
+    r.setup('commit', '-qm', 'empty file')
+    r.setup('rm', '--cached', 'empty')
+    r.setup('add', '-N', 'empty')
+    yield step('restore', '--staged', 'empty')
+    yield step('diff', '--cached', '--exit-code')
+
+
+def ls_invocation_prefix(r):
+    r.write('some/deep/file', b'content')
+    yield step('-C', 'some', 'ls-files', '--exclude-standard', '--others', '--modified',
+               '--directory', '--no-empty-directory', '--', '?*')
+
+
+def add_parent_worktree(r):
+    r.setup('config', 'core.worktree', '..')
+    r.write('inside/file', b'inside')
+    yield step('add', 'inside/file')
+    yield step('ls-files', '--full-name')
+
+
+def checkout_ignored_directory(r):
+    seed(r)
+    r.setup('switch', '-qc', 'topic')
+    r.setup('rm', 'a')
+    r.setup('commit', '-qm', 'remove file')
+    r.write('.git/info/exclude', b'generated\n')
+    r.write('a/generated', b'ignored')
+    other = r.write('a/valuable', b'keep')
+    yield step('checkout', '--overwrite-ignore', 'main')
+    assert other.read_bytes() == b'keep'
+    other.unlink()
+    yield step('checkout', '--overwrite-ignore', 'main')
+
+
+def read_empty_file(r):
+    seed(r)
+    r.write('new-index', b'')
+    r.env['GIT_INDEX_FILE'] = 'new-index'
+    yield step('read-tree', 'main')
+    yield step('ls-files', '-s')
+
+
+def index_path_limit(r):
+    seed(r)
+    r.write('long', b'file')
+    yield step('-c', 'index.maxPathLen=3', 'add', 'long')
+    yield step('-c', 'index.maxPathLen=-1', 'status')
+    yield step('-c', 'index.maxPathLen=2147483648', 'status')
+
+
+def checkout_null_head(r):
+    seed(r)
+    if r.setup('rev-parse', '--show-ref-format').strip() == b'files':
+        r.write('.git/HEAD', b'0' * len(r.setup('rev-parse', 'HEAD').strip()) + b'\n')
+        yield step('checkout', 'main', '--')
+
+
 def restore_missing_side(r):
     seed(r)
     blob = r.setup('rev-parse', ':a').strip()
@@ -1040,6 +1100,42 @@ def checkout_implicit_paths(r):
     yield step('checkout', '--recurse-submodules', '.')
     assert (r.root / 'sub/a').read_bytes() == b'child\n'
     yield step('symbolic-ref', 'HEAD')
+
+
+def staged_resolution(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.write('a', b'resolved')
+    r.setup('add', 'a')
+
+
+def switch_operation_refs(r):
+    staged_resolution(r)
+    for name in ('CHERRY_PICK_HEAD', 'REVERT_HEAD'):
+        r.setup('update-ref', name, 'HEAD')
+        yield step('switch', 'topic')
+        yield step('switch', '--discard-changes', 'topic')
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert r.setup('show', ':a') == b'resolved'
+        r.setup('update-ref', '-d', name)
+
+
+def checkout_autostash(r):
+    staged_resolution(r)
+    stash = r.setup('stash', 'create').strip().decode()
+    r.setup('update-ref', 'MERGE_AUTOSTASH', stash)
+    r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
+    yield step('checkout', '-f', 'topic')
+
+
+def checkout_pick_lock(r):
+    staged_resolution(r)
+    r.setup('update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+    lock = r.write('.git/CHERRY_PICK_HEAD.lock', b'held')
+    message = r.write('.git/MERGE_MSG', b'conflict')
+    yield step('checkout', '-f', 'topic')
+    assert lock.read_bytes() == b'held' and not message.exists()
+    yield step('rev-parse', '--verify', 'CHERRY_PICK_HEAD')
 
 
 def checkout_cancel_pick(r):
@@ -1538,6 +1634,34 @@ def worktree_replaced(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_prune_locked(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--lock', '../linked')
+    (r.base / 'linked').rename(r.base / 'gone')
+    pointer = r.root / '.git/worktrees/linked/gitdir'
+    pointer.write_bytes(b'\0')
+    yield step('worktree', 'prune')
+    assert pointer.read_bytes() == b'\0'
+
+
+def checkout_symlink_submodule(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/file', b'child')
+    r.setup('-C', 'sub', 'add', 'file')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('submodule', 'absorbgitdirs', 'sub')
+    r.setup('switch', '-qc', 'link')
+    r.setup('rm', '-qf', 'sub')
+    sentinel = r.write('target/keep', b'valuable')
+    os.symlink('target', r.root / 'sub')
+    r.setup('add', 'sub')
+    r.setup('commit', '-qm', 'link')
+    yield step('checkout', '--recurse-submodules', 'main')
+    assert sentinel.read_bytes() == b'valuable' and (r.root / 'sub/file').read_bytes() == b'child'
+
+
 def worktree_prune(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -1945,6 +2069,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.head': checkout_head, 'checkout.unborn': unborn,
          'checkout.orphan': orphan, 'switch.remote': remote,
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,
+         'restore.empty-intent': restore_empty_intent, 'ls-files.invocation-prefix': ls_invocation_prefix,
+         'add.parent-worktree': add_parent_worktree, 'checkout.ignored-directory': checkout_ignored_directory,
+         'read-tree.empty-file': read_empty_file, 'index.path-limit': index_path_limit,
+         'checkout.null-head': checkout_null_head, 'switch.operation-refs': switch_operation_refs,
+         'checkout.autostash': checkout_autostash, 'checkout.pick-lock': checkout_pick_lock,
          'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
          'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,
          'reset.inside-git': reset_inside_git, 'checkout.cancel-pick': checkout_cancel_pick,
@@ -1993,6 +2122,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
+         'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
     'worktree.bare-common': worktree_bare_common, 'worktree.bad-head': worktree_bad_head,
          'update-ref.linked': linked_transaction,

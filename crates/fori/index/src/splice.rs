@@ -29,6 +29,7 @@ pub struct Splice<'a, H: HashKind> {
     pub(super) plain_version: u32,
     count: usize,
     discard_tree: bool,
+    pub(super) has_null: bool,
 }
 impl<'a, H: HashKind> Splice<'a, H> {
     pub(super) fn compile(
@@ -56,6 +57,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
             plain_version: 2,
             count: 0,
             discard_tree: false,
+            has_null: false,
         };
         let mut next = 0;
         for cut in cuts {
