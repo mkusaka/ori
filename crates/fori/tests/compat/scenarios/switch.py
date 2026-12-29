@@ -2891,6 +2891,52 @@ def module_nested_init(r):
     yield step(*update)
 
 
+def module_sibling_init(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = r.base / 'outer'
+    parents = (('left', 'first'), ('right', 'second'))
+    pins = {}
+    for path, name in parents:
+        if path == 'right':
+            r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+            r.setup('add', 'sub')
+            r.setup('commit', '-qm', 'older nested pin')
+        pins[path] = r.setup('rev-parse', ':sub')
+        r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '--name', name, '../repo', path)
+    r.setup('-C', '../outer', 'commit', '-qm', 'parents')
+    original = (outer / '.git/config').read_bytes()
+    update = ('-C', '../outer', *permit, 'submodule', 'update', '--init', '--recursive')
+    yield step(*update)
+    assert pins['left'] != pins['right']
+    for path, name in parents:
+        child = '../outer/' + path + '/sub'
+        assert r.setup('-C', child, 'rev-parse', 'HEAD') == pins[path]
+        admin = outer / '.git/modules' / name / 'modules/sub'
+        assert r.setup('-C', child, 'rev-parse', '--absolute-git-dir').strip() == os.fsencode(admin.resolve())
+    assert (outer / '.git/config').read_bytes() == original
+    yield step(*update)
+
+
+def module_sibling_shallow(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.shallow', 'true')
+    r.setup('commit', '-qam', 'recommend shallow')
+    r.setup('init', '-q', '../outer')
+    for path in ('left', 'right'):
+        r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', path)
+        r.setup('-C', '../outer/' + path, 'remote', 'set-url', 'origin', r.root.as_uri())
+    r.setup('-C', '../outer', 'commit', '-qm', 'parents')
+    yield step('-C', '../outer', *permit, 'submodule', 'update', '-q', '--init', '--recursive')
+    for path in ('left', 'right'):
+        child = '../outer/' + path + '/sub'
+        assert r.setup('-C', child, 'rev-list', '--count', 'HEAD') == b'1\n'
+        assert r.setup('-C', child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        assert (r.base / 'outer' / path / 'sub/a').read_bytes() == b'two'
+
+
 def module_nested_command(r):
     registered_child(r)
     r.setup('init', '-q', '../outer')
@@ -3366,6 +3412,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.update-reference': module_update_reference,
          'submodule.add-reference': module_add_reference,
          'submodule.nested-init': module_nested_init,
+         'submodule.sibling-init': module_sibling_init,
+         'submodule.sibling-shallow': module_sibling_shallow,
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.missing-reference': module_missing_reference,

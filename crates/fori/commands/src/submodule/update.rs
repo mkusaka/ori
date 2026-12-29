@@ -72,7 +72,7 @@ struct Plan<H: HashKind> {
     opts: Options,
     changes: Vec<Move<H>>,
     strategy: Option<Strategy>,
-    nested: Option<Nested<H>>,
+    nested: Vec<Nested<H>>,
     descendants: Option<recursive::Descendants<H>>,
     warnings: Vec<u8>,
     parents: Vec<Vec<u8>>,
@@ -168,7 +168,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         opts,
         changes: Vec::new(),
         strategy: None,
-        nested: None,
+        nested: Vec::new(),
         descendants: None,
         warnings: Vec::new(),
         parents: Vec::new(),
@@ -177,32 +177,44 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     if !plan.visit(ctx, paths, 0, &mut initial)? {
         return Ok(ExitStatus::Failure);
     }
-    if let Some(nested) = plan.nested {
+    if !plan.nested.is_empty() {
         if initial.needed() || !plan.changes.is_empty() || plan.strategy.is_some() {
             return Err(Error::unsupported("mixed nested submodule initialization"));
         }
-        nested.initial.check_references(ctx, &plan.opts, &[])?;
-        super::children::check_refresh(&ctx.repo, &nested.repo, &nested.path)?;
-        let dir = mapping::directory(ctx.root()?, &nested.path)?;
-        if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&nested.repo.layout.git_dir)
-            || revision::head::<H>(&nested.repo.layout)?.id != Some(nested.head)
-        {
-            return Err(Error::invalid("submodule changed during update"));
+        let mut recommended = 0;
+        for nested in &mut plan.nested {
+            let count = nested.initial.check_references(ctx, &plan.opts, &[])?;
+            if count == 0 {
+                continue;
+            }
+            recommended += count;
+            if recommended > 32 {
+                return Err(Error::unsupported("too many recommended shallow submodules"));
+            }
+            let repo = nested.reopen(ctx)?;
+            let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
+            nested.initial.stage(&mut child, &plan.opts)?;
         }
-        let current = Repository::discover_child(&dir, &ctx.overrides)?;
-        let mut child = super::children::context(current, ctx.cwd.clone(), &ctx.overrides, ctx.out);
-        let (image, manifest) =
-            nested.initial.inputs.as_ref().ok_or_else(|| Error::invalid("missing nested inputs"))?;
-        if child.repo.layout.git_dir != nested.repo.layout.git_dir
-            || child.repo.layout.worktree.as_ref() != Some(&dir)
-            || !same_config(&child.repo.config, &nested.repo.config)
-            || !image.unchanged(&child.repo.layout.index_file)
-            || !same_config(&mapping::load(&child, image)?, manifest)
-        {
-            return Err(Error::invalid("nested submodule inputs changed during update"));
+        // Validate later siblings before publishing the first registration.
+        for nested in plan.nested.iter().skip(1) {
+            nested.reopen(ctx)?;
+            if nested.initial.register {
+                let lock = nested.repo.layout.common_dir.join("config.lock");
+                match lock.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(Error::io("inspect", lock, e)),
+                    Ok(_) => return Err(Error::invalid("nested submodule config is locked")),
+                }
+            }
         }
-        if !nested.initial.install(&mut child, &plan.opts, &[])? {
-            return Ok(ExitStatus::Failure);
+        for nested in plan.nested {
+            // A private fetch or an earlier checkout hook can change the outer pins.
+            initial.check_inputs(ctx)?;
+            let repo = nested.reopen(ctx)?;
+            let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
+            if !nested.initial.install(&mut child, &plan.opts, &[])? {
+                return Ok(ExitStatus::Failure);
+            }
         }
         io::stderr().write_all(&plan.warnings).map_err(output_error)?;
         return Ok(ExitStatus::Success);
@@ -235,6 +247,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     for child in &mut fresh {
         child.stage_shallow(ctx, plan.opts.clone, plan.opts.quiet, plan.opts.no_fetch)?;
     }
+    initial.stage(ctx, &plan.opts)?;
     if !initial.install(ctx, &plan.opts, paths)? {
         return Ok(ExitStatus::Failure);
     }
@@ -353,12 +366,43 @@ fn same_config(left: &fori_repo::Config, right: &fori_repo::Config) -> bool {
     left.entries().map(|(_, k, v)| (k, v)).eq(right.entries().map(|(_, k, v)| (k, v)))
 }
 
+impl<H: HashKind> Nested<H> {
+    fn reopen(&self, ctx: &Context<'_>) -> Result<Repository> {
+        let dir = mapping::directory(ctx.root()?, &self.path)?;
+        super::children::check_refresh(&ctx.repo, &self.repo, &self.path)?;
+        if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&self.repo.layout.git_dir) {
+            return Err(Error::invalid("submodule changed during update"));
+        }
+        let current = Repository::discover_child(&dir, &ctx.overrides)?;
+        if current.layout.git_dir != self.repo.layout.git_dir
+            || current.layout.common_dir != current.layout.git_dir
+            || current.layout.worktree.as_ref() != Some(&dir)
+            || revision::head::<H>(&current.layout)?.id != Some(self.head)
+            || !same_config(&current.config, &self.repo.config)
+        {
+            return Err(Error::invalid("submodule changed during update"));
+        }
+        let mut sink = io::sink();
+        let child = super::children::context(current, ctx.cwd.clone(), &ctx.overrides, &mut sink);
+        self.initial.check_inputs(&child)?;
+        Ok(child.repo)
+    }
+}
+
 impl<H: HashKind> Initial<H> {
+    fn check_inputs(&self, ctx: &Context<'_>) -> Result<()> {
+        let (image, manifest) = self.inputs.as_ref().ok_or_else(|| Error::invalid("missing nested inputs"))?;
+        if !image.unchanged(&ctx.repo.layout.index_file) || !same_config(&mapping::load(ctx, image)?, manifest) {
+            return Err(Error::invalid("nested submodule inputs changed during update"));
+        }
+        Ok(())
+    }
+
     fn needed(&self) -> bool {
         self.register || !self.clones.is_empty()
     }
 
-    fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<()> {
+    fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<usize> {
         let mut children = self.clones.iter().chain(fresh);
         let recommended = children.clone().map(Fresh::recommendations).sum::<usize>();
         if recommended != 0
@@ -378,13 +422,17 @@ impl<H: HashKind> Initial<H> {
             }
             opts.references.check(ctx, opts.clone)?;
         }
-        Ok(())
+        Ok(recommended)
     }
 
-    fn install(mut self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString]) -> Result<bool> {
+    fn stage(&mut self, ctx: &mut Context<'_>, opts: &Options) -> Result<()> {
         for clone in &mut self.clones {
             clone.stage_shallow(ctx, opts.clone, opts.quiet, opts.no_fetch)?;
         }
+        Ok(())
+    }
+
+    fn install(self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString]) -> Result<bool> {
         if self.register {
             let mut listing = super::status::Listing { quiet: opts.quiet, ..Default::default() };
             if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
@@ -662,11 +710,22 @@ impl<H: HashKind> Plan<H> {
                     return Ok(false);
                 }
                 if pending.needed() {
-                    if self.nested.is_some() || super::children::partial(&child.repo) {
-                        return Err(Error::unsupported("multiple or partial nested submodule parents"));
+                    if self.nested.len() >= 32 || super::children::partial(&child.repo) {
+                        return Err(Error::unsupported("too many or partial nested submodule parents"));
                     }
-                    self.nested =
-                        Some(Nested { repo: child.repo, path: entry.path.to_vec(), head: target, initial: pending });
+                    let admin = &child.repo.layout.git_dir;
+                    if self.nested.iter().any(|other| {
+                        let sibling = &other.repo.layout.git_dir;
+                        admin.starts_with(sibling) || sibling.starts_with(admin)
+                    }) {
+                        return Err(Error::unsupported("overlapping nested submodule parents"));
+                    }
+                    self.nested.push(Nested {
+                        repo: child.repo,
+                        path: entry.path.to_vec(),
+                        head: target,
+                        initial: pending,
+                    });
                 }
                 if !before && self.strategy.is_some() {
                     self.parents.push(display);
@@ -721,7 +780,7 @@ impl<H: HashKind> Plan<H> {
                 (!self.opts.ignore_shallow).then_some(&cfg),
             )?;
         }
-        if depth == 1 && initial.needed() {
+        if depth == 1 && initial.needed() || depth == 0 && !self.nested.is_empty() {
             initial.inputs = Some((image, cfg));
         }
         Ok(true)
