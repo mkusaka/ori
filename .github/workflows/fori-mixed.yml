@@ -240,8 +240,12 @@ jobs:
         shell: bash
         env:
           WRITERS: ${{ matrix.writers }}
+          SHARD: ${{ matrix.shard }}
         run: |
           result=0
+          if (( SHARD < 6 )); then
+            python3 -u "$SUITE/durability.py" --shard "$SHARD" 2>&1 | tee durability.log || result=1
+          fi
           while read -r kind writers; do
             read -ra names <<< "$writers"
             python3 -u "$SUITE/faults.py" --upstream "$FORI_GIT" --fori "$FORI" --kind "$kind" \

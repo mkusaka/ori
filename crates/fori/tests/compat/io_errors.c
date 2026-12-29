@@ -97,6 +97,38 @@ POSITIONED(pwritev64,const struct iovec *,int,off64_t)
 #endif
 #define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; return REAL(f)(fd); } RECORD(f)
 SYNC(fsync)
+#ifdef DURABILITY
+#ifdef __APPLE__
+/* Only loaded by the single-process durability fixtures. Do not guess the
+ * variadic argument type of an unfamiliar operation. */
+WRAP(fcntl)(int fd, int cmd, ...) {
+    if (cmd == F_FULLFSYNC) {
+        if (descriptor("fullfsync",fd)) return -1;
+        return REAL(fcntl)(fd,cmd);
+    }
+    if (cmd == F_GETFD || cmd == F_GETFL || cmd == F_GETOWN) return REAL(fcntl)(fd,cmd);
+    va_list args;
+    va_start(args,cmd);
+    int result;
+    switch (cmd) {
+    case F_SETFD: case F_SETFL: case F_DUPFD: case F_DUPFD_CLOEXEC: case F_NOCACHE:
+        result = REAL(fcntl)(fd,cmd,va_arg(args,int)); break;
+    case F_GETPATH:
+        result = REAL(fcntl)(fd,cmd,va_arg(args,char *)); break;
+    default:
+        fprintf(stderr,"unexpected durability fcntl %d\n",cmd); _exit(125);
+    }
+    va_end(args);
+    return result;
+}
+RECORD(fcntl)
+#else
+WRAP(sync_file_range)(int fd, off64_t offset, off64_t bytes, unsigned int flags) {
+    if (descriptor("writeout",fd)) return -1;
+    return REAL(sync_file_range)(fd,offset,bytes,flags);
+}
+#endif
+#endif
 #ifndef __APPLE__
 SYNC(fdatasync)
 #endif

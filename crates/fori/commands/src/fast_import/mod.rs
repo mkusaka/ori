@@ -261,6 +261,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
     state.checkpoint(ctx)?;
     // The final checkpoint also opens a fresh, empty pack.
     state.objects.pack.finish_import(&state.opts.install, 0)?;
+    if let (Some(file), Some(path)) = (state.edges, &state.opts.edges) {
+        fori_core::close(file).map_err(|e| Error::io("close pack edges", path, e))?;
+    }
     if state.opts.stats {
         let stats = &state.objects.stats;
         eprintln!(

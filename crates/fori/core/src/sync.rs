@@ -17,13 +17,9 @@ pub fn fsync_with(file: &File, method: FsyncMethod) -> io::Result<()> {
         crate::trace::count("fsync", "hardware-flush");
         return rustix::fs::fcntl_fullfsync(file).map_err(Into::into);
     }
-    // rustix 1.1 lacks Linux sync_file_range. Refuse the explicit method
-    // during configuration too, before a command can change anything.
-    #[cfg(not(target_os = "macos"))]
-    if method == FsyncMethod::WriteoutOnly {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    crate::trace::count("fsync", if method == FsyncMethod::WriteoutOnly { "writeout-only" } else { "hardware-flush" });
+    // Linux: use the stronger fsync barrier until rustix exposes sync_file_range.
+    let writeout = cfg!(target_os = "macos") && method == FsyncMethod::WriteoutOnly;
+    crate::trace::count("fsync", if writeout { "writeout-only" } else { "hardware-flush" });
     rustix::fs::fsync(file).map_err(Into::into)
 }
 
@@ -36,12 +32,7 @@ mod tests {
     fn sync_methods() -> crate::Result<()> {
         let temp = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
         for method in [FsyncMethod::Fsync, FsyncMethod::Batch, FsyncMethod::WriteoutOnly] {
-            let result = fsync_with(temp.file(), method);
-            if cfg!(target_os = "macos") || method != FsyncMethod::WriteoutOnly {
-                result.map_err(|e| crate::Error::io("sync", temp.path(), e))?;
-            } else {
-                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Unsupported));
-            }
+            fsync_with(temp.file(), method).map_err(|e| crate::Error::io("sync", temp.path(), e))?;
         }
         Ok(())
     }

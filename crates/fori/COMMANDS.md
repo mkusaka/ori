@@ -30,8 +30,8 @@ See [When fori refuses a command](REFUSALS.md) for examples and next steps.
 - On macOS `core.fsyncMethod` defaults to `writeout-only` (plain fsync);
   `fsync` requests a hardware flush. `batch` writes out private loose objects
   and flushes a temporary file before publication. Outside those batches it
-  uses the hardware flush. Linux defaults to fsync and refuses explicit
-  `writeout-only` because the pinned rustix lacks `sync_file_range`.
+  uses the hardware flush. Linux defaults to fsync and uses that stronger
+  barrier for `writeout-only` because the pinned rustix lacks `sync_file_range`.
   Storage writers refuse unknown methods and `core.fsync` components.
 
 - Index writes through the shared index writer refuse explicit

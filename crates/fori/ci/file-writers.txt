@@ -1,7 +1,7 @@
 commands/src/apply/files.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::mkdirat*2 fs::renameat fs::symlinkat fs::unlinkat*4
 commands/src/apply/index.rs Lock::take lock.commit lock.write_all
 commands/src/apply/tests.rs fs::create_dir fs::remove_dir_all fs::symlink*2
-commands/src/archive.rs fs::write
+commands/src/archive.rs File::create file.write_all
 commands/src/archive/remote.rs File::create
 commands/src/bugreport.rs File::create_new file.write_all fs::create_dir_all
 commands/src/bundle/create.rs Lock::take lock.commit lock.write_all

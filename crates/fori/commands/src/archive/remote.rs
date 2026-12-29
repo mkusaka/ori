@@ -171,6 +171,9 @@ pub(super) fn run(
         return Ok(ExitStatus::Failure);
     }
     child.finish().map_err(|e| Error::io("finish upload-archive", "remote", e))?;
+    if let (Some(file), Some(name)) = (file, output) {
+        fori_core::close(file).map_err(|e| Error::io("close archive", cwd.join(OsStr::from_bytes(name)), e))?;
+    }
     Ok(ExitStatus::Success)
 }
 #[cfg(test)]
