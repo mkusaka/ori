@@ -328,6 +328,7 @@ impl<H: HashKind> Ready<H> {
             state::set_operation(ctx, objects, machine.refs, machine.action.head(), id)?;
         }
         if !clean {
+            merge::submodule_advice(&merged.plan, &ctx.repo.config)?;
             let hex = id.hex();
             let short = revision::abbreviated(objects, id, &hex, machine.minimum)?;
             message::advice(ctx, machine, short, &title)?;

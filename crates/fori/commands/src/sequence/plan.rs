@@ -124,7 +124,7 @@ pub(super) fn prepare<H: HashKind>(
     ours: Id<H>,
     id: Id<H>,
     pending: &mut Plan<H>,
-    integrate: &mut impl FnMut([Id<H>; 3], &fori_diff::merge::Options<'_>, &Plan<H>) -> Result<Merged<H>>,
+    integrate: &mut impl merge::ReplayMerge<H>,
 ) -> Result<Prepared<H>> {
     let store = machine.objects;
     let mut raw = Vec::new();
@@ -155,7 +155,7 @@ pub(super) fn for_commit<H: HashKind>(
     ours: Id<H>,
     (id, commit, short): (Id<H>, &Commit<'_, H>, &[u8]),
     pending: &mut Plan<H>,
-    integrate: &mut impl FnMut([Id<H>; 3], &fori_diff::merge::Options<'_>, &Plan<H>) -> Result<Merged<H>>,
+    integrate: &mut impl merge::ReplayMerge<H>,
 ) -> Result<Prepared<H>> {
     let store = machine.objects;
     let parent = parent(machine.opts.mainline, commit)?;
@@ -201,7 +201,7 @@ pub(super) fn for_commit<H: HashKind>(
     let mut text = message::prepare(ctx, machine, id, commit, parent)?;
     message::trailers(ctx, machine, id, &mut text)?;
     let mut output = Vec::new();
-    merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
+    merge::display_with_children(&mut output, &merged.plan, [b"HEAD", &next_label], false, Some(ctx))?;
     if !merged.plan.clean() && !machine.opts.mail {
         message::conflicts(&mut text, &merged.plan, machine.opts.scissors);
     }

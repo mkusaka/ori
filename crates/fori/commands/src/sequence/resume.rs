@@ -102,7 +102,6 @@ struct Stopped<H: HashKind> {
     tip: Id<H>,
     operation: Option<Id<H>>,
     start: Option<Id<H>>,
-    safe: bool,
 }
 impl<H: HashKind> Stopped<H> {
     fn observe(ctx: &Context<'_>, refs: &dyn RefStore<H>, action: Action) -> Result<Self> {
@@ -113,18 +112,25 @@ impl<H: HashKind> Stopped<H> {
         let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.unwrap_or_else(Id::null);
         let operation = refs.resolve(RefName::new(action.head())?)?.id;
         let dir = git.join("sequencer");
-        let (start, safe) = if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
+        let start = if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
             if !dir.symlink_metadata().map_err(|e| Error::io("stat", &dir, e))?.is_dir() {
                 return Err(Error::invalid("invalid sequencer directory"));
             }
             let raw = read(&dir, "head")?.ok_or_else(|| Error::corrupt("missing sequencer head"))?;
-            let original = Id::<H>::parse(raw.trim_ascii_end())?;
-            let expected = read(&dir, "abort-safety")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
-            (Some(original), expected == Some(tip))
+            Some(Id::<H>::parse(raw.trim_ascii_end())?)
         } else {
-            (None, true)
+            None
         };
-        Ok(Self { tip, operation, start, safe })
+        Ok(Self { tip, operation, start })
+    }
+
+    // A torn rollback receipt cannot authorize a rewind. Continuing a pick doesn't need one.
+    fn rollback_safe(&self, dir: &Path) -> Result<bool> {
+        if self.start.is_none() {
+            return Ok(true);
+        }
+        let expected = read(dir, "abort-safety")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
+        Ok(expected == Some(self.tip))
     }
 
     fn reset(self, ctx: &mut Context<'_>, machine: &Replay<'_, H>, target: Id<H>) -> Result<ExitStatus> {
@@ -191,7 +197,7 @@ pub(super) fn run<H: HashKind>(
         rerere: crate::rerere::enabled(ctx)?,
     };
     if control == Control::Abort {
-        if !stopped.safe {
+        if !stopped.rollback_safe(&dir)? {
             eprintln!("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!");
         } else {
             let target = stopped.start.unwrap_or(tip);
@@ -213,7 +219,7 @@ pub(super) fn run<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    if control == Control::Skip && stopped.operation.is_none() && !stopped.safe {
+    if control == Control::Skip && stopped.operation.is_none() && !stopped.rollback_safe(&dir)? {
         eprintln!("error: there is nothing to skip");
         if ctx.repo.config.boolean("advice.resolveconflict", true)? {
             eprintln!("hint: have you committed already?\nhint: try \"git {} --continue\"", action.command());

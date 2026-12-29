@@ -283,7 +283,8 @@ impl<H: HashKind> Batch<H> {
     ) -> Result<Self> {
         let initial: Vec<_> = pending.trees.keys().copied().collect();
         let attr_index = fori_index::Image::empty();
-        let mut integrate = crate::merge::replay_trees(&ctx.repo, machine.objects, &attr_index, tree)?;
+        let mut integrate =
+            crate::merge::replay_with_children(&ctx.repo, machine.objects, &attr_index, tree, Some(ctx))?;
         let mut ours = tree;
         let mut plans = Vec::new();
         let mut stopped = false;

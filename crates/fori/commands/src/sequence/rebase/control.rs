@@ -460,6 +460,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         pick.mode = super::fold::Mode::CombinedSquash;
     }
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
+    // Preserve the stopped index and todo if another writer already owns the next message.
+    if chain.picks.iter().any(|pick| !matches!(pick.commit, super::Outcome::FastForward))
+        && let Err(error) = crate::sequence::check_locks([ctx.repo.layout.git_dir.join("MERGE_MSG.lock")])
+    {
+        if !matches!(error.reason(), fori_core::Reason::Locked(_)) {
+            return Err(error);
+        }
+        eprintln!("error: {error}");
+        crate::sequence::recovery(&error, "rebase", &[if skip { "--skip" } else { "--continue" }.into()]);
+        return Ok(ExitStatus::Failure);
+    }
     let prior = fixups.as_deref().and_then(|rows| rows.iter().rposition(|&b| b == b'\n').and_then(|n| rows.get(..n)));
     let dropped_fold = tree == base && amend == Some(tip) && resolved.is_some() && prior.is_some();
     let finish_fold = dropped_fold && !super::starts_fold(&journal, completed)?;
