@@ -209,7 +209,10 @@ if __name__ == "__main__":
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
     ref = os.getenv("GITHUB_REF_NAME", "")
-    if args.mode == 'bench' and ref.startswith('fori-ci/bench-hour-perf13-'):
+    if args.mode == 'bench' and ref.startswith('fori-ci/bench-push-'):
+        rows = plan('bench', 'push-local-uptodate push-ssh-uptodate push-local-one push-ssh-one '
+                             'fetch-local-none fetch-ssh-none')
+    elif args.mode == 'bench' and ref.startswith('fori-ci/bench-hour-perf13-'):
         rows = hour(all_groups=True)
     elif args.mode == 'bench' and (selected.strip() == 'hour' or ref.startswith('fori-ci/bench-hour-')):
         ref = 'fori-ci/bench-hour-'

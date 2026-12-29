@@ -64,6 +64,9 @@ def files(folder, n, prefix=""):
 
 
 def environment(root):
+    # Only this run's launcher may select the service log cleared before each arm.
+    for key in ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON'):
+        os.environ.pop(key, None)
     os.environ.update(
         HOME=str(root),
         PATH=str(A.parent) + os.pathsep + os.environ["PATH"],
@@ -557,6 +560,20 @@ def run(row, commands, data, restore, args, *, faults=False):
         except (OSError, sp.CalledProcessError, ValueError, KeyError) as error:
             row.update(state='invalid', error=f'fetch closure probe: {error}')
             return
+    if '/push-' in row['name'] and os.getenv('FORI_SERVER_LOG'):
+        import push_wire
+
+        label = row['name'].split('/')[1]
+        recordings = {}
+        for side, cmd, reset in zip('ab', commands, restore):
+            reset()
+            try:
+                _, recordings[side] = push_wire.capture(cmd, args.exe.parent, A, label)
+                cases.verify_push(A, row['name'])
+            except (OSError, sp.SubprocessError, ValueError) as error:
+                row.update(state='invalid', error=f'push wire probe {side}: {error}')
+                return
+        row['push_wire'] = recordings
     row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
 
 

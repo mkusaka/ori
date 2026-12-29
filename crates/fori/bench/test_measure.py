@@ -163,6 +163,27 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
 
+    def test_comparison_by_cpu(self):
+        import hour_compare as hc
+
+        def job(cpu, size):
+            return {f'{size}/op/plain': dict(host=dict(cpu=cpu))}
+
+        common, other = job('A', 'go'), job('B', 'go')
+        with patch.object(hc, 'compare') as compare, patch.object(hc.join, 'service_report'), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.by_cpu([common, other, job('A', 'linux')], [common, common, job('B', 'linux')], False)
+        compare.assert_called_once_with([common], [common, common])
+        self.assertIn('go jobs: 1 → 2', out.getvalue())
+        self.assertIn('No CPU match', out.getvalue())
+        with self.assertRaisesRegex(ValueError, 'inconsistent CPU'):
+            hc.by_cpu([{**common, **job('B', 'linux')}], [], False)
+        unknown = {'git': (1, {}), 'fori': (1, {})}
+        with patch.object(hc, 'compare_transfer') as compare, contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.by_cpu({'go/op': unknown}, {'go/op': unknown}, True)
+        compare.assert_not_called()
+        self.assertIn('No CPU match: go/op', out.getvalue())
+
     def test_hour_comparison_deltas(self):
         import hour_compare
 
@@ -977,6 +998,136 @@ class Measurement(unittest.TestCase):
         self.assertEqual(groups["stash-linux"], "stash")
         self.assertEqual(groups["switch-linux"], "switch-near switch-far")
         self.assertEqual(groups["pack-linux"], "pack")
+
+    def test_push_panel(self):
+        import join
+
+        ref = 'fori-ci/bench-push-1'
+        output = sp.check_output([sys.executable, bench.HERE / 'shards.py', 'bench', '--runners'],
+                                 env=dict(os.environ, GITHUB_REF_NAME=ref, OPS='log'), text=True)
+        plan = {k: json.loads(v) for k, v in (line.split('=', 1) for line in output.splitlines())}
+        self.assertEqual(plan['runners'], shards.runners('main'))
+        self.assertEqual([s['size'] for s in plan['shards']], ['small', 'go'])
+        for shard in plan['shards']:
+            self.assertEqual(set(shard['ops'].split()), {f'{op}-{t}-{v}' for t in ['local', 'ssh']
+                             for op, v in [('push', 'uptodate'), ('push', 'one'), ('fetch', 'none')]})
+        runs = [dict(head_sha='x', head_branch=ref, path='fori-bench.yml')]
+        with patch.object(join.sp, 'check_output', return_value=json.dumps([dict(workflow_runs=runs)])) as api:
+            self.assertEqual(list(join.artifacts('x')), [])
+            self.assertEqual(api.call_count, 1)
+
+    def test_service_controls_are_run_local(self):
+        keys = ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON')
+        with patch.dict(os.environ, dict.fromkeys(keys, 'stale')), patch.object(bench, 'A', Path('git'), create=True):
+            bench.environment(Path.cwd())
+            self.assertTrue(set(keys).isdisjoint(os.environ))
+
+    def test_loopback_request(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_SSH_COMMAND='unused-command',
+                                                             FORI_SERVER='/usr/bin/true'):
+            os.environ.pop('FORI_SERVER_LOG', None)
+            folder = Path(tmp)
+            source = folder / "a'b! c"
+            bench.cases.transport('push-ssh-one', folder, source, 'receive-pack')
+            self.assertNotIn('GIT_SSH_COMMAND', os.environ)
+            request = f"git-receive-pack '{folder}/a'\\''b'\\!' c'"
+            cmd = [folder / 'ssh', '-o', 'SendEnv=GIT_PROTOCOL', 'loopback']
+            sp.run([*cmd, request], check=True)
+            for args in ([request.replace('receive', 'upload')], [request + 'x'], [request, 'extra'], []):
+                self.assertEqual(sp.run([*cmd, *args]).returncode, 2)
+
+    def test_push_wire(self):
+        import hashlib
+        import push_wire
+
+        old, tip = b'a' * 40, b'b' * 40
+        flush = b'0000'
+        self.assertEqual(push_wire.describe(flush, 'push-local-uptodate', old, old),
+                         dict(commands=0, objects=0, wire_bytes=4, pack_bytes=0))
+        for bad in (b'', b'0', b'00040000', b'0000PACK' + bytes(28)):
+            with self.assertRaises(ValueError):
+                push_wire.describe(bad, 'push-ssh-uptodate', old, old)
+        with self.assertRaises(ValueError):
+            push_wire.describe(flush, 'push-local-uptodate', old, tip)
+        for algorithm in ('sha1', 'sha256'):
+            width = hashlib.new(algorithm).digest_size * 2
+            old, tip = b'a' * width, b'b' * width
+            command = b' '.join([old, tip, b'refs/heads/main\0report-status'])
+            packet = f'{len(command) + 4:04x}'.encode() + command
+            pack = b'PACK\0\0\0\2\0\0\0\1payload'
+            pack += hashlib.new(algorithm, pack).digest()
+            wire = packet + flush + pack
+            self.assertEqual(push_wire.describe(wire, 'push-ssh-one', old, tip)['pack_bytes'], len(pack))
+            for bad in (wire[:-1], packet + wire, wire.replace(tip, old), packet + flush, wire + b'junk'):
+                with self.assertRaises(ValueError):
+                    push_wire.describe(bad, 'push-ssh-one', old, tip)
+
+    def test_push_short_write(self):
+        import push_wire
+
+        with patch.object(os, 'write', side_effect=[1, 2]) as write:
+            push_wire.write_all(3, b'abc')
+            self.assertEqual(bytes(write.call_args.args[1]), b'bc')
+        with patch.object(os, 'write', return_value=0), self.assertRaises(OSError):
+            push_wire.write_all(3, b'abc')
+
+    def test_push_probe_is_after_pairs(self):
+        from types import SimpleNamespace
+        import push_wire
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, FORI_SERVER_LOG=str(Path(tmp) / 'log')):
+            args = SimpleNamespace(exe=Path(tmp) / 'launcher', pairs=2)
+            commands = [[side, 'push', '-q'] for side in ['git', 'candidate']]
+            row = dict(name='go/push-ssh-uptodate/plain', group='Network', state='ok', starts=1, cold=False)
+            events = []
+
+            def capture(cmd, *args):
+                events.append(cmd[0])
+                if cmd[0] == 'candidate':
+                    raise ValueError('missing flush')
+                return None, dict(wire_bytes=4)
+
+            def measure(*args, **kwargs):
+                events.append('native')
+                return dict(wall_ns=10, server_ns=5, server_calls=1)
+
+            with (patch.object(bench, 'A', 'git', create=True), patch.object(bench, 'measure', side_effect=measure),
+                  patch.object(bench.sp, 'run', return_value=sp.CompletedProcess([], 0, b'', b'')),
+                  patch.object(bench.cases, 'verify_push'), patch.object(push_wire, 'capture', side_effect=capture)):
+                bench.run(row, commands, Path(os.devnull), [lambda: None] * 2, args)
+            self.assertEqual(events, ['native'] * 4 + ['git', 'candidate'])
+            self.assertEqual(row['state'], 'invalid')
+            self.assertIn('missing flush', row['error'])
+            self.assertNotIn('ratio', row)
+
+    def test_transport_contrast(self):
+        import join
+
+        def arm(before, service, after):
+            return dict(wall_ns=(before + service + after) * 10**6, server_calls=1, server_ns=service * 10**6,
+                        before_server_ns=before * 10**6, after_server_ns=after * 10**6)
+
+        def row(sample):
+            wire = {side: dict(commands=0, objects=0, pack_bytes=0, wire_bytes=4) for side in 'ab'}
+            return dict(group='Network', reference='plain', state='ok', starts=1, cold=False, push_wire=wire,
+                        pairs=[dict(a=arm(1, 3, 1), b=sample)] * 20)
+
+        jobs = [{'go/push-local-uptodate/plain': row(arm(2, 3, 1)),
+                 'go/push-ssh-uptodate/plain': row(arm(5, 2, 3))} for _ in range(5)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.push_report(jobs)
+        self.assertIn('|go/push-uptodate|5|3.000|-1.000|2.000|4.000|4.000–4.000|', out.getvalue())
+        jobs[0]['go/push-local-uptodate/plain']['pairs'][0]['a']['server_calls'] = 2
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.push_report(jobs)
+        self.assertIn('one nested service', out.getvalue())
+        jobs[0]['go/push-ssh-uptodate/plain']['push_wire']['b']['wire_bytes'] = 1
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.push_report(jobs)
+        self.assertIn('flush-only', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.push_report(jobs[1:])
+        self.assertIn('need five jobs', out.getvalue())
 
     def test_push_sources(self):
         labels = [

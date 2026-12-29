@@ -152,8 +152,55 @@ def compare_transfer(before, after):
         print(f'|{name}|{ratios}|{times}|{calls}|{fields}|')
 
 
+def by_cpu(before, after, transfer):
+    # Keep job boundaries for resampling. Replica numbers are not machine IDs.
+    def model(rows):
+        models = {row.get('host', {}).get('cpu') for row in rows}
+        if len(models) != 1:
+            raise ValueError('inconsistent CPU within a job')
+        return models.pop()
+
+    def split(panel):
+        groups = {}
+        if transfer:
+            for name, arms in panel.items():
+                cpu = model(row for _, row in arms.values())
+                groups.setdefault(cpu, {})[name] = arms
+        else:
+            for job in panel:
+                groups.setdefault(model(job.values()), []).append(job)
+        return groups
+
+    left, right = split(before), split(after)
+    print('CPU subsets are diagnostic. Check runner labels separately; fewer than five jobs cannot certify a row.')
+    for cpu in sorted(left.keys() | right.keys(), key=str):
+        a, b = left.get(cpu, []), right.get(cpu, [])
+        print(f'\n## CPU: {join.cell(cpu) if cpu else "unknown"}')
+        if transfer:
+            print(f'Operations: {len(a)} → {len(b)}')
+            common = set(a) & set(b)
+            if cpu and common:
+                compare_transfer({k: a[k] for k in common}, b)
+            if not cpu or set(a) != set(b):
+                skipped = set(a) | set(b) if not cpu else set(a) ^ set(b)
+                print('No CPU match: ' + ', '.join(sorted(skipped)))
+            continue
+        sizes = sorted({name.split('/')[0] for job in a + b for name in job})
+        for size in sizes:
+            old, new = [[job for job in jobs if next(iter(job)).startswith(size + '/')] for jobs in (a, b)]
+            print(f'\n### {size} jobs: {len(old)} → {len(new)}')
+            if not cpu or not old or not new:
+                print('No CPU match')
+                continue
+            compare(old, new)
+            for label, jobs in [('Before', old), ('After', new)]:
+                print(label)
+                join.service_report(jobs)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--by-cpu', action='store_true', help='compare only matching recorded processor models')
     parser.add_argument('panel', choices=['ubuntu-24.04-arm', 'macos-26', 'transfer'])
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
@@ -163,6 +210,8 @@ def main():
     if old[0] == new[0]:
         parser.error('supply two independent runs')
     print(f'{args.panel}: {old[0]} ({old[1]}) → {new[0]} ({new[1]})\n')
+    if args.by_cpu:
+        return by_cpu(before, after, args.panel == 'transfer')
     if args.panel == 'transfer':
         return compare_transfer(before, after)
     compare(before, after)

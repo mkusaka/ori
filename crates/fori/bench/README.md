@@ -80,6 +80,12 @@ fori's process-tree `pread64` totals separately from successful receiver
 pack/index reads, repeated bytes and untimed closure visits. Each field
 shows old → new. A dash means unavailable, not zero.
 
+Add `--by-cpu` to either comparison to split verified panels by recorded
+processor model. Check runner labels and hosting class in job metadata
+separately. Unmatched and unknown models, including older transfer archives
+without `host.cpu`, get no model-specific estimate. Subsets with fewer than
+five independent jobs cannot establish a speed verdict.
+
 For all seven groups and the shortfalls from run 52509511730, use
 `fori-ci/bench-hour-perf13-1` instead. Preview with
 `GITHUB_REF_NAME=fori-ci/bench-hour-perf13-1 python3 shards.py bench --runners`.
@@ -127,6 +133,26 @@ spawning the service; `after_server_ns` starts when its wait returns. The two
 plus `server_ns` must equal `wall_ns`. These spans include wrapper work and
 scheduling, not just negotiation or verification. Old jobs lack the split;
 zero or multiple calls have no single interval to subtract.
+
+`fori-ci/bench-push-*` runs a separate warm diagnostic: up-to-date push,
+one-commit push and no-change fetch over local and SSH transports on small
+and Go. Each of five jobs per OS and fixture includes both transports, with
+20 pairs per row. The summary subtracts the local median paired fori − Git
+gap from the SSH one within each job, then takes the median across jobs.
+For the wall interval it resamples jobs jointly and pairs independently
+within each transport. A positive gap is a relative SSH penalty, not an
+estimate of SSH startup alone. Transport order is fixed; wrappers and
+scheduling also affect the result. These jobs do not enter the DESIGN gate.
+
+The loopback script rejects a different host, service or repository and
+never evaluates the remote command. For service-accounted pushes, restore
+both clients and receivers separately after the timed pairs and record the
+client stream sent to a live upstream receiver. `push_wire.a` and `.b`
+contain counts, not the raw stream. An up-to-date push must send exactly
+`0000`; the tip alone would also match if nothing ran. Updates must have
+one expected old/new/ref command, a flush and a nonempty pack with a valid
+trailer. Check the receiver tip and connectivity as well. Compression and
+capabilities need not match. The transfer replay uses the same recorder.
 
 For `fetch origin` with service accounting, restore the candidate snapshot
 once more after the native pairs. Record Trace2 `fetch/closure_objects` from
