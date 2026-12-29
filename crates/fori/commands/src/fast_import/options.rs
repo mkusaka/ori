@@ -43,6 +43,7 @@ pub(super) struct Options {
     pub no_active_branches: bool,
     pub import: Vec<(PathBuf, bool)>,
     pub export: Option<PathBuf>,
+    pub edges: Option<PathBuf>,
     pub fd: i32,
     pub pack: PackOptions,
     pub threshold: u64,
@@ -87,22 +88,32 @@ impl Options {
                 .map_err(|_| Error::invalid("invalid big file threshold"))?,
             ..Default::default()
         };
-        // Refuse unsupported argv before reading a producer's pipe. Stream
-        // settings come first, and explicit argv overrides them.
+        // Scan permissions before stream features, consuming option values even
+        // when they look like switches. A positional argument ends the scan.
         let mut cli = Self::default();
         let mut argv = Vec::new();
         let mut args = args.iter();
+        let mut invalid = None;
         while let Some(arg) = args.next() {
-            let mut option =
-                arg.as_bytes().strip_prefix(b"--").ok_or_else(|| Error::unsupported("fast-import argument"))?.to_vec();
-            if matches!(
-                option.as_slice(),
-                b"depth" | b"date-format" | b"import-marks" | b"import-marks-if-exists" | b"export-marks"
-            ) {
+            let Some(raw) = arg.as_bytes().strip_prefix(b"--") else {
+                invalid = Some(Error::unsupported("fast-import argument"));
+                break;
+            };
+            let mut fields = raw.splitn(2, |&b| b == b'=');
+            let key = fields.next().unwrap_or_default();
+            let spelling = super::usage::spelling(key);
+            let mut option = spelling.map_or(key, |s| s.trim_end_matches('=').as_bytes()).to_vec();
+            if let Some(value) = fields
+                .next()
+                .or_else(|| if spelling?.ends_with('=') { args.next().map(|s| s.as_bytes()) } else { None })
+            {
                 option.push(b'=');
-                option.extend_from_slice(args.next().ok_or_else(|| Error::invalid("missing option value"))?.as_bytes());
+                option.extend_from_slice(value);
             }
-            cli.option(ctx, &option, true)?;
+            if let Err(err) = cli.option(ctx, &option, true) {
+                invalid = Some(err);
+                break;
+            }
             argv.push(option);
         }
         opts.allow_unsafe_features = cli.allow_unsafe_features;
@@ -115,6 +126,9 @@ impl Options {
                 input.unread();
                 break;
             }
+        }
+        if let Some(err) = invalid {
+            return Err(err);
         }
         if !cli.import.is_empty() {
             opts.import.clear();
@@ -177,7 +191,10 @@ impl Options {
             )));
         }
         match (key, value) {
-            (b"allow-unsafe-features", None) if trusted => self.allow_unsafe_features = true,
+            (b"allow-unsafe-features" | b"no-allow-unsafe-features", None) if trusted => {
+                self.allow_unsafe_features = key == b"allow-unsafe-features"
+            }
+            (b"export-pack-edges", Some(path)) => self.edges = Some(ctx.cwd.join(OsStr::from_bytes(path))),
             (b"force", None) => self.force = true,
             (b"done", None) => self.done = true,
             (b"quiet", None) => {

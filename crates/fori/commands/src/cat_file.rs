@@ -22,6 +22,7 @@ enum Request {
 }
 struct Batch<'a> {
     mapping: mailmap::Mapping,
+    textconv: bool,
     mode: Mode,
     format: Vec<Field<'a>>,
     filter: Option<Filter>,
@@ -136,10 +137,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
     }
+    if conversion && !batch {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => converted::<Sha1>(ctx, args),
+            Format::Sha256 => converted::<Sha256>(ctx, args),
+        };
+    }
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
         if matches!(
             arg.as_bytes().split(|&b| b == b'=').next(),
-            Some(b"--allow-unknown-type" | b"--textconv" | b"--filters" | b"--follow-symlinks" | b"--path")
+            Some(b"--allow-unknown-type" | b"--filters" | b"--follow-symlinks" | b"--path")
         ) {
             return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
         }
@@ -149,6 +156,113 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha256 => execute::<Sha256>(ctx, args),
     }
 }
+fn display_blob<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    id: Id<H>,
+    mode: u32,
+    path: &[u8],
+    textconv: bool,
+    from_index: bool,
+) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if store.read(&id, &mut data)? != ObjectKind::Blob || mode & 0o170000 != 0o100000 {
+        return Ok(data);
+    }
+    fori_core::RepoPath::new(path)?;
+    let mut original = None;
+    if !textconv || !from_index {
+        let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut cleaner =
+            fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+        let attrs = cleaner.checkout_attributes(path)?;
+        let (builtin, filter) = fori_work::checkout::Smudge::recipe(&attrs, &ctx.repo.policies()?.conversion)?;
+        if matches!(filter, fori_repo::Attribute::Value(_)) {
+            return Err(Error::unsupported("cat-file external filters"));
+        }
+        if let Some((recipe, eol)) = builtin {
+            if textconv {
+                original = Some(data.clone());
+            }
+            let crlf = eol.convert(&data);
+            recipe.apply(id, &mut data, &mut Vec::new(), crlf)?;
+        }
+    }
+    if textconv {
+        if let Some(drivers) =
+            crate::diff_tree::drivers::Drivers::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?
+            && drivers.convert_for_display(path, &mut data, mode, Some(id.hex().as_bytes()))?
+        {
+            drivers.publish(ctx);
+            return Ok(data);
+        }
+        // Without a textconv driver Git falls back to the original blob.
+        if let Some(raw) = original {
+            return Ok(raw);
+        }
+    }
+    Ok(data)
+}
+
+fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut path = None;
+    let mut name = None;
+    let mut textconv = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--textconv" => textconv = true,
+            b"--filters" => (),
+            b"--path" => path = Some(args.next().ok_or_else(|| Error::invalid("missing path"))?.as_bytes()),
+            v if v.starts_with(b"--path=") => path = v.strip_prefix(b"--path="),
+            v if v.starts_with(b"-") => return Err(Error::unsupported("cat-file conversion options")),
+            v if name.replace(v).is_some() => return Ok(ExitStatus::Usage),
+            _ => (),
+        }
+    }
+    let Some(name) = name else { return Ok(ExitStatus::Usage) };
+    let mut parts = name.splitn(2, |&c| c == b':');
+    let rev = parts.next().unwrap_or_default();
+    let suffix = parts.next();
+    let resolved = if let Some(raw) = name.strip_prefix(b":") {
+        revision::index_path::<H>(ctx, raw, &mut None)
+    } else {
+        revision::resolve::<H>(ctx, name)
+    };
+    let object = String::from_utf8_lossy(rev);
+    let resolved = match resolved {
+        Ok(r) => r,
+        Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
+            if let Some(raw) = suffix {
+                if revision::resolve::<H>(ctx, rev).is_err() {
+                    return Err(Error::invalid(format!("invalid object name '{object}'.")));
+                }
+                return Err(Error::invalid(format!(
+                    "path '{}' does not exist in '{object}'",
+                    String::from_utf8_lossy(raw)
+                )));
+            }
+            return Err(Error::invalid(format!("Not a valid object name {object}")));
+        }
+        Err(e) => return Err(e),
+    };
+    let path = path
+        .or(suffix)
+        .ok_or_else(|| Error::invalid(format!("<object>:<path> required, only <object> '{object}' given")))?;
+    let id = crate::ranges::replacements(ctx)?.resolve(resolved.id)?;
+    let data = display_blob(
+        ctx,
+        &ctx.display_objects()?,
+        id,
+        resolved.mode.unwrap_or(0o100644),
+        path,
+        textconv,
+        name.starts_with(b":"),
+    )?;
+    ctx.out.write_all(&data).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
     let mut mapping = mailmap::Mapping::default();
@@ -179,6 +293,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     }
     let mut opts = Batch {
         mapping,
+        textconv: false,
         mode: Mode::Check,
         format: Vec::new(),
         filter: None,
@@ -214,6 +329,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 opts.filter = Some(filter);
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
+            b"--textconv" => opts.textconv = true,
             b"--batch-all-objects" => opts.all = true,
             b"--buffer" => opts.buffer = true,
             b"--no-buffer" => opts.buffer = false,
@@ -234,6 +350,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             eprintln!("usage: objects filter only supported in batch mode");
         }
         return Ok(ExitStatus::Usage);
+    }
+    if opts.textconv && (opts.all || opts.mode != Mode::Contents || opts.mapping.active()) {
+        return Err(Error::unsupported("cat-file textconv batch combination"));
     }
     opts.process(ctx, &store)?;
     Ok(ExitStatus::Success)
@@ -498,7 +617,7 @@ impl Batch<'_> {
                 return self.mapping.set(ctx, active);
             }
         };
-        let (spec, rest) = if self.mode != Mode::Command && self.format.contains(&Field::Rest) {
+        let (spec, rest) = if self.mode != Mode::Command && (self.textconv || self.format.contains(&Field::Rest)) {
             let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
             let (name, rest) = spec.split_at(n);
             (name, rest.trim_ascii_start())
@@ -589,6 +708,12 @@ impl Batch<'_> {
             }
             header = Some((kind, size));
         }
+        let converted =
+            if self.textconv && contents && !rest.is_empty() && reader.header(&actual)?.0 == ObjectKind::Blob {
+                Some(display_blob(ctx, store, actual, mode.unwrap_or(0o100644), rest, true, false)?)
+            } else {
+                None
+            };
         bytes.clear();
         let mut answer = Answer { bytes, out: ctx.out };
         let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
@@ -637,7 +762,12 @@ impl Batch<'_> {
             header = Some((kind, size));
         }
         if contents {
-            reader.display(&actual, &mut answer, prefix)?;
+            if let Some(data) = converted {
+                prefix(&mut answer, ObjectKind::Blob, reader.header(&actual)?.1)?;
+                answer.write_all(&data).map_err(output_error)?;
+            } else {
+                reader.display(&actual, &mut answer, prefix)?;
+            }
             answer.bytes.push(self.output);
         } else {
             let (kind, size) = match header {

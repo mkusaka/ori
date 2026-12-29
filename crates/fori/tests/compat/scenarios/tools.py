@@ -143,6 +143,28 @@ def hunk_functions(r):
     yield step('diff', '-W', '--', 'a.cfg')
 
 
+def merge_policy(r):
+    lines = []
+    for i, text in enumerate((b'base\n\na\n', b'local\n\nb\n', b'base\n\nc\n'), 1):
+        oid = r.setup('hash-object', '-w', '--stdin', data=text).strip().decode()
+        for name in ('a', 'b', 'resolved'):
+            lines.append(f'100644 {oid} {i}\t{name}\n')
+            r.write(name, b'unresolved\n')
+    r.setup('update-index', '--index-info', data=''.join(lines).encode())
+    r.setup('config', 'rerere.enabled', 'true')
+    r.write('.git/MERGE_RR', b''.join(oid.encode() + b'\t' + name + b'\0' for name in (b'a', b'b')))
+    r.write('order', b'b\na\n')
+    r.setup('config', 'merge.tool', 'choose')
+    r.setup('config', 'mergetool.choose.trustExitCode', 'true')
+    r.setup('config', 'mergetool.choose.cmd',
+            'test "${LOCAL#/}" != "$LOCAL" && echo "$MERGED" >>seen && cat "$REMOTE" >"$MERGED"')
+    r.setup('config', 'mergetool.hideResolved', 'true')
+    r.setup('config', 'mergetool.writeToTemp', 'true')
+    yield step('mergetool', '-Oorder', '--no-prompt')
+    yield step('ls-files', '--stage')
+    yield step('mergetool', '--tool=absent', 'resolved')
+
+
 def merge_choices(r):
     lines = []
     for i, text in enumerate((b'base', b'ours', b'theirs'), 1):
@@ -238,6 +260,7 @@ cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.co
          'tools.build-details': build_details,
          'tools.directory-diff': directory_diff,
          'tools.merge-choices': merge_choices,
+         'tools.merge-policy': merge_policy,
          'tools.request': request, 'tools.remote-metadata': remote_metadata,
          'tools.path-endings': path_endings, 'tools.hunk-functions': hunk_functions,
          'tools.clone-options': clone_options, 'tools.object-filters': object_filters}

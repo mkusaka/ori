@@ -33,9 +33,19 @@ def directory_listing(r):
     yield step(*opts, '--modified', '--', '?*')
 
 
+def shortlog_groups(r):
+    r.setup('commit', '--allow-empty', '-qm', 'one\n\nAcked-by: Test <test@example.org>\nKey: a b\nKey: a\n  b')
+    yield step('shortlog', '-nse', '--group=author', '--group=trailer:acked-by', 'HEAD')
+    yield step('shortlog', '-ns', '--group=trailer:key', '--output=summary', 'HEAD')
+    yield step('shortlog', '-s', '--group=committer', '--no-group', '--group=%an', '--group=%cn', 'HEAD')
+    yield step('shortlog', '-s', '--date=format:%Y', '--group=format:%cN (%cd)', 'HEAD')
+
+
 def describe_options(r):
     seed(r)
     r.setup('tag', '-a', 'v1', '-m', 'release')
+    yield step('name-rev', '--tags', '--all')
+    yield step('name-rev', '--stdin', data=r.setup('rev-parse', 'HEAD'))
     yield step('describe', '--long', '--match=v*', '--exclude=other')
     yield step('describe', '--long', '--no-long', '--dirty')
     r.write('untracked', b'not dirty\n')
@@ -229,6 +239,20 @@ def shell_filter(r):
     yield step('log', '-1', '--format=%an %B')
 
 
+def filter_all(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    r.write('new', b'new\n')
+    r.setup('add', 'new')
+    replacement = r.setup('write-tree').strip().decode()
+    r.setup('replace', tree, replacement)
+    r.setup('tag', '-a', '-m', 'tree', 'tree-tag', replacement)
+    r.setup('reset', '--hard', 'HEAD')
+    yield step('filter-branch', '-f', '--', '--all')
+    yield step('show-ref')
+
+
 def filter_refs(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
@@ -378,6 +402,7 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.filter-branch': prune_empty,
          'ordinary.shell-filter': shell_filter,
          'ordinary.filter-refs': filter_refs,
+         'ordinary.filter-all': filter_all,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
@@ -385,4 +410,5 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.reset-revert': operation('revert', False),
          'ordinary.reset-sequence': operation('cherry-pick', True),
          'ordinary.attached-tag': attached_tag, 'ordinary.directory': directory_listing,
+         'ordinary.shortlog-groups': shortlog_groups,
          'ordinary.describe': describe_options}

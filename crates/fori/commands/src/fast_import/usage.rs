@@ -37,6 +37,26 @@ Signing
                           how to handle signed commits
     --signed-tags <mode>  how to handle signed tags\n";
 
+pub(super) fn spelling(key: &[u8]) -> Option<&'static str> {
+    let mut choices = COMMON
+        .split_ascii_whitespace()
+        .chain(HIDDEN.split_ascii_whitespace())
+        .filter_map(|name| name.strip_prefix("--"))
+        .filter(|name| name.trim_end_matches('=').as_bytes().starts_with(key));
+    let first = choices.next()?;
+    if first.trim_end_matches('=').as_bytes() == key {
+        return Some(first);
+    }
+    if key.is_empty()
+        || choices.next().is_some()
+        || std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
+            .is_some_and(|v| !matches!(v.as_bytes(), b"false" | b"0" | b"off" | b"no"))
+    {
+        return None;
+    }
+    Some(first)
+}
+
 pub(super) fn early(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Option<ExitStatus>> {
     let [arg] = args else { return Ok(None) };
     let arg = arg.as_bytes();

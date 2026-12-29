@@ -70,6 +70,7 @@ struct Branch<H: HashKind> {
 
 struct Import<'a, H: HashKind> {
     opts: Options,
+    edges: Option<std::fs::File>,
     objects: Objects<'a, H>,
     branches: BTreeMap<Vec<u8>, Branch<H>>,
     serial: usize,
@@ -150,8 +151,20 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
         loose_limit: if opts.stats { opts.unpack_limit as usize } else { 0 },
         loose: Default::default(),
     };
+    let edges = opts
+        .edges
+        .as_ref()
+        .map(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| Error::io("open pack edges", path, e))
+        })
+        .transpose()?;
     let mut state = Import {
         opts,
+        edges,
         objects: Objects { store: &store, pack, stats, encoded: Vec::new() },
         message: Vec::new(),
         branches: BTreeMap::new(),
@@ -331,19 +344,37 @@ impl<H: HashKind> Import<'_, H> {
     fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
         let next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
         let pack = std::mem::replace(&mut self.objects.pack, next);
+        let mut branches: Vec<_> = self.branches.iter().collect();
+        branches.sort_unstable_by_key(|(_, branch)| branch.order);
+        let mut boundary = String::new();
+        if self.edges.is_some() {
+            let tips = branches.iter().filter_map(|(_, b)| b.tip.map(|t| t.id));
+            for id in tips.chain(self.tags.iter().map(|(_, id)| *id)) {
+                if pack.contains(&id)? {
+                    boundary.push(' ');
+                    boundary.push_str(&id.to_string());
+                }
+            }
+        }
         let installed = pack.finish_import(&self.opts.install, self.opts.unpack_limit)?;
         let stats = &mut self.objects.stats;
         if let Some(pack) = &installed {
             stats.total += u64::from(pack.count);
             stats.packs += 1;
+            if let Some(file) = &mut self.edges {
+                use std::os::unix::ffi::OsStrExt;
+                let root = &ctx.repo.layout.objects_dir;
+                let path =
+                    root.strip_prefix(&ctx.cwd).unwrap_or(root).join(format!("pack/pack-{}.pack", pack.checksum));
+                let line = [path.as_os_str().as_bytes(), b":", boundary.as_bytes(), b"\n"].concat();
+                file.write_all(&line).map_err(|e| Error::io("write pack edges", &path, e))?;
+            }
         } else {
             stats.total += stats.loose.len() as u64;
         }
         stats.loose.clear();
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
-        let mut branches: Vec<_> = self.branches.iter().collect();
-        branches.sort_unstable_by_key(|(_, branch)| branch.order);
         for (name, branch) in branches {
             let tip = branch.tip.filter(|tip| {
                 let keep = name.strip_prefix(b"refs/replace/") != Some(tip.id.hex().as_bytes());

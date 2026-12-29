@@ -32,11 +32,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut name = None;
     let config = &ctx.repo.config;
     let mut gui = None;
+    let mut order = None;
     let mut prompt = config.boolean("mergetool.prompt", false)?;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next_if(|a| a.as_bytes().starts_with(b"-")) {
         match arg.as_bytes() {
             b"--tool-help" => return help(ctx, "mergetool"),
+            b"-O" => {
+                let mut flag = OsString::from("-O");
+                flag.push(args.next().ok_or_else(|| Error::invalid("missing orderfile"))?);
+                order = Some(flag);
+            }
+            key if key.starts_with(b"-O") => order = Some(arg.clone()),
             b"-y" | b"--no-prompt" => prompt = false,
             b"--prompt" => prompt = true,
             b"--gui" | b"-g" => gui = Some(true),
@@ -69,37 +76,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         .ok_or_else(|| Error::refused("mergetool: set merge.tool or --tool"))?;
     let tool =
         std::str::from_utf8(tool).map_err(|_| Error::refused("mergetool --tool or merge.tool: non-UTF-8 name"))?;
-    let cmd = config
-        .get(&format!("mergetool.{tool}.cmd"))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::refused(format_args!("mergetool.{}.cmd is not configured", tool.escape_debug())))?;
+    let cmd = config.get(&format!("mergetool.{tool}.cmd")).unwrap_or_default();
+    if cmd.is_empty() && TOOLS.split_ascii_whitespace().any(|known| known == tool) {
+        return Err(Error::refused("mergetool built-in launcher"));
+    }
     let hidden =
         config.boolean(&format!("mergetool.{tool}.hideresolved"), config.boolean("mergetool.hideresolved", false)?)?;
     if prompt {
         return Err(Error::refused("mergetool --prompt or mergetool.prompt"));
     }
-    if hidden {
-        return Err(Error::refused(format_args!(
-            "mergetool.{}.hideResolved or mergetool.hideResolved",
-            tool.escape_debug()
-        )));
-    }
-    if !config.boolean(&format!("mergetool.{tool}.trustexitcode"), false)? {
+
+    if !cmd.is_empty() && !config.boolean(&format!("mergetool.{tool}.trustexitcode"), false)? {
         return Err(Error::refused(format_args!("mergetool.{}.trustExitCode must be true", tool.escape_debug())));
     }
-    for (key, label) in [
-        ("mergetool.writetotemp", "mergetool.writeToTemp"),
-        ("mergetool.keeptemporaries", "mergetool.keepTemporaries"),
-        ("core.sparsecheckout", "core.sparseCheckout"),
-    ] {
-        if config.boolean(key, false)? {
-            return Err(Error::refused(label));
-        }
-    }
-    if config.raw("diff.orderfile").is_some() {
-        return Err(Error::refused("mergetool with diff.orderFile"));
+    if config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::refused("core.sparseCheckout"));
     }
     let plan = Tool {
+        order,
+        hidden,
+        scratch: config.boolean("mergetool.writetotemp", false)?,
+        keep: config.boolean("mergetool.keeptemporaries", false)?,
         name: tool.to_owned(),
         cmd: OsStr::from_bytes(cmd).to_owned(),
         backup: config.boolean("mergetool.keepbackup", true)?,
@@ -111,6 +108,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 struct Tool {
+    order: Option<OsString>,
+    hidden: bool,
+    scratch: bool,
+    keep: bool,
     name: String,
     cmd: OsString,
     backup: bool,
@@ -196,12 +197,53 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
             selected.push(e.path);
         }
     }
+    let rr = ctx.repo.layout.git_dir.join("MERGE_RR");
+    let automatic = paths.is_empty() && rr.try_exists().map_err(|e| Error::io("stat", &rr, e))?;
+    if automatic {
+        // Like rerere remaining, keep recorded paths and conflicts that rerere cannot handle.
+        let raw = std::fs::read(&rr).map_err(|e| Error::io("read", &rr, e))?;
+        let mut pending = std::collections::BTreeSet::new();
+        for line in raw.split_inclusive(|&c| c == 0) {
+            let bad = || Error::corrupt("corrupt MERGE_RR");
+            let mut fields = line.strip_suffix(&[0]).ok_or_else(bad)?.splitn(2, |&c| c == b'\t');
+            let mut key = fields.next().ok_or_else(bad)?.splitn(2, |&c| c == b'.');
+            fori_core::Id::<H>::parse(key.next().ok_or_else(bad)?)?;
+            key.next().map(crate::revision::number).transpose()?;
+            if !pending.insert(RepoPath::new(fields.next().ok_or_else(bad)?)?.as_bytes()) {
+                return Err(bad());
+            }
+        }
+        let mut remaining = Vec::new();
+        if crate::rerere::enabled(ctx)? {
+            for path in selected {
+                let normal = Stages::lookup(&base, path)?.is_some_and(|Stages([_, ours, theirs])| {
+                    [ours, theirs].iter().all(|s| s.is_some_and(|v| v.mode & 0o170000 == 0o100000))
+                });
+                if !normal || pending.contains(path) {
+                    remaining.push(path);
+                }
+            }
+        }
+        selected = remaining;
+    }
     if selected.is_empty() {
         ctx.line(b"No files need merging")?;
         return Ok(ExitStatus::Success);
     }
-    if paths.is_empty() && ctx.repo.layout.git_dir.join("MERGE_RR").exists() {
-        return Err(Error::refused("mergetool: pending rerere (MERGE_RR)"));
+    if tool.order.is_some() || ctx.repo.config.raw("diff.orderfile").is_some() {
+        let mut args = vec![OsString::from("--name-only"), OsString::from("--diff-filter=U"), OsString::from("-z")];
+        args.extend(tool.order.clone());
+        args.push(OsString::from("--"));
+        let mut raw = Vec::new();
+        let status = crate::diff_tree::capture_diff(ctx, &args, &mut raw)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+        let ranks: std::collections::BTreeMap<_, _> = raw.split(|&c| c == 0).enumerate().map(|(i, p)| (p, i)).collect();
+        if selected.iter().any(|p| !ranks.contains_key(*p)) {
+            return Err(Error::refused("incomplete mergetool order"));
+        }
+        selected.sort_by_key(|p| ranks.get(*p));
     }
     index::check_write_config(ctx)?;
     let store = ctx.objects::<H>()?;
@@ -235,6 +277,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     ctx.line(b"Merging:")?;
     for (path, _, _) in &jobs {
         ctx.line(path)?;
+    }
+    if tool.cmd.is_empty() {
+        ctx.line(b"")?;
+        eprintln!("error: mergetool.{}.cmd not set for tool '{}'", tool.name, tool.name);
+        return Ok(ExitStatus::Failure);
+    }
+    if automatic {
+        crate::effects::bootstrap::directory(&ctx.repo.layout.common_dir.join("rr-cache"))?;
     }
     for (path, stages, expected) in jobs {
         let current = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -321,7 +371,20 @@ fn resolve<H: HashKind>(
                 return Ok(ExitStatus::Failure);
             }
             match input.as_bytes().first().map(u8::to_ascii_lowercase) {
-                Some(b'a') => return Ok(ExitStatus::Failure),
+                Some(b'a') => {
+                    if deleted && tool.keep {
+                        let parent = orig.parent().ok_or_else(|| Error::invalid("missing merge directory"))?;
+                        crate::effects::bootstrap::directory(parent)?;
+                        for (role, item) in [("BASE", ancestor), ("LOCAL", left_stage), ("REMOTE", right_stage)] {
+                            let mut data = Vec::new();
+                            if let Some(item) = item {
+                                read(&item.id, &mut data)?;
+                            }
+                            crate::effects::bootstrap::write_new(&root.join(role_name(&path, role)), &data)?;
+                        }
+                    }
+                    return Ok(ExitStatus::Failure);
+                }
                 Some(b'l') if !deleted => break left_stage,
                 Some(b'r') if !deleted => break right_stage,
                 Some(b'd') if deleted => break None,
@@ -446,10 +509,23 @@ fn resolve<H: HashKind>(
             }
         }
     }
+    if tool.hidden {
+        use fori_diff::text::merge::{Favor, Merger, Settings};
+        let merge = |favor| {
+            Merger::default()
+                .merge_file(&common, &left, &right, Settings { favor, ..Default::default() })
+                .map(|out| out.data)
+        };
+        (left, right) = (merge(Favor::Ours)?, merge(Favor::Theirs)?);
+    }
+    let scratch = tool.scratch.then(|| crate::effects::claim::Claimed::scratch(Some(&root))).transpose()?;
+    let dest = scratch.as_ref().map_or(root.as_path(), |d| d.path());
+    let temp_path = if scratch.is_some() { path.rsplit(|&c| c == b'/').next().unwrap_or(&path) } else { &path };
     let back_name = role_name(&path, "BACKUP");
-    let (base_name, _base) = temporary(&root, &path, "BASE", &common)?;
-    let (local_name, _local) = temporary(&root, &path, "LOCAL", &left)?;
-    let (remote_name, _remote) = temporary(&root, &path, "REMOTE", &right)?;
+    let (base_name, base_file) = temporary(dest, temp_path, "BASE", &common)?;
+    let (local_name, local_file) = temporary(dest, temp_path, "LOCAL", &left)?;
+    let (remote_name, remote_file) = temporary(dest, temp_path, "REMOTE", &right)?;
+    let arg = |name: OsString| if scratch.is_some() { dest.join(name).into_os_string() } else { name };
     let change = if ancestor.is_some() { "modified" } else { "created" };
     writeln!(
         ctx.out,
@@ -469,15 +545,24 @@ fn resolve<H: HashKind>(
             .arg(script)
             .arg("git-mergetool")
             .arg(merged)
-            .arg(base_name)
-            .arg(local_name)
-            .arg(remote_name)
+            .arg(arg(base_name))
+            .arg(arg(local_name))
+            .arg(arg(remote_name))
             .arg(back_name)
             .arg(&tool.name),
         "mergetool",
     );
     if !result.is_ok_and(|status| status.success()) {
         backup.restore(&root.join(merged))?;
+        if tool.keep {
+            if let Some(dir) = scratch {
+                dir.retain();
+            }
+            for file in [base_file, local_file, remote_file] {
+                let name = file.path().to_owned();
+                file.persist(&name)?;
+            }
+        }
         eprintln!("merge of {label} failed");
         return Ok(ExitStatus::Failure);
     }

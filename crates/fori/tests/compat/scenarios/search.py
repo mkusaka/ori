@@ -160,6 +160,19 @@ def functions(r):
     yield step('blame', '--', 'file')
 
 
+def cat_conversion(r):
+    r.write('.gitattributes', b'*.txt eol=crlf diff=sample\n')
+    r.write('text.txt', b'hello\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'text')
+    r.setup('config', 'diff.sample.textconv', 'tr a-z A-Z <')
+    blob = r.setup('rev-parse', 'HEAD:text.txt').strip()
+    yield step('cat-file', '--filters', 'HEAD:text.txt')
+    yield step('cat-file', '--textconv', ':text.txt')
+    yield step('cat-file', '--textconv', '--path=text.txt', blob.decode())
+    yield step('cat-file', '--textconv', '--batch', data=blob + b' text.txt\n' + blob + b' other\n')
+
+
 def drivers(r):
     r.write('file.py', b'class X:\n    def method(self):\n        return "needle"\n\n    def other(self):\n        pass\n')
     r.write('.gitattributes', b'*.py diff=python\n*.data diff=opaque\n')
@@ -388,6 +401,7 @@ def random_blame(r):
 cases = {'search.sources': sources, 'search.patterns': patterns, 'search.display': display, 'search.history': history}
 cases['search.directory'] = directory
 cases['search.drivers'] = drivers
+cases['search.cat-conversion'] = cat_conversion
 cases['search.functions'] = functions
 cases['search.attribution'] = attribution
 cases['search.promised'] = promised

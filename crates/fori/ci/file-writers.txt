@@ -46,7 +46,7 @@ commands/src/effects/submodule.rs .set_permissions*5 Lock::take*6 config_lock.co
 commands/src/fast_export/marks.rs Lock::take lock.commit
 commands/src/fast_import/marks.rs Lock::take fs::create_dir_all lock.commit
 commands/src/fast_import/marks/spill.rs TempFile::new
-commands/src/fast_import/mod.rs .write
+commands/src/fast_import/mod.rs .append .create .write file.write_all
 commands/src/fetch_pack.rs .persist
 commands/src/format_patch.rs file.write_all*2 fs::create_dir_all
 commands/src/fsck.rs .persist TempFile::new fs::create_dir writeln!
@@ -60,7 +60,7 @@ commands/src/maintenance.rs Lock::take
 commands/src/maintenance/background.rs .write Lock::take lock.commit
 commands/src/merge_file.rs fs::write
 commands/src/merge_one_file/content.rs .persist_new TempFile::new temp.write_all
-commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename import:renameat_with renameat_with
+commands/src/mergetool.rs .persist .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename import:renameat_with renameat_with
 commands/src/monitor/state.rs .persist TempFile::new fs::remove_file tmp.write_all
 commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir fs::hard_link fs::remove_file*5 lock.commit*2 lock.write_all*2
 commands/src/mv.rs fs::renameat_with*2

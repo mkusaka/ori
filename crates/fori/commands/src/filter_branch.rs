@@ -19,6 +19,7 @@ struct Filter<'a> {
     force: bool,
     prune: bool,
     branches: Vec<&'a [u8]>,
+    all: bool,
     paths: Option<fori_repo::Pathspec>,
     subdir: Option<&'a [u8]>,
     state: Option<RefName<'a>>,
@@ -31,6 +32,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         force: false,
         prune: false,
         branches: Vec::new(),
+        all: false,
         paths: None,
         subdir: None,
         state: None,
@@ -58,6 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-f" | b"--force" if !literal => filter.force = true,
             b"--prune-empty" if !literal => filter.prune = true,
             b"--remap-to-ancestor" if !literal => (),
+            b"--all" if literal => filter.all = true,
             b"--" if !literal => literal = true,
             b"--" => {
                 filter.paths = Some(fori_repo::Pathspec::parse(b"", args.as_slice())?);
@@ -99,7 +102,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }) {
         return Err(Error::refused("filter-branch combined path filters"));
     }
-    if filter.branches.is_empty() {
+    if filter.all
+        && (!filter.branches.is_empty()
+            || filter.prune
+            || filter.paths.is_some()
+            || filter.subdir.is_some()
+            || filter.tags.is_some()
+            || filter.state.is_some()
+            || !filter.scripts.is_empty()
+            || ctx.repo.local_env("GIT_REPLACE_REF_BASE").is_some())
+    {
+        return Err(Error::refused("filter-branch --all with additional transformations"));
+    }
+    if !filter.all && filter.branches.is_empty() {
         filter.branches.push(b"HEAD");
     }
     if filter.prune && filter.scripts.iter().any(|(k, _)| *k == "commit_filter") {
@@ -138,12 +153,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if layout.worktree.is_some() {
         // git-sh-setup's require_clean_work_tree checks the two layers
         // independently, even when the worktree matches HEAD again.
+        let head = if filter.all {
+            match layout.format {
+                Format::Sha1 => checkout_tree::<Sha1>(ctx, &ctx.objects()?)?.to_string(),
+                Format::Sha256 => checkout_tree::<Sha256>(ctx, &ctx.objects()?)?.to_string(),
+            }
+        } else {
+            "HEAD".to_owned()
+        };
         let mut changed = |args: &[&str]| -> Result<bool> {
             let args = args.iter().map(OsString::from).collect::<Vec<_>>();
             Ok(diff_tree::capture_diff(ctx, &args, &mut Vec::new())? != ExitStatus::Success)
         };
         let unstaged = changed(&["--quiet", "--ignore-submodules", "--"])?;
-        let staged = changed(&["--cached", "--quiet", "--ignore-submodules", "HEAD", "--"])?;
+        let staged = changed(&["--cached", "--quiet", "--ignore-submodules", &head, "--"])?;
         if unstaged || staged {
             match ctx.repo.layout.format {
                 Format::Sha1 => report_conflicts::<Sha1>(ctx)?,
@@ -187,6 +210,12 @@ fn report_conflicts<H: HashKind>(ctx: &mut Context<'_>) -> Result<()> {
 
 // A clean index can still have an invalid cache tree after a staged change
 // was undone. Bind the payload to this snapshot, not the earlier clean check.
+// Replacement trees affect checkout contents, not the tree ID encoded in a commit.
+fn checkout_tree<H: HashKind>(ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
+    let head = crate::revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+    ranges::replacements(ctx)?.resolve(crate::revision::tree(objects, head, &mut Vec::new())?)
+}
+
 fn refresh<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
@@ -196,9 +225,17 @@ fn refresh<H: HashKind>(
     crate::effects::index::check_write_config(ctx)?;
     let head = crate::revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
     let tree = crate::revision::tree(objects, head, &mut Vec::new())?;
+    // The cache tree records logical IDs, even when the entries come from a replacement.
+    struct Trees<'a, H: HashKind>(crate::stage::Store<'a, H>, fori_history::Overrides<H>);
+    impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
+        fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+            self.0.read_tree(self.1.resolve(id)?, out)
+        }
+    }
+    let trees = Trees(crate::stage::Store(objects), ranges::replacements(ctx)?);
     let changed = || Error::invalid("index no longer matches HEAD during filter-branch");
     let mut slots = base.index.slots();
-    let payload = crate::read_tree::unpack(&crate::stage::Store(objects), Some(tree), |path, item| {
+    let payload = crate::read_tree::unpack(&trees, Some(tree), |path, item| {
         let entry = base.index.entry(slots.next().ok_or_else(changed)?)?;
         if entry.stage != 0 || entry.path != path || entry.id != item.id || entry.mode != item.mode {
             return Err(changed());
@@ -295,6 +332,43 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
     let mut targets = Vec::new();
     let mut tips = Vec::new();
     let mut negative = Vec::new();
+    let objects = ctx.objects::<H>()?;
+    if filter.all {
+        let replacements = ranges::replacements(ctx)?;
+        let mut buf = Vec::new();
+        ranges::ref_pages(&*refs, b"refs/", |page| {
+            for row in page.rows() {
+                if row.symbolic.is_some() {
+                    return Err(Error::refused("filter-branch --all symbolic target"));
+                }
+                if row.name.starts_with(b"refs/original/") {
+                    continue;
+                }
+                if let Some(raw) = row.name.strip_prefix(b"refs/replace/") {
+                    let original = Id::parse(raw)?;
+                    if objects.header(&original)?.0 != ObjectKind::Tree
+                        || objects.header(&row.id)?.0 != ObjectKind::Tree
+                    {
+                        return Err(Error::refused("filter-branch --all non-tree replacement"));
+                    }
+                    replacements.resolve(original)?;
+                }
+                let (id, kind) = fori_history::peel(&objects, row.id, fori_history::Peel::Tags, &mut buf)?;
+                if kind != ObjectKind::Commit {
+                    if row.name.starts_with(b"refs/heads/") {
+                        return Err(Error::refused("filter-branch --all non-commit branch"));
+                    }
+                    eprintln!("WARNING: not rewriting '{}' (not a committish)", String::from_utf8_lossy(row.name));
+                    continue;
+                }
+                tips.push(id);
+            }
+            Ok(())
+        })?;
+        if tips.is_empty() {
+            return Err(Error::invalid("Found nothing to rewrite"));
+        }
+    }
     for &target in &filter.branches {
         let target = if let Some(pos) = target.windows(2).position(|v| v == b"..") {
             let (left, rest) = target.split_at(pos);
@@ -345,9 +419,12 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         Ok(())
     })?;
     ranges::ref_pages(&*refs, b"refs/replace/", |page| {
-        if page.rows().next().is_some() { Err(Error::refused("filter-branch with refs/replace")) } else { Ok(()) }
+        if !filter.all && page.rows().next().is_some() {
+            Err(Error::refused("filter-branch with refs/replace"))
+        } else {
+            Ok(())
+        }
     })?;
-    let objects = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &objects)?;
     let order = Options { order: Order::Topo, reverse: true, ..Default::default() };
     let ids = history.excluding(&tips, &negative, order)?.collect::<Result<Vec<_>>>()?;
@@ -516,6 +593,10 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         };
         mapped.insert(id, result);
         samples.push((id, start.elapsed().as_secs()));
+    }
+    // A non-identity map needs namespace-specific updates (including annotated tags).
+    if filter.all && tips.iter().any(|tip| mapped.get(tip).and_then(|pair| *pair).map(|p| p.0) != Some(*tip)) {
+        return Err(Error::refused("filter-branch --all would change a selected reference"));
     }
     let mut next = 0usize;
     let mut timing = String::new();

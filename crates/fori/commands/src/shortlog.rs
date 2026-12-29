@@ -30,6 +30,9 @@ struct Report {
     email: bool,
     author: bool,
     committer: bool,
+    trailers: Vec<Vec<u8>>,
+    formats: Vec<Vec<u8>>,
+    output: Option<OsString>,
     fmt: pretty::Format,
     minimum: Option<usize>,
     wrap: Option<wrap::Wrap>,
@@ -68,6 +71,9 @@ impl Report {
         Ok(())
     }
     fn stdin(&mut self) -> Result<()> {
+        if !self.trailers.is_empty() || !self.formats.is_empty() {
+            return Err(Error::invalid("trailer or format groups require revisions"));
+        }
         if self.author && self.committer {
             return Err(Error::invalid("using multiple --group options with stdin is not supported"));
         }
@@ -116,6 +122,8 @@ impl Report {
         let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
         let mut page = Page::default();
         let mut title = Vec::new();
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, raw) in page.bodies() {
                 title.clear();
@@ -123,30 +131,51 @@ impl Report {
                 let original = Commit::<H>::parse(raw)?;
                 let encoding = original.encoding();
                 let bytes = output.convert(encoding, raw, &mut converted)?;
+                let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::parse(bytes)? };
+                let entry = pretty::Entry {
+                    id,
+                    commit,
+                    raw: bytes,
+                    encoding,
+                    store: &store,
+                    minimum,
+                    width: None,
+                    refs: b"",
+                    notes: b"",
+                };
                 if !self.summary {
-                    let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::parse(bytes)? };
-                    pretty::Entry {
-                        id,
-                        commit,
-                        raw: bytes,
-                        encoding,
-                        store: &store,
-                        minimum,
-                        width: None,
-                        refs: b"",
-                        notes: b"",
-                    }
-                    .render(&self.fmt, &mut title)?;
+                    entry.render(&self.fmt, &mut title)?;
                 }
-                let author = self.author.then(|| self.identity(Person::parse(bytes, b"author ")));
+                if self.author {
+                    keys.push(self.identity(Person::parse(bytes, b"author ")));
+                }
                 if self.committer {
-                    let committer = self.identity(Person::parse(bytes, b"committer "));
-                    if Some(&committer) != author.as_ref() {
-                        self.record(committer, &title)?;
+                    keys.push(self.identity(Person::parse(bytes, b"committer ")));
+                }
+                for options in &self.trailers {
+                    values.clear();
+                    pretty::trailers::render(entry.commit.message(), options, &mut values);
+                    for value in values.split(|&b| b == b'\n').filter(|v| !v.is_empty()) {
+                        let p = Person::parse(value, b"");
+                        keys.push(if !p.email.is_empty() && value.contains(&b'>') {
+                            self.identity(p)
+                        } else {
+                            value.to_vec()
+                        });
                     }
                 }
-                if let Some(author) = author {
-                    self.record(author, &title)?;
+                for style in &mut self.formats {
+                    let mut key = Vec::new();
+                    std::mem::swap(style, &mut self.fmt.style);
+                    entry.render(&self.fmt, &mut key)?;
+                    std::mem::swap(style, &mut self.fmt.style);
+                    keys.push(key);
+                }
+                // A repeated value, even across different group types, counts once per commit.
+                keys.sort_unstable();
+                keys.dedup();
+                for key in keys.drain(..) {
+                    self.record(key, &title)?;
                 }
             }
         }
@@ -214,6 +243,27 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
             b"--email" => report.email = true,
             b"--group=author" => report.author = true,
             b"--committer" | b"--group=committer" => report.committer = true,
+            b"--no-group" => {
+                report.author = false;
+                report.committer = false;
+                report.trailers.clear();
+                report.formats.clear();
+            }
+            s if let Some(path) = s.strip_prefix(b"--output=") => {
+                report.output = Some(std::ffi::OsStr::from_bytes(path).to_owned())
+            }
+            s if let Some(key) = s.strip_prefix(b"--group=trailer:") => {
+                if key.is_empty() || key.contains(&b',') {
+                    return Err(Error::invalid("invalid trailer group"));
+                }
+                report.trailers.push([b"valueonly,unfold,key=".as_slice(), key].concat());
+            }
+            s if let Some(group) = s.strip_prefix(b"--group=") => {
+                if !group.starts_with(b"format:") && !group.contains(&b'%') {
+                    return Err(Error::invalid("unknown group type"));
+                }
+                report.formats.push([b"format:".as_slice(), group.strip_prefix(b"format:").unwrap_or(group)].concat());
+            }
             [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|b| b"snec".contains(b)) => {
                 report.summary |= flags.contains(&b's');
                 report.numbered |= flags.contains(&b'n');
@@ -230,12 +280,15 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
             _ => revs.push(arg.clone()),
         }
     }
-    report.author |= !report.committer;
+    report.author |= !report.committer && report.formats.is_empty() && report.trailers.is_empty();
     Ok((report, revs))
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut report, revs) = parse(args)?;
+    if report.output.is_some() {
+        return Err(Error::unsupported("shortlog output outside repository"));
+    }
     // --author filters revision walks only; it never filters a log stream.
     if revs.iter().any(|arg| !arg.as_bytes().starts_with(b"--author=")) {
         if revs.iter().any(|arg| arg.as_bytes().starts_with(b"-")) {
@@ -283,6 +336,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => report.collect::<Sha256>(ctx, list)?,
         }
     }
-    report.print(ctx.out).map_err(output_error)?;
+    if let Some(path) = report.output.take() {
+        let mut file = crate::diff_tree::output_file(&ctx.cwd.join(path))?;
+        report.print(&mut file).map_err(output_error)?;
+        fori_core::close(file).map_err(output_error)?;
+    } else {
+        report.print(ctx.out).map_err(output_error)?;
+    }
     Ok(ExitStatus::Success)
 }

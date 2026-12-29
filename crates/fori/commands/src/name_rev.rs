@@ -12,6 +12,7 @@ struct Options<'a> {
     tags: bool,
     name_only: bool,
     annotate: bool,
+    all: bool,
     always: bool,
     no_undefined: bool,
     peel: bool,
@@ -31,6 +32,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--tags" => o.tags = true,
             b"--annotate-stdin" => o.annotate = true,
+            b"--stdin" => {
+                eprintln!(
+                    "warning: --stdin is deprecated. Please use --annotate-stdin instead, which is functionally equivalent."
+                );
+                o.annotate = true;
+            }
+            b"--all" => o.all = true,
             b"--name-only" => o.name_only = true,
             b"--always" => o.always = true,
             b"--no-undefined" => o.no_undefined = true,
@@ -53,10 +61,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => o.args.push(arg),
         }
     }
-    if o.annotate && !o.args.is_empty() {
+    if (o.annotate || o.all) && !o.args.is_empty() || o.annotate && o.all {
         return Ok(ExitStatus::Usage);
     }
-    if !o.annotate && o.args.is_empty() {
+    if !o.annotate && !o.all && o.args.is_empty() {
         return Ok(ExitStatus::Success);
     }
     match ctx.repo.layout.format {
@@ -318,6 +326,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
         return Ok(ExitStatus::Success);
     }
     let mut line = Vec::new();
+    if o.all {
+        // Git walks hash slots; use a stable order for this unordered listing.
+        let mut rows =
+            names.into_iter().map(|(pos, route)| Ok((history.id(pos)?, route))).collect::<Result<Vec<_>>>()?;
+        rows.sort_unstable_by_key(|row| row.0);
+        for (id, route) in rows {
+            line.clear();
+            if !o.name_only {
+                write!(line, "{id} ").map_err(output_error)?;
+            }
+            render(&mut line, route, &tips, &merges)?;
+            ctx.line(&line)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
     for arg in o.args {
         let rev = match revision::resolve::<H>(ctx, arg) {
             Ok(rev) => rev,

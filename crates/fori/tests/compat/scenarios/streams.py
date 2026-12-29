@@ -89,6 +89,31 @@ done
         b'"\n\n' + commit + b'D ' + path + b'\nls "' + path + b'"\n\ndone\n'))
 
 
+def import_edges(r):
+    r.setup('config', 'fastimport.unpackLimit', '0')
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = 'false'
+    row = b'committer A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\n'
+    yield step('fast-import', '--quiet', '--allow-unsafe', data=(
+        b'option git export-pack-edges=/dev/stdout\ncommit refs/heads/topic\n' + row + b'done\n'))
+    yield step('rev-parse', 'topic')
+
+
+def check_edges(r, args, data):
+    if args[0] != 'fast-import':
+        return data
+    path, tip = data.rstrip(b'\n').split(b': ')
+    pack = r.cwd / path.decode()
+    # Compression may differ; the edge must identify the actual installed pack and its tip.
+    checksum = pack.read_bytes()[-len(tip)//2:].hex()
+    assert path == f'.git/objects/pack/pack-{checksum}.pack'.encode()
+    assert r.setup('rev-parse', 'topic').strip() == tip
+    assert tip in r.setup('verify-pack', '-v', str(pack.with_suffix('.idx')))
+    return tip
+
+
+import_edges.observe = check_edges
+
+
 def import_policy(r):
     yield step('fast-import', '--quiet', '--stats', data=b'blob\ndata 4\ntip\n\ndone\n')
     yield step('fast-import', '--quiet', '--allow-unsafe-features', data=(
@@ -435,6 +460,7 @@ def pairs(r):
 
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
          'streams.import-policy': import_policy,
+         'streams.import-edges': import_edges,
          'streams.gitlink': import_gitlink,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
