@@ -199,6 +199,15 @@ impl Negotiated {
         self.caps.format.unwrap_or(Format::Sha1)
     }
 
+    /// V2 has no pending ref advertisement. A client asking only for
+    /// explicit object IDs need not issue an empty ls-refs round trip.
+    pub fn by_id<H: HashKind>(self) -> io::Result<Session<H>> {
+        if !self.http_v2() || self.format() != H::FORMAT {
+            return Err(invalid("incompatible direct fetch session"));
+        }
+        Ok(self.into_session(Vec::new()))
+    }
+
     pub fn list<H: HashKind>(
         mut self,
         mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>,
@@ -241,13 +250,17 @@ impl Negotiated {
             }
             Greeting::Legacy(None) => {}
         }
-        Ok(Session {
+        Ok(self.into_session(shallow))
+    }
+
+    fn into_session<H: HashKind>(self, shallow: Vec<Id<H>>) -> Session<H> {
+        Session {
             upload: self.upload,
             caps: self.caps,
             legacy: !matches!(self.greeting, Greeting::V2),
             thin: false,
             shallow,
-        })
+        }
     }
 }
 

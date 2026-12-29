@@ -770,9 +770,24 @@ def journal(r):
 def effect(r):
     name = r.name
     cmd, data = writers.prepare(r, name)
-    if name == 'clone-claimed':
-        r.overlap(cmd, 'after-link .pack', cmd, pause_candidate=True, success=(True, False))
-        r.extra['copy'] = r.snapshot(r.base / 'copy')
+    if name in ('clone-local', 'clone-claimed'):
+        # A recursive clone may still be private when the peer arrives.
+        # Exactly one writer wins, with the same complete checkout either way.
+        dest = r.base / 'copy'
+        published = []
+
+        def receipt():
+            published.append(dest.stat())
+
+        private = name == 'clone-claimed' and r.exe != GIT
+        r.overlap(cmd, 'after-link .pack', cmd, pause_candidate=True,
+                  receipt=receipt, success=(not private, private))
+        if published:
+            r.expect(os.path.samestat(published[0], dest.stat()), 'replaced peer checkout')
+        r.extra['copy'] = r.snapshot(dest)
+        if name == 'clone-claimed':
+            r.extra['child'] = r.snapshot(dest / 'sub')
+            r.expect(not list(r.base.glob('.fori-stage-*')), 'left staging directory')
     elif name.startswith('module-'):
         if name == 'module-fetch':
             r.overlap('-C sub branch saved', 'rename refs/heads/saved', cmd)

@@ -48,10 +48,22 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
     let mut inverted = false;
     let mut stdin = false;
     let mut rules = Vec::new();
+    let mut cutoff = None;
     for arg in args {
         let target = if inverted { &mut negative } else { &mut positive };
         match arg.as_bytes() {
-            b"--quiet" | b"--objects" | b"--connectivity-check=full" | b"--exclude-promisor-objects" => (),
+            b"--quiet" | b"--objects" | b"--exclude-promisor-objects" => (),
+            b"--connectivity-check=full" => cutoff = None,
+            b"--connectivity-check=incremental" => cutoff = Some(usize::MAX),
+            b"--connectivity-check=auto" => cutoff = Some(1000),
+            mode if mode.starts_with(b"--connectivity-check=auto=") => {
+                cutoff = Some(
+                    mode.strip_prefix(b"--connectivity-check=auto=")
+                        .and_then(|raw| std::str::from_utf8(raw).ok())
+                        .and_then(|raw| raw.parse::<usize>().ok())
+                        .ok_or_else(|| Error::unsupported("connectivity cutoff"))?,
+                );
+            }
             b"--not" => inverted = !inverted,
             b"--stdin" if !stdin => stdin = true,
             mode @ (b"--exclude-hidden=fetch" | b"--exclude-hidden=receive") => {
@@ -109,6 +121,22 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             target.push(revision::resolve::<H>(ctx, name)?.id);
         }
     }
+    if let Some(limit) = cutoff
+        && !negative.is_empty()
+    {
+        super::incremental::quiet(ctx, &store, positive, negative, limit)?;
+    } else {
+        walk(ctx, &store, positive, negative)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
+pub(super) fn walk<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    positive: Vec<Id<H>>,
+    negative: Vec<Id<H>>,
+) -> Result<()> {
     let shallow = ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?;
     let boundaries =
         shallow.split(|&b| b == b'\n').filter(|s| !s.is_empty()).map(Id::<H>::parse).collect::<Result<HashSet<_>>>()?;
@@ -120,9 +148,20 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
         if !seen.insert(id) {
             continue;
         }
-        let kind = reader.header(&id)?.0;
-        if expected.is_some_and(|k| k != kind) {
-            return Err(Error::corrupt("incorrect linked object type"));
+        let kind = reader
+            .header(&id)
+            .map_err(|err| match (err.reason(), expected) {
+                (fori_core::Reason::Missing(_), Some(ObjectKind::Blob)) => {
+                    Error::invalid(format!("missing blob object '{id}'"))
+                }
+                (fori_core::Reason::Missing(_), Some(ObjectKind::Tree)) => {
+                    Error::invalid(format!("bad tree object {id}"))
+                }
+                _ => err,
+            })?
+            .0;
+        if let Some(expected) = expected {
+            require(id, kind, expected)?;
         }
         if kind == ObjectKind::Blob {
             continue;
@@ -154,5 +193,12 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             ObjectKind::Blob => (),
         }
     }
-    Ok(ExitStatus::Success)
+    Ok(())
+}
+
+pub(super) fn require<H: HashKind>(id: Id<H>, actual: ObjectKind, expected: ObjectKind) -> Result<()> {
+    if actual != expected {
+        return Err(Error::invalid(format!("object {id} is a {}, not a {}", actual.name(), expected.name())));
+    }
+    Ok(())
 }

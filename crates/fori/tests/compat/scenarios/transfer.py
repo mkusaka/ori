@@ -680,6 +680,25 @@ def fetch_no_default(r):
     yield step('fetch')
 
 
+def remote_update(r):
+    seed(r)
+    for name in ('first', 'other'):
+        r.setup('clone', '-q', '.', '../'+name)
+        r.setup('-C', '../'+name, 'commit', '--allow-empty', '-qm', name)
+        r.setup('remote', 'add', name, '../'+name)
+    r.setup('config', 'remote.other.skipDefaultUpdate', 'true')
+    yield step('remote', 'update')
+    r.setup('config', 'remotes.default', ' \tother  \n first ')
+    yield step('remote', 'update', 'default')
+    r.setup('config', 'remotes.pair', 'first')
+    r.setup('config', '--add', 'remotes.pair', 'other')
+    r.setup('update-ref', 'refs/remotes/other/stale', 'HEAD')
+    yield step('remote', 'update', '--prune', 'pair')
+    yield step('fetch', 'pair')
+    yield step('fetch', 'pair', 'main')
+    yield step('remote', 'update', 'first', 'other')
+
+
 def fetch_all(r):
     seed(r)
     for name in ('z', 'a', 'other'):
@@ -1796,7 +1815,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
-         'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
+         'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
          'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.current': pull_current, 'pull.current-dirty': lambda r: pull_current(r, dirty=True),

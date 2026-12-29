@@ -158,7 +158,7 @@ pub(super) fn for_commit<H: HashKind>(
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
     if !merged.plan.clean() {
-        message::conflicts(&mut text, &merged.plan);
+        message::conflicts(&mut text, &merged.plan, machine.opts.scissors);
     }
     let mut prepared = Prepared::collect(merged, base, next_label, base_label, output, text, pending);
     prepared.plain = merge::preflight::inspect(ctx, store, ours, prepared.merged.root, Some(pending))?;

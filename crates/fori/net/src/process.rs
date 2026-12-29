@@ -2,7 +2,7 @@
 mod external;
 use crate::invalid;
 pub use external::external_command;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -67,26 +67,25 @@ impl Drop for Running {
 }
 
 pub struct Upload {
-    pub input: ChildStdin,
+    pub input: fori_core::child::ChildInput,
     pub output: ChildStdout,
     child: Running,
 }
 impl Upload {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
         clean(&mut command);
+        // A peer can refuse the pack before reading it. Suppress SIGPIPE
+        // only on this channel so we can still read its rejection report.
+        let (stdin, input) = fori_core::child::socket_input()?;
         let trace = fori_core::trace::Child::start(&mut command, "transport");
-        let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+        let mut child = match command.stdin(stdin).stdout(Stdio::piped()).spawn() {
             Ok(child) => Running(child, Some(trace)),
             Err(err) => {
                 trace.finish(None, -1);
                 return Err(err);
             }
         };
-        Ok(Self {
-            input: child.0.stdin.take().ok_or_else(|| invalid("no child stdin"))?,
-            output: child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?,
-            child,
-        })
+        Ok(Self { input, output: child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?, child })
     }
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);

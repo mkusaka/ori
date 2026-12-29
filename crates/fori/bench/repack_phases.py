@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import bench
 
 sys.path.insert(0, str(bench.HERE.parent / "tests/compat"))
-from upkeep_bench import snapshot
+from upkeep_bench import expected_ids, snapshot, verify
 
 
 def read_trace(path):
@@ -55,38 +55,6 @@ def read_trace(path):
     phases["outside"] = total - sum(phases.values())
     phases["total"] = total
     return dict(phases)
-
-
-def verify(ids):
-    # Check the installed index as well as a completely independent strict
-    # read of the pack. Keep the kernel pack out of the Python heap.
-    (pack,) = Path(".git/objects/pack").glob("*.pack")
-    listing = bench.git("verify-pack", "-v", pack.with_suffix(".idx"))
-    rows = [
-        line.split()
-        for line in listing.splitlines()
-        if re.match(rb"[0-9a-f]{40} ", line)
-    ]
-    depth = max(int(row[5]) if len(row) == 7 else 0 for row in rows)
-    if depth > 50 or len(rows) != len(ids) or {row[0] for row in rows} != ids:
-        raise ValueError("wrong object set or depth")
-    with TemporaryDirectory() as bare, pack.open("rb") as source:
-        bench.git("init", "--bare", "-q", bare)
-        sp.run(
-            [bench.A, "-C", bare, "index-pack", "--strict", "--stdin"],
-            stdin=source,
-            stdout=sp.DEVNULL,
-            check=True,
-        )
-        bench.git(
-            "-C",
-            bare,
-            "update-ref",
-            "refs/heads/main",
-            bench.git("rev-parse", "HEAD").strip(),
-        )
-        bench.git("-C", bare, "fsck", "--full", "--strict", "--no-dangling")
-    return dict(objects=len(rows), depth=depth, pack_bytes=pack.stat().st_size)
 
 
 def sync_sample(tool, cmd, path):
@@ -133,11 +101,7 @@ def main():
         root = Path(temp).resolve()
         bench.environment(root)
         reset = snapshot(root, args.size)
-        ids = set(
-            bench.git(
-                "rev-list", "--objects", "--no-object-names", "--all"
-            ).splitlines()
-        )
+        ids = expected_ids()
         commands = {"repack": ["repack", "-adqn"], "gc": ["gc", "--no-detach", "-q"]}
         if args.size == "go":
             commands["bitmap"] = ["repack", "-adqbn"]

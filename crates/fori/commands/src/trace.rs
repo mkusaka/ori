@@ -372,6 +372,17 @@ impl Session {
         (words, format!("[{array}]"))
     }
 
+    fn event_header(&self, kind: &str, thread: &str, now: Timestamp, line: u32) -> String {
+        let mut text = format!(r#"{{"event":"{kind}","sid":{},"thread":{}"#, json(&self.sid), json(thread));
+        if !self.event.brief || matches!(kind, "version" | "atexit") {
+            let _ = write!(text, ",\"time\":\"{now:.6}\"");
+        }
+        if !self.event.brief {
+            let _ = write!(text, ",\"file\":\"trace.rs\",\"line\":{line}");
+        }
+        text
+    }
+
     #[track_caller]
     fn record(&mut self, kind: &str, normal: &str, perf: &str, fields: &str, cols: Columns<'_>) {
         let now = Timestamp::now();
@@ -407,13 +418,7 @@ impl Session {
             ));
         }
         if self.event.on() && cols.nesting <= self.nesting {
-            let mut text = format!(r#"{{"event":"{kind}","sid":{},"thread":{}"#, json(&self.sid), json(thread));
-            if !self.event.brief || matches!(kind, "version" | "atexit") {
-                let _ = write!(text, ",\"time\":\"{now:.6}\"");
-            }
-            if !self.event.brief {
-                let _ = write!(text, ",\"file\":\"trace.rs\",\"line\":{line}");
-            }
+            let mut text = self.event_header(kind, thread, now, line);
             if !cols.repo.is_empty() && kind != "def_repo" {
                 text.push_str(",\"repo\":1");
             }
@@ -820,7 +825,14 @@ pub(super) fn finish(code: u8) {
         for stream in
             [&s.normal, &s.perf, &s.event, &s.setup, &s.legacy, &s.packets, &s.refs, &s.encoding, &s.performance]
         {
-            if let Err(e) = target::publish(&stream.target, &s.sid, s.limit, &stream.lines)
+            let discard = || {
+                std::ptr::eq(stream, &s.event).then(|| {
+                    let mut line = s.event_header("too_many_files", "main", Timestamp::now(), line!());
+                    line.push_str("}\n");
+                    line
+                })
+            };
+            if let Err(e) = target::publish_with_discard(&stream.target, &s.sid, s.limit, &stream.lines, discard)
                 && s.debug
             {
                 eprintln!("warning: trace2: {e}");

@@ -263,7 +263,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     checked_switch(ctx, opts)
 }
 
-fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+fn check_operation(ctx: &Context<'_>) -> Result<()> {
     for file in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -279,6 +279,11 @@ fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             return Err(Error::unsupported("checkout during another operation"));
         }
     }
+    Ok(())
+}
+
+fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    check_operation(ctx)?;
     // Bisect drives checkout itself. Its state belongs to bisect, not to
     // the branch transition; only switch warns about it.
     if !opts.checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
@@ -649,6 +654,7 @@ pub(super) enum Operation {
     Switch,
     Clone,
     Integrate,
+    ApplyPatch,
     ReadTree,
     Discard,
     DiscardTracked,
@@ -744,6 +750,7 @@ pub(crate) fn check_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<()> {
+    check_operation(ctx)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();
@@ -875,6 +882,10 @@ fn install<H: HashKind>(
     force_write: bool,
     Extras { recursion, overlay, mut changes, destination: branch, retry, preserve_ignored, observed }: Extras<'_, H>,
 ) -> Result<bool> {
+    // Applying a clean mail updates only the affected entries. Unlike a
+    // fresh merge it keeps undo stages saved by an earlier resolution.
+    let preserve_undo = operation == Operation::ApplyPatch;
+    let operation = if preserve_undo { Operation::Integrate } else { operation };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let force = operation == Operation::Discard;
     let discard = force || operation == Operation::DiscardTracked;
@@ -896,6 +907,7 @@ fn install<H: HashKind>(
         return Err(Error::unsupported("sparse checkout operation"));
     }
     let reapply = sparse_checkout && operation == Operation::Merge && from.is_none();
+    let mut had_sparse_dirs = false;
     let (snapshot, observed, collapsed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked), false),
         None if reapply => {
@@ -906,7 +918,9 @@ fn install<H: HashKind>(
             (snapshot, None, false)
         }
         None if sparse_checkout => {
-            let (snapshot, collapsed) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
+            let physical = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            had_sparse_dirs = physical.index.has_sparse_directories();
+            let (snapshot, collapsed) = crate::sparse_checkout::expand_snapshot(ctx, physical)?;
             (snapshot, None, collapsed)
         }
         None => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None, false),
@@ -1013,6 +1027,7 @@ fn install<H: HashKind>(
     let mut paths = Vec::new();
     let mut missing_parent = b"".as_slice();
     let mut expanded_on_disk = false;
+    let mut displaced_intent = Vec::new();
     let mut retained_gitlinks = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
@@ -1049,7 +1064,11 @@ fn install<H: HashKind>(
             // A one-tree merge still verifies manually skipped files being
             // replaced or removed. Missing paths may be checked out again.
             if (entry.flags.skip_worktree && sparse_rules.is_none() && operation != Operation::Merge && !force)
-                || entry.flags.intent_to_add
+                || (entry.flags.intent_to_add
+                    && !(force
+                        && next.is_none()
+                        && !entry.flags.skip_worktree
+                        && sparse_rules.as_ref().is_some_and(|rules| !rules.includes(path))))
                 || entry.flags.assume_valid
             {
                 return Err(Error::unsupported("checkout special index flags"));
@@ -1193,6 +1212,9 @@ fn install<H: HashKind>(
                                 || content_id(path, &file)? != e.id)
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
+                    }
+                    if e.flags.intent_to_add {
+                        displaced_intent.push(path.to_vec());
                     }
                     displaced.push(path.to_vec());
                     expanded_on_disk |= collapsed && e.flags.skip_worktree;
@@ -1593,6 +1615,16 @@ fn install<H: HashKind>(
         }
     }
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
+    // unpack-trees warns during the sparse check even though the hard
+    // reset still removes the tracked intent path. Delay until preflight.
+    let warn_intent = || {
+        for path in &displaced_intent {
+            eprintln!(
+                "error: Path '{}' not uptodate; will not remove from working tree.",
+                String::from_utf8_lossy(path)
+            );
+        }
+    };
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime {
@@ -1610,15 +1642,23 @@ fn install<H: HashKind>(
         }
         updates.updated_workdir = true;
         updates.updated_skipworktree = true;
-        updates.discard_undo = base.index.extension(b"REUC").is_some();
+        updates.discard_undo = !preserve_undo && base.index.extension(b"REUC").is_some();
         let mut names = Vec::new();
         let retained = sparse::retain(&plan, &mut names)?;
         let advise = expanded_on_disk && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
         updates.sparse_reset(
             ctx,
             snapshot,
-            |dir| !rules.includes(dir),
+            // With a sparse input, unpack-trees keeps the siblings of a
+            // removed intent explicit. A fully populated input is instead
+            // converted as a whole after the reset.
+            |dir| {
+                let pos = displaced_intent.partition_point(|path| path.as_slice() < dir);
+                !rules.includes(dir)
+                    && !(had_sparse_dirs && displaced_intent.get(pos).is_some_and(|p| p.starts_with(dir)))
+            },
             || {
+                warn_intent();
                 if advise {
                     crate::sparse_checkout::expansion_advice(ctx);
                 }
@@ -1629,6 +1669,7 @@ fn install<H: HashKind>(
         return Ok(true);
     }
     let lock = LockedIndex::reserve(ctx, base)?;
+    warn_intent();
     if let Some(batch) = &mut nested {
         batch.apply(ctx, false)?;
     }
@@ -1643,7 +1684,7 @@ fn install<H: HashKind>(
     // branch created from HEAD can instead keep the old image untouched.
     updates.force_write = force_write;
     updates.updated_workdir = true;
-    updates.discard_undo = unmerged || base.index.extension(b"REUC").is_some();
+    updates.discard_undo = unmerged || (!preserve_undo && base.index.extension(b"REUC").is_some());
     let mut stats = stats.into_iter();
     for (path, change) in plan.edits {
         let action = match change {

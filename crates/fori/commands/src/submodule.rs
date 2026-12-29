@@ -189,6 +189,7 @@ fn execute<H: HashKind>(
     let cfg = mapping::load(ctx, &image)?;
     let mappings = mapping::by_path(&cfg)?;
     let mut links = Vec::new();
+    let mut last_conflict = None;
     for slot in image.index.slots() {
         let entry = image.index.entry(slot)?;
         if entry.mode == 0o040000 {
@@ -197,7 +198,7 @@ fn execute<H: HashKind>(
         if !selection.selected(entry.path)? || entry.mode != 0o160000 {
             continue;
         }
-        if entry.stage != 0 {
+        if entry.stage != 0 && op != Operation::Status {
             return Err(Error::unsupported("unmerged submodule"));
         }
         let missing_url = || {
@@ -219,6 +220,14 @@ fn execute<H: HashKind>(
             )));
         };
         let dir = mapping::directory(root, entry.path)?;
+        if entry.stage != 0 {
+            // One line per conflicted path, even when stage one is absent.
+            if last_conflict != Some(entry.path) {
+                listing.unmerged::<H>(ctx, &dir)?;
+                last_conflict = Some(entry.path);
+            }
+            continue;
+        }
         let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
         let key = format!("submodule.{name}");
         let known = ctx.repo.config.raw(&format!("{key}.url")).is_some();

@@ -28,6 +28,8 @@ pub(crate) struct Listing<'a> {
     missing_only: bool,
     no_names: bool,
     quiet: bool,
+    header: Option<crate::log::Encoding>,
+    parents: bool,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
@@ -195,9 +197,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("mixed connectivity modes"));
     }
     let checking = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
-    let full = ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key));
+    let connectivity = flags.clone().any(|arg| arg.as_bytes().starts_with(b"--connectivity-check="))
+        && ["--objects", "--quiet"].iter().all(|key| flags.clone().any(|s| s == key));
     if flags.clone().any(|arg| arg == "--exclude-promisor-objects") {
-        if !full && !(incremental && flags.clone().any(|arg| arg == "--quiet")) {
+        if !connectivity {
             return Err(Error::unsupported("promisor exclusion outside quiet connectivity check"));
         }
         match ctx.repo.layout.format {
@@ -205,7 +208,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => connectivity::no_promisors::<Sha256>(ctx)?,
         }
     }
-    if full {
+    if connectivity {
         return match ctx.repo.layout.format {
             Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
             Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
@@ -226,7 +229,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if filtered && (flags.clone().any(|a| a == "--stdin") || !flags.clone().any(|a| a == "--objects")) {
         return Err(Error::unsupported("filtered revision input"));
     }
-    let special = incremental
+    let header = flags.clone().any(|arg| arg == "--header");
+    let parents = flags.clone().any(|arg| arg == "--parents");
+    let special = header
+        || parents
+        || incremental
         || missing_only
         || filtered
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--missing="))
@@ -258,7 +265,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         expanded.push("--not".into());
                     }
                 }
-                b"--filter-provided-objects" => (),
+                b"--header" | b"--parents" | b"--filter-provided-objects" => (),
                 b"--missing-only" => (),
                 b"--missing=error" => missing = objects::Missing::Error,
                 b"--missing=allow-any" => missing = objects::Missing::Allow,
@@ -276,7 +283,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     selection = Filter::parse(spec)?;
                 }
                 b"--quiet" => quiet = true,
-                b"--connectivity-check=full" | b"--connectivity-check=incremental" | b"--exclude-promisor-objects" => {}
+                b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
                 _ => expanded.push(arg.clone()),
             }
         }
@@ -293,6 +300,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     let mut list = Listing::parse(ctx, args)?;
+    if (header || parents) && (list.objects || incremental) {
+        return Err(Error::refused("rev-list --header or --parents with object traversal"));
+    }
+    if parents
+        && (list.has_paths()
+            || list.walk.simplify_merges
+            || ctx.repo.layout.common_dir.join("shallow").exists()
+            || ctx.repo.layout.common_dir.join("info/grafts").exists())
+    {
+        return Err(Error::refused("rev-list --parents with rewritten ancestry"));
+    }
+    list.parents = parents;
+    if header {
+        let config = &ctx.repo.config;
+        let encoding =
+            config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8");
+        list.header = Some(crate::log::Encoding::parse(encoding)?);
+    }
     if missing_only && !matches!(missing, objects::Missing::Print | objects::Missing::Info) {
         return Err(Error::invalid("--missing-only requires --missing=print or --missing=print-info"));
     }
@@ -381,7 +406,9 @@ fn show<H: HashKind>(
     let mut page = fori_history::Page::default();
     let mut bytes = Vec::new();
     let mut limit = if list.count { 256 } else { 1 };
-    let need = if list.objects { fori_history::Need::Bodies } else { fori_history::Need::Ids };
+    let verbose = list.header.is_some() || list.parents;
+    let need = if list.objects || verbose { fori_history::Need::Bodies } else { fori_history::Need::Ids };
+    let mut converted = Vec::new();
     let omit_commits = list.selection.is_some_and(|f| f.excludes(fori_core::ObjectKind::Commit, 0));
     while walk.read_page(need, limit, &mut page)? {
         if let Some(o) = &mut objects {
@@ -401,12 +428,44 @@ fn show<H: HashKind>(
             continue;
         }
         bytes.clear();
+        let mut bodies = page.bodies();
         for id in page.ids() {
             if list.sides {
                 bytes.push(if left.contains(id) { b'<' } else { b'>' });
             }
             bytes.extend_from_slice(id.hex().as_bytes());
+            if !verbose {
+                bytes.push(b'\n');
+                continue;
+            }
+            let (_, raw) = bodies.next().ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
+            let commit = fori_history::Commit::<H>::parse(raw)?;
+            if list.parents {
+                for parent in commit.parents() {
+                    bytes.push(b' ');
+                    bytes.extend_from_slice(parent.hex().as_bytes());
+                }
+            }
             bytes.push(b'\n');
+            if let Some(encoding) = &list.header {
+                let raw = encoding.convert(commit.encoding(), raw, &mut converted)?;
+                let (headers, message) = raw.split_at(memchr::memmem::find(raw, b"\n\n").unwrap_or(raw.len()));
+                bytes.extend_from_slice(headers.trim_ascii_end());
+                bytes.push(b'\n');
+                let mut message = message;
+                while let Some(end) = memchr::memchr(b'\n', message) {
+                    let (line, rest) = message.split_at(end);
+                    if !line.trim_ascii().is_empty() {
+                        break;
+                    }
+                    message = rest.strip_prefix(b"\n").unwrap_or_default();
+                }
+                if !message.trim_ascii().is_empty() {
+                    bytes.push(b'\n');
+                    crate::pretty::indent(message, 0, &mut bytes);
+                }
+                bytes.push(0);
+            }
         }
         ctx.out.write_all(&bytes).map_err(output_error)?;
     }

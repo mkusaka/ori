@@ -291,6 +291,12 @@ fn receive<H: HashKind>(
         }
         haves.sort_unstable();
         haves.dedup();
+        // A concurrent repack can remove its temporary files even after
+        // negotiation. Never offer such a tip or use it to stop connectivity.
+        let mut stored = Vec::new();
+        store.probe(&haves, &mut stored)?;
+        let mut stored = stored.into_iter();
+        haves.retain(|_| stored.next() == Some(true));
     }
     // --refetch applies a new filter to existing history: neither a local
     // tip nor a negotiated common commit implies that its blobs are present.

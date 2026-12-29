@@ -180,7 +180,7 @@ pub(super) fn connected<H: HashKind>(
         if haves.binary_search(&id).is_ok() || original.contains(&id) {
             continue;
         }
-        if !store.contains(&id)? {
+        if !store.stored(&id)? {
             return Ok(false);
         }
         pending.extend_from_slice(history.get(pos)?.parents);

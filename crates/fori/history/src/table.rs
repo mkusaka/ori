@@ -162,7 +162,7 @@ impl<H: HashKind> fori_odb::Connectivity<H> for History<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         // An external pack link must exist as stored. A replacement or a
         // commit-graph entry is not evidence that the named object exists.
-        if self.reader.header(id)?.0 != expected {
+        if self.reader.stored_header(id)?.0 != expected {
             return Err(Error::corrupt("wrong object type in pack link"));
         }
         Ok(())

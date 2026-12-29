@@ -97,7 +97,7 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
 }
 
 fn authorization(out: &[u8]) -> io::Result<hyper::header::HeaderValue> {
-    if !out.starts_with(b"Basic ") {
+    if !out.starts_with(b"Basic ") && !out.starts_with(b"Bearer ") {
         return Err(invalid("invalid HTTP credential type"));
     }
     let mut value = hyper::header::HeaderValue::from_bytes(out).map_err(|_| invalid("invalid credentials"))?;

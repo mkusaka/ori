@@ -42,6 +42,17 @@ impl Error {
         Reason::Unsupported(what.into()).into()
     }
 
+    /// Use only in preflight, before running children or publishing any change.
+    pub fn refused(setting: impl fmt::Display) -> Self {
+        Self::unsupported(format!("{setting}; nothing was changed"))
+    }
+
+    /// Do not print an option's value: it may contain credentials or a command.
+    pub fn refused_option(command: &str, option: &[u8]) -> Self {
+        let key = option.split(|&b| b == b'=').next().unwrap_or_default();
+        Self::refused(format_args!("{command} {}", key.escape_ascii()))
+    }
+
     pub fn reason(&self) -> &Reason {
         &self.0
     }

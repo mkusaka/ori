@@ -77,9 +77,10 @@ def bisect(r):
 
 
 def gc(r):
-    # Disable delta selection so a compressor's ordering of similar blobs
-    # does not obscure the identity and reflog checks.
-    yield step('-c', 'pack.window=0', 'gc', '--quiet')
+    # Retain a known pack so that the identity checks do not compare
+    # unrelated choices of compression or object ordering.
+    r.setup('repack', '-adq')
+    yield step('gc', '--quiet', '--keep-largest-pack')
 
 
 def scenario(command, only):

@@ -312,18 +312,20 @@ fn multi<H: HashKind>(
             }
             if let Some(file) = cleaner.stat(path)? {
                 let status = e.stat.compare(e.mode, &file.stat, file.mode, *policy, e.id == empty, false);
-                if status != fori_index::Comparison::Clean {
-                    return Err(Error::unsupported("read-tree worktree verification"));
-                }
-                if e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds) {
+                // Unlike a refresh, verify_uptodate rejects even a pure
+                // stat change. Only a racy match needs a content check.
+                let mut clean = status == fori_index::Comparison::Clean;
+                if clean && e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds) {
                     if cleaner.would_convert(path)? {
                         return Err(Error::unsupported("read-tree racy conversion"));
                     }
                     contents.clear();
                     cleaner.read(path, &file, &mut contents)?;
-                    if fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, &contents)? != e.id {
-                        return Err(Error::invalid("entry not up to date"));
-                    }
+                    clean = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, &contents)? == e.id;
+                }
+                if !clean {
+                    eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path));
+                    return Ok(ExitStatus::Fatal);
                 }
             }
         }

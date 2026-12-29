@@ -80,6 +80,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         remove()?;
         return Ok(ExitStatus::Success);
     }
+    let action = super::reflog_action();
     let name = required("head-name")?;
     let branch = name.trim_ascii_end();
     let target = if branch == b"detached HEAD" {
@@ -124,7 +125,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
         let hex = original.hex();
         let dest = if target.is_some() { branch } else { hex.as_bytes() };
-        let log = [b"rebase (abort): returning to ".as_slice(), dest].concat();
+        let log = [action.as_ref(), b" (abort): returning to ", dest].concat();
         if let Some(target) = target {
             update(ctx, &*refs, branch, Expected::Id(original), Change::Set(original), &log)?;
             update(ctx, &*refs, b"HEAD", Expected::Any, Change::Symbolic(target), &log)?;
@@ -186,7 +187,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
     let mut request = Request {
-        action: b"rebase",
+        action: &action,
         root: sentinel == Some(tip),
         strategy: crate::sequence::strategy::Strategy::load(&dir)?,
         commit_hook: super::has_hook(ctx, "post-commit")?,

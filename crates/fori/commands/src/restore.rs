@@ -203,11 +203,7 @@ fn select<'a, H: HashKind>(
     if spec.needs_attributes() {
         return Err(Error::unsupported("restore attribute pathspec"));
     }
-    let mut checks = opts
-        .paths
-        .iter()
-        .map(|arg| Pathspec::parse(prefix, std::slice::from_ref(arg)).map(|p| (p, false)))
-        .collect::<Result<Vec<_>>>()?;
+    let mut checks = vec![false; opts.paths.len()];
     let mut paths = Vec::new();
     let mut failed = false;
     let mut cursor = index.cursor();
@@ -259,9 +255,7 @@ fn select<'a, H: HashKind>(
         } else if !spec.matches(path, None)? {
             continue;
         }
-        for (check, matched) in &mut checks {
-            *matched |= check.matches(path, None)?;
-        }
+        spec.mark_matches(path, None, &mut checks)?;
         if index.extension(b"sdir").is_some() && (cached.is_none() || conflict) {
             return Err(Error::unsupported("restore sparse index addition or conflict"));
         }
@@ -292,7 +286,7 @@ fn select<'a, H: HashKind>(
             disk: Disk::Missing,
         });
     }
-    for (arg, (_, matched)) in opts.paths.iter().zip(checks) {
+    for (arg, matched) in opts.paths.iter().zip(checks) {
         if !matched && !arg.as_bytes().starts_with(b":!") && !arg.as_bytes().starts_with(b":(exclude") {
             eprintln!("error: pathspec '{}' did not match any file(s) known to git", arg.to_string_lossy());
             failed = true;

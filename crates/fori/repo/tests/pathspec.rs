@@ -61,10 +61,18 @@ fn magic() {
         let mut args = vec!["ls-files", "-z", "--full-name", "--"];
         args.extend_from_slice(specs);
         let expected = run(&root, &args);
-        let spec = Pathspec::parse(b"", &specs.iter().map(Into::into).collect::<Vec<_>>()).unwrap();
+        let patterns = specs.iter().map(Into::into).collect::<Vec<_>>();
+        let spec = Pathspec::parse(b"", &patterns).unwrap();
         let mut actual = Vec::new();
         for p in tracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-            if spec.matches(p, Some(&attrs.query(p, false))).unwrap() {
+            let resolved = attrs.query(p, false);
+            let mut hits = vec![false; patterns.len()];
+            spec.mark_matches(p, Some(&resolved), &mut hits).unwrap();
+            for (pattern, hit) in patterns.iter().zip(hits) {
+                let single = Pathspec::parse(b"", std::slice::from_ref(pattern)).unwrap();
+                assert_eq!(hit, single.matches(p, Some(&resolved)).unwrap(), "{pattern:?} {p:?}");
+            }
+            if spec.matches(p, Some(&resolved)).unwrap() {
                 actual.extend_from_slice(p);
                 actual.push(0)
             }

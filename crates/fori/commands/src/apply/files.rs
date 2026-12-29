@@ -200,9 +200,12 @@ pub(super) fn check_directory(
     Ok(())
 }
 
-pub(super) fn prune_parents(root: &Path, mut name: &[u8]) -> Result<()> {
+pub(super) fn prune_parents(root: &Path, mut name: &[u8], prefix: &[u8]) -> Result<()> {
     while let Some(slash) = name.iter().rposition(|&b| b == b'/') {
         name = name.split_at(slash).0;
+        if prefix.strip_suffix(b"/") == Some(name) {
+            break;
+        }
         if let Some(p) = parent(root, name, false)?
             && fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).is_err()
         {

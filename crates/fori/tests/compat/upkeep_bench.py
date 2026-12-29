@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,30 @@ def snapshot(root, size):
     return reset
 
 
+def expected_ids():
+    return set(bench.git('rev-list', '--objects', '--no-object-names', '--all').splitlines())
+
+
+def verify(ids):
+    # The fixture has a single full pack after gc/repack. Check the installed
+    # index and an independent strict read without any source objects.
+    (pack,) = Path('.git/objects/pack').glob('*.pack')
+    fmt = bench.git('rev-parse', '--show-object-format').strip().decode()
+    listing = bench.git('verify-pack', '-v', pack.with_suffix('.idx'))
+    rows = [line.split() for line in listing.splitlines() if re.match(rb'[0-9a-f]{40}(?:[0-9a-f]{24})? ', line)]
+    depth = max(int(row[5]) if len(row) == 7 else 0 for row in rows)
+    if depth > 50 or len(rows) != len(ids) or {row[0] for row in rows} != ids:
+        raise ValueError('wrong object set or depth')
+    # Stream the kernel pack instead of reading it into the Python heap.
+    with TemporaryDirectory() as bare, pack.open('rb') as source:
+        bench.git('init', '--bare', '-q', '--object-format=' + fmt, bare)
+        subprocess.run([bench.A, '-C', bare, 'index-pack', '--strict', '--stdin'],
+                       stdin=source, stdout=subprocess.DEVNULL, check=True)
+        bench.git('-C', bare, 'update-ref', 'refs/heads/main', bench.git('rev-parse', 'HEAD').strip())
+        bench.git('-C', bare, 'fsck', '--full', '--strict', '--no-dangling')
+    return dict(objects=len(rows), depth=depth, pack_bytes=pack.stat().st_size)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', type=Path, required=True)
@@ -70,13 +95,19 @@ def main():
                 print(row, flush=True)
                 continue
             sizes = []
+            ids = None
             for command in commands:
                 reset()
+                if cmd[0] in ('gc', 'repack') and ids is None:
+                    ids = expected_ids()
                 subprocess.run(command, check=True)
                 bench.git('fsck', '--full')
                 if cmd[0] != 'repack':
                     bench.git('commit-graph', 'verify')
-                sizes.append(sum(p.stat().st_size for p in Path('.git/objects/pack').glob('*.pack')))
+                if ids is not None:
+                    sizes.append(verify(ids)['pack_bytes'])
+                else:
+                    sizes.append(sum(p.stat().st_size for p in Path('.git/objects/pack').glob('*.pack')))
             row['pack_bytes'] = sizes
             peaks = [max(pair[side]['rss_bytes'] for pair in row['pairs']) for side in ('a', 'b')]
             row['peak_bytes'] = peaks

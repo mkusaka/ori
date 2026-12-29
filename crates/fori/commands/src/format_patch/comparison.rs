@@ -10,6 +10,8 @@ pub(super) struct Comparison<'a> {
     pub cover: Option<bool>,
     pub numbered: Option<bool>,
     pub mboxrd: bool,
+    pub sender: super::headers::Sender,
+    pub force_from: bool,
     pub version: Option<&'a [u8]>,
     pub notes: Selection,
     pub range_notes: Option<Selection>,
@@ -18,7 +20,10 @@ impl<'a> Comparison<'a> {
     pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<()> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
-                b"format.subjectprefix" if value.is_some() => (),
+                b"format.subjectprefix" | b"format.signature" if value.is_some() => (),
+                b"format.signoff" => (),
+                b"format.from" => self.sender = super::headers::Sender::configured(value)?,
+                b"format.forceinbodyfrom" => self.force_from = fori_repo::config_boolean(value)?,
                 b"format.headers" | b"format.to" | b"format.cc" => {
                     let option = match key {
                         b"format.to" => b"--to".as_slice(),
@@ -135,7 +140,9 @@ pub(super) fn prepare<H: HashKind>(
     header.extend_from_slice(b" <");
     header.extend_from_slice(person.email);
     header.extend_from_slice(b">\nDate: ");
-    date_value(person.date, b"rfc", &mut header)?;
+    // An overridden cover sender supplies an identity without a timestamp.
+    let date = if matches!(spec.sender, super::headers::Sender::Author) { person.date } else { b"0 +0000" };
+    date_value(date, b"rfc", &mut header)?;
     let mut content = b"*** BLURB HERE ***\n\n".to_vec();
     let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
     for (head, title, _) in series.iter().rev() {

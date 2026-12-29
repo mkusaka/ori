@@ -151,7 +151,10 @@ pub(super) fn start_with<H: HashKind>(
         haves.extend_from_slice(&common);
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm)? else { break };
-            haves.push(id);
+            // Parents may have been read from a still-private repack.
+            if store.stored(&id)? {
+                haves.push(id);
+            }
         }
         // Even a short last batch needs acknowledgments. Sending done with
         // it would skip the server's ready/delimiter transition entirely.

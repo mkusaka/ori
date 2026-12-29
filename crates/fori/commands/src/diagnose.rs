@@ -42,7 +42,7 @@ fn statistics(objects: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
                     packs.extend(std::iter::repeat_n(b' ', 70usize.saturating_sub(name.len())));
                     packs.extend_from_slice(format!(" {:16}\n", meta.len()).as_bytes());
                     if packs.len() > 8 << 20 {
-                        return Err(Error::unsupported("large pack inventory"));
+                        return Err(Error::refused("diagnose: large pack inventory"));
                     }
                 }
             }
@@ -82,7 +82,7 @@ struct Members {
 impl Members {
     fn collect(&mut self, dir: &File, prefix: &Path, depth: usize) -> Result<()> {
         if depth > 64 {
-            return Err(Error::unsupported("deep diagnostic log directory"));
+            return Err(Error::refused("diagnose --mode=all: deep log directory"));
         }
         let fail = |e: rustix::io::Errno| Error::io("inspect", prefix, e.into());
         for item in Dir::read_from(dir).map_err(fail)? {
@@ -107,7 +107,7 @@ impl Members {
                 }
                 FileType::RegularFile if prefix != Path::new(".git/objects") => {
                     if self.files.len() >= 16384 {
-                        return Err(Error::unsupported("many diagnostic files"));
+                        return Err(Error::refused("diagnose --mode=all: too many files"));
                     }
                     let fd = fs::openat(dir, name, flags, Permissions::empty()).map_err(fail)?;
                     let file = File::from(fd);
@@ -119,7 +119,7 @@ impl Members {
                     self.remaining = self
                         .remaining
                         .checked_sub(data.len() as u64)
-                        .ok_or_else(|| Error::unsupported("large diagnostic files"))?;
+                        .ok_or_else(|| Error::refused("diagnose --mode=all: large files"))?;
                     self.files.push((path.as_os_str().as_bytes().to_vec(), data));
                 }
                 _ => (),
@@ -137,7 +137,7 @@ pub(super) fn create(ctx: &mut Context<'_>, opts: &Options, mode: Mode) -> Resul
         || !layout.alternates.is_empty()
         || layout.objects_dir.join("info/alternates").exists()
     {
-        return Err(Error::unsupported("nonstandard diagnostic repository layout"));
+        return Err(Error::refused("diagnose: nonstandard repository layout or object alternates"));
     }
     let stat = fs::statvfs(root).map_err(|e| Error::io("statvfs", root, e.into()))?;
     let available = stat.f_bavail.saturating_mul(stat.f_frsize);

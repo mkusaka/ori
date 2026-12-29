@@ -8,9 +8,19 @@ use std::{
 /// Keep each record in one write (including for shared append destinations).
 /// No destination is opened until dispatch has ruled out a refusal.
 pub fn publish(target: &str, sid: &str, limit: usize, records: &[String]) -> io::Result<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
+    publish_with_discard(target, sid, limit, records, || None)
+}
+
+/// Only the process that actually creates the sentinel reports overflow.
+/// Insert its diagnostic immediately after the version record.
+pub fn publish_with_discard(
+    target: &str,
+    sid: &str,
+    limit: usize,
+    records: &[String],
+    on_discard: impl FnOnce() -> Option<String>,
+) -> io::Result<()> {
+    let Some((first, rest)) = records.split_first() else { return Ok(()) };
     if let Some(spec) = target.strip_prefix("af_unix:") {
         let path = spec.strip_prefix("stream:").or_else(|| spec.strip_prefix("dgram:")).unwrap_or(spec);
         if !Path::new(path).is_absolute() {
@@ -54,7 +64,12 @@ pub fn publish(target: &str, sid: &str, limit: usize, records: &[String]) -> io:
         // readdir in Git counts '.' and '..' too.
         let remaining = limit.saturating_sub(2);
         if path.read_dir()?.take(remaining).count() == remaining {
-            return write(File::create_new(sentinel)?, records);
+            let mut file = File::create_new(sentinel)?;
+            file.write_all(first.as_bytes())?;
+            if let Some(diagnostic) = on_discard() {
+                file.write_all(diagnostic.as_bytes())?;
+            }
+            return write(file, rest);
         }
     }
     let leaf = sid.rsplit('/').next().unwrap_or_default();

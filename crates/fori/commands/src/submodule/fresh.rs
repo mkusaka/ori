@@ -11,10 +11,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reconnect;
+
+enum Source<H: HashKind> {
+    Clone(Vec<u8>),
+    Retained(reconnect::Retained<H>),
+}
+
 pub(super) struct Fresh<H: HashKind> {
     path: Vec<u8>,
     name: Vec<u8>,
-    source: Vec<u8>,
+    source: Source<H>,
     dir: PathBuf,
     admin: PathBuf,
     target: Id<H>,
@@ -44,6 +51,14 @@ fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
 }
 
 fn destination(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(PathBuf, PathBuf)> {
+    let (dir, admin) = locations(root, common, path, name)?;
+    if admin.exists() {
+        return Err(Error::unsupported("existing submodule repository for clone"));
+    }
+    Ok((dir, admin))
+}
+
+fn locations(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(PathBuf, PathBuf)> {
     let dir = mapping::directory(root, path)?;
     if dir.exists() && fs::read_dir(&dir).map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
         return Err(Error::unsupported("nonempty submodule destination"));
@@ -54,9 +69,6 @@ fn destination(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(
         if part.join("HEAD").symlink_metadata().is_ok() {
             return Err(Error::invalid("overlapping submodule repositories"));
         }
-    }
-    if admin.exists() {
-        return Err(Error::unsupported("reconnect existing submodule"));
     }
     Ok((dir, admin))
 }
@@ -132,7 +144,8 @@ impl<H: HashKind> Fresh<H> {
         let mut sink = io::sink();
         let client =
             Standalone { cwd: ctx.cwd.clone(), config: self.config, overrides: ctx.overrides.clone(), out: &mut sink };
-        let mut child = clone::modules::checkout::<H>(client, &self.source, self.dir, self.admin, quiet, None, None)?;
+        let Source::Clone(source) = self.source else { return Err(Error::invalid("expected new submodule")) };
+        let mut child = clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, None)?;
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
@@ -203,7 +216,24 @@ impl<H: HashKind> Fresh<H> {
         let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides };
         let root = ctx.root()?;
         let common = &ctx.repo.layout.common_dir;
-        let inspect = |request| {
+        let inspect = |request: Request<'_, H>| {
+            let (dir, admin) = locations(root, common, request.path, request.name)?;
+            if admin.try_exists().map_err(|e| Error::io("inspect", &admin, e))? {
+                if recursive {
+                    return Err(Error::unsupported("recursive retained submodule checkout"));
+                }
+                let retained = reconnect::Retained::inspect(&admin, &dir, input.overrides, request.target)?;
+                return Ok(Self {
+                    path: request.path.to_vec(),
+                    name: request.name.to_vec(),
+                    source: Source::Retained(retained),
+                    dir,
+                    admin,
+                    target: request.target,
+                    nested: Vec::new(),
+                    config: Config::standalone(input.cwd, input.overrides)?,
+                });
+            }
             let mut budget = 1_000_000usize;
             Self::inspect(input, root, common, request, recursive.then_some(0), &mut budget)
         };
@@ -353,7 +383,7 @@ impl<H: HashKind> Fresh<H> {
         Ok(Self {
             path: path.to_vec(),
             name: name.to_vec(),
-            source: source.to_vec(),
+            source: Source::Clone(source.to_vec()),
             dir,
             admin,
             target,
@@ -384,6 +414,30 @@ impl<H: HashKind> Fresh<H> {
         top: &Path,
         filter: Option<fori_net::protocol::BlobFilter>,
     ) -> Result<()> {
+        let source = match self.source {
+            Source::Clone(source) => source,
+            Source::Retained(plan) => {
+                if locations(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
+                    != (self.dir.clone(), self.admin.clone())
+                {
+                    return Err(Error::invalid("retained submodule destination changed"));
+                }
+                plan.install(ctx, &self.path, &self.admin, self.target)?;
+                if !quiet {
+                    ctx.line(
+                        &[
+                            b"Submodule path '".as_slice(),
+                            &rev_parse::relative(top, &self.dir),
+                            b"': checked out '",
+                            self.target.hex().as_bytes(),
+                            b"'",
+                        ]
+                        .concat(),
+                    )?;
+                }
+                return Ok(());
+            }
+        };
         if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
@@ -397,7 +451,7 @@ impl<H: HashKind> Fresh<H> {
         };
         let mut child = clone::modules::checkout(
             client,
-            &self.source,
+            &source,
             self.dir.clone(),
             self.admin,
             quiet,

@@ -59,6 +59,7 @@ struct Options {
     strategy: strategy::Strategy,
     redundant: Redundant,
     empty_message: bool,
+    scissors: bool,
     no_commit: bool,
     origin: bool,
     mainline: Option<usize>,
@@ -133,7 +134,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     {
         return Err(Error::unsupported("replay configuration"));
     }
-    let mut opts = Options::default();
+    let mut opts = Options { scissors: config.get("commit.cleanup") == Some(b"scissors"), ..Default::default() };
     let mut args = args.iter().map(|arg| arg.as_bytes());
     let mut names = Vec::new();
     while let Some(arg) = args.next() {
@@ -146,6 +147,13 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             b"-x" if action == Action::Pick => opts.origin = true,
             b"-e" | b"--edit" => opts.edit = Some(true),
             b"--no-edit" => opts.edit = Some(false),
+            b"--cleanup=scissors" => opts.scissors = true,
+            b"--cleanup" => {
+                if args.next() != Some(b"scissors") {
+                    return Err(Error::unsupported("replay cleanup mode"));
+                }
+                opts.scissors = true;
+            }
             b"--allow-empty" if action == Action::Pick => opts.allow_empty = true,
             b"--allow-empty-message" if action == Action::Pick => opts.empty_message = true,
             b"--empty=keep" | b"--keep-redundant-commits" if action == Action::Pick => opts.redundant = Redundant::Keep,
@@ -158,6 +166,9 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
+    }
+    if opts.scissors && (opts.edit == Some(true) || crate::config::editor::comment(ctx)? != b"#") {
+        return Err(Error::unsupported("replay scissors with editor or custom comment"));
     }
     if opts.edit == Some(true) && !opts.no_commit {
         if config.get("commit.cleanup").is_some() || crate::config::editor::comment(ctx)? != b"#" {

@@ -27,7 +27,7 @@ impl<H: HashKind> Trace<'_, H> {
                     deleted.push((change.path.to_vec(), file));
                 }
                 if self.opts.copy_level == 1 {
-                    sources.push(Origin { position, path: Rc::from(change.path), blob: file.id });
+                    sources.push(Origin { position, path: Rc::from(change.path), blob: file.id, mode: file.mode });
                 }
             }
             Ok(())
@@ -37,7 +37,8 @@ impl<H: HashKind> Trace<'_, H> {
             if let Some((path, blob)) = select_rename(self.store, &deleted, &self.opts.path, id, data)? {
                 let mut body = Vec::new();
                 read(&mut self.reader, blob, ObjectKind::Blob, &mut body)?;
-                bases.push(Base { position, blob, data: Some(body), renamed: Some(path) });
+                self.opts.convert(&path, &mut body, 0o100644, blob)?;
+                bases.push(Base { position, blob, mode: 0o100644, data: Some(body), renamed: Some(path) });
             }
         }
         // With -C -C a newly added file can borrow from unchanged paths too.
@@ -46,7 +47,7 @@ impl<H: HashKind> Trace<'_, H> {
                 if let Some(file) = change.before
                     && file.mode & 0o170000 == 0o100000
                 {
-                    sources.push(Origin { position, path: Rc::from(change.path), blob: file.id });
+                    sources.push(Origin { position, path: Rc::from(change.path), blob: file.id, mode: file.mode });
                 }
                 Ok(())
             })?;

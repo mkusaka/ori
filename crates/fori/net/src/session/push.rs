@@ -265,14 +265,27 @@ impl<H: HashKind> Session<H> {
             }
             Packet::Flush.encode(&mut commands)?;
         }
-        self.upload.send(|out| {
+        let sent = self.upload.send(|out| {
             out.write_all(&commands)?;
             crate::packet::sent(&commands);
             if changes.iter().any(|c| !c.new.is_null()) {
                 write_pack(out)?;
             }
             Ok(())
-        })?;
+        });
+        // receive-pack can report an unpack failure and close its input
+        // before the sender flushes. Read that report, but never infer
+        // success from a broken stream or replay the request.
+        let interrupted = match sent {
+            Ok(()) => None,
+            Err(e)
+                if matches!(self.upload, super::Channel::Stream(_))
+                    && matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) =>
+            {
+                Some(e)
+            }
+            Err(e) => return Err(e),
+        };
         let input = BufReader::new(&mut self.upload);
         let statuses = if self.caps.sideband {
             let mut stream = sideband::Sideband::new(input, io::stderr().lock(), diagnostics);
@@ -282,6 +295,11 @@ impl<H: HashKind> Session<H> {
         } else {
             report(input, changes, self.caps.report_v2)?
         };
+        if let Some(error) = interrupted
+            && !statuses.statuses.iter().any(|status| matches!(status, Status::UnpackFailed(_)))
+        {
+            return Err(io::Error::other(error));
+        }
         Ok((statuses, self.upload.finish()))
     }
 }

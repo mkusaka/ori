@@ -503,19 +503,17 @@ pub(crate) fn create<H: HashKind>(
     let mut positive = false;
     let mut matched = false;
     if scoped {
-        for arg in &paths {
+        let mut hits = vec![false; paths.len()];
+        let mut cursor = index.cursor();
+        while !hits.iter().all(|hit| *hit)
+            && let Some(e) = cursor.advance()?
+        {
+            spec.mark_matches(e.path, None, &mut hits)?;
+        }
+        for (arg, found) in paths.iter().zip(hits) {
             if arg.as_bytes().starts_with(b":!") || arg.as_bytes().starts_with(b":(exclude") {
                 selected.push(arg.clone());
                 continue;
-            }
-            let single = fori_repo::Pathspec::parse(prefix, std::slice::from_ref(arg))?;
-            let mut cursor = index.cursor();
-            let mut found = false;
-            while let Some(e) = cursor.advance()? {
-                if single.matches(e.path, None)? {
-                    found = true;
-                    break;
-                }
             }
             positive = true;
             if found {

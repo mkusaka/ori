@@ -11,6 +11,7 @@ pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
     pub(crate) source: Vec<u8>,
     pub(crate) graph_margin: usize,
+    pub(crate) description: Option<Vec<u8>>,
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
@@ -25,6 +26,49 @@ pub(crate) struct Format {
     pub(crate) separator: bool,
 }
 impl Format {
+    pub(crate) fn select<'a>(&mut self, config: &'a fori_repo::Config, mut value: &'a [u8]) -> Result<()> {
+        // Builtin names win over user aliases. Resolve values lazily: an
+        // unrelated alias loop must not prevent another format being used.
+        for depth in 0..64 {
+            self.separator = value.starts_with(b"format:");
+            if self.separator
+                || value.starts_with(b"tformat:")
+                || matches!(
+                    value,
+                    b"oneline"
+                        | b"medium"
+                        | b"short"
+                        | b"full"
+                        | b"fuller"
+                        | b"raw"
+                        | b"reference"
+                        | b"email"
+                        | b"mboxrd"
+                )
+            {
+                self.style = value.to_vec();
+                return Ok(());
+            }
+            if value.contains(&b'%') || value.is_empty() {
+                self.style = [b"tformat:".as_slice(), value].concat();
+                return Ok(());
+            }
+            let Some((_, _, target)) = config
+                .entries()
+                .rev()
+                .find(|(_, key, _)| key.strip_prefix(b"pretty.").is_some_and(|name| name.eq_ignore_ascii_case(value)))
+            else {
+                return Err(if depth == 0 {
+                    Error::unsupported("pretty format")
+                } else {
+                    Error::invalid("invalid pretty format alias")
+                });
+            };
+            value = target.ok_or_else(|| Error::invalid("missing pretty alias value"))?;
+        }
+        Err(Error::invalid("pretty format alias loop"))
+    }
+
     pub(crate) fn custom(&self) -> Option<&[u8]> {
         self.style.strip_prefix(b"format:").or_else(|| self.style.strip_prefix(b"tformat:"))
     }
@@ -316,6 +360,13 @@ impl<H: HashKind> Entry<'_, H> {
                     }
                     b'm' => out.push(b'>'),
                     b'f' => filename(title, out),
+                    b'(' if tail.starts_with(b"describe)") || tail.starts_with(b"describe:") => {
+                        let (_, next) = layout::arguments(rest)?;
+                        let value =
+                            fmt.description.as_ref().ok_or_else(|| Error::unsupported("describe outside log"))?;
+                        out.extend_from_slice(value);
+                        pattern = next;
+                    }
                     b'(' if tail.starts_with(b"trailers") => {
                         let (spec, next) = layout::arguments(rest)?;
                         let args = spec.strip_prefix(b"trailers:").unwrap_or_default();

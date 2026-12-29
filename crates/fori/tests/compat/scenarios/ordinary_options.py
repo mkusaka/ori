@@ -238,6 +238,7 @@ def elapsed_time(r, args, data):
 
 
 prune_empty.observe = elapsed_time
+resolved_filter_branch.observe = elapsed_time
 
 
 cases = {'ordinary.resolved-filter-branch': resolved_filter_branch,

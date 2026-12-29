@@ -203,6 +203,16 @@ impl Item {
         };
         Ok(Self { magic, text, pattern, exact })
     }
+    fn applies(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        if !self.matches(path) {
+            return Ok(false);
+        }
+        if self.magic.requirements.is_empty() {
+            return Ok(true);
+        }
+        let attrs = attrs.ok_or_else(|| Error::invalid("pathspec requires attributes"))?;
+        Ok(self.magic.requirements.iter().all(|r| r.matches(attrs)))
+    }
     fn matches(&self, path: &[u8]) -> bool {
         if self.text.is_empty() {
             return true;
@@ -320,17 +330,23 @@ impl Pathspec {
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }
+    pub fn exclusions(&self) -> Vec<bool> {
+        self.items.iter().map(|item| item.magic.exclude).collect()
+    }
+    /// As if each argument were parsed on its own, including negative-only selection.
+    pub fn mark_matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>, hits: &mut [bool]) -> Result<()> {
+        for (item, hit) in self.items.iter().zip(hits) {
+            if !*hit {
+                *hit = item.applies(path, attrs)? != item.magic.exclude;
+            }
+        }
+        Ok(())
+    }
     pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
         let mut selected = self.only_negative;
         for item in &self.items {
-            if !item.matches(path) {
+            if !item.applies(path, attrs)? {
                 continue;
-            }
-            if !item.magic.requirements.is_empty() {
-                let attrs = attrs.ok_or_else(|| Error::invalid("pathspec requires attributes"))?;
-                if !item.magic.requirements.iter().all(|r| r.matches(attrs)) {
-                    continue;
-                }
             }
             if item.magic.exclude {
                 return Ok(false);

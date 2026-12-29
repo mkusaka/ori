@@ -69,7 +69,7 @@ def verified_index(repo, raw):
     return head, tuple(sorted(groups))
 
 
-def advertised_subset(repo, listing, expected):
+def advertised_subset(repo, listing, expected, previous=None):
     # index-pack can add a pack without refreshing the preceding server-info
     # listing. Retain its precise coverage, not just the packs' existence.
     lines = listing[:-1].splitlines(True)
@@ -84,6 +84,11 @@ def advertised_subset(repo, listing, expected):
             groups.append(tuple(oid for oid, _ in rows))
     except (OSError, RuntimeError, ValueError):
         return listing
+    # A previously complete advertisement was already compared without
+    # ordering. Adding an unadvertised pack cannot make that old ordering
+    # significant. Keep the order check for any rewritten subset.
+    if listing == previous:
+        return 'retained subset', tuple(sorted(groups))
     return 'advertised subset', tuple(groups)
 
 

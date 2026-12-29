@@ -362,7 +362,7 @@ fn process(
                 let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated| {
                     Source::local(cwd, patch, vacated)
                 })?;
-                plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, false).map(|_| ()))?
+                plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
             };
             break;
         }
@@ -835,10 +835,11 @@ fn prepare<H: HashKind>(
     // single physical preimage and only publish the final image per path.
     let mut staged = HashMap::<Vec<u8>, usize>::new();
     let removals = obstructions::Removals::planned(patches);
+    let cycle = !options.three && !options.reject && obstructions::permutation(patches);
     for (patch, style) in patches.iter().zip(styles) {
         options.rules.style = style;
         let opts = &*options;
-        let prior = patch.old.as_ref().and_then(|name| staged.get(name)).copied();
+        let prior = patch.old.as_ref().filter(|_| !cycle).and_then(|name| staged.get(name)).copied();
         let target = patch.new.as_ref().and_then(|name| staged.get(name)).copied();
         if (prior.is_some() || target.is_some()) && (opts.three || opts.reject || patch.copy) {
             return Err(Error::unsupported("overlapping three-way, reject or copy patch"));
@@ -851,7 +852,7 @@ fn prepare<H: HashKind>(
             let earlier = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
             earlier.result.take().map(|(bytes, mode)| Source { identity: earlier.expected, mode: Some(mode), bytes })
         } else {
-            let vacated = target.is_some() || patch.new.as_deref().is_some_and(|name| removals.clears(name));
+            let vacated = cycle || target.is_some() || patch.new.as_deref().is_some_and(|name| removals.clears(name));
             load(patch, vacated)?
         };
         let Some(source) = source else {
@@ -869,7 +870,13 @@ fn prepare<H: HashKind>(
             for change in pending {
                 if let Some(&i) = staged.get(&change.name) {
                     let original = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
-                    original.result = change.result;
+                    // A rename destination may have been seen before its
+                    // source. Keep the destination and attach its old identity.
+                    if cycle && change.result.is_none() {
+                        original.expected = change.expected;
+                    } else {
+                        original.result = change.result;
+                    }
                 } else {
                     staged.insert(change.name.clone(), plan.changes.len());
                     plan.changes.push(change);

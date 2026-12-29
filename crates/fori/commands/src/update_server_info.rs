@@ -31,24 +31,7 @@ fn update<H: HashKind>(ctx: &Context<'_>, force: bool) -> Result<ExitStatus> {
     let refs = repack::server_refs(ctx, &ctx.objects::<H>()?)?;
     let pack_info = layout.objects_dir.join("info/packs");
     let packs = prune_packed::midx_catalogs::<H>(&layout.objects_dir.join("pack"))?;
-    let mut names = Vec::with_capacity(packs.len());
-    for pack in &packs {
-        let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?.as_bytes();
-        if name.contains(&b'\n') {
-            return Err(Error::invalid("newline in pack name"));
-        }
-        names.push(name);
-    }
-    if !force {
-        preserve_order(&pack_info, &mut names);
-    }
-    let mut data = Vec::new();
-    for name in names {
-        data.extend_from_slice(b"P ");
-        data.extend_from_slice(name);
-        data.push(b'\n');
-    }
-    data.push(b'\n');
+    let data = pack_listing(&pack_info, &packs, force)?;
     let info = layout.common_dir.join("info");
     let shared = ctx.storage()?.shared_repository;
     let refs_result = repack::write_info(info.join("refs"), &refs, force, shared);
@@ -60,6 +43,28 @@ fn update<H: HashKind>(ctx: &Context<'_>, force: bool) -> Result<ExitStatus> {
     }
     refs_result.and(packs_result)?;
     Ok(ExitStatus::Success)
+}
+
+pub(super) fn pack_listing<H: HashKind>(path: &Path, packs: &[prune_packed::Pack<H>], force: bool) -> Result<Vec<u8>> {
+    let mut names = Vec::with_capacity(packs.len());
+    for pack in packs {
+        let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?.as_bytes();
+        if name.contains(&b'\n') {
+            return Err(Error::invalid("newline in pack name"));
+        }
+        names.push(name);
+    }
+    if !force {
+        preserve_order(path, &mut names);
+    }
+    let mut data = Vec::new();
+    for name in names {
+        data.extend_from_slice(b"P ");
+        data.extend_from_slice(name);
+        data.push(b'\n');
+    }
+    data.push(b'\n');
+    Ok(data)
 }
 
 // Retain advertised packs ahead of newly discovered ones. A removed pack

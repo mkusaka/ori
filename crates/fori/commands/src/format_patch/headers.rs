@@ -3,6 +3,74 @@
 use fori_core::{Error, Result};
 
 #[derive(Default)]
+pub(super) enum Sender {
+    #[default]
+    Author,
+    Committer,
+    Explicit(Vec<u8>),
+}
+
+impl Sender {
+    pub(super) fn configured(value: Option<&[u8]>) -> Result<Self> {
+        match fori_repo::config_boolean(value) {
+            Ok(true) => Ok(Self::Committer),
+            Ok(false) => Ok(Self::Author),
+            Err(_) => Self::explicit(value.unwrap_or_default()),
+        }
+    }
+
+    pub(super) fn explicit(value: &[u8]) -> Result<Self> {
+        let person = super::Person::parse(value, b"");
+        if person.name.is_empty()
+            || person.email.is_empty()
+            || !value.ends_with(b">")
+            || value.contains(&b'\n')
+            || value.contains(&b'\r')
+        {
+            return Err(Error::invalid("invalid From identity"));
+        }
+        if !value.is_ascii() || person.name.iter().any(|c| b",<>@;:\\\"()[]".contains(c)) {
+            return Err(Error::unsupported("quoted From identity"));
+        }
+        Ok(Self::Explicit(value.to_vec()))
+    }
+
+    pub(super) fn resolve(&self, ctx: &super::Context<'_>) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Author => Ok(None),
+            Self::Explicit(value) => Ok(Some(value.clone())),
+            Self::Committer => {
+                let ident = ctx.repo.config.committer()?;
+                let person = super::Person::parse(&ident, b"");
+                Ok(Some([person.name, b" <", person.email, b">"].concat()))
+            }
+        }
+    }
+}
+
+/// Do this after constructing the shortlog, which groups by original author.
+pub(super) fn sender(header: &mut Vec<u8>, body: &mut Vec<u8>, from: &[u8], cover: bool, force: bool) -> Result<()> {
+    let marker = b"\nFrom: ";
+    let start = header
+        .windows(marker.len())
+        .position(|s| s == marker)
+        .map(|i| i + marker.len())
+        .ok_or_else(|| Error::invalid("missing From header"))?;
+    let original = header
+        .get(start..)
+        .and_then(|tail| tail.split(|&b| b == b'\n').next())
+        .ok_or_else(|| Error::invalid("missing From identity"))?;
+    if !cover && (force || original != from) {
+        let line = [b"From: ".as_slice(), original, b"\n\n"].concat();
+        body.try_reserve(line.len()).map_err(|_| Error::invalid("patch allocation"))?;
+        body.splice(..0, line);
+    }
+    let end = start + original.len();
+    header.splice(start..end, from.iter().copied());
+    Ok(())
+}
+
+#[derive(Default)]
 pub(super) struct Headers {
     other: Vec<u8>,
     to: Vec<u8>,

@@ -257,6 +257,30 @@ fn execute(
         )));
     }
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
+    let group = |name: &[u8]| -> Result<Vec<&[u8]>> {
+        let mut members = Vec::new();
+        for (_, key, value) in config.entries() {
+            if key.strip_prefix(b"remotes.") == Some(name) {
+                let list = value.ok_or_else(|| Error::invalid("remote group requires a value"))?;
+                members.extend(list.split(|b| matches!(b, b' ' | b'\t' | b'\n')).filter(|v| !v.is_empty()));
+            }
+        }
+        Ok(members)
+    };
+    let mut selected_group = None;
+    if !all
+        && !many
+        && let Some(name) = positional.first()
+    {
+        let members = group(name)?;
+        if members.len() > 1 {
+            if positional.len() != 1 {
+                return Err(Error::invalid("fetching a group and specifying refspecs does not make sense"));
+            }
+            selected_group = Some(members);
+            many = true;
+        }
+    }
     if (all || many) && opts.upload.is_some() {
         return Err(Error::unsupported("custom upload-pack with multiple remotes"));
     }
@@ -266,21 +290,25 @@ fn execute(
         }
         let mut selected = if all {
             config::ordered_names(config).collect::<Vec<_>>()
+        } else if let Some(members) = selected_group {
+            members
         } else {
             let known = config::names(config);
-            for &name in &positional {
-                let group = [b"remotes.".as_slice(), name].concat();
-                if config.entries().any(|(_, key, _)| key.eq_ignore_ascii_case(&group)) {
-                    return Err(Error::unsupported("fetch remote group"));
-                }
-                if !known.contains(name) {
+            let mut selected = Vec::new();
+            for name in positional.drain(..) {
+                let members = group(name)?;
+                if !members.is_empty() {
+                    selected.extend(members);
+                } else if known.contains(name) {
+                    selected.push(name);
+                } else {
                     return Err(Error::invalid(format!(
                         "no such remote or remote group: {}",
                         String::from_utf8_lossy(name)
                     )));
                 }
             }
-            std::mem::take(&mut positional)
+            selected
         };
         selected.dedup();
         let mut remotes = Vec::new();
@@ -427,8 +455,17 @@ fn execute(
         None
     };
     let peer = match opts.upload.as_deref() {
-        Some(program) => transfer::open_upload(config, &ctx.cwd, &remote.url, Some(program), None)?,
-        None => transfer::open_remote(config, &ctx.cwd, &remote)?,
+        Some(program) => transfer::open_upload(config, &ctx.cwd, &remote.url, Some(program), None),
+        None => transfer::open_remote(config, &ctx.cwd, &remote),
+    };
+    let peer = match peer {
+        Ok(peer) => peer,
+        Err(error) => {
+            return match layout.format {
+                Format::Sha1 => failed_transfer::<Sha1>(ctx, &opts, error),
+                Format::Sha256 => failed_transfer::<Sha256>(ctx, &opts, error),
+            };
+        }
     };
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
@@ -591,7 +628,22 @@ fn fetch<H: HashKind>(
     let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
-    let (list, session) = Listing::<H>::read(peer)?;
+    let (list, session) = match peer {
+        transfer::source::Peer::Wire(peer)
+            if peer.http_v2()
+                && opts.tags == Tags::None
+                && opts.prune != Some(true)
+                && !specs.is_empty()
+                && specs.iter().all(|spec| spec.destination.is_none() && Id::<H>::from_hex(spec.source).is_some()) =>
+        {
+            let session = peer.by_id::<H>().map_err(transfer::transport_error)?;
+            (Listing::default(), transfer::source::Download::Wire(session))
+        }
+        peer => match Listing::<H>::read(peer) {
+            Ok(listing) => listing,
+            Err(error) => return failed_transfer::<H>(ctx, &opts, error),
+        },
+    };
     let shallow =
         ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?;
     if (opts.depth.is_some() || shallow) && !session.supports_depth() {
@@ -744,7 +796,8 @@ fn fetch<H: HashKind>(
             });
             pack
         }
-        Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+        Err(error) if !bundle => return failed_transfer::<H>(ctx, &opts, error),
+        Err(error) if matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
         failure => {
             if let Err(error) = failure {
                 eprintln!("error: {error}");
@@ -1049,6 +1102,25 @@ fn report<H: HashKind>(
             );
         }
     }
+}
+
+// Git opens FETCH_HEAD before reading the advertisement. A failed wire
+// transfer still invalidates yesterday's result; a preflight refusal must not.
+fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error) -> Result<ExitStatus> {
+    if !opts.no_head
+        && !opts.dry_run
+        && !opts.append
+        && (matches!(error.reason(), fori_core::Reason::Io { .. } | fori_core::Reason::Corrupt(_))
+            || matches!(error.reason(), fori_core::Reason::Invalid(message) if message == transfer::INITIAL_CONTACT))
+        && let Err(open) = fetch_head::<H>(ctx, &[], b"", false)
+    {
+        if matches!(open.reason(), fori_core::Reason::Io { .. }) {
+            eprintln!("error: {open}");
+            return Ok(ExitStatus::Negative);
+        }
+        return Err(open);
+    }
+    Err(error)
 }
 
 fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {

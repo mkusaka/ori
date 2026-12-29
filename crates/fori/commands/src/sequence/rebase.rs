@@ -198,7 +198,13 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     {
         return Err(Error::unsupported("apply backend rebase"));
     }
-    if other.is_some() && (update_refs || root) {
+    if root {
+        if other.is_some() {
+            return Err(Error::invalid("too many rebase arguments"));
+        }
+        other = upstream.take();
+    }
+    if other.is_some() && update_refs {
         return Err(Error::unsupported("combined rebase branch options"));
     }
     // An editor may turn any pick into a reword or squash. Check the
@@ -217,7 +223,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     if keep_base && (onto.is_some() || root) || root && fork_point {
         return Err(Error::invalid("incompatible rebase base options"));
     }
-    if root && (upstream.is_some() || (onto.is_none() && (force || author_date || signoff))) {
+    if root && onto.is_none() && (force || author_date || signoff) {
         return Err(Error::unsupported("root rebase options"));
     }
     if upstream == Some(b"") {
@@ -608,6 +614,11 @@ fn invalid_exec(commands: &[&[u8]]) -> Option<&'static str> {
     })
 }
 
+fn reflog_action() -> std::borrow::Cow<'static, [u8]> {
+    use std::borrow::Cow;
+    std::env::var_os("GIT_REFLOG_ACTION").map_or(Cow::Borrowed(b"rebase"), |s| Cow::Owned(s.into_encoded_bytes()))
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(
@@ -637,9 +648,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         eprintln!("error: {message}");
         return Ok(ExitStatus::Failure);
     }
-    let env = std::env::var_os("GIT_REFLOG_ACTION");
-    request.action =
-        if action.is_empty() { env.as_deref().map_or(b"rebase".as_slice(), OsStrExt::as_bytes) } else { action };
+    let env = reflog_action();
+    request.action = if action.is_empty() { &env } else { action };
     check_operation(ctx, !action.is_empty())?;
     let refs = refs::store::<H>(ctx)?;
     let objects = ctx.objects::<H>()?;
@@ -736,11 +746,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     };
     let mut ids = Vec::new();
     let mut join = None;
-    let mut exclude: Vec<_> = upstream.into_iter().collect();
+    // With --root --onto, upstream is absent from the hook and help text,
+    // but the real destination still excludes reachable and equivalent picks.
+    let range_base = upstream.or_else(|| (request.root && synthetic.is_none()).then_some(onto));
+    let mut exclude: Vec<_> = range_base.into_iter().collect();
+    let keep_name;
     if request.keep_base {
         let bases = graph.merge_bases(before, &exclude)?;
         let [base] = bases.as_slice() else { return Err(Error::invalid("need exactly one merge base")) };
         onto = *base;
+        if request.apply {
+            keep_name = [request.upstream, b"...", short].concat();
+            request.onto = &keep_name;
+        }
     }
     let mut restriction = None;
     if request.fork_point {
@@ -860,7 +878,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     }
     ids.reverse();
     if !request.merges {
-        equivalent::filter(ctx, &machine, &request, &mut graph, before, upstream, &mut ids)?;
+        equivalent::filter(ctx, &machine, &request, &mut graph, before, range_base, &mut ids)?;
     }
     let mut pending = fori_diff::merge::Plan::default();
     let tree = if let Some((empty, _)) = &synthetic {

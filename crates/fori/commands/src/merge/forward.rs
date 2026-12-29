@@ -158,7 +158,8 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bo
 
 fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
-    if !pull && refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
+    let store = refs::store::<H>(ctx)?;
+    if !pull && store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
         return Err(Error::unsupported("operation in progress"));
     }
     let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
@@ -173,15 +174,18 @@ fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Sn
         return Err(Error::invalid("Exiting because of an unresolved conflict."));
     }
     let marker = layout.git_dir.join("MERGE_HEAD");
+    let hint = if advice { "\nPlease, commit your changes before you merge." } else { "" };
     if marker.try_exists().map_err(|e| Error::io("stat", marker, e))? {
-        let hint = if advice { "\nPlease, commit your changes before you merge." } else { "" };
         return Err(Error::invalid(format!("You have not concluded your merge (MERGE_HEAD exists).{hint}")));
     }
-    for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
-        let path = layout.git_dir.join(file);
-        if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
-            return Err(Error::unsupported("operation in progress"));
-        }
+    // Unlike MERGE_HEAD, CHERRY_PICK_HEAD lives in the reference backend.
+    if store.read(RefName::new(b"CHERRY_PICK_HEAD")?)?.is_some() {
+        return Err(Error::invalid(format!(
+            "You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).{hint}"
+        )));
+    }
+    if store.read(RefName::new(b"REVERT_HEAD")?)?.is_some() {
+        return Err(Error::unsupported("operation in progress"));
     }
     Ok(snapshot)
 }

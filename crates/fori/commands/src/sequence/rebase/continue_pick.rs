@@ -316,14 +316,14 @@ impl<H: HashKind> Resolution<H> {
             _ => self.parent.as_slice(),
         };
         let id = record::write(ctx, machine.objects, self.tree, parents, &self.author, &text)?;
-        let action: &[u8] = match self.purpose {
-            Purpose::Continue | Purpose::ContinueEdit | Purpose::ContinueFold => b"rebase (continue): ",
-            Purpose::Reword if self.second.is_some() => b"rebase (merge): ",
-            Purpose::Reword => b"rebase (reword): ",
-            Purpose::Squash => b"rebase (squash): ",
-            Purpose::Fixup => b"rebase (fixup): ",
+        let verb: &[u8] = match self.purpose {
+            Purpose::Continue | Purpose::ContinueEdit | Purpose::ContinueFold => b" (continue): ",
+            Purpose::Reword if self.second.is_some() => b" (merge): ",
+            Purpose::Reword => b" (reword): ",
+            Purpose::Squash => b" (squash): ",
+            Purpose::Fixup => b" (fixup): ",
         };
-        let log = [action, title].concat();
+        let log = [super::reflog_action().as_ref(), verb, title].concat();
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if self.purpose == Purpose::ContinueFold {

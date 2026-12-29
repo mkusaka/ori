@@ -19,6 +19,7 @@ struct Display {
     topics: bool,
     no_name: bool,
     more: usize,
+    reflog: Option<(usize, usize)>,
     date: bool,
     local: bool,
     remote: bool,
@@ -46,6 +47,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--date-order" => show.date = true,
             b"--topo-order" => show.date = false,
             b"--more" => show.more = 1,
+            b"--no-topo-order" | b"--no-date-order" | b"--no-reflog" => {
+                eprintln!(
+                    "error: unknown option `{}'",
+                    String::from_utf8_lossy(arg.trim_ascii_start().strip_prefix(b"--").unwrap_or(arg))
+                );
+                return Ok(ExitStatus::Usage);
+            }
+            b"--reflog" | b"-g" => show.reflog = Some((4, 0)),
+            _ if arg.starts_with(b"--reflog=") => {
+                let mut parts = arg.strip_prefix(b"--reflog=").unwrap_or_default().splitn(2, |&b| b == b',');
+                let parse = |raw: &[u8]| {
+                    std::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .ok_or_else(|| Error::unsupported("show-branch reflog position"))
+                };
+                let count = parse(parts.next().unwrap_or_default())?;
+                let base = parts.next().map(parse).transpose()?.unwrap_or_default();
+                show.reflog = Some((if count == 0 { 4 } else { count }, base));
+            }
             b"-a" | b"--all" => {
                 show.local = true;
                 show.remote = true;
@@ -63,13 +84,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => show.names.push(arg.to_vec()),
         }
     }
-    if (show.list || show.more != 0) && (show.bases || show.independent) {
+    if (show.list || show.more != 0 || show.reflog.is_some()) && (show.bases || show.independent) {
         writeln!(
             std::io::stderr(),
             "usage: git show-branch [--more=<n> | --list | --independent | --merge-base] [<rev>...]"
         )
         .map_err(output_error)?;
         return Ok(ExitStatus::Usage);
+    }
+    if show.reflog.is_some() && (show.more != 0 || show.local || show.remote || show.current) {
+        let other = if show.current { "--current" } else { "--all/--remotes/--independent/--merge-base" };
+        return Err(Error::invalid(format!("options '--reflog' and '{other}' cannot be used together")));
     }
     match ctx.repo.layout.format {
         Format::Sha1 => show.render::<Sha1>(ctx),
@@ -103,6 +128,7 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
 struct Paint {
     bits: u32,
     source: usize,
+    priority: usize,
     depth: usize,
 }
 
@@ -119,7 +145,33 @@ impl Display {
     fn render<H: HashKind>(mut self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
         let head = revision::head::<H>(&ctx.repo.layout)?;
-        self.local |= self.names.is_empty() && !self.remote;
+        self.local |= self.names.is_empty() && !self.remote && self.reflog.is_none();
+        let mut tips = Vec::new();
+        let mut descriptions = Vec::new();
+        if let Some((count, base)) = self.reflog {
+            if self.names.len() > 1 {
+                return Err(Error::invalid("--reflog option needs one branch name"));
+            }
+            if count > 26 {
+                return Err(Error::invalid("only 26 entries can be shown at one time."));
+            }
+            let label = self.names.pop().unwrap_or_else(|| head.name.clone());
+            let name = revision::resolve::<H>(ctx, &label)?.name.ok_or_else(|| Error::invalid("no such ref"))?;
+            let log = revision::refs::<H>(&ctx.repo.layout)?.reflog(fori_refs::RefName::new(&name)?)?;
+            for (position, entry) in log.checked_entries().rev().enumerate().skip(base).take(count) {
+                let entry = entry?;
+                let mut title = label.clone();
+                write!(title, "@{{{position}}}").map_err(output_error)?;
+                self.names.push(title);
+                tips.push(entry.new);
+                let mut description = vec![b'('];
+                let stamp = format!("{} +0000", entry.timestamp);
+                crate::for_each_ref::object::date_value(stamp.as_bytes(), b"relative", &mut description)?;
+                description.extend_from_slice(b") ");
+                description.extend_from_slice(if entry.message.is_empty() { b"(none)" } else { entry.message });
+                descriptions.push(description);
+            }
+        }
         for (enabled, prefix) in [(self.local, b"refs/heads/".as_slice()), (self.remote, b"refs/remotes/")] {
             if !enabled {
                 continue;
@@ -149,7 +201,9 @@ impl Display {
         if self.names.len() > 26 {
             return Err(Error::unsupported("show-branch column limit"));
         }
-        let tips = self.names.iter().map(|n| ranges::commit(ctx, &store, n)).collect::<Result<Vec<_>>>()?;
+        if self.reflog.is_none() {
+            tips = self.names.iter().map(|n| ranges::commit(ctx, &store, n)).collect::<Result<Vec<_>>>()?;
+        }
         let mut history = ranges::history(ctx, &store)?;
         if self.bases {
             let ids = history.octopus(&tips)?;
@@ -195,7 +249,7 @@ impl Display {
             if selected {
                 current = Some(i);
             }
-            active.entry(id).or_insert(Paint { bits: 0, source: i, depth: 0 }).bits |= 1 << i;
+            active.entry(id).or_insert(Paint { bits: 0, source: i, priority: 0, depth: 0 }).bits |= 1 << i;
             if columns || self.list {
                 line.clear();
                 if !self.list {
@@ -215,8 +269,12 @@ impl Display {
                 line.extend_from_slice(b" [");
                 line.extend_from_slice(name);
                 line.extend_from_slice(b"] ");
-                store.read(&id, &mut raw)?;
-                subject(Commit::<H>::parse(&raw)?.message(), &mut line);
+                if let Some(description) = descriptions.get(i) {
+                    line.extend_from_slice(description);
+                } else {
+                    store.read(&id, &mut raw)?;
+                    subject(Commit::<H>::parse(&raw)?.message(), &mut line);
+                }
                 ctx.line(&line)?;
             }
         }
@@ -231,7 +289,7 @@ impl Display {
         // The seen list prepends tips, so equal timestamps prefer the last argument.
         let mut walk_tips = tips;
         walk_tips.reverse();
-        for next in history.walk(&walk_tips, Options { order, ..Default::default() })? {
+        for (position, next) in history.walk(&walk_tips, Options { order, ..Default::default() })?.enumerate() {
             let id = next?;
             let paint = active.remove(&id).ok_or_else(|| Error::corrupt("unpainted show-branch row"))?;
             store.read(&id, &mut raw)?;
@@ -240,10 +298,20 @@ impl Display {
             for (index, parent) in commit.parents().enumerate() {
                 merge |= index != 0;
                 let depth = paint.depth.saturating_add(1);
-                let next = active.entry(parent).or_insert(Paint { bits: 0, source: paint.source, depth });
+                // The first tip encountered claims its entire first-parent
+                // chain, even where another tip has a shorter route.
+                let priority = if index != 0 {
+                    usize::MAX
+                } else if paint.depth == 0 {
+                    position
+                } else {
+                    paint.priority
+                };
+                let next = active.entry(parent).or_insert(Paint { bits: 0, source: paint.source, priority, depth });
                 next.bits |= paint.bits;
-                if depth < next.depth {
+                if next.depth != 0 && priority < next.priority {
                     next.source = paint.source;
+                    next.priority = priority;
                     next.depth = depth;
                 }
             }

@@ -67,6 +67,11 @@ pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>)
 // already have inserted this separator ahead of the conflict list.
 const CUT: &[u8] = b"# ------------------------ >8 ------------------------\n";
 
+pub(super) fn append_cut(text: &mut Vec<u8>) {
+    text.extend_from_slice(CUT);
+    text.extend_from_slice(b"# Do not modify or remove the line above.\n# Everything below it will be ignored.\n");
+}
+
 fn cut_at(text: &[u8]) -> usize {
     text.split_inclusive(|&b| b == b'\n').take_while(|&line| line != CUT).map(<[u8]>::len).sum()
 }
@@ -88,8 +93,7 @@ fn template<H: HashKind>(
     }
     // Editor instructions from Git builtin/commit.c and wt-status.c.
     if scissors && cut_at(text) == text.len() {
-        text.extend_from_slice(CUT);
-        text.extend_from_slice(b"# Do not modify or remove the line above.\n# Everything below it will be ignored.\n");
+        append_cut(text);
     }
     text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n");
     if !scissors {

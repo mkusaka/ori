@@ -98,6 +98,36 @@ fn quiet_pack_counts_the_objects_in_the_output() -> io::Result<()> {
 }
 
 #[test]
+fn event_directory_reports_overflow_once() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("fori-trace-limit-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let run = || {
+        client()
+            .env("GIT_TRACE2_EVENT", &dir)
+            .env("GIT_TRACE2_EVENT_BRIEF", "1")
+            .env("GIT_TRACE2_MAX_FILES", "1")
+            .arg("version")
+            .output()
+    };
+    let sentinel = dir.join("git-trace2-discard");
+    assert!(run()?.status.success());
+    let text = fs::read_to_string(&sentinel)?;
+    assert!(run()?.status.success());
+    assert_eq!(fs::read_to_string(&sentinel)?, text);
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    fs::remove_dir_all(dir)?;
+    let mut lines = text.lines();
+    for kind in ["version", "too_many_files", "start"] {
+        let line = lines.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+        assert!(line.starts_with(&format!("{{\"event\":\"{kind}\",")), "{line}");
+        if kind == "too_many_files" {
+            assert!(line.ends_with(r#""thread":"main"}"#), "{line}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn refusal_does_not_touch_destinations() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("fori-trace-{}", std::process::id()));
     fs::create_dir(&dir)?;

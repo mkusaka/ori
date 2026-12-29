@@ -223,7 +223,7 @@ pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) 
     options.credentials = Some(crate::credential::http_login(config, cwd, url)?);
     if options.proxy.contains(&b'@') {
         let mut proxy = crate::credential::http_login(config, cwd, &options.proxy)?;
-        options.proxy_login = proxy.fill(b"").map_err(super::transport_error)?;
+        options.proxy_login = proxy.fill(b"Basic").map_err(super::transport_error)?;
         options.proxy = super::anonymize(&options.proxy).into_owned();
     }
     Ok(options)

@@ -172,6 +172,23 @@ def directory_collision(r, merge=None, absorb=False):
     yield step('diff-files', '--raw')
 
 
+def reconnect(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/file', b'retained\n')
+    r.setup('-C', 'sub', 'add', 'file')
+    r.setup('-C', 'sub', 'commit', '-qm', 'first')
+    r.setup('submodule', 'add', '--name', 'stored', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('submodule', 'absorbgitdirs', 'sub')
+    r.setup('submodule', 'deinit', '-f', 'sub')
+    yield step('submodule', 'update', '--init')
+    yield step('-C', 'sub', 'rev-parse', 'HEAD')
+    r.setup('submodule', 'deinit', '-f', 'sub')
+    (r.base / 'repo/sub').rmdir()
+    yield step('submodule', 'update', '--init')
+    yield step('status', '-su')
+
+
 def recursive_checkout(r):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     for text in ('first', 'second'):
@@ -292,6 +309,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.absorb-replace': lambda r: directory_collision(r, absorb=True),
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
+         'nested.reconnect': reconnect,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),

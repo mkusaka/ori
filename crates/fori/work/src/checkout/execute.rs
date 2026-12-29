@@ -452,12 +452,14 @@ impl Worktree {
         }
     }
 
-    fn mkdir(&self, name: &[u8]) -> Result<()> {
-        self.at(name, |dir, leaf| match fs::mkdirat(dir, leaf, Mode::from_raw_mode(0o777)) {
+    fn mkdir<'a>(&self, name: &'a [u8], parent: &mut Option<(&'a [u8], OwnedFd)>) -> Result<()> {
+        let failed = |e: Errno| Error::io("create directory", path(name), e.into());
+        let (dir, leaf) = self.sibling(name, parent).map_err(failed)?;
+        match fs::mkdirat(dir, leaf, Mode::from_raw_mode(0o777)) {
             Err(Errno::EXIST) => fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()).map(drop),
             result => result,
-        })
-        .map_err(|e| Error::io("create directory", path(name), e.into()))
+        }
+        .map_err(failed)
     }
 
     pub fn write_delayed<H: HashKind>(
@@ -477,7 +479,7 @@ impl Worktree {
                 return Err(Error::invalid("delayed checkout parent changed"));
             };
             self.replace_alias(*prior, parent, *stat)?;
-            self.mkdir(parent.as_bytes())?;
+            self.mkdir(parent.as_bytes(), &mut None)?;
         }
         if !matches!(mode, 0o100644 | 0o100755) {
             return Err(Error::invalid("delayed checkout mode"));
@@ -526,6 +528,22 @@ impl Worktree {
         self.regular(name, mode, data, parallel, &mut None)
     }
 
+    fn open_parent(&self, prefix: &[u8]) -> rustix::io::Result<OwnedFd> {
+        let options = flags() | OFlags::DIRECTORY;
+        // Ask the kernel to check every component in one walk. Old kernels,
+        // restricted containers and paths longer than PATH_MAX still use
+        // one no-follow descriptor per component, never plain openat(path).
+        #[cfg(target_os = "linux")]
+        if self.bulk && prefix.contains(&b'/') {
+            let resolve = fs::ResolveFlags::BENEATH | fs::ResolveFlags::NO_SYMLINKS;
+            match fs::openat2(&self.root, prefix, options, Mode::empty(), resolve) {
+                Err(Errno::NOSYS | Errno::PERM | Errno::NAMETOOLONG) => (),
+                result => return result,
+            }
+        }
+        self.at(prefix, |dir, part| fs::openat(dir, part, options, Mode::empty()))
+    }
+
     // Share one no-follow parent among adjacent siblings. Never carry it
     // across pruning, a filter callback or a delayed response.
     fn sibling<'a, 'fd>(
@@ -539,8 +557,7 @@ impl Worktree {
         let (prefix, tail) = name.split_at(split);
         let leaf = tail.strip_prefix(b"/").ok_or(Errno::INVAL)?;
         if parent.as_ref().is_none_or(|(p, _)| *p != prefix) {
-            let fd = self.at(prefix, |dir, part| fs::openat(dir, part, flags() | OFlags::DIRECTORY, Mode::empty()))?;
-            *parent = Some((prefix, fd));
+            *parent = Some((prefix, self.open_parent(prefix)?));
         }
         let (_, fd) = parent.as_ref().ok_or(Errno::INVAL)?;
         Ok((fd.as_fd(), leaf))
@@ -780,9 +797,11 @@ impl Worktree {
                 self.prune_parents(name);
             }
         }
+        let mut parent = None;
         for name in &plan.directories {
-            self.mkdir(name.as_bytes())?;
+            self.mkdir(name.as_bytes(), &mut parent)?;
         }
+        drop(parent);
         let workers = self.writers(plan.files.len());
         let parallel = workers > 1;
         let mut failure = None;

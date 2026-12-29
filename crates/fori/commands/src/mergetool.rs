@@ -43,11 +43,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-gui" => gui = Some(false),
             b"-t" | b"--tool" => name = Some(args.next().ok_or_else(|| Error::invalid("missing tool"))?.as_bytes()),
             b"--" => break,
-            other => name = Some(other.strip_prefix(b"--tool=").ok_or_else(|| Error::unsupported("mergetool option"))?),
+            other => {
+                name = Some(other.strip_prefix(b"--tool=").ok_or_else(|| Error::refused_option("mergetool", other))?)
+            }
         }
     }
-    let paths =
-        args.map(|arg| crate::add::normalize(&ctx.repo.layout.prefix, arg.as_bytes())).collect::<Result<Vec<_>>>()?;
+    let paths = args
+        .map(|arg| {
+            crate::add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()).map_err(|err| match err.reason() {
+                fori_core::Reason::Unsupported(reason) => Error::refused(format_args!("mergetool: {reason}")),
+                _ => err,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let gui = match gui {
         Some(v) => v,
         None if config.get("mergetool.guidefault").is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) => {
@@ -58,23 +66,38 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let tool = name
         .or_else(|| gui.then(|| config.get("merge.guitool")).flatten())
         .or_else(|| config.get("merge.tool"))
-        .ok_or_else(|| Error::unsupported("automatic merge tool discovery"))?;
-    let tool = std::str::from_utf8(tool).map_err(|_| Error::unsupported("non-UTF-8 merge tool name"))?;
+        .ok_or_else(|| Error::refused("mergetool: set merge.tool or --tool"))?;
+    let tool =
+        std::str::from_utf8(tool).map_err(|_| Error::refused("mergetool --tool or merge.tool: non-UTF-8 name"))?;
     let cmd = config
         .get(&format!("mergetool.{tool}.cmd"))
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::unsupported("unconfigured merge command"))?;
+        .ok_or_else(|| Error::refused(format_args!("mergetool.{}.cmd is not configured", tool.escape_debug())))?;
     let hidden =
         config.boolean(&format!("mergetool.{tool}.hideresolved"), config.boolean("mergetool.hideresolved", false)?)?;
-    if prompt
-        || hidden
-        || !config.boolean(&format!("mergetool.{tool}.trustexitcode"), false)?
-        || config.boolean("mergetool.writetotemp", false)?
-        || config.boolean("mergetool.keeptemporaries", false)?
-        || config.boolean("core.sparsecheckout", false)?
-        || config.raw("diff.orderfile").is_some()
-    {
-        return Err(Error::unsupported("mergetool prompting, ordering, conversion or temporary file policy"));
+    if prompt {
+        return Err(Error::refused("mergetool --prompt or mergetool.prompt"));
+    }
+    if hidden {
+        return Err(Error::refused(format_args!(
+            "mergetool.{}.hideResolved or mergetool.hideResolved",
+            tool.escape_debug()
+        )));
+    }
+    if !config.boolean(&format!("mergetool.{tool}.trustexitcode"), false)? {
+        return Err(Error::refused(format_args!("mergetool.{}.trustExitCode must be true", tool.escape_debug())));
+    }
+    for (key, label) in [
+        ("mergetool.writetotemp", "mergetool.writeToTemp"),
+        ("mergetool.keeptemporaries", "mergetool.keepTemporaries"),
+        ("core.sparsecheckout", "core.sparseCheckout"),
+    ] {
+        if config.boolean(key, false)? {
+            return Err(Error::refused(label));
+        }
+    }
+    if config.raw("diff.orderfile").is_some() {
+        return Err(Error::refused("mergetool with diff.orderFile"));
     }
     let plan = Tool {
         name: tool.to_owned(),
@@ -136,11 +159,14 @@ fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsStr
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) -> Result<ExitStatus> {
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some()
-        || paths.iter().any(|p| p.iter().any(|b| b":*?[\\".contains(b)))
-        || paths.is_empty() && ctx.repo.layout.git_dir.join("MERGE_RR").exists()
-    {
-        return Err(Error::unsupported("sparse, patterned or rerere mergetool"));
+    if base.index.extension(b"sdir").is_some() {
+        return Err(Error::refused("mergetool: sparse index (sdir)"));
+    }
+    if paths.iter().any(|p| p.iter().any(|b| b":*?[\\".contains(b))) {
+        return Err(Error::refused("mergetool: non-literal pathspec"));
+    }
+    if paths.is_empty() && ctx.repo.layout.git_dir.join("MERGE_RR").exists() {
+        return Err(Error::refused("mergetool: pending rerere (MERGE_RR)"));
     }
     let mut selected = None;
     for slot in base.index.slots() {
@@ -149,7 +175,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
             continue;
         }
         if selected.replace(e.path).is_some_and(|s| s != e.path) {
-            return Err(Error::unsupported("multiple merge tool paths"));
+            return Err(Error::refused("mergetool: multiple paths"));
         }
     }
     let Some(path) = selected else {
@@ -158,20 +184,20 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     };
     RepoPath::checked(path, true, true)?;
     let Some(Stages([ancestor, Some(local), Some(remote)])) = Stages::lookup(&base, path)? else {
-        return Err(Error::unsupported("deleted merge tool input"));
+        return Err(Error::refused("mergetool: deleted input"));
     };
     if path.contains(&b'/')
         || !ctx.repo.layout.prefix.is_empty()
         || [ancestor, Some(local), Some(remote)].into_iter().flatten().any(|v| v.mode != 0o100644)
     {
-        return Err(Error::unsupported("nonregular or nested merge tool path"));
+        return Err(Error::refused("mergetool: nonregular or nested path"));
     }
     let path = path.to_vec();
     let root = ctx.root()?.to_owned();
     let merged = OsStr::from_bytes(&path);
     let orig = root.join(OsString::from_vec([path.as_slice(), b".orig"].concat()));
     if tool.backup && orig.symlink_metadata().is_ok() {
-        return Err(Error::unsupported("existing mergetool backup"));
+        return Err(Error::refused("mergetool.keepBackup: .orig already exists"));
     }
     let store = ctx.objects::<H>()?;
     let read = |id: &fori_core::Id<H>, data: &mut Vec<u8>| match store.read(id, data)? {
@@ -182,13 +208,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     let policy = index::policy(ctx)?;
     let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, read)?;
     if cleaner.would_convert(&path)? {
-        return Err(Error::unsupported("merge tool conversion"));
+        return Err(Error::refused("mergetool: worktree conversion in .gitattributes"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
     let mut before = Vec::new();
     let stat = cleaner.read_raw_stat(&path, &mut before)?.ok_or_else(|| Error::invalid("missing merge destination"))?;
     if stat.mode & 0o170000 != 0o100000 || stat.nlink != 1 {
-        return Err(Error::unsupported("nonregular or hard-linked merge destination"));
+        return Err(Error::refused("mergetool: nonregular or hard-linked destination"));
     }
     let mut left = Vec::new();
     let mut right = Vec::new();

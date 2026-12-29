@@ -113,7 +113,7 @@ impl Tool {
                 .filter_map(|k| config.get(k))
                 .find(|s| !s.is_empty())
                 .map(OsStr::from_bytes)
-                .ok_or_else(|| Error::unsupported("automatic difftool discovery"))?
+                .ok_or_else(|| Error::refused("difftool: set diff.tool or --tool"))?
         };
         let launch = if let Some(script) = setting(config, name, b".cmd").filter(|s| !s.is_empty()) {
             Launcher::Custom(script.to_owned())
@@ -126,7 +126,10 @@ impl Tool {
             };
             Launcher::Binary(setting(config, name, b".path").filter(|s| !s.is_empty()).unwrap_or(default).to_owned())
         } else {
-            return Err(Error::unsupported("unconfigured diff tool"));
+            return Err(Error::refused(format_args!(
+                "difftool.{}.cmd is not configured",
+                name.as_bytes().escape_ascii()
+            )));
         };
         Ok(Self { name: name.to_owned(), launch, prompt, explicit_prompt, explicit_tool, gui, trust })
     }
@@ -289,20 +292,20 @@ pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Re
             b"--no-prompt" | b"-y" => prompt = Some(false),
             b"--prompt" => prompt = Some(true),
             b"--" => break,
-            _ => return Err(Error::unsupported("standalone difftool option")),
+            _ => return Err(Error::refused_option("difftool", arg.as_bytes())),
         }
     }
     let (Some(left), Some(right), None) = (args.next(), args.next(), args.next()) else {
-        return Err(Error::unsupported("standalone difftool operands"));
+        return Err(Error::refused("difftool --no-index needs exactly two files"));
     };
     if !no_index || left == "-" || right == "-" {
-        return Err(Error::unsupported("standalone difftool needs two files and --no-index"));
+        return Err(Error::refused("difftool outside a repository needs --no-index and two files, not stdin"));
     }
     let open = |name: &OsStr| {
         let path = ctx.cwd.join(name);
         let meta = path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?;
         if !meta.is_file() {
-            return Err(Error::unsupported("nonregular no-index operand"));
+            return Err(Error::refused("difftool --no-index: nonregular file"));
         }
         let file = std::fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
         Ok((file, meta.len(), meta.permissions().mode() & 0o100))

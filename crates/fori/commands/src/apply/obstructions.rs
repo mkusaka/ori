@@ -33,6 +33,16 @@ impl<'a> Removals<'a> {
     }
 }
 
+/// Each occupied destination in a rename cycle has exactly one source.
+/// Do not let a duplicate destination or a partial chain bypass checks.
+pub(super) fn permutation(patches: &[Patch<'_>]) -> bool {
+    if patches.len() < 2 || !patches.iter().all(|p| p.rename && !p.copy && p.old != p.new) {
+        return false;
+    }
+    let mut sources: HashSet<_> = patches.iter().filter_map(|p| p.old.as_deref()).collect();
+    sources.len() == patches.len() && patches.iter().all(|p| p.new.as_deref().is_some_and(|name| sources.remove(name)))
+}
+
 pub(super) fn check(root: &Path, changes: &[Change]) -> Result<()> {
     let mut deleted = HashSet::new();
     let mut dirs = HashSet::new();

@@ -151,7 +151,7 @@ fn record(ctx: &Context<'_>, latest: u64) -> Result<()> {
 
 pub(crate) fn update<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
-    let Some(uri) = config.get("fetch.bundleuri") else { return Ok(()) };
+    let Some(uri) = config.get("fetch.bundleuri").filter(|uri| !uri.is_empty()) else { return Ok(()) };
     let after =
         config.get("fetch.bundlecreationtoken").and_then(|v| std::str::from_utf8(v).ok()?.parse().ok()).unwrap_or(0);
     let Some(seed) = load(config, &ctx.cwd, uri, &ctx.repo.layout.objects_dir, after)? else { return Ok(()) };

@@ -50,7 +50,7 @@ fn browse(config: &Config, cwd: &Path, mut args: &[OsString]) -> Result<ExitStat
         .filter(|v| !v.is_empty())
         .or_else(|| key.and_then(|k| config.get(std::str::from_utf8(k).ok()?)).filter(|v| !v.is_empty()))
         .or_else(|| config.get("web.browser").filter(|v| !v.is_empty()))
-        .ok_or_else(|| Error::unsupported("automatic browser selection"))?;
+        .ok_or_else(|| Error::refused("web--browse: set web.browser or --browser"))?;
     launch(config, cwd, browser, args)
 }
 
@@ -61,15 +61,19 @@ pub(crate) fn launch(config: &Config, cwd: &Path, browser: &[u8], urls: &[OsStri
     };
     let mut command = match browser {
         b"w3m" | b"elinks" | b"links" | b"lynx" | b"open" | b"cygstart" | b"xdg-open" => {
-            let path = setting(b".path").ok_or_else(|| Error::unsupported("unconfigured browser path"))?;
+            let path = setting(b".path").ok_or_else(|| {
+                Error::refused(format_args!("browser.{}.path is not configured", browser.escape_ascii()))
+            })?;
             Command::new(OsStr::from_bytes(path))
         }
         b"firefox" | b"iceweasel" | b"seamonkey" | b"iceape" | b"chrome" | b"google-chrome" | b"chromium"
         | b"chromium-browser" | b"konqueror" | b"opera" | b"dillo" | b"start" => {
-            return Err(Error::unsupported("special browser launcher"));
+            return Err(Error::refused(format_args!("web--browse --browser={}", browser.escape_ascii())));
         }
         _ => {
-            let script = setting(b".cmd").ok_or_else(|| Error::unsupported("unconfigured browser command"))?;
+            let script = setting(b".cmd").ok_or_else(|| {
+                Error::refused(format_args!("browser.{}.cmd is not configured", browser.escape_ascii()))
+            })?;
             let mut body = OsStr::from_bytes(script).to_owned();
             body.push(" \"$@\"");
             let mut sh = Command::new("/bin/sh");

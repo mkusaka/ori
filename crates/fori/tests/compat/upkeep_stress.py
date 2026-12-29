@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from time import monotonic, sleep
 
+from platform_full import WRITES, sites
 from run import Repo
 from scenarios import seed
 from upkeep_storage import objects
@@ -154,8 +155,9 @@ def writers(repo, fori, seconds):
 
 # Signal on syscall entry, once per occurrence. The next boundary exercises
 # interruption after the previous change. Do not require internal test hooks.
+DATA = (*WRITES.split(','), 'ftruncate')
 BOUNDARIES = ('rename', 'renameat', 'renameat2', 'link', 'linkat', 'unlink',
-              'unlinkat', 'fsync', 'fdatasync', 'mkdir', 'mkdirat', 'rmdir')
+              'unlinkat', 'mkdir', 'mkdirat', 'rmdir', *DATA)
 
 
 def kill(repo, fori):
@@ -179,12 +181,13 @@ def kill(repo, fori):
     saved = repo.base / 'saved'
     shutil.copytree(repo.root, saved)
     log = repo.base / 'trace'
-    trace = ['-qq', '-o', str(log), '-e', 'trace=' + ','.join(BOUNDARIES)]
-    cases = [('gc', '--no-detach'), ('repack', '-Ad'), ('repack', '--cruft', '-d'),
+    trace = ['-qq', '-y', '-o', str(log), '-e', 'trace=' + ','.join(BOUNDARIES)]
+    cases = [('gc', '--no-detach'), ('maintenance', 'run', '--task=gc', '--no-detach'),
+             ('repack', '-Ad'), ('repack', '-adb'), ('repack', '--cruft', '-d'),
              ('prune', '--expire=2.weeks.ago'), ('multi-pack-index', 'write', '--bitmap'),
              ('commit-graph', 'write', '--reachable', '--split', '--changed-paths')]
     for cmd in cases:
-        required = initial - expired if cmd[0] in ('gc', 'prune') else initial
+        required = initial - expired if cmd[0] in ('gc', 'maintenance', 'prune') else initial
 
         def run(extra):
             shutil.rmtree(repo.root)
@@ -196,13 +199,25 @@ def kill(repo, fori):
             return status, err
         status, err = run([])
         assert status == 0, (cmd, status, err)
-        counts = Counter(re.findall(r'^(\w+)\(', log.read_text(), re.M))
+        calls = list(sites(log.read_text(), repo.root))
+        counts = Counter(name for name, _, _ in calls)
         assert counts and counts.keys() <= set(BOUNDARIES), counts
-        for syscall, count in counts.items():
-            for n in range(1, count + 1):
-                status, err = run(['-e', f'inject={syscall}:signal=SIGKILL:when={n}'])
-                assert status in (-signal.SIGKILL, 128 + signal.SIGKILL), (cmd, syscall, n, status, err)
-        print('kills', cmd, counts, flush=True)
+        assert any(name in DATA for name in counts) or cmd[0] == 'prune', cmd
+        faults = Counter()
+        for syscall, n, _ in calls:
+            status, err = run(['-e', f'inject={syscall}:signal=SIGKILL:when={n}'])
+            assert status in (-signal.SIGKILL, 128 + signal.SIGKILL), (cmd, syscall, n, status, err)
+            if syscall not in DATA:
+                continue
+            for error in ('EIO', 'ENOSPC'):
+                status, err = run(['-e', f'inject={syscall}:error={error}:when={n}'])
+                assert any((name, nth) == (syscall, n) and '(INJECTED)' in line and error in line
+                           for name, nth, line in sites(log.read_text(), repo.root)), (cmd, syscall, n, error)
+                assert status in (0, 1, 128, 255), (cmd, syscall, n, status, err)
+                if status == 0:
+                    assert objects(repo) == required, (cmd, syscall, n, error)
+                faults[error, status] += 1
+        print('kills', cmd, counts, 'write faults', faults, flush=True)
 
 
 def main():

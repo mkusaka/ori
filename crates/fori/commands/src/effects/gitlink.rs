@@ -191,6 +191,14 @@ fn rewrite(repo: &Repository, verify: impl FnOnce() -> Result<()>) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn reconnect(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
+    let dir = destination(ctx, path, false)?;
+    if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
+        fs::create_dir(&dir).map_err(|e| Error::io("create", &dir, e))?;
+    }
+    link(ctx, path, repo)
+}
+
 pub(crate) fn link(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
     let cwd = destination(ctx, path, true)?;
     let admin = &repo.layout.git_dir;

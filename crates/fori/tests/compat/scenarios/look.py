@@ -164,6 +164,11 @@ def tree_diff(r):
                  ('--numstat', '--stat'), ('--quiet',), ('--exit-code',)]:
         yield step('diff', *args, 'HEAD^:dir/z', 'HEAD:foo bar')
     yield step('diff', '-p', 'HEAD^:dir/z', 'HEAD:dir/z')
+    oid = r.setup('rev-parse', 'HEAD^:dir/z').strip().decode()
+    for args in [('--full-index',), ('--raw', '-p'), ('--name-status', '-z')]:
+        yield step('diff', *args, 'HEAD^:dir/z..HEAD:foo bar')
+        yield step('diff', *args, 'HEAD^:dir/z', 'foo bar')
+        yield step('diff', *args, oid, 'foo bar')
     yield step('diff', '-R', 'HEAD^', 'HEAD')
     yield step('diff-tree', '--name-only', 'HEAD^', 'HEAD')
 

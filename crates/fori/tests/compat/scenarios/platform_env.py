@@ -22,6 +22,16 @@ def timezones(r):
         yield step('var', 'GIT_AUTHOR_IDENT')
 
 
+def expiry(r):
+    seed(r)
+    bad = '1 day 18446744073709551615 seconds ago'
+    yield step('reflog', 'expire', '--all', '--dry-run', '--expire=' + bad)
+    yield step('reflog', 'expire', '--all', '--expire-unreachable=' + bad)
+    yield step('reflog', 'show', '--all')
+    yield step('reflog', 'expire', '--all', '--expire=1 day 1 second ago')
+    yield step('reflog', 'show', '--all')
+
+
 def git_paths(r):
     r.env['GIT_GRAFT_FILE'] = 'custom'
     yield step('rev-parse', '--git-path', 'info////grafts')
@@ -52,4 +62,5 @@ def locales(r):
 
 
 cases = {'platform.booleans': booleans, 'platform.timezones': timezones,
-         'platform.git-paths': git_paths, 'platform.locales': locales}
+         'platform.git-paths': git_paths, 'platform.locales': locales,
+         'platform.expiry': expiry}

@@ -232,15 +232,35 @@ impl fori_net::http_settings::Credentials for Login {
             self.policy.process(c, &self.cwd, "get").map_err(io::Error::other)?;
         }
         c.meta.headers.clear();
+        // Only proactive auto has no challenge. Never substitute a password
+        // when the server asked solely for a token, or vice versa.
+        let offered = |scheme: &[u8]| {
+            self.challenge.is_empty()
+                || self.challenge.iter().any(|line| {
+                    line.split(u8::is_ascii_whitespace).next().is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+                })
+        };
         if let Some(token) = &c.credential {
+            let scheme = match c.meta.auth.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case(b"Basic") => b"Basic".as_slice(),
+                Some(s) if s.eq_ignore_ascii_case(b"Bearer") => b"Bearer",
+                _ => return Err(io::Error::other("unsupported HTTP credential type")),
+            };
+            let body = token.split(|&b| b == b'=').next().unwrap_or_default();
             if !c.meta.helper.auth
-                || !c.meta.auth.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(b"Basic"))
-                || token.is_empty()
-                || !token.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
+                || !offered(scheme)
+                || body.is_empty()
+                || !body.iter().all(|b| {
+                    b.is_ascii_alphanumeric() || b"+/".contains(b) || scheme == b"Bearer" && b"-._~".contains(b)
+                })
+                || !token.iter().skip(body.len()).all(|&b| b == b'=')
             {
-                return Err(io::Error::other("expected Basic credential from helper"));
+                return Err(io::Error::other("invalid HTTP helper credential"));
             }
-            return Ok([b"Basic ".as_slice(), token].concat());
+            return Ok([scheme, b" ", token].concat());
+        }
+        if !offered(b"Basic") {
+            return Err(io::Error::other("HTTP Bearer authentication requires a credential helper token"));
         }
         let (Some(user), Some(password)) = (&c.username, &c.password) else {
             return Err(io::Error::other("HTTP Basic authentication requires username and password"));

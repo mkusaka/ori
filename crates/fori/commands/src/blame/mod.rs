@@ -36,9 +36,11 @@ struct Options {
     email: bool,
     filename: bool,
     silent: bool,
+    progress: Option<bool>,
     long: bool,
     abbrev: Option<usize>,
     colours: colour::Colours,
+    drivers: Option<Box<crate::diff_tree::drivers::Drivers>>,
     raw: bool,
     mode: Mode,
     encoding: Option<crate::log::Encoding>,
@@ -55,7 +57,7 @@ struct Options {
 }
 
 impl Options {
-    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
+    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
         let mut opts = Self {
             email: ctx.repo.config.boolean("blame.showemail", false)?,
             show_root: ctx.repo.config.boolean("blame.showroot", false)?,
@@ -80,6 +82,7 @@ impl Options {
             .unwrap_or(b"UTF-8");
         let mut words = Vec::new();
         let mut selection = colour::Selection::default();
+        let mut textconv = true;
         let mut separator = false;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -139,6 +142,10 @@ impl Options {
                     let value = bytes.strip_prefix(b"--since=").unwrap_or_default();
                     opts.since = Some(since(value)?);
                 }
+                b"--textconv" => textconv = true,
+                b"--no-textconv" => textconv = false,
+                b"--progress" => opts.progress = Some(true),
+                b"--no-progress" => opts.progress = Some(false),
                 b"--porcelain" => opts.mode = Mode::Porcelain,
                 b"--line-porcelain" => opts.mode = Mode::Line,
                 b"--incremental" => opts.mode = Mode::Incremental,
@@ -193,6 +200,9 @@ impl Options {
                 bytes => words.push(bytes),
             }
         }
+        if opts.progress == Some(true) && opts.mode != Mode::Normal {
+            return Err(Error::invalid("--progress can't be used with --incremental or porcelain formats"));
+        }
         // The historical annotate spelling puts the revision after the file.
         if opts.annotate
             && !separator
@@ -207,6 +217,7 @@ impl Options {
             }
         }
         let path = match words.as_slice() {
+            [] => return Ok(None),
             [revision, path] => {
                 opts.revision = Some(revision.to_vec());
                 *path
@@ -231,7 +242,22 @@ impl Options {
         if !encoding.eq_ignore_ascii_case(b"none") {
             opts.encoding = Some(crate::log::Encoding::parse(encoding)?);
         }
-        Ok(opts)
+        if textconv && ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"diff.") && k.ends_with(b".textconv")) {
+            // The driver can have external effects. Decline unsupported combinations before starting it.
+            if opts.contents.is_some() || !opts.ranges.is_empty() || ctx.repo.layout.worktree.is_none() {
+                return Err(Error::unsupported("blame textconv with ranges, external input or bare repository"));
+            }
+            opts.drivers =
+                crate::diff_tree::drivers::Drivers::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?;
+        }
+        Ok(Some(opts))
+    }
+
+    fn convert<H: HashKind>(&self, path: &[u8], data: &mut Vec<u8>, mode: u32, id: Id<H>) -> Result<()> {
+        if let Some(drivers) = &self.drivers {
+            drivers.convert_for_blame(path, data, mode, Some(id.hex().as_bytes()))?;
+        }
+        Ok(())
     }
 
     fn algorithm(&mut self, name: &[u8]) -> Result<()> {
@@ -411,7 +437,8 @@ fn find_line(
     Err(Error::invalid("blame range pattern not found"))
 }
 
-fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, path: &[u8]) -> Result<Vec<u8>> {
+fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<Vec<u8>> {
+    let path = opts.path.as_slice();
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id: &Id<H>, data| {
         if store.read(id, data)? != ObjectKind::Blob {
@@ -429,7 +456,13 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, path: &[u8])
         return Err(Error::unsupported("blame worktree filter"));
     }
     let mut bytes = Vec::new();
-    cleaner.read(path, &stat, &mut bytes)?;
+    if let Some(drivers) = &opts.drivers
+        && drivers.convert_for_blame(path, &mut bytes, stat.mode, None)?
+    {
+        cleaner.convert_input(path, &mut bytes)?;
+    } else {
+        cleaner.read(path, &stat, &mut bytes)?;
+    }
     Ok(bytes)
 }
 
@@ -510,10 +543,15 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?)
         }
     } else if opts.revision.is_none() {
-        Some(worktree(ctx, &store, &opts.path)?)
+        Some(worktree(ctx, &store, &opts)?)
     } else {
         None
     };
+    for base in &mut bases {
+        if let Some(data) = &mut base.data {
+            opts.convert(&opts.path, data, base.mode, base.blob)?;
+        }
+    }
     let data = match modified {
         Some(data) => data,
         None => {
@@ -545,14 +583,34 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         Some(index) => trace.staged_sources(position, &index, final_data, &mut bases)?,
         None => Vec::new(),
     };
+    let progress = (opts.mode == Mode::Normal
+        && opts.progress.unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr())))
+    .then(|| {
+        let total = lines.iter().fold(0usize, |n, span| n.saturating_add(span.source.len()));
+        (std::time::Instant::now(), total)
+    });
     let credits = trace.run(lazy, bases, &sources, final_data, lines, image.as_ref())?;
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
+    if let Some((start, total)) = progress
+        && total != 0
+        && crate::maintenance::show_progress(start)
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Blaming lines: 100% ({total}/{total}), done.");
+    }
+    if let Some(drivers) = &opts.drivers {
+        drivers.publish(ctx);
+    }
     ctx.out.write_all(&output).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let opts = Options::parse(ctx, args)?;
+    let Some(opts) = Options::parse(ctx, args)? else {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
+        return Ok(ExitStatus::Usage);
+    };
     match ctx.repo.layout.format {
         Format::Sha1 => blame::<Sha1>(ctx, opts),
         Format::Sha256 => blame::<Sha256>(ctx, opts),

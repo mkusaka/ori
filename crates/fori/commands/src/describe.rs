@@ -8,6 +8,9 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
+mod pretty;
+pub(crate) use pretty::Description;
+
 #[derive(Default)]
 struct Options<'a> {
     all: bool,

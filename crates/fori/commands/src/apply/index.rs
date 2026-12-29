@@ -106,13 +106,18 @@ fn preimage(root: &Path, name: &[u8], patch: &Patch<'_>) -> Result<Option<files:
         files::stat(root, name)
     }
 }
-pub(super) fn worktree(root: &Path, changes: &[Change], refresh: bool) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
+pub(super) fn worktree(
+    root: &Path,
+    changes: &[Change],
+    prefix: &[u8],
+    refresh: bool,
+) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
     let mut written = Vec::new();
     // A file and its former children cannot coexist, regardless of patch order.
     for change in changes.iter().filter(|change| change.result.is_none()) {
         if change.expected.is_some() {
             files::write(root, &change.name, change.expected, None)?;
-            files::prune_parents(root, &change.name)?;
+            files::prune_parents(root, &change.name, prefix)?;
         }
     }
     for change in changes.iter().filter(|change| change.result.is_some()) {
@@ -140,7 +145,7 @@ pub(super) fn publish<H: HashKind>(
 ) -> Result<()> {
     let root = ctx.root()?;
     if opts.target == Target::Worktree && !opts.intent {
-        return worktree(root, changes, false).map(|_| ());
+        return worktree(root, changes, &opts.prefix, false).map(|_| ());
     }
     let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
     // Git writes the file and blob before trying to add the cache entry.
@@ -186,7 +191,7 @@ pub(super) fn publish<H: HashKind>(
             if added {
                 store.write(ObjectKind::Blob, b"")?;
             }
-            worktree(root, changes, false)?;
+            worktree(root, changes, &opts.prefix, false)?;
             check_entry()
         });
     }
@@ -227,7 +232,8 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         tx.commit()?;
-        let written = if opts.target == Target::Both { worktree(root, changes, true)? } else { Vec::new() };
+        let written =
+            if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
         check_entry()?;
         Ok(written)
     };

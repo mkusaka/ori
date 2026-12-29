@@ -15,7 +15,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match option {
             b"--" => break,
             b"-p" => patch = true,
-            _ => return Err(Error::unsupported("request-pull option")),
+            _ => return Err(Error::refused_option("request-pull", option)),
         }
     }
     let (Some(base), Some(url)) = (args.next(), args.next()) else {
@@ -26,7 +26,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let name = end.next().unwrap_or_default();
     let remote = end.next().unwrap_or(name);
     if args.next().is_some() || remote.contains(&b':') || url.starts_with(b"-") || url.is_empty() || base.is_empty() {
-        return Err(Error::unsupported("request-pull arguments"));
+        return Err(Error::refused("request-pull: expected start URL [end[:remote]]"));
     }
     let local = if name.is_empty() { b"HEAD" } else { name };
     match ctx.repo.layout.format {
@@ -44,7 +44,7 @@ fn describe<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, minimum: usize, out:
     let tree = commit.tree;
     let encoding = commit.encoding();
     if encoding.is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-        return Err(Error::unsupported("request-pull encoding"));
+        return Err(Error::refused("request-pull: non-UTF-8 commit encoding"));
     }
     let fmt = pretty::Format { style: b"format:%H:%n%n  %s (%ci)%n%n".to_vec(), ..Default::default() };
     pretty::Entry { id, commit, raw: &raw, encoding, store, minimum, width: None, refs: b"", notes: b"" }

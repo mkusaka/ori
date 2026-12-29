@@ -9,6 +9,29 @@ use fori_index::{Comparison, StatOptions};
 use fori_repo::Repository;
 use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
 
+pub(super) fn blob<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    path: &[u8],
+) -> Result<(Item<H>, Vec<u8>)> {
+    let base = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+    let stat = match fori_work::literal(&ctx.repo, &base.index, path, Untracked::Unfiltered)? {
+        fori_work::Literal::Tracked { stat: Some(file), .. } | fori_work::Literal::Untracked(file) => file,
+        _ => return Err(Error::invalid("expected a worktree file")),
+    };
+    let mode = working::mode(&stat, None, working::policy(ctx)?)?;
+    let mut reader = store.reader();
+    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+        if reader.read(id, buf)? != ObjectKind::Blob {
+            return Err(Error::corrupt("expected blob"));
+        }
+        Ok(())
+    })?;
+    let mut bytes = Vec::new();
+    cleaner.read(path, &stat, &mut bytes)?;
+    Ok((Item { id: hash_object(ObjectKind::Blob, &bytes)?, mode }, bytes))
+}
+
 pub(super) struct Plans<H: HashKind> {
     pub parent: Option<Refresh<H>>,
     pub children: Vec<super::gitlinks::ChildRefresh<H>>,

@@ -537,26 +537,25 @@ where
                             return Err(io::Error::other("Authentication failed"));
                         }
                         let mut challenge = Vec::new();
-                        let mut basic = false;
+                        let mut supported = false;
                         for line in response.headers().get_all("www-authenticate") {
                             let line = line.as_bytes().trim_ascii();
-                            basic |= line
-                                .split(u8::is_ascii_whitespace)
-                                .next()
-                                .is_some_and(|v| v.eq_ignore_ascii_case(b"basic"));
+                            supported |= line.split(u8::is_ascii_whitespace).next().is_some_and(|scheme| {
+                                scheme.eq_ignore_ascii_case(b"basic") || scheme.eq_ignore_ascii_case(b"bearer")
+                            });
                             if !challenge.is_empty() {
                                 challenge.push(b'\n');
                             }
                             append_challenge(&mut challenge, line);
                         }
-                        if !basic || challenge.len() > 65536 {
-                            return Err(unsupported("expected HTTP Basic challenge"));
+                        if !supported || challenge.len() > 65536 {
+                            return Err(unsupported("expected HTTP Basic or Bearer challenge"));
                         }
                         let path = url.path().rsplit_once('/').map_or("", |(base, _)| base);
-                        let base = if matches!(op, Operation::Discovery) {
-                            path.strip_suffix("/info").unwrap_or(path)
-                        } else {
-                            path
+                        let base = match op {
+                            Operation::Discovery => path.strip_suffix("/info").unwrap_or(path),
+                            Operation::Download => url.path(),
+                            Operation::Rpc(_) => path,
                         };
                         let request = [base.as_bytes(), b"\0", &challenge].concat();
                         if request.len() > 65536 {

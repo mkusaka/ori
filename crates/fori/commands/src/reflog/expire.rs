@@ -12,7 +12,7 @@ pub(crate) struct Policy<'a> {
     patterns: Vec<(&'a [u8], [u64; 2])>,
 }
 
-fn date(raw: &[u8], now: u64) -> Result<u64> {
+fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
     match raw {
         b"all" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
@@ -28,11 +28,32 @@ fn date(raw: &[u8], now: u64) -> Result<u64> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(unsupported)?;
     let Some(unit) = it.next() else { return Ok(n) };
-    let seconds = fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported)?;
-    if !matches!(it.next(), None | Some(b"ago")) || it.next().is_some() {
-        return Err(unsupported());
+    let seconds =
+        |unit: &[u8]| fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported);
+    let first = n.saturating_mul(seconds(unit)?);
+    let mut cutoff = now.saturating_sub(first);
+    while let Some(token) = it.next() {
+        if token == b"ago" {
+            return if it.next().is_none() { Ok(cutoff) } else { Err(unsupported()) };
+        }
+        // A leading number can be an absolute timestamp. Subsequent
+        // quantities are parsed as signed int by Git's approxidate_digit.
+        if first > now || !token.iter().all(u8::is_ascii_digit) || (token.len() > 2 && token.starts_with(b"0")) {
+            return Err(unsupported());
+        }
+        let amount = std::str::from_utf8(token).ok().and_then(|s| s.parse::<u64>().ok());
+        let Some(amount) = amount.filter(|&n| i32::try_from(n).is_ok()) else {
+            let option = option.ok_or_else(unsupported)?;
+            return Err(Error::invalid(format!(
+                "invalid timestamp '{}' given to '--{option}'",
+                String::from_utf8_lossy(raw)
+            )));
+        };
+        let unit = it.next().ok_or_else(unsupported)?;
+        let delta = amount.checked_mul(seconds(unit)?).ok_or_else(unsupported)?;
+        cutoff = cutoff.checked_sub(delta).ok_or_else(unsupported)?;
     }
-    Ok(now.saturating_sub(n.saturating_mul(seconds)))
+    Ok(cutoff)
 }
 
 impl<'a> Policy<'a> {
@@ -43,8 +64,8 @@ impl<'a> Policy<'a> {
             defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
             patterns: Vec::new(),
         };
-        for (out, value) in policy.explicit.iter_mut().zip(args) {
-            *out = value.map(|s| date(s, now)).transpose()?;
+        for ((out, value), option) in policy.explicit.iter_mut().zip(args).zip(["expire", "expire-unreachable"]) {
+            *out = value.map(|s| date(s, now, Some(option))).transpose()?;
         }
         for (_, key, value) in ctx.repo.config.entries() {
             let Some(key) = key.strip_prefix(b"gc.") else { continue };
@@ -58,7 +79,7 @@ impl<'a> Policy<'a> {
                 b"reflogexpireunreachable" => 1,
                 _ => continue,
             };
-            let limit = date(value.unwrap_or_default(), now)?;
+            let limit = date(value.unwrap_or_default(), now, None)?;
             if let Some(pattern) = pattern {
                 if let Some((_, values)) = policy.patterns.iter_mut().find(|(p, _)| *p == pattern) {
                     values[field] = limit;
@@ -157,5 +178,23 @@ impl<'a> Policy<'a> {
             detached.extend(ids);
         }
         Ok(LogCut::Expire { total, unreachable, detached })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::date;
+    use fori_core::{Reason, Result};
+
+    #[test]
+    fn compound_expiry() -> Result<()> {
+        let parse = |s: &[u8]| date(s, 100_000, Some("expire"));
+        assert_eq!(parse(b"1 day 1 second ago")?, 13_599);
+        assert_eq!(parse(b"1.hour.30.minutes.ago")?, 94_600);
+        assert_eq!(parse(b"@2147483648")?, 2_147_483_648);
+        assert!(parse(b"1 day 2147483648 seconds ago").is_err_and(|e| matches!(e.reason(), Reason::Invalid(_))));
+        assert!(parse(b"1 day 4 hours ago").is_err_and(|e| matches!(e.reason(), Reason::Unsupported(_))));
+        assert!(parse(b"1 day 1 second ago 2 hours").is_err());
+        Ok(())
     }
 }

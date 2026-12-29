@@ -126,6 +126,52 @@ def move_sparse(version, cone):
     return scenario
 
 
+def intent_outside(version, collapsed, sibling=True):
+    def scenario(r):
+        names = ['in/file', 'out/file']
+        if sibling:
+            names.append('other/file')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        form = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', form, 'in', 'out')
+        os.utime(r.write('out/newita', b'new\n'), (1577880010,) * 2)
+        yield step('add', '-N', 'out/newita')
+        yield step('sparse-checkout', 'set', 'in')
+        yield step('ls-files', '--error-unmatch', 'out/newita')
+        yield step('ls-files', '--sparse', '-t')
+        yield step('status', '--porcelain')
+        assert (r.root / 'out/newita').read_bytes() == b'new\n'
+        assert not (r.root / 'out/file').exists()
+        yield step('reset', '--hard')
+        assert not (r.root / 'out/newita').exists()
+        yield step('ls-files', '--sparse', '-t')
+    return scenario
+
+
+def explicit_outside(version):
+    def scenario(r):
+        for name in ('inside/a', 'outside/b', 'outside/sub/c', 'other/d'):
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        yield step('add', '--sparse', 'outside/b')
+        os.utime(r.write('outside/b', b'changed\n'), (1577880010,) * 2)
+        yield step('add', '--sparse', 'outside/b')
+        yield step('ls-files', '--sparse', '-t')
+        os.utime(r.write('other/d', b'changed\n'), (1577880020,) * 2)
+        yield step('-c', 'advice.sparseIndexExpanded=false', 'add', '--sparse', 'other/d')
+        yield step('commit', '-qm', 'explicit')
+        assert r.setup('show', 'HEAD:outside/b') == b'changed\n'
+        assert not (r.root / 'outside/sub').exists()
+    return scenario
+
+
 def sibling_refresh(version):
     def scenario(r):
         for path in ('a', 'inside/b', 'folder1/a', 'folder1/sub/c', 'folder2/d'):
@@ -135,7 +181,7 @@ def sibling_refresh(version):
         r.setup('update-index', f'--index-version={version}')
         r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
         r.write('folder1/.gitattributes', b'a -crlf myAttr\n')
-        r.setup('add', '--sparse', 'folder1/.gitattributes')
+        yield step('add', '--sparse', 'folder1/.gitattributes')
         r.write('folder1/a', b'content\n')
         yield step('commit', '-m', 'add .gitattributes')
         yield step('ls-files', '--sparse', '-t')
@@ -525,6 +571,11 @@ cases.update({f'split.policy.v{v}': split_policy(v) for v in (2, 4)})
 cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
 cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
 cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
+cases.update({f'sparse.explicit-outside.v{v}': explicit_outside(v) for v in (2, 4)})
+for v in (2, 4):
+    for form, collapsed in [('full', False), ('collapsed', True)]:
+        cases[f'sparse.intent-outside.v{v}.{form}'] = intent_outside(v, collapsed)
+    cases[f'sparse.intent-outside.v{v}.populated'] = intent_outside(v, True, sibling=False)
 cases.update({f'sparse.racy-preflight.v{v}': racy_preflight(v) for v in (2, 4)})
 cases.update({
     f'sparse.racy-siblings.v{v}.{form}': racy_siblings(v, form == 'collapsed')

@@ -25,6 +25,7 @@ struct Mail<'a> {
     start: usize,
     prefix: &'a [u8],
     signature: &'a [u8],
+    signoff: bool,
     limit: Option<usize>,
     stat: bool,
     graph: bool,
@@ -39,6 +40,7 @@ struct Mail<'a> {
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let prefix = ctx.repo.config.get("format.subjectprefix").unwrap_or(b"PATCH").to_vec();
+    let signature = ctx.repo.config.get("format.signature").unwrap_or(b"2.98.0").to_vec();
     let mut opts = Mail {
         comparison: Default::default(),
         headers: Default::default(),
@@ -53,7 +55,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         number: None,
         start: 1,
         prefix: &prefix,
-        signature: b"2.98.0",
+        signature: &signature,
+        signoff: ctx.repo.config.boolean("format.signoff", false)?,
         limit: None,
         stat: true,
         graph: false,
@@ -71,6 +74,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--from" => opts.comparison.sender = headers::Sender::Committer,
+            b"--no-from" => opts.comparison.sender = headers::Sender::Author,
+            v if let Some(from) = v.strip_prefix(b"--from=") => {
+                opts.comparison.sender = headers::Sender::explicit(from)?
+            }
+            b"--force-in-body-from" | b"--no-force-in-body-from" => {
+                opts.comparison.force_from = arg == "--force-in-body-from"
+            }
             b"--always" | b"--no-always" => opts.always = arg == "--always",
             b"--ignore-if-in-upstream" | b"--no-ignore-if-in-upstream" => {
                 opts.ignore_upstream = arg == "--ignore-if-in-upstream"
@@ -121,6 +132,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
             b"--no-signature" => opts.signature = b"",
+            b"--signature" => {
+                opts.signature = iter.next().ok_or_else(|| Error::invalid("missing signature"))?.as_bytes()
+            }
+            b"--signoff" | b"-s" => opts.signoff = true,
+            b"--no-signoff" => opts.signoff = false,
             b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
             b"-m" => opts.per_parent = true,
             b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
@@ -217,6 +233,14 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
+    let mut signed = Vec::new();
+    let signoff = if opts.signoff {
+        let actor = ctx.repo.config.committer()?;
+        let person = Person::parse(&actor, b"");
+        Some([b"Signed-off-by: ".as_slice(), person.name, b" <", person.email, b">\n"].concat())
+    } else {
+        None
+    };
     let mut notes = opts.comparison.notes.resolve(ctx, &store)?;
     // Resolve every diff and encoding before exposing a numbered series.
     while walk.read_page(Need::Bodies, 128, &mut page)? {
@@ -260,7 +284,16 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             header.extend_from_slice(person.email);
             header.extend_from_slice(b">\nDate: ");
             date_value(person.date, b"rfc", &mut header)?;
-            let msg = commit.message().trim_ascii_start();
+            let mut msg = commit.message().trim_ascii_start();
+            if let Some(line) = &signoff {
+                signed.clear();
+                signed.extend_from_slice(msg);
+                if !signed.ends_with(b"\n") {
+                    signed.push(b'\n');
+                }
+                crate::commit::trailer(&mut signed, line, &ctx.repo.config);
+                msg = &signed;
+            }
             let (title, body) = if let Some(i) = msg.windows(2).position(|s| s == b"\n\n") {
                 let (t, b) = msg.split_at(i);
                 (t, b.strip_prefix(b"\n\n").unwrap_or_default())
@@ -347,7 +380,16 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
-    for (header, title, content) in &series {
+    let from = opts.comparison.sender.resolve(ctx)?;
+    if opts.multipart.is_some() && (from.is_some() || opts.comparison.force_from) {
+        return Err(Error::unsupported("multipart From override"));
+    }
+    for (index, (header, title, content)) in series.iter_mut().enumerate() {
+        if let Some(from) = &from {
+            headers::sender(header, content, from, cover && index == count, opts.comparison.force_from)?;
+        } else if opts.comparison.force_from {
+            return Err(Error::unsupported("forced in-body From without sender"));
+        }
         final_size.charge(header.len())?;
         final_size.charge(title.len())?;
         final_size.charge(content.len())?;

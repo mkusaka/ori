@@ -71,7 +71,7 @@ impl<H: HashKind> Trace<'_, H> {
                     && file.mode & 0o170000 == 0o100000
                     && same.is_none_or(|p| p.path.as_ref() != change.path)
                 {
-                    files.push(Origin { position, path: Rc::from(change.path), blob: file.id });
+                    files.push(Origin { position, path: Rc::from(change.path), blob: file.id, mode: file.mode });
                 }
                 Ok(())
             })?;
@@ -99,6 +99,7 @@ impl<H: HashKind> Trace<'_, H> {
                     if self.reader.read(&origin.blob, &mut bytes)? != ObjectKind::Blob {
                         return Err(Error::corrupt("expected copy source blob"));
                     }
+                    self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
                     let edits = workspace.diff(&bytes, fragment, self.opts.diff());
                     let local = Span { source: 0..span.source.len(), ..span };
                     spans::project(

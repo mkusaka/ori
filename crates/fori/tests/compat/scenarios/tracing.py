@@ -97,6 +97,27 @@ def pack(r):
     yield step('-C', '../replay.git', 'cat-file', '-t', head)
 
 
+def overflow(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp).resolve()
+        r.env.update(GIT_TRACE2_EVENT=str(directory), GIT_TRACE2_MAX_FILES='1', GIT_TRACE2_EVENT_BRIEF='1')
+        try:
+            yield step('version')
+            sentinel = directory/'git-trace2-discard'
+            data = sentinel.read_bytes()
+            events = [json.loads(line) for line in data.splitlines()]
+            assert [e['event'] for e in events[:3]] == ['version', 'too_many_files', 'start']
+            assert events[1] == dict(event='too_many_files', sid=events[0]['sid'], thread='main')
+            yield step('version')
+            assert list(directory.iterdir()) == [sentinel] and sentinel.read_bytes() == data
+        finally:
+            for key in ('GIT_TRACE2_EVENT', 'GIT_TRACE2_MAX_FILES', 'GIT_TRACE2_EVENT_BRIEF'):
+                del r.env[key]
+
+
 def connectivity(r):
     import json
     import tempfile
@@ -105,20 +126,27 @@ def connectivity(r):
     r.write('a', b'changed\n')
     r.setup('add', 'a')
     tree = r.setup('write-tree').strip().decode()
-    tip = r.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'incoming')
+    first = r.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'incoming').strip().decode()
+    # Reverting to a trusted tree does not cause a second read of that base.
+    revert = r.setup('commit-tree', 'HEAD^{tree}', '-p', first, '-m', 'revert').strip().decode()
+    r.write('a', b'other\n')
+    r.setup('add', 'a')
+    last = r.setup('write-tree').strip().decode()
+    tip = r.setup('commit-tree', last, '-p', revert, '-m', 'other')
     with tempfile.TemporaryDirectory() as tmp:
-        for mode in ('full', 'incremental'):
+        for mode in ('full', 'incremental', 'auto', 'auto=3', 'auto=2'):
             dest = Path(tmp).resolve()/mode
             r.env['GIT_TRACE2_EVENT'] = str(dest)
             try:
                 yield step('rev-list', '--connectivity-check='+mode, '--objects', '--stdin',
-                           '--not', '--all', '--quiet', '--exclude-promisor-objects', data=tip)
+                           '--not', '--exclude-hidden=receive', '--all', '--alternate-refs',
+                           '--quiet', '--exclude-promisor-objects', data=tip)
             finally:
                 del r.env['GIT_TRACE2_EVENT']
             events = [json.loads(line) for line in dest.read_bytes().splitlines()]
             counts = [(e['key'], e['value']) for e in events
                       if e['event'] == 'data' and e['category'] == 'connectivity']
-            expected = [('trees_loaded', '2'), ('blobs_checked', '1')] if mode == 'incremental' else []
+            expected = [] if mode in ('full', 'auto=2') else [('trees_loaded', '3'), ('blobs_checked', '2')]
             assert counts == expected, counts
 
 
@@ -185,4 +213,5 @@ cases = {
     'trace.services': services,
     'trace.bloom': bloom,
     'trace.connectivity': connectivity,
+    'trace.overflow': overflow,
 }

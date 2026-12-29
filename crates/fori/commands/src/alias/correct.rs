@@ -83,7 +83,7 @@ fn action(config: &Config) -> Result<Action> {
         n if std::str::from_utf8(n).ok().and_then(|s| s.parse::<i32>().ok()).is_some_and(|v| v < 0) => {
             Ok(Action::Immediate)
         }
-        _ => Err(Error::unsupported("delayed or interactive help.autocorrect")),
+        _ => Err(Error::refused("delayed or interactive help.autoCorrect")),
     }
 }
 

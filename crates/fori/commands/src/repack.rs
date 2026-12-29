@@ -479,11 +479,27 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
         let bitmap = Stamp::get(&pack.path.with_extension("bitmap"))?;
-        if (times.is_some() && opts.selection == Selection::Incremental)
-            || Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
-            || (bitmap.is_some() && !retire && opts.bitmap)
+        if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() || (bitmap.is_some() && !retire && opts.bitmap)
         {
             return Err(Error::unsupported("special pack sidecars"));
+        }
+        if opts.selection == Selection::Incremental
+            && let Some(stamp) = times
+        {
+            // The incremental writer leaves an existing cruft pack intact.
+            // Don't discard a newer loose age on the strength of that pack.
+            cruft::Ages::check(&pack, stamp)?;
+            pack.verify_source()?;
+            if opts.delete {
+                count_objects::loose_files::<H>(root, |_, id| {
+                    if let Some(id) = id
+                        && pack.catalog.find(&id)?.is_some()
+                    {
+                        return Err(Error::unsupported("loose copy of cruft object"));
+                    }
+                    Ok(())
+                })?;
+            }
         }
         if opts.selection == Selection::Incremental || bases.contains(&pack.path) || !unmarked(&pack.path) {
             // A marker or --keep-pack protects the pair, but cannot make a
@@ -1050,20 +1066,14 @@ pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>
 
 fn server_info<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let root = &ctx.repo.layout.objects_dir;
-    let mut packs = Vec::new();
-    for pack in catalogs::<H>(&root.join("pack"))? {
-        let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?;
-        packs.extend_from_slice(b"P ");
-        packs.extend_from_slice(name.as_bytes());
-        packs.push(b'\n');
-    }
-    packs.push(b'\n');
+    let path = root.join("info/packs");
+    let packs = crate::update_server_info::pack_listing(&path, &catalogs::<H>(&root.join("pack"))?, false)?;
     // Re-open both stores after retirement: a concurrent branch or tag may
     // refer to an object that was not even present when planning began.
     let refs = server_refs(ctx, &ctx.objects::<H>()?)?;
     let shared = ctx.storage()?.shared_repository;
     write_info(ctx.repo.layout.common_dir.join("info/refs"), &refs, false, shared)?;
-    write_info(root.join("info/packs"), &packs, false, shared)
+    write_info(path, &packs, false, shared)
 }
 pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool, shared: i32) -> Result<()> {
     if !force

@@ -13,6 +13,15 @@ pub(super) struct Listing {
 }
 
 impl Listing {
+    pub(super) fn unmerged<H: HashKind>(&mut self, ctx: &Context<'_>, dir: &Path) -> Result<()> {
+        if !self.quiet {
+            write!(self.bytes, "U{} ", Id::<H>::null()).map_err(output_error)?;
+            self.bytes.extend_from_slice(&rev_parse::relative(&ctx.cwd, dir));
+            self.bytes.push(b'\n');
+        }
+        Ok(())
+    }
+
     pub(super) fn push<H: HashKind>(
         &mut self,
         ctx: &Context<'_>,

@@ -162,6 +162,8 @@ pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'
     open_upload(config, cwd, &remote.url, upload, None)
 }
 
+pub(super) const INITIAL_CONTACT: &str = "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
+
 pub(crate) fn open_upload(
     config: &Config,
     cwd: &Path,
@@ -198,13 +200,13 @@ fn open_at_depth(
     match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
         (Some(program), None) => endpoint.open_upload(cwd, &ssh, version, program),
-        (None,None) => endpoint.open(cwd, &ssh, version),
+        (None, None) => endpoint.open(cwd, &ssh, version),
     }
     .map(Peer::Wire)
     .map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             // Git connect.c:die_initial_contact before the first advertisement.
-            Error::invalid("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.")
+            Error::invalid(INITIAL_CONTACT)
         } else {
             transport_error(error)
         }

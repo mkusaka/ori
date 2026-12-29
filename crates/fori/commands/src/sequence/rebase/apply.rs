@@ -53,7 +53,7 @@ impl<H: HashKind> Session<'_, H> {
         let quiet = required("quiet")?.trim_ascii() == b"t";
         let mut rewritten = read(dir, "rewritten")?.unwrap_or_default();
         let minimum = revision::minimum(&ctx.repo.config, objects)?;
-        let hex = onto.hex();
+        let action = super::reflog_action();
         let mut raw = Vec::new();
         objects.read(&source, &mut raw)?;
         let commit = Commit::<H>::parse(&raw)?;
@@ -118,7 +118,7 @@ impl<H: HashKind> Session<'_, H> {
             if candidate.tree != base {
                 return Err(Error::invalid("index changed during rebase"));
             }
-            tip = publish(ctx, &machine, tip, base, author, &text)?;
+            tip = publish(ctx, &machine, &action, tip, base, author, &text)?;
         }
         rewrite(&mut rewritten, source, tip);
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
@@ -149,24 +149,19 @@ impl<H: HashKind> Session<'_, H> {
                 objects,
                 Some(visible),
                 step.merged.root,
-                (switch::Operation::Integrate, switch::Ignored::Preserve),
+                (switch::Operation::ApplyPatch, switch::Ignored::Preserve),
                 true,
             )? {
                 return Ok(ExitStatus::Failure);
             }
             visible = step.merged.root;
-            tip = publish(ctx, &machine, tip, visible, author, original.message())?;
+            tip = publish(ctx, &machine, &action, tip, visible, author, original.message())?;
             rewrite(&mut rewritten, id, tip);
             state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         }
         state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
         let _ = ctx.hook(Hook::Rebased(&rewritten));
-        if branch != b"detached HEAD" {
-            let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", hex.as_bytes()].concat();
-            update(ctx, refs, branch, Expected::Id(original), Change::Set(tip), &log)?;
-            let log = [b"rebase (finish): returning to ".as_slice(), branch].concat();
-            update(ctx, refs, b"HEAD", Expected::Id(tip), Change::Symbolic(RefName::new(branch)?), &log)?;
-        }
+        super::finish_branch(ctx, refs, &action, branch, original, onto, tip)?;
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
@@ -177,13 +172,14 @@ impl<H: HashKind> Session<'_, H> {
 fn publish<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
+    action: &[u8],
     parent: Id<H>,
     tree: Id<H>,
     author: &[u8],
     text: &[u8],
 ) -> Result<Id<H>> {
     let id = record::write(ctx, machine.objects, tree, &[parent], author, text)?;
-    let log = [b"rebase (pick): ".as_slice(), message::subject(text)].concat();
+    let log = [action, b" (pick): ", message::subject(text)].concat();
     update(ctx, machine.refs, b"HEAD", Expected::Id(parent), Change::Set(id), &log)?;
     Ok(id)
 }

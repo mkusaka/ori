@@ -28,7 +28,7 @@ struct Driver {
     table: Option<Box<dyn crate::notes::cache::Cache>>,
 }
 
-pub(super) struct Drivers {
+pub(crate) struct Drivers {
     attrs: RefCell<Attributes>,
     root: PathBuf,
     global: Driver,
@@ -61,7 +61,7 @@ impl Drivers {
     pub(super) fn has_external(&self) -> bool {
         self.global.command.is_some() || self.named.values().any(|d| d.command.is_some())
     }
-    pub(super) fn build(
+    pub(crate) fn build(
         ctx: Option<&Context<'_>>,
         cfg: &fori_repo::Config,
         root: &Path,
@@ -150,7 +150,22 @@ impl Drivers {
             counter: Cell::new(0),
         })))
     }
-    pub(super) fn publish(&self, ctx: &Context<'_>) {
+    pub(crate) fn convert_for_blame(
+        &self,
+        name: &[u8],
+        data: &mut Vec<u8>,
+        mode: u32,
+        key: Option<&[u8]>,
+    ) -> Result<bool> {
+        let work = key.is_none();
+        if let Cow::Owned(converted) = self.choose(name).convert_blob(name, data, mode, work, key)? {
+            *data = converted;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn publish(&self, ctx: &Context<'_>) {
         for driver in self.named.values() {
             if let Some(table) = &driver.table {
                 // Git treats cache updates as optional on read-only repositories.

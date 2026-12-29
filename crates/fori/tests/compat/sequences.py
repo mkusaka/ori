@@ -66,6 +66,8 @@ def state(r):
     result = r.state()
     mixed_packs.normalize(r, result)
     key = 'repo/.git/objects/info/packs'
+    previous = getattr(r, 'complete_listing', None)
+    r.complete_listing = None
     if key in result:
         # Pack names hash the encoding, not just the object IDs.
         mode, listing = result[key]
@@ -76,8 +78,12 @@ def state(r):
         if (listing.endswith(b'\n\n') and sorted(listing[:-1].splitlines(True)) == expected
                 and all(p.with_suffix('.idx').is_file() for p in packs)):
             result[key] = mode, 'all indexed packs'
+            r.complete_listing = listing
         else:
-            result[key] = mode, mixed_packs.advertised_subset(r, listing, expected)
+            subset = mixed_packs.advertised_subset(r, listing, expected, previous)
+            result[key] = mode, subset
+            if isinstance(subset, tuple) and subset[0] == 'retained subset':
+                r.complete_listing = listing
     return result
 
 

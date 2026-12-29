@@ -515,7 +515,7 @@ fn author_date(value: &str) -> Result<String> {
     fori_repo::parse_date(&date)
 }
 
-fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {
+pub(crate) fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {
     if message.ends_with(line) {
         return;
     }

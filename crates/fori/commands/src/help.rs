@@ -30,7 +30,7 @@ pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
         return Ok(ExitStatus::Success);
     }
     if !matches!(kind, b"builtins" | b"parseopt") {
-        return Err(Error::unsupported("command list category"));
+        return Err(Error::refused("--list-cmds category"));
     }
     for name in BUILTINS.split_ascii_whitespace() {
         if kind == b"parseopt" {
@@ -182,7 +182,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 verbose = arg == "--verbose";
             }
             b"--no-external-commands" | b"--external-commands" => modifiers = true,
-            k if k.starts_with(b"-") => return Err(Error::unsupported("help option")),
+            k if k.starts_with(b"-") => return Err(Error::refused_option("help", k)),
             k => {
                 if topic.replace(k).is_some() {
                     return Ok(ExitStatus::Usage);
@@ -240,7 +240,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
             b"--config-for-completion" => completions(out, false)?,
             b"--config-sections-for-completion" => completions(out, true)?,
-            _ => return Err(Error::unsupported("help reference catalog")),
+            _ => return Err(Error::refused_option("help", kind)),
         }
         return Ok(ExitStatus::Success);
     }
@@ -259,7 +259,9 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let page = [if builtin { b"git-".as_slice() } else { b"git" }, topic].concat();
     match format.or_else(|| config.get("help.format")).unwrap_or(b"man") {
         b"web" | b"html" => {
-            let root = config.get("help.htmlpath").ok_or_else(|| Error::unsupported("installed HTML documentation"))?;
+            let root = config
+                .get("help.htmlpath")
+                .ok_or_else(|| Error::refused("help --web: help.htmlPath is not configured"))?;
             let file = [root, b"/", &page, b".html"].concat();
             let path = OsStr::from_bytes(&file);
             if !root.windows(3).any(|w| w == b"://") && !cwd.join(path).is_file() {
@@ -268,9 +270,9 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let browser = config
                 .get("help.browser")
                 .or_else(|| config.get("web.browser"))
-                .ok_or_else(|| Error::unsupported("default help browser"))?;
+                .ok_or_else(|| Error::refused("help --web: set help.browser or web.browser"))?;
             crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
         }
-        _ => Err(Error::unsupported("manual viewer")),
+        _ => Err(Error::refused("help --man, --info or help.format: manual viewer")),
     }
 }

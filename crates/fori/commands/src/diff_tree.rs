@@ -7,7 +7,7 @@ pub(crate) mod colour;
 mod combined;
 pub(crate) mod diff_pairs;
 mod dirstat;
-mod drivers;
+pub(crate) mod drivers;
 mod gitlinks;
 mod merge;
 pub(crate) mod no_index;
@@ -210,7 +210,28 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     } else {
         args
     };
-    let (opts, revs, paths) = Options::parse(ctx, args, command)?;
+    let (opts, mut revs, paths) = Options::parse(ctx, args, command)?;
+    if command == Command::Diff && !opts.cached {
+        if revs.len() > 1 && revs.iter().any(|arg| !arg.contains(&b':') && arg.windows(2).any(|w| w == b"..")) {
+            eprintln!("usage: git diff [<options>] <commit>..<commit> [--] [<path>...]");
+            return Ok(ExitStatus::Usage);
+        }
+        // Split a two-dot pair before asking the commit walker to peel it:
+        // both ends can name blobs, complete with their tree modes.
+        if let [arg] = revs.as_slice()
+            && let Some(at) = arg.windows(2).position(|w| w == b"..")
+        {
+            let (left, tail) = arg.split_at(at);
+            if let Some(right) = tail.strip_prefix(b"..")
+                && !left.is_empty()
+                && !right.is_empty()
+                && !right.starts_with(b".")
+                && (!left.contains(&b':') || right.contains(&b':'))
+            {
+                revs = vec![left, right];
+            }
+        }
+    }
     if command == Command::Tree
         && (opts.combined_tree || opts.separate)
         && let [name] = revs.as_slice()
@@ -428,6 +449,7 @@ fn compare<H: HashKind>(
     let mut tree = |id| peel(&store, id, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0);
     let mut header = None;
     let mut blobs = None;
+    let mut work_blob = None;
     let (before, after) = match (command, revs, opts.cached) {
         (Command::Tree, [name], _) if !name.windows(2).any(|p| p == b"..") => {
             let id = peel(&store, resolve(name)?, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
@@ -485,6 +507,30 @@ fn compare<H: HashKind>(
             // no tree (use the index). Neither requires a stored object.
             ((!cached).then_some(id), None)
         }
+        (Command::Diff, [old], false) if paths.patterns().next().is_some() => {
+            let left = revision::resolve_in(ctx, old, &store)?;
+            if store.header(&left.id)?.0 == ObjectKind::Blob {
+                let mut files = paths.patterns();
+                let Some(path) = files.next() else { return Ok(ExitStatus::Usage) };
+                if opts.reverse {
+                    return Err(Error::unsupported("reverse blob-worktree comparison"));
+                }
+                if files.next().is_some() || paths.only_negative() || opts.harder {
+                    return Err(Error::unsupported("blob comparison needs one worktree file"));
+                }
+                let (new, bytes) = worktree::blob(ctx, &store, path)?;
+                let item = fori_diff::Item { id: left.id, mode: left.mode.unwrap_or(new.mode) };
+                if item == new {
+                    return Ok(ExitStatus::Success);
+                }
+                let from = if left.mode.is_some() { *old } else { path };
+                work_blob = Some((new.id, bytes));
+                blobs = Some(((from, item), (path, new)));
+                (None, None)
+            } else {
+                (Some(tree(left.id)?), None)
+            }
+        }
         (Command::Index | Command::Diff, [old], _) => (Some(tree(resolve(old)?)?), None),
         (Command::Diff, [], true) => (revision::head::<H>(&ctx.repo.layout)?.id.map(&mut tree).transpose()?, None),
         (Command::Files | Command::Diff, [], false) => (None, None),
@@ -496,7 +542,7 @@ fn compare<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
-    let policy = if !opts.cached && after.is_none() && revs.len() < 2 && command != Command::Tree {
+    let policy = if !opts.cached && blobs.is_none() && after.is_none() && revs.len() < 2 && command != Command::Tree {
         Some(crate::working::policy(ctx)?)
     } else {
         None
@@ -562,6 +608,12 @@ fn compare<H: HashKind>(
     if let Some((left, right)) = blobs {
         let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
         output.queue.blobs(from, old, to, new);
+        if let Some((id, data)) = work_blob {
+            output.queue.remember(id, &data);
+            if let Some(pair) = output.queue.pairs.last_mut() {
+                pair.unknown = true;
+            }
+        }
     } else if let Some(policy) = policy {
         pending = worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before, refresh)?;
     } else if opts.cached {

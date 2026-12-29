@@ -20,6 +20,7 @@ use std::rc::Rc;
 pub(super) struct Origin<H: HashKind> {
     pub position: Position,
     pub blob: Id<H>,
+    pub mode: u32,
     pub path: Rc<[u8]>,
 }
 
@@ -101,7 +102,7 @@ pub(super) fn lookup<H: HashKind>(
     mut tree: Id<H>,
     path: &[u8],
     data: &mut Vec<u8>,
-) -> Result<Option<Id<H>>> {
+) -> Result<Option<fori_diff::Item<H>>> {
     let mut parts = path.split(|&b| b == b'/').peekable();
     while let Some(part) = parts.next() {
         read(store, tree, ObjectKind::Tree, data)?;
@@ -115,7 +116,7 @@ pub(super) fn lookup<H: HashKind>(
         }
         let Some(item) = matched else { return Ok(None) };
         if parts.peek().is_none() {
-            return Ok((item.mode & 0o170000 == 0o100000).then_some(item.id));
+            return Ok(matches!(item.mode & 0o170000, 0o100000 | 0o120000).then_some(item));
         }
         if item.mode != DIRECTORY {
             return Ok(None);
@@ -127,7 +128,8 @@ pub(super) fn lookup<H: HashKind>(
 
 pub(super) struct Base<H: HashKind> {
     position: Position,
-    blob: Id<H>,
+    pub blob: Id<H>,
+    pub mode: u32,
     pub data: Option<Vec<u8>>,
     renamed: Option<Rc<[u8]>>,
 }
@@ -140,9 +142,9 @@ pub(super) fn start<'s, H: HashKind>(
     path: &[u8],
 ) -> Result<Option<Base<H>>> {
     let mut data = Vec::new();
-    let Some(id) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
-    blob(store, lazy, id, &mut data)?;
-    Ok(Some(Base { position, blob: id, data: Some(data), renamed: None }))
+    let Some(item) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
+    blob(store, lazy, item.id, &mut data)?;
+    Ok(Some(Base { position, blob: item.id, mode: item.mode, data: Some(data), renamed: None }))
 }
 
 type Renamed<H> = (Rc<[u8]>, Id<H>);
@@ -269,17 +271,21 @@ impl<'s, H: HashKind> Trace<'s, H> {
             && let Some(&position) = parents.first()
             && self.history.graph().and_then(|graph| graph.filter(id)).is_some_and(|b| !b.maybe_changed(&origin.path))
         {
-            return Ok((false, vec![Origin { position, blob: origin.blob, path: origin.path.clone() }]));
+            return Ok((false, vec![Origin { position, ..origin.clone() }]));
         }
         let mut candidates = Vec::new();
         let mut missing = Vec::new();
         for position in parents {
             let old = self.history.get(position)?.tree;
-            let blob =
-                if old == tree { Some(origin.blob) } else { lookup(&mut self.reader, old, &origin.path, scratch)? };
-            if let Some(blob) = blob {
-                let next = Origin { position, blob, path: origin.path.clone() };
-                if blob == origin.blob {
+            if old == tree {
+                return Ok((false, vec![Origin { position, ..origin.clone() }]));
+            }
+            if let Some(item) = lookup(&mut self.reader, old, &origin.path, scratch)? {
+                if item.mode & 0o170000 != origin.mode & 0o170000 {
+                    continue;
+                }
+                let next = Origin { position, blob: item.id, mode: item.mode, path: origin.path.clone() };
+                if item.id == origin.blob {
                     return Ok((false, vec![next]));
                 }
                 candidates.push(next);
@@ -289,7 +295,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
         }
         for (position, old) in missing {
             if let Some((path, blob)) = renamed(self.store, old, tree, origin, data)? {
-                let next = Origin { position, path, blob };
+                let next = Origin { position, path, blob, mode: origin.mode };
                 if blob == origin.blob {
                     return Ok((false, vec![next]));
                 }
@@ -303,6 +309,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
         let time = self.history.get(origin.position)?.time;
         let mut bytes = Vec::new();
         read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
+        self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
         enqueue(queue, Job { origin, lines: vec![span], data: Some(bytes), time });
         Ok(())
     }
@@ -344,7 +351,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             };
             if !passed.is_empty() {
                 let time = self.history.get(position)?.time;
-                let origin = Origin { position, blob: base.blob, path: path.clone() };
+                let origin = Origin { position, blob: base.blob, mode: base.mode, path: path.clone() };
                 enqueue(&mut queue, Job { origin, lines: passed, data: body, time });
             }
         }
@@ -385,6 +392,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 } else {
                     let mut body = Vec::new();
                     blob(&mut self.reader, lazy, parent.blob, &mut body)?;
+                    self.opts.convert(&parent.path, &mut body, parent.mode, parent.blob)?;
                     let current = job.data.as_deref().unwrap_or(data);
                     let appended =
                         if self.opts.whitespace || !matches!(diff.algorithm, fori_diff::text::Algorithm::Myers) {

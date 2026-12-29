@@ -435,11 +435,12 @@ pub(super) fn prepare_paths<H: HashKind>(
                 (_, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
                 _ => return Err(Error::invalid("missing attribute source")),
             };
-            let driver = match resolved.get(b"filter") {
+            let (builtin, filter) = Smudge::recipe(&resolved, config)?;
+            let driver = match filter {
                 fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
                 _ => None,
             };
-            (Smudge::select(&resolved, config)?, driver)
+            (builtin, driver)
         } else {
             (None, None)
         };

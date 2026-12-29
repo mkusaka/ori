@@ -48,6 +48,10 @@ fn options(dir: &Path) -> Result<Options> {
             opts.strategy.push(value)?;
             continue;
         }
+        if key == b"default-msg-cleanup" && value == b"scissors" {
+            opts.scissors = true;
+            continue;
+        }
         if key == b"mainline" {
             opts.mainline = Some(revision::number(value)?);
             continue;

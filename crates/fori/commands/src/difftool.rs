@@ -69,7 +69,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--cached" | b"--staged" | b"--no-renames" | b"-M" | b"-C" | b"-R" | b"--find-renames" => {
                 diff.push(arg.clone())
             }
-            v if v.starts_with(b"-") => return Err(Error::unsupported("difftool option")),
+            v if v.starts_with(b"-") => return Err(Error::refused_option("difftool", v)),
             _ => diff.push(arg.clone()),
         }
     }
@@ -157,14 +157,14 @@ fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) ->
     match mode {
         b"000000" => return Ok(Side::Missing),
         b"100644" | b"100755" => (),
-        _ => return Err(Error::unsupported("difftool nonregular file")),
+        _ => return Err(Error::refused("difftool: nonregular file")),
     }
     if id == Id::null() {
         let path = root.join(OsStr::from_bytes(name));
         for parent in path.ancestors().take_while(|p| *p != root) {
             let meta = fs::symlink_metadata(parent).map_err(|e| Error::io("stat", parent, e))?;
             if meta.is_symlink() || (parent == path && !meta.is_file()) {
-                return Err(Error::unsupported("difftool symlink or special file"));
+                return Err(Error::refused("difftool: symlink or special file"));
             }
         }
         return Ok(Side::Work(OsStr::from_bytes(name)));
@@ -194,7 +194,7 @@ fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool, start: Op
         let second = match status {
             b'A' | b'M' | b'D' => first,
             b'R' | b'C' => fields.next().ok_or_else(invalid)?,
-            _ => return Err(Error::unsupported("difftool unmerged or type change")),
+            _ => return Err(Error::refused("difftool: unmerged input or file type change")),
         };
         pairs.push((OsStr::from_bytes(first), side(root, first, old, a)?, side(root, second, new, b)?));
     }

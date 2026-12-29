@@ -150,6 +150,14 @@ impl<H: HashKind> Sources<H> {
                     }
                     Ok(())
                 })?;
+                if arg == b"--all" {
+                    let head = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?;
+                    if head.name == b"HEAD"
+                        && let Some(id) = head.id
+                    {
+                        sources.add(store, b"HEAD", id)?;
+                    }
+                }
                 continue;
             }
             if let Some(excluded) = arg.strip_prefix(b"^") {
@@ -186,10 +194,14 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     };
     let mut history = ranges::history(ctx, &store)?;
     let order = fori_history::Options { order: Order::Topo, ..Default::default() };
-    let commits = history.excluding(&sources.tips, &sources.excluded, order)?.collect::<Result<Vec<_>>>()?;
-    // A single source needs no per-commit decoration table. For several
-    // sources, propagate only the source ordinal, not a copy of each name.
+    let mut commits = Vec::new();
+    // Source labels follow discovery, not output order. A newer side tip
+    // can discover a shared ancestor before an older merge that precedes
+    // it in the topological walk. Reuse the ID buffer for both walks.
     if sources.names.len() > 1 {
+        for id in history.excluding(&sources.tips, &sources.excluded, Default::default())? {
+            commits.push(id?);
+        }
         let mut parents = Vec::new();
         for &id in &commits {
             let index = *sources.source.get(&id).ok_or_else(invalid)?;
@@ -200,6 +212,10 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
                 sources.source.entry(history.id(parent)?).or_insert(index);
             }
         }
+    }
+    commits.clear();
+    for id in history.excluding(&sources.tips, &sources.excluded, order)? {
+        commits.push(id?);
     }
     // Reuse the pinned pack descriptor and decompression buffers across
     // all tree walks, including both sides of each parent comparison.

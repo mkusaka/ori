@@ -15,6 +15,11 @@ pub struct SparseWriter<H: HashKind> {
 }
 
 impl<H: HashKind> Index<H> {
+    /// An sdir extension can also describe a fully populated index.
+    pub fn has_sparse_directories(&self) -> bool {
+        self.layout.sparse
+    }
+
     pub fn sparse_writer(&self, sparse: bool) -> Result<SparseWriter<H>> {
         if self.extensions.iter().any(|e| !matches!(&e.tag, b"TREE" | b"sdir" | b"IEOT" | b"EOIE")) {
             return Err(Error::unsupported("index extension during sparse conversion"));
@@ -74,8 +79,15 @@ impl<H: HashKind> Index<H> {
         outside: &impl Fn(&[u8]) -> bool,
         cuts: &mut Vec<(std::ops::Range<usize>, usize, fori_core::Id<H>)>,
     ) -> Result<usize> {
-        let (count, id) = node.valid.ok_or_else(|| Error::unsupported("incomplete cache tree for sparse checkout"))?;
-        if !path.is_empty() && outside(path) {
+        // convert_to_sparse_rec copies an invalid child verbatim (e.g.
+        // intent-to-add). An invalid root can still have valid siblings.
+        if !path.is_empty() && node.valid.is_none() {
+            return Ok(0);
+        }
+        if !path.is_empty()
+            && outside(path)
+            && let Some((count, id)) = node.valid
+        {
             let mut cursor = self.cursor();
             let range = cursor.directory(path.strip_suffix(b"/").ok_or_else(bad)?)?;
             if range.len() != count || count == 0 {
@@ -85,7 +97,7 @@ impl<H: HashKind> Index<H> {
             let mut all = true;
             for _ in range.clone() {
                 let e = cursor.advance()?.ok_or_else(bad)?;
-                if !e.flags.skip_worktree || e.flags.assume_valid || e.mode == 0o160000 {
+                if !e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
                     all = false;
                     break;
                 }
@@ -105,15 +117,17 @@ impl<H: HashKind> Index<H> {
             removed = removed.checked_add(self.collect_sparse(child, path, outside, cuts)?).ok_or_else(bad)?;
             path.truncate(start);
         }
-        node.valid = Some((count.checked_sub(removed).ok_or_else(bad)?, id));
+        if let Some((count, id)) = node.valid {
+            node.valid = Some((count.checked_sub(removed).ok_or_else(bad)?, id));
+        }
         Ok(removed)
     }
 }
 
 impl<H: HashKind> SparseWriter<H> {
     pub fn push(&mut self, entry: Entry<'_, H>) -> Result<()> {
-        if entry.stage != 0 || entry.flags.intent_to_add || entry.flags.fsmonitor_valid {
-            return Err(Error::unsupported("sparse conversion with conflicts, intent or fsmonitor"));
+        if entry.stage != 0 || entry.flags.fsmonitor_valid {
+            return Err(Error::unsupported("sparse conversion with conflicts or fsmonitor"));
         }
         if entry.path.is_empty()
             || entry.path.contains(&0)
@@ -122,7 +136,7 @@ impl<H: HashKind> SparseWriter<H> {
             return Err(bad());
         }
         self.count = self.count.checked_add(1).ok_or_else(bad)?;
-        self.extended |= entry.flags.skip_worktree;
+        self.extended |= entry.flags.skip_worktree || entry.flags.intent_to_add;
         encode::entry(&mut self.bytes, entry, self.compressed, &self.previous)?;
         if self.compressed {
             self.previous.clear();
@@ -211,6 +225,36 @@ mod tests {
         assert_eq!(expanded.len(), 2);
         assert_eq!(expanded.original_bytes(), bytes);
         expanded.verify_checksum()?;
+        // Intent by itself needs version 3. No ordinary skipped entry is
+        // present to force extended flags when this image is expanded.
+        let mut writer = index.sparse_writer(true)?;
+        let intent = Entry {
+            path: b"new",
+            id: hash_object::<H>(ObjectKind::Blob, b"")?,
+            flags: Flags { intent_to_add: true, ..Default::default() },
+            ..file
+        };
+        writer.push(intent)?;
+        writer.push(file)?;
+        let mut cache = Vec::new();
+        crate::CacheTree {
+            name: b"",
+            valid: None,
+            children: vec![crate::CacheTree { name: b"outside", valid: Some((1, dir.id)), children: Vec::new() }],
+        }
+        .encode(&mut cache)?;
+        let full = Index::<H>::parse(writer.finish(Some(&cache), false)?)?;
+        assert!(!full.has_sparse_directories());
+        let sparse = Index::<H>::parse(full.collapse_sparse(|_| true)?)?;
+        assert!(sparse.has_sparse_directories());
+        let mut cursor = sparse.cursor();
+        assert_eq!(cursor.advance()?, Some(intent));
+        assert_eq!(cursor.advance()?, Some(dir));
+        let mut writer = sparse.sparse_writer(false)?;
+        writer.push(intent)?;
+        let one = Index::<H>::parse(writer.finish(None, false)?)?;
+        assert_eq!(one.version, 3);
+        assert_eq!(one.cursor().advance()?, Some(intent));
         let mut overlap = index.sparse_writer(true)?;
         overlap.push(dir)?;
         overlap.push(file)?;

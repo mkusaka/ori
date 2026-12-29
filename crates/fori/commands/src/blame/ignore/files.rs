@@ -43,9 +43,13 @@ fn bare<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Option
     };
     let mut data = Vec::new();
     let tree = crate::revision::tree(store, head, &mut data)?;
-    let Some(blob) = super::super::trace::lookup(&mut store.reader(), tree, DEFAULT.as_bytes(), &mut data)? else {
+    let Some(file) = super::super::trace::lookup(&mut store.reader(), tree, DEFAULT.as_bytes(), &mut data)? else {
         return Ok(None);
     };
+    if file.mode & 0o170000 != 0o100000 {
+        return Ok(None);
+    }
+    let blob = file.id;
     match store.header(&blob) {
         Ok((ObjectKind::Blob, size)) if size >= LIMIT => {
             eprintln!("warning: ignoring overly large ignore-revs blob 'HEAD:{DEFAULT}'");

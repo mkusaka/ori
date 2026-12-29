@@ -4,6 +4,7 @@
 mod directories;
 pub(super) mod interactive;
 pub(super) mod patch;
+mod sparse;
 use crate::{
     Context, ExitStatus, output_error,
     stage::Snapshot,
@@ -292,23 +293,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut opts = opts;
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    // --sparse permits touching excluded paths. A physical leaf or a
-    // wholly included subtree never needs to expand its sparse siblings.
-    let mut recollapse = base.sparse_rules(ctx, opts.sparse)?;
-    if let Some(rules) = &recollapse
-        && !opts.intent
-        && let [path] = opts.paths.as_slice()
-        && std::env::var_os("GIT_ICASE_PATHSPECS").is_none()
-        && let Ok(name) = normalize(&ctx.repo.layout.prefix, path)
-    {
-        if rules.covers_subtree(&name) {
-            opts.rules = recollapse.take();
-        } else if base.materialized(&name)? {
-            recollapse = None;
-        }
-    }
-    let base = if recollapse.is_some() { crate::sparse_checkout::expand_snapshot(ctx, base)?.0 } else { base };
+    let sparse::Selection { base, recollapse, advise } = sparse::select::<H>(ctx, &mut opts)?;
     guard_gitlinks(&base, &ctx.repo.layout.prefix, None)?;
     if recollapse.is_some() && opts.intent {
         return Err(Error::unsupported("sparse intent-to-add"));
@@ -368,6 +353,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
         checked.publish(ctx)?;
     }
+    if advise {
+        crate::sparse_checkout::expansion_advice(ctx);
+    }
     Ok(status)
 }
 
@@ -389,36 +377,22 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         return Err(Error::unsupported("attribute add pathspec"));
     }
     let listing = scan(&ctx.repo, &base.index, opts.listing())?;
-    for arg in &args {
-        let single = fori_repo::Pathspec::parse(prefix, std::slice::from_ref(arg))?;
-        if single.only_negative() {
-            continue;
+    let mut found = parsed.exclusions();
+    let mut skipped = vec![false; args.len()];
+    let tracked = base.index.slots().map(|slot| {
+        let entry = base.index.entry(slot)?;
+        Ok::<_, Error>((entry.path, entry.flags.skip_worktree))
+    });
+    let others = listing.untracked.iter().map(|name| Ok((name, false)));
+    for candidate in tracked.chain(others) {
+        if found.iter().all(|hit| *hit) {
+            break;
         }
-        let mut found = false;
-        let mut skipped = false;
-        for slot in base.index.slots() {
-            let entry = base.index.entry(slot)?;
-            if single.matches(entry.path, None)? {
-                if entry.flags.skip_worktree || opts.rules.as_ref().is_some_and(|r| !r.includes(entry.path)) {
-                    skipped = true;
-                    continue;
-                }
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            for name in listing.untracked.iter() {
-                if single.matches(name, None)? {
-                    if opts.rules.as_ref().is_some_and(|r| !r.includes(name)) {
-                        skipped = true;
-                        continue;
-                    }
-                    found = true;
-                    break;
-                }
-            }
-        }
+        let (name, skip) = candidate?;
+        let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
+        parsed.mark_matches(name, None, if outside { &mut skipped } else { &mut found })?;
+    }
+    for ((arg, found), skipped) in args.iter().zip(found).zip(skipped) {
         if !found && skipped {
             return Err(Error::unsupported("sparse-only pattern selection"));
         }

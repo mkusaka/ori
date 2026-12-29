@@ -63,6 +63,9 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         writeln!(body, "\tmainline = {n}").map_err(crate::output_error)?;
     }
     opts.strategy.append(&mut body)?;
+    if opts.scissors {
+        body.extend_from_slice(b"\tdefault-msg-cleanup = scissors\n");
+    }
     if !body.is_empty() {
         ReplayFile::Options.write(ctx, &[b"[options]\n".as_slice(), &body].concat())?;
     }

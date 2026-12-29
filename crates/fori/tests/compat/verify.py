@@ -126,6 +126,15 @@ def sidecar_control(r):
     first, second = names
     a, b = [mixed_packs.advertised_subset(r, line+b'\n', names) for line in names]
     assert a[0] == b[0] == 'advertised subset' and a != b
+    # An unchanged, formerly complete listing may have either original
+    # order, but reordering it or losing a member is still observable.
+    expanded = names + [b'P pack-new.pack\n']
+    ab, ba = first+second+b'\n', second+first+b'\n'
+    retained = mixed_packs.advertised_subset(r, ab, expanded, ab)
+    assert retained[0] == 'retained subset'
+    assert retained == mixed_packs.advertised_subset(r, ba, expanded, ba)
+    assert retained != mixed_packs.advertised_subset(r, ba, expanded, ab)
+    assert retained != mixed_packs.advertised_subset(r, first+b'\n', expanded, ab)
     for bad in (first, first+first+b'\n', second+b'x\n\n', first+second+b'\n'):
         assert mixed_packs.advertised_subset(r, bad, names) == bad
     data = path.read_bytes()

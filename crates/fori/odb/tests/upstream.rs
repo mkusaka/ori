@@ -83,6 +83,57 @@ impl Repo {
 }
 
 #[test]
+fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("staged-pack")?;
+        let data = b"staged member\n";
+        let name = repo.git(&["hash-object", "-w", "--stdin"], data);
+        let id = Id::<H>::parse(name.trim_ascii())?;
+        let pack = repo.git(&["pack-objects", "--stdout"], &name);
+        repo.git(&["pack-objects", ".git/objects/pack/.tmp-123-pack"], &name);
+        let hex = id.to_string();
+        let loose = repo.objects().join(&hex[..2]).join(&hex[2..]);
+        fs::remove_file(&loose)?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut bytes = Vec::new();
+        assert!(store.contains(&id)?);
+        assert_eq!(store.read(&id, &mut bytes)?, ObjectKind::Blob);
+        assert_eq!(bytes, data);
+        assert!(!store.stored(&id)?);
+        assert!(!store.pack_membership()?(&id)?);
+        assert!(store.reader().stored_header(&id).is_err());
+        let mut found = Vec::new();
+        store.probe(&[id], &mut found)?;
+        assert_eq!(found, [false]);
+        let verify = || -> Test {
+            assert!(store.stored(&id)?);
+            assert_eq!(repo.git(&["cat-file", "blob", &hex], b""), data);
+            fs::remove_file(&loose)?;
+            Ok(())
+        };
+        assert_eq!(store.write(ObjectKind::Blob, data)?, id);
+        verify()?;
+        assert_eq!(store.write_stream(ObjectKind::Blob, data.len() as u64, data.as_slice())?, id);
+        verify()?;
+        let mut tx = store.transaction();
+        assert_eq!(tx.write(ObjectKind::Blob, data)?, id);
+        tx.commit()?;
+        verify()?;
+        store.receive(pack.as_slice(), &Default::default())?.verify(&mut &store)?.install_loose()?;
+        verify()?;
+        let mut open = store.open_pack(&Default::default(), 1024)?;
+        assert_eq!(open.append(ObjectKind::Blob, data)?, id);
+        open.finish(&Default::default())?;
+        let fresh = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        assert!(fresh.pack_membership()?(&id)?);
+        assert!(fresh.stored(&id)?);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn redundant_loose_base_recovers_pack() -> Test {
     recover::<Sha1>()?;
     recover::<Sha256>()

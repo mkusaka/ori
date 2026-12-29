@@ -1,5 +1,5 @@
 use crate::{Context, effects, stage};
-use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result};
 use fori_diff::{ReadTrees, merge::Plan};
 use fori_odb::ObjectStore;
 use fori_work::{SnapshotAttributes, checkout::Smudge};
@@ -94,7 +94,7 @@ pub(crate) fn inspect<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<bool> {
-    inspect_with(ctx, objects, old, new, plan, |_| Ok(()))
+    inspect_with(ctx, objects, old, new, plan, None)
 }
 
 /// New paths on the initial rebase checkout can collide with user files.
@@ -108,18 +108,7 @@ pub(crate) fn detach<H: HashKind>(
     plan: &Plan<H>,
 ) -> Result<bool> {
     let mut obstruction = false;
-    let mut work = None;
-    inspect_with(ctx, objects, old, new, Some(plan), |name| {
-        if !obstruction {
-            let path = fori_core::RepoPath::new(name)?;
-            let work = match &work {
-                Some(tree) => tree,
-                None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
-            };
-            obstruction = work.blocker(path)?.is_some() || work.stat(path)?.is_some();
-        }
-        Ok(())
-    })?;
+    inspect_with(ctx, objects, old, new, Some(plan), Some(&mut obstruction))?;
     Ok(obstruction)
 }
 
@@ -129,7 +118,7 @@ fn inspect_with<H: HashKind>(
     old: Id<H>,
     new: Id<H>,
     plan: Option<&Plan<H>>,
-    mut added: impl FnMut(&[u8]) -> Result<()>,
+    mut obstruction: Option<&mut bool>,
 ) -> Result<bool> {
     let mut plain = true;
     let source = Proposed { objects, plan };
@@ -155,9 +144,6 @@ fn inspect_with<H: HashKind>(
             removed_links.insert(change.path.to_vec());
         }
         if let Some(item) = change.after {
-            if change.before.is_none() {
-                added(change.path)?;
-            }
             plain &= change.before.is_some_and(|old| old.mode == item.mode)
                 && item.mode & 0o170000 == 0o100000
                 && change.path.rsplit(|b| *b == b'/').next() != Some(b".gitattributes");
@@ -170,13 +156,21 @@ fn inspect_with<H: HashKind>(
             } else {
                 None
             };
-            if let Some(replaced) = replaced {
-                let path = fori_core::RepoPath::new(replaced)?;
+            let added = match obstruction.as_deref_mut() {
+                Some(b) if !*b && change.before.is_none() => Some((b, RepoPath::new(change.path)?)),
+                _ => None,
+            };
+            let replaced = replaced.map(RepoPath::new).transpose()?;
+            if added.is_some() || replaced.is_some() {
                 let work = match &work {
                     Some(tree) => tree,
                     None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
                 };
-                if work.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000)
+                if let Some((blocked, path)) = added {
+                    *blocked = work.blocker(path)?.is_some() || work.stat(path)?.is_some();
+                }
+                if let Some(path) = replaced
+                    && work.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000)
                     && !work.vacant_after(path, |_| false)?
                 {
                     return Err(Error::unsupported("checkout over populated submodule"));
@@ -184,12 +178,9 @@ fn inspect_with<H: HashKind>(
             }
             match item.mode & 0o170000 {
                 0o100000 => {
-                    let attr = attrs.query(change.path, false)?;
-                    plain &= Smudge::select(&attr, conversion)?.is_none()
-                        && matches!(
-                            attr.get(b"filter"),
-                            fori_repo::Attribute::Unspecified | fori_repo::Attribute::Unset
-                        );
+                    use fori_repo::Attribute::{Unset, Unspecified};
+                    let (builtin, filter) = Smudge::recipe(&attrs.query(change.path, false)?, conversion)?;
+                    plain &= builtin.is_none() && matches!(filter, Unspecified | Unset);
                 }
                 0o120000 | 0o160000 => (),
                 _ => return Err(Error::unsupported("checkout file mode")),

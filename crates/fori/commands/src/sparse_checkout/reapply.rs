@@ -56,11 +56,16 @@ pub(super) fn apply<H: HashKind>(
         if include && !entry.flags.skip_worktree {
             continue;
         }
-        if entry.flags.intent_to_add || entry.flags.assume_valid {
-            return Err(Error::unsupported("reapply intent or assume-valid entry"));
+        if entry.flags.assume_valid {
+            return Err(Error::unsupported("reapply assume-valid entry"));
         }
         let path = RepoPath::new(entry.path)?;
         let disk = tree.stat(path)?;
+        // An intent entry has no staged content to compare or restore.
+        // A present file is dirty even if its contents are empty.
+        if entry.flags.intent_to_add && (entry.flags.skip_worktree || disk.is_none()) {
+            return Err(Error::unsupported("reapply absent or skipped intent entry"));
+        }
         let mut skip = !include;
         let mut change = false;
         if entry.mode == 0o160000 {
@@ -84,6 +89,7 @@ pub(super) fn apply<H: HashKind>(
             if !include {
                 // A populated skip-worktree path is local work until proved otherwise.
                 let clean = !entry.flags.skip_worktree
+                    && !entry.flags.intent_to_add
                     && entry.stat.compare(entry.mode, &actual.stat, actual.mode, policy, entry.id == empty, false)
                         == Comparison::Clean;
                 if clean

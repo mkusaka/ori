@@ -575,7 +575,10 @@ fn push<'a, H: HashKind>(
         (reports, exit) = session
             .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
-                store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
+                store.write_pack(&ids, &bases, &options, &mut writer).map_err(|error| match error.reason() {
+                    fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
+                    _ => io::Error::other(error),
+                })?;
                 writer.flush()
             })
             .map_err(transfer::transport_error)?;

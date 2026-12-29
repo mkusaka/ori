@@ -186,6 +186,9 @@ def replay(r):
     yield step('replay', '--ref-action=print', '--advance', 'main', 'topic^!')
     yield step('replay', '--onto', 'main', '--ref=refs/heads/result', 'base..topic')
     yield step('replay', '--revert=result', 'result^!')
+    r.setup('merge', '--no-edit', 'topic')
+    r.env['GIT_COMMITTER_DATE'] = '1700000090 +0000'
+    yield step('replay', '--onto', 'base', 'base..main')
 
 
 def notes(r):
@@ -265,6 +268,28 @@ def branches(r):
                  ('--independent', 'branch2', 'base', 'branch1', 'branch10'),
                  ('--current', 'branch2'), ('--current', '--list', 'branch1', 'branch10')]:
         yield step('show-branch', *args)
+    r.env['GIT_COMMITTER_DATE'] = '1700000080 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'longer first-parent chain')
+    yield step('show-branch', 'branch1', 'branch10')
+    yield step('show-branch', 'branch10', 'branch1')
+    r.env['GIT_TEST_DATE_NOW'] = '1700000090'
+    yield step('show-branch', '--reflog', 'branch10')
+    yield step('show-branch', '--reflog=2,1', '--list', 'branch10')
+
+
+def export_sources(r):
+    r.setup('commit', '--allow-empty', '-qm', 'root')
+    r.setup('switch', '-qc', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'side base')
+    r.setup('switch', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'ours')
+    r.setup('merge', '--no-edit', 'other')
+    r.env['GIT_COMMITTER_DATE'] = '1700000040 +0000'
+    r.setup('switch', '-q', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'new side')
+    r.setup('switch', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'new main')
+    yield step('fast-export', '--all')
 
 
 def export(r):
@@ -289,6 +314,10 @@ def export(r):
     r.write('file', b'change after checkpoint\n')
     r.setup('commit', '-qam', 'tip')
     yield step('fast-export', '--import-marks=.git/exported', '--export-marks=.git/exported', 'HEAD')
+    r.setup('checkout', '-q', '--detach')
+    yield step('fast-export', '--all')
+    r.setup('commit', '--allow-empty', '-qm', 'detached')
+    yield step('fast-export', '--all')
     sig = b'-----BEGIN SSH SIGNATURE-----\nexample\n-----END SSH SIGNATURE-----\n'
     identity = b'A <a@example.com> 1234567800 +0000\n'
     yield step('fast-import', '--quiet', data=(
@@ -322,7 +351,7 @@ def pairs(r):
 
 
 cases = {'streams.modified': modified, 'streams.ingest': ingest,
-         'streams.import-identity': import_identity,
+         'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
          'streams.replay': replay, 'streams.bisect': bisect, 'streams.notes': notes}

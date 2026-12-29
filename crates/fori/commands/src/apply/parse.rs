@@ -392,7 +392,9 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
                 }
             }
             input = rest;
-            while input.starts_with(b"@@ ") {
+            // A metadata-only change can be followed by non-patch text.
+            // Only the unified old-range introducer starts a fragment.
+            while input.starts_with(b"@@ -") {
                 let start = input;
                 p.hunks.push(
                     hunk::parse(&mut input, opts.reverse, opts.recount)

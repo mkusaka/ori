@@ -181,7 +181,23 @@ fn identity(raw: &[u8], kind: ObjectKind, key: &[u8], arg: &[u8], out: &mut Vec<
 }
 
 fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
-    let age = jiff::Timestamp::now().as_second().saturating_sub(stamp);
+    let now = std::env::var_os("GIT_TEST_DATE_NOW").map_or_else(
+        || jiff::Timestamp::now().as_second(),
+        |value| {
+            let value = value.as_encoded_bytes().trim_ascii_start();
+            let (sign, digits) = match value {
+                [b'-', rest @ ..] => (-1i64, rest),
+                [b'+', rest @ ..] => (1, rest),
+                _ => (1, value),
+            };
+            digits
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .fold(0i64, |n, b| n.saturating_mul(10).saturating_add(i64::from(b - b'0')))
+                .saturating_mul(sign)
+        },
+    );
+    let age = now.saturating_sub(stamp);
     if age < 0 {
         out.extend_from_slice(b"in the future");
         return Ok(());

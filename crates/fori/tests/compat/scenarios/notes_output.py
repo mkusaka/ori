@@ -25,6 +25,31 @@ def highlighting(r):
     yield step('diff', '--function-context')
 
 
+def mail_body(r):
+    seed(r)
+    long = ' '.join(['String that has a length of more than forty characters'] * 2)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', long, '-m', 'From start\n>From middle', '--author=' + long + ' <long@example.com>')
+    yield step('log', '--pretty=mboxrd', '-1')
+    yield step('-c', 'format.mboxrd=true', 'format-patch', '--stdout', '-1')
+    yield step('format-patch', '--numbered-files', '-o', 'patches', '-1')
+    r.write('binary', b'\0')
+    r.setup('add', 'binary')
+    r.setup('commit', '-qm', 'binary blob')
+    yield step('format-patch', '--stdout', '-m', 'HEAD^')
+    yield step('format-patch', '-1')
+
+
+def trailer_format(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'message', '-m',
+            'Signed-off-by: First\n[ revised ]\nAcked-by: Second\n  <two@here>')
+    yield step('log', '--no-walk', '--pretty=%(trailers)')
+    yield step('log', '--no-walk', '--pretty=%(trailers:only,unfold,separator=%x00)')
+    yield step('-c', 'pretty.demo=format:%(trailers:key=Acked-by,valueonly)', 'log', '--no-walk', '--pretty=DEMO')
+    yield step('log', '--graph', '--format=%h%>|(30)%s')
+
+
 def upstream_mail(r):
     seed(r)
     r.setup('branch', 'base')
@@ -49,6 +74,10 @@ def mail_headers(r):
     r.setup('add', 'other')
     r.setup('commit', '-qm', 'second step')
     yield step('format-patch', '--stdout', '--no-prefix', '-2')
+    yield step('format-patch', '--stdout', '--from=New Author <from@example.com>', '--signoff', '-2')
+    yield step('-c', 'format.from=true', '-c', 'format.signature=custom', 'format-patch',
+               '--cover-letter', '--signoff', '-o', 'with-sender', '-2')
+    yield step('-c', 'format.signoff=true', 'format-patch', '--stdout', '--no-signoff', '-1')
     yield step('-c', 'format.numbered=true', 'format-patch', '--start-number', '3', '-1')
     yield step('-c', 'format.to=One <one@here>', '-c', 'format.headers=Cc: Two <two@here>\n',
                'format-patch', '--add-header=X-Test: yes', '--to=Other <other@here>', '--cc', 'third@here', '-2')
@@ -317,6 +346,7 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.upstream-mail': upstream_mail, 'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
+cases = {'notes-output.mail-body': mail_body, 'notes-output.trailer-format': trailer_format,
+         'notes-output.upstream-mail': upstream_mail, 'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

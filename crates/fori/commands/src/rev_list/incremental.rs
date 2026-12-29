@@ -29,11 +29,7 @@ pub(super) fn verify<H: HashKind>(
     {
         return Err(Error::unsupported("incremental connectivity walk options"));
     }
-    // Do not let an accelerator stand in for a physically present commit.
-    let mut overrides = ranges::replacements(ctx)?;
-    ranges::read_grafts(ctx, &mut overrides)?;
-    overrides.read_shallow(&ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?)?;
-    let mut history = History::new(store, overrides);
+    let mut history = physical_history(ctx, store)?;
     let mut range = ranges::Range::default();
     for &arg in &list.revs {
         range.add(ctx, store, &mut history, arg)?;
@@ -41,14 +37,71 @@ pub(super) fn verify<H: HashKind>(
     if range.negative.is_empty() {
         return Ok(None);
     }
+    check_commits(ctx, store, history, range.tips, range.negative, usize::MAX)?;
+    Ok(Some(ExitStatus::Success))
+}
+
+// Neither accelerators nor replacement objects can vouch for the physical links.
+fn physical_history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
+    let mut overrides = fori_history::Overrides::default();
+    ranges::read_grafts(ctx, &mut overrides)?;
+    overrides.read_shallow(&ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?)?;
+    Ok(History::new(store, overrides))
+}
+
+pub(super) fn quiet<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    positive: Vec<Id<H>>,
+    negative: Vec<Id<H>>,
+    cutoff: usize,
+) -> Result<()> {
+    let mut scratch = Vec::new();
+    let mut tips = Vec::new();
+    let mut direct = Vec::new();
+    for id in positive {
+        let (id, kind) = fori_history::peel(store, id, fori_history::Peel::Tags, &mut scratch)?;
+        if kind == ObjectKind::Commit {
+            tips.push(id);
+        } else {
+            direct.push(id);
+        }
+    }
+    if !direct.is_empty() {
+        super::connectivity::walk(ctx, store, direct, Vec::new())?;
+    }
+    let mut boundary = Vec::new();
+    for id in negative {
+        let (id, kind) = fori_history::peel(store, id, fori_history::Peel::Tags, &mut scratch)?;
+        if kind == ObjectKind::Commit {
+            boundary.push(id);
+        }
+    }
+    if boundary.is_empty() {
+        return super::connectivity::walk(ctx, store, tips, boundary);
+    }
+    check_commits(ctx, store, physical_history(ctx, store)?, tips, boundary, cutoff)
+}
+
+fn check_commits<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    mut history: History<'_, H>,
+    tips: Vec<Id<H>>,
+    boundary: Vec<Id<H>>,
+    cutoff: usize,
+) -> Result<()> {
     let opts = Options { order: Order::Topo, reverse: true, ..Default::default() };
-    let commits = history.excluding(&range.tips, &range.negative, opts)?.collect::<Result<Vec<_>>>()?;
+    let commits = history.excluding(&tips, &boundary, opts)?.collect::<Result<Vec<_>>>()?;
+    if commits.len() > cutoff {
+        return super::connectivity::walk(ctx, store, tips, boundary);
+    }
     let mut check = Check {
         reader: store.reader(),
         counts: Counts::default(),
         limit: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
             .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
-        trees: HashSet::new(),
+        trees: HashMap::new(),
         blobs: HashSet::new(),
         pending: Vec::new(),
         bases: Vec::new(),
@@ -64,12 +117,21 @@ pub(super) fn verify<H: HashKind>(
         parents.extend_from_slice(row.parents);
         for &parent in &parents {
             let base = history.get(parent)?.tree;
-            check.trees.insert(base);
+            check.trees.entry(base).or_insert(false);
             check.bases.push(base);
         }
         check.verify(tree)?;
     }
-    Ok(Some(ExitStatus::Success))
+    Ok(())
+}
+
+fn unreadable<H: HashKind>(id: Id<H>, kind: &str, err: Error) -> Error {
+    let what = match err.reason() {
+        fori_core::Reason::Missing(_) => "missing",
+        fori_core::Reason::Unsupported(_) => return err,
+        _ => "unable to read",
+    };
+    Error::invalid(format!("{what} {kind} object {id}"))
 }
 
 // Count reads, not unique IDs: the sets also contain trusted boundary
@@ -91,7 +153,8 @@ struct Check<'a, H: HashKind> {
     reader: Reader<'a, H>,
     counts: Counts,
     limit: usize,
-    trees: HashSet<Id<H>>,
+    // True once we have scanned the entries, not merely trusted the ID.
+    trees: HashMap<Id<H>, bool>,
     blobs: HashSet<Id<H>>,
     // The top entry owns the suffix of bases beginning at its offset.
     pending: Vec<(Id<H>, usize, usize)>,
@@ -107,13 +170,13 @@ impl<H: HashKind> Check<'_, H> {
             if depth > self.limit {
                 return Err(Error::invalid("exceeded maximum allowed tree depth"));
             }
-            if !self.trees.insert(id) {
+            if self.trees.contains_key(&id) {
                 self.bases.truncate(start);
                 continue;
             }
-            if self.reader.read(&id, &mut self.current)? != ObjectKind::Tree {
-                return Err(Error::corrupt("expected tree"));
-            }
+            self.trees.insert(id, true);
+            let kind = self.reader.read(&id, &mut self.current).map_err(|err| unreadable(id, "tree", err))?;
+            super::connectivity::require(id, kind, ObjectKind::Tree)?;
             self.counts.trees = self.counts.trees.saturating_add(1);
             // Borrow names from the current tree. Only changed directories
             // need the corresponding subtrees of their parent commits.
@@ -121,21 +184,26 @@ impl<H: HashKind> Check<'_, H> {
             let mut edges = Vec::new();
             for row in TreeIter::<H>::new(&self.current) {
                 let row = row?;
-                if row.item.mode == 0o040000 && !self.trees.contains(&row.item.id) {
+                if row.item.mode == 0o040000 && !self.trees.contains_key(&row.item.id) {
                     dirs.insert(row.name, None);
                 }
             }
             for base in self.bases.drain(start..) {
-                if self.reader.read(&base, &mut self.previous)? != ObjectKind::Tree {
-                    return Err(Error::corrupt("expected parent tree"));
+                // A scanned base already contributed all its immediate IDs.
+                // Changed subdirectories can still need its name-to-ID mapping.
+                if dirs.is_empty() && self.trees.get(&base) == Some(&true) {
+                    continue;
                 }
+                let kind = self.reader.read(&base, &mut self.previous).map_err(|err| unreadable(base, "tree", err))?;
+                super::connectivity::require(base, kind, ObjectKind::Tree)?;
+                self.trees.insert(base, true);
                 self.counts.trees = self.counts.trees.saturating_add(1);
                 for row in TreeIter::<H>::new(&self.previous) {
                     let row = row?;
                     match row.item.mode {
                         0o160000 => (),
                         0o040000 => {
-                            self.trees.insert(row.item.id);
+                            self.trees.entry(row.item.id).or_insert(false);
                             if let Some(head) = dirs.get_mut(row.name) {
                                 edges.push((row.item.id, head.replace(edges.len())));
                             }
@@ -150,7 +218,7 @@ impl<H: HashKind> Check<'_, H> {
                 let row = row?;
                 match row.item.mode {
                     0o160000 => (),
-                    0o040000 if !self.trees.contains(&row.item.id) => {
+                    0o040000 if !self.trees.contains_key(&row.item.id) => {
                         self.pending.push((row.item.id, depth.saturating_add(1), self.bases.len()));
                         let mut edge = dirs.get(row.name).copied().flatten();
                         while let Some(&(base, next)) = edge.and_then(|n| edges.get(n)) {
@@ -161,9 +229,9 @@ impl<H: HashKind> Check<'_, H> {
                     0o040000 => (),
                     _ if self.blobs.insert(row.item.id) => {
                         self.counts.blobs = self.counts.blobs.saturating_add(1);
-                        if self.reader.header(&row.item.id)?.0 != ObjectKind::Blob {
-                            return Err(Error::corrupt("expected blob"));
-                        }
+                        let blob = row.item.id;
+                        let kind = self.reader.header(&blob).map_err(|err| unreadable(blob, "blob", err))?.0;
+                        super::connectivity::require(blob, kind, ObjectKind::Blob)?;
                     }
                     _ => (),
                 }

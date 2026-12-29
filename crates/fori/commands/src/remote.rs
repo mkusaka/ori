@@ -30,6 +30,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"add") => add(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-url") => set_url(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-head") => head::run(ctx, args),
+        Some(b"update") => update(ctx, verbose, args),
         Some(b"rename") => {
             use std::io::IsTerminal;
             let mut progress = io::stderr().is_terminal();
@@ -76,6 +77,35 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(_) => Err(Error::unsupported("remote subcommand")),
     }?;
     Ok(if status == ExitStatus::Usage { usage(command) } else { status })
+}
+
+fn update<'a>(ctx: &mut Context<'_>, verbose: bool, args: impl Iterator<Item = &'a [u8]>) -> Result<ExitStatus> {
+    let mut prune = None;
+    let mut names = Vec::new();
+    let mut options = true;
+    for arg in args {
+        match arg {
+            b"--" if options => options = false,
+            b"-p" | b"--prune" if options => prune = Some("--prune"),
+            b"--no-prune" if options => prune = Some("--no-prune"),
+            [b'-', ..] => return Ok(ExitStatus::Usage),
+            _ => names.push(arg),
+        }
+    }
+    let mut fetch: Vec<OsString> = prune.into_iter().map(OsString::from).collect();
+    if verbose {
+        fetch.push("-v".into());
+    }
+    fetch.push("--multiple".into());
+    if names.is_empty() {
+        names.push(b"default");
+    }
+    if names.last().is_some_and(|n| *n == b"default") && ctx.repo.config.raw("remotes.default").is_none() {
+        names.pop();
+        fetch.push("--all".into());
+    }
+    fetch.extend(names.into_iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()));
+    crate::fetch::run(ctx, &fetch)
 }
 
 fn usage(command: Option<&[u8]>) -> ExitStatus {

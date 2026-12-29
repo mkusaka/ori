@@ -60,13 +60,29 @@ pub(crate) fn show<H: HashKind>(
     let mut arg = None;
     let mut all = false;
     let mut limit = usize::MAX;
-    let mut template = None;
+    let mut template: Option<&[u8]> = None;
+    let mut medium = false;
     let mut abbreviate = true;
     let mut date = b"".as_slice();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
-            b"--oneline" | b"--pretty=oneline" | b"--no-color" => (),
+            b"--no-color" => (),
+            b"--oneline" | b"--pretty=oneline" => {
+                medium = false;
+                template = None;
+                if value == b"--oneline" {
+                    abbreviate = true;
+                }
+            }
+            b"--pretty=medium" => {
+                medium = true;
+                template = Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n");
+            }
+            b"--pretty=reference" => {
+                medium = false;
+                template = Some(b"%h (%s, %as)");
+            }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
             b"--all" => all = true,
             b"--abbrev-commit" => abbreviate = true,
@@ -74,8 +90,12 @@ pub(crate) fn show<H: HashKind>(
                 limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
             }
             [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => limit = revision::number(digits)?,
-            _ if value.starts_with(b"--format=") => template = value.strip_prefix(b"--format="),
-            _ if value.starts_with(b"--pretty=tformat:") => template = value.strip_prefix(b"--pretty=tformat:"),
+            _ if let Some(spec) =
+                value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=tformat:")) =>
+            {
+                medium = false;
+                template = Some(spec);
+            }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
             _ if value.starts_with(b"--max-count=") => {
                 limit = revision::number(value.strip_prefix(b"--max-count=").unwrap_or_default())?
@@ -89,6 +109,13 @@ pub(crate) fn show<H: HashKind>(
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
     let fields = compile(template, date)?;
+    let mut standard = pretty::Format { abbrev: abbreviate, date: date.to_vec(), ..Default::default() };
+    if medium && ctx.repo.config.boolean("log.mailmap", true)? {
+        standard.use_map = true;
+        standard.map.load(ctx)?;
+    }
+    let mut body = Vec::new();
+    let mut first = true;
     let (label, start) = crate::reflog::selector(arg.unwrap_or(b"HEAD"))?;
     let current;
     let label = if label.is_empty() {
@@ -215,7 +242,22 @@ pub(crate) fn show<H: HashKind>(
                 }
             }
         }
-        ctx.line(&line)?;
+        if medium {
+            body.clear();
+            entry.render(&standard, &mut body)?;
+            let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));
+            if !first {
+                ctx.line(b"")?;
+            }
+            first = false;
+            ctx.out
+                .write_all(heading)
+                .and_then(|()| ctx.out.write_all(&line))
+                .and_then(|()| ctx.out.write_all(rest))
+                .map_err(crate::output_error)?;
+        } else {
+            ctx.line(&line)?;
+        }
         limit = limit.saturating_sub(1);
     }
     Ok(ExitStatus::Success)

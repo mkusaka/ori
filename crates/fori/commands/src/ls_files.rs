@@ -164,7 +164,7 @@ struct Output<'a, H: HashKind, F> {
     store: &'a ObjectStore<H>,
     prefix: &'a [u8],
     paths: Pathspec,
-    required: Vec<(Pathspec, bool)>,
+    required: Vec<bool>,
     high: bool,
     name: Vec<u8>,
     relative: Vec<u8>,
@@ -192,11 +192,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         } else {
             self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?
         };
-        for (spec, matched) in &mut self.required {
-            if !*matched && spec.matches(path, attrs.as_ref())? {
-                *matched = true;
-            }
-        }
+        self.paths.mark_matches(path, attrs.as_ref(), &mut self.required)?;
         let path = if self.opts.full {
             path
         } else if let Some(relative) = path.strip_prefix(self.prefix) {
@@ -359,7 +355,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     fn finish(&self) -> Result<ExitStatus> {
         let mut failed = false;
         let mut err = std::io::stderr().lock();
-        for (arg, (_, matched)) in self.opts.paths.iter().zip(&self.required) {
+        for (arg, matched) in self.opts.paths.iter().zip(&self.required) {
             if !matched {
                 failed = true;
                 for bytes in
@@ -469,7 +465,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if materialized {
         base = crate::sparse_checkout::read_expanded(ctx)?.0;
     }
-    if (!opts.sparse || materialized) && collapsed && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+    if materialized && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
         crate::sparse_checkout::expansion_advice(ctx);
     }
     let store = ctx.objects::<H>()?;
@@ -519,12 +515,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     } else {
         None
     };
-    let mut required = Vec::new();
-    if opts.error_unmatch {
-        for arg in path_args {
-            required.push((Pathspec::parse_with(prefix, std::slice::from_ref(arg), opts.defaults)?, false));
-        }
-    }
+    let required = if opts.error_unmatch { vec![false; path_args.len()] } else { Vec::new() };
     let mut output = Output {
         attributes,
         opts: &opts,
@@ -561,11 +552,27 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     }
     if opts.cached || opts.modified || opts.deleted {
         // Stream the expanded logical index without building a second DIRC.
-        let _expansion = (collapsed && !materialized && !opts.sparse && opts.cached && !opts.unmerged)
-            .then(|| fori_core::trace::region("index", "ensure_full_index"));
+        // Git prunes the index by the common directory prefix before it
+        // encounters a sparse directory. Never open unrelated trees for a
+        // literal within a populated directory.
+        let prefixes = (collapsed && !opts.sparse).then(|| output.paths.literal_prefixes()).flatten();
+        let parent = prefixes.as_deref().and_then(|paths| match paths {
+            [name] => name.iter().rposition(|&b| b == b'/').and_then(|n| name.get(..n)),
+            _ => None,
+        });
+        let mut expansion = None;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.mode == 0o040000 && !opts.sparse {
+                if parent.is_some_and(|p| !entry.path.starts_with(p) && !p.starts_with(entry.path)) {
+                    continue;
+                }
+                if expansion.is_none() {
+                    if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                        crate::sparse_checkout::expansion_advice(ctx);
+                    }
+                    expansion = Some(fori_core::trace::region("index", "ensure_full_index"));
+                }
                 if opts.cached && !opts.unmerged {
                     let mut path = entry.path.to_vec();
                     if !path.ends_with(b"/") {

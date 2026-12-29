@@ -1,18 +1,24 @@
 """Disposable writer fixtures shared by deterministic overlaps and Linux kills."""
 
-WRITERS = ('clone-claimed', 'module-add', 'module-absorb', 'module-deinit', 'module-update',
+WRITERS = ('clone-local', 'module-add', 'module-absorb', 'module-deinit', 'module-update',
            'module-fetch', 'linked-move', 'linked-remove', 'linked-repair', 'sparse-set',
            'config-edit', 'config-rename', 'config-remove', 'bisect-start', 'am-apply',
            'notes-merge', 'refs-migrate', 'maintenance-pack', 'graph-expire', 'expire-midx',
-           'split-index', 'store', 'rerere-record', 'import-checkpoint')
+           'split-index', 'store', 'rerere-record', 'import-checkpoint', 'clone-claimed')
 
 
 def prepare(r, name):
     """Return command and stdin. All setup is done by upstream."""
     data = b''
-    if name == 'clone-claimed':
-        r.git('repack -ad')
+    if name in ('clone-local', 'clone-claimed'):
         cmd = 'clone --local -q . ../copy'
+        if name == 'clone-claimed':
+            r.git('clone -q . ../source')
+            r.git('-c protocol.file.allow=always submodule add ../source sub')
+            r.git('commit -qm sub')
+            cmd = ['-c', 'protocol.file.allow=always', 'clone', '--local', '--recurse-submodules',
+                   '-q', str(r.root), '../copy']
+        r.git('repack -ad')
     elif name.startswith('module-'):
         src = r.base / 'source'
         r.git('clone -q . ../source')

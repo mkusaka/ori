@@ -1,6 +1,23 @@
 from . import seed, step
 
 
+def read_tree_directory_conflict(r):
+    seed(r)
+    r.write('d', b'file\n')
+    r.write('d.txt', b'sibling\n')
+    r.setup('add', 'd', 'd.txt')
+    r.setup('commit', '-qm', 'file')
+    r.setup('branch', 'incoming')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('d/child', b'child\n')
+    r.setup('add', 'd/child')
+    r.setup('commit', '-qm', 'directory')
+    yield step('read-tree', '-m', 'HEAD^', 'HEAD', 'incoming')
+    assert r.setup('show', ':2:d/child') == b'child\n'
+    assert r.setup('show', ':3:d') == b'file\n'
+    yield step('ls-files', '--stage')
+
+
 def read_tree_verify(r):
     seed(r)
     r.write('a', b'incoming\n')
@@ -16,6 +33,10 @@ def read_tree_verify(r):
     assert (r.root / 'a').read_bytes() == b'first\n'
     assert (r.root / 'b').read_bytes() == b'untracked\n'
     r.setup('reset', '--mixed', 'HEAD')
+    r.write('a', b'local edit\n')
+    yield step('read-tree', '-n', '-m', 'HEAD', 'incoming')
+    yield step('read-tree', '-m', 'HEAD', 'incoming')
+    assert r.setup('show', ':a') == b'first\n'
     (r.root / 'a').unlink()
     yield step('read-tree', '-m', 'HEAD', 'incoming')
     assert r.setup('show', ':a') == b'incoming\n'
@@ -1025,6 +1046,23 @@ def submodule_sparse(r):
     assert not (r.root / '.gitmodules').exists()
 
 
+def submodule_unmerged(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    stages = bytearray()
+    manifest = bytearray()
+    for name, first in ((b'one', 1), (b'two', 2)):
+        manifest.extend(b'[submodule "' + name + b'"]\n path = ' + name + b'\n url = ./source\n')
+        for stage in range(first, 4):
+            stages.extend(b'160000 %s %d\t%s\n' % (oid, stage, name))
+    r.write('.gitmodules', bytes(manifest))
+    r.setup('add', '.gitmodules')
+    r.setup('update-index', '--index-info', data=bytes(stages))
+    yield step('submodule', 'status')
+    yield step('submodule', 'status', '--cached', '--recursive', '--', 'two')
+    yield step('submodule--helper', 'status', '--quiet')
+
+
 def submodule_init(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD').strip().decode('ascii')
@@ -1164,7 +1202,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.read-tree-verify': read_tree_verify, 'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.submodule-unmerged': submodule_unmerged, 'rest.read-tree-directory-conflict': read_tree_directory_conflict, 'rest.read-tree-verify': read_tree_verify, 'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,

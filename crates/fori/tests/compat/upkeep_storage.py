@@ -4,6 +4,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -300,6 +301,32 @@ def check_cruft(repo, tool):
         payload = b'MTME' + (1).to_bytes(4, 'big') + (1 if repo.algo == 'sha1' else 2).to_bytes(4, 'big')
         payload += b''.join(ages[oid].to_bytes(4, 'big') for oid in sorted(ages)) + checksum
         assert sidecar.read_bytes() == payload + hashlib.new(repo.algo, payload).digest()
+
+    # Incremental packing must preserve the existing cruft pack and its
+    # ages verbatim. A corrupt age trailer fails before adding a new pack.
+    repo.setup('commit', '--allow-empty', '-qm', 'incremental')
+    before = objects(repo)
+    data = sidecar.read_bytes()
+    sidecar.chmod(0o644)
+    sidecar.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    snapshot = {p: p.read_bytes() for p in sidecar.parent.iterdir()}
+    code, out, err = repo.call(tool, ['repack', '-dn'])
+    assert code and not out and b'invalid pack mtimes' in err, (code, out, err)
+    assert snapshot == {p: p.read_bytes() for p in sidecar.parent.iterdir()}
+    sidecar.write_bytes(data)
+    oid = next(iter(ages))
+    blob = repo.setup('cat-file', 'blob', oid)
+    copy = repo.write(f'.git/objects/{oid[:2]}/{oid[2:]}', zlib.compress(f'blob {len(blob)}\0'.encode() + blob))
+    receipt = copy.stat().st_ino, copy.stat().st_mtime_ns
+    code, out, err = repo.call(tool, ['repack', '-dn'])
+    assert code and not out and b'loose copy of cruft object' in err, (code, out, err)
+    assert (copy.stat().st_ino, copy.stat().st_mtime_ns) == receipt
+    copy.unlink()
+    kept = {p: (p.stat().st_ino, p.read_bytes()) for p in sidecar.parent.glob(sidecar.stem + '.*')}
+    candidate(repo, tool, 'repack', '-dn')
+    assert objects(repo) == before and len(list(sidecar.parent.glob('*.pack'))) == 3
+    assert all((p.stat().st_ino, p.read_bytes()) == expected for p, expected in kept.items())
+    repo.setup('fsck', '--full')
 
     # A new, unreachable tree still needs one old, packed blob. The two
     # other old blobs have no users and must expire on the next collection.
@@ -837,6 +864,26 @@ def check_bases(repo, tool):
                 assert groups == expected, (threshold, extra, groups, expected)
 
 
+def check_server_order(repo, tool):
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    listing = directory.parent / 'info/packs'
+    for n in range(2):
+        repo.setup('commit', '--allow-empty', '-qm', str(n))
+        repo.setup('repack', '-dn')
+    prior = [p.with_suffix('.pack').name for p in directory.glob('*.idx')][::-1]
+    assert len(prior) == 2
+    listing.write_text(''.join(f'P {name}\n' for name in prior) + '\n')
+    repo.setup('commit', '--allow-empty', '-qm', 'third')
+    candidate(repo, tool, 'repack')
+    added, = {p.name for p in directory.glob('*.pack')} - set(prior)
+    expected = ''.join(f'P {name}\n' for name in [*prior, added]) + '\n'
+    assert listing.read_text() == expected
+    candidate(repo, tool, 'update-server-info')
+    assert listing.read_text() == expected
+    repo.setup('fsck', '--full')
+
+
 def check_offsets(repo, tool):
     seed(repo)
     for n, limit in enumerate(('0x0', '014', '12', '0x40', '2147483647')):
@@ -882,6 +929,22 @@ def check_named_bases(repo, tool):
             assert len(list(directory.glob('*.pack'))) == 3
             assert objects(repo) == before
             repo.setup('fsck', '--full')
+    for marker in (True, False):
+        shutil.rmtree(repo.root)
+        shutil.copytree(saved, repo.root)
+        oid = repo.setup('rev-parse', 't1')
+        digest = repo.setup('pack-objects', '.git/objects/pack/.tmp-31415', data=oid).strip().decode()
+        pair = directory / f'.tmp-31415-{digest}.pack'
+        if marker:
+            pair.with_suffix('.keep').touch()
+        protected = {p: p.stat().st_ino for p in directory.glob('.tmp-31415-*')}
+        args = [] if marker else ['--keep-pack=' + pair.name]
+        candidate(repo, tool, 'repack', '-adn', *args)
+        assert all(p.stat().st_ino == inode for p, inode in protected.items())
+        for p in protected:
+            p.unlink()
+        assert objects(repo) == before
+        repo.setup('fsck', '--full')
     shutil.rmtree(repo.root)
     shutil.copytree(saved, repo.root)
     names[1].unlink()
@@ -933,14 +996,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'graph-links':
+            if case == 'server-order':
+                check_server_order(repo, args.fori.resolve())
+            elif case == 'graph-links':
                 check_graph_links(repo, args.fori.resolve())
             elif case == 'crc-retirement':
                 check_crc_retirement(repo, args.fori.resolve())

@@ -118,15 +118,15 @@ impl Options {
         }
         let suffix = if let Some(pattern) = suffix {
             let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
-            let value =
-                jiff::fmt::strtime::format(pattern, &now).map_err(|_| Error::unsupported("report suffix format"))?;
+            let value = jiff::fmt::strtime::format(pattern, &now)
+                .map_err(|_| Error::refused("--suffix: unsupported date format"))?;
             if value.contains('/') {
-                return Err(Error::unsupported("directory in report suffix"));
+                return Err(Error::refused("--suffix: directory component"));
             }
             format!("-{value}")
         } else {
             if mode.is_some() {
-                return Err(Error::unsupported("diagnostic archive without suffix"));
+                return Err(Error::refused("--diagnose with --no-suffix"));
             }
             String::new()
         };
@@ -147,7 +147,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some(opts) = Options::parse(args, true)? else { return Ok(usage()) };
     if opts.mode.is_some() {
-        return Err(Error::unsupported("diagnostics outside a repository"));
+        return Err(Error::refused("diagnose or --diagnose outside a repository"));
     }
     publish(&ctx.cwd, None, &opts, report(None)?, editor(&ctx.config)?)
 }
@@ -161,7 +161,7 @@ fn editor(config: &Config) -> Result<OsString> {
     let explicit = ["GIT_EDITOR", "EDITOR", "VISUAL"].iter().any(|key| std::env::var_os(key).is_some())
         || config.get("core.editor").is_some();
     if !explicit {
-        return Err(Error::unsupported("no configured bugreport editor"));
+        return Err(Error::refused("bugreport: set GIT_EDITOR or core.editor"));
     }
     crate::var::editor(config)
         .map(OsString::from_vec)

@@ -17,8 +17,15 @@ pub struct Smudge {
     encoding: Encoding,
 }
 
+type Builtin = Option<(Smudge, crate::CheckoutEol)>;
+
 impl Smudge {
-    pub fn select(attrs: &Resolved<'_>, config: &fori_repo::Conversion) -> Result<Option<(Self, crate::CheckoutEol)>> {
+    /// Keep the raw filter declaration: a merge cannot defer an unknown driver.
+    pub fn recipe<'a>(attrs: &Resolved<'a>, config: &fori_repo::Conversion) -> Result<(Builtin, Attribute<'a>)> {
+        Ok((Self::select(attrs, config)?, attrs.get(b"filter")))
+    }
+
+    pub fn select(attrs: &Resolved<'_>, config: &fori_repo::Conversion) -> Result<Builtin> {
         let eol = crate::CheckoutEol::select(config, attrs);
         let recipe = Self::preflight(attrs)?;
         Ok((eol != crate::CheckoutEol::Off || recipe.ident || !matches!(recipe.encoding, Encoding::Utf8))

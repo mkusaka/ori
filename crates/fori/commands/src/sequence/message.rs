@@ -47,11 +47,16 @@ pub(super) fn prepare<H: HashKind>(
     }
 }
 
-pub(super) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &fori_diff::merge::Plan<H>) {
+pub(super) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &fori_diff::merge::Plan<H>, scissors: bool) {
     if !text.ends_with(b"\n") {
         text.push(b'\n');
     }
-    text.extend_from_slice(b"\n# Conflicts:\n");
+    text.push(b'\n');
+    if scissors {
+        super::resolution::append_cut(text);
+        text.extend_from_slice(b"#\n");
+    }
+    text.extend_from_slice(b"# Conflicts:\n");
     for path in plan.conflicts.keys() {
         text.extend_from_slice(b"#\t");
         text.extend_from_slice(path);
@@ -69,6 +74,18 @@ pub(super) fn advice<H: HashKind>(
     let verb = if machine.action == Action::Pick { "apply" } else { "revert" };
     eprintln!("error: could not {verb} {}... {}", String::from_utf8_lossy(short), String::from_utf8_lossy(title));
     let key = "advice.mergeconflict";
+    if let Some(custom) = std::env::var_os("GIT_CHERRY_PICK_HELP") {
+        if ctx.repo.config.boolean(key, true)? {
+            for line in custom.to_string_lossy().lines() {
+                eprintln!("hint: {line}");
+            }
+            if ctx.repo.config.get(key).is_none() {
+                eprintln!("hint: Disable this message with \"git config set --global advice.mergeConflict false\"");
+            }
+        }
+        // The invoking porcelain takes over the commit, not a revert.
+        return crate::effects::sequence::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None);
+    }
     if ctx.repo.config.boolean(key, true)? {
         let cmd = machine.action.command();
         if machine.opts.no_commit {

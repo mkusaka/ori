@@ -172,13 +172,26 @@ impl<H: HashKind> ReadTrees<H> for Store<'_, H> {
     }
 }
 
+// A collector may have packed the object and unlinked the loose copy
+// between the batch's catalog lookup and its stat. Reopen by ID once;
+// stored_header bounds its own retries across successive repacks.
+#[cold]
+fn recheck<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<()> {
+    let info = store.reader().stored_header(id)?;
+    // The reader also recognizes the virtual empty tree without storage.
+    if info == (ObjectKind::Tree, 0) && !store.stored(id)? {
+        return Err(id.missing());
+    }
+    Ok(())
+}
+
 impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
         let mut present = Vec::new();
         self.0.probe(ids, &mut present)?;
         for (id, found) in ids.iter().zip(present) {
             if !found {
-                return Err(id.missing());
+                recheck(self.0, id)?;
             }
         }
         Ok(())

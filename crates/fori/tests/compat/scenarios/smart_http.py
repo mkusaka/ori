@@ -34,6 +34,7 @@ class Handler(BaseHTTPRequestHandler):
         if r and suffix == 'bundle-list' and getattr(r, 'token', None):
             body = (f'[bundle]\n version = 1\n mode = all\n heuristic = creationToken\n'
                     f'[bundle "seed"]\n uri = seed.bundle\n creationToken = {r.token}\n').encode()
+            r.manifest = body
             self.send_response(200)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -54,9 +55,12 @@ class Handler(BaseHTTPRequestHandler):
         if not r or suffix not in ('info/refs', 'git-upload-pack', 'git-receive-pack'):
             return self.send_error(404)
         data = self.payload()
-        if getattr(r, 'auth', None) in ('all', self.command) and self.headers.get('Authorization') != 'Basic dXNlcjpwYXNz':
+        if suffix == 'git-upload-pack' and hasattr(r, 'requests'):
+            r.requests.append(data)
+        scheme, token = ('Bearer', 'fixture-token') if getattr(r, 'bearer', False) else ('Basic', 'dXNlcjpwYXNz')
+        if getattr(r, 'auth', None) in ('all', self.command) and self.headers.get('Authorization') != scheme+' '+token:
             self.send_response(401)
-            self.send_header('WWW-Authenticate', 'Basic realm="test"')
+            self.send_header('WWW-Authenticate', scheme+' realm="test"')
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -147,6 +151,19 @@ def smart(r):
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
 
 
+def direct(r):
+    peer(r)
+    with backend(r) as url:
+        yield step('clone', '-q', url, '../copy')
+        r.setup('commit', '--allow-empty', '-qm', 'one more')
+        r.setup('push', '-q', '../peer/.git', 'main')
+        tip = r.setup('rev-parse', 'HEAD').strip().decode()
+        r.requests = []
+        yield step('-C', '../copy', '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', 'origin', tip)
+        assert r.requests and all(b'command=fetch' in data for data in r.requests)
+        assert r.setup('-C', '../copy', 'rev-parse', 'FETCH_HEAD').strip().decode() == tip
+
+
 def bundles(r):
     peer(r)
     r.setup('bundle', 'create', '../seed.bundle', 'main')
@@ -196,6 +213,18 @@ def redirected(r):
             assert r.setup('-C', '../peer/.git', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
             yield step('-C', dst, *opts, 'fetch', '-q', 'origin')
             assert r.setup('-C', dst, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def bearer(r):
+    peer(r)
+    r.auth = 'all'
+    r.bearer = True
+    helper = ('credential.helper=!f() { test "$1" != get || '
+              'printf "capability[]=authtype\\nauthtype=Bearer\\ncredential=fixture-token\\n"; }; f')
+    with backend(r) as url:
+        yield step('-c', helper, 'clone', '-q', url, '../protected')
+        assert r.setup('-C', '../protected', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        assert b'fixture-token' not in (r.base / 'protected/.git/config').read_bytes()
 
 
 def login(r):
@@ -298,4 +327,4 @@ def bad_refs(r):
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
          'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready,
-         'http.redirected': redirected, 'http.bundles': bundles, 'http.bundle-list': bundle_list}
+         'http.redirected': redirected, 'http.bundles': bundles, 'http.direct': direct, 'http.bearer': bearer}

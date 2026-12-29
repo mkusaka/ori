@@ -172,6 +172,14 @@ impl<'a> Image<'a> {
     fn replace(&mut self, range: std::ops::Range<usize>, lines: &[Line<'a>], rules: &Rules, crlf: bool) -> Result<()> {
         let invalid = || Error::invalid("patch context mismatch");
         let mut current = self.rows.get(range.clone()).ok_or_else(invalid)?.iter();
+        // Only a match that needed whitespace correction also rewrites
+        // context. Exact matches and --ignore-space-change keep local bytes.
+        let normalize = rules.whitespace == Whitespace::Fix
+            && !rules.ignore_space
+            && current
+                .clone()
+                .zip(lines.iter().filter(|line| line.kind != Kind::Add))
+                .any(|(row, line)| row.bytes != line.bytes);
         let mut rows = Vec::new();
         let mut blank = 0usize;
         for line in lines {
@@ -188,7 +196,7 @@ impl<'a> Image<'a> {
                         if !row.bytes.trim_ascii().is_empty() {
                             blank = 0;
                         }
-                        row.bytes.clone()
+                        if normalize { rules.style.clean(line.bytes, crlf) } else { row.bytes.clone() }
                     } else if !line.bytes.trim_ascii().is_empty() {
                         return Err(invalid());
                     } else if rules.ignore_space {

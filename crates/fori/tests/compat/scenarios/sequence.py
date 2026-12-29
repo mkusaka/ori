@@ -888,6 +888,26 @@ def lock_next_todo(command):
     return run
 
 
+def replay_advice(command, mode):
+    def run(r):
+        divergence(r, True)
+        options = []
+        if mode == 'help':
+            r.env['GIT_CHERRY_PICK_HELP'] = 'Resolve it here.\nThen resume.'
+        elif mode == 'config':
+            r.setup('config', 'commit.cleanup', 'scissors')
+        else:
+            options = ['--cleanup=scissors']
+        yield step(command, *options, 'topic')
+        if mode == 'help':
+            name = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+            assert (r.call(r.git, ('rev-parse', '--verify', name))[0] == 0) == (command == 'revert')
+        else:
+            text = (r.root / '.git/MERGE_MSG').read_bytes()
+            assert text.count(b'>8') == 1 and text.endswith(b'#\n# Conflicts:\n#\tfile\n')
+    return run
+
+
 def locked_todo(command):
     def run(r):
         divergence(r, True)
@@ -925,6 +945,26 @@ def locked_replay(r):
     assert lock.read_bytes() == b'held'
     yield step('cherry-pick', 'main..topic')
     assert lock.read_bytes() == b'held'
+
+
+def root_equivalent(branch, interactive):
+    def run(r):
+        for name, path, text in [('one', 'a', '1'), ('two', 'a', '2'), ('three', 'b', '3'),
+                                 ('equivalent', 'a', '1'), ('four', 'b', '4')]:
+            if name == 'three':
+                r.setup('switch', '--orphan', 'other')
+            r.write(path, text.encode() + b'\n')
+            r.setup('add', path)
+            r.setup('commit', '-qm', name)
+        if branch:
+            r.setup('switch', '-q', 'main')
+        r.write('.git/hooks/pre-rebase', b'#!/bin/sh\necho "$1,$2" >.git/PRE-REBASE-INPUT\n').chmod(0o755)
+        r.env['GIT_SEQUENCE_EDITOR'] = ':'
+        args = ['-i'] if interactive else []
+        yield step('rebase', *args, '--root', '--onto', 'main', *(['other'] if branch else []))
+        assert r.setup('log', '--format=%s') == b'four\nthree\ntwo\none\n'
+        assert (r.root / '.git/PRE-REBASE-INPUT').read_bytes() == (b'--root,other\n' if branch else b'--root,\n')
+    return run
 
 
 def rebase_root_blocked(mode):
@@ -1150,6 +1190,25 @@ def rebase_autostash(conflict):
     return run
 
 
+def rebase_custom_reflog(backend, control):
+    def run(r):
+        divergence(r, True)
+        r.write('tail', b'tail\n')
+        r.setup('add', 'tail')
+        r.setup('commit', '-qm', 'tail')
+        r.env['GIT_REFLOG_ACTION'] = 'custom operation'
+        if backend == 'apply':
+            interrupted(r, 'rebase', '--apply', 'topic')
+        else:
+            yield step('rebase', '--merge', 'topic')
+        if control == 'continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        yield step('rebase', '--' + control)
+        assert r.setup('reflog', '-1', '--format=%gs').startswith(b'custom operation (')
+    return run
+
+
 def rebase_apply_recover(control):
     def run(r):
         divergence(r, True)
@@ -1238,6 +1297,22 @@ def rebase_graph(r, edit=False, tail=False):
         yield step('rebase', '--rebase-merges', 'topic')
     assert r.setup('rev-parse', merge + '^1~') == r.setup('rev-parse', merge + '^2~')
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
+
+
+def apply_forward(options):
+    def run(r):
+        for name in ('base', 'here', 'forward'):
+            r.write(name + '.txt', b'one\n')
+            r.setup('add', name + '.txt')
+            r.setup('commit', '-qm', name)
+            r.setup('tag', name)
+        r.setup('reset', '--hard', 'here')
+        r.setup('switch', '-qc', 'topic')
+        for hook in ('pre-rebase', 'post-checkout', 'post-rewrite', 'post-applypatch'):
+            r.write('.git/hooks/' + hook, b'#!/bin/sh\necho ' + hook.encode() + b' "$@" >>events\n').chmod(0o755)
+        yield step('rebase', '--apply', *options)
+        assert not (r.root / '.git/rebase-apply').exists()
+    return run
 
 
 def rebase_read_tree(r):
@@ -2016,6 +2091,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.stat-config': merge_stat_config, 'sequence.rebase-fork-tag': rebase_fork_tag,
          **{'sequence.rebase-empty-' + mode: rebase_empty(mode) for mode in ('drop', 'keep', 'stop', 'ask', 'skip', 'interactive', 'exec', 'reapply', 'discard')},
          'sequence.rebase-editor-failure': rebase_editor_failure,
+         **{'sequence.reflog-' + b + '-' + c: rebase_custom_reflog(b, c)
+            for b in ('merge', 'apply') for c in ('continue', 'skip', 'abort')},
          'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
          'sequence.rebase-apply-quit': rebase_apply_recover('--quit'),
          'sequence.rebase-apply-skip': rebase_apply_recover('--skip'),
@@ -2058,12 +2135,20 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
+         'sequence.apply-forward': apply_forward(['forward']),
+         'sequence.apply-forced': apply_forward(['--no-ff', 'main']),
+         'sequence.apply-forced-keep': apply_forward(['--no-ff', '--keep-base', 'main']),
+         'sequence.apply-forward-quiet': apply_forward(['-q', 'forward']),
          'sequence.rebase-read-tree': rebase_read_tree,
          **{'sequence.missing-' + key: missing_todo(key) for key in ('warn', 'error', 'invalid')},
          'sequence.flatten': flatten_merges(False), 'sequence.flatten-advanced': flatten_merges(True),
          'sequence.rebase-notes': rebase_notes(False), 'sequence.rebase-notes-fold': rebase_notes(True),
+         **{'sequence.advice-' + c + '-' + m: replay_advice(c, m)
+            for c in ('cherry-pick', 'revert') for m in ('help', 'config', 'cli')},
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
          **{'sequence.rebase-root-' + k: rebase_root_order(k) for k in ('reword', 'new', 'newword', 'reorder', 'move')},
+         **{'sequence.root-equivalent-' + str(b) + '-' + str(i): root_equivalent(b, i)
+            for b in (False, True) for i in (False, True)},
          **{'sequence.rebase-root-blocked-' + k: rebase_root_blocked(k) for k in ('pick', 'reword')},
          'sequence.todo-next-lock': lock_next_todo('cherry-pick'),
          'sequence.rebase-todo-next-lock': lock_next_todo('rebase'),

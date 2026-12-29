@@ -38,12 +38,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         {
             return Err(Error::invalid("options '--walk-reflogs' and '--graph' cannot be used together"));
         }
-        if !options.iter().any(|s| {
-            s.as_bytes().starts_with(b"--format=")
-                || s.as_bytes().starts_with(b"--pretty=tformat:")
-                || s.as_bytes() == b"--oneline"
+        let mut paths = false;
+        options.retain(|s| {
+            paths |= s == "--";
+            paths || !matches!(s.as_bytes(), b"--graph" | b"--no-graph")
+        });
+        // Unlike `reflog show`, log defaults to medium with full object IDs.
+        if !options.iter().take_while(|s| *s != "--").any(|s| {
+            s.as_bytes().starts_with(b"--format=") || s.as_bytes().starts_with(b"--pretty=") || s == "--oneline"
         }) {
-            return Err(Error::unsupported("reflog walk without a custom or oneline format"));
+            options.insert(0, "--pretty=medium".into());
+        }
+        if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
+            options.insert(0, "--no-abbrev-commit".into());
         }
         return match ctx.repo.layout.format {
             fori_core::Format::Sha1 => show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options),
@@ -470,27 +477,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             _ if arg.starts_with(b"--pretty=") || arg.starts_with(b"--format=") => {
                 let value = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
-                fmt.separator = value.starts_with(b"format:");
-                fmt.style = if value.starts_with(b"format:")
-                    || value.starts_with(b"tformat:")
-                    || matches!(
-                        value,
-                        b"oneline"
-                            | b"medium"
-                            | b"short"
-                            | b"full"
-                            | b"fuller"
-                            | b"raw"
-                            | b"reference"
-                            | b"email"
-                            | b"mboxrd"
-                    ) {
-                    value.to_vec()
-                } else if value.contains(&b'%') || value.is_empty() {
-                    [b"tformat:".as_slice(), value].concat()
-                } else {
-                    return Err(Error::unsupported("pretty format"));
-                };
+                fmt.select(&ctx.repo.config, value)?;
             }
             _ => walk.push(a.clone()),
         }
@@ -915,6 +902,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut notes = opts.notes.resolve_with(ctx, &store, &*refs)?;
     let mut note_buf = Vec::new();
 
+    let mut description = if let Some(pattern) = opts.fmt.custom() {
+        crate::describe::Description::prepare(ctx, &store, pattern)?.map(Box::new)
+    } else {
+        None
+    };
     let mut range = ranges::Range::display();
     let mut sources = HashMap::new();
     if multiple {
@@ -1261,6 +1253,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             } else {
                 None
             };
+            if let Some(description) = &mut description {
+                description.render(&store, id, opts.fmt.description.get_or_insert_with(Vec::new))?;
+            }
             let entry = Entry {
                 encoding,
                 width: widths.get(ordinal).copied(),

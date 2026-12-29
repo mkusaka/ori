@@ -173,6 +173,22 @@ impl<H: HashKind> Selection<H> {
     }
 }
 
+// Git replay writes each completed pick before examining the next one.
+// An ordinary replay failure retains that prefix, but publishes no refs.
+fn install_picks<H: HashKind>(
+    store: &ObjectStore<H>,
+    pending: &fori_diff::merge::Plan<H>,
+    commits: Vec<(Id<H>, Vec<u8>)>,
+) -> Result<()> {
+    merge::install(store, pending)?;
+    for (id, body) in commits {
+        if store.write(ObjectKind::Commit, &body)? != id {
+            return Err(Error::corrupt("replay commit id mismatch"));
+        }
+    }
+    Ok(())
+}
+
 struct Update<H: HashKind> {
     name: Vec<u8>,
     old: Id<H>,
@@ -249,6 +265,7 @@ impl Request<'_> {
             let parent = parents.next();
             if parents.next().is_some() {
                 if !self.linear {
+                    install_picks(&store, &pending, commits)?;
                     return Err(Error::invalid("replaying merge commits is not supported yet!"));
                 }
             } else {
@@ -271,6 +288,7 @@ impl Request<'_> {
                     }
                 })?;
                 if !merged.plan.clean() {
+                    install_picks(&store, &pending, commits)?;
                     return Ok(ExitStatus::Failure);
                 }
                 if merged.root == ours && commit.tree != before {
@@ -314,12 +332,7 @@ impl Request<'_> {
                 message: &msg,
             });
         }
-        merge::install(&store, &pending)?;
-        for (id, body) in commits {
-            if store.write(ObjectKind::Commit, &body)? != id {
-                return Err(Error::corrupt("replay commit id mismatch"));
-            }
-        }
+        install_picks(&store, &pending, commits)?;
         if self.print {
             for update in updates {
                 ctx.out.write_all(b"update ").map_err(output_error)?;
