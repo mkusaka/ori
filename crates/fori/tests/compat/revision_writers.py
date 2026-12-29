@@ -1,4 +1,4 @@
-"""Compatibility-format repositories must refuse writers before consuming stdin."""
+"""Check revision writer safety and compatibility-format refusals before stdin."""
 import argparse
 import os
 from pathlib import Path
@@ -89,6 +89,54 @@ def check(git, fori, algo, refs, bare):
         return not failures
 
 
+def backup_race(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+        old = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip()
+        r.setup('branch', 'topic', old.decode())
+        backup = 'refs/original/refs/heads/topic'
+        # A peer claims the backup between discovery and publication.
+        script = f'"$FORI" update-ref {backup} HEAD && cat'
+        cmd = ['filter-branch', '--prune-empty', '--', 'topic']
+        code, _, err = r.call(fori, [cmd[0], '--msg-filter', script, *cmd[1:]])
+        assert code != 0, err
+        assert r.setup('rev-parse', backup) == r.setup('rev-parse', 'HEAD'), err
+        assert r.setup('rev-parse', 'topic').strip() == old, err
+        r.setup('update-ref', '-d', backup)
+        code, _, err = r.call(fori, cmd)
+        assert code == 0, err
+        assert r.setup('rev-parse', backup).strip() == old
+        assert r.setup('rev-parse', 'topic') == r.setup('rev-parse', 'HEAD')
+        r.setup('fsck', '--strict')
+        print(kind, 'backup collision preserved both tips; retry and strict fsck passed')
+
+        r.setup('update-ref', '-d', backup)
+        r.setup('update-ref', 'refs/heads/topic', old.decode())
+        hook = r.root / '.git/hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nwhile read old new ref; do\n'
+                        '  echo "$1 $ref" >>"$HOME/events"\n'
+                        f'  if test "$1 $ref" = "prepared {backup}"; then exit 1; fi\n'
+                        'done\n')
+        hook.chmod(0o755)
+        code, _, err = r.call(fori, cmd)
+        assert code != 0 and old in err, err
+        events = (r.base / 'events').read_text().splitlines()
+        assert events.index('committed refs/heads/topic') < events.index('prepared ' + backup)
+        assert events.count('prepared ' + backup) == 1
+        assert not r.setup('for-each-ref', backup)
+        assert r.setup('rev-parse', 'topic') == r.setup('rev-parse', 'HEAD')
+        saved, = (r.root / '.git').glob('.fori-stage-*/filter-branch-original')
+        assert saved.read_bytes() == old + b' refs/heads/topic\n'
+        assert os.fsencode(saved) in err
+        print(kind, 'backup veto respected; original tip recorded')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', type=Path, required=True)
@@ -96,6 +144,9 @@ if __name__ == '__main__':
     kinds = [f'{algo}-{refs}' for algo in ('sha1', 'sha256') for refs in ('files', 'reftable')]
     parser.add_argument('--kind', choices=kinds)
     args = parser.parse_args()
+    selected = [args.kind] if args.kind else kinds
+    for kind in selected:
+        backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
     results = [check(args.upstream.resolve(), args.fori.resolve(), *kind.split('-'), bare)
-               for kind in ([args.kind] if args.kind else kinds) for bare in (False, True)]
+               for kind in selected for bare in (False, True)]
     raise SystemExit(not all(results))

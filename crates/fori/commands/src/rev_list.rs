@@ -726,8 +726,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("rev-list formatting without pretty"));
     }
     if (list.search.is_some() || list.pretty.is_some())
-        && (children
-            || modes.verify
+        && (modes.verify
             || modes.boundary
             || modes.cherry_mark
             || modes.cherry_pick
@@ -759,8 +758,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if (list.cherry_mark || list.cherry_pick || list.only_left.is_some() || list.boundary)
         && (list.objects
             || list.unpacked
-            || parents && (!list.boundary || list.nul)
-            || children
             || header
             || quiet
             || abbrev_commit
@@ -771,14 +768,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("marked revision output with modified walk"));
     }
     if list.nul
-        && (header
-            || children
-            || timestamp
-            || list.pretty.is_some()
-            || bitmap
-            || list.sides
-            || list.cherry_mark
-            || disk_usage)
+        && (header || timestamp || list.pretty.is_some() || bitmap || list.sides || list.cherry_mark || disk_usage)
     {
         return Err(Error::invalid("-z option used with unsupported option"));
     }
@@ -803,9 +793,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && list.walk == Options::default()
         && !list.in_order
         && list.no_walk.is_none();
-    if (disk_usage || test_bitmap) && (header || parents || abbrev_commit)
-        || (list.bitmap || disk_usage || test_bitmap)
-            && (children || missing != objects::Missing::Error || list.sides || quiet)
+    if (disk_usage || test_bitmap) && (header || parents || children || abbrev_commit)
+        || (list.bitmap || disk_usage || test_bitmap) && (missing != objects::Missing::Error || list.sides || quiet)
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
     }
@@ -833,23 +822,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if children && list.walk.simplify_merges {
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
-    list.walk.rewrite_parents = parents;
-    if children
-        && (list.objects
-            || checking
-            || list.sides
-            || header
-            || list.walk.reverse
-            || list.walk.skip != 0
-            || list.walk.first_parent
-            || list.no_walk.is_some()
-            || missing != objects::Missing::Error)
-    {
-        return Err(Error::unsupported("rev-list --children with modified ancestry or output"));
+    if children && (incremental || missing != objects::Missing::Error) {
+        return Err(Error::unsupported("rev-list --children with connectivity or missing object traversal"));
     }
-    list.children = children && !list.count;
+    list.children = children;
+    list.walk.rewrite_parents = parents || children && list.has_paths();
     list.parents = parents;
-    if timestamp && (children || list.cherry_mark || list.cherry_pick || list.boundary || test_bitmap || disk_usage) {
+    if timestamp && (list.cherry_mark || list.cherry_pick || list.boundary || test_bitmap || disk_usage) {
         return Err(Error::unsupported("timestamp with alternate revision output"));
     }
     list.timestamp = timestamp;
@@ -1060,7 +1039,14 @@ fn show<H: HashKind>(
     let mut total = 0usize;
     let mut left_count = 0usize;
     list.bind_anchors(ctx, &store, &mut history)?;
-    list.filter(&mut history, &store);
+    if list.children && list.no_walk.is_some() && range.negative.is_empty() {
+        // Git returns before path simplification in a limited no-walk. The
+        // object visitor keeps its own pathspec for trees below these tips.
+        list.walk.paths.clear();
+        list.walk.rewrite_parents = false;
+    } else {
+        list.filter(&mut history, &store);
+    }
     if marked {
         return marks::show(ctx, &store, &mut history, list, &range, &left);
     }
@@ -1077,48 +1063,16 @@ fn show<H: HashKind>(
     } else {
         (0, usize::MAX)
     };
-    let reverse_selected = (skip != 0 || remaining != usize::MAX) && list.walk.reverse;
+    let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
+    let rewrite = list.walk.rewrite_parents;
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
-    if list.children {
-        // A later tip may add another child to an already visited parent.
-        // Retain only IDs and link indices, not a vector per commit. Git
-        // prepends children, so traverse each linked list newest link first.
-        let mut order = Vec::new();
-        let mut heads = std::collections::HashMap::new();
-        let mut edges = Vec::new();
-        walk.child_edges();
-        loop {
-            let next = walk.next().transpose()?;
-            for (parent, child) in walk.child_edges().drain(..) {
-                edges.push((child, heads.insert(parent, edges.len())));
-            }
-            let Some(id) = next else { break };
-            order.push(id);
-        }
-        let mut line = Vec::new();
-        for &id in &order {
-            line.clear();
-            let hex = id.hex();
-            if minimum < hex.as_bytes().len() {
-                line.extend_from_slice(revision::abbreviated(&store, id, &hex, minimum)?);
-            } else {
-                line.extend_from_slice(hex.as_bytes());
-            }
-            let mut next = heads.get(&id).copied();
-            while let Some(cursor) = next {
-                let &(child, prior) = edges.get(cursor).ok_or_else(|| Error::corrupt("child link"))?;
-                line.push(b' ');
-                line.extend_from_slice(child.hex().as_bytes());
-                next = prior;
-            }
-            ctx.line(&line)?;
-        }
-        return Ok(ExitStatus::Success);
-    }
     if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
     {
         walk.tips_only(sorted)?;
+    }
+    if list.children && !list.count && !list.quiet {
+        walk.prepare_children()?;
     }
     if list.missing != objects::Missing::Error {
         walk.collect_missing_parents()?;
@@ -1254,11 +1208,15 @@ fn show<H: HashKind>(
                 let width = widths.get(index).copied().unwrap_or(raw.len());
                 bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             }
-            if list.parents {
-                walk.rewritten_parents(*id, &mut rewritten)?;
-                for parent in &rewritten {
+            if list.children || list.parents {
+                if list.children {
+                    walk.child_ids(*id, &mut rewritten)?;
+                } else {
+                    walk.rewritten_parents(*id, &mut rewritten)?;
+                }
+                for related in &rewritten {
                     bytes.push(b' ');
-                    bytes.extend_from_slice(parent.hex().as_bytes());
+                    bytes.extend_from_slice(related.hex().as_bytes());
                 }
             }
             if !list.no_commit_header {
@@ -1288,7 +1246,12 @@ fn show<H: HashKind>(
                 };
                 // Format modifiers must not trim the prefix or a preceding record.
                 formatted.clear();
-                entry.render_with_parents(fmt, &mut formatted, list.parents.then_some(rewritten.as_slice()))?;
+                // --children shows direct edges in the prefix, but %P still
+                // describes parents after path simplification.
+                if list.children && rewrite {
+                    walk.rewritten_parents(*id, &mut rewritten)?;
+                }
+                entry.render_with_parents(fmt, &mut formatted, rewrite.then_some(rewritten.as_slice()))?;
                 if oneline || !formatted.is_empty() {
                     bytes.extend_from_slice(&formatted);
                     bytes.push(if list.pretty.is_some() { b'\n' } else { 0 });

@@ -1,4 +1,4 @@
-//! Map parents before children and publish each rewritten tip before its backup.
+//! Map parents before children and retain the original tips across rewrites.
 use crate::effects::claim::Claimed;
 use crate::{
     Context, ExitStatus, diff_tree,
@@ -649,6 +649,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             message: b"",
         });
     }
+    let mut rewrites = Vec::new();
     for (name, backup, old) in &targets {
         let new = mapped.get(old).ok_or_else(|| Error::corrupt("missing rewrite"))?.map(|p| p.0);
         let label = String::from_utf8_lossy(name);
@@ -662,20 +663,21 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         checkout |= *name == head;
         let action = if new.is_some() { "rewritten" } else { "deleted" };
         writeln!(progress, "Ref '{label}' was {action}").map_err(output_error)?;
-        edits.push(Edit {
+        let branch = Edit {
             name: RefName::qualified(name)?,
             change: new.map_or(Change::Delete, Change::Set),
             expected: Expected::Id(*old),
             follow: Follow::NoDeref,
             message: if new.is_some() { b"filter-branch: rewrite" } else { b"filter-branch: delete" },
-        });
-        edits.push(Edit {
+        };
+        let backup = Edit {
             name: RefName::qualified(backup)?,
             change: Change::Set(*old),
             expected: Expected::Missing,
             follow: Follow::NoDeref,
             message: b"filter-branch: backup",
-        });
+        };
+        rewrites.push((branch, backup, *old));
     }
     let tags = if let Some(script) = filter.tags {
         tags::rewrite(ctx, &*refs, &objects, script, &mapped, &mut progress)?
@@ -697,35 +699,82 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             message: b"",
         });
     }
+    let changed = !edits.is_empty() || !rewrites.is_empty();
     // The final read-tree -u -m HEAD drops resolve-undo even when the
     // selected ref is unchanged. Never hold the index across ref hooks.
     if ctx.repo.layout.worktree.is_some() {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let undo = base.index.extension(b"REUC").is_some();
-        if undo && !edits.is_empty() {
+        if undo && changed {
             return Err(Error::refused("filter-branch ref rewrite with resolve-undo (REUC)"));
         }
-        if edits.is_empty() {
+        if !changed {
             refresh(ctx, &objects, base, undo)?;
         }
     }
-    if !edits.is_empty() {
+    if changed {
         let actor = ctx.repo.config.committer()?;
         refs::log_policy(ctx)?;
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        let hooked = hooks.find("reference-transaction").is_some()
+            || hooks.configured("reference-transaction")?.next().is_some();
         for bytes in pending {
             objects.write(ObjectKind::Commit, &bytes)?;
         }
-        // Upstream uses distinct update-ref operations. This order is
-        // observable through reference-transaction hooks and log tables.
-        // Do not overwrite a concurrently created backup or roll back a
-        // branch another writer may already have advanced.
-        for edit in &edits {
-            if let Err(err) = refs::publish_as(ctx, &*refs, std::slice::from_ref(edit), &actor) {
-                if edit.message == b"filter-branch: backup" {
-                    eprintln!("Branch rewritten, but backup failed.");
+        let publish = |batch: &[Edit<'_, H>]| refs::publish_as(ctx, &*refs, batch, &actor);
+        let (removals, remaining) = edits.split_at(obsolete.len());
+        for edit in removals {
+            publish(std::slice::from_ref(edit))?;
+        }
+        for (branch, backup, old) in rewrites {
+            if !hooked && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                // Files publish in edit order after preparing both CAS checks.
+                publish(&[backup, branch])?;
+                continue;
+            }
+            // Hooks and reftable update indices observe two separate transactions.
+            // Save the original before either can become visible, even on a kill.
+            if refs.read(backup.name)?.is_some() {
+                return Err(Error::invalid("filter-branch backup already exists"));
+            }
+            let recovery = Claimed::create(&ctx.repo.layout.common_dir)?;
+            let path = recovery.path().join("filter-branch-original");
+            let record = [old.hex().as_bytes(), b" ", branch.name.as_bytes(), b"\n"].concat();
+            crate::effects::bootstrap::write_new(&path, &record)?;
+            if let Err(err) = publish(&[branch]).and_then(|()| publish(&[backup])) {
+                let current = refs.read(branch.name);
+                let saved = refs.read(backup.name);
+                let original = |target: &Result<Option<fori_refs::Target<H>>>| matches!(target, Ok(Some(fori_refs::Target::Direct(id, _))) if *id == old);
+                if !original(&current) && !original(&saved) {
+                    // A late table error can follow publication. Finish only a
+                    // missing backup, never replay hooks or hide the first error.
+                    let rewritten = match (branch.change, current) {
+                        (Change::Set(want), Ok(Some(fori_refs::Target::Direct(id, _)))) => want == id,
+                        (Change::Delete, Ok(None)) => true,
+                        _ => false,
+                    };
+                    if rewritten
+                        && !hooked
+                        && matches!(err.reason(), fori_core::Reason::Io { .. })
+                        && matches!(saved, Ok(None))
+                    {
+                        match publish(&[backup]) {
+                            Ok(()) => return Err(err),
+                            Err(retry) => eprintln!("Could not recover backup: {retry}"),
+                        }
+                    }
+                    eprintln!(
+                        "Original {}: {old} (saved in {})",
+                        String::from_utf8_lossy(branch.name.as_bytes()),
+                        path.display()
+                    );
+                    recovery.retain();
                 }
                 return Err(err);
             }
+        }
+        for edit in remaining {
+            publish(std::slice::from_ref(edit))?;
         }
     }
     if (scratch.is_some() || filter.subdir.is_some() || filter.paths.is_some())

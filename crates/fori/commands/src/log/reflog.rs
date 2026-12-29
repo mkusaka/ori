@@ -229,13 +229,24 @@ pub(crate) fn show<H: HashKind>(
     let mut changes = Vec::new();
     let mut parent_bytes = Vec::new();
     let mut first = true;
+    let read = |reference: RefName<'_>| refs.reflog_exists(reference)?.then(|| refs.reflog(reference)).transpose();
+    let walk_log = |reference: RefName<'_>, follow: bool| -> Result<_> {
+        let log = read(reference)?;
+        if follow && log.as_ref().is_none_or(|log| log.entries().next().is_none()) {
+            let target = refs.resolve(reference)?;
+            if target.id.is_some() && target.name != reference.as_bytes() {
+                return read(RefName::new(&target.name)?);
+            }
+        }
+        Ok(log)
+    };
     let mut logs = Vec::new();
     if all || !branches.is_empty() {
-        let mut add = |full: &[u8]| -> Result<()> {
+        let mut add = |full: &[u8], symbolic: bool| -> Result<()> {
             let reference = RefName::new(full)?;
-            if refs.reflog_exists(reference)? {
+            if let Some(log) = walk_log(reference, symbolic)? {
                 let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
-                logs.push((full.to_vec(), refs.reflog(reference)?, label.to_vec(), None, None));
+                logs.push((full.to_vec(), log, label.to_vec(), None, None));
             }
             Ok(())
         };
@@ -250,13 +261,13 @@ pub(crate) fn show<H: HashKind>(
                         .strip_prefix(b"refs/heads/")
                         .is_some_and(|short| branches.iter().any(|pattern| pattern.matches(short)))
                 {
-                    add(row.name)?;
+                    add(row.name, row.symbolic.is_some())?;
                 }
             }
             Ok(())
         })?;
         if all {
-            add(b"HEAD")?;
+            add(b"HEAD", true)?;
         }
     } else {
         if targets.is_empty() {
@@ -296,7 +307,8 @@ pub(crate) fn show<H: HashKind>(
             };
             let full = crate::reflog::resolve(refs, label)?;
             let reference = RefName::new(&full)?;
-            let log = refs.reflog_exists(reference)?.then(|| refs.reflog(reference)).transpose()?;
+            // A nonzero selector must first resolve against the named log itself.
+            let log = walk_log(reference, start.unwrap_or(0) == 0)?;
             if let Some(n) = start.filter(|&n| n != 0)
                 && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
             {
