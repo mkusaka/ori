@@ -2890,6 +2890,71 @@ def module_shallow(r):
     assert r.setup('-C', '../copy/sub', 'rev-list', '--count', 'HEAD') == b'1\n'
 
 
+def module_recursive_depth(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('commit', '--allow-empty', '-qm', 'middle tip')
+    r.setup('branch', 'side')
+    r.setup('-C', '../child', 'branch', 'side')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    for dest, flags, count, side in [('default', ('--depth=1',), b'1\n', False),
+                                     ('all', ('--single-branch', '--no-single-branch', '--depth', '2'), b'2\n', True)]:
+        copy = '../' + dest
+        r.setup('clone', '-q', (r.base / 'outer').as_uri(), copy)
+        update = ('-C', copy, *permit, 'submodule', 'update', '-q', '--init', '--recursive', *flags)
+        yield step(*update)
+        for path, src in (('/middle', '.'), ('/middle/sub', '../child')):
+            child = ('-C', copy + path)
+            assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('-C', src, 'rev-parse', 'HEAD')
+            assert r.setup(*child, 'rev-list', '--count', 'HEAD') == count
+            assert bool(r.setup(*child, 'for-each-ref', 'refs/remotes/origin/side')) == side
+            assert (b'*' in r.setup(*child, 'config', 'remote.origin.fetch')) == side
+        yield step(*update)
+
+
+def module_current_depth(r):
+    permit = shallow_parents(r)
+    r.setup('-C', '../child', 'branch', 'side')
+    for path, option, count in [('left', '--recommend-shallow', b'1\n'), ('right', '--no-recommend-shallow', b'2\n')]:
+        yield step('-C', '../outer', *permit, 'submodule', 'update', '--init', '--recursive', '-q',
+                   '--no-single-branch', '--depth=2', option, '--', path)
+        child = ('-C', '../outer/' + path + '/sub')
+        assert r.setup(*child, 'rev-list', '--count', 'HEAD') == count
+        assert r.setup(*child, 'rev-parse', 'origin/side') == r.setup('rev-parse', ':sub')
+        if path == 'left':
+            assert not (r.base / 'outer/right/sub/.git').exists()
+
+
+def module_update_branch(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'side', 'HEAD^')
+    for dest, flags, count, side in [('one', ('--no-single-branch', '--single-branch'), b'2\n', False),
+                                     ('all', ('--depth=1', '--no-single-branch'), b'1\n', True)]:
+        copy = '../' + dest
+        r.setup('clone', '-q', r.root.as_uri(), copy)
+        yield step('-C', copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q', *flags)
+        child = ('-C', copy + '/sub')
+        assert r.setup(*child, 'rev-list', '--count', 'HEAD') == count
+        assert bool(r.setup(*child, 'for-each-ref', 'refs/remotes/origin/side')) == side
+        assert (b'*' in r.setup(*child, 'config', 'remote.origin.fetch')) == side
+
+
+def module_single_pin(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'side')
+    r.setup('-C', '../child', 'reset', '-q', '--hard', 'HEAD^')
+    r.setup('clone', '-q', r.root.as_uri(), '../copy')
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update',
+               '--init', '--single-branch', '-q')
+    child = ('-C', '../copy/sub')
+    assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert r.setup(*child, 'rev-parse', 'origin/HEAD') == r.setup('-C', '../child', 'rev-parse', 'HEAD')
+    assert not r.setup(*child, 'for-each-ref', 'refs/remotes/origin/side')
+    assert (r.base / 'copy/sub/a').read_bytes() == b'two'
+
+
 def module_shallow_pin(r):
     registered_child(r)
     pin = r.setup('rev-parse', ':sub').strip()
@@ -2949,7 +3014,7 @@ def module_sibling_init(r):
     yield step(*update)
 
 
-def module_sibling_shallow(r):
+def shallow_parents(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
     r.setup('config', '-f', '.gitmodules', 'submodule.sub.shallow', 'true')
@@ -2959,6 +3024,11 @@ def module_sibling_shallow(r):
         r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', path)
         r.setup('-C', '../outer/' + path, 'remote', 'set-url', 'origin', r.root.as_uri())
     r.setup('-C', '../outer', 'commit', '-qm', 'parents')
+    return permit
+
+
+def module_sibling_shallow(r):
+    permit = shallow_parents(r)
     yield step('-C', '../outer', *permit, 'submodule', 'update', '-q', '--init', '--recursive')
     for path in ('left', 'right'):
         child = '../outer/' + path + '/sub'
@@ -3458,6 +3528,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.recommended-update': module_recommended_update,
          'submodule.recommended-pin': module_recommended_pin,
          'submodule.shallow-child': module_shallow,
+         'submodule.recursive-depth': module_recursive_depth,
+         'submodule.current-depth': module_current_depth,
+         'submodule.update-branch': module_update_branch,
+         'submodule.single-pin': module_single_pin,
          'submodule.shallow-pin': module_shallow_pin,
          'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),
          'submodule.update-rebase': lambda r: module_update_strategy(r, 'rebase'),

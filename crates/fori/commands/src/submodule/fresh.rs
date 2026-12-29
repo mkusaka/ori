@@ -17,7 +17,7 @@ mod reconnect;
 
 enum Source<H: HashKind> {
     Clone(Vec<u8>),
-    Shallow(claim::Claimed),
+    Staged(claim::Claimed),
     Retained(reconnect::Retained<H>),
 }
 
@@ -233,7 +233,7 @@ impl<H: HashKind> Fresh<H> {
                 let (repo, cwd) = plan.open(ctx, &self.path, &self.admin)?;
                 super::children::context(repo, cwd, &ctx.overrides, &mut sink)
             }
-            Source::Shallow(_) => return Err(Error::invalid("unexpected shallow add")),
+            Source::Staged(_) => return Err(Error::invalid("unexpected staged add")),
             Source::Clone(source) => {
                 let client = Standalone {
                     cwd: ctx.cwd.clone(),
@@ -622,29 +622,32 @@ impl<H: HashKind> Fresh<H> {
         Ok((repo, cwd, self.target))
     }
 
-    pub(super) fn recommendations(&self) -> usize {
-        usize::from(self.recommended) + self.nested.iter().map(Self::recommendations).sum::<usize>()
+    fn needs_stage(&self, policy: clone::modules::Policy, single: Option<bool>) -> bool {
+        !self.retained() && (self.recommended || policy.depth.is_some() || single == Some(true))
     }
 
-    // Keep both negotiated packs and the shallow file private until every
-    // sibling has a verified target. A local copy would ignore --depth.
-    pub(super) fn stage_shallow(
+    pub(super) fn staged_count(&self, policy: clone::modules::Policy, single: Option<bool>) -> usize {
+        usize::from(self.needs_stage(policy, single))
+            + self.nested.iter().map(|c| c.staged_count(policy, single)).sum::<usize>()
+    }
+
+    // Depth and branch selection can both omit the pinned commit. Verify
+    // every target privately before publishing the first registration.
+    pub(super) fn stage_clone(
         &mut self,
         ctx: &Context<'_>,
         policy: clone::modules::Policy,
+        single: Option<bool>,
         quiet: bool,
         no_fetch: bool,
     ) -> Result<()> {
         for child in &mut self.nested {
-            child.stage_shallow(ctx, policy, quiet, no_fetch)?;
+            child.stage_clone(ctx, policy, single, quiet, no_fetch)?;
         }
-        if !self.recommended && policy.depth.is_none() {
+        if !self.needs_stage(policy, single) {
             return Ok(());
         }
-        let Source::Clone(source) = &self.source else { return Err(Error::unsupported("shallow reconnect")) };
-        if policy.filter.is_some() {
-            return Err(Error::unsupported("combined shallow and filtered submodule"));
-        }
+        let Source::Clone(source) = &self.source else { return Err(Error::invalid("already staged submodule")) };
         use std::os::unix::fs::MetadataExt;
         let staging = claim::Claimed::scratch(Some(ctx.root()?))?;
         let device = |path: &Path| path.metadata().map(|m| m.dev()).map_err(|e| Error::io("stat", path, e));
@@ -655,7 +658,7 @@ impl<H: HashKind> Fresh<H> {
             .find(|p| p.is_dir())
             .ok_or_else(|| Error::invalid("missing modules parent"))?;
         if staging.path().starts_with(&ctx.repo.layout.common_dir) || device(staging.path())? != device(parent)? {
-            return Err(Error::unsupported("shallow clone needs private staging on the repository filesystem"));
+            return Err(Error::unsupported("submodule clone needs private staging on the repository filesystem"));
         }
         let mut sink = io::sink();
         let client = Standalone {
@@ -665,17 +668,14 @@ impl<H: HashKind> Fresh<H> {
             out: &mut sink,
         };
         let admin = staging.path().join("admin");
+        let depth = if self.recommended { std::num::NonZeroU32::new(1) } else { policy.depth };
         let mut child = clone::modules::checkout::<H>(
             client,
             source,
             (staging.path().join("tree"), admin.clone(), None),
             true,
             None,
-            if self.recommended {
-                clone::modules::Policy { depth: std::num::NonZeroU32::new(1), ..policy }
-            } else {
-                policy
-            },
+            clone::modules::Policy { depth, single: single.unwrap_or(depth.is_some()), ..policy },
             &Default::default(),
         )?;
         clone::modules::fetch_pin(&mut child, self.target, policy.depth, quiet, no_fetch)?;
@@ -691,13 +691,13 @@ impl<H: HashKind> Fresh<H> {
                     && item.mode != 0o160000
                     && objects.header(&item.id)?.0 != ObjectKind::Blob
                 {
-                    return Err(Error::corrupt("invalid shallow checkout object"));
+                    return Err(Error::corrupt("invalid staged checkout object"));
                 }
                 Ok(())
             },
         )?;
         crate::config::set_local(&child, b"core.worktree", None)?;
-        self.source = Source::Shallow(staging);
+        self.source = Source::Staged(staging);
         Ok(())
     }
 
@@ -733,18 +733,18 @@ impl<H: HashKind> Fresh<H> {
                     references,
                 )?
             }
-            Source::Shallow(staging) => {
+            Source::Staged(staging) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
                     != (self.dir.clone(), self.admin.clone())
                 {
-                    return Err(Error::invalid("shallow destination changed"));
+                    return Err(Error::invalid("staged destination changed"));
                 }
                 if !quiet {
                     eprintln!("Cloning into '{}'...", self.dir.display());
                 }
                 bootstrap::directory(self.admin.parent().ok_or_else(|| Error::invalid("missing modules directory"))?)?;
                 claim::move_new_at(staging.directory_handle()?, Path::new("admin"), rustix::fs::CWD, &self.admin)
-                    .map_err(|e| Error::io("publish shallow repository", &self.admin, e.into()))?;
+                    .map_err(|e| Error::io("publish staged repository", &self.admin, e.into()))?;
                 let repo = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
                 let cwd = gitlink::reconnect(ctx, &self.path, &repo)?;
                 let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
@@ -752,7 +752,7 @@ impl<H: HashKind> Fresh<H> {
                 let args =
                     ["-q".into(), "--detach".into(), "--no-recurse-submodules".into(), self.target.to_string().into()];
                 if switch::checkout(&mut child, &args)? != ExitStatus::Success {
-                    return Err(Error::invalid("shallow submodule checkout failed"));
+                    return Err(Error::invalid("staged submodule checkout failed"));
                 }
                 child
             }
