@@ -538,7 +538,16 @@ fn push_url<H: HashKind>(
         }
     }
     let negotiate = config.boolean("push.negotiate", false)?;
-    let by_path = config.boolean("pack.usepathwalk", false)?;
+    // send-pack can disable the packer's bitmap policy, not force it on.
+    let push_bitmaps = config.boolean("push.usebitmaps", true)?;
+    let pack_bitmaps = config.boolean("pack.usebitmaps", true)?;
+    let walk = if config.boolean("pack.usepathwalk", false)? {
+        send::Walk::ByPath
+    } else if push_bitmaps && pack_bitmaps && !partial {
+        send::Walk::Bitmap { use_midx: config.boolean("core.multipackindex", true)? }
+    } else {
+        send::Walk::Plain
+    };
     let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
@@ -844,7 +853,7 @@ fn push_url<H: HashKind>(
     if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
         let tips: Vec<_> =
             rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-        let mut objects = send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), false, by_path)?;
+        let mut objects = send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), false, walk)?;
         if check_partial {
             // A child cannot install a promisor pack while siblings are still being checked.
             objects.ids.extend(objects.bases);
@@ -947,7 +956,7 @@ fn push_url<H: HashKind>(
             }
         }
         let mut objects =
-            match send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), negotiated, by_path) {
+            match send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), negotiated, walk) {
                 Ok(objects) => objects,
                 Err(error) => {
                     session.finish().map_err(transfer::transport_error)?;
@@ -1027,7 +1036,7 @@ fn push_url<H: HashKind>(
                     writer.flush()?;
                     let count = stats.objects;
                     if progress && count != 0 {
-                        if by_path {
+                        if matches!(walk, send::Walk::ByPath) {
                             eprintln!("Compressing objects by path: {count}, done.");
                         } else if stats.candidates > 1 {
                             crate::pack_objects::progress("Compressing", stats.candidates);

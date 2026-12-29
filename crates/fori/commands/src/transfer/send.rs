@@ -6,7 +6,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::History;
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, RefStore};
-pub(crate) use objects::{Objects, objects};
+pub(crate) use objects::{Objects, Walk, objects};
 use std::{collections::HashMap, ops::Range};
 
 pub(crate) struct Candidate<H: HashKind> {
