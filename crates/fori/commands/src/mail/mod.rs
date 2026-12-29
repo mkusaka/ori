@@ -2,6 +2,7 @@ mod info;
 pub(crate) use info::{Mail, Options, QuotedCr};
 pub(crate) use split::{maildir_paths, messages};
 mod mime;
+pub(crate) use mime::latin1;
 mod split;
 
 pub(crate) fn mailinfo(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

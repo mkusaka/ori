@@ -330,7 +330,9 @@ fn config(ctx: &Context<'_>) -> Result<()> {
                 b"am.threeway" | b"am.messageid" | b"am.keepcr" | b"mailinfo.scissors" | b"mailinfo.quotedcr"
             )
     }) || cfg.boolean("commit.gpgsign", false)?
-        || cfg.get("i18n.commitencoding").is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8"))
+        || cfg
+            .get("i18n.commitencoding")
+            .is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"utf8") && !mail::latin1(s))
     {
         return Err(Error::unsupported("am configuration"));
     }
@@ -858,8 +860,17 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: a NUL byte in commit log message not allowed.");
             return Err(Error::invalid("failed to write commit object"));
         }
-        let mut bytes = fori_history::encode_commit(tree, self.head.as_slice(), &letter.author, &committer, body);
-        crate::commit::repair_utf8(&mut bytes);
+        let encoding = ctx.repo.config.get("i18n.commitencoding").filter(|s| mail::latin1(s));
+        let mut bytes = fori_history::Commit::prefix(tree, self.head.iter().copied(), &letter.author, &committer);
+        if let Some(label) = encoding {
+            bytes.extend_from_slice(b"\nencoding ");
+            bytes.extend_from_slice(label);
+        }
+        bytes.extend_from_slice(b"\n\n");
+        bytes.extend_from_slice(body);
+        if encoding.is_none() {
+            crate::commit::repair_utf8(&mut bytes);
+        }
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
         let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();
         let edit = Edit {

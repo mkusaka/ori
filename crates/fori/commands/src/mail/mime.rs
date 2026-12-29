@@ -8,13 +8,25 @@ pub(super) fn charset(name: &[u8]) -> Result<()> {
         Err(Error::unsupported("mail character set"))
     }
 }
-pub(super) fn to_utf8(name: &[u8], bytes: &mut Vec<u8>, start: usize) -> Result<()> {
-    if name.is_empty() || charset(name).is_ok() {
+pub(crate) fn latin1(name: &[u8]) -> bool {
+    [b"iso8859-1".as_slice(), b"iso-8859-1", b"latin1", b"iso_8859-1"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+pub(super) fn recode(name: &[u8], bytes: &mut Vec<u8>, start: usize, opts: &super::Options) -> Result<()> {
+    if opts.no_convert || name.is_empty() || opts.latin1 && latin1(name) {
         return Ok(());
     }
     let input = bytes.get(start..).unwrap_or_default();
-    let text = if [b"iso8859-1".as_slice(), b"iso-8859-1", b"latin1"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
-        input.iter().copied().map(char::from).collect::<String>()
+    let text = if charset(name).is_ok() {
+        if !opts.latin1 || input.is_ascii() {
+            return Ok(());
+        }
+        if name.eq_ignore_ascii_case(b"ascii") || name.eq_ignore_ascii_case(b"us-ascii") {
+            return Err(Error::unsupported("non-ASCII mail text labelled ASCII"));
+        }
+        Cow::Borrowed(std::str::from_utf8(input).map_err(|_| Error::unsupported("invalid UTF-8 mail text"))?)
+    } else if latin1(name) {
+        Cow::Owned(input.iter().copied().map(char::from).collect::<String>())
     } else {
         let codec = encoding_rs::Encoding::for_label_no_replacement(name)
             .filter(|c| c.is_ascii_compatible() || *c == encoding_rs::ISO_2022_JP)
@@ -22,10 +34,18 @@ pub(super) fn to_utf8(name: &[u8], bytes: &mut Vec<u8>, start: usize) -> Result<
         codec
             .decode_without_bom_handling_and_without_replacement(input)
             .ok_or_else(|| Error::invalid("invalid mail encoding"))?
-            .into_owned()
+    };
+    let encoded = if opts.latin1 {
+        // ISO-8859-1 maps bytes directly, unlike the Windows-1252 web alias.
+        text.chars()
+            .map(u8::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::unsupported("mail text outside ISO-8859-1"))?
+    } else {
+        text.into_owned().into_bytes()
     };
     bytes.truncate(start);
-    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(&encoded);
     Ok(())
 }
 fn quoted(mut data: &[u8], header: bool, out: &mut Vec<u8>) {
@@ -80,7 +100,7 @@ pub(super) fn body<'a>(input: &'a [u8], encoding: &[u8]) -> Result<Cow<'a, [u8]>
     }
     Ok(Cow::Owned(result))
 }
-pub(super) fn header(mut input: &[u8], convert: bool, field: &str) -> Result<Vec<u8>> {
+pub(super) fn header(mut input: &[u8], opts: &super::Options, field: &str) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut adjacent = false;
     while let Some(at) = input.windows(2).position(|s| s == b"=?") {
@@ -107,9 +127,7 @@ pub(super) fn header(mut input: &[u8], convert: bool, field: &str) -> Result<Vec
         } else {
             return Err(Error::unsupported("mail encoded word"));
         }
-        if convert {
-            to_utf8(cs, &mut result, start)?;
-        }
+        recode(cs, &mut result, start, opts)?;
         input = tail.strip_prefix(b"?=").unwrap_or_default();
         adjacent = true;
     }

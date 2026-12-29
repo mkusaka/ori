@@ -1138,6 +1138,29 @@ def am_copy_rules(r):
     yield step('am', data=mail)
 
 
+def mail_latin1(r):
+    r.write('f', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for i, source in enumerate(('ISO8859-1', 'UTF-8')):
+        r.write('f', b'caf\xe9 ' + str(i).encode() + b'\n')
+        r.setup('commit', '-qam', 'café\n\nété', '--author=Fréd <test@example.org>')
+        mail = r.setup('-c', 'i18n.logOutputEncoding=' + source, 'format-patch', '--stdout', '-1')
+        r.write('mail' + str(i), mail)
+    r.setup('reset', '--hard', 'HEAD~2')
+    r.setup('config', 'i18n.commitEncoding', 'ISO8859-1')
+    for flags in ((), ('-n',), ('-u',)):
+        yield step('mailinfo', *flags, 'msg', 'patch', data=mail)
+    yield step('am', 'mail0', 'mail1')
+    for rev in ('HEAD^', 'HEAD'):
+        yield step('cat-file', 'commit', rev)
+    r.setup('reset', '--hard', 'HEAD~2')
+    r.write('f', b'local\n')
+    assert r.call(r.git, ('am', 'mail0', 'mail1'))[0] != 0
+    r.setup('restore', 'f')
+    yield step('am', '--retry')
+
+
 def am_no_utf8(r):
     r.write('f', b'base\n')
     r.setup('add', '.')
@@ -1541,6 +1564,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.selected-mail': selected_mail,
          'patches.patch-encoding': patch_encoding,
          'patches.am-no-utf8': am_no_utf8,
+         'patches.mail-latin1': mail_latin1,
          'patches.diff-selection': diff_selection,
          'patches.pickaxe-filter': pickaxe_filter,
          'patches.rename-size': rename_size,
