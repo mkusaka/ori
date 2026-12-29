@@ -62,7 +62,8 @@ pub(super) fn compare<H: HashKind>(
         return Ok(plans);
     }
     let auto = command == Command::Diff && repo.config.boolean("diff.autorefreshindex", true)?;
-    let sparse = repo.config.boolean("core.sparsecheckout", false)?;
+    let reveal = repo.config.boolean("core.sparsecheckout", false)?
+        && !repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     let mut updates = working::Updates::for_image(&base);
     let mut outside = Vec::new();
     let mut delta = Queue::default();
@@ -278,7 +279,7 @@ pub(super) fn compare<H: HashKind>(
             }
             // In a sparse checkout a present file is logically unskipped.
             // Keep a manually set skip bit authoritative in ordinary repos.
-            let skipped = e.flags.skip_worktree && (!sparse || matches!(obs, Observation::Missing));
+            let skipped = e.flags.skip_worktree && (!reveal || matches!(obs, Observation::Missing));
             let after = if skipped || e.flags.assume_valid {
                 Some(Item { mode: e.mode, id: e.id })
             } else if let (Observation::Present(f), Some((cmp, clean))) = (obs, comparison) {
