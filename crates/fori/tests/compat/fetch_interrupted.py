@@ -226,6 +226,49 @@ def competing_upstream(base, cli, trace, table):
         print('reftable' if table else 'files', command, result.returncode, 'peer retained, upstream PASS', flush=True)
 
 
+def redirected_upstream(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('remote add origin .')
+    r.git('clone -q . ../other')
+    r.git('-C ../other commit -qm other --allow-empty')
+    original = (r.dot/'config').read_bytes()
+    peer = base/'redirect'
+    for staged in (False, True):
+        if staged:
+            (r.dot/'modules').mkdir()
+        for field, value in [('url', '../other'), ('fetch', '+refs/heads/main:refs/remotes/peer/main'),
+                             ('vcs', 'example')]:
+            peer.write_text('#!/bin/sh\nset -e\ngit config remote.origin.'+field+' '+value+
+                            '\ncp .git/config ../accepted\nexec git-upload-pack "$@"\n')
+            peer.chmod(0o755)
+            result = r.run('fetch --set-upstream --upload-pack=../redirect origin main', exe=cli)
+            assert result.returncode == 128 and b'config changed before updating' in result.stderr, result
+            assert (r.dot/'config').read_bytes() == (base/'accepted').read_bytes()
+            assert r.git('config remote.origin.'+field) == value.encode()
+            assert r.git('rev-parse FETCH_HEAD') == r.git('rev-parse origin/main') == r.b.encode()
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            (r.dot/'config').write_bytes(original)
+        if staged:
+            # A failed preparation must not install an upstream or replace the receipt.
+            r.git('branch incoming')
+            receipt = r.dot/'FETCH_HEAD'
+            receipt.write_bytes(b'unchanged\n')
+            lock = r.dot/('reftable/tables.list.lock' if table else 'refs/remotes/origin/incoming.lock')
+            lock.write_bytes(b'peer')
+            result = r.run('fetch --set-upstream origin incoming', exe=cli)
+            assert result.returncode == 128 and b'locked submodule fetch reference' in result.stderr, result
+            assert lock.read_bytes() == b'peer' and receipt.read_bytes() == b'unchanged\n'
+            assert (r.dot/'config').read_bytes() == original
+            lock.unlink()
+            assert r.run('rev-parse --verify origin/incoming').returncode != 0
+        assert r.run('fetch --set-upstream origin main', exe=cli).returncode == 0
+        assert r.git('rev-parse @{upstream}') == r.b.encode()
+        r.git('fsck --full --strict')
+        (r.dot/'config').write_bytes(original)
+        print('reftable' if table else 'files', 'staged' if staged else 'ordinary',
+              'upstream redirects retained; clean retry PASS', flush=True)
+
+
 def competing_tracking(base, cli, trace, table, peer):
     r = overlap.Repo(base, cli, trace, table)
     r.env['GIT_CONFIG_VALUE_0'] = 'true'  # maintenance.auto
@@ -398,6 +441,7 @@ def check(base, cli):
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)
+        redirected_upstream(base/('redirect'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)
         for peer in ('fetch', 'push'):
             competing_tracking(base/(peer+str(table)), cli, trace, table, peer)
