@@ -781,6 +781,28 @@ The proof assumes the row count, lower bound, path comparison and replacement
 count supplied by callers. It does not prove the partition search, byte decoding,
 shared-index guards, cursor loop in split expansion or the resulting edit plan.
 
+### F25 — ordering keys for index and directory searches
+
+`compat/verify/fori_bounds.rs` imports `crates/fori/index/src/layout/bounds.rs`.
+`Index::lower` uses `before` to break equal path comparisons by stage. The
+harness proves that the predicates for stages 0 and 4 differ exactly on the
+requested name for valid stages. Consecutive stage bounds select just one
+name and stage.
+
+`Layout::directory` compares stored directory prefixes and ordinary rows to a
+virtual key: the directory bytes followed by one slash. `directory` passes only
+the leading span of at most the directory length to the native comparator.
+Given its lexicographic answer, the harness proves the result against the
+materialized key using the first differing byte or a proper prefix. The separate
+`below` predicate accepts exactly names beginning with that key, including the
+key itself. It needs a prefix equality test only if the boundary byte is a slash.
+Controls change stage ties, prefix length, slash ordering and suffix handling.
+
+These are predicate proofs. They assume correct slice comparison and equality,
+valid path spans and the caller's normalized directory length. They do not prove
+sorting, the standard library's binary searches, directory table construction
+or the resulting range for a malformed index.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
