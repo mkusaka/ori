@@ -1,4 +1,4 @@
-use super::{policy, tally, tally::Step};
+use super::{policy, tally, walk, walk::Edit};
 use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
@@ -32,39 +32,31 @@ impl Changes {
 
     fn compare<H: HashKind>(base: &Index<H>, current: &Index<H>, removed: &[u64]) -> Result<Self> {
         let mut changes = Self::default();
-        let mut old = base.cursor();
-        let mut new = current.cursor();
-        let mut next = new.advance()?;
-        for pos in 0..base.len() {
-            let before = old.advance()?.ok_or_else(bad)?;
-            let removed = bitmap::set(removed, pos);
-            let matched = loop {
-                let Some(entry) = next else { break None };
-                match tally::step(removed, || entry.path.cmp(before.path), entry.stage, before.stage) {
-                    Step::Add => {
-                        changes.add(entry, current.version == 4)?;
-                        next = new.advance()?;
+        let compressed = current.version == 4;
+        // encode_split has already excluded linked inputs on both sides.
+        walk::compare(
+            base.len(),
+            current.len(),
+            (),
+            |i| base.row(i),
+            |j| current.row(j),
+            |i, before, entry| {
+                tally::step(bitmap::set(removed, i), || entry.path.cmp(before.path), entry.stage, before.stage)
+            },
+            |(), edit| match edit {
+                Edit::Add(entry) => changes.add(entry, compressed),
+                Edit::Delete(pos) => mark(&mut changes.deleted, pos),
+                Edit::Match(pos, before, entry) => {
+                    if entry != before {
+                        mark(&mut changes.replaced, pos)?;
+                        encode::entry(&mut changes.replacements, Entry { path: b"", ..entry }, compressed, b"")?;
+                        (changes.count, changes.added) =
+                            tally::increment(changes.count, changes.added, false).ok_or_else(bad)?;
                     }
-                    Step::Delete => break None,
-                    Step::Match => break Some(entry),
+                    Ok(())
                 }
-            };
-            let Some(entry) = matched else {
-                mark(&mut changes.deleted, pos)?;
-                continue;
-            };
-            if entry != before {
-                mark(&mut changes.replaced, pos)?;
-                encode::entry(&mut changes.replacements, Entry { path: b"", ..entry }, current.version == 4, b"")?;
-                (changes.count, changes.added) =
-                    tally::increment(changes.count, changes.added, false).ok_or_else(bad)?;
-            }
-            next = new.advance()?;
-        }
-        while let Some(entry) = next {
-            changes.add(entry, current.version == 4)?;
-            next = new.advance()?;
-        }
+            },
+        )?;
         Ok(changes)
     }
 }

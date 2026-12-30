@@ -514,6 +514,34 @@ fn split_again_counts_recreated_names_and_interleaved_stages_as_additions() -> R
 }
 
 #[test]
+fn split_writer_consumes_both_sides_across_gaps_and_empty_tails() -> Result<()> {
+    let keys = [(b"a".as_slice(), 0), (b"b", 1), (b"b", 3), (b"c", 0)];
+    let rows = |mask: u8| {
+        keys.iter().enumerate().filter_map(|(i, &key)| (mask & (1 << i) != 0).then_some(key)).collect::<Vec<_>>()
+    };
+    for original in 0..16 {
+        let mut bytes = encoded(4, &rows(original))?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        let base = Index::<Sha1>::parse(bytes)?;
+        for logical in 0..16 {
+            let mut bytes = encoded(4, &rows(logical))?;
+            if logical != 0 {
+                bytes[12 + 39] = 9; // Change the first logical row, whether matched or added.
+            }
+            let current = Index::<Sha1>::parse(bytes)?;
+            let write = current.split_write(Some(&base), 100)?;
+            assert!(write.base.is_none());
+            let delta = Index::<Sha1>::parse(write.delta)?;
+            let replaced = logical != 0 && original & (1 << logical.trailing_zeros()) != 0;
+            assert_eq!(delta.len(), (logical & !original).count_ones() as usize + usize::from(replaced));
+            assert_eq!(delta.expand_split(&base)?.as_bytes(), current.as_bytes(), "{original:b} -> {logical:b}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_rollover_counts_only_added_names_and_keeps_exact_ties() -> Result<()> {
     use fori_core::Reason;
 

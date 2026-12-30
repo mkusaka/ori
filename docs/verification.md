@@ -1106,7 +1106,7 @@ of a fresh base, or retirement of an old one.
 
 `compat/verify/fori_tally.rs` imports `crates/fori/index/src/split/tally.rs`
 alongside F31's `merge.rs` and F39's `policy.rs`. `Changes::compare` uses
-`step` while both cursors have a row. A previously deleted slot stays deleted
+`step` while both inputs have a row. A previously deleted slot stays deleted
 without comparing paths, so a recreated key cannot replace its old slot.
 Otherwise the smaller path and stage is an addition on the logical side or
 a deletion on the base side. Only identical keys match. The writer and reader
@@ -1118,9 +1118,9 @@ Overflow returns no pair. For any sequence of encoded row kinds fitting the
 32-bit count, the harness checks that the total partitions into additions
 and replacements. It composes one increment with the F39 threshold decision.
 
-Path comparison and the removed bit are caller inputs. The proof does not
-establish that the surrounding loop supplies every row exactly once, that
-matched entries have identical metadata, or that the emitted bytes are valid.
+Path comparison and the removed bit are caller inputs. F65 covers traversal.
+Neither proof establishes that matched entries have identical metadata or
+that the emitted bytes are valid.
 
 ### F41 — index entry flag words
 
@@ -1649,6 +1649,28 @@ an error, not a replacement. After a successful stop, draining the tail
 recovers all ordinals from the initial boundary to EOF exactly once. This
 does not prove the supplied path comparisons, the full composition across
 successive base rows, or the bytes written by `Plain::push`.
+
+### F65 — split writer traversal
+
+`Changes::compare` calls `index/src/split/walk.rs` after `encode_split`
+excludes linked inputs. The loop keeps one pending row per side. An addition
+consumes only the logical row, a deletion only the original slot, and a
+match both. If one input ends, every remaining row is an addition or every
+remaining slot is a deletion. Each step decreases the total remaining length.
+
+`compat/verify/fori_compare.rs` imports this loop, F40's `tally.rs` and
+F31's `merge.rs`. Success gives a path of permitted reader, comparison and
+emitter results from both starts to both ends. An error is a permitted
+read or emission failure after a valid prefix, not a guarantee of rollback.
+With ordinal readers and a collecting emitter the proof projects both inputs
+back out of the edits in order, exactly once. For arbitrary path comparisons
+and supplied stages, matched pairs increase strictly on both sides, have
+equal stages and never use a previously deleted slot.
+
+The proof does not check `Index::row`, the supplied path order or deletion
+bitmap, metadata equality, or the side effects of the production emitter.
+In particular it does not prove that serializing and expanding the edits
+recovers the logical index.
 
 ## Properties
 

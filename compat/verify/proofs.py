@@ -119,6 +119,7 @@ INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
+SPLIT_WALK = "crates/fori/index/src/split/walk.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
@@ -1384,6 +1385,25 @@ PROOFS = [
         ("drain", INDEX_ADDITIONS, "Ok(next) => Some(next),", "Ok(_) => Some(row),", "invariant not satisfied at end of loop body"),
         ("drain", INDEX_ADDITIONS, "state = match push(state, row) {", "state = match push(state, row) { Ok(s) if p.pos == 0 => return Ok(s),", "postcondition not satisfied"),
         ("drain", INDEX_ADDITIONS, "p.row = match read(p.pos) {", "p.row = match read(p.pos) { Err(_) if p.pos == 1 => return Ok(state),", "postcondition not satisfied"),
+    ]),
+    ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
+        ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),
+        ("compare", SPLIT_WALK, "(0, 0);", "(0, 1);", "invariant not satisfied before loop"),
+        ("compare", SPLIT_WALK, "next.is_none() && j < n", "next.is_none() && j <= n", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("compare", SPLIT_WALK, "old.is_none() && i < m", "old.is_none() && i <= m", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("compare", SPLIT_WALK, "match b(j)", "match b(0)", "assertion failed"),
+        ("compare", SPLIT_WALK, "match a(i)", "match a(0)", "assertion failed"),
+        ("compare", SPLIT_WALK, "(None, Some(row)) => Edit::Add(row)", "(None, Some(_)) => return Ok(state)", "postcondition not satisfied"),
+        ("compare", SPLIT_WALK, "(Some(_), None) => Edit::Delete(i)", "(Some(_), None) => return Ok(state)", "postcondition not satisfied"),
+        ("compare", SPLIT_WALK, "cmp(i, before, row)", "cmp(i, row, before)", "assertion failed"),
+        ("compare", SPLIT_WALK, "Step::Add => Edit::Add(row)", "Step::Add => Edit::Add(before)", "assertion failed"),
+        ("compare", SPLIT_WALK, "Step::Delete => Edit::Delete(i)", "Step::Delete => Edit::Delete(j)", "assertion failed"),
+        ("compare", SPLIT_WALK, "Step::Match => Edit::Match(i, before, row)", "Step::Match => Edit::Match(i, row, before)", "assertion failed"),
+        ("compare", SPLIT_WALK, "old = None;", "old = old;", "invariant not satisfied at end of loop body"),
+        ("compare", SPLIT_WALK, "next = None;", "next = next;", "invariant not satisfied at end of loop body"),
+        ("compare", SPLIT_WALK, "i += 1;", "i += 0;", "assertion failed"),
+        ("compare", SPLIT_WALK, "j += 1;", "j += 0;", "assertion failed"),
+        ("compare", SPLIT_WALK, "match push(state, edit)", "match push(state, Edit::Delete(i))", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
