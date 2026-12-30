@@ -544,6 +544,11 @@ impl<H: HashKind> Graph<H> {
     pub fn layer_count(&self) -> usize {
         self.layers.len()
     }
+    /// Git tests the first topological level in the newest layer, not its corrected date.
+    pub fn has_generations(&self) -> bool {
+        self.layers.last().and_then(|layer| layer.entry(0, false)).is_some_and(|entry| entry.generation != 0)
+    }
+
     pub fn corrected_dates(&self) -> bool {
         self.corrected
     }

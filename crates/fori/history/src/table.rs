@@ -140,7 +140,7 @@ fn repeated_names_keep_dense_positions() -> Result<()> {
     Ok(())
 }
 
-type Stop<'a, H> = dyn Fn(Id<H>) -> Result<bool> + Send + 'a;
+type Stop<'a, H> = dyn Fn(Id<H>, Option<&Graph<H>>) -> Result<crate::WalkBoundary> + Send + 'a;
 type TreeFilter<'a, H> = dyn FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a;
 type MissingParent<H> = fn(Id<H>, Id<H>) -> Error;
 

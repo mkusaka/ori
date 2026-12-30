@@ -155,10 +155,7 @@ impl<H: HashKind> FetchCheck<H> {
 }
 
 /// Reject orphaned markers, including in alternates, before reading stdin.
-fn boundary<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &fori_odb::ObjectStore<H>,
-) -> Result<Option<super::promisor::Boundary<H>>> {
+pub(super) fn check_markers<H: HashKind>(ctx: &Context<'_>, store: &fori_odb::ObjectStore<H>) -> Result<bool> {
     let configured = crate::fsck::has_promisor(ctx)?;
     for dir in store.dirs() {
         let pack = dir.join("pack");
@@ -181,13 +178,16 @@ fn boundary<H: HashKind>(
             }
         }
     }
-    configured.then(|| super::promisor::Boundary::load(ctx, store)).transpose()
+    Ok(configured)
 }
 
 pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let promises =
-        if args.iter().any(|arg| arg == "--exclude-promisor-objects") { boundary(ctx, &store)? } else { None };
+    let promises = if args.iter().any(|arg| arg == "--exclude-promisor-objects") && check_markers(ctx, &store)? {
+        Some(super::promisor::Boundary::load(ctx, &store)?)
+    } else {
+        None
+    };
     let mut positive = Vec::new();
     let mut negative = Vec::new();
     let mut inverted = false;

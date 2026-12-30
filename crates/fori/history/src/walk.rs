@@ -24,6 +24,19 @@ pub enum Order {
     Topo,
 }
 
+pub struct ObjectEdge<H: HashKind> {
+    pub id: Id<H>,
+    pub tree: Option<Id<H>>,
+}
+
+/// Packed commits can supply an excluded tree. A promised hole has no row to load.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WalkBoundary {
+    Follow,
+    Packed,
+    Missing,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub order: Order,
@@ -140,9 +153,28 @@ impl<'a, H: HashKind> History<'a, H> {
         self.excluding(&[left, right], &bases, options)
     }
 
-    /// Stop the ordinary queue at matching objects without tracing their ancestors.
-    pub fn stop_at(&mut self, stop: impl Fn(Id<H>) -> Result<bool> + Send + 'a) {
-        self.stops = Some(Box::new(stop));
+    /// Classify commits before either queue tries to read their contents.
+    pub fn stop_at(&mut self, allow_graph: bool, stop: impl Fn(Id<H>) -> Result<WalkBoundary> + Send + 'a) {
+        self.stops = Some(Box::new(move |id, graph| {
+            let boundary = stop(id)?;
+            // Only a promised hole may use a graph row. A packed commit is
+            // still uninteresting, and a physical check always needs the object.
+            if allow_graph
+                && boundary == WalkBoundary::Missing
+                && let Some(graph) = graph
+                && graph.find(id)?.is_some()
+            {
+                return Ok(WalkBoundary::Follow);
+            }
+            Ok(boundary)
+        }));
+    }
+
+    fn boundary(&self, pos: Position) -> Result<WalkBoundary> {
+        match &self.stops {
+            Some(stop) => stop(self.id(pos)?, self.graph()),
+            None => Ok(WalkBoundary::Follow),
+        }
     }
 
     /// Object walks mark only the trees at edges crossing into excluded
@@ -153,11 +185,12 @@ impl<'a, H: HashKind> History<'a, H> {
         negative: &[Id<H>],
         options: &Options,
         explicit: &[Id<H>],
-    ) -> Result<Vec<(Id<H>, Id<H>)>> {
+        immediate: bool,
+    ) -> Result<Vec<ObjectEdge<H>>> {
         let selection = Options {
             // Edge discovery precedes output filters, limits and reversal.
             sparse: true,
-            order: options.order,
+            order: if immediate { Order::Default } else { options.order },
             since: options.since,
             paths: options.paths.clone(),
             first_parent: options.first_parent,
@@ -165,9 +198,13 @@ impl<'a, H: HashKind> History<'a, H> {
             full_history: options.full_history,
             ..Options::default()
         };
-        let mut excluded = self.exclusions(negative, options.exclude_first_parent)?;
+        let mut excluded = self.exclusions(tips, negative, options.exclude_first_parent)?;
         let mut walk = self.start(tips, negative, selection, excluded.clone())?;
+        if immediate {
+            walk.tips_only(true)?;
+        }
         let mut edges = Vec::new();
+        let mut packed = HashSet::new();
         while let Some((pos, choice)) = walk.advance_row()? {
             // First-parent limits traversal, but an excluded second parent
             // is still an edge unless path simplification removed it.
@@ -177,18 +214,32 @@ impl<'a, H: HashKind> History<'a, H> {
                 choice.follow
             };
             for i in inspect {
-                if let Some(&parent) = walk.history.get(pos)?.parents.get(i)
-                    && excluded.remove(&parent)
-                {
-                    let row = walk.history.get(parent)?;
-                    edges.push((row.id, row.tree));
+                let Some(&parent) = walk.history.get(pos)?.parents.get(i) else { continue };
+                let crossing = excluded.remove(&parent);
+                if !crossing && walk.history.stops.is_none() {
+                    continue;
                 }
+                let boundary = walk.history.boundary(parent)?;
+                if boundary == WalkBoundary::Packed {
+                    if !packed.insert(parent) {
+                        continue;
+                    }
+                } else if !crossing || immediate && options.order == Order::Default {
+                    continue;
+                }
+                // An unlimited walk sees unparsed parent stubs at edge time.
+                let tree = if immediate && options.order == Order::Default || boundary == WalkBoundary::Missing {
+                    None
+                } else {
+                    Some(walk.history.get(parent)?.tree)
+                };
+                edges.push(ObjectEdge { id: walk.history.id(parent)?, tree });
             }
         }
         for &id in explicit {
             let pos = walk.history.position(id)?;
             if excluded.remove(&pos) {
-                edges.push((id, walk.history.get(pos)?.tree));
+                edges.push(ObjectEdge { id, tree: Some(walk.history.get(pos)?.tree) });
             }
         }
         Ok(edges)
@@ -196,11 +247,34 @@ impl<'a, H: HashKind> History<'a, H> {
 
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
-        let seen = self.exclusions(negative, options.exclude_first_parent)?;
+        let seen = self.exclusions(tips, negative, options.exclude_first_parent)?;
         self.start(tips, negative, options, seen)
     }
 
-    fn exclusions(&mut self, negative: &[Id<H>], first_parent: bool) -> Result<HashSet<Position>> {
+    fn exclusions(&mut self, tips: &[Id<H>], negative: &[Id<H>], first_parent: bool) -> Result<HashSet<Position>> {
+        if self.stops.is_some() {
+            // An explicitly named packed tip starts an uninteresting closure.
+            // A packed parent reached later merely stops the positive queue.
+            let mut stack = Vec::new();
+            for &id in negative {
+                stack.push(self.position(id)?);
+            }
+            for &id in tips {
+                let pos = self.position(id)?;
+                if self.boundary(pos)? == WalkBoundary::Packed {
+                    stack.push(pos);
+                }
+            }
+            let mut excluded = HashSet::new();
+            let limit = if first_parent { 1 } else { usize::MAX };
+            while let Some(pos) = stack.pop() {
+                if !excluded.insert(pos) || self.boundary(pos)? == WalkBoundary::Missing {
+                    continue;
+                }
+                stack.extend(self.get(pos)?.parents.iter().take(limit).copied());
+            }
+            return Ok(excluded);
+        }
         if first_parent {
             let mut excluded = HashSet::new();
             for &id in negative {
@@ -314,6 +388,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(())
     }
 
+    /// Get the tree from the same row the walk used, without requiring the commit body.
+    pub fn commit_tree(&mut self, id: Id<H>) -> Result<Id<H>> {
+        let pos = self.history.known_position(id).ok_or_else(|| Error::invalid("unknown walk commit"))?;
+        Ok(self.history.get(pos)?.tree)
+    }
+
     pub fn missing_parents(&self) -> &[Id<H>] {
         self.missing.as_deref().unwrap_or_default()
     }
@@ -373,13 +453,29 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(())
     }
 
+    fn discover(&mut self, pos: Position) -> Result<bool> {
+        Ok(self.seen.insert(pos) && self.history.boundary(pos)? == WalkBoundary::Follow)
+    }
+
+    // A graph row lacks the author date. Check at exploration time, not
+    // when the last child releases the parent, to preserve partial output.
+    fn check_author(&mut self, pos: Position) -> Result<()> {
+        if self.options.order == Order::AuthorDate
+            && self.history.stops.is_some()
+            && self.history.graph().is_some()
+            && let Err(err) = self.history.author_time(pos)
+        {
+            return match err.reason() {
+                fori_core::Reason::Missing(id) => Err(Error::invalid(format!("cannot read commit object {id}"))),
+                _ => Err(err),
+            };
+        }
+        Ok(())
+    }
+
     fn enqueue(&mut self, pos: Position) -> Result<()> {
-        if self.seen.insert(pos) {
-            if let Some(stop) = &self.history.stops
-                && stop(self.history.id(pos)?)?
-            {
-                return Ok(());
-            }
+        if self.discover(pos)? {
+            self.check_author(pos)?;
             let time = if let Some(missing) = &mut self.missing {
                 let id = self.history.id(pos)?;
                 let time = if self.history.graph().is_some() {
@@ -432,6 +528,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     fn count_children(&mut self, cutoff: u64) -> Result<()> {
         while self.pending.peek().is_some_and(|&(level, _)| level >= cutoff) {
             let Some((_, pos)) = self.pending.pop() else { break };
+            self.check_author(pos)?;
             let row = self.history.get(pos)?;
             if self.options.since.is_some_and(|min| row.time < min) {
                 continue;
@@ -439,7 +536,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             let choice = self.paths.choose(self.history, &self.options, pos)?;
             for i in choice.follow {
                 let Some(&parent) = self.history.get(pos)?.parents.get(i) else { continue };
-                if self.seen.insert(parent) {
+                if self.discover(parent)? {
                     self.pending.push((self.history.get(parent)?.generation, parent));
                     self.children.insert(parent, 0);
                 }
@@ -518,6 +615,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     }
                     if self.children.is_empty() {
                         self.enqueue(parent)?;
+                        continue;
+                    }
+                    // A stopped parent never entered the generation queue.
+                    if self.history.stops.is_some() && !self.children.contains_key(&parent) {
                         continue;
                     }
                     let cutoff = self.history.get(parent)?.generation;
