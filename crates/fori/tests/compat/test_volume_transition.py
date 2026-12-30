@@ -1,5 +1,6 @@
 """A blocked volume retry must remain a failure with its first image visible."""
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import faults
+import io_errors
 import full_volume
 import overlap
 import writers
@@ -88,6 +90,121 @@ class VolumeTransition(unittest.TestCase):
                 for writer in ('reset-keep', 'reset-merge', 'smudge'):
                     result = faults.effect_trial(opts, writer, volume=base, volume_refusals=markers)
                     self.assertEqual(result, (128, 0))
+            self.assertEqual(markers, [])
+
+    def test_successful_retry_checks_the_whole_publication(self):
+        with TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            seed = overlap.Repo(base/'seed', overlap.GIT, {}, False, algorithm='sha1')
+            for writer in ('reset-keep', 'reset-merge', 'smudge'):
+                with self.subTest(writer=writer), TemporaryDirectory(dir=base) as tmp:
+                    repo = overlap.Repo(Path(tmp), overlap.FORI, {}, False, seed=seed)
+                    with writers.fixture(repo, writer) as (command, data):
+                        self.check_recovered_files(repo, writer, command, data)
+
+    def check_recovered_files(self, repo, writer, command, data):
+        tip = repo.oid()
+        original = io_errors.physical_tree(repo.root)
+        result = repo.run(command, data, exe=repo.exe)
+        args = repo, writer, tip, original, result
+        writers.volume_recovered(*args)
+        for stream in (b'', b'other\n', b'M\ttwo\nM\ttwo\n'):
+            if stream != result.stdout:
+                wrong = subprocess.CompletedProcess(result.args, 0, stream, result.stderr)
+                with self.assertRaisesRegex(RuntimeError, 'wrong volume retry output'):
+                    writers.volume_recovered(*args[:-1], wrong)
+        head = repo.dot/'logs/HEAD'
+        branch = repo.dot/'logs/refs/heads/main'
+        prior = repo.dot/'ORIG_HEAD'
+        line = head.read_bytes().splitlines(keepends=True)[-1]
+        wrong = line.replace(tip.encode(), repo.published.encode(), 1)
+        self.assertNotEqual(line, wrong)
+        for path, content in [(head, head.read_bytes()+line), (head, head.read_bytes()[:-len(line)]+wrong),
+                              (branch, branch.read_bytes()+line), (prior, repo.published.encode()+b'\n'),
+                              (repo.root/'extra', b'peer\n')]:
+            old = path.read_bytes() if path.exists() else None
+            path.write_bytes(content)
+            with self.subTest(path=path.name), self.assertRaisesRegex(RuntimeError, 'volume publication|unrelated volume'):
+                writers.volume_recovered(*args)
+            if old is None:
+                path.unlink()
+            else:
+                path.write_bytes(old)
+        for path in (repo.dot/'index', head):
+            alias = repo.base/'alias'
+            os.link(path, alias)
+            with self.assertRaisesRegex(RuntimeError, 'volume publication|shared volume'):
+                writers.volume_recovered(*args)
+            alias.unlink()
+        # Preserve the original inode outside the checked tree during substitution.
+        for path in (repo.root/'two', repo.dot/'config', repo.dot/'refs/heads/topic'):
+            saved = repo.base/'saved'
+            path.rename(saved)
+            path.write_bytes(saved.read_bytes())
+            path.chmod(saved.stat().st_mode)
+            with self.assertRaisesRegex(RuntimeError, 'changed unrelated volume files'):
+                writers.volume_recovered(*args)
+            saved.replace(path)
+        writers.volume_recovered(*args)
+        # Linking the checkout changes its ctime even after removing the alias.
+        # Keep it last so it cannot mask a separate index corruption.
+        index = repo.dot/'index'
+        valid = index.read_bytes()
+        prior = original[Path('.git/index')][-1]
+        # The v2 SHA-1 fixture has three 72-byte entries. Alter a stale
+        # timestamp without changing its classification or the staged blob.
+        self.assertEqual(valid[12+2*72+62:12+2*72+66], b'two\0')
+        for offset in (12+2*72, valid.index(b'TREE', 12+3*72)+13):
+            changed = bytearray(valid[:-20])
+            changed[offset] ^= 1
+            with self.assertRaisesRegex(RuntimeError, 'wrong volume retry index'):
+                writers.volume_index(repo, prior, bytes(changed)+hashlib.sha1(changed).digest())
+        with self.assertRaisesRegex(RuntimeError, 'wrong volume retry index'):
+            writers.volume_index(repo, prior, valid[:-1]+bytes([valid[-1]^1]))
+        repo.git('update-index --assume-unchanged two')
+        self.assertFalse(repo.git('diff --cached --name-only HEAD'))
+        with self.assertRaisesRegex(RuntimeError, 'wrong volume retry index'):
+            writers.volume_recovered(*args)
+        index.write_bytes(valid)
+        writers.volume_recovered(*args)
+        target = repo.root/'three'
+        os.link(target, repo.base/'alias')
+        with self.assertRaisesRegex(RuntimeError, 'wrong volume publication'):
+            writers.volume_recovered(*args)
+        (repo.base/'alias').unlink()
+        target.write_bytes(b'other\n')
+        with self.assertRaisesRegex(RuntimeError, 'wrong volume publication'):
+            writers.volume_recovered(*args)
+
+    def test_effect_trial_never_returns_success_after_retry_damage(self):
+        run = subprocess.run
+        command = None
+
+        def interrupt(base, root, args, env, data):
+            nonlocal command
+            command = args.copy()
+            return subprocess.CompletedProcess(args, 128, b'', b'failed write')
+
+        def damage(args, *a, **kw):
+            result = run(args, *a, **kw)
+            if args == command:
+                self.assertEqual(result.returncode, 0)
+                log = kw['cwd']/'.git/logs/HEAD'
+                with log.open('ab') as out:
+                    out.write(log.read_bytes().splitlines(keepends=True)[-1])
+            return result
+
+        with TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            seed = overlap.Repo(base/'seed', overlap.GIT, {}, False, algorithm='sha1')
+            opts = SimpleNamespace(io_errors=True, io_seed=seed, upstream=overlap.GIT, fori=overlap.FORI)
+            markers = []
+            with (patch.object(full_volume, 'run_full', side_effect=interrupt),
+                  patch.object(subprocess, 'run', side_effect=damage)):
+                for oracle in (False, True):
+                    command = None
+                    with self.assertRaisesRegex(RuntimeError, 'wrong volume publication'):
+                        faults.effect_trial(opts, 'reset-merge', volume=base, oracle=oracle, volume_refusals=markers)
             self.assertEqual(markers, [])
 
     def test_refusal_is_not_a_status_allowlist(self):

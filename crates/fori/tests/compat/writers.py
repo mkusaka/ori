@@ -803,6 +803,73 @@ def volume_transition(r, index, tip):
             'local_edit': (r.root/'two').read_bytes() == b'local edit\n'}
 
 
+def volume_index(r, prior, current):
+    # The two old entries stay staged exactly as before. Only three is new.
+    from state import index
+    algo = r.git('rev-parse --show-object-format').decode()
+    old_stats, new_stats = [], []
+    before = index(prior, r.root, algo, old_stats)
+    after = index(current, r.root, algo, new_stats)
+    if (before['version'] != 2 or not before['checksum'] or before[0]['path'] != b'one'
+            or before[1]['path'] != b'two' or before[1]['flags'] != (3, None)):
+        raise RuntimeError('unexpected volume index input')
+    tree = r.oid('topic^{tree}')
+    target = (r.root/'three').lstat()
+    added = dict(path=b'three', stage=0, flags=(5, None), mode='0o100644', oid=r.oid('topic:three'),
+                 stat=('match',)*8, metadata=(target.st_uid, target.st_gid, target.st_size))
+    extensions = [key for key in after if isinstance(key, tuple)]
+    if len(extensions) != 1 or extensions[0][2] != b'TREE':
+        raise RuntimeError('wrong volume retry extensions')
+    expected = {'version': 2, 'checksum': True, 0: before[0], 1: added, 2: before[1],
+                extensions[0]: (((b'', 3, 0, tree),), b'\x003 0\n'+bytes.fromhex(tree))}
+    if after != expected or new_stats[::2] != old_stats:
+        raise RuntimeError('wrong volume retry index')
+
+
+def volume_recovered(r, writer, tip, original, retry):
+    """Check the complete successful files-backend transition, not just HEAD."""
+    from pathlib import Path
+    import io_errors
+    checkout = writer == 'smudge'
+    if not checkout and writer not in ('reset-keep', 'reset-merge'):
+        raise RuntimeError(('unexpected volume recovery', writer))
+    stdout = b'M\ttwo\n' if checkout else b''
+    if retry.returncode or retry.stdout != stdout:
+        raise RuntimeError(('wrong volume retry output', writer, retry.returncode, retry.stdout[:120]))
+    actual = io_errors.physical_tree(r.root)
+    expected = original.copy()
+    old, new = tip.encode(), r.published.encode()
+    ident = r.git('var GIT_COMMITTER_IDENT')
+    message = b'checkout: moving from main to topic' if checkout else b'reset: moving to topic'
+    record = old+b' '+new+b' '+ident+b'\t'+message+b'\n'
+
+    def published(name, data, template=None):
+        path = Path(name)
+        entry = actual.get(path)
+        source = Path(template) if template else path
+        if (entry is None or entry[2:] != (original[source][2], 1, data)
+                or (template and path in original)):
+            raise RuntimeError(('wrong volume publication', writer, name))
+        expected[path] = entry
+
+    published('three', b'THREE\n' if checkout else b'three\n', 'one')
+    published('.git/logs/HEAD', original[Path('.git/logs/HEAD')][-1]+record)
+    if checkout:
+        published('.git/HEAD', b'ref: refs/heads/topic\n')
+    else:
+        published('.git/ORIG_HEAD', old+b'\n', '.git/HEAD')
+        published('.git/refs/heads/main', new+b'\n')
+        published('.git/logs/refs/heads/main', original[Path('.git/logs/refs/heads/main')][-1]+record)
+    index = Path('.git/index')
+    if index not in actual or actual[index][2:4] != (original[index][2], 1):
+        raise RuntimeError('missing or shared volume retry index')
+    volume_index(r, original[index][-1], actual[index][-1])
+    expected[index] = actual[index]
+    if actual != expected:
+        changed = sorted(str(k) for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+        raise RuntimeError(('changed unrelated volume files', writer, changed))
+
+
 def volume_refused(writer, initial, retry, first, last, original, interrupted, final):
     """Verify the separate Git retry refused class, never a successful retry."""
     from pathlib import Path

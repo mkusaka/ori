@@ -678,7 +678,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 transition = writer in ('reset-keep', 'reset-merge', 'smudge')
                 if transition:
                     volume_index = (r.dot/'index').read_bytes()
+                    # Keep the local edit's inode live until all recovery checks finish.
+                    edit = stack.enter_context((r.root/'two').open('rb'))
                     volume_input = io_errors.physical_tree(r.root)
+                    if (not os.path.samestat(os.fstat(edit.fileno()), (r.root/'two').lstat())
+                            or volume_input[Path('two')][3:] != (1, b'local edit\n')):
+                        raise RuntimeError('unexpected volume edit')
                     if Path('three') in volume_input:
                         raise RuntimeError('preexisting volume target')
                 p = run_full(base, r.root, args, env, data)
@@ -1029,6 +1034,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError(('changed volume input before retry', writer))
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if volume is not None and transition and not retry.returncode:
+                        writers.volume_recovered(r, writer, tip, volume_input, retry)
                     if volume is not None and transition and retry.returncode:
                         last_volume = writers.volume_transition(r, volume_index, tip)
                         if oracle and volume_refusals is not None:
