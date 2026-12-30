@@ -1296,6 +1296,54 @@ def remerge(r):
     yield step('show', '--remerge-diff', '-Sabsent', '--all')
 
 
+def width_merge(r):
+    r.setup('config', 'core.abbrev', '10')
+
+    def record(text, *parents):
+        for path in ('a', 'z'):
+            r.write(path, text + b'\n')
+        r.setup('add', 'a', 'z')
+        tree = r.setup('write-tree').strip().decode()
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, data=text + b'\n').strip().decode()
+
+    base = record(b'base')
+    left = record(b'left', base)
+    right = record(b'right', base)
+    merge = record(b'merge', left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def combined_widths(r):
+    ids = width_merge(r)
+    for flag in ('--abbrev=5', '--no-abbrev', '--full-index'):
+        yield step('diff', '--cc', '--raw', '-p', flag, *ids)
+        yield step('diff-tree', '-c', '--raw', '-p', flag, ids[0])
+    yield step('show', '--format=', '--cc', '--abbrev=11', '--raw', '-p', ids[0])
+
+
+def combined_sections(r):
+    ids = width_merge(r)
+    for flags in (('--stat', '-p'), ('--stat', '--raw'), ('--numstat', '--raw', '-p'), ('--summary', '-p')):
+        yield step('diff-tree', '--cc', '-z', *flags, ids[0])
+        yield step('log', '-1', '--cc', '--format=', '-z', *flags, ids[0])
+    yield step('diff', '-c', '-z', '--raw', '--stat', '-p', *ids)
+
+
+def conflict_widths(r):
+    _, left, right = width_merge(r)
+    a, b = (r.setup('rev-parse', rev + ':a').strip() for rev in (left, right))
+    r.setup('update-index', '--index-info', data=(b'0 ' + b'0' * len(a) + b'\ta\n100644 ' + a +
+                                                b' 2\ta\n100644 ' + b + b' 3\ta\n'))
+    yield step('diff', '--cc', '-p', '--abbrev=5')
+    yield step('diff', '--cc', '--raw', '-p', '--abbrev=5')
+    yield step('diff-files', '-c', '-p', '--no-abbrev')
+    yield step('diff-files', '--cc', '--raw', '-p', '--abbrev=5', '-z')
+    yield step('diff-files', '-c')
+    yield step('diff-files', '--cc', '-2', '--abbrev=5')
+
+
 def combined_paths(r):
     def record(name, content, *parents):
         r.setup('read-tree', '--empty')
@@ -1786,6 +1834,49 @@ def diff_option_invalid(r):
     yield step('diff', '--cached', '-Q')
     yield step('diff', 'HEAD', '--unknown-diff-option')
     yield step('diff', '--unknown-diff-option=value')
+
+
+def diff_raw_widths(r):
+    option_changes(r)
+    r.setup('config', 'core.abbrev', '11')
+    for width in ('4294967304', '-4294967288'):
+        yield step('diff', '--raw', '-p', '--abbrev=' + width)
+    for flags in (('--no-abbrev',), ('--no-abbrev', '--abbrev=6'), ('--abbrev=6', '--no-abbrev'),
+                  ('--no-abbrev', '--abbrev'), ('--no-abbrev', '--full-index')):
+        yield step('diff', '--raw', '-p', *flags)
+        yield step('diff-files', '--raw', '-p', *flags)
+    r.setup('add', '.')
+    yield step('diff-index', '--cached', '--raw', '-p', '--no-abbrev', 'HEAD')
+    r.setup('commit', '-qm', 'changed')
+    yield step('diff-tree', '--raw', '-p', '--no-abbrev', 'HEAD')
+
+
+def diff_config_widths(r):
+    option_changes(r)
+    for width in ('False', 'OFF', 'no', '50', 'Auto', '0x0b'):
+        yield step('-c', 'core.abbrev=' + width, 'diff', '--raw', '-p', '--no-abbrev')
+    yield step('-c', 'core.abbrev=false', 'diff', '--raw', '-p', '--abbrev=5')
+
+
+def diff_stream_widths(r):
+    option_changes(r)
+    r.setup('config', 'core.abbrev', '9')
+    r.setup('commit', '-qam', 'changed')
+    head = r.setup('rev-parse', 'HEAD')
+    raw = r.setup('diff-tree', '-z', '--no-commit-id', 'HEAD')
+    for flag in ('--abbrev', '--abbrev=5', '--no-abbrev'):
+        yield step('diff-tree', '--stdin', '--raw', flag, data=head + b'next\n' + head)
+        yield step('diff-pairs', '-z', '--raw', '-p', flag, data=raw + b'\0' + raw)
+        yield step('diff-tree', '--stdin', '-z', '--raw', '-p', flag, data=head + b'next\n' + head)
+    trees = r.setup('rev-parse', 'HEAD^:', 'HEAD:').splitlines()
+    yield step('diff-tree', '--stdin', '-p', '--full-index', data=b' '.join(trees) + b'\n')
+
+
+def filesystem_widths(r):
+    filesystem_pair(r)
+    r.setup('config', 'core.abbrev', '9')
+    for flag in ('--no-abbrev', '--abbrev=0', '--abbrev=5', '--full-index'):
+        yield step('diff', '--no-index', '--raw', '-p', flag, 'left/a', 'right/a')
 
 
 def diff_option_abbrev(r):
@@ -3339,6 +3430,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.combined-widths': combined_widths,
+         'patches.combined-sections': combined_sections,
+         'patches.conflict-widths': conflict_widths,
+         'patches.diff-raw-widths': diff_raw_widths,
+         'patches.diff-stream-widths': diff_stream_widths,
+         'patches.diff-config-widths': diff_config_widths,
+         'patches.filesystem-widths': filesystem_widths,
          'patches.commit-trailers': commit_trailers,
          'patches.everyday': everyday,
          'patches.filesystem-output': filesystem_output,

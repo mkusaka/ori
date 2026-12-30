@@ -214,6 +214,8 @@ pub(super) struct Options {
     pub refresh_children: bool,
     pub reverse: bool,
     pub abbrev: Option<usize>,
+    pub full_raw: bool,
+    pub default_abbrev: usize,
     pub full_index: bool,
     pub prefixes: Option<(&'static [u8], &'static [u8])>,
     pub source: Option<Vec<u8>>,
@@ -273,17 +275,6 @@ fn decimal(value: &[u8]) -> Option<i32> {
 // Zero means unlimited; a negative count hides every row but not the totals.
 fn row_limit(n: i32) -> Option<usize> {
     (n != 0).then_some(n.max(0) as usize)
-}
-
-fn abbreviation(value: &[u8]) -> usize {
-    // Revision options consume a decimal prefix, ignoring trailing non-digits.
-    let value = value.trim_ascii_start();
-    let digits = value.strip_prefix(b"+").or_else(|| value.strip_prefix(b"-")).unwrap_or(value);
-    let n = digits
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .fold(0usize, |n, b| n.saturating_mul(10).saturating_add(usize::from(b - b'0')));
-    if value.starts_with(b"-") && n != 0 { usize::MAX } else { n.max(4) }
 }
 
 fn inter_hunk(value: &[u8]) -> Result<usize> {
@@ -359,6 +350,20 @@ fn object_mode_is_a_requirement_not_a_filename() -> Result<()> {
 }
 
 #[test]
+fn log_raw_width_is_independent_of_the_commit_heading() -> Result<()> {
+    let mut config = fori_repo::Config::default();
+    config.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, b"[core]\nabbrev=11\n")?;
+    for (flag, full, width) in [("--no-abbrev", true, 11), ("--abbrev=5", false, 5), ("--abbrev", false, 11)] {
+        let args = ["--raw".into(), "-p".into(), flag.into()];
+        let (opts, _, paths) = Options::configured(None, &config, std::path::Path::new("."), &args, Command::Log)?;
+        let diff = super::LogDiff { opts, paths, high: true };
+        assert_eq!((diff.opts.full_raw, diff.minimum(40)), (full, width));
+        assert!(!diff.opts.full_index);
+    }
+    Ok(())
+}
+
+#[test]
 fn plumbing_indent_override() -> Result<()> {
     let mut config = fori_repo::Config::default();
     config
@@ -396,6 +401,9 @@ impl Options {
             || self.summary()
             || self.unified.diff.whitespace != Whitespace::Exact
             || self.unified.diff.ignore_blank_lines
+    }
+    pub(super) fn width(&self) -> usize {
+        self.abbrev.filter(|&n| n != 0).unwrap_or(self.default_abbrev)
     }
     pub(super) fn term(&self) -> u8 {
         if self.z { 0 } else { b'\n' }
@@ -468,6 +476,21 @@ impl Options {
             highlight: super::colour::highlight(config.get("diff.wserrorhighlight").unwrap_or(b"default"))?,
             colour: if porcelain { palette } else { palette.force(false) },
             recursive: command != Command::Tree,
+            full_raw: !porcelain,
+            // Zero defers automatic sizing until an ID is actually displayed.
+            default_abbrev: match config.raw("core.abbrev") {
+                None => 0,
+                Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => 0,
+                Some(Some(v))
+                    if [b"".as_slice(), b"no", b"false", b"off"].iter().any(|s| v.eq_ignore_ascii_case(s)) =>
+                {
+                    usize::MAX
+                }
+                _ => match config.integer("core.abbrev", 0)? {
+                    n @ 4..=2_147_483_647 => n as usize,
+                    _ => return Err(Error::invalid("invalid core.abbrev")),
+                },
+            },
             big_file_threshold: usize::try_from(config.integer("core.bigfilethreshold", 512 << 20)?)
                 .map_err(|_| Error::invalid("invalid core.bigFileThreshold"))?,
             max_depth: usize::try_from(config.integer("core.maxtreedepth", 2048)?)
@@ -593,7 +616,7 @@ impl Options {
                     });
                 }
                 b"--combined-all-paths" if command == Command::Tree => options.combined_paths = true,
-                b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff) => {
+                b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff | Command::Files) => {
                     options.separate = false;
                     options.combined_tree = true;
                     options.non_dense = arg == b"-c";
@@ -760,8 +783,10 @@ impl Options {
                     options.detection = if *flag == b'M' { Detection::Renames } else { Detection::Copies };
                     options.threshold = score(rest)?;
                 }
-                b"--abbrev" => options.abbrev = Some(0),
-                b"--no-abbrev" => options.abbrev = Some(usize::MAX),
+                b"--abbrev" | b"--no-abbrev" => {
+                    options.full_raw = arg == b"--no-abbrev";
+                    options.abbrev = Some(0);
+                }
                 b"--full-index" => options.full_index = true,
                 b"--binary" => options.binary_level = Some(binary_level(config)?),
                 b"--no-binary" => options.binary_level = None,
@@ -856,8 +881,14 @@ impl Options {
                     };
                     let value = pair.next().ok_or_else(unknown)?;
                     match key {
-                        b"--abbrev" if command == Command::Diff => options.abbrev = Some(abbreviation(value)),
-                        b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
+                        b"--abbrev" => {
+                            options.full_raw = false;
+                            options.abbrev = Some(if command == Command::Diff {
+                                crate::revision::abbreviation_value(value).max(4) as usize
+                            } else {
+                                number(value)?.max(4)
+                            });
+                        }
                         b"--diff-algorithm" => set_algorithm(&mut options, value).map_err(|_| {
                             Error::invalid(
                                 "option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
@@ -958,6 +989,9 @@ impl Options {
         } else if name_status {
             options.names = Names::Status;
         }
+        if command == Command::Files && options.combined_tree {
+            options.worktree_stage = None;
+        }
         if no_output {
             options.quiet = true;
         } else if options.check {
@@ -967,7 +1001,7 @@ impl Options {
         } else if options.binary_level.is_some() && !matches!(options.names, Names::Only | Names::Status) {
             options.patch = true;
         } else if options.names == Names::None && !options.patch && !options.summary() {
-            if porcelain || (options.combined_tree && !options.non_dense) {
+            if porcelain || (options.combined_tree && (command == Command::Files || !options.non_dense)) {
                 options.patch = true;
             } else {
                 options.names = Names::Raw;

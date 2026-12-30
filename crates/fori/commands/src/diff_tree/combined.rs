@@ -25,7 +25,7 @@ impl<H: HashKind> Combined<'_, H> {
         opts: &Options,
         high: bool,
         minimum: usize,
-        full: bool,
+        names: Names,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         if opts.quiet {
@@ -35,12 +35,12 @@ impl<H: HashKind> Combined<'_, H> {
         let items = self.parents.iter().copied().chain([c]);
         let oid = |id: Id<H>, out: &mut Vec<u8>| -> Result<()> {
             let hex = id.hex();
-            let wide = if opts.names == Names::Raw { full } else { opts.full_index };
+            let wide = if names == Names::Raw { opts.full_raw } else { opts.full_index };
             out.extend_from_slice(if wide { hex.as_bytes() } else { revision::abbreviated(store, id, &hex, minimum)? });
             Ok(())
         };
-        if opts.names != Names::None {
-            if opts.names == Names::Raw {
+        if names != Names::None {
+            if names == Names::Raw {
                 out.extend(std::iter::repeat_n(b':', self.parents.len()));
                 for item in items.clone() {
                     write!(out, "{:06o} ", item.mode).map_err(output_error)?;
@@ -54,7 +54,7 @@ impl<H: HashKind> Combined<'_, H> {
                     out.push(b' ');
                 }
             }
-            if opts.names != Names::Only {
+            if names != Names::Only {
                 for (i, parent) in self.parents.iter().enumerate() {
                     out.push(if self.sources.get(i).is_some_and(|p| *p != self.path) {
                         b'R'
@@ -69,9 +69,9 @@ impl<H: HashKind> Combined<'_, H> {
                     });
                 }
             }
-            let sources = self.sources.iter().copied().filter(|_| opts.combined_paths && opts.names != Names::Only);
+            let sources = self.sources.iter().copied().filter(|_| opts.combined_paths && names != Names::Only);
             for path in sources.chain([self.path]) {
-                if opts.names != Names::Only {
+                if names != Names::Only {
                     out.push(if opts.z { 0 } else { b'\t' });
                 }
                 if opts.z {

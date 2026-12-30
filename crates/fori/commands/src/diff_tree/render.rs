@@ -49,10 +49,10 @@ fn oid<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, width: usize) {
 }
 
 impl<H: HashKind> File<'_, H> {
-    fn names(&self, opts: &Options, out: &mut Vec<u8>, full: bool) -> Result<()> {
+    fn names(&self, opts: &Options, out: &mut Vec<u8>) -> Result<()> {
         let p = self.pair;
         if opts.names == Names::Raw {
-            let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
+            let [left, right] = if opts.full_raw { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
             // Only rename candidates have been hashed before filesystem raw output.
             let unscored = opts.filesystem && (!opts.filesystem_renames || p.status == b'M');
@@ -169,7 +169,6 @@ impl Render {
         &mut self,
         opts: &Options,
         file: File<'_, H>,
-        full_raw: bool,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut rewritten;
@@ -273,7 +272,7 @@ impl Render {
                 self.patch.push(b'\n');
             }
             if opts.names != Names::None {
-                file.names(opts, &mut self.raw, full_raw)?;
+                file.names(opts, &mut self.raw)?;
             }
             return Ok(true);
         }
@@ -333,7 +332,7 @@ impl Render {
             return Ok(false);
         }
         if !opts.quiet && opts.names != Names::None {
-            file.names(opts, &mut self.raw, full_raw)?;
+            file.names(opts, &mut self.raw)?;
         }
         if unchanged && opts.bodies() && p.dirty == *b".." {
             return Ok(false);

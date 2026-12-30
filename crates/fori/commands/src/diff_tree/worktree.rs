@@ -86,6 +86,7 @@ pub(super) fn compare<H: HashKind>(
     let mut bytes = Vec::new();
     let mut conflict = Vec::new();
     let mut combined = false;
+    let mut patch_width = output.opts.default_abbrev;
     let mut stages = base.index.cursor();
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let timestamp = base.timestamp();
@@ -214,12 +215,20 @@ pub(super) fn compare<H: HashKind>(
                             work: Some(&bytes),
                         };
                         let batch = &mut output.batches;
+                        let width = if output.opts.names == super::Names::None {
+                            if patch_width == 0 && !output.opts.full_index {
+                                patch_width = crate::revision::auto_minimum(output.store)?;
+                            }
+                            patch_width
+                        } else {
+                            batch.minimum()?
+                        };
                         combined.render(
                             output.store,
                             output.opts,
                             batch.high,
-                            batch.minimum()?,
-                            batch.full_raw,
+                            width,
+                            output.opts.names,
                             &mut output.render.patch,
                         )?;
                         output.out.write_all(&output.render.patch).map_err(crate::output_error)?;

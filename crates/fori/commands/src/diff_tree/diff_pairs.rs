@@ -24,7 +24,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg.as_bytes() {
             b"--raw" | b"-p" | b"--patch" | b"--name-only" | b"--name-status" | b"--stat" | b"--numstat"
             | b"--shortstat" => format = true,
-            b"--" | b"-z" | b"--no-abbrev" | b"--full-index" | b"--exit-code" | b"--quiet" => (),
+            b"--" | b"-z" | b"--abbrev" | b"--no-abbrev" | b"--full-index" | b"--exit-code" | b"--quiet" => (),
             value if value.starts_with(b"--abbrev=") => (),
             value if value.starts_with(b"-") => return Err(Error::unsupported("diff-pairs option")),
             _ => {
@@ -43,18 +43,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
+    let (mut opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
     let store = ctx.objects::<H>()?;
-    let minimum = match opts.abbrev {
-        Some(n) if n != 0 => n,
-        _ => revision::minimum(&ctx.repo.config, &store)?,
-    };
+    // diff-pairs resets the revision abbreviation after parsing diff flags.
+    opts.full_raw = true;
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut output = Output {
         store: &store,
         opts: &opts,
         paths: &paths,
-        batches: Batches::new(&store, minimum, opts.abbrev.is_none(), high),
+        batches: Batches::new(&store, opts.default_abbrev, high),
         links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree)),
         queue: Queue::default(),
         render: Render::default(),
