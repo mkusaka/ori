@@ -239,12 +239,14 @@ fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
         assert_eq!(bytes, data);
         assert!(!store.stored(&id)?);
         assert!(!store.pack_membership()?(&id)?);
+        assert_eq!(store.packed_blob_headers(&[id])?, None);
         assert!(store.reader().stored_header(&id).is_err());
         let mut found = Vec::new();
         store.probe(&[id], &mut found)?;
         assert_eq!(found, [false]);
         let verify = || -> Test {
             assert!(store.stored(&id)?);
+            assert_eq!(store.packed_blob_headers(&[id])?, None);
             assert_eq!(repo.git(&["cat-file", "blob", &hex], b""), data);
             fs::remove_file(&loose)?;
             Ok(())
@@ -264,6 +266,8 @@ fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
         open.finish(&Default::default())?;
         let fresh = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         assert!(fresh.pack_membership()?(&id)?);
+        assert_eq!(fresh.packed_blob_headers(&[id, id])?, Some(1));
+        assert_eq!(fresh.packed_blob_headers(&[id, Id::null()])?, None);
         assert!(fresh.stored(&id)?);
         Ok(())
     }
@@ -290,8 +294,10 @@ fn pinned_header_marks_do_not_cross_catalog_refresh() -> Test {
         }
         // Both single-object packs use slot zero and offset 12. The old descriptor
         // remains readable until a miss forces the reader to take a new catalog.
+        assert_eq!(store.packed_blob_headers(&[old])?, Some(1));
         let new = replace(b"replacement")?;
         assert_eq!(reader.stored_header(&old)?, (ObjectKind::Blob, 5));
+        assert_eq!(store.packed_blob_headers(&[old]).ok().flatten(), None);
         assert_eq!(reader.stored_header(&new)?, (ObjectKind::Blob, 11));
         let mut bytes = Vec::new();
         assert_eq!(reader.read(&new, &mut bytes)?, ObjectKind::Blob);
@@ -414,6 +420,12 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
             for _ in 0..32 {
                 assert_eq!(reader.stored_header(&tip)?, (ObjectKind::Blob, 3));
             }
+            assert_eq!(store.packed_blob_headers(&[tip])?, Some(3));
+            if damaged {
+                assert!(store.packed_blob_headers(&[tip, middle]).is_err());
+            } else {
+                assert_eq!(store.packed_blob_headers(&[tip, middle])?, Some(3));
+            }
             // An intermediate's payload is not needed to type its child. A
             // direct probe must still inflate it, even after warming that link.
             let mut bytes = Vec::new();
@@ -466,16 +478,33 @@ fn forward_ref_can_return_to_an_earlier_delta() -> Test {
         let tip = blob(b"abcde")?;
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         let mut data = Vec::new();
+        // Unordered requests share B and its base. Count each header once,
+        // even when the REF jump reaches a later requested entry first.
+        let requests = [tip, blob(b"abc")?, blob(b"ab")?, tip];
+        assert_eq!(store.packed_blob_headers(&requests)?, Some(5));
         assert_eq!(store.read(&tip, &mut data)?, ObjectKind::Blob);
         assert_eq!(data, b"abcde");
         drop(store);
 
-        // Redirect B to D. Reopen so no verified body survives the change.
+        // C reaches B by a forward REF. B needs a valid delta size prefix
+        // when requested itself, even if its kind was first needed by C.
         let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let mut damaged = pack.clone();
+        *damaged.get_mut(b + 2).ok_or("missing prefix")? = 0;
+        fs::remove_file(&path)?;
+        fs::write(&path, damaged)?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        assert_eq!(store.packed_blob_headers(&[tip])?, Some(5));
+        assert!(store.packed_blob_headers(&requests).is_err());
+        assert!(store.reader().stored_header(&blob(b"ab")?).is_err());
+        drop(store);
+
+        // Redirect B to D. Reopen so no verified body survives the change.
         *pack.get_mut(b + 1).ok_or("missing distance")? = u8::try_from(b - d)?;
         fs::remove_file(&path)?;
         fs::write(&path, &pack)?;
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        assert_eq!(store.packed_blob_headers(&requests)?, None);
         let mut reader = store.reader();
         for _ in 0..20 {
             assert!(reader.stored_header(&tip).is_err());

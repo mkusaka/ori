@@ -174,6 +174,25 @@ without a reported walk; `0` means an observed empty walk. A dash means the
 probe is unavailable. Never infer closure time from these counts, or compare
 ordinary fetch to a depth request with different connectivity boundaries.
 The transfer profile records the same list in its untimed receive probe.
+`boundary_blob_edges` counts blob entries in verified negative subtrees
+checked in a sorted batch rather than by individual `stored_header` calls.
+`boundary_headers` counts distinct entry headers parsed in a successful
+batch, including delta bases. It can exceed the edge count (extra bases)
+or be smaller (repeated IDs). The scan resolves kinds without inflating
+bodies; requested deltas still require a valid compressed size prefix.
+A failed batch retries ordinary checks. Those visits appear in
+`closure_objects`, but the abandoned batch is not counted as successful.
+These counters are not additive. Older rows without header counts are not
+proof that the client performed a batched type check.
+
+For one-commit SSH fetches the Git arm also restores the old tracking ref
+with an expected-tip check in the disposable receiver, keeping the new
+objects. `connectivity` reports the three positive IDs from `rev-list
+--objects` with the original exclusions, then traces a separate full quiet
+connectivity replay. `pack_accesses` and `distinct_offsets` count Git's
+pack-entry access log records and unique (file, offset) pairs. These include
+boundary work but not loose objects, and are neither syscall counts nor all
+objects considered by Git. The following restore discards the replay state.
 Its separate strace pass reports `receiver_pread`: successful `pread64`
 calls and returned bytes by `.pack` and `.idx` under the receiver's object
 directory. `repeated_bytes` is returned bytes minus the union of returned

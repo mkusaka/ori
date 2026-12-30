@@ -412,7 +412,7 @@ def pack_members(result):
         return result
 
 
-def fetch_visits(events):
+def fetch_visits(events, boundary=None):
     # The server and its helpers may append events before the client flushes.
     root = None
     visits = []
@@ -428,11 +428,16 @@ def fetch_visits(events):
             root = sid
         if root is None or sid != root:
             continue
-        if event['event'] == 'data' and event.get('category') == 'fetch' and event.get('key') == 'closure_objects':
-            value = event['value']
-            if not str(value).isdecimal():
-                raise ValueError('invalid closure_objects count')
-            visits.append(int(value))
+        if event['event'] == 'data' and event.get('category') == 'fetch':
+            key = event.get('key')
+            if key in ('closure_objects', 'boundary_blob_edges', 'boundary_headers'):
+                value = event['value']
+                if not str(value).isdecimal():
+                    raise ValueError(f'invalid {key} count')
+                if key == 'closure_objects':
+                    visits.append(int(value))
+                elif boundary is not None:
+                    boundary.setdefault(key, []).append(int(value))
         if event['event'] == 'exit' and event['code'] == 0:
             exited = True
     if not exited:
@@ -448,7 +453,7 @@ def fetch_probe(cmd, stream, root, row, **extra):
         result = sp.run(cmd, stdin=stream, capture_output=True, env=env)
         if not result.returncode:
             with trace.open('rb') as events:
-                row['closure_objects'] = fetch_visits(events)
+                row['closure_objects'] = fetch_visits(events, row)
         return result
 
 

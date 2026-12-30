@@ -1,10 +1,12 @@
 """Check closure visit counts and publication after an incomplete transfer."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 def check(root, cli, count):
@@ -45,11 +47,159 @@ def check(root, cli, count):
         assert not git('-C', name, 'for-each-ref')
         assert not (root/name/'.git/shallow').exists()
         assert not (root/name/'.git/FETCH_HEAD').read_bytes()
-        assert git('-C', name, 'count-objects').split()[0] == (b'3' if name == 'reference' else b'0')
+        assert git('-C', name, 'count-objects').split()[0] == (b'3' if os.path.samefile(tool, os.environ['FORI_GIT']) else b'0')
         print(name, 'missing parent: exit 1, no publication')
+
+
+def boundary(root, cli):
+    """One changed root entry, four unchanged two-level subtrees."""
+    reference = os.environ['FORI_GIT']
+
+    def git(repo, *args, data=None):
+        return subprocess.check_output([reference, *args], cwd=repo, input=data)
+
+    source = root / 'server'
+    git(root, 'init', '-q', '-b', 'main', source)
+    commit = b'commit refs/heads/main\ncommitter Test <test@example.invalid> 1000000000 +0000\ndata 1\nx\n'
+    files = b''.join(b'M 100644 inline d%d/sub/f%d\ndata 2\n%d%d\n' % (i, j, i, j)
+                     for i in range(4) for j in range(3))
+    git(source, 'fast-import', '--quiet', data=commit + files + b'M 100644 inline a\ndata 1\na\n')
+    old = git(source, 'rev-parse', 'main').strip()
+    leaf = git(source, 'rev-parse', 'main:d0/sub/f0').strip()
+    tree = git(source, 'rev-parse', 'main:d0/sub').strip()
+    # The same tree behind an unrelated negative tip is not a boundary edge.
+    other = git(source, 'hash-object', '-w', '-t', 'commit', '--stdin',
+                data=git(source, 'cat-file', 'commit', old) + b'other\n').strip()
+    stored = git(source, 'rev-list', '--objects', '--no-object-names', old, other).splitlines()
+    git(source, 'fast-import', '--quiet', data=commit + b'from refs/heads/main^0\nM 100644 inline a\ndata 1\nb\n')
+    tip = git(source, 'rev-parse', 'main').strip()
+    ids = git(source, 'rev-list', '--objects', '--no-object-names', tip, b'^' + old)
+    assert len(ids.splitlines()) == 3
+    pack = git(source, 'pack-objects', '--stdout', data=ids)
+    (source / '.git/next.pack').write_bytes(pack)
+    hook = source / '.git/send'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\ncat next.pack\n')
+    hook.chmod(0o755)
+    upload = '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack'
+    for case, missing in [('advance', None), ('kept', None), ('stable', None), ('unrelated', leaf), ('tree', tree),
+                          ('depth', leaf), ('hidden', leaf)]:
+        for name, tool in [('reference', reference), ('candidate', cli)]:
+            client = root / (case + '-' + name)
+            git(root, 'init', '-q', '-b', 'unborn', client)
+            subset = b''.join(oid + b'\n' for oid in stored if oid != missing)
+            git(client, 'index-pack', '--stdin', data=git(source, 'pack-objects', '--stdout', data=subset))
+            git(client, 'update-ref', 'refs/remotes/prior/main', other if case in ('unrelated', 'tree') else old)
+            if case == 'stable':
+                (client / '.git/shallow').write_bytes(old + b'\n')
+            if case == 'hidden':
+                git(client, 'config', 'fetch.hideRefs', 'refs/remotes/')
+            if case == 'kept':
+                git(client, 'config', 'fetch.unpackLimit', '1')
+            trace = client / 'events'
+            dest = 'refs/remotes/test/main'
+            depth = ['--depth=1'] if case == 'depth' else []
+            result = subprocess.run([tool, 'fetch', '--no-tags', upload, *depth, '../server', 'main:' + dest],
+                                    cwd=client, capture_output=True, env=dict(os.environ, GIT_TRACE2_EVENT=str(trace)))
+            assert result.returncode == int(missing is not None), (case, name, result)
+            actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
+            receipt = (client / '.git/FETCH_HEAD').read_bytes()
+            if missing:
+                assert not actual and not receipt and not (client / '.git/shallow').exists()
+            else:
+                assert actual == tip and receipt.startswith(tip)
+                if case == 'stable':
+                    assert (client / '.git/shallow').read_bytes() == old + b'\n'
+                git(client, 'fsck', '--strict', '--no-dangling')
+                if name == 'candidate' and not os.path.samefile(reference, cli):
+                    events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if e.get('category') == 'fetch']
+                    counts = {e['key']: int(e['value']) for e in events if e.get('key') in
+                              ('closure_objects', 'boundary_blob_edges', 'boundary_headers')}
+                    assert counts.get('boundary_blob_edges') == 12 and 8 <= counts['closure_objects'] <= 11, counts
+                    assert counts.get('boundary_headers') == 12, counts
+                    print(case, counts)
+        print(case, 'both refused without publication' if missing else 'both connected')
+
+
+def wrong_kind(root, cli):
+    """A tree in a blob slot must still prevent native publication."""
+    reference = os.environ['FORI_GIT']
+    source = root / 'damaged'
+
+    def git(repo, *args, data=b''):
+        return subprocess.check_output([reference, *args], cwd=repo, input=data)
+
+    def obj(kind, body):
+        return git(source, 'hash-object', '-w', '-t', kind, '--stdin', data=body).strip()
+
+    def entry(mode, name, oid):
+        return mode + b' ' + name + b'\0' + bytes.fromhex(oid.decode())
+
+    def commit(tree, parent=b''):
+        who = b'T <t@example.invalid> 1700000000 +0000\n'
+        return obj('commit', b'tree ' + tree + b'\n' + parent + b'author ' + who + b'committer ' + who + b'\nx\n')
+
+    def pack(*ids):
+        return git(source, 'pack-objects', '--stdout', '--window=0', data=b'\n'.join(ids) + b'\n')
+
+    git(root, 'init', '-q', '-b', 'main', source)
+    leaf = obj('blob', b'leaf')
+    body = entry(b'100644', b'leaf', leaf)
+    wrong = obj('tree', body)
+    sub = obj('tree', entry(b'100644', b'file', wrong))
+    directory = entry(b'40000', b'd', sub)
+    old_root = obj('tree', directory)
+    old = commit(old_root)
+    change = obj('blob', b'change')
+    new_root = obj('tree', entry(b'100644', b'a', change) + directory)
+    tip = commit(new_root, b'parent ' + old + b'\n')
+    git(source, 'update-ref', 'refs/heads/main', tip)
+    (source / '.git/next.pack').write_bytes(pack(tip, new_root, change))
+    hook = source / '.git/send'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\ncat next.pack\n')
+    hook.chmod(0o755)
+    for layout in ('whole', 'ref', 'ofs'):
+        if layout == 'whole':
+            local = pack(old, old_root, sub, wrong, leaf)
+        else:
+            # Append a literal delta to a one-entry pack, so the base is
+            # always at offset 12 and no pack heuristic selects the type.
+            base = obj('tree', entry(b'100644', b'base', leaf))
+            algo = git(source, 'rev-parse', '--show-object-format').strip().decode()
+            width = len(base) // 2
+            prefix = pack(base)[:-width]
+            delta = bytes([len(body)] * 3) + body
+            link = bytes.fromhex(base.decode()) if layout == 'ref' else bytes([len(prefix) - 12])
+            tag = 0xf0 if layout == 'ref' else 0xe0
+            header = bytes([tag | (len(delta) & 15), len(delta) >> 4])
+            data = prefix[:8] + (6).to_bytes(4, 'big') + prefix[12:] + header + link + zlib.compress(delta)
+            data += pack(old, old_root, sub, leaf)[12:-width]
+            local = data + hashlib.new(algo, data).digest()
+        for name, tool in [('reference', reference), ('candidate', cli)]:
+            client = root / (layout + '-' + name)
+            git(root, 'init', '-q', '-b', 'unborn', client)
+            git(client, 'index-pack', '--stdin', data=local)
+            assert git(client, 'cat-file', '-t', wrong) == b'tree\n'
+            git(client, 'update-ref', 'refs/remotes/prior/main', old)
+            dest = 'refs/remotes/test/main'
+            result = subprocess.run([tool, 'fetch', '--no-tags',
+                                     '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
+                                     '../damaged', 'main:' + dest], cwd=client, capture_output=True)
+            actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
+            receipt = client / '.git/FETCH_HEAD'
+            if os.path.samefile(tool, reference):
+                assert result.returncode == 0 and actual == tip and receipt.read_bytes().startswith(tip), result
+            else:
+                assert result.returncode == 128 and b'unexpected object type for ' + wrong in result.stderr, result
+                assert not actual and (not receipt.exists() or not receipt.read_bytes())
+                print(layout, 'wrong blob kind: exit 128, no publication')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         noop, advance = check(Path(tmp).resolve(), Path(sys.argv[1]).resolve(), int(sys.argv[2]))
-        assert noop == 1 and 1 <= advance <= 4, (noop, advance)
+        if os.path.samefile(sys.argv[1], os.environ['FORI_GIT']):
+            assert noop is None and advance is None
+        else:
+            assert noop == 1 and 1 <= advance <= 4, (noop, advance)
+        boundary(Path(tmp).resolve(), Path(sys.argv[1]).resolve())
+        wrong_kind(Path(tmp).resolve(), Path(sys.argv[1]).resolve())

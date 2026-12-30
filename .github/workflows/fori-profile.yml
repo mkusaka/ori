@@ -419,6 +419,10 @@ jobs:
         env:
           SIZE: ${{ matrix.size }}
         run: |
+          if [[ $SIZE == small ]]; then
+            python3 crates/fori/tests/compat/fetch_closure.py "$FORI_GIT" 8
+            python3 crates/fori/tests/compat/fetch_closure.py crates/fori/target/release/fori 8
+          fi
           python3 crates/fori/bench/transfer_profile.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size "$SIZE" --out profiles | tee -a "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

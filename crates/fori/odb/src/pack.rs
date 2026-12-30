@@ -267,6 +267,33 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(())
     }
 
+    /// Check boundary blob kinds and requested delta prefixes, not bodies.
+    /// Return distinct header parses, or None to retry individually.
+    pub fn packed_blob_headers(&self, ids: &[Id<H>]) -> Result<Option<usize>> {
+        let Some(first) = ids.first() else { return Ok(Some(0)) };
+        let catalog = self.indexes(false)?;
+        let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
+        for index in catalog.iter() {
+            if super::temporary_pack(&index.path) || index.find(first)?.is_none() {
+                continue;
+            }
+            let file = File::open(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
+            let stamp = super::index::PackStamp::from(file.metadata().map_err(|_| invalid())?);
+            let end = pack_end(&file, index)?;
+            let mut offsets = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Some(offset) = index.find(id)? else { return Ok(None) };
+                offsets.push(offset);
+            }
+            offsets.sort_unstable();
+            offsets.dedup();
+            let Some(parsed) = blob_headers(index, &file, end, offsets)? else { return Ok(None) };
+            let stable = !catalog.changed() && fs::metadata(&index.path).is_ok_and(|m| stamp == m.into());
+            return Ok(stable.then_some(parsed));
+        }
+        Ok(None)
+    }
+
     pub(super) fn indexes(&self, refresh: bool) -> Result<Catalog<H>> {
         let mut catalog = self.catalog(refresh)?;
         if catalog.complete.get().is_none() {
@@ -359,6 +386,66 @@ pub struct Reader<'a, H: HashKind> {
     headers: headers::Headers,
     pin: bool,
 }
+fn blob_headers<H: HashKind>(index: &Index<H>, file: &File, end: u64, offsets: Vec<u64>) -> Result<Option<usize>> {
+    use std::collections::hash_map::Entry as Mark;
+    let mut scan = window::Window::default();
+    let mut bases = window::Window::default();
+    let mut known = HashMap::with_capacity(offsets.len());
+    let mut path = Vec::new();
+    let mut state = None;
+    for &start in &offsets {
+        let mut pos = start;
+        loop {
+            if !(12..end).contains(&pos) {
+                return Ok(None);
+            }
+            // Only chains ending in a blob are memoized. A pending mark
+            // belongs to this path, so revisiting it would be a cycle.
+            match known.entry(pos) {
+                Mark::Occupied(mark) if *mark.get() => break,
+                Mark::Occupied(_) => return Ok(None),
+                Mark::Vacant(mark) => mark.insert(false),
+            };
+            if known.len() > index.count {
+                return Ok(None);
+            }
+            // Keep the ordered scan resident during out-of-order base reads.
+            let window = if path.is_empty() { &mut scan } else { &mut bases };
+            path.push(pos);
+            let mut input = window.cursor(index.checksum, Region { file, pos, end });
+            let (entry, size) = header::<H>(&mut input, pos)?;
+            let base = match entry {
+                Entry::Whole(ObjectKind::Blob) => break,
+                Entry::Whole(_) => return Ok(None),
+                Entry::Ofs(base) => base,
+                Entry::Ref(id) => index.find(&id)?.ok_or_else(invalid)?,
+            };
+            // A forward REF can reach a later target before its ordered turn.
+            // Preserve stored_header's prefix check before memoizing that ID.
+            if pos == start || offsets.binary_search(&pos).is_ok() {
+                delta_size(input, size, &mut state)?;
+            }
+            pos = base;
+        }
+        for offset in path.drain(..) {
+            known.insert(offset, true);
+        }
+    }
+    Ok(Some(known.len()))
+}
+
+fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>) -> Result<u64> {
+    let mut prefix = [0; 20];
+    let n = size.min(20) as usize;
+    let mut decoder = match state.take() {
+        Some(z) => Decoder::reuse(input, z),
+        None => Decoder::new(input),
+    };
+    decoder.read_exact(&mut prefix[..n]).map_err(|_| invalid())?;
+    *state = Some(decoder.state());
+    Ok(delta::sizes(&mut &prefix[..n])?.1)
+}
+
 fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
     let len = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?.len();
     let end = len.checked_sub(H::LEN as u64).filter(|&n| n >= 12).ok_or_else(invalid)?;
@@ -699,15 +786,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             if output.is_none() {
                 if target.is_none() {
-                    let mut prefix = [0; 20];
-                    let n = size.min(20) as usize;
-                    let mut decoder = match scratch.state.take() {
-                        Some(z) => Decoder::reuse(input, z),
-                        None => Decoder::new(input),
-                    };
-                    decoder.read_exact(&mut prefix[..n]).map_err(|_| invalid())?;
-                    scratch.state = Some(decoder.state());
-                    target = Some(delta::sizes(&mut &prefix[..n])?.1);
+                    target = Some(delta_size(input, size, &mut scratch.state)?);
                 } else if let Some(cache) = headers.as_mut() {
                     cache.remember(slot, pos, Header::Base(next));
                 }

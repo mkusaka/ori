@@ -2,7 +2,7 @@
 //! wanted tip never gets a waiver.
 use crate::effects::shallow::{Prepared, prepare};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::History;
+use fori_history::{Commit, History};
 use fori_net::protocol::Depth;
 use fori_odb::{Connectivity, ObjectStore};
 use std::{
@@ -148,18 +148,20 @@ impl<H: HashKind> Boundary<H> {
         haves: &[Id<H>],
         promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
-        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, promised)
+        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, HashSet::new(), promised)
     }
     fn walk_objects(
         &self,
         store: &ObjectStore<H>,
         mut pending: Vec<(Id<H>, Option<ObjectKind>)>,
         haves: &[Id<H>],
+        mut negative_trees: HashSet<Id<H>>,
         mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
         let mut reader = store.reader();
         let mut data = Vec::new();
+        let mut excluded = Vec::new();
         while let Some((id, expected)) = pending.pop() {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
@@ -181,10 +183,35 @@ impl<H: HashKind> Boundary<H> {
                 continue;
             }
             if kind != ObjectKind::Blob {
-                reader.read(&id, &mut data)?;
+                if reader.read(&id, &mut data)? != kind {
+                    return Err(Error::corrupt(format!("unexpected object type for {id}")));
+                }
+                let negative = kind == ObjectKind::Tree && negative_trees.contains(&id);
                 crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
+                    if negative {
+                        if kind == ObjectKind::Blob {
+                            excluded.push(child);
+                            return;
+                        }
+                        negative_trees.insert(child);
+                    }
                     pending.push((child, Some(kind)));
                 })?;
+            }
+        }
+        if !excluded.is_empty() {
+            // Keep the native wrong-kind refusal even on Git-negative edges.
+            // Retry individually on non-blobs, damaged chains or pack movement.
+            if let Ok(Some(parsed)) = store.packed_blob_headers(&excluded) {
+                fori_core::trace::number("fetch", "boundary_headers", parsed);
+                fori_core::trace::number("fetch", "boundary_blob_edges", excluded.len());
+            } else {
+                let mut reader = store.reader();
+                for id in excluded {
+                    if seen.insert((id, Some(ObjectKind::Blob))) && reader.stored_header(&id)?.0 != ObjectKind::Blob {
+                        return Err(Error::corrupt(format!("unexpected object type for {id}")));
+                    }
+                }
             }
         }
         fori_core::trace::number("fetch", "closure_objects", seen.len());
@@ -212,20 +239,62 @@ impl<H: HashKind> Boundary<H> {
     pub(super) fn verify_frontier(
         &self,
         store: &ObjectStore<H>,
-        links: Links<'_, H>,
+        links: Option<Links<'_, H>>,
         tips: &[Id<H>],
         haves: &[Id<H>],
+        ordinary: bool,
         mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
+        // An older, unchanged shallow cut does not remove this edge. A
+        // shallow tip itself has no parent, even if the raw bytes name one.
+        let negative = if ordinary
+            && !haves.is_empty()
+            && let [tip] = tips
+            && !self.current.contains(tip)
+            && !self.changed()
+        {
+            negative_trees(store, tip, haves).unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         // An unrelated pack member may lead to an incomplete local subtree.
         // On failure walk only the requested tips, as before.
-        if let Some(roots) = links.frontier
-            && self.walk_objects(store, roots.into_iter().collect(), haves, &mut promised).is_ok()
-        {
-            return Ok(());
+        if let Some(roots) = links.and_then(|links| links.frontier) {
+            if self.walk_objects(store, roots.into_iter().collect(), haves, negative, &mut promised).is_ok() {
+                return Ok(());
+            }
+            return self.verify_objects(store, tips, haves, promised);
         }
-        self.verify_objects(store, tips, haves, promised)
+        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, negative, promised)
     }
+}
+
+// Only the actual excluded parent of the wanted commit is a witness. An
+// unrelated ref with the same tree, or a negotiation offer, is not an edge.
+fn negative_trees<H: HashKind>(store: &ObjectStore<H>, tip: &Id<H>, haves: &[Id<H>]) -> Result<HashSet<Id<H>>> {
+    let mut trees = HashSet::new();
+    let mut reader = store.reader();
+    let mut data = Vec::new();
+    if reader.stored_header(tip)?.0 != ObjectKind::Commit || reader.read(tip, &mut data)? != ObjectKind::Commit {
+        return Ok(trees);
+    }
+    let Some(parent) = Commit::<H>::parse(&data)?.parents().find(|id| haves.binary_search(id).is_ok()) else {
+        return Ok(trees);
+    };
+    if reader.stored_header(&parent)?.0 != ObjectKind::Commit || reader.read(&parent, &mut data)? != ObjectKind::Commit
+    {
+        return Ok(trees);
+    }
+    let root = Commit::<H>::parse(&data)?.tree;
+    if reader.stored_header(&root)?.0 == ObjectKind::Tree && reader.read(&root, &mut data)? == ObjectKind::Tree {
+        trees.insert(root);
+        crate::fsck::links(ObjectKind::Tree, &data, false, |id, kind| {
+            if kind == ObjectKind::Tree {
+                trees.insert(id);
+            }
+        })?;
+    }
+    Ok(trees)
 }
 
 // A previous shallow refusal can leave the entire pack dangling. Object
