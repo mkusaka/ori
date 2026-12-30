@@ -422,6 +422,7 @@ struct Original<'a, H: HashKind> {
     // HEAD can be on a different branch when the user names a second
     // argument. Only the selected branch's old tip belongs in ORIG_HEAD.
     original: Id<H>,
+    previous_orig: Option<Id<H>>,
     checkout: Ready<H>,
     checkout_name: &'a [u8],
     saved: Option<Id<H>>,
@@ -928,8 +929,11 @@ fn start<H: HashKind>(
     let (before, branch) = if let Some(name) = request.other {
         local = [b"refs/heads/".as_slice(), name].concat();
         if let Ok(reference) = RefName::new(&local)
-            && let Some(id) = refs.resolve(reference)?.id
+            && let Some(target) = refs.read(reference)?
         {
+            let fori_refs::Target::Direct(id, _) = target else {
+                return Err(Error::invalid("cannot rebase a symbolic branch"));
+            };
             if local == resolved.name {
                 // A forced worktree checkout can have the same branch in two places.
                 crate::worktree::check_branch(ctx, &*refs, &local, false)?;
@@ -1185,10 +1189,8 @@ fn start<H: HashKind>(
                 finish_saved(ctx, &*refs, checkout, saved, false)?;
                 return Ok(ExitStatus::Failure);
             }
-            let change =
-                if branch == b"detached HEAD" { Change::Set(before) } else { Change::Symbolic(RefName::new(branch)?) };
             let log = [request.action, b": checkout ", name].concat();
-            update(ctx, &*refs, b"HEAD", Expected::Id(current), change, &log)?;
+            move_checkout(ctx, &*refs, checkout, reference.map(RefName::new).transpose()?, before, &log)?;
             if request.checkout_hook {
                 let _ = ctx.hook(Hook::PostCheckout(current.hex().as_str(), before.hex().as_str(), true))?;
                 check_checkout(&*refs, branch, before)?;
@@ -1202,6 +1204,18 @@ fn start<H: HashKind>(
         finish_saved(ctx, &*refs, (branch, before), saved, false)?;
         return Ok(ExitStatus::Success);
     }
+    let orig_head = || match refs.read(RefName::new(b"ORIG_HEAD")?)? {
+        Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
+        Some(_) => Err(Error::invalid("cannot replace symbolic ORIG_HEAD during rebase")),
+        None => Ok(None),
+    };
+    let previous_orig = orig_head()?;
+    let check_orig = || {
+        if orig_head()? != previous_orig {
+            return Err(Error::invalid("ORIG_HEAD changed during rebase; inspect the checkout before recovering"));
+        }
+        Ok(())
+    };
     // Apply detaches before starting am. With a descendant target the
     // checkout itself completes the operation, even under --force-rebase.
     if request.apply {
@@ -1374,6 +1388,7 @@ fn start<H: HashKind>(
         if matches!(result, Ok(HookOutcome::Passed)) {
             check_saved(ctx, mails.is_some(), captured)?;
             check_checkout(&*refs, checkout.0, current)?;
+            check_orig()?;
         }
     }
     ctx.out.write_all(&statistics).map_err(crate::output_error)?;
@@ -1401,7 +1416,7 @@ fn start<H: HashKind>(
             finish_saved(ctx, &*refs, checkout, captured, mails.is_some())?;
             return Ok(ExitStatus::Failure);
         }
-        detach(ctx, &*refs, &request, before, current, onto, onto)?;
+        detach(ctx, &*refs, &request, (previous_orig, before), checkout, onto, onto)?;
         if let Some(mails) = mails {
             let dir = ctx.repo.layout.git_dir.join("rebase-apply");
             let session = apply::Session {
@@ -1440,6 +1455,7 @@ fn start<H: HashKind>(
         })();
         check_saved(ctx, false, captured)?;
         check_checkout(&*refs, checkout.0, current)?;
+        check_orig()?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(id) = captured
         {
@@ -1468,7 +1484,7 @@ fn start<H: HashKind>(
                     (switch::Operation::Switch, switch::Ignored::Overwrite),
                     true,
                 )? {
-                    detach(ctx, &*refs, &request, before, current, onto, onto)?;
+                    detach(ctx, &*refs, &request, (previous_orig, before), checkout, onto, onto)?;
                 }
                 return Ok(ExitStatus::Failure);
             }
@@ -1506,6 +1522,7 @@ fn start<H: HashKind>(
     let original = Original {
         notes,
         original: before,
+        previous_orig,
         checkout: Ready { tip: current, tree: old },
         checkout_name: checkout.0,
         saved: captured,
@@ -1557,13 +1574,10 @@ fn finish_branch<H: HashKind>(
         super::check_locks([ctx.repo.layout.git_dir.join("HEAD.lock")])?;
     }
     let log = [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
-    update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
+    update_direct(ctx, refs, (previous, head), branch, Some(original), head, &log)?;
     let log = [action, b" (finish): returning to ", branch].concat();
     let target = RefName::new(branch)?;
-    let expected = if attached { Expected::Symbolic(target) } else { Expected::Direct(head) };
-    check_checkout(refs, previous, head)
-        .and_then(|()| update(ctx, refs, b"HEAD", expected, Change::Symbolic(target), &log))
-        .and_then(|()| check_checkout(refs, branch, head))
+    move_checkout(ctx, refs, (previous, head), Some(target), head, &log)
         .inspect_err(|_| {
             eprintln!(
                 "hint: Rebase updated {} to {head}. Verify HEAD and the branch before using 'git rebase --quit'; do not replay the commits.",
@@ -1594,24 +1608,17 @@ fn detach<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     request: &Request<'_>,
-    original: Id<H>,
-    checkout: Id<H>,
+    (previous, original): (Option<Id<H>>, Id<H>),
+    checkout: (&[u8], Id<H>),
     onto: Id<H>,
     initial: Id<H>,
 ) -> Result<()> {
-    let previous = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
-    update(
-        ctx,
-        refs,
-        b"ORIG_HEAD",
-        previous.map_or(Expected::Any, Expected::Id),
-        Change::Set(original),
-        b"rebase: updating ORIG_HEAD",
-    )?;
+    check_checkout(refs, checkout.0, checkout.1)?;
+    update_direct(ctx, refs, checkout, b"ORIG_HEAD", previous, original, b"rebase: updating ORIG_HEAD")?;
     let hex = onto.hex();
     let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
     let start = [request.action, b" (start): checkout ", target].concat();
-    update(ctx, refs, b"HEAD", Expected::Id(checkout), Change::Set(initial), &start).inspect_err(|_| {
+    move_checkout(ctx, refs, checkout, None, initial, &start).inspect_err(|_| {
         // A reftable compaction can fail after publishing the detach.
         if let Ok(head) = refs::store::<H>(ctx).and_then(|store| store.resolve(RefName::new(b"HEAD")?))
             && let Some(hint) =
@@ -1621,10 +1628,75 @@ fn detach<H: HashKind>(
         }
     })?;
     if request.checkout_hook {
-        let _ = ctx.hook(Hook::PostCheckout(checkout.hex().as_str(), initial.hex().as_str(), true))?;
+        let _ = ctx.hook(Hook::PostCheckout(checkout.1.hex().as_str(), initial.hex().as_str(), true))?;
         check_checkout(refs, b"HEAD", initial)?;
     }
     Ok(())
+}
+
+// A same-tip switch can occur in the preparing hook, before the ref lock exists.
+fn update_direct<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    checkout: (&[u8], Id<H>),
+    name: &[u8],
+    old: Option<Id<H>>,
+    next: Id<H>,
+    message: &[u8],
+) -> Result<()> {
+    let edit = Edit {
+        name: RefName::new(name)?,
+        expected: old.map_or(Expected::Missing, Expected::Direct),
+        change: Change::Set(next),
+        follow: Follow::NoDeref,
+        message,
+    };
+    refs::publish_with(ctx, refs, &[edit], false, || check_checkout(refs, checkout.0, checkout.1))
+}
+
+fn move_checkout<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    (name, old): (&[u8], Id<H>),
+    branch: Option<RefName<'_>>,
+    next: Id<H>,
+    message: &[u8],
+) -> Result<()> {
+    let change = branch.map_or(Change::Set(next), Change::Symbolic);
+    let target = branch.map_or(b"HEAD".as_slice(), RefName::as_bytes);
+    let expected = if name == b"HEAD" {
+        Expected::Direct(old)
+    } else if branch.is_some() {
+        Expected::Symbolic(RefName::new(name)?)
+    } else {
+        // Detach reports an old ID, not a symbolic target, to transaction hooks.
+        Expected::Id(old)
+    };
+    let edit = Edit { name: RefName::new(b"HEAD")?, expected, change, follow: Follow::NoDeref, message };
+    let check = || {
+        check_checkout(refs, name, old)?;
+        if let Some(branch) = branch
+            && !matches!(refs.read(branch)?, Some(fori_refs::Target::Direct(id, _)) if id == next)
+        {
+            return Err(Error::invalid("branch changed during rebase; inspect the checkout before recovering"));
+        }
+        Ok(())
+    };
+    check()?;
+    refs::publish_with(ctx, refs, &[edit], false, check)?;
+    check_checkout(refs, target, next).inspect_err(|_| {
+        eprintln!("hint: Rebase updated HEAD to {next} (previously {old}); verify the checkout before continuing. Do not replay the commits.");
+    })
+}
+
+fn advance_head<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    old: Id<H>,
+    next: Id<H>,
+    log: &[u8],
+) -> Result<()> {
+    move_checkout(ctx, refs, (b"HEAD", old), None, next, log)
 }
 
 fn starts_fold(journal: &Journal, pos: usize) -> Result<bool> {
@@ -1720,7 +1792,17 @@ impl<H: HashKind> Chain<H> {
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let Original { original, checkout, checkout_name, saved, branch, mut updates, mut labels, notes } = original;
+        let Original {
+            original,
+            previous_orig,
+            checkout,
+            checkout_name,
+            saved,
+            branch,
+            mut updates,
+            mut labels,
+            notes,
+        } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         // A resumed journal is already public. In particular --skip resets
         // the conflict before locking the todo, but must not check out the
@@ -1857,7 +1939,15 @@ impl<H: HashKind> Chain<H> {
             if !early && let state::Publication::Stopped = journal.advance(ctx, 0)? {
                 return Ok(ExitStatus::Failure);
             }
-            detach(ctx, refs, request, original, checkout.tip, self.start.tip, initial)?;
+            detach(
+                ctx,
+                refs,
+                request,
+                (previous_orig, original),
+                (checkout_name, checkout.tip),
+                self.start.tip,
+                initial,
+            )?;
             // sequencer_continue and pick_commits refresh on opposite sides of end.
             let refresh = || -> Result<()> {
                 if index_hook {
@@ -1971,7 +2061,7 @@ impl<H: HashKind> Chain<H> {
                         continue;
                     }
                     let log = [request.action, b" (reset): '", key, b"'"].concat();
-                    update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(target), &log)?;
+                    advance_head(ctx, refs, head, target, &log)?;
                     head = target;
                     continue;
                 }
@@ -2204,7 +2294,7 @@ impl<H: HashKind> Chain<H> {
             };
             if matches!(pick.commit, Outcome::FastForward) {
                 let log = [request.action, b": fast-forward"].concat();
-                update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(pick.source), &log)?;
+                advance_head(ctx, refs, head, pick.source, &log)?;
                 head = pick.source;
                 if reword {
                     let Some(id) = amend(ctx, head, None)? else {
@@ -2353,7 +2443,7 @@ impl<H: HashKind> Chain<H> {
                     state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
                     [request.action, b" (merge): ", title].concat()
                 };
-                update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(id), &log)?;
+                advance_head(ctx, refs, head, id, &log)?;
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
                 }
@@ -2384,7 +2474,7 @@ impl<H: HashKind> Chain<H> {
                 };
                 let log = [request.action, verb, title].concat();
                 let previous = head;
-                update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(id), &log)?;
+                advance_head(ctx, refs, head, id, &log)?;
                 head = id;
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;

@@ -265,6 +265,6 @@ fn publish<H: HashKind>(
 ) -> Result<Id<H>> {
     let id = super::write_commit(ctx, machine, tree, &[parent], author, text)?;
     let log = [action, b" (pick): ", message::subject(text)].concat();
-    update(ctx, machine.refs, b"HEAD", Expected::Id(parent), Change::Set(id), &log)?;
+    super::advance_head(ctx, machine.refs, parent, id, &log)?;
     Ok(id)
 }

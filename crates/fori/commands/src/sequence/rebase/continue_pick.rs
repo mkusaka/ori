@@ -1,4 +1,4 @@
-use super::{Journal, Ready, Replay, message, record, update};
+use super::{Journal, Ready, Replay, advance_head, message, record};
 use crate::{
     Context, commit,
     config::editor,
@@ -11,7 +11,6 @@ use crate::{
 };
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
-use fori_refs::{Change, Expected};
 use std::io::Write;
 
 fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -456,7 +455,7 @@ impl<H: HashKind> Resolution<H> {
             Purpose::Fixup => b" (fixup): ",
         };
         let log = [super::reflog_action().as_ref(), verb, title].concat();
-        update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
+        advance_head(ctx, machine.refs, before.tip, id, &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if matches!(self.purpose, Purpose::ContinueFold | Purpose::CleanFold | Purpose::EditFold) {
             state::discard(ctx, "SQUASH_MSG")?;

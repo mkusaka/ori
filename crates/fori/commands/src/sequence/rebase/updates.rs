@@ -144,7 +144,7 @@ impl<H: HashKind> Updates<H> {
             if new.is_null() {
                 continue;
             }
-            let expect = if old.is_null() { Expected::Missing } else { Expected::Id(old) };
+            let expect = if old.is_null() { Expected::Missing } else { Expected::Direct(old) };
             // Each ref has its own CAS. Failure must not suppress later updates.
             match update(ctx, store, &key, expect, Change::Set(new), b"rewritten during rebase") {
                 Ok(()) => updated.push(key),
