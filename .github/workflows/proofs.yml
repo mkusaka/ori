@@ -52,6 +52,7 @@ on:
       - 'crates/fori/index/src/layout/components.rs'
       - 'crates/fori/index/src/layout/ranges.rs'
       - 'crates/fori/index/src/layout/lookup.rs'
+      - 'crates/fori/index/src/layout/storage.rs'
       - 'crates/fori/index/src/envelope.rs'
       - 'crates/fori/index/src/extension.rs'
       - 'crates/fori/index/src/metadata.rs'

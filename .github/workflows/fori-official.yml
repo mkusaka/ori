@@ -91,13 +91,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: official-build
-      - run: |
+      - env:
+          KIND: ${{ matrix.kind }}
+          SHARE: ${{ matrix.part }}/${{ matrix.parts }}
+        run: |
           mkdir "$ORI_WORK"
           tar -xf build.tar -C "$ORI_WORK"
           test -x "$ORI_WORK/fori-tls"
           python3 "$SUITE/run.py" --upstream "$ORI_WORK/upstream" --wrapper "$ORI_WORK/git" \
-            --fori "$ORI_WORK/fori" --out results --kind '${{ matrix.kind }}' --scope "$SCOPE" \
-            --balanced-share '${{ matrix.part }}/${{ matrix.parts }}'
+            --fori "$ORI_WORK/fori" --out results --kind "$KIND" --scope "$SCOPE" \
+            --balanced-share "$SHARE"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

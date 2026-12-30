@@ -16,10 +16,10 @@ TARGETS = 'site targets gc-full '
 PHASES = dict(start=13, append=60, compact=52, idle=2, objects=60) | {'pack-refs': 2}
 
 
-def compare(events, verdicts, pairs, evidence):
+def compare(events, verdicts, evidence, totals):
     phases = gc_faults.phases(events)
     counts = Counter()
-    failures = paired = 0
+    failures = paired = late_failures = 0
     # The four server writes precede the graph. A pair of matching log lines
     # alone would also accept the graph at 23 when the tracer missed all four.
     git = {n: (ordinal, path) for n, _, ordinal, path in io_delta.gc_stops()}
@@ -38,14 +38,23 @@ def compare(events, verdicts, pairs, evidence):
             site = repr((*event, error))
             key = 'gc-full', mode, site
             passed = verdicts[key] == 'passed'
-            peer = None
-            if op == 'write' and n in git and passed:
-                ordinal, name = git[n]
-                peer = repr(('write', ordinal, '.git/' + name, error))
-                paired += 1
-            if pairs.get(key) != peer:
-                raise ValueError(f'wrong GC counterpart at {site}: expected {peer}, got {pairs.get(key)}')
             rows = [f'{PREFIX}{phase} {ranges} {site}']
+            if op == 'write':
+                if n in git:
+                    ordinal, name = git[n]
+                    peer = repr(('write', ordinal, '.git/' + name, error))
+                    pair = f"gc-full {site} Git {peer} full {mode == 'full disk'}"
+                    rows.append('late counterpart ' + pair)
+                    if passed:
+                        paired += 1
+                elif n in (27, 28) and verdicts[key] != 'failure: no equivalent Git fault':
+                    raise ValueError(f'expected a private GC write without a Git counterpart at {site}')
+                if passed:
+                    rows.append(f'PASS retry state gc-full {site}')
+                    if n in git:
+                        rows.append('verified late Git retry ' + pair)
+                elif n >= 8:
+                    late_failures += 1
             if mode == 'full disk':
                 packs = int(n >= 29)
                 rows.insert(0, f"{DISK}{site} before status 128 {{'packs': {packs}, 'indexes': {packs}}}")
@@ -55,22 +64,25 @@ def compare(events, verdicts, pairs, evidence):
                 raise ValueError(f'missing or shifted GC publication at {key}')
             counts[phase] += 1
             failures += not passed
+    if totals != (paired, late_failures):
+        raise ValueError(f'wrong GC late retry counts: expected {(paired, late_failures)}, got {totals}')
     if counts != PHASES:
         raise ValueError(f'wrong GC phase counts: {counts}')
     return sum(counts.values()), paired, failures
 
 
 def review(lines, kind):
-    targets, markers, pairs, evidence = [], [], {}, {}
+    targets, markers, evidence, totals = [], [], {}, {}
 
     def collect():
         pending = []
         for line in lines:
             if line.startswith(TARGETS):
                 targets.append(line[len(TARGETS):])
-            if line.startswith((PREFIX, DISK)):
+            if line.startswith((PREFIX, DISK, 'late counterpart gc-full ', 'PASS retry state gc-full ',
+                                'verified late Git retry gc-full ')):
                 pending.append(line)
-                if len(pending) > 3:
+                if len(pending) > 6:
                     raise ValueError('too many GC publication receipts')
             if line.startswith(('verified site ', 'FAIL ')):
                 match = io_delta.SITE.match(line.removeprefix('verified site ').removeprefix('FAIL '))
@@ -83,12 +95,12 @@ def review(lines, kind):
         if pending:
             raise ValueError('trailing GC publication evidence')
 
-    writers, sites, _ = io_delta.read_log(collect(), kind, require_targets=True, gc=markers, pairs=pairs)
+    writers, sites, _ = io_delta.read_log(collect(), kind, require_targets=True, gc=markers, late_counts=totals)
     if 'gc-full' not in writers:
         raise ValueError('missing GC baseline')
     raw, = targets
     events = [tuple(e) for e in json.loads(raw)]
-    result = compare(events, sites, pairs, evidence)
+    result = compare(events, sites, evidence, totals.get('gc-full'))
     io_delta.gc_recovery(sites, markers)
     return result
 

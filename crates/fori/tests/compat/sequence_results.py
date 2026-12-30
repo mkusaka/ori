@@ -264,8 +264,13 @@ def inventory(directory, *, require_guards=False, require_replay=None, mac_repla
             'incomplete or duplicate artifacts')
     by_name, shards = grouped_jobs(jobs, mac_replay=mac_replay)
     steps = {}
-    for name in shards:
+    for index, name in enumerate(shards):
         _, paired = shard_trials(by_name[name])
+        if mac_replay:
+            from mixed_jobs import KINDS as planned_kinds
+            expected = [f'{planned_kinds[index]} {case} {producer}'
+                        for case in MAC_CASES for producer in ('GF', 'FG')]
+            require([step['name'] for step in paired] == expected, f'{name}: wrong Mac replay assignment')
         for step in paired:
             trial = tuple(step['name'].split())
             require(trial not in steps, 'duplicate sequence step')
@@ -370,6 +375,21 @@ def report_changes(before, after, old_status, new_status, *, details=False):
     return not lost and 'exception' not in before.values()
 
 
+def recovery_statuses(statuses):
+    """Report asymmetric recoveries even when a classification did not change."""
+    counts = {}
+    for key, (_, git, native) in statuses.items():
+        case, producer, action = key[1], key[2], key[-1]
+        if case not in ('rebase', 'cherry-pick', 'revert') or action not in ('continue', 'skip', 'abort'):
+            continue
+        group = counts.setdefault((case, action, producer), Counter())
+        group[git == 0, native == 0] += 1
+    for key, group in sorted(counts.items()):
+        print('recovery exits', *key, 'both zero', group[True, True],
+              'Git only', group[True, False], 'native only', group[False, True],
+              'both nonzero', group[False, False])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
@@ -383,12 +403,15 @@ def main():
     if args.details and not args.before:
         parser.error('--details requires --before')
     try:
-        new_status = {} if args.before else None
+        new_status = {} if args.before or args.mac_replay else None
         current, complete = review(args.directory, statuses=new_status, require_guards=args.require_guards,
                                    require_replay=args.require_replay, mac_replay=args.mac_replay)
+        if args.mac_replay:
+            recovery_statuses(new_status)
         if args.before:
             old_status = {}
-            previous, full = review(args.before, statuses=old_status)
+            previous, full = review(args.before, statuses=old_status,
+                                    require_replay='ambiguous' if args.mac_replay else None)
             if args.mac_replay:
                 print('Mac replay subset: excluding apply and am from the full baseline')
                 previous = {key: value for key, value in previous.items() if key[1] in MAC_CASES}

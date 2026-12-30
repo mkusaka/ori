@@ -200,10 +200,20 @@ sys.exit(int(os.environ['FAIL'] == 'check-' + seed))
 
     def step(self, title, fail='', success=True):
         block = self.steps.split('name: ' + title + '\n', 1)[1].split('\n      - ', 1)[0]
-        script = dedent(block.split('run: |\n', 1)[1]).replace('${{ matrix.kind }}', 'sha256-reftable')
+        script = dedent(block.split('run: |\n', 1)[1])
+        self.assertNotIn('${{', script)
         result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
-                                env=dict(self.env, FAIL=fail), capture_output=True)
+                                env=dict(self.env, KIND='sha256-reftable', FAIL=fail), capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+
+    def test_plan_values_are_step_inputs_not_shell_source(self):
+        self.assertIn('env: &trial-kind\n          KIND: ${{ matrix.kind }}', self.steps)
+        self.assertEqual(self.steps.count('env: *trial-kind'), 2)
+        self.assertIn('env: *trial-kind\n        run: bash crates/fori/ci/mixed_trial.sh kills "$KIND"', self.workflow)
+        series = self.workflow.split('name: Trial series-', 1)[1].split('      - ', 1)[0]
+        for field in ('kind', 'seed', 'count'):
+            self.assertIn(field.upper() + ': ${{ matrix.' + field + ' }}', series)
+        self.assertIn('run: bash crates/fori/ci/mixed_trial.sh series "$KIND" "$SEED" "$COUNT"', series)
 
     def test_setup_precedes_optional_stash_and_controls_gate_both_seeds(self):
         order = ['&restore-writers', '&trace', 'id: prepared', 'name: stopped-tools-', '--stopped-stash',
@@ -239,7 +249,7 @@ sys.exit(int(os.environ['FAIL'] == 'check-' + seed))
 
     def test_receipt_failure_stays_with_its_seed(self):
         for seed in ('2002', '2001'):
-            self.assertIn('"$SUITE/mixed_receipts.py" ' + seed + " '${{ matrix.kind }}' " + seed, self.steps)
+            self.assertIn(f'"$SUITE/mixed_receipts.py" {seed} "$KIND" {seed}', self.steps)
         self.step('Reserve fresh race evidence directories')
         self.step('Check shared race controls')
         self.step('Trial concurrent seed 2002', 'check-2002', success=False)

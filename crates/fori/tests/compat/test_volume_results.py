@@ -66,6 +66,19 @@ class Volume(unittest.TestCase):
         with self.assertRaises(ValueError):
             review([lines[1], lines[0], lines[2]], log(3), ['smudge'])
 
+    def test_git_refusal_cannot_replace_a_missing_or_failed_candidate_retry(self):
+        candidate = 'kernel retry smudge candidate initial 128 retry 0'
+        refused = 'Git retry refused smudge initial 128 retry 1 state verified'
+        for rows in ([refused], [refused, candidate], [candidate, refused, refused],
+                     [candidate, refused, 'PASS kernel ENOSPC smudge retry 0 {}'],
+                     [candidate.replace('retry 0', 'retry 1'), refused],
+                     [candidate.replace('initial 128', 'initial 1'), refused],
+                     [candidate, refused.replace('retry 1', 'retry 128')],
+                     [candidate, refused.removesuffix(' state verified')],
+                     [candidate, refused.replace('smudge', 'reset-keep')]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                review(rows, log(2), ['smudge'])
+
     def test_worker_boundaries(self):
         for workers in (2, 3, 4):
             rows = log(workers)

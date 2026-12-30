@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import zipfile
 
-from run import cases, files_only_gap, KINDS
+from run import cases, files_only_gap, KINDS, PROGRESS_ERROR, PROGRESS_STEPS
 from tables import geometric_weight
 
 
@@ -75,7 +75,8 @@ def review(rows, kind, pattern='', *, self_test=False):
             raise ValueError(f'{name}: wrong kind, duplicate or unplanned scenario')
         pending.remove(name)
         result = row['result']
-        if result not in ('equal', 'equal, other wording', 'not supported', 'not exercised', 'different', 'failed'):
+        if result not in ('equal', 'equal, other wording', 'not supported', 'not exercised', 'different', 'failed',
+                          'unverified-progress'):
             raise ValueError(f'{name}: unknown result')
         n = row['steps']
         if type(n) is not int or n < 0 or (result == 'not exercised' and n):
@@ -95,6 +96,16 @@ def review(rows, kind, pattern='', *, self_test=False):
             if (type(check.get('exit')) is not int or check['exit'] < 0
                     or not all(isinstance(check.get(k), str) for k in ('stdout', 'stderr'))):
                 raise ValueError(f'{name}: missing or invalid {side} fsck')
+        if result != 'unverified-progress' and 'progress' in row:
+            raise ValueError(f'{name}: replay refusal reported as {result}')
+        if result == 'unverified-progress':
+            proof = row.get('progress')
+            if (self_test or PROGRESS_STEPS.get(name) != n or checks['candidate']['exit'] != 0
+                    or not isinstance(proof, dict) or type(proof.get('upstream')) is not int
+                    or proof['upstream'] != 0 or type(proof.get('candidate')) is not int or proof['candidate'] != 128
+                    or not isinstance(proof.get('error'), str) or not proof['error'].startswith(PROGRESS_ERROR.decode())):
+                raise ValueError(f'{name}: invalid replay refusal evidence')
+            print(f'- {name} step {n}: Git continued; fori refused (unverified-progress)')
         if result == 'not supported':
             if self_test:
                 raise ValueError(f'{name}: unexpected refusal in Git self-comparison')

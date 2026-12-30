@@ -1,6 +1,7 @@
 """CI only: exhaust a private loop filesystem, never the runner's scratch disk."""
 import argparse
 import errno
+from inspect import signature
 import os
 from pathlib import Path
 import subprocess
@@ -53,23 +54,36 @@ def run_full(base, root, args, env, data):
     return result
 
 
+GIT_REFUSALS = {'reset-keep': 128, 'reset-merge': 128, 'smudge': 1}
+
+
 def recover(opts, writer):
     import faults
 
-    # Unlike interposed faults, a kernel trial requires recovery, not matching refusals.
+    # A status pair alone cannot prove the interrupted repository was preserved.
     diagnostics = []
+    refusals = []
     results = {'candidate': faults.effect_trial(opts, writer, volume=opts.volume, diagnostics=diagnostics)}
     if writer not in writers.NATIVE_RECOVERY:
-        results['Git'] = faults.effect_trial(opts, writer, volume=opts.volume, oracle=True)
+        # Older observers still run both clients, but cannot certify a refusal.
+        proof = {}
+        if writer in GIT_REFUSALS and 'volume_refusals' in signature(faults.effect_trial).parameters:
+            proof['volume_refusals'] = refusals
+        results['Git'] = faults.effect_trial(opts, writer, volume=opts.volume, oracle=True, **proof)
     if diagnostics:
         raise RuntimeError(('missing recovery location', diagnostics))
     failures = {client: (initial, retry) for client, (initial, retry) in results.items()
                 if initial not in (1, 2, 128, 255) or retry != 0}
-    if failures:
+    if (writer in GIT_REFUSALS and results['candidate'] == (128, 0)
+            and results['Git'] == (128, GIT_REFUSALS[writer]) and refusals == [(writer, *results['Git'])]):
+        print('kernel retry', writer, 'candidate initial 128 retry 0')
+        print('Git retry refused', writer, 'initial 128 retry', GIT_REFUSALS[writer], 'state verified')
+        return
+    if failures or refusals:
         raise RuntimeError(('failed volume recovery', failures, 'all initial/retry statuses', results))
     for client, (initial, retry) in results.items():
         print('kernel retry', writer, client, 'initial', initial, 'retry', retry)
-    return results['candidate'][1], failures
+    print('PASS kernel ENOSPC', writer, 'retry 0 {}')
 
 
 def main():
@@ -84,8 +98,7 @@ def main():
         opts.io_seed = overlap.Repo(Path(td)/'seed', opts.upstream, {}, False, algorithm='sha1')
         for writer in (*writers.LOCAL_WRITERS, 'module-absorb'):
             try:
-                retry, errors = recover(opts, writer)
-                print('PASS kernel ENOSPC', writer, 'retry', retry, errors)
+                recover(opts, writer)
             except Exception as exc:
                 failures.append(writer)
                 print('FAIL volume', writer, repr(exc))

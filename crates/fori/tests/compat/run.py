@@ -208,6 +208,21 @@ def paired_states(repos, row, number, phase):
     return states
 
 
+PROGRESS_STEPS = {'sequence.todo-lock': 2, 'sequence.range-nil-reset': 1}
+PROGRESS_ERROR = b'fatal: cannot verify the pending pick was committed: pick '
+
+
+def progress_refusal(name, number, repos, args, a, b, before, candidate):
+    if (PROGRESS_STEPS.get(name) != number or args != ('cherry-pick', '--continue')
+            or a[0] != 0 or b[:2] != (128, b'') or not b[2].startswith(PROGRESS_ERROR)
+            or candidate == repos[0].git):
+        return False
+    from scenarios import sequence
+    verify = getattr(sequence, 'unverified_progress', None)
+    return (verify is not None and verify(name, number, repos, args, a, b, before, candidate) is True
+            and repos[1].state(raw=True) == before)
+
+
 def run_steps(base, repos, candidate, scenario, row):
     left,right = repos
     git = left.git
@@ -255,6 +270,10 @@ def run_steps(base, repos, candidate, scenario, row):
             outputs = [(code, observe(r, s[0], stdout), stderr)
                        for r, s, (code, stdout, stderr) in zip(repos, steps, outputs)]
         a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
+        if row.get('scenario') == 'patches.am-hg-dates' and args == ('am', 'one', 'two'):
+            row.setdefault('hg_date_errors', []).append(dict(
+                step=number, upstream=a[2][:256].partition(b'\n')[0].decode(errors='replace'),
+                candidate=b[2][:256].partition(b'\n')[0].decode(errors='replace')))
         deltas = [difference(x,y,key) for x,y,key in zip(observable(args,a),observable(args,b),
                                                          ('exit','stdout','stderr'))]
         if a != b:
@@ -266,6 +285,9 @@ def run_steps(base, repos, candidate, scenario, row):
             if status < 0:
                 deltas.append(f'{side} terminated by signal {-status}')
         if any(deltas):
+            if progress_refusal(row.get('scenario'), number, repos, args, a, b, original, candidate):
+                row['progress'] = dict(upstream=a[0], candidate=b[0], error=b[2].decode(errors='replace'))
+                return 'unverified-progress', label + ' Git continued; fori refused without changing the repository'
             result = 'failed' if min(a[0], b[0]) < 0 else 'different'
             return result, label+' '+ '; '.join(filter(None,deltas))
     else:
@@ -309,7 +331,7 @@ def main():
             detail += f' {base}'
         if result == 'not exercised' and not files_only_gap(kind, name):
             result = 'failed'
-        if result in ('different','failed','not exercised'):
+        if result in ('different','failed','not exercised','unverified-progress'):
             summary = detail.splitlines()[-1].split(': ',1)[0][:120]
             print(kind,name,result,summary,flush=True)
         row.update(result=result, detail=detail)

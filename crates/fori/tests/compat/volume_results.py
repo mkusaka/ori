@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
+from full_volume import GIT_REFUSALS
 from io_assignments import VOLUME_CHECKS, inputs, volume_complete, zip_evidence
 from writers import LOCAL_WRITERS, NATIVE_RECOVERY
 
@@ -30,12 +31,21 @@ def blob_sites(command, workers):
 def review(kernel, blobs, writers):
     # Old summaries cannot distinguish an actual retry from a missing retry.
     rows = iter(kernel)
+    refused = []
+    git_retries = 0
     for writer in writers:
-        clients = ('candidate',) if writer in NATIVE_RECOVERY else ('candidate', 'Git')
-        for client in clients:
-            expected = rf'kernel retry {re.escape(writer)} {client} initial (?:1|2|128|255) retry 0'
-            if not re.fullmatch(expected, next(rows, '')):
-                raise ValueError(f'expected {client} failure and retry for {writer}')
+        candidate = next(rows, '')
+        if not re.fullmatch(rf'kernel retry {re.escape(writer)} candidate initial (?:1|2|128|255) retry 0', candidate):
+            raise ValueError(f'expected candidate failure and retry for {writer}')
+        if writer not in NATIVE_RECOVERY:
+            git = next(rows, '')
+            if (writer in GIT_REFUSALS and candidate == f'kernel retry {writer} candidate initial 128 retry 0'
+                    and git == f'Git retry refused {writer} initial 128 retry {GIT_REFUSALS[writer]} state verified'):
+                refused.append(writer)
+                continue
+            if not re.fullmatch(rf'kernel retry {re.escape(writer)} Git initial (?:1|2|128|255) retry 0', git):
+                raise ValueError(f'expected Git failure and retry for {writer}')
+            git_retries += 1
         if next(rows, '') != f'PASS kernel ENOSPC {writer} retry 0 {{}}':
             raise ValueError(f'expected kernel ENOSPC and successful retry for {writer}')
     if not writers or next(rows, None) is not None:
@@ -60,6 +70,9 @@ def review(kernel, blobs, writers):
         totals[command] = count
     if next(lines, None) is not None:
         raise ValueError('trailing blob evidence')
+    print('kernel retries to zero: candidate', len(writers), 'Git', git_retries)
+    if refused:
+        print('Git retry refused:', ', '.join(refused))
     return totals
 
 
@@ -109,7 +122,6 @@ if __name__ == '__main__':
         else:
             totals = audit(args.path, KERNEL)
             print('ZIP only: job, revision and digest not checked')
-        print('kernel retries: candidate', len(KERNEL), 'Git', len(set(KERNEL) - NATIVE_RECOVERY.keys()))
         print('blob trials (not retry counts):', totals)
     except (OSError, KeyError, TypeError, ValueError, BadZipFile) as error:
         parser.error(str(error))

@@ -236,17 +236,20 @@ jobs:
         name: Check shared race controls
         if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
         shell: bash
+        env: &trial-kind
+          KIND: ${{ matrix.kind }}
         run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind "$KIND")
           python3 -B "$SUITE/test_mixed_receipts.py"
           python3 "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --controls
       - name: Trial concurrent seed 2002
         timeout-minutes: 25
         shell: bash
+        env: *trial-kind
         run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind "$KIND")
           python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2002 --pack-race --log 2002/receipts.jsonl --seconds 600 2>&1 | tee 2002/run.log
-          python3 -B "$SUITE/mixed_receipts.py" 2002 '${{ matrix.kind }}' 2002
+          python3 -B "$SUITE/mixed_receipts.py" 2002 "$KIND" 2002
       - if: ${{ !cancelled() }}
         name: Publish concurrent seed 2002
         timeout-minutes: 5
@@ -260,10 +263,11 @@ jobs:
         if: ${{ !cancelled() && steps.race_controls.outcome == 'success' }}
         timeout-minutes: 25
         shell: bash
+        env: *trial-kind
         run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind "$KIND")
           python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2001 --log 2001/receipts.jsonl --seconds 600 2>&1 | tee 2001/run.log
-          python3 -B "$SUITE/mixed_receipts.py" 2001 '${{ matrix.kind }}' 2001
+          python3 -B "$SUITE/mixed_receipts.py" 2001 "$KIND" 2001
       - if: ${{ !cancelled() && hashFiles('2001/run.log') != '' }}
         name: Publish concurrent seed 2001
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -437,7 +441,8 @@ jobs:
       - *trace
       - name: Trial interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
         id: trial
-        run: bash crates/fori/ci/mixed_trial.sh kills '${{ matrix.kind }}'
+        env: *trial-kind
+        run: bash crates/fori/ci/mixed_trial.sh kills "$KIND"
       - name: Publish interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
         if: &mixed-results ${{ !cancelled() && steps.trial.outputs.dir != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -779,7 +784,11 @@ jobs:
       - &run-series
         name: Trial series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
         id: trial
-        run: bash crates/fori/ci/mixed_trial.sh series '${{ matrix.kind }}' '${{ matrix.seed }}' '${{ matrix.count }}'
+        env:
+          KIND: ${{ matrix.kind }}
+          SEED: ${{ matrix.seed }}
+          COUNT: ${{ matrix.count }}
+        run: bash crates/fori/ci/mixed_trial.sh series "$KIND" "$SEED" "$COUNT"
       - &series-results
         name: Publish series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
         if: *mixed-results

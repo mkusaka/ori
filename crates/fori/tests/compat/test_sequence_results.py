@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import BadZipFile, ZipFile
 
-from sequence_results import RESTORE, TRIALS, archive, changes, main, report_changes, review, trace, transitions
+from sequence_results import (RESTORE, TRIALS, archive, changes, main, recovery_statuses, report_changes,
+                              review, trace, transitions)
 
 
 def rows(case='detach', direction='FG', *, start_paths=None):
@@ -426,6 +427,20 @@ class SequenceResults(unittest.TestCase):
             with self.assertRaises(BadZipFile):
                 list(archive(path, item()))
 
+    def test_recovery_exit_counts_keep_producers_and_directions_separate(self):
+        statuses = {}
+        for n, pair in enumerate([(0, 0), (0, 128), (128, 0), (1, 128), (0, 1)], 1):
+            key = ('sha1-files', 'revert', 'GF', 'start', n, 'file', 'kill', 'continue')
+            statuses[key] = (-9, *pair)
+        statuses[(*key[:2], 'FG', *key[3:])] = (-9, 1, 0)
+        statuses[(*key[:-1], 'quit')] = (-9, 0, 0)
+        statuses[(*key[:1], 'apply', *key[2:])] = (-9, 0, 0)
+        with redirect_stdout(io.StringIO()) as output:
+            recovery_statuses(statuses)
+        self.assertEqual(output.getvalue().splitlines(), [
+            'recovery exits revert continue FG both zero 0 Git only 0 native only 1 both nonzero 0',
+            'recovery exits revert continue GF both zero 1 Git only 2 native only 1 both nonzero 1'])
+
     def test_mac_subset_requires_assigned_runners_and_all_guards(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)/'10'
@@ -436,7 +451,7 @@ class SequenceResults(unittest.TestCase):
                 jobs.append(dict(name=name, id=len(jobs)+1, steps=[], run_attempt=1, status='completed',
                                  conclusion='success', run_id=10, head_sha=sha, runner_id=10+len(jobs),
                                  labels=['ubuntu-24.04-arm' if name == 'plan' else 'macos-26']))
-            for job, kind in zip(jobs[2:], ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')):
+            for job, kind in zip(jobs[2:], ('sha1-reftable', 'sha256-reftable', 'sha256-files', 'sha1-files')):
                 job['steps'].append(dict(name=RESTORE, conclusion='success'))
                 for case in ('detach', 'rebase', 'cherry-pick', 'revert'):
                     for direction in ('GF', 'FG'):
@@ -462,6 +477,11 @@ class SequenceResults(unittest.TestCase):
             self.assertTrue(run())
             with self.assertRaises(ValueError):
                 run(False)
+            first, second = jobs[2]['steps'], jobs[3]['steps']
+            first[1:3], second[1:3] = second[1:3], first[1:3]
+            with self.assertRaisesRegex(ValueError, 'wrong Mac replay assignment'):
+                run()
+            first[1:3], second[1:3] = second[1:3], first[1:3]
             for job in jobs[1:]:
                 with patch.dict(job, labels=['ubuntu-24.04-arm']), self.assertRaisesRegex(ValueError, 'macos-26'):
                     run()

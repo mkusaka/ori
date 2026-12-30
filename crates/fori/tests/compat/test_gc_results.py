@@ -53,8 +53,8 @@ def log():
                     lines.append(f"{disk} before status 128 {{'packs': {packs}, 'indexes': {packs}}}")
                 lines.append(f'verified GC expiry prefix {phase} {ranges} {site}')
                 trial = f'gc-full {label} {site}'
-                if op == 'write' and (n in (27, 28) or (site in peers and not full)):
-                    lines.append(f"FAIL {trial} RuntimeError('different')")
+                if op == 'write' and n in (27, 28):
+                    lines.append(f"FAIL {trial} RuntimeError(('no equivalent Git fault', 'gc-full', {site}))")
                     continue
                 if op == 'write' and n >= 8:
                     if n in (24, 25, 26):
@@ -65,7 +65,14 @@ def log():
                     else:
                         peer = peers[site]
                     pair = f'gc-full {site} Git {peer} full {full}'
-                    lines.extend(['late counterpart ' + pair, 'verified late Git retry ' + pair])
+                    lines.append('late counterpart ' + pair)
+                    if site in peers and not full:
+                        lines.append(f"FAIL {trial} RuntimeError('different')")
+                        continue
+                if op == 'write':
+                    lines.append('PASS retry state gc-full ' + site)
+                    if n >= 8:
+                        lines.append('verified late Git retry ' + pair)
                 if full:
                     lines.append(disk + " after status 0 {'packs': 1, 'indexes': 1}")
                 lines.append('verified site ' + trial)
@@ -103,6 +110,24 @@ class GCResults(unittest.TestCase):
                 self.assertEqual(len(io_delta.read_log(changed, KIND)[1]), 189)
                 with self.assertRaisesRegex(ValueError, 'counterpart|publication'):
                     gc_results.review(changed, KIND)
+
+    def test_failed_comparison_needs_its_actual_counterpart(self):
+        lines = log()
+        i = next(i for i, row in enumerate(lines) if row.startswith("late counterpart gc-full ('write', 29,")
+                 and row.endswith('full False'))
+        for altered in ([], [lines[i].replace('write\', 23,', 'write\', 24,')],
+                        [lines[i].replace('False', 'True')], [lines[i].replace('refs_#', 'packs_#')]):
+            changed = lines[:i] + altered + lines[i+1:]
+            self.assertEqual(len(io_delta.read_log(changed, KIND)[1]), 189)
+            with self.assertRaisesRegex(ValueError, 'publication'):
+                gc_results.review(changed, KIND)
+
+    def test_private_write_and_retry_totals_are_not_inferred_from_summary(self):
+        lines = log()
+        for old, new in [('no equivalent Git fault', 'different'), ("'failed': 42", "'failed': 1"),
+                         ('PASS retry state gc-full', 'missing retry'), ('gc-full late retry counts', 'missing counts')]:
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'counterpart|counts|publication|incomplete'):
+                gc_results.review([row.replace(old, new) for row in lines], KIND)
 
     def test_missing_repeated_or_displaced_prefix(self):
         lines = log()

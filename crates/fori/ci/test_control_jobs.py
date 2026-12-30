@@ -22,6 +22,22 @@ class CompatibilityJobs(unittest.TestCase):
         '      - name: Verify the public repository with the system trust store')
     public = public.split('      - &compat-compare')[0]
 
+    def test_official_share_is_one_argument_from_the_planned_row(self):
+        workflow = (ROOT / '.github/workflows/fori-official.yml').read_text()
+        compare = workflow.split('\n  compare:', 1)[1]
+        self.assertIn('KIND: ${{ matrix.kind }}', compare)
+        self.assertIn('SHARE: ${{ matrix.part }}/${{ matrix.parts }}', compare)
+        script = compare.split('run: |\n', 1)[1].split('      - if:', 1)[0]
+        self.assertNotIn('${{', script)
+        command = script[script.index('python3 '):]
+        env = dict(os.environ, SUITE='official suite', ORI_WORK='work dir', KIND='sha256-reftable',
+                   SHARE='11/12', SCOPE='focused')
+        result = subprocess.run(['bash', '-ec', 'python3() { printf "%s\\n" "$@"; }\n' + command],
+                                env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), ['official suite/run.py', '--upstream', 'work dir/upstream',
+                         '--wrapper', 'work dir/git', '--fori', 'work dir/fori', '--out', 'results',
+                         '--kind', 'sha256-reftable', '--scope', 'focused', '--balanced-share', '11/12'])
+
     def test_shared_and_standalone_clients_gate_the_same_comparison(self):
         jobs = WORKFLOW.split('\n  compat-macos:')[1].split('\n  overlap-tools:')[0]
         mac, arm = jobs.split('\n  compat-arm:')
@@ -127,6 +143,8 @@ exit 9''')
 from pathlib import Path
 cases = ['case']
 KINDS = ['sha1-files']
+PROGRESS_STEPS = {}
+PROGRESS_ERROR = b''
 files_only_gap = None
 if __name__ == '__main__':
     args = sys.argv[1:]
@@ -260,6 +278,16 @@ class RestoredChecks(unittest.TestCase):
         self.assertIn('if: *release-ready\n        run: bash crates/fori/ci/metrics.sh', release)
         self.assertIn('if: *release-ready\n        uses: actions/upload-artifact@', release)
         self.assertIn('path: *overlap-files', release)
+
+    def test_linux_import_checks_both_clients_in_order(self):
+        script = self.command(self.overlap, 'Check helper import formats against Git and the native client')
+        probe = 'python3() { printf "%s\\n" "$@"; }\n' + script
+        result = self.shell(probe, RUNNER_OS='Linux', FORI_GIT='pinned git', FORI='native client')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = ['-Bu', 'crates/fori/net/tls/import_format.py']
+        self.assertEqual(result.stdout.splitlines(), [*args, 'pinned git', *args, 'native client'])
+        self.assertNotEqual(self.shell('python3() { return 1; }\n' + script, RUNNER_OS='Linux').returncode, 0)
+        self.assertEqual(self.shell(probe, RUNNER_OS='macOS').stdout, '')
 
     def test_overlap_rejects_existing_files_and_dangling_links_before_trials(self):
         script = self.command(self.overlap, 'Check release clients')

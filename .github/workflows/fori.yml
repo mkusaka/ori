@@ -488,6 +488,15 @@ jobs:
         if: *checkpoints
         timeout-minutes: 5
         run: python3 -B crates/fori/net/tls/helper_archive.py "$FORI"
+      - name: Check helper import formats against Git and the native client
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            python3 -Bu crates/fori/net/tls/import_format.py "$FORI_GIT"
+            python3 -Bu crates/fori/net/tls/import_format.py "$FORI"
+          fi
       - name: Check recursive clone destinations and hook recovery
         if: *checkpoints
         timeout-minutes: 5

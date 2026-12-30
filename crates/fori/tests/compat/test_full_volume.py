@@ -43,14 +43,15 @@ class KernelRecovery(unittest.TestCase):
         output = StringIO()
         argv = ['full_volume.py', '--volume', 'unused', '--upstream', 'git', '--fori', 'fori']
         with (patch.object(sys, 'argv', argv), patch.object(overlap, 'Repo'),
-              patch.object(faults, 'effect_trial', side_effect=effect), redirect_stdout(output)):
+              patch.object(faults, 'effect_trial', effect), redirect_stdout(output)):
             status = full_volume.main()
         return status, output.getvalue().splitlines()
 
     def test_success_requires_every_eligible_oracle_and_no_private_oracles(self):
         calls = []
 
-        def effect(opts, writer, *, volume, oracle=False, diagnostics=None):
+        def effect(opts, writer, *, volume, oracle=False, diagnostics=None, volume_refusals=None):
+            self.assertEqual(volume_refusals, [] if oracle and writer in full_volume.GIT_REFUSALS else None)
             calls.append((writer, oracle))
             self.assertEqual(volume, Path('unused'))
             self.assertEqual(diagnostics, None if oracle else [])
@@ -71,6 +72,56 @@ class KernelRecovery(unittest.TestCase):
         self.assertEqual(calls, expected)
         self.assertEqual(rows, receipts)
         self.assertEqual(review(rows, log(4), names), {'add': 40, 'commit': 42, 'stash': 42})
+
+    def test_verified_git_refusal_is_separate_from_recovery(self):
+        refusals = {'reset-keep': 128, 'reset-merge': 128, 'smudge': 1}
+
+        def effect(opts, writer, *, volume_refusals=None, **kwargs):
+            if kwargs.get('oracle') and writer in refusals:
+                retry = refusals[writer]
+                volume_refusals.append((writer, 128, retry))
+                return 128, retry
+            return 128, 0
+
+        status, rows = self.run_kernel(effect)
+        self.assertEqual(status, 0)
+        self.assertEqual(sum(row.startswith('PASS ') for row in rows), 10)
+        self.assertEqual([row for row in rows if row.startswith('Git retry refused')], [
+            f'Git retry refused {name} initial 128 retry {code} state verified' for name, code in refusals.items()])
+        with redirect_stdout(StringIO()) as out:
+            review(rows, log(4), [*writers.LOCAL_WRITERS, 'module-absorb'])
+        self.assertIn('candidate 13 Git 2', out.getvalue())
+        self.assertIn('Git retry refused: reset-keep, reset-merge, smudge', out.getvalue())
+
+    def test_refusal_requires_both_results_and_exact_live_proof(self):
+        proof = ('smudge', 128, 1)
+        for writer, candidate, git, evidence in [
+                ('smudge', (128, 0), (128, 1), []), ('smudge', (128, 0), (128, 1), [proof, proof]),
+                ('smudge', (128, 0), (128, 0), [proof]), ('smudge', (128, 0), (128, 128), [proof]),
+                ('smudge', (1, 0), (128, 1), [proof]), ('smudge', (128, 1), (128, 1), [proof]),
+                ('sparse-dirty', (128, 0), (128, 1), [('sparse-dirty', 128, 1)])]:
+            def effect(opts, name, *, volume_refusals=None, **kwargs):
+                if kwargs.get('oracle'):
+                    if volume_refusals is not None:
+                        volume_refusals.extend(evidence)
+                    return git
+                return candidate
+
+            with patch.object(faults, 'effect_trial', effect), redirect_stdout(StringIO()) as out:
+                with self.assertRaisesRegex(RuntimeError, 'failed volume recovery'):
+                    full_volume.recover(SimpleNamespace(volume=Path('unused')), writer)
+                self.assertEqual(out.getvalue(), '')
+
+    def test_observer_without_state_proof_still_runs_and_rejects_raw_refusal(self):
+        def legacy(opts, writer, *, volume, oracle=False, diagnostics=None):
+            return (128, 1) if oracle and writer == 'smudge' else (128, 0)
+
+        status, rows = self.run_kernel(legacy)
+        self.assertEqual(status, 1)
+        self.assertEqual(sum(row.startswith('PASS ') for row in rows), 12)
+        failed, = [row for row in rows if row.startswith('FAIL ')]
+        self.assertIn("'candidate': (128, 0), 'Git': (128, 1)", failed)
+        self.assertNotIn('Git retry refused', '\n'.join(rows))
 
     def test_failure_stays_red_and_later_writers_still_run(self):
         def effect(opts, writer, **kwargs):

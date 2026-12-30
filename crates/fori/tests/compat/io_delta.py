@@ -162,7 +162,7 @@ def trailer_receipts(mode, site, receipts):
         raise ValueError(f'missing or incorrect trailer publication evidence: {site}')
 
 
-def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None, driver=None):
+def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None, driver=None, late_counts=None):
     baselines = {}
     targets = {}
     refused = set()
@@ -214,6 +214,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if len(counts) != text.count(':') or counts.get('verified', 0) != paired[writer]:
                 raise ValueError(f'inconsistent late retry counts: {line}')
             reported[writer] = counts.get('failed', 0)
+            if late_counts is not None:
+                late_counts[writer] = paired[writer], reported[writer]
             continue
         if late is not None and line.startswith((MAINTENANCE, PUBLISHED, MERGE, HEAD, FILTER)):
             # More than two receipts are ambiguous. Never carry them to the next fault.
