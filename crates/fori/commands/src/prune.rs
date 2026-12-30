@@ -380,8 +380,12 @@ fn expiry_quantity(word: &[u8]) -> Result<u64> {
     }
 }
 
+fn age_separator(c: &u8) -> bool {
+    matches!(c, b'.' | b' ')
+}
+
 fn age_words(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
-    raw.split(|c| matches!(c, b'.' | b' ')).filter(|w| !w.is_empty())
+    raw.split(age_separator).filter(|w| !w.is_empty())
 }
 
 fn scale(unit: &[u8]) -> Option<u64> {
@@ -472,7 +476,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
 }
 
 enum Calendar {
-    Months(u64),
+    Months { count: u64, time: Option<jiff::civil::Time> },
     Date(jiff::civil::Date),
     Clock { time: jiff::civil::Time, recent: bool },
     Weekday { day: i8, count: u64 },
@@ -544,6 +548,22 @@ fn wall_clock(raw: &[u8], bare: bool) -> Option<Calendar> {
     Some(Calendar::Clock { time: Time::new(hour, minute, second, 0).ok()?, recent: false })
 }
 
+fn age_clock(raw: &[u8]) -> Option<jiff::civil::Time> {
+    let mut fields = raw.splitn(3, age_separator);
+    let amount = fields.next()?;
+    // Six or eight digits can be an absolute clock or date.
+    if amount.is_empty() || amount.len() > 5 || fields.next()?.is_empty() {
+        return None;
+    }
+    let tail = fields.next()?;
+    let tail = match tail.split_at_checked(4) {
+        Some((prefix, rest)) if prefix[..3].eq_ignore_ascii_case(b"ago") && age_separator(&prefix[3]) => rest,
+        _ => tail,
+    };
+    let Calendar::Clock { time, .. } = wall_clock(tail, false)? else { return None };
+    Some(time)
+}
+
 fn weekday(unit: &[u8]) -> Option<i8> {
     const DAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
     let name = unit.strip_suffix(b"s").or_else(|| unit.strip_suffix(b"S")).unwrap_or(unit);
@@ -582,11 +602,14 @@ fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
             }
             return now.checked_sub(days * 86400).ok_or_else(invalid);
         }
-        Calendar::Months(months) => {
+        Calendar::Months { count, time } => {
             // Normalize excess days like mktime: March 31 minus one month can land in March.
-            let months = i64::try_from(months).map_err(|_| invalid())?;
+            // Git sets the clock before resolving the new month with the starting DST flag.
+            let months = i64::try_from(count).map_err(|_| invalid())?;
             let span = jiff::Span::new().try_months(months).map_err(|_| invalid())?;
             local
+                .date()
+                .to_datetime(time.unwrap_or(local.time()))
                 .with()
                 .day(1)
                 .build()
@@ -617,19 +640,13 @@ pub(super) fn relative_cutoff(
     let mut words = age_words(raw);
     let amount = words.next().unwrap_or_default();
     let unit = words.next().unwrap_or_default();
-    // A clock after a positive age replaces the time on the resulting
-    // local day. Keep the quantity short: eight digits can be a date.
+    let time = age_clock(raw);
     let seconds = scale(unit);
-    if let Some(seconds) = seconds
-        && amount.len() <= 5
-        && let Some(tail) = raw.strip_prefix(amount).and_then(|s| s.strip_prefix(b" "))
-        && let Some(tail) = tail.strip_prefix(unit).and_then(|s| s.strip_prefix(b" "))
-        && let Some(clock) = wall_clock(tail.strip_prefix(b"ago ").unwrap_or(tail), false)
-    {
+    if let (Some(seconds), Some(time)) = (seconds, time) {
         let age = age_quantity(amount)? * seconds;
         let anchor =
             now()?.checked_sub(age).filter(|_| age != 0).ok_or_else(|| Error::unsupported("relative expiry clock"))?;
-        return calendar_cutoff(anchor, clock).map(Some);
+        return calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some);
     }
     if raw.eq_ignore_ascii_case(b"yesterday") || seconds.is_some() {
         let age = fixed_age(raw, option)?;
@@ -653,19 +670,29 @@ pub(super) fn relative_cutoff(
         };
         return calendar_cutoff(anchor, clock).map(Some);
     }
-    let calendar = if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
-        Calendar::Months(age_quantity(amount)?)
-    } else if unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years") {
-        Calendar::Months(age_quantity(amount)? * 12)
-    } else if let Some(day) = weekday(unit) {
-        Calendar::Weekday { day, count: age_quantity(amount)? }
-    } else {
+    let month = unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months");
+    let year = unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years");
+    let day = weekday(unit);
+    if !month && !year && day.is_none() {
         return Ok(None);
-    };
-    if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
+    }
+    let count = age_quantity(amount)?;
+    if time.is_some() {
+        if count == 0 {
+            return Err(Error::unsupported("zero calendar age with clock"));
+        }
+    } else if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
         return Err(Error::unsupported("compound calendar expiry"));
     }
-    calendar_cutoff(now()?, calendar).map(Some)
+    if let Some(day) = day {
+        // Weekdays, unlike months, resolve to an instant before Git sets the clock.
+        let anchor = calendar_cutoff(now()?, Calendar::Weekday { day, count })?;
+        return match time {
+            Some(time) => calendar_cutoff(anchor, Calendar::Clock { time, recent: false }).map(Some),
+            None => Ok(Some(anchor)),
+        };
+    }
+    calendar_cutoff(now()?, Calendar::Months { count: if year { count * 12 } else { count }, time }).map(Some)
 }
 
 // Do not extend the shared worktree or index cleanup grammar with compound ages.

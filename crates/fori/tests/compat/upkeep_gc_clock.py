@@ -7,7 +7,7 @@ import time
 
 from overlap import FORI, GIT, Repo, check
 from upkeep_faults import locks, private_stamp, receipts, verify
-from upkeep_relative import CUT, DAY, GC, TASK
+from upkeep_relative import CUT, DAY, GC, TASK, WINTER_CLOCKS, timestamp
 from upkeep_worktrees import inventory
 
 
@@ -144,10 +144,11 @@ def run(base, kind):
     seed.git('config gc.reflogExpire never')
     seed.git('config gc.reflogExpireUnreachable never')
 
-    def pair(test, case, *args):
+    def pair(test, case, *args, zone='UTC'):
         results = []
         for i, tool in enumerate((GIT, FORI)):
             r = Repo(base / f'{test.__name__}-{case}-{i}', tool, {}, table, seed=seed)
+            r.env['TZ'] = zone
             results.append(test(r, tool, case, *args))
         check(results[0] == results[1], (test.__name__, case, 'different results'))
         print('PASS GC clock', test.__name__, case, flush=True)
@@ -165,14 +166,25 @@ def run(base, kind):
         ('zoned', '2025-06-15T15:08:20Z', DAY, PRUNE),
         ('clock', '15:08:20', 1, [*PRUNE, '--auto']),
         ('yesterday', 'yesterday 3:08:20pm', DAY, GC),
+        ('month-clock', 'one month ago 15:08:20', 30 * DAY + 60, GC),
+        ('year-clock', 'last year 3:08:20 PM', 365 * DAY + 60, [*TASK, '--task=gc']),
+        ('weekday-clock', 'last Sun 15:08:20', 7 * DAY + 60, [*PRUNE, '--auto']),
     ):
         pair(registrations, case, value, age, action)
     for case, value, age in (('default', None, DAY), ('word', 'yesterday', DAY), ('date', '2025-06-15', DAY),
                              ('month', '1.month.ago', 30 * DAY), ('weekday', 'last Sunday', 7 * DAY),
                              ('clock', 'today 03:08:20 PM', 60), ('yesterday', 'yesterday 15:08:20', DAY),
+                             ('month-clock', 'last month 15:08:20', 30 * DAY + 60),
+                             ('year-clock', 'one year 3:08:20pm', 365 * DAY + 60),
+                             ('weekday-clock', 'two Sundays ago 15:08:20', 14 * DAY + 60),
                              ('header', f'@{CUT} +0000', DAY)):
         pair(diagnostic, case + '-equal', value, age, 0, True)
         pair(diagnostic, case + '-stale', value, age, -1, False)
+    for case, value, now in WINTER_CLOCKS:
+        age = timestamp(now) - CUT
+        pair(registrations, case, value, age, [*PRUNE, '--auto'], zone='America/New_York')
+        pair(diagnostic, case + '-equal', value, age, 0, True, zone='America/New_York')
+        pair(diagnostic, case + '-stale', value, age, -1, False, zone='America/New_York')
     pair(diagnostic, 'never', 'never', DAY, -1, True)
     pair(diagnostic, 'now', 'now', DAY, 1, False)
 

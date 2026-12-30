@@ -356,6 +356,28 @@ mod tests {
     }
 
     #[test]
+    fn calendar_clocks_stay_in_collection_grammar() {
+        use crate::prune;
+        // Do not broaden the shared index and worktree cleanup parsers.
+        for raw in ["last Friday noon", "1.month.ago.00:01", "two years 3 PM", "1.week.AGO.tea"] {
+            assert!(prune::expiry(raw.as_bytes()).is_err(), "{raw}");
+            assert!(prune::cutoff(raw.as_bytes()).is_err(), "{raw}");
+        }
+        for raw in [
+            "last Sunday 12:00:00.5",
+            "one.month.ago.noon.ago",
+            "last year 3 pm UTC",
+            "1 month 2 weeks 3pm",
+            "0002 Mondays noon",
+            "20250615.months.12:00",
+            "0 years midnight",
+        ] {
+            let now = || panic!("sampled clock before rejecting {raw}");
+            assert!(prune::collection_cutoff_at(raw.as_bytes(), now).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn compound_expiry() -> Result<()> {
         let parse = |s: &[u8]| date(s, 100_000, Some("expire"));
         assert_eq!(parse(b"1 day 1 second ago")?, 13_599);

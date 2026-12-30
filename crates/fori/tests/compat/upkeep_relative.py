@@ -15,6 +15,12 @@ DAY = 86400
 GC = ['gc', '--no-detach', '--quiet']
 TASK = ['maintenance', 'run', '--no-detach', '--quiet']
 EXPIRE = ['reflog', 'expire', '--expire-unreachable=never', 'main']
+# In New York both limits resolve to CUT. The month uses the starting winter
+# offset; the weekday uses the summer offset after subtracting elapsed days.
+WINTER_CLOCKS = (
+    ('winter-month', 'six.months.ago.10:08:20', '2025-12-15T16:00:00-05:00'),
+    ('winter-weekday', '21.Sundays.ago.11:08:20', '2025-11-09T16:00:00-05:00'),
+)
 
 
 def objects(base, seed, table):
@@ -35,6 +41,9 @@ def objects(base, seed, table):
         ('clock-task', DAY, ['-c', 'gc.pruneExpire=yesterday 10:08:20am', *TASK, '--task=gc']),
         ('date-task', 8 * DAY, ['-c', 'gc.pruneExpire=06-15-2025', *TASK, '--task=gc']),
         ('weekday-gc', 7 * DAY, [*GC, '--prune=last Sunday']),
+        ('weekday-clock', 7 * DAY + 60, ['prune', '--expire=last Sunday 10:08:20']),
+        ('month-clock', 30 * DAY + 60, [*GC, '--prune=one month ago 10:08:20 AM']),
+        ('year-clock', 365 * DAY + 60, ['-c', 'gc.pruneExpire=last year 10:08:20', *TASK, '--task=gc']),
         ('weekday-task', 8 * DAY, ['-c', 'gc.pruneExpire=2.sundays.ago', *TASK, '--task=gc']),
     ):
         results = [collect_objects(base / f'{case}-{i}', seed, table, tool, command, stamps, clock=CUT + age)
@@ -73,6 +82,9 @@ def calendar(base, seed, table):
         ('age-week', 'UTC', '2025-06-15T10:01:00+00:00', '2025-06-08T15:00:00+00:00', 'last week 3pm'),
         ('age-minute', 'UTC', '2025-06-15T00:00:59+00:00', '2025-06-14T17:00:00+00:00', 'one minute tea'),
         ('age-dst', 'America/New_York', '2025-03-09T11:00:00-04:00', '2025-03-08T12:00:00-05:00', '24 hours noon'),
+        ('dotted-fixed', 'UTC', '2025-06-15T10:01:00+00:00', '2025-05-25T12:00:00+00:00', '3.weeks.ago.noon'),
+        ('dotted-hour', 'UTC', '2025-06-15T00:01:00+00:00', '2025-06-14T23:59:59+00:00', '2.hours.11:59:59 PM'),
+        ('age-caps', 'UTC', '2025-06-15T10:01:00+00:00', '2025-06-08T12:00:00+00:00', '1 WEEK AGO NOON'),
         ('date-midnight', 'UTC', '2025-06-23T00:00:00+00:00', '2025-06-15T00:00:00+00:00', '06-15-2025'),
         ('date-end', 'UTC', '2025-06-23T23:59:59+00:00', '2025-06-15T23:59:59+00:00', '06-15-2025'),
         ('date-local', 'Asia/Tokyo', '2025-06-16T00:01:02+09:00', '2025-06-16T00:01:02+09:00', '2025-06-16'),
@@ -88,6 +100,22 @@ def calendar(base, seed, table):
         ('spring', 'America/New_York', '2025-03-10T12:00:00-04:00', '2025-03-07T11:00:00-05:00', 'last Friday'),
         ('fall', 'America/New_York', '2025-11-03T12:00:00-05:00', '2025-10-30T13:00:00-04:00', '1.THURSDAY'),
         ('third', 'UTC', '2025-06-15T15:08:20+00:00', '2025-05-28T15:08:20+00:00', '03 Wed ago'),
+        ('dotted-day', 'UTC', '2025-06-15T09:08:20+00:00', '2025-06-08T12:00:00+00:00', 'last.Sun.noon'),
+        ('dotted-count', 'UTC', '2025-06-15T09:08:20+00:00', '2025-06-01T13:00:00+00:00', '2.Sun.13:00'),
+        ('same-noon', 'UTC', '2025-06-15T09:08:20+00:00', '2025-06-08T12:00:00+00:00', 'last Sun noon'),
+        ('second-tea', 'UTC', '2025-06-15T09:08:20+00:00', '2025-06-03T17:00:00+00:00', 'two Tuesdays tea'),
+        ('third-am', 'UTC', '2025-06-15T09:08:20+00:00', '2025-05-28T00:00:00+00:00', '03 Wed ago 12 AM'),
+        ('weekday-ago', 'UTC', '2025-06-15T15:08:20+00:00', '2025-06-02T17:00:00+00:00', '2 Mondays AGO 5 PM'),
+        # A weekday subtracts elapsed days before applying the clock. The local
+        # date after subtraction can differ from the requested weekday.
+        ('spring-clock', 'America/New_York', '2025-03-10T00:20:00-04:00', '2025-03-08T10:00:00-05:00',
+         'last Sunday 10:00'),
+        ('fall-clock', 'America/New_York', '2025-11-03T23:20:00-05:00', '2025-11-01T10:00:00-04:00',
+         'last Friday 10:00'),
+        ('spring-zone', 'America/New_York', '2025-03-10T12:00:00-04:00', '2025-03-07T12:00:00-05:00',
+         'one Friday noon'),
+        ('fall-zone', 'America/New_York', '2025-11-03T12:00:00-05:00', '2025-10-30T17:00:00-04:00',
+         '1 Thursday tea'),
         ('common', 'UTC', '2025-03-31T12:23:34+00:00', '2025-03-03T12:23:34+00:00', '1.month.ago'),
         ('leap', 'UTC', '2024-03-31T12:23:34+00:00', '2024-03-02T12:23:34+00:00', 'last month'),
         ('leap-day', 'UTC', '2024-02-29T12:23:34+00:00', '2023-03-01T12:23:34+00:00', 'ONE YEAR AGO'),
@@ -97,6 +125,24 @@ def calendar(base, seed, table):
         ('zero', 'UTC', '2025-05-31T23:59:59+00:00', '2025-05-31T23:59:59+00:00', '0 months ago'),
         ('summer', 'America/New_York', '2025-08-15T12:23:34-04:00', '2025-02-15T11:23:34-05:00', 'six months'),
         ('winter', 'America/New_York', '2025-01-15T12:23:34-05:00', '2024-07-15T13:23:34-04:00', '6.months.ago'),
+        ('dotted-month', 'UTC', '2025-03-31T09:01:00+00:00', '2025-03-03T12:30:00+00:00', '1.month.ago.12:30'),
+        ('dotted-year', 'UTC', '2024-02-29T09:01:00+00:00', '2023-03-01T15:00:00+00:00', 'last.year.AGO 3pm'),
+        ('short-clock', 'UTC', '2025-03-31T09:01:00+00:00', '2025-03-03T12:00:00+00:00', 'last month noon'),
+        ('leap-month', 'UTC', '2025-03-31T09:01:00+00:00', '2024-03-02T00:00:00+00:00', '13 months midnight'),
+        ('leap-year', 'UTC', '2024-02-29T09:01:00+00:00', '2023-03-01T17:00:00+00:00', 'one year ago tea'),
+        ('roll-clock', 'Asia/Tokyo', '2025-01-01T00:15:00+09:00', '2024-12-01T23:59:59+09:00',
+         '1 month 11:59:59 PM'),
+        ('years-clock', 'Asia/Kolkata', '2025-06-15T12:00:00+05:30', '2023-06-15T01:02:03+05:30',
+         'two YEARS AGO 1:02:03am'),
+        # Months instead carry the starting offset through clock replacement.
+        ('summer-clock', 'America/New_York', '2025-08-15T12:23:34-04:00', '2025-02-14T23:30:00-05:00',
+         'six months 00:30'),
+        ('winter-clock', 'America/New_York', '2025-01-15T12:23:34-05:00', '2024-07-16T00:59:00-04:00',
+         'six months ago 23:59'),
+        ('gap-replaced', 'America/New_York', '2025-04-09T02:30:00-04:00', '2025-03-09T12:00:00-04:00',
+         'one month noon'),
+        ('fold-replaced', 'America/New_York', '2025-12-02T01:30:00-05:00', '2025-11-02T12:00:00-05:00',
+         'last month 12pm'),
         ('gc', 'UTC', '2025-07-15T15:08:20+00:00', '2025-06-15T15:08:20+00:00', '1.month.ago'),
         ('task', 'UTC', '2025-06-15T15:08:20+00:00', '2023-06-15T15:08:20+00:00', 'two years ago'),
     ):
@@ -156,6 +202,16 @@ def logs(base, seed, table, names, before):
         # Delete also has an absolute local timestamp parser; its explicit time wins.
         ('delete-clock', DAY + 3600, ['reflog', 'delete', '--rewrite', 'main@{2025-06-15 15:08:20}']),
         ('weekday', 7 * DAY, [*EXPIRE, '--expire=last Sunday']),
+        ('weekday-clock', 7 * DAY + 60, [*EXPIRE, '--expire=last Sunday 15:08:20']),
+        ('month-clock', 30 * DAY + 60, ['-c', 'gc.refs/heads/main.reflogExpire=one month ago 3:08:20pm',
+                                        'reflog', 'expire', '--all']),
+        ('year-clock', 365 * DAY + 60, ['-c', 'gc.reflogExpire=one year 3:08:20PM', *TASK, '--task=reflog-expire']),
+        ('weekday-clock-gc', 14 * DAY + 60, ['-c', 'gc.reflogExpire=two Sundays ago 15:08:20', *GC, '--no-prune']),
+        ('dotted-calendar', 7 * DAY + 60, [*EXPIRE, '--expire=last.Sun.ago.3:08:20pm']),
+        ('delete-dotted-calendar', 30 * DAY + 60, ['reflog', 'delete', '--rewrite', 'main@{1.month.ago.15:08:20}']),
+        ('delete-weekday-clock', 8 * DAY + 60, ['reflog', 'delete', '--rewrite', 'main@{2 Sun 15:08:20}']),
+        ('delete-month-clock', 30 * DAY + 60, ['reflog', 'delete', '--rewrite', 'main@{last month 15:08:20}']),
+        ('delete-year-clock', 365 * DAY + 60, ['reflog', 'delete', '--rewrite', 'main@{one year ago 3:08:20 PM}']),
         ('weekday-gc', 14 * DAY, ['-c', 'gc.reflogExpire=two Sundays ago', *GC, '--no-prune']),
         ('delete-weekday', 8 * DAY, ['reflog', 'delete', '--rewrite', 'main@{2.sun.ago}']),
     ):
@@ -246,6 +302,9 @@ def unreachable(base, seed, table):
         ('weekday', 7, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=last Sunday',
                         *TASK, '--task=reflog-expire']),
         ('explicit', 30, ['reflog', 'expire', '--expire=never', '--expire-unreachable=last month', 'main']),
+        ('month-clock', 30, ['reflog', 'expire', '--expire=never', '--expire-unreachable=last month 15:08:20', 'main']),
+        ('weekday-clock', 7, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=last Sun 3:08:20pm',
+                              *TASK, '--task=reflog-expire']),
         ('configured', 365, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=one year ago',
                              *TASK, '--task=reflog-expire']),
     ):
@@ -283,18 +342,26 @@ def log_roots(base, seed, table):
     original = source.run(['cat-file', 'commit', equal], exe=GIT)
     check(not original.returncode and original.stdout.endswith(b'\nequal\n'), 'missing original payload')
     refs = source.git('show-ref')
+    winter = {case: timestamp(now) for case, _, now in WINTER_CLOCKS}
     for case, limit, cmd in (
+        *((case, value, [*TASK, '--task=gc', '--auto']) for case, value, _ in WINTER_CLOCKS),
         ('date', '06-15-2025', GC),
         ('weekday', 'last Sunday', [*TASK, '--task=reflog-expire', '--task=gc']),
         ('hour', '7 days ago 15:08:20', GC),
         ('hour-packed', 'last week 3:08:20 PM', [*TASK, '--task=gc', '--auto']),
         ('date-packed', '2025-06-15', [*TASK, '--task=gc', '--auto']),
         ('weekday-packed', 'last Sun', [*GC, '--auto']),
+        ('weekday-clock-packed', 'last Sunday 15:08:20', [*TASK, '--task=gc', '--auto']),
+        ('weekday-clock', 'one Sun 3:08:20 pm', [*TASK, '--task=reflog-expire', '--task=gc']),
     ):
         states = []
         for i, tool in enumerate((GIT, FORI)):
             r = Repo(base / f'{case}-{i}', tool, {}, table, seed=source)
-            r.env['GIT_TEST_DATE_NOW'] = str(CUT + 7 * DAY)
+            if case in winter:
+                r.env.update(TZ='America/New_York', GIT_TEST_DATE_NOW=str(winter[case]))
+                check(r.git(['rev-parse', '--since=' + limit]) == f'--max-age={CUT}'.encode(), 'wrong DST fixture')
+            else:
+                r.env['GIT_TEST_DATE_NOW'] = str(CUT + 7 * DAY)
             indexes = packed(r, past, equal) if '--auto' in cmd else set()
             p = r.run(['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=' + limit, *cmd], exe=tool)
             check(not p.returncode and not p.stdout and not p.stderr, (case, tool.name, p.returncode))
@@ -336,6 +403,11 @@ def refusals(base, seed, table, names, initial):
         '2025-02-29', '02-29-2025', '2025-06-16', '06/16/2025', '16.06.2025', '1969-12-31',
         '2025-06-15 1 day', '2025/06-15', '31.04.2025', '2025-06-15 yesterday',
         '0 Sunday', '0002 Mondays', 'last Tuesday 1 hour', 'two wed ago now', 'last FriDayX',
+        '0.months.noon', '1.month.ago.24:00', 'last.Sun.ago.3pm.ago', '0001.year.15:00', '2.Sun.10.30',
+        '1.month.ago.15:08:20.1', '1.year.ago.12:00.UTC', '2.days.ago.3pm.4pm', '20250615.days.ago.12:00',
+        '0 Sunday noon', '0 months midnight', '00 years 3pm', '0002 Mondays noon', '999999 months 12:00',
+        'last FriDayX 11:00', 'one month 23:60', 'last year 24:00', 'last Sunday 00:00 UTC', 'last Sunday noon ago',
+        'one year ago 1pm 3pm', '1 month 2 days noon', '2 Sun 3 hours tea', 'one month today', 'Sunday midnight',
         '99999999 Thursdays', 'Sunday', 'last Sa', 'last mon 2 weeks', '1 Sunday 2 Sundays',
     )] + [('2147483648', 'one second'), ('-1', 'yesterday'), ('10', 'last week'), ('bad', 'two hours')]:
         r.env['GIT_TEST_DATE_NOW'] = clock
@@ -371,6 +443,15 @@ def refusals(base, seed, table, names, initial):
         ('Pacific/Apia', '2012-01-15T12:00:00+14:00', '12-15-2011'),
         ('UTC', '1970-01-02T00:00:00+00:00', 'last Friday'),
         ('UTC', '2038-01-19T03:14:07+00:00', '3552 Sundays'),
+        ('America/New_York', '2025-03-10T11:00:00-04:00', 'last Sunday 2:30'),
+        ('America/New_York', '2025-11-03T11:00:00-05:00', '1 Sun ago 01:30 AM'),
+        ('America/New_York', '2025-04-09T12:00:00-04:00', 'one month 2:30'),
+        ('America/New_York', '2025-12-02T12:00:00-05:00', 'last month 01:30 AM'),
+        ('America/New_York', '2026-03-09T12:00:00-04:00', 'one year ago 2:30am'),
+        ('UTC', '1970-01-01T15:00:00+00:00', 'last Wed 23:59:59'),
+        ('UTC', '1970-01-31T15:00:00+00:00', 'last month 23:59:59'),
+        ('Australia/Lord_Howe', '2025-06-15T12:00:00+10:30', '6 months midnight'),
+        ('Pacific/Apia', '2012-01-15T12:00:00+14:00', '1 month tea'),
         ('America/New_York', '2025-04-09T02:30:00-04:00', 'last month'),  # March gap
         ('America/New_York', '2025-12-02T01:30:00-05:00', 'one month'),  # November fold
         ('Australia/Lord_Howe', '2025-06-15T12:00:00+10:30', '6 months'),  # half-hour DST
@@ -380,6 +461,8 @@ def refusals(base, seed, table, names, initial):
         for cmd in (['prune', '--expire=' + age], [*EXPIRE, '--expire=' + age],
                     ['reflog', 'delete', 'main@{0}', 'main@{' + age + '}'],
                     ['-c', 'gc.pruneExpire=' + age, *GC, '--no-prune'],
+                    ['-c', 'gc.worktreePruneExpire=' + age, *TASK, '--task=worktree-prune'],
+                    ['-c', 'gc.logExpiry=' + age, *GC],
                     ['-c', 'gc.reflogExpireUnreachable=' + age, *TASK, '--task=reflog-expire']):
             p = r.run(cmd, exe=FORI)
             check(p.returncode == 128 and p.stderr and not p.stdout, ('ambiguous calendar', zone, cmd))
