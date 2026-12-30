@@ -1502,10 +1502,10 @@ extension publication are not proved together here.
 
 The F37 runner (`compat/verify/fori_rank.rs`) also imports `split/base.rs`.
 `Index::expand_at` uses `base::scan` after checking the shared index and
-seeking the named additions cursor. The driver reads in original slot order,
+loading the first named addition. The driver reads in original slot order,
 skips deleted slots without consuming a replacement, and passes each
 survivor and its optional replacement ordinal to the merge callback.
-The callback returns the pending named addition for the next survivor.
+The callback retains the pending named addition for the next survivor.
 
 The loop terminates. A failed read, overlapping marks or callback error
 must follow a successful prefix. On success the replacement count equals
@@ -1627,6 +1627,28 @@ The size cap is a sufficient condition for this proof, not a new restriction
 on tokens read from disk. F60 and F62's conversion, search and allocation
 assumptions still apply. This does not establish the origin of the dirty
 bits, outer index publication or rollback of filesystem writes.
+
+### F64 — split-index named additions
+
+`compat/verify/fori_additions.rs` imports `index/src/split/{additions,merge}.rs`.
+`Index::expand_at` checks the replacement count against the delta length,
+then calls `load` at that ordinal. It calls `drain` before each surviving
+base row and once more without a stopping key after F58's scan.
+
+Given a pending row from the reader or EOF, the loop consumes consecutive
+ordinals whose comparison allows emission. It stops at EOF or retains the
+first row that must follow the base row. A comparison, emission or next-read
+error must follow a successful prefix. The caller discards the cursor and
+partial output on error. The contract describes permitted callback results,
+not a trace of side effects.
+
+With an ordinal reader, collecting emitter and arbitrary path comparisons
+and stages, the harness uses F31's `addition_first` to prove the exact
+emitted interval. An equal path and stage at the stopping boundary yields
+an error, not a replacement. After a successful stop, draining the tail
+recovers all ordinals from the initial boundary to EOF exactly once. This
+does not prove the supplied path comparisons, the full composition across
+successive base rows, or the bytes written by `Plain::push`.
 
 ## Properties
 

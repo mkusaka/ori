@@ -1,4 +1,5 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
+mod additions;
 mod base;
 mod forward;
 mod link;
@@ -57,38 +58,39 @@ impl<H: HashKind> Index<H> {
         })?
         .ok_or_else(bad)?;
         let n = rank::count(&replaced);
-        let mut additions = self.cursor();
-        additions.seek(n)?;
-        let next = additions.raw_advance()?;
+        let len = self.len();
+        if n > len {
+            return Err(Error::invalid("index position"));
+        }
+        let read = |i| self.row(i);
+        let mut next = additions::load(n, len, read)?;
         let mut out =
             Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: Vec::new(), version: self.version, count: 0 };
-        let (mut next, consumed) = base::scan(
+        let ((), consumed) = base::scan(
             base.len(),
             &deleted,
             &replaced,
-            next,
+            (),
             |i| base.row(i),
-            |mut next, mut entry, replacement| {
+            |(), mut entry, replacement| {
                 if let Some(i) = replacement {
                     let update = self.row(i)?;
                     let path = slot::inherited(entry.path, update.path).ok_or_else(bad)?;
                     entry = Entry { path, ..update };
                 }
-                while let Some(e) = next
-                    && merge::addition_first(e.path.cmp(entry.path), e.stage, entry.stage).ok_or_else(bad)?
-                {
-                    out.push(e)?;
-                    next = additions.raw_advance()?;
-                }
-                out.push(entry)?;
-                Ok(next)
+                additions::drain(
+                    &mut next,
+                    len,
+                    (),
+                    read,
+                    |e| merge::addition_first(e.path.cmp(entry.path), e.stage, entry.stage).ok_or_else(bad),
+                    |(), e| out.push(e),
+                )?;
+                out.push(entry)
             },
         )?
         .ok_or_else(bad)?;
-        while let Some(e) = next {
-            out.push(e)?;
-            next = additions.raw_advance()?;
-        }
+        additions::drain(&mut next, len, (), read, |_| Ok(true), |(), e| out.push(e))?;
         if consumed != n {
             return Err(bad());
         }

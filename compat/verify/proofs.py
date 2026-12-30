@@ -121,6 +121,7 @@ INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
+INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
@@ -1366,6 +1367,23 @@ PROOFS = [
         ("parse", INDEX_FSMN, "if !data.is_empty()", "if data.len() > 1", "assertion failed"),
         ("parse", INDEX_FSMN, "let dirty = decode::bitmap", "let dirty = Vec::<u64>::new(); let _ = decode::bitmap", "assertion failed"),
         ("header", INDEX_FSMN, "Token::Opaque(opaque), rest", "Token::Opaque(input), rest", "postcondition not satisfied"),
+    ]),
+    ("F64", "verus", "compat/verify/fori_additions.rs", set(), [
+        ("load", INDEX_ADDITIONS, "if pos == len", "if pos <= len", "postcondition not satisfied"),
+        ("load", INDEX_ADDITIONS, "if pos == len", "if pos > len", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("load", INDEX_ADDITIONS, "Some(read(pos)?)", "Some(read(0)?)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("load", INDEX_ADDITIONS, "Ok(Pending { pos, row })", "Ok(Pending { pos: 0, row })", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "let mut state = initial;", "p.row = None; let mut state = initial;", "invariant not satisfied before loop"),
+        ("drain", INDEX_ADDITIONS, "Ok(false) => return Ok(state),", "Ok(false) => {},", "assertion failed"),
+        ("drain", INDEX_ADDITIONS, "Ok(true) => {}", "Ok(true) => return Ok(state),", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "match before(row) {", "match before(row) { Err(_) if p.pos == 0 => return Ok(state),", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "Ok(true) => {}", "Ok(true) => continue,", "decreases not satisfied at continue"),
+        ("drain", INDEX_ADDITIONS, "p.pos += 1;", "p.pos += 0;", "invariant not satisfied at end of loop body"),
+        ("drain", INDEX_ADDITIONS, "p.pos += 1;", "p.pos += 2;", "possible arithmetic underflow/overflow"),
+        ("drain", INDEX_ADDITIONS, "p.row = None;", "p.row = Some(row);", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "Ok(next) => Some(next),", "Ok(_) => Some(row),", "invariant not satisfied at end of loop body"),
+        ("drain", INDEX_ADDITIONS, "state = match push(state, row) {", "state = match push(state, row) { Ok(s) if p.pos == 0 => return Ok(s),", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "p.row = match read(p.pos) {", "p.row = match read(p.pos) { Err(_) if p.pos == 1 => return Ok(state),", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

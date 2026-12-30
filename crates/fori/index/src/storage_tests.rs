@@ -624,6 +624,33 @@ fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> 
 }
 
 #[test]
+fn split_named_additions_compare_against_the_replacement_stage_and_drain_the_tail() -> Result<()> {
+    let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 2), (b"d", 0)])?)?;
+    let mut link = base.checksum().as_bytes().to_vec();
+    bitmap::write(&mut link, &[])?;
+    bitmap::write(&mut link, &[1])?;
+    let expand = |stage| -> Result<Index<Sha1>> {
+        // The replacement moves b to stage 3, freeing stage 2 for a named addition.
+        let mut bytes = encoded(4, &[(b"", 3), (b"a", 0), (b"b", 1), (b"b", stage), (b"e", 0), (b"f", 0)])?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(b"link");
+        bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::<Sha1>::parse(bytes)?.expand_split(&base)
+    };
+    let merged = expand(2)?;
+    let expected = [(b"a", 0), (b"b", 1), (b"b", 2), (b"b", 3), (b"d", 0), (b"e", 0), (b"f", 0)];
+    assert_eq!(merged.len(), expected.len());
+    for (i, (name, stage)) in expected.into_iter().enumerate() {
+        let entry = merged.row(i)?;
+        assert_eq!((entry.path, entry.stage), (name.as_slice(), stage));
+    }
+    assert!(expand(3).is_err());
+    Ok(())
+}
+
+#[test]
 fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()> {
     let base = two_word_image()?;
     let mut link = base.checksum().as_bytes().to_vec();
