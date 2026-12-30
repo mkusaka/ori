@@ -8,7 +8,7 @@ use fori_net::session::{Pack, Progress, Session};
 use fori_odb::ObjectStore;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet, hash_map::Entry},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,17 +80,19 @@ impl State {
 
 #[derive(Default)]
 struct Queue {
-    order: BinaryHeap<(u64, Reverse<Position>)>,
+    order: BinaryHeap<(u64, Reverse<usize>, Position)>,
     seen: HashMap<Position, State>,
     parents: Vec<Position>,
 }
 
 impl Queue {
     fn enqueue<H: HashKind>(&mut self, history: &mut History<'_, H>, pos: Position, state: State) -> Result<bool> {
+        // Ties follow insertion order, not discovery by a separate history walk.
+        let order = self.seen.len();
         match self.seen.entry(pos) {
             Entry::Vacant(slot) => {
                 let time = history.get(pos)?.time;
-                self.order.push((time, Reverse(pos)));
+                self.order.push((time, Reverse(order), pos));
                 slot.insert(state);
             }
             Entry::Occupied(mut slot) => {
@@ -110,7 +112,7 @@ impl Queue {
         algorithm: Algorithm,
         session: &Session<H>,
     ) -> Result<Option<Id<H>>> {
-        while let Some((_, Reverse(pos))) = self.order.pop() {
+        while let Some((_, _, pos)) = self.order.pop() {
             let state = self.seen.get_mut(&pos).ok_or_else(|| Error::invalid("unknown negotiation position"))?;
             if state.common {
                 continue;
@@ -124,7 +126,7 @@ impl Queue {
                 self.acknowledge(history, id)?;
                 return Ok(Some(id));
             }
-            self.parents.extend_from_slice(commit.parents);
+            self.parents.extend(commit.parents.iter().rev());
             let mut queued = false;
             while let Some(parent) = self.parents.pop() {
                 queued |= self.enqueue(history, parent, next)?;
@@ -151,6 +153,103 @@ impl Queue {
     }
 }
 
+enum Probe<H: HashKind> {
+    Unavailable(&'static str),
+    Common(BTreeSet<Id<H>>),
+}
+
+// A probe can stop when every restricted tip reaches an actual ACK. The
+// negotiator's common marks also include unconfirmed offers and their parents.
+#[derive(Default)]
+struct Coverage {
+    tips: Vec<Position>,
+    reached: HashSet<Position>,
+    children: HashMap<Position, Vec<Position>>,
+}
+
+impl Coverage {
+    fn mark(&mut self, pos: Position) {
+        if !self.reached.insert(pos) {
+            return;
+        }
+        let Some(mut stack) = self.children.remove(&pos) else { return };
+        while let Some(next) = stack.pop() {
+            if self.reached.insert(next)
+                && let Some(children) = self.children.remove(&next)
+            {
+                stack.extend(children);
+            }
+        }
+    }
+
+    fn complete<H: HashKind>(&mut self, history: &mut History<'_, H>) -> Result<bool> {
+        // Explore each edge once. Retain the reverse links of unsuccessful
+        // searches so a later ACK can cover those tips without another walk.
+        let mut stack = Vec::new();
+        while let Some(&tip) = self.tips.last() {
+            if !self.reached.contains(&tip) {
+                let Entry::Vacant(root) = self.children.entry(tip) else { return Ok(false) };
+                root.insert(Vec::new());
+                stack.extend(history.get(tip)?.parents.iter().rev().map(|&p| (p, tip)));
+                while let Some((parent, child)) = stack.pop() {
+                    if self.reached.contains(&child) {
+                        continue;
+                    }
+                    if self.reached.contains(&parent) {
+                        self.mark(child);
+                        continue;
+                    }
+                    match self.children.entry(parent) {
+                        Entry::Occupied(mut slot) => slot.get_mut().push(child),
+                        Entry::Vacant(slot) => {
+                            slot.insert(vec![child]);
+                            stack.extend(history.get(parent)?.parents.iter().rev().map(|&p| (p, parent)));
+                        }
+                    }
+                }
+                if !self.reached.contains(&tip) {
+                    return Ok(false);
+                }
+            }
+            self.tips.pop();
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn later_ack_covers_shared_history_but_not_a_shallow_tip() -> Result<()> {
+    use fori_core::{ObjectKind, Sha1};
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let store = ObjectStore::<Sha1>::open(root.path(), &Default::default())?;
+    let tree = store.write(ObjectKind::Tree, b"")?;
+    let commit = |parent: Option<Id<Sha1>>, name: &str| {
+        let edge = parent.map(|id| format!("parent {id}\n")).unwrap_or_default();
+        let who = "A <a@example.invalid> 1700000000 +0000";
+        let data = format!("tree {tree}\n{edge}author {who}\ncommitter {who}\n\n{name}\n");
+        store.write(ObjectKind::Commit, data.as_bytes())
+    };
+    let base = commit(None, "base")?;
+    let middle = commit(Some(base), "shared")?;
+    let left = commit(Some(middle), "left")?;
+    let right = commit(Some(middle), "right")?;
+    let cut = commit(Some(middle), "cut")?;
+    let mut overrides = fori_history::Overrides::default();
+    overrides.shallow(cut);
+    let mut history = History::new(&store, overrides);
+    let mut coverage = Coverage::default();
+    for id in [cut, left, right] {
+        coverage.tips.push(history.position(id)?);
+    }
+    assert!(!coverage.complete(&mut history)?);
+    coverage.mark(history.position(base)?);
+    assert!(!coverage.complete(&mut history)?);
+    assert_eq!(coverage.tips, [history.position(cut)?]);
+    coverage.mark(history.position(cut)?);
+    assert!(coverage.complete(&mut history)?);
+    Ok(())
+}
+
 /// The probe has no wants, FETCH_HEAD, reference transaction or maintenance.
 pub(crate) fn only<H: HashKind>(
     ctx: &crate::Context<'_>,
@@ -158,9 +257,13 @@ pub(crate) fn only<H: HashKind>(
     include: &[&[u8]],
     open: impl FnOnce() -> Result<super::source::Peer>,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(common) = probe_with::<H>(ctx, tips, include, &[], open)? else {
-        eprintln!("warning: --negotiate-only requires protocol v2");
-        return Ok(None);
+    let _probe = fori_core::trace::region("fetch", "negotiate-only");
+    let common = match probe_with::<H>(ctx, tips, include, &[], open)? {
+        Probe::Common(ids) => ids,
+        Probe::Unavailable(reason) => {
+            eprintln!("warning: {reason}");
+            return Ok(None);
+        }
     };
     let mut output = Vec::new();
     for id in common {
@@ -232,13 +335,15 @@ pub(crate) fn probe<H: HashKind>(
     tips: &[&[u8]],
     include: &[&[u8]],
     outgoing: &[Id<H>],
-) -> Result<std::collections::BTreeSet<Id<H>>> {
-    probe_with(ctx, tips, include, outgoing, || {
+) -> Result<BTreeSet<Id<H>>> {
+    match probe_with(ctx, tips, include, outgoing, || {
         let config = &ctx.repo.config;
         let options = super::server::Options::select(config, remote.name, &[])?;
         options.apply(super::open_remote(config, cwd, remote)?)
-    })?
-    .ok_or_else(|| Error::invalid("--negotiate-only requires protocol v2"))
+    })? {
+        Probe::Common(ids) => Ok(ids),
+        Probe::Unavailable(reason) => Err(Error::invalid(reason)),
+    }
 }
 
 fn probe_with<H: HashKind>(
@@ -247,7 +352,7 @@ fn probe_with<H: HashKind>(
     include: &[&[u8]],
     outgoing: &[Id<H>],
     open: impl FnOnce() -> Result<super::source::Peer>,
-) -> Result<Option<std::collections::BTreeSet<Id<H>>>> {
+) -> Result<Probe<H>> {
     let layout = &ctx.repo.layout;
     let algorithm = Algorithm::parse(ctx)?;
     if algorithm == Algorithm::Noop {
@@ -260,16 +365,14 @@ fn probe_with<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let mut history = History::new(&store, overrides);
     let mut queue = Queue::default();
-    for &id in outgoing {
+    let mut coverage = Coverage::default();
+    let restricted = resolve(ctx, &store, tips.iter().copied(), false)?;
+    for &id in outgoing.iter().chain(&restricted) {
         let pos = history.position(id)?;
         queue.enqueue(&mut history, pos, State::default())?;
+        coverage.tips.push(pos);
     }
-    for commit in resolve(ctx, &store, tips.iter().copied(), false)? {
-        let pos = history.position(commit)?;
-        queue.enqueue(&mut history, pos, State::default())?;
-    }
-    let extra: std::collections::BTreeSet<_> =
-        resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
+    let extra: BTreeSet<_> = resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
     // have_sent marks an unseen include without walking its parents. An
     // independent restriction may still need to offer one of those parents.
     for &id in &extra {
@@ -283,16 +386,28 @@ fn probe_with<H: HashKind>(
     let peer = open()?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
     if !peer.is_v2() {
-        return Ok(None);
+        return Ok(Probe::Unavailable("--negotiate-only requires protocol v2"));
     }
     let mut session = peer.by_id::<H>().map_err(transport_error)?;
-    let mut common = std::collections::BTreeSet::new();
+    if !session.supports_probe() {
+        return Ok(Probe::Unavailable("server does not support wait-for-done"));
+    }
+    let mut common = BTreeSet::new();
     let mut haves = Vec::new();
     let mut reply = Vec::new();
     let mut batch = 16usize;
     let mut unanswered = 0usize;
     let mut rounds = 0usize;
+    // With one walk and no separate offers, every possible ACK covers that walk.
+    let single_walk = extra.is_empty() && coverage.tips.len() == 1;
+    let negotiation = fori_core::trace::region("fetch-pack", "negotiate_using_fetch");
     loop {
+        rounds = rounds.saturating_add(1);
+        let _round = fori_core::trace::region_detail(
+            "negotiate_using_fetch",
+            "round",
+            Some(fori_core::trace::Detail::Number(rounds)),
+        );
         haves.clear();
         // Includes are unconditional offers, not roots for a walk through their parents.
         haves.extend(extra.iter().copied());
@@ -302,27 +417,35 @@ fn probe_with<H: HashKind>(
                 haves.push(id);
             }
         }
-        // negotiate_using_fetch sends a final request even with no walkable tips.
-        // Without it an empty restriction can falsely succeed without any reply.
-        let exhausted = haves.len() == extra.len();
-        if exhausted && !common.is_empty() {
-            break;
-        }
+        // Even the last (possibly empty) request needs a valid response.
+        let added = haves.len() - extra.len();
+        unanswered = unanswered.saturating_add(added);
+        let last = added == 0 || !common.is_empty() && unanswered >= 256;
+        fori_core::trace::number("negotiate_using_fetch", "haves_added", added);
+        fori_core::trace::number("negotiate_using_fetch", "in_vain", unanswered);
         session.probe(&haves, &mut reply).map_err(transport_error)?;
-        rounds = rounds.saturating_add(1);
-        unanswered = if reply.is_empty() { unanswered.saturating_add(haves.len() - extra.len()) } else { 0 };
         for &id in &reply {
-            queue.acknowledge(&mut history, id)?;
-            common.insert(id);
+            unanswered = 0;
+            if common.insert(id) {
+                queue.acknowledge(&mut history, id)?;
+                if !single_walk {
+                    coverage.mark(history.position(id)?);
+                }
+            }
         }
-        if exhausted || !common.is_empty() && unanswered >= 256 {
+        if last || !common.is_empty() && (single_walk || coverage.complete(&mut history)?) {
             break;
         }
-        batch = (batch * 2).min(1024);
+        batch = next_batch(batch);
     }
+    drop(negotiation);
     session.finish().map_err(transport_error)?;
-    fori_core::trace::number("negotiation_v2", "total_rounds", rounds);
-    Ok(Some(common))
+    fori_core::trace::number("negotiate_using_fetch", "total_rounds", rounds);
+    Ok(Probe::Common(common))
+}
+
+fn next_batch(batch: usize) -> usize {
+    if batch < 16384 { batch * 2 } else { batch.saturating_add(batch / 10) }
 }
 
 // fetch-pack.c:mark_tips visits refs, not detached HEAD. Restrictions replace
@@ -538,7 +661,7 @@ pub(super) fn start_with<H: HashKind>(
     algorithm: Algorithm,
     Request { wants, shallow, depth, filter }: Request<'_, H>,
     tips: &[Id<H>],
-    include: &std::collections::BTreeSet<Id<H>>,
+    include: &BTreeSet<Id<H>>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
@@ -626,7 +749,7 @@ pub(super) fn start_with<H: HashKind>(
         if common.len() > previous {
             unanswered = 0;
         }
-        batch = if batch < 16384 { batch * 2 } else { batch.saturating_add(batch / 10) };
+        batch = next_batch(batch);
     };
     drop(negotiation);
     fori_core::trace::number("negotiation_v2", "total_rounds", rounds);

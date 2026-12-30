@@ -3142,6 +3142,95 @@ def fetch_depth_radix(r):
         r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def probe_capabilities(r):
+    seed(r)
+    root = r.setup('rev-parse', 'HEAD').strip()
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    r.write('send', b'''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+sys.stdout.buffer.write(Path('input').read_bytes())
+sys.stdout.buffer.flush()
+# Consume at most one request, so an unexpected round cannot stall the test.
+while header := sys.stdin.buffer.read(4):
+    size = int(header, 16)
+    if size == 0:
+        break
+    if size > 4:
+        sys.stdin.buffer.read(size-4)
+''').chmod(0o755)
+
+    def section(*lines):
+        return b''.join(b'%04x' % (len(line)+5)+line+b'\n' for line in lines)+b'0000'
+
+    for capability, reply in [(b'ls-refs', None), (b'fetch', None), (b'fetch=shallow', None),
+                              (b'fetch=filter wait-for-done-more', None), (b'fetch=wait-for-done', b'ready'),
+                              (b'fetch=shallow wait-for-done filter', b'ACK '+root)]:
+        data = section(b'version 2', b'object-format='+r.algo.encode(), capability)
+        if reply:
+            data += section(b'acknowledgments', reply)
+        r.write('input', data)
+        packets = yield from fetch_packets(r, 'fetch', '--upload-pack=./send', '--negotiate-only',
+                                           '--negotiation-tip=HEAD', '.')
+        assert packets.count(b'fetch> command=fetch') == int(bool(reply)), capability
+        assert packets.count(b'fetch> have '+root) == int(bool(reply)), capability
+        assert b'fetch> want ' not in packets and receipt.read_bytes() == b'previous\n'
+
+
+def probe_coverage(r, mode):
+    import json
+    from tempfile import NamedTemporaryFile
+    seed(r)
+    root = r.setup('rev-parse', 'HEAD').strip()
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+
+    def commit(*parents):
+        args = [arg for parent in parents for arg in ('-p', parent.decode())]
+        return r.setup('commit-tree', tree, *args, '-m', 'local').strip()
+
+    # An ACK can cover a tip even if the queue hasn't offered the whole path yet.
+    chain = [commit(root) if mode == 'linear' else commit()]
+    for _ in range(21):
+        chain.append(commit(chain[-1]))
+    chain.reverse()
+    r.setup('branch', 'long', chain[0].decode())
+    args = ['--negotiation-tip=long']
+    if mode == 'merge':
+        joined = commit(root, chain[0])
+        r.setup('branch', 'joined', joined.decode())
+        args = ['--negotiation-tip=joined', '--negotiation-tip=joined']
+        expected = [[joined, root, *chain[:14]]]
+    elif mode == 'linear':
+        args.append('--negotiation-tip=HEAD')
+        expected = [[chain[0], root, *chain[1:15]]]
+    else:
+        args.append('--negotiation-include=HEAD')
+        expected = [[root, *chain[:16]], [root, *chain[16:]], [root]]
+    with NamedTemporaryFile() as trace:
+        r.env.update(GIT_TRACE2_EVENT=trace.name, GIT_TRACE2_EVENT_NESTING='8')
+        try:
+            packets = yield from fetch_packets(r, '-c', 'fetch.negotiationAlgorithm=consecutive', 'fetch',
+                                               '--negotiate-only', *args, '../peer')
+        finally:
+            del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE2_EVENT_NESTING']
+        events = [e for e in map(json.loads, trace) if e.get('category') == 'negotiate_using_fetch'
+                  and e['event'] == 'data']
+    sent = []
+    for packet in packets.splitlines():
+        if b'fetch> wait-for-done' in packet:
+            sent.append([])
+        if b'fetch> have ' in packet:
+            sent[-1].append(packet.split(b'fetch> have ')[1])
+    assert sent == expected, sent
+    added = [len(row)-int(mode == 'isolated') for row in sent]
+    for key, values in [('total_rounds', [len(sent)]), ('haves_added', added), ('in_vain', added)]:
+        assert [int(e['value']) for e in events if e['key'] == key] == values, events
+    assert b'fetch> want ' not in packets and receipt.read_bytes() == b'previous\n'
+
+
 def negotiation_shallow_probe(r):
     seed(r)
     root = r.setup('rev-parse', 'HEAD').strip()
@@ -12592,6 +12681,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.probe-unshallow': lambda r: negotiation_probe_options(r, 'unshallow'),
          'fetch.probe-errors': negotiation_probe_errors,
          'fetch.probe-overlap': negotiation_probe_overlap,
+         'fetch.probe-capabilities': probe_capabilities,
+         'fetch.probe-merge': lambda r: probe_coverage(r, 'merge'),
+         'fetch.probe-linear': lambda r: probe_coverage(r, 'linear'),
+         'fetch.probe-isolated': lambda r: probe_coverage(r, 'isolated'),
          'fetch.depth-radix': fetch_depth_radix,
          'fetch.negotiation-shallow-probe': negotiation_shallow_probe,
          'fetch.negotiation-recursive': negotiation_recursive,
