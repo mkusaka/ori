@@ -7636,6 +7636,39 @@ def push_prune(r):
         b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
 
 
+def push_prune_hook(r, mode):
+    upstream_peer(r)
+    dst = 'refs/heads/gone'
+    r.setup('push', '-q', '../peer', 'main', 'main:'+dst, 'main:refs/heads/remove')
+    old = r.setup('rev-parse', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    new = r.setup('rev-parse', 'main')
+    options, specs = {
+        'explicit': ([], [':'+dst]),
+        'excluded': ([], ['^'+dst]),
+        'stale': (['--force-with-lease='+dst+':'+new.strip().decode()], []),
+        'unrelated': (['--atomic'], []),
+        'veto': ([], []),
+        'dry': (['--dry-run'], []),
+    }[mode]
+    branch = 'other' if mode == 'unrelated' else 'gone'
+    hook = '#!/bin/sh\ncat >updates\ngit branch '+branch+' || exit 2\n'
+    if mode == 'veto':
+        hook += 'exit 5\n'
+    r.write('.git/hooks/pre-push', hook.encode()).chmod(0o755)
+    yield step('push', '--porcelain', '--prune', *options, 'origin', ':', *specs)
+    assert r.setup('rev-parse', 'refs/heads/'+branch) == new
+    updates = {line.split()[2] for line in (r.root/'updates').read_bytes().splitlines()}
+    assert (dst.encode() in updates) == (mode not in ('excluded', 'stale'))
+    assert b'refs/heads/remove' in updates
+    peer = lambda ref: r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', ref)
+    published = mode not in ('veto', 'dry')
+    assert peer('refs/heads/main') == (new if published else old)
+    assert peer('refs/heads/remove') == (b'' if published else old)
+    assert peer(dst) == (b'' if mode in ('explicit', 'unrelated') else old)
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_exclude(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
@@ -8758,6 +8791,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.optional-blob': lambda r: push_optional_base(r, False),
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
+         'push.prune-explicit': lambda r: push_prune_hook(r, 'explicit'),
+         'push.prune-excluded': lambda r: push_prune_hook(r, 'excluded'),
+         'push.prune-stale': lambda r: push_prune_hook(r, 'stale'),
+         'push.prune-unrelated': lambda r: push_prune_hook(r, 'unrelated'),
+         'push.prune-veto': lambda r: push_prune_hook(r, 'veto'),
+         'push.prune-dry': lambda r: push_prune_hook(r, 'dry'),
          'push.exclude': push_exclude,
          'push.matching-exclusions': push_matching_exclusions,
          'push.pattern-priority': push_pattern_priority,

@@ -868,8 +868,8 @@ fn push_url<H: HashKind>(
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
-    let checked = |session: Download<H>| {
-        if let Err(error) = verify_boundary(&shallow_path, &shallow) {
+    let checked = |session: Download<H>, deletions: Result<()>| {
+        if let Err(error) = deletions.and_then(|()| verify_boundary(&shallow_path, &shallow)) {
             session.finish().map_err(transfer::transport_error)?;
             return Err(error);
         }
@@ -925,7 +925,7 @@ fn push_url<H: HashKind>(
     }
     // Selection, lease checks and the outgoing pack must agree on where
     // history ends, even when discovery blocked behind another writer.
-    let mut session = checked(session)?;
+    let mut session = checked(session, Ok(()))?;
     let graph = || {
         if shallow.is_empty() {
             return ranges::history(ctx, &store);
@@ -1185,10 +1185,11 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    let before_send = |session| checked(session, plan.verify_deletions(&*refs, &changes));
     if let Some(plan) = child_plan
         && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
     {
-        session = checked(session)?;
+        session = before_send(session)?;
         plan.publish(ctx, opts.dry)?;
         if opts.recursion == Recursion::Only {
             session.finish().map_err(transfer::transport_error)?;
@@ -1215,7 +1216,7 @@ fn push_url<H: HashKind>(
             nonce.as_deref().map(|n| certificate::sign(ctx, url, n, push_options, &changes)).transpose()?;
         // A hook, submodule push or signer can run after the first check.
         let exit;
-        (reports, exit) = match checked(session)? {
+        (reports, exit) = match before_send(session)? {
             Download::Helper(batch) => batch.push(&changes, opts.atomic)?,
             Download::Bundle(_) => return Err(Error::unsupported("push to bundle")),
             Download::Wire(session) => session

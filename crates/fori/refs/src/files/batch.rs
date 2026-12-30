@@ -37,6 +37,36 @@ impl<H: HashKind> Pending<H> {
     }
 }
 impl<H: HashKind> Files<H> {
+    pub(super) fn presence(
+        &self,
+        names: &[RefName<'_>],
+        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Vec<bool>> {
+        // As with resolved candidates, a concurrent pack may prune loose refs
+        // only after publishing their replacements. Read the packed image last.
+        let mut missing = std::collections::HashSet::new();
+        let mut values = Vec::with_capacity(names.len());
+        for &name in names {
+            let raw = self.read_loose(name)?;
+            if raw.is_none() && name.split_scope().0 == Scope::Shared {
+                missing.insert(name);
+            }
+            values.push(raw);
+        }
+        let data = (!missing.is_empty()).then(packed_image).transpose()?;
+        let packed =
+            PackedRefs::select(data.as_deref().unwrap_or_default(), Some(&self.common), |n| missing.contains(&n))?;
+        Ok(names
+            .iter()
+            .zip(values)
+            .map(|(&name, raw)| {
+                let lookup = raw.is_none();
+                let target = raw.or_else(|| packed.get(name).map(|r| Target::Direct(r.id, r.peel)));
+                crate::store::observed(name, target, lookup).is_some()
+            })
+            .collect())
+    }
+
     fn pending(&self, raw: Option<Target<H>>) -> Result<Pending<H>> {
         let first = match raw {
             Some(Target::Direct(id, peel)) => return Ok(Pending::Direct(id, peel)),
@@ -166,6 +196,10 @@ impl<H: HashKind> Files<H> {
         Ok(Next::Done)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/presence.rs"]
+mod presence;
 
 #[cfg(test)]
 mod tests {

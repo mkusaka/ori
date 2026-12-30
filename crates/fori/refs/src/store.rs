@@ -101,6 +101,12 @@ pub trait RefStore<H: HashKind> {
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
 
+    /// Raw presence in input order, including dangling symbolic refs. Unlike
+    /// resolved candidate pages, a missing target does not mean a missing ref.
+    fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
+        names.iter().map(|&name| Ok(self.read(name)?.is_some())).collect()
+    }
+
     fn resolve(&self, name: RefName<'_>) -> Result<Resolved<H>> {
         Resolved::follow(name, self.read(name)?, |next| self.read(next))
     }
