@@ -811,7 +811,7 @@ impl Invocation {
         Ok(ExitStatus::Success)
     }
 
-    fn expires_with_gc(self) -> bool {
+    pub(super) fn expires_with_gc(self) -> bool {
         matches!(self.companion, Some(GcTask::Foreground { tasks, .. }) if tasks.iter().flatten().any(|(t, _)| *t == Task::Expire))
     }
 

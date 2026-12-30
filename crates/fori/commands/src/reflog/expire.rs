@@ -17,6 +17,18 @@ fn current_time() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs())
 }
 
+// GC skips the whole expiry pass, including ref-specific patterns, only when
+// both global limits parse to the epoch. An explicit expiry task still runs.
+pub(crate) fn gc_enabled(ctx: &Context<'_>) -> Result<bool> {
+    for key in ["gc.reflogexpire", "gc.reflogexpireunreachable"] {
+        let Some(raw) = ctx.repo.config.get(key) else { return Ok(true) };
+        if date(raw, current_time()?, None)? != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn cutoff(raw: &[u8], option: &str) -> Result<u64> {
     date(raw, current_time()?, Some(option))
 }
@@ -26,6 +38,8 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
         // Git's parse_expiry_date treats now as all, even for clock-skewed entries.
         b"all" | b"now" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
+        // A zero quantity leaves the local clock unchanged in approxidate.
+        b"0" | b"00" | b"@0" | b"@00" => return Ok(now),
         _ => (),
     }
     if let Some(stamp) = crate::prune::expiry_timestamp(raw)? {
@@ -238,6 +252,18 @@ impl<'a, H: HashKind> Policy<'a, H> {
 mod tests {
     use super::date;
     use fori_core::{Reason, Result};
+
+    #[test]
+    fn zero_expiry() -> Result<()> {
+        for raw in ["0", "00", "@0", "@00"] {
+            assert_eq!(date(raw.as_bytes(), 123, None)?, 123);
+        }
+        for raw in ["never", "false", "@0 +0000", "@0 -0700"] {
+            assert_eq!(date(raw.as_bytes(), 123, None)?, 0);
+        }
+        assert_eq!(date(b"now", 123, None)?, u64::MAX);
+        Ok(())
+    }
 
     #[test]
     fn numeric_expiry() -> Result<()> {
