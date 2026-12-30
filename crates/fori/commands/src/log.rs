@@ -325,10 +325,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             b"--ignore-missing" if !show => ignore_missing = true,
             b"--merge" => merge_selection_requested = true,
             b"--stdin" if !show => {
-                if stdin.is_some() {
+                if stdin.replace(walk.len()).is_some() {
                     return Err(Error::invalid("duplicate --stdin"));
                 }
-                stdin = Some(crate::rev_list::input::read(ctx, &mut walk)?);
             }
             [b'-', b'O', path @ ..] => {
                 diff.push(a.clone());
@@ -564,9 +563,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 output = true;
                 diff.push(a.clone());
             }
-            _ if let Some(path) = arg.strip_prefix(b"--output=") => {
-                destination = Some(ctx.cwd.join(std::ffi::OsStr::from_bytes(path)))
-            }
+            _ if let Some(path) = arg.strip_prefix(b"--output=") => destination = Some(path),
             b"--output-indicator-new" | b"--output-indicator-old" | b"--output-indicator-context" => {
                 diff.push(a.clone());
                 diff.push(iter.next().ok_or_else(|| Error::invalid("missing output indicator"))?.clone());
@@ -676,10 +673,19 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
         ));
     }
-    if let Some(paths) = &stdin {
-        crate::rev_list::input::append_paths(&mut walk, paths);
+    if destination.is_some() && (line_specs.is_empty() || show) {
+        return Err(Error::unsupported("log output outside line history"));
+    }
+    let destination =
+        destination.map(|name| crate::diff_tree::Destination::prepare(Some(ctx), &ctx.cwd, name)).transpose()?;
+    if let Some(at) = stdin {
+        // Bind even a later --output before reading, but keep --not scoped to the original position.
+        let tail = walk.split_off(at);
+        let paths = crate::rev_list::input::read(ctx, &mut walk)?;
+        walk.extend(tail);
+        crate::rev_list::input::append_paths(&mut walk, &paths);
         if !full_diff {
-            crate::rev_list::input::append_paths(&mut diff, paths);
+            crate::rev_list::input::append_paths(&mut diff, &paths);
         }
     }
     if fmt.date.is_empty() && fmt.style != b"reference" {
@@ -693,9 +699,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     if object.is_some() && (pickaxe || all) {
         return Err(Error::invalid("options cannot be used together"));
-    }
-    if destination.is_some() && (line_specs.is_empty() || show) {
-        return Err(Error::unsupported("log output outside line history"));
     }
     if all && pickaxe {
         diff.insert(0, "--pickaxe-all".into());
@@ -965,7 +968,7 @@ enum MergeDiff {
 }
 
 struct Options {
-    destination: Option<std::path::PathBuf>,
+    destination: Option<crate::diff_tree::Destination>,
     object: Option<Vec<u8>>,
     line_specs: Vec<Vec<u8>>,
     no_patch: bool,
@@ -2068,11 +2071,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             out.extend_from_slice(&row);
         }
     }
-    if let Some(path) = &opts.destination {
-        use std::io::Write;
-        let mut file = crate::diff_tree::output_file(path)?;
-        file.write_all(&out).map_err(output_error)?;
-        fori_core::close(file).map_err(output_error)?;
+    if let Some(destination) = &opts.destination {
+        destination.publish(&out)?;
     } else if defer {
         ctx.out.write_all(&out).map_err(output_error)?;
     }
