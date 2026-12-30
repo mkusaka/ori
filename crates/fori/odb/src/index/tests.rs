@@ -52,6 +52,16 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     checksum::<H>(&mut rev);
     fs::write(pack.with_extension("rev"), &rev)?;
     let index = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
+    let wide = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
+    let prepared = wide.prepare_lookups((0..128).map(Some))?;
+    // Both SHA-256 layouts exceed the one-cache limit; keep lazy paging.
+    if H::LEN == 32 {
+        assert_eq!(prepared, None);
+        assert_eq!(wide.bytes.bytes_read(), 1032 + H::LEN);
+    } else {
+        assert_eq!(prepared, Some(raw.len()));
+        assert_eq!(wide.bytes.bytes_read(), 1032 + H::LEN + raw.len());
+    }
     let row = 17391;
     let key = id::<H>(row)?;
     let pos = u64::from(offset(row));
@@ -177,6 +187,79 @@ fn promotion_retries_after_truncation() -> Test {
     drop(file);
     assert_eq!(table.all()?, bytes);
     assert_eq!(table.bytes_read(), bytes.len());
+    Ok(())
+}
+
+#[test]
+fn prepare_counts_only_distinct_nonempty_required_buckets() -> Test {
+    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let bytes = vec![0; 65537];
+    fs::write(file.path(), &bytes)?;
+    let table = Table::open(file.path())?.ok_or("missing table")?;
+    // Only the last 49 buckets have names, including the 0xff endpoint.
+    let counts = (1..=256u32).flat_map(|n| n.saturating_sub(207).to_be_bytes()).collect::<Vec<_>>();
+    let fan = Fanout::parse(&counts)?;
+    assert_eq!(fan.prepare(&table, (207..255).map(Some))?, None);
+    assert_eq!(fan.prepare(&table, (0..96).map(Some))?, None);
+    assert_eq!(fan.prepare(&table, (0..128).map(|_| Some(255)))?, None);
+    assert_eq!(fan.prepare(&table, (207..=255).map(|b| (b != 220).then_some(b)))?, None);
+    // A wide tail beyond the lookahead must not turn a narrow start eager.
+    assert_eq!(fan.prepare(&table, (0..=255).map(Some))?, None);
+    assert_eq!(table.bytes_read(), 0);
+    assert_eq!(fan.prepare(&table, (207..=255).map(Some))?, Some(bytes.len()));
+    assert_eq!(fan.prepare(&table, (207..=255).map(Some))?, None);
+    assert_eq!(table.bytes_read(), bytes.len());
+    Ok(())
+}
+
+#[test]
+fn incoming_collision_lookup_skips_redundant_bucket_reads() -> Test {
+    use fori_core::{FileMode, TempFile, hash_object};
+
+    fn blobs(first: u32, count: u32) -> Result<Vec<u8>> {
+        let mut wire = b"PACK\0\0\0\x02".to_vec();
+        wire.extend_from_slice(&count.to_be_bytes());
+        for i in first..first + count {
+            wire.push(0x34);
+            let mut state = zlib_rs::Deflate::new(1, true, 15);
+            crate::write::compress(&mut state, &i.to_be_bytes(), &mut wire)?;
+            crate::write::compress(&mut state, &[], &mut wire)?;
+        }
+        let mut hash = <Sha1 as HashKind>::File::default();
+        hash.update(&wire);
+        wire.extend_from_slice(hash.finish().as_bytes());
+        Ok(wire)
+    }
+
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = crate::ObjectStore::<Sha1>::open(&root, &Default::default())?;
+    let options = crate::ReceiveOptions::default();
+    // Just over the resident cutoff. One incoming object already exists.
+    store.receive_pack(blobs(0, 2400)?.as_slice(), &options)?;
+    let verified = store.receive(blobs(2399, 128)?.as_slice(), &options)?.verify(&mut &store)?;
+    let before = store.indexes(false)?;
+    let old = before.iter().next().ok_or("missing existing index")?;
+    let size = old.bytes.len();
+    let reads = old.bytes.bytes_read();
+    assert!(old.bytes.resident());
+    let installed = verified.install()?;
+    let mut walk = store.reader();
+    let header = |n: u32| hash_object::<Sha1>(ObjectKind::Blob, &n.to_be_bytes());
+    assert_eq!(walk.stored_header(&header(2400)?)?, (ObjectKind::Blob, 4));
+    for n in 0..128 {
+        assert_eq!(walk.stored_header(&header(n)?)?, (ObjectKind::Blob, 4));
+    }
+    let after = store.indexes(false)?;
+    let fresh = after.iter().find(|i| i.path == old.path).ok_or("lost existing index")?;
+    let walk_reads = fresh.bytes.bytes_read();
+    assert!(after.iter().any(|i| i.checksum == installed.checksum));
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+    assert!(fresh.bytes.resident());
+    fs::remove_dir_all(root)?;
+    eprintln!("index {size} bytes: verification {reads}, refreshed walk {walk_reads}");
+    assert_eq!(reads, 1032 + Sha1::LEN + size);
     Ok(())
 }
 

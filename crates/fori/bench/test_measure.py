@@ -1135,6 +1135,50 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visits(*bad)
 
+    def test_fetch_phase_trace(self):
+        import hour_compare as hc
+
+        start = dict(sid='client', event='cmd_name', name='fetch')
+        done = dict(sid='client', event='exit', code=0)
+        enter = dict(sid='client', thread='main', event='region_enter', category='odb', label='verify_received')
+        leave = dict(enter, event='region_leave', t_rel=.001234)
+        index = dict(start, event='data', category='odb', key='collision_index_bytes', value='412924')
+
+        def collect(*events):
+            row = {}
+            row['closure_objects'] = bench.fetch_visits(map(json.dumps, [start, *events, done]), row)
+            return row
+
+        self.assertEqual(collect(), {'closure_objects': []})
+        row = collect(dict(enter, sid='client/server'), dict(leave, thread='worker'), enter,
+                      dict(index, sid='client/server'), index, leave, enter, dict(leave, t_rel=0))
+        self.assertEqual(row['fetch_phases_us'], [['verify_received', 1234], ['verify_received', 0]])
+        self.assertEqual(row['collision_index_bytes'], [412924])
+        self.assertIn('collision index B: 412924', hc.receiver(row)[0])
+        for events in ((enter,), (leave,), (enter, enter), (enter, dict(leave, label='install_pack')),
+                       (enter, dict(leave, t_rel=-1)), (enter, dict(leave, t_rel=True)),
+                       (enter, dict(leave, t_rel=float('inf'))), (enter, dict(leave, t_rel=None))):
+            with self.assertRaisesRegex(ValueError, 'fetch phase'):
+                collect(*events)
+        for n in (0, 65536, 1048577, 'bad', True):
+            with self.assertRaisesRegex(ValueError, 'collision index'):
+                collect(dict(index, value=n))
+            with self.assertRaisesRegex(ValueError, 'collision index'):
+                hc.receiver(dict(row, collision_index_bytes=[n]))
+        for invalid in ([], [['walk_objects', True]], [['bad', 1]], [['install_pack', -1]], [None]):
+            with self.assertRaisesRegex(ValueError, 'fetch phase'):
+                hc.receiver(dict(row, fetch_phases_us=invalid))
+
+        def panel(cpu):
+            sample = dict(row, host=dict(cpu=cpu), calls={'pread64': 1})
+            return {'go/fetch-ssh-much': {'git': (1, sample), 'fori': (1, sample)}}
+
+        for cpu in ('A', 'B'):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hc.by_cpu(panel('A'), panel(cpu), True)
+            self.assertIn('collision index B: 412924', out.getvalue())
+            self.assertEqual(out.getvalue().count('verify_received=1234, verify_received=0'), 2 if cpu == 'A' else 0)
+
     def test_fetch_probe_is_untimed(self):
         from types import SimpleNamespace
 
@@ -1149,6 +1193,8 @@ class Measurement(unittest.TestCase):
                 observed.append((cmd[0], bool(trace)))
                 if trace:
                     events = [dict(event='cmd_name', name='fetch'),
+                              dict(event='region_enter', category='fetch', label='walk_objects', thread='main'),
+                              dict(event='region_leave', category='fetch', label='walk_objects', thread='main', t_rel=.00012),
                               dict(event='data', category='fetch', key='boundary_scan_reads', value='2'),
                               dict(event='data', category='fetch', key='boundary_scan_bytes', value='8000'),
                               dict(event='data', category='fetch', key='boundary_headers', value='29'),
@@ -1178,7 +1224,32 @@ class Measurement(unittest.TestCase):
             self.assertEqual(row['boundary_headers'], [29])
             self.assertEqual(row['boundary_scan_reads'], [2])
             self.assertEqual(row['boundary_scan_bytes'], [8000])
+            self.assertEqual(row['fetch_phases_us'], [['walk_objects', 120]])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_fetch_tail_budget(self):
+        import hour_compare as hc
+
+        def arm(before, service, after):
+            return dict(before_server_ns=before * 1000000, server_ns=service * 1000000,
+                        after_server_ns=after * 1000000, server_calls=1,
+                        wall_ns=(before + service + after) * 1000000)
+
+        name = 'go/fetch-ssh-little/plain'
+        pairs = [dict(a=arm(2, 5, 12), b=arm(1, 6, 17)),
+                 dict(a=arm(2, 5, 12), b=arm(2, 6, 13)),
+                 dict(a=arm(2, 5, 31), b=arm(3, 6, 33))]
+        jobs = [{name: dict(pairs=pairs[:2])}, {}, {name: dict(pairs=pairs[2:])}]
+        count, gaps, excess = hc.fetch_tail(name, jobs)
+        self.assertEqual(count, 3)
+        self.assertEqual(gaps, [0, 1, 8 / 3, 11 / 3])
+        self.assertEqual(excess, 2)  # paired excesses are 4, 1 and 2, not a difference of medians
+        for change in [dict(server_calls=2), dict(after_server_ns=1)]:
+            broken = copy.deepcopy(jobs)
+            broken[-1][name]['pairs'][0]['b'].update(change)
+            self.assertIsNone(hc.fetch_tail(name, broken))
+        del pairs[0]['a']['after_server_ns'], pairs[0]['a']['before_server_ns']
+        self.assertIsNone(hc.fetch_tail(name, jobs))
 
     def test_service_gaps(self):
         import join

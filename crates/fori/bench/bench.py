@@ -421,9 +421,17 @@ def pack_members(result):
         return result
 
 
+FETCH_PHASES = {
+    'odb': ('verify_received', 'install_loose', 'install_pack'),
+    'fetch': ('negative_trees', 'walk_objects', 'boundary_lookup', 'boundary_sort', 'boundary_parse', 'boundary_retry'),
+}
+
+
 def fetch_visits(events, boundary=None):
     # The server and its helpers may append events before the client flushes.
     root = None
+    phases = []
+    active = None
     visits = []
     exited = False
     for line in events:
@@ -437,7 +445,26 @@ def fetch_visits(events, boundary=None):
             root = sid
         if root is None or sid != root:
             continue
-        if event['event'] == 'data' and event.get('category') == 'fetch':
+        category, label = event.get('category'), event.get('label')
+        if event.get('thread') == 'main' and label in FETCH_PHASES.get(category, ()):
+            if event['event'] == 'region_enter':
+                if active is not None:
+                    raise ValueError('overlapping fetch phases')
+                active = label
+            elif event['event'] == 'region_leave':
+                seconds = event.get('t_rel')
+                if (active != label or type(seconds) not in (float, int)
+                        or not 0 <= seconds < float('inf')):
+                    raise ValueError('invalid fetch phase')
+                phases.append([label, round(seconds * 1e6)])
+                active = None
+        if event['event'] == 'data' and category == 'odb' and event.get('key') == 'collision_index_bytes':
+            value = event['value']
+            if not str(value).isdecimal() or not 65536 < int(value) <= 1048576:
+                raise ValueError('invalid collision index length')
+            if boundary is not None:
+                boundary.setdefault('collision_index_bytes', []).append(int(value))
+        if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
             if key in ('closure_objects', 'boundary_blob_edges', 'boundary_headers',
                        'boundary_scan_reads', 'boundary_scan_bytes'):
@@ -452,6 +479,10 @@ def fetch_visits(events, boundary=None):
             exited = True
     if not exited:
         raise ValueError('missing successful fetch client trace')
+    if active is not None:
+        raise ValueError('unfinished fetch phase')
+    if phases and boundary is not None:
+        boundary['fetch_phases_us'] = phases
     return visits
 
 

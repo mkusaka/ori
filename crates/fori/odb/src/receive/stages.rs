@@ -46,6 +46,7 @@ impl<'a, H: HashKind> Received<'a, H> {
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
+        let _verify = fori_core::trace::region("odb", "verify_received");
         let mut progress = self.pending.finish()?.unwrap_or_default();
         if !progress.items.is_empty() {
             self.batch.items = progress.items;
@@ -131,6 +132,7 @@ impl<H: HashKind> Verified<'_, H> {
     /// Publish small transfers as individual loose objects. Never retain a
     /// second copy of the incoming pack or publish a partially decoded set.
     pub fn install_loose(self) -> Result<Vec<u8>> {
+        let _install = fori_core::trace::region("odb", "install_loose");
         let Received { source, batch, store, options, .. } = self.0;
         if options.promisor.is_some() || options.keep.is_some() {
             return Err(Error::invalid("a pack marker requires packed installation"));
@@ -174,6 +176,7 @@ impl<H: HashKind> Verified<'_, H> {
         Ok(batch.tail)
     }
     pub fn install(self) -> Result<ReceivedPack<H>> {
+        let _install = fori_core::trace::region("odb", "install_pack");
         let Received { source, batch, options, store, .. } = self.0;
         let temp = match source {
             Source::Incoming(temp) => Some(temp),

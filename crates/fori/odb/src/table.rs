@@ -220,6 +220,30 @@ impl Fanout {
     pub(super) fn buckets(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
         (0..=u8::MAX).zip(self.0.iter().skip(1).copied())
     }
+    /// Skip the initial page reads only if the batch will cross the normal
+    /// promotion threshold. Cap speculation at one cache worth of data, so
+    /// every nonempty bucket here also fits the paged search path.
+    pub(super) fn prepare(
+        &self,
+        data: &Table,
+        buckets: impl ExactSizeIterator<Item = Option<u8>>,
+    ) -> Result<Option<usize>> {
+        if buckets.len() <= PROMOTE || data.resident() || data.len() > MAX_BUCKET {
+            return Ok(None);
+        }
+        let mut seen = [false; 256];
+        let mut distinct = 0;
+        for byte in buckets.take(2 * PROMOTE).flatten() {
+            let i = usize::from(byte);
+            if self.0[i] != self.0[i + 1] && !std::mem::replace(&mut seen[i], true) {
+                distinct += 1;
+                if distinct > PROMOTE {
+                    return Ok(Some(data.all()?.len()));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub(super) fn search(&self, data: &Table, key: &[u8], first: usize, stride: usize) -> Result<(usize, bool)> {
         let bucket = usize::from(*key.first().ok_or_else(bad)?);
         let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;

@@ -274,6 +274,7 @@ impl<H: HashKind> ObjectStore<H> {
     /// Return distinct header parses, or None to retry individually.
     pub fn packed_blob_headers(&self, ids: &[Id<H>]) -> Result<Option<usize>> {
         let Some((first, rest)) = ids.split_first() else { return Ok(Some(0)) };
+        let lookup = fori_core::trace::region("fetch", "boundary_lookup");
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
         for index in catalog.iter() {
@@ -290,8 +291,12 @@ impl<H: HashKind> ObjectStore<H> {
                 let Some(offset) = index.find(id)? else { return Ok(None) };
                 offsets.push(offset);
             }
+            drop(lookup);
+            let sort = fori_core::trace::region("fetch", "boundary_sort");
             offsets.sort_unstable();
             offsets.dedup();
+            drop(sort);
+            let _headers = fori_core::trace::region("fetch", "boundary_parse");
             let Some((parsed, calls, bytes)) = blob_headers(index, &file, end, offsets)? else { return Ok(None) };
             if catalog.changed() || !fs::metadata(&index.path).is_ok_and(|m| stamp == m.into()) {
                 return Ok(None);
