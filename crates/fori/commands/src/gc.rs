@@ -3,7 +3,7 @@
 use crate::effects::hooks::{Hook, Outcome};
 use crate::maintenance::{GcTask, background};
 use crate::prune_packed::{Stamp, catalogs};
-use crate::{Context, ExitStatus, commit_graph, maintenance, prune, reflog, repack};
+use crate::{Context, ExitStatus, commit_graph, maintenance, prune, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
@@ -209,7 +209,7 @@ fn collect<H: HashKind>(
             let Some(run) = invocation else { return Ok(ExitStatus::Success) };
             return match run.companion {
                 Some(GcTask::Graph { threshold, .. }) => write_graph(ctx, threshold, invocation),
-                Some(GcTask::PackRefs { .. }) => run.pack_only::<H>(ctx),
+                Some(GcTask::Foreground { task, .. }) => maintenance::group::<H>(ctx, run, &[task]),
                 None => Ok(ExitStatus::Success),
             };
         };
@@ -521,11 +521,13 @@ fn finish_collection<H: HashKind>(
         Some((prepared, horizon, temporary))
     };
     let _maintenance = if let Some(task) = invocation {
-        let status = task.check_graph(ctx)?;
+        let status = task.check_companion(ctx)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+        // The scheduling hook may have started an operation before GC packs refs.
+        task.check_log_roots(ctx)?;
         Some(lock)
     } else {
         if opts.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
@@ -554,10 +556,10 @@ fn finish_collection<H: HashKind>(
         );
     };
     if opts.auto && !opts.quiet && !auto_task {
-        announce(opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?));
+        announce(opts.detach.unwrap_or(ctx.repo.config.boolean("gc.autodetach", true)?));
     }
     if let Some(task) = invocation
-        && task.pack_with_gc::<H>(ctx, false)? != ExitStatus::Success
+        && task.foreground_with_gc::<H>(ctx, false)? != ExitStatus::Success
     {
         return Ok(ExitStatus::Failure);
     }
@@ -572,9 +574,10 @@ fn finish_collection<H: HashKind>(
         }
     }
     if expire_logs {
-        let args = ["expire".into(), "--all".into()];
-        fori_core::trace::builtin("reflog", &args);
-        let status = reflog::run(ctx, &args);
+        if let Some(task) = invocation {
+            task.check_log_roots(ctx)?;
+        }
+        let status = maintenance::expire_logs(ctx);
         if !matches!(status, Ok(ExitStatus::Success)) {
             let completed = if pack_refs { "preflight and pack-refs" } else { "preflight" };
             eprintln!("error: gc: {completed} completed; reflog expiry failed; repack and prune not run");
@@ -583,7 +586,7 @@ fn finish_collection<H: HashKind>(
     }
     drop(foreground);
     if let Some(task) = invocation
-        && task.pack_with_gc::<H>(ctx, true)? != ExitStatus::Success
+        && task.foreground_with_gc::<H>(ctx, true)? != ExitStatus::Success
     {
         return Ok(ExitStatus::Failure);
     }

@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Task {
+pub(super) enum Task {
     Prefetch,
     Graph,
     Loose,
@@ -289,10 +289,8 @@ pub(super) fn automatic<H: fori_core::HashKind>(
 
 fn check_combination(tasks: &[Task]) -> Result<()> {
     if tasks.contains(&Task::Gc)
-        && !matches!(
-            tasks,
-            [Task::Gc] | [Task::Gc, Task::Graph | Task::PackRefs] | [Task::Graph | Task::PackRefs, Task::Gc]
-        )
+        && tasks.len() > 1
+        && !(tasks.len() == 2 && tasks.iter().any(|t| matches!(t, Task::Graph | Task::PackRefs | Task::Expire)))
     {
         return Err(Error::unsupported("combined maintenance tasks"));
     }
@@ -305,9 +303,13 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
-        [Task::PackRefs, Task::Gc] | [Task::Gc, Task::PackRefs] => {
+        [task, Task::Gc] | [Task::Gc, task] if matches!(task, Task::PackRefs | Task::Expire) => {
             let after = tasks[0] == Task::Gc;
-            let companion = (after || run.pack_due::<H>(ctx)?).then_some(GcTask::PackRefs { after });
+            let enabled = !run.auto
+                || *task != Task::Expire
+                || ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)? != 0;
+            let companion = (enabled && (after || !run.auto || needed::<H>(ctx, &[*task])?))
+                .then_some(GcTask::Foreground { task: *task, after });
             gc::maintenance(ctx, Invocation { companion, ..run })
         }
         [Task::Graph, Task::Gc] | [Task::Gc, Task::Graph] => {
@@ -487,7 +489,39 @@ fn pack_refs_task(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
     }
 }
 
-fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
+fn protected_logs(ctx: &Context<'_>) -> Result<bool> {
+    Ok(crate::prune::incomplete_history(ctx)? || crate::prune::sequencing(ctx)?)
+}
+
+fn check_expiry(ctx: &mut Context<'_>, run: Invocation) -> Result<ExitStatus> {
+    if run.companion.is_some() && protected_logs(ctx)? {
+        return Err(Error::unsupported("reflog expiry with incomplete gc roots"));
+    }
+    ctx.repo.layout.check_ref_writer()?;
+    reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])
+}
+
+pub(super) fn expire_logs(ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    let args = ["expire".into(), "--all".into()];
+    fori_core::trace::builtin("reflog", &args);
+    reflog::run(ctx, &args)
+}
+
+fn expire_task(ctx: &mut Context<'_>, run: Invocation) -> Result<ExitStatus> {
+    run.check_log_roots(ctx)?;
+    let _task = fori_core::trace::region("maintenance foreground", "reflog-expire");
+    let status = expire_logs(ctx)?;
+    if status != ExitStatus::Success {
+        eprintln!("error: task 'reflog-expire' failed");
+    }
+    Ok(status)
+}
+
+pub(super) fn group<H: fori_core::HashKind>(
+    ctx: &mut Context<'_>,
+    run: Invocation,
+    tasks: &[Task],
+) -> Result<ExitStatus> {
     let worktrees_only = run.auto && tasks == [Task::Worktrees];
     if !worktrees_only {
         preflight_refs::<H>(ctx)?;
@@ -499,7 +533,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     let worktrees = if tasks.contains(&Task::Worktrees) { gc::worktrees(ctx, run.auto)? } else { None };
     let expire = tasks.contains(&Task::Expire) && (!run.auto || expire_due::<H>(ctx)?);
     if expire {
-        let status = reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])?;
+        let status = check_expiry(ctx, run)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -557,7 +591,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     }
     // Git evaluates the auto condition before scheduling a foreground
     // task, even when another task already qualified the whole run.
-    let pack_refs = tasks.contains(&Task::PackRefs) && run.pack_due::<H>(ctx)?;
+    let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
     if run.auto && !loose && !incremental && packs.is_none() && !expire && !cleanup && worktrees.is_none() {
         if !pack_refs && graph.is_none() {
             return Ok(ExitStatus::Success);
@@ -573,12 +607,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     for task in tasks {
         let status = match task {
             Task::PackRefs if pack_refs => pack_refs_task(ctx, run.auto)?,
-            Task::Expire if expire => {
-                let _task = fori_core::trace::region("maintenance foreground", "reflog-expire");
-                let args = ["expire".into(), "--all".into()];
-                fori_core::trace::builtin("reflog", &args);
-                reflog::run(ctx, &args)?
-            }
+            Task::Expire if expire => expire_task(ctx, run)?,
             _ => continue,
         };
         if status != ExitStatus::Success {
@@ -701,7 +730,7 @@ pub(super) struct Permit {
 #[derive(Clone, Copy)]
 pub(super) enum GcTask {
     Graph { threshold: usize, after: bool },
-    PackRefs { after: bool },
+    Foreground { task: Task, after: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -713,32 +742,43 @@ pub(super) struct Invocation {
     pub(super) companion: Option<GcTask>,
 }
 impl Invocation {
-    pub(super) fn pack_only<H: fori_core::HashKind>(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
-        group::<H>(ctx, self, &[Task::PackRefs])
-    }
-
-    pub(super) fn pack_with_gc<H: fori_core::HashKind>(self, ctx: &mut Context<'_>, after: bool) -> Result<ExitStatus> {
-        if !matches!(self.companion, Some(GcTask::PackRefs { after: phase }) if phase == after) {
+    pub(super) fn foreground_with_gc<H: fori_core::HashKind>(
+        self,
+        ctx: &mut Context<'_>,
+        after: bool,
+    ) -> Result<ExitStatus> {
+        let Some(GcTask::Foreground { task, after: phase }) = self.companion else { return Ok(ExitStatus::Success) };
+        if phase != after {
             return Ok(ExitStatus::Success);
         }
-        // GC may itself have packed refs. Sample the later task against the new store.
+        // GC may itself have packed refs or expired logs. Resample against the new store.
         let changed = |err: Error| match err.reason() {
             Reason::Unsupported(_) => Error::invalid("ref storage changed during maintenance"),
             _ => err,
         };
-        if !after || self.pack_due::<H>(ctx).map_err(changed)? {
-            pack_refs_task(ctx, self.auto).map_err(changed)
-        } else {
-            Ok(ExitStatus::Success)
+        if after && self.auto && !needed::<H>(ctx, &[task]).map_err(changed)? {
+            return Ok(ExitStatus::Success);
         }
+        match task {
+            Task::PackRefs => pack_refs_task(ctx, self.auto),
+            Task::Expire => expire_task(ctx, self),
+            _ => Err(Error::invalid("invalid foreground gc task")),
+        }
+        .map_err(changed)
     }
 
-    fn pack_due<H: fori_core::HashKind>(self, ctx: &Context<'_>) -> Result<bool> {
-        Ok(!self.auto || needed::<H>(ctx, &[Task::PackRefs])?)
+    pub(super) fn check_log_roots(self, ctx: &Context<'_>) -> Result<()> {
+        if matches!(self.companion, Some(GcTask::Foreground { task: Task::Expire, .. })) && protected_logs(ctx)? {
+            return Err(Error::invalid("gc roots changed before reflog expiry"));
+        }
+        Ok(())
     }
 
-    // Validate the split writer before foreground GC publishes refs or logs.
-    pub(super) fn check_graph(self, ctx: &Context<'_>) -> Result<ExitStatus> {
+    // Validate companion writers before foreground GC publishes refs or logs.
+    pub(super) fn check_companion(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
+        if matches!(self.companion, Some(GcTask::Foreground { task: Task::Expire, .. })) {
+            return check_expiry(ctx, self);
+        }
         let Some(GcTask::Graph { threshold, .. }) = self.companion else { return Ok(ExitStatus::Success) };
         let check = Self { phase: Phase::Check, child: false, ..self };
         GraphTask { threshold, run: Some(check) }.write(ctx)
