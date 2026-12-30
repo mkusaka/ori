@@ -67,9 +67,12 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: python3 -B -m unittest discover -s crates/fori/ci -p test_control_jobs.py -v
   tests:
     if: *check
-    timeout-minutes: 45
+    # Keep the original test budget in addition to the controls and upload.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && 80 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,19 +84,44 @@ jobs:
     runs-on: *platform
     steps:
       - *checkout
-      - uses: ./crates/fori/ci
+      - id: native
+        uses: ./crates/fori/ci
         env: &functional
           FORI_FUNCTIONAL_ONLY: 'true'
         with:
           mode: tests
-      - working-directory: crates/fori
+      # Main keeps its early independent verdict; PRs keep their check names.
+      - id: mutations
+        name: &control-name Run bash crates/fori/ci/compare.sh controls
+        if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
+        timeout-minutes: 30
+        run: &mutations |
+          if [[ -e controls.txt || -L controls.txt ]]; then
+            echo 'Unexpected controls.txt before running controls' >&2
+            exit 1
+          fi
+          echo 'started=true' >> "$GITHUB_OUTPUT"
+          bash crates/fori/ci/compare.sh controls
+          test -s controls.txt
+      - &publish-controls
+        if: ${{ !cancelled() && steps.mutations.outputs.started == 'true' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: controls-${{ matrix.os }}
+          if-no-files-found: error
+          path: controls.txt
+      - id: workspace
+        timeout-minutes: 45
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        working-directory: crates/fori
         env:
           FORI_REFS_STRESS: 1
           FORI_TEXT_MERGES: 3072
           FORI_EXTENDED_MUTATIONS: 1
         run: cargo test --locked --workspace --no-fail-fast
       - name: Diagnose static account lookup on config failure
-        if: failure() && runner.os == 'Linux'
+        if: failure() && runner.os == 'Linux' && (steps.native.outcome != 'success' || steps.workspace.outcome == 'failure')
         working-directory: crates/fori
         shell: bash
         run: |
@@ -460,7 +488,7 @@ jobs:
           if-no-files-found: error
           path: ${{ steps.compare.outputs.report }}
   controls:
-    if: *check
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -473,13 +501,10 @@ jobs:
         with:
           mode: controls
         env: *functional
-      - run: bash crates/fori/ci/compare.sh controls
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: controls-${{ matrix.os }}
-          if-no-files-found: ignore
-          path: controls.txt
+      - id: mutations
+        name: *control-name
+        run: *mutations
+      - *publish-controls
   static-tools:
     if: &counts github.event_name != 'push' || github.ref != 'refs/heads/main'
     timeout-minutes: 25

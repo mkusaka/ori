@@ -36,6 +36,24 @@ assigned job intervals, not live machine counts or billing. A disconnect can
 leave an interval open long after execution stopped. Check actual memory and
 disk diagnostics before attributing a loss to resource exhaustion.
 
+## Find mutation controls in a check run
+
+On a dedicated `fori-ci/check*` push or a scheduled check, look in **tests**
+for each platform's `Run bash crates/fori/ci/compare.sh controls` step and
+its `controls-<os>` artifact. The standalone controls job is intentionally
+skipped. Main pushes and pull requests still run the separate controls job.
+Manual work counts run neither. Compare the logical OS and head revision,
+not just the number of completed jobs.
+
+Controls run before workspace tests and have their own 30-minute step and
+five-minute upload limit. A failed control can still produce a partial
+`controls.txt`. Require a successful step and upload; neither a green
+workspace test nor the mere presence of a file proves detection. Conversely,
+check workspace and optional HTTP test results even if controls failed.
+An unsuccessful shared native setup leaves both controls and workspace
+coverage missing. The Linux configuration diagnostic is for setup or
+workspace failures, not a control mismatch or artifact delivery failure.
+
 ## Measure an existing run
 
 ```sh
