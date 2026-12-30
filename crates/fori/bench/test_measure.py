@@ -170,6 +170,85 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "found 19"):
                 count.stabilize_indexes("status-20")
 
+    def test_candidate_identity(self):
+        import hashlib
+        import hour_compare as hc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'candidate'
+            binary.write_bytes(b'first')
+            link = binary.with_name('release')
+            link.symlink_to(binary.name)
+            first = dict(host=bench.machine(link))
+            binary.write_bytes(b'second')
+            second = dict(host=bench.machine(link))
+        self.assertEqual(hc.candidate([first, first]), hashlib.sha256(b'first').hexdigest())
+        self.assertEqual(hc.candidate([second]), hashlib.sha256(b'second').hexdigest())
+        self.assertEqual(hc.candidate([{}, dict(host={})]), 'not recorded')
+        for other in [second, {}, dict(host={})]:
+            with self.assertRaisesRegex(ValueError, 'mixed or incomplete'):
+                hc.candidate([first, other])
+        for digest in [None, 1, 'a' * 63, 'x' * 64, 'a' * 64 + '\n']:
+            with self.assertRaisesRegex(ValueError, 'invalid candidate'):
+                hc.candidate([dict(host=dict(candidate_sha256=digest))])
+
+    def test_hosted_schedule(self):
+        import hour_compare as hc
+
+        run = 10, 'b' * 40
+
+        def stamp(second):
+            return f'2026-01-01T00:00:{second:02}Z'
+
+        def job(n, name):
+            steps = [dict(name='Run ./crates/fori/ci', started_at=stamp(11), completed_at=stamp(16)),
+                     dict(name='Run bash crates/fori/ci/compat_clients.sh restore-bench'),
+                     dict(name='Run actions/upload-artifact@version', completed_at=stamp(20 + n))]
+            return dict(id=n, run_id=run[0], head_sha=run[1], name=name, labels=['ubuntu-24.04-arm'],
+                        runner_group_id=0, status='completed', conclusion='success',
+                        created_at=stamp(5), started_at=stamp(5 + n), completed_at=stamp(25),
+                        steps=[dict(s, conclusion='success') for s in steps])
+
+        jobs = [dict(job(0, 'profile-tools'), created_at=stamp(1), completed_at=stamp(5), steps=[])]
+        jobs.extend(job(i, f'transfer ({size})') for i, size in enumerate(('small', 'go', 'go-200'), 1))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def check(snapshot, panel='transfer', missing=0):
+                inventory = dict(jobs=snapshot, total_count=len(snapshot) + missing)
+                (root / 'jobs.json').write_text(json.dumps(inventory))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    hc.schedule(root, panel, run)
+                return out.getvalue()
+
+            result = check(jobs[::-1])
+            self.assertIn('profile-tools 0: wait 4s', result)
+            self.assertIn('wait median/max 2/3s, CI action median 5s, first job creation to last upload 22s', result)
+            with self.assertRaisesRegex(ValueError, 'incomplete job snapshot'):
+                check(jobs, missing=1)
+            for snapshot in (jobs[1:], jobs[:-1], jobs + jobs[:1], jobs + jobs[1:2]):
+                with self.assertRaises(ValueError):
+                    check(snapshot)
+            for change in [dict(run_id=11), dict(head_sha='c' * 40), dict(id=2), dict(labels=['other']),
+                           dict(runner_group_id=1), dict(status='in_progress'), dict(conclusion='cancelled'),
+                           dict(started_at=stamp(4)), dict(completed_at=stamp(19)), dict(steps=[])]:
+                with self.assertRaises(ValueError):
+                    check([*jobs[:-1], dict(jobs[-1], **change)])
+
+            for system, matrix, build in [('ubuntu-24.04-arm', 'sample', 'linux-tools'),
+                                          ('macos-26', 'sample-macos', 'macos-tools')]:
+                samples = [dict(jobs[0], name=build, labels=[system])]
+                for i in range(1, 6):
+                    for shard in shards.hour():
+                        name = f"{matrix} ({system}, {i}, 20, {shard['id']}, {shard['size']}, ...)"
+                        samples.append(dict(job(1, name), id=len(samples), labels=[system]))
+                self.assertIn(f'10 hosted {system} jobs', check(samples, system))
+                with self.assertRaisesRegex(ValueError, 'duplicate job'):
+                    check([*samples[:-1], samples[1]], system)
+                legacy = [dict(s, name=s['name'].replace('sample-macos', 'sample'), steps=s['steps'][::2])
+                          for s in samples[1:]]
+                self.assertIn(f'10 hosted {system} jobs', check(legacy, system))
+
     def test_hour_comparison_inputs(self):
         import hashlib
         import hour_compare
@@ -258,6 +337,20 @@ class Measurement(unittest.TestCase):
             reads['.pack']['over_4k']['repeated_bytes'] = 102
             with self.assertRaisesRegex(ValueError, 'invalid large pack reads'):
                 hour_compare.receiver(new[name]['fori'][1])
+            for rows in data.values():
+                for row in rows:
+                    row['host'] = dict(cpu=row['size'], candidate_sha256='a' * 64)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hour_compare.load(None, 'transfer')
+            self.assertIn('candidate SHA-256: ' + 'a' * 64, out.getvalue())
+            for row in data['small']:
+                row['host']['candidate_sha256'] = 'b' * 64
+            with self.assertRaisesRegex(ValueError, 'mixed or incomplete'):
+                hour_compare.load(None, 'transfer')
+            for row in data['go'][:2]:
+                row['host']['cpu'] = 'another model'
+            with self.assertRaisesRegex(ValueError, 'inconsistent CPU'):
+                hour_compare.load(None, 'transfer')
             data['go'].pop()
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
@@ -282,6 +375,17 @@ class Measurement(unittest.TestCase):
             hc.by_cpu({'go/op': unknown}, {'go/op': unknown}, True)
         compare.assert_not_called()
         self.assertIn('No CPU match: go/op', out.getvalue())
+
+        def transfer(cpu, calls):
+            return {side: (None, dict(host=dict(cpu=cpu), calls=dict(pread64=calls))) for side in ('git', 'fori')}
+
+        name = 'go/fetch-ssh-little'
+        for model in ('B', None):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hc.by_cpu({name: transfer('A', 7)}, {name: transfer(model, 4)}, True)
+            self.assertIn(f'|{name}|7 → 4|', out.getvalue())
+            self.assertNotIn('Git ms', out.getvalue())
+            self.assertNotIn('Old ×', out.getvalue())
 
     def test_hour_comparison_deltas(self):
         import hour_compare

@@ -167,7 +167,7 @@ def operations(size):
 
 def profile(args, root):
     bench.environment(root)
-    host = bench.machine()
+    host = bench.machine(args.b)
     repo = bench.fixture(args.size, root, args.cache)
     exe = None if args.smoke else bench.launcher(root)
     for _, label, _, data, command, save in bench.workloads(repo, root, operations(args.size)):
