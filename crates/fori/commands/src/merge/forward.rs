@@ -33,7 +33,7 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, branch: &[u8]) -> Result<PullDef
 
 impl PullDefaults {
     pub(crate) fn check<'a, H: HashKind>(&'a self, ctx: &Context<'_>, args: &'a [OsString]) -> Result<CheckedPull<'a>> {
-        let opts = options::parse(ctx, &self.0, args)?;
+        let opts = options::parse(ctx, &self.0, args, || Err(Error::invalid("missing pull merge target")))?;
         if requires_staged_refusal(&opts) {
             return Err(Error::unsupported("pull merge strategy"));
         }
@@ -175,7 +175,22 @@ fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<Fetched<H>> {
     Ok(selected)
 }
 
-fn unknown<H: HashKind>(store: &dyn fori_refs::RefStore<H>, name: &[u8]) -> Result<ExitStatus> {
+fn source<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn fori_refs::RefStore<H>,
+    objects: &fori_odb::ObjectStore<H>,
+    name: &[u8],
+) -> Result<Option<revision::Revision<H>>> {
+    let resolved = if name.starts_with(b":/") {
+        ranges::commit(ctx, objects, name).map(|id| revision::Revision { id, name: None, mode: None })
+    } else {
+        revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)
+    };
+    match resolved {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => (),
+        result => return result.map(Some),
+    }
+
     let mut suggestions = Vec::new();
     ranges::ref_pages(store, b"refs/remotes/", |page| {
         for row in page.rows() {
@@ -194,7 +209,7 @@ fn unknown<H: HashKind>(store: &dyn fori_refs::RefStore<H>, name: &[u8]) -> Resu
     for suggestion in suggestions {
         eprintln!("\t{}", String::from_utf8_lossy(&suggestion));
     }
-    Ok(ExitStatus::Failure)
+    Ok(None)
 }
 
 fn report_collision(path: &[u8]) {
@@ -294,7 +309,11 @@ fn standalone<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<E
         }
         return Ok(ExitStatus::Success);
     }
-    let opts = options::parse(ctx, &defaults, args)?;
+    let targets = &mut Vec::new();
+    let opts = options::parse(ctx, &defaults, args, || {
+        *targets = options::upstream(&ctx.repo.config, &*store, &resolved.name)?;
+        Ok(targets)
+    })?;
     execute(ctx, store, resolved, opts, None, false)
 }
 
@@ -346,7 +365,9 @@ fn execute<H: HashKind>(
             return Err(Error::unsupported("recursive or mixed FETCH_HEAD octopus"));
         }
         let before = resolved.id.ok_or_else(|| Error::invalid("Cannot merge multiple branches into empty head."))?;
-        let group = octopus::group(ctx, &objects, before, &resolved.name, &opts, tips)?;
+        let Some(group) = octopus::group(ctx, &*store, &objects, before, &resolved.name, &opts, tips)? else {
+            return Ok(ExitStatus::Failure);
+        };
         if opts.action.is_none() {
             let names = if group.names.is_empty() {
                 group.raw.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ").into_bytes()
@@ -389,17 +410,7 @@ fn execute<H: HashKind>(
     }
     // Pin both the unpeeled tag and its commit once. Reading a moving ref
     // again could put a different object into MERGE_HEAD than we verified.
-    let resolved_source = if name.starts_with(b":/") {
-        ranges::commit(ctx, &objects, name).map(|id| revision::Revision { id, name: None, mode: None })
-    } else {
-        revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)
-    };
-    let source = match resolved_source {
-        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
-            return unknown(&*store, name);
-        }
-        result => result?,
-    };
+    let Some(source) = source(ctx, &*store, &objects, name)? else { return Ok(ExitStatus::Failure) };
     if reduced.is_some_and(|id| id != source.id) {
         return Err(Error::invalid("merge source changed during reduction"));
     }

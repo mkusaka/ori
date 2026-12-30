@@ -809,6 +809,166 @@ def suppress_destination(r):
     r.setup('merge', '--abort')
 
 
+def upstream_merge(mode):
+    def run(r):
+        divergence(r, mode == 'conflict')
+        branch = 'main'
+        if mode == 'dotted':
+            branch = 'release.V2'
+            r.setup('branch', '-m', branch)
+        if mode in ('ff', 'no-ff'):
+            r.setup('reset', '--hard', 'HEAD^')
+        if mode == 'unborn':
+            r.setup('switch', '--orphan', 'empty')
+            branch = 'empty'
+        key = 'branch.'+branch
+        target = 'refs/heads/topic'
+        source = 'topic' if mode == 'short' else target
+        remote = '.'
+        if mode in ('remote', 'exact', 'order', 'dot-fetch', 'shorthand'):
+            remote = '.' if mode == 'dot-fetch' else 'server.one'
+            target = 'refs/remotes/server/topic'
+            mapping = '+refs/heads/*:refs/remotes/server/*'
+            if mode == 'exact':
+                target = 'refs/heads/copy'
+                mapping = source+':'+target
+            if mode == 'shorthand':
+                mapping = source+':server/topic'
+            r.setup('update-ref', target, 'topic')
+            r.setup('config', 'remote.'+remote+'.fetch', mapping)
+            if mode == 'order':
+                r.setup('config', '--add', 'remote.'+remote+'.fetch', source+':refs/heads/main')
+        if mode == 'tag':
+            r.setup('tag', 'release', 'topic')
+            source, target = 'release', 'refs/tags/release'
+        if mode == 'options':
+            r.setup('config', key+'.mergeoptions', '--no-stat --no-edit')
+        if mode == 'override':
+            r.setup('config', key+'.remote', 'other')
+        r.setup('config', '--add', key+'.remote', remote)
+        r.setup('config', key+'.merge', source)
+        r.env['GIT_MERGE_AUTOEDIT'] = 'no'
+        args = {'ff': ['--ff-only'], 'no-ff': ['--no-ff'], 'end': ['--'], 'squash': ['--squash'],
+                'pending': ['--no-commit'], 'override': ['--no-stat', '-m', 'joined']}.get(mode, [])
+        yield step('merge', *args)
+        if mode == 'squash':
+            assert r.setup('diff', '--cached', '--name-only') == b'topic\n'
+            assert not (r.root/'.git/MERGE_HEAD').exists()
+            return
+        if mode in ('pending', 'conflict'):
+            assert (r.root/'.git/MERGE_HEAD').read_bytes() == r.setup('rev-parse', 'topic')
+            if mode == 'conflict':
+                yield step('merge', '--abort')
+                assert (r.root/'file').read_bytes() == b'main\n'
+                return
+            r.env['GIT_EDITOR'] = ':'
+            yield step('merge', '--continue')
+        if mode in ('ff', 'unborn'):
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic')
+        else:
+            assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+            if mode not in ('override', 'shorthand'):
+                assert target.encode() in r.setup('log', '-1', '--format=%s')
+        if mode not in ('unborn', 'pending'):
+            name = 'server/topic' if mode == 'shorthand' else target
+            assert r.setup('reflog', '-1', '--format=%gs').startswith(b'merge '+name.encode()+b':')
+    return run
+
+
+def upstream_group(mode):
+    def run(r):
+        next(merge_octopus_progress(r))
+        r.env['GIT_MERGE_AUTOEDIT'] = 'no'
+        remote = mode == 'remote'
+        r.setup('config', 'branch.main.remote', 'server' if remote else '.')
+        if remote:
+            r.setup('config', 'remote.server.fetch', '+refs/heads/*:refs/remotes/server/*')
+            for name in ('topic', 'other'):
+                r.setup('update-ref', 'refs/remotes/server/'+name, name)
+        heads = {'reduced': ['main', 'topic'], 'duplicate': ['topic', 'topic'],
+                 'reverse': ['other', 'topic'], 'repeated': ['topic', 'other', 'topic']}.get(mode, ['topic', 'other'])
+        for name in heads:
+            r.setup('config', '--add', 'branch.main.merge', 'refs/heads/'+name)
+        parents = list(dict.fromkeys(['main', *heads]))
+        expected = r.setup('rev-parse', *parents).splitlines()
+        yield step('merge', *(['--no-commit'] if mode == 'pending' else []))
+        if mode == 'pending':
+            assert (r.root/'.git/MERGE_HEAD').read_bytes().splitlines() == expected[1:]
+            yield step('commit', '-m', 'joined')
+        assert r.setup('rev-list', '--parents', '-1', 'HEAD').split()[1:] == expected
+    return run
+
+
+def upstream_error(mode):
+    def run(r):
+        divergence(r, False)
+        if mode == 'detached':
+            r.setup('switch', '-q', '--detach')
+        if mode not in ('none', 'no-remote'):
+            remote = 'server' if mode in ('unmapped', 'partial', 'short') else '.'
+            r.setup('config', 'branch.main.remote', remote)
+        if mode not in ('none', 'no-merge'):
+            source = {'first': 'gone', 'missing': 'refs/heads/gone', 'short': 'topic'}.get(mode, 'refs/heads/topic')
+            r.setup('config', 'branch.main.merge', source)
+        if mode in ('partial', 'last', 'first'):
+            r.setup('config', '--add', 'branch.main.merge', 'refs/heads/topic' if mode == 'first' else 'refs/heads/gone')
+        if mode in ('short', 'partial'):
+            r.setup('config', 'remote.server.fetch', 'refs/heads/topic:refs/remotes/server/topic')
+            r.setup('update-ref', 'refs/remotes/server/topic', 'topic')
+        if mode in ('disabled', 'invalid', 'explicit-invalid'):
+            r.setup('config', 'merge.defaultToUpstream', 'false' if mode == 'disabled' else 'sometimes')
+        before = r.setup('rev-parse', 'HEAD')
+        r.write('.git/hooks/pre-merge-commit', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+        yield step('merge', *(['topic'] if mode == 'explicit-invalid' else []))
+        assert r.setup('rev-parse', 'HEAD') == before and not (r.root/'ran').exists()
+        assert not any((r.root/'.git'/name).exists() for name in ('ORIG_HEAD', 'MERGE_HEAD', 'MERGE_MSG'))
+        assert not r.setup('status', '--porcelain')
+    return run
+
+
+def tracking_draft(mode):
+    def run(r):
+        divergence(r, False)
+        r.env['GIT_EDITOR'] = ':'
+        r.setup('branch', 'base', 'main^')
+        if mode == 'behind':
+            r.setup('reset', '-q', '--hard', 'base')
+        if mode == 'custom':
+            r.setup('config', 'core.commentString', '//')
+        if mode == 'quiet':
+            r.setup('config', 'advice.statusHints', 'false')
+        target = {'ahead': 'base', 'gone': 'missing', 'quiet': 'missing'}.get(mode, 'topic')
+        r.setup('config', 'branch.main.remote', '.')
+        r.setup('config', 'branch.main.merge', 'refs/heads/'+target)
+        if mode == 'revert':
+            yield step('revert', '-e', 'HEAD')
+        else:
+            yield step('cherry-pick', '-e', 'topic')
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        assert (b'// ' if mode == 'custom' else b'# ')+b'Your branch' in draft
+        assert b'Your branch' not in r.setup('log', '-1', '--format=%B')
+    return run
+
+
+def previous_merge(mode):
+    def run(r):
+        if mode == 'none':
+            r.setup('commit', '--allow-empty', '-qm', 'root')
+        else:
+            divergence(r, False)
+        r.setup('config', 'merge.defaultToUpstream', 'false')
+        args = {'end': ['--', '-'], 'multi': ['-', 'topic'], 'explicit': ['topic']}.get(mode, ['-'])
+        yield step('merge', '--no-edit', *args)
+        if mode in ('multi', 'none'):
+            assert not (r.root/'.git/ORIG_HEAD').exists()
+        else:
+            assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+            assert r.setup('log', '-1', '--format=%s') == b"Merge branch 'topic'\n"
+            if mode != 'explicit':
+                assert r.setup('reflog', '-1', '--format=%gs').startswith(b'merge @{-1}:')
+    return run
+
+
 def branch_options(r):
     divergence(r, False)
     for invalid in ('echo "', 'echo \\'):
@@ -5952,6 +6112,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.pending-hooks': pending_hooks, 'merge.refused': ff_refused, 'merge.forced': forced_merge,
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
          'merge.hook-changes': merge_hook_changes, 'merge.branch-options': branch_options,
+         **{'merge.upstream-'+k: upstream_merge(k) for k in ('local', 'short', 'remote', 'exact', 'order', 'dot-fetch',
+             'shorthand', 'dotted', 'tag', 'ff', 'no-ff', 'unborn', 'end', 'squash', 'options', 'override', 'pending', 'conflict')},
+         **{'merge.upstream-group-'+k: upstream_group(k) for k in ('local', 'remote', 'reverse', 'repeated', 'reduced', 'duplicate', 'pending')},
+         **{'merge.upstream-error-'+k: upstream_error(k) for k in ('none', 'no-remote', 'no-merge', 'detached', 'disabled',
+             'unmapped', 'partial', 'short', 'missing', 'first', 'last', 'invalid', 'explicit-invalid')},
+         **{'sequence.tracking-draft-'+k: tracking_draft(k) for k in ('ahead', 'behind', 'gone', 'quiet', 'custom', 'revert')},
+         **{'merge.previous-'+k: previous_merge(k) for k in ('dash', 'end', 'none', 'multi', 'explicit')},
          'merge.detached': detached_merge, 'merge.suppress-destination': suppress_destination,
          'sequence.merge-ancestor-commit': merge_ancestor_commit,
          'sequence.author-boundaries': author_boundaries,

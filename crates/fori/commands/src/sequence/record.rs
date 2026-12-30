@@ -84,8 +84,7 @@ fn template<H: HashKind>(
     }
     let head = machine.refs.resolve(RefName::new(b"HEAD")?)?;
     if let Some(branch) = head.name.strip_prefix(b"refs/heads/") {
-        text.extend_from_slice(b"# On branch ");
-        text.extend_from_slice(branch);
+        super::resolution::branch_heading(ctx, machine.objects, tip, branch, text)?;
     } else {
         text.extend_from_slice(b"# HEAD detached at ");
         text.extend_from_slice(revision::abbreviated(machine.objects, tip, &tip.hex(), machine.minimum)?);

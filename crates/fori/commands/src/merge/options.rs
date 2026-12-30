@@ -64,8 +64,60 @@ pub(super) fn branch(ctx: &Context<'_>, head: &[u8]) -> Result<Vec<OsString>> {
     Ok(defaults)
 }
 
-pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [OsString]) -> Result<Options<'a>> {
+// Unlike @{upstream}, merge uses every configured source, in order. Map
+// them to local names before the ordinary merge path resolves any objects.
+pub(super) fn upstream<H: fori_core::HashKind>(
+    config: &fori_repo::Config,
+    store: &dyn fori_refs::RefStore<H>,
+    head: &[u8],
+) -> Result<Vec<Vec<u8>>> {
+    use crate::for_each_ref::tracking::{FetchMap, local_target};
+
+    let branch = head.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("No current branch."))?;
+    let remote = config
+        .branch_values(branch, b".remote")
+        .next_back()
+        .flatten()
+        .ok_or_else(|| Error::invalid("No remote for the current branch."))?;
+    let mut fetch = FetchMap::default();
+    for (name, value) in config.remote_fields(b".fetch") {
+        if name == remote {
+            fetch.add(value)?;
+        }
+    }
+    let mut targets = Vec::new();
+    for source in config.branch_values(branch, b".merge") {
+        if targets.len() == 64 {
+            return Err(Error::unsupported("more than 64 octopus heads"));
+        }
+        let source = source.ok_or_else(|| Error::invalid("missing branch merge value"))?;
+        let target = match fetch.lookup(source) {
+            Some(target) => target,
+            None if remote == b"." => local_target(config, store, source)?,
+            None => {
+                return Err(Error::invalid(format!(
+                    "No remote-tracking branch for {} from {}",
+                    String::from_utf8_lossy(source),
+                    String::from_utf8_lossy(remote)
+                )));
+            }
+        };
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+pub(super) fn parse<'a>(
+    ctx: &Context<'_>,
+    defaults: &'a [OsString],
+    args: &'a [OsString],
+    implicit: impl FnOnce() -> Result<&'a [Vec<u8>]>,
+) -> Result<Options<'a>> {
     let config = &ctx.repo.config;
+    let mut default_to_upstream = true;
+    for value in config.all("merge.defaulttoupstream") {
+        default_to_upstream = crate::transfer::config::boolean(b"merge.defaulttoupstream", value)?;
+    }
     if config.all("merge.suppressdest").any(|value| value.is_none()) {
         return Err(Error::invalid("missing value for 'merge.suppressdest'"));
     }
@@ -125,7 +177,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let mut options = true;
     let mut args = defaults.iter().chain(args).map(|arg| arg.as_bytes());
     while let Some(arg) = args.next() {
-        if !options || !arg.starts_with(b"-") {
+        if !options || arg == b"-" || !arg.starts_with(b"-") {
             if name.is_none() {
                 name = Some(arg);
             } else {
@@ -221,7 +273,20 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             _ => return Err(Error::unsupported("merge strategy")),
         }
     }
-    let name = name.ok_or_else(|| Error::unsupported("implicit merge upstream"))?;
+    let name = match name {
+        Some(b"-") if other.is_empty() => b"@{-1}".as_slice(),
+        Some(name) => name,
+        None if !default_to_upstream => {
+            return Err(Error::invalid("No commit specified and merge.defaultToUpstream not set."));
+        }
+        None => {
+            let (first, rest) = implicit()?
+                .split_first()
+                .ok_or_else(|| Error::invalid("No default upstream defined for the current branch."))?;
+            other.extend(rest.iter().map(Vec::as_slice));
+            first.as_slice()
+        }
+    };
     let edit = match edit {
         Some(value) => value,
         None if message.is_some() => false,

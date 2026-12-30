@@ -17,19 +17,20 @@ pub(super) struct Group<'a, H: HashKind> {
 
 pub(super) fn group<'a, H: HashKind>(
     ctx: &Context<'_>,
+    store: &dyn fori_refs::RefStore<H>,
     objects: &ObjectStore<H>,
     before: Id<H>,
     branch: &[u8],
     opts: &Options<'a>,
     mut tips: Vec<(Id<H>, Vec<u8>)>,
-) -> Result<Group<'a, H>> {
+) -> Result<Option<Group<'a, H>>> {
     if opts.log != 0 || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
         return Err(Error::unsupported("octopus strategy or log options"));
     }
     let explicit = tips.is_empty();
     if explicit {
         for &name in std::iter::once(&opts.name).chain(&opts.other) {
-            let source = revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)?;
+            let Some(source) = super::source(ctx, store, objects, name)? else { return Ok(None) };
             let label = match source.name.as_deref() {
                 Some(s) if s.starts_with(b"refs/tags/") => b"tag '".as_slice(),
                 Some(s) if s.starts_with(b"refs/heads/") => b"branch '",
@@ -112,7 +113,7 @@ pub(super) fn group<'a, H: HashKind>(
         progress.clear();
     }
     if heads.is_empty() || (explicit && heads.len() == 1) {
-        return Ok(Group { heads, raw, title: Vec::new(), progress, names, keep_head });
+        return Ok(Some(Group { heads, raw, title: Vec::new(), progress, names, keep_head }));
     }
     if !explicit {
         // fmt-merge-msg keeps every description of each surviving parent,
@@ -144,7 +145,7 @@ pub(super) fn group<'a, H: HashKind>(
         }
         title
     };
-    Ok(Group { heads, raw, title, progress, names, keep_head })
+    Ok(Some(Group { heads, raw, title, progress, names, keep_head }))
 }
 
 fn unsigned_tag<H: HashKind>(data: &[u8]) -> Result<fori_history::Tag<'_, H>> {

@@ -92,6 +92,30 @@ pub(crate) fn merge<H: HashKind>(
     Ok(if committed.is_some() { ExitStatus::Success } else { ExitStatus::Failure })
 }
 
+pub(super) fn branch_heading<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tip: Id<H>,
+    name: &[u8],
+    text: &mut Vec<u8>,
+) -> Result<()> {
+    text.extend_from_slice(b"# On branch ");
+    text.extend_from_slice(name);
+    let mut tracking = Vec::new();
+    crate::status::long::tracking(ctx, objects, name, tip, true, true, &mut tracking)?;
+    if !tracking.is_empty() {
+        // The trailing newline supplies the blank comment after the tracking block.
+        for line in tracking.split(|&b| b == b'\n') {
+            text.extend_from_slice(b"\n#");
+            if !line.is_empty() {
+                text.push(b' ');
+                text.extend_from_slice(line);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn template<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -104,11 +128,11 @@ fn template<H: HashKind>(
     let start = text.len();
     text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n");
     message::instructions(text, cleanup);
-    text.extend_from_slice(b"#\n# ");
+    text.extend_from_slice(b"#\n");
     if let Some(name) = branch.strip_prefix(b"refs/heads/") {
-        text.extend_from_slice(b"On branch ");
-        text.extend_from_slice(name);
+        branch_heading(ctx, objects, tip, name, text)?;
     } else {
+        text.extend_from_slice(b"# ");
         let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
         let label = crate::branch::detached(ctx, &*refs, objects, tip)?;
         let heading =
