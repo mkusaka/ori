@@ -22,6 +22,7 @@ import io_errors
 import overlap
 from run import Repo, difference
 from scenarios.sequence import divergence, promised_replay, promised_series, rebase_updates, replay_gitlink
+from sequence_results import KEEPS_TOTAL, check_total, first_done, require
 from state import snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
@@ -2873,7 +2874,36 @@ def classifier_controls(state):
     assert not classify(state, state, {**state, INDEX: (mode, invalid)}, 'continue', 1, 1, b'')
 
 
-def compare(trace, r, producer, args, data, actions, key, site):
+def check_retained(before, left, right, picks):
+    # Prove the gap from the source branch, independently of either counter.
+    journal = 'repo/.git/rebase-merge/'
+    end = journal + 'end'
+    require(len(picks) == 3 and before[end][1] == b'3\n' and journal+'done' not in before,
+            'wrong initial rebase progress')
+    require(before[journal+'git-rebase-todo.backup'][1].startswith(b''.join(picks) + b'\n# Rebase ')
+            and before[journal+'git-rebase-todo'][1] == b''.join(picks[1:]), 'wrong first pick gap')
+    require('error' not in before['references'] and 'error' not in before['objects']
+            and before[INDEX][1]['checksum'], 'invalid interrupted snapshot')
+    # No stat/TREE, log, object or other allowances, even in combination.
+    require(right == {k: v for k, v in before.items() if k not in ('log', 'hit')}, 'refusal changed state')
+    require(left == {**right, end: (before[end][0], b'2\n')}, 'not an isolated total difference')
+
+
+def check_restored(start, restored):
+    require('error' not in start['references'] and start['references'] == restored['references'],
+            'abort failed to restore references')
+    require('error' not in start['objects'] and start['objects'].items() <= restored['objects'].items(),
+            'abort lost objects')
+    require(start[INDEX] == restored[INDEX], 'abort failed to restore index')
+
+    def worktree(state):
+        return {k: v for k, v in state.items() if k.startswith('repo/') and not k.startswith('repo/.git/')}
+
+    require(worktree(start) == worktree(restored), 'abort failed to restore worktree')
+    require('repo/.git/rebase-merge' not in restored, 'abort left rebase journal')
+
+
+def compare(trace, r, producer, args, data, actions, key, site, *, verify_total=False):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         root, status, _ = run(base, trace, r, producer, args, data, site)
@@ -2889,7 +2919,12 @@ def compare(trace, r, producer, args, data, actions, key, site):
             delta = difference(left, right)
             result = [g, f]
             if delta or g != f or b'not supported by fori' in fe:
-                reason = classify(before, left, right, action, g, f, fe)
+                if verify_total and action == 'continue':
+                    picks = r.setup('log', '--reverse', '--format=pick %H # %s', 'main..topic').splitlines(True)
+                    check_retained(before, left, right, picks)
+                    reason = KEEPS_TOTAL
+                else:
+                    reason = classify(before, left, right, action, g, f, fe)
                 if reason:
                     row['classified'][action] = reason
                 else:
@@ -2898,6 +2933,18 @@ def compare(trace, r, producer, args, data, actions, key, site):
             row['controls'][action] = result
             if action == 'continue' and not f and key[0] in ('cherry-pick', 'rebase', 'am'):
                 check_completion(right)
+            if verify_total and action == 'abort':
+                require(left == right, 'different abort snapshots')
+                check_restored(r.state(), right)
+                # The independent abort control starts before the refused continue.
+                # Also abort both actual refused checkouts and require the same result.
+                for i, tool in enumerate(TOOLS):
+                    dest = base/('continue'+str(i))
+                    subprocess.run([tool, 'rebase', '--abort'], cwd=dest/'repo', env=r.env,
+                                   check=True, capture_output=True, timeout=15)
+                    require(snapshot(r.git, dest, r.env, r.algo) == right, 'abort after refusal differs')
+        if verify_total:
+            check_total(row)
         return row, failed
 
 
@@ -2937,7 +2984,9 @@ def main():
                     sites = [(n, path, fault) for n, path in events if not opts.sites or n in opts.sites
                              for fault in ('error', 'kill')]
                     assert sites, key
-                    tasks = [pool.submit(compare, trace, r, producer, args, data, actions, key, site) for site in sites]
+                    tasks = [pool.submit(compare, trace, r, producer, args, data, actions, key, site,
+                                         verify_total=TOOLS[0] != TOOLS[1] and first_done(opts.kind, key, site, events))
+                             for site in sites]
                     for site, task in zip(sites, tasks):
                         try:
                             row, mismatched = task.result()

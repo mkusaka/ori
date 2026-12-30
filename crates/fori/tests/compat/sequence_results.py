@@ -15,7 +15,9 @@ KINDS = ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')
 CASES = ('detach', 'rebase', 'apply', 'am', 'cherry-pick', 'revert')
 TRIALS = tuple(product(KINDS, CASES, ('GF', 'FG')))
 RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
-REFUSALS = {'foreign-lock', 'unverified-progress', 'attached-branch', 'moved-branch',
+KEEPS_TOTAL = 'keeps the original total'
+DONE_LOCK = '.git/rebase-merge/done.lock'
+REFUSALS = {KEEPS_TOTAL, 'foreign-lock', 'unverified-progress', 'attached-branch', 'moved-branch',
             'missing-head-name', 'incomplete-mail-count', 'incomplete-abort-safety'}
 
 
@@ -28,6 +30,26 @@ def unique(pairs):
     result = dict(pairs)
     require(len(result) == len(pairs), 'duplicate JSON key')
     return result
+
+
+def first_done(kind, key, site, writes):
+    n = 19 if kind.endswith('-reftable') else 18
+    return (kind in KINDS and key == ['rebase', 'FG', 'start']
+            and tuple(site) == (n, DONE_LOCK, 'error')
+            and not any(path == DONE_LOCK for _, path in writes[:n-1]))
+
+
+def check_total(row):
+    # The live reader checks the entire snapshot and aborts the refused checkout.
+    # A first-difference string alone is never evidence for the classification.
+    controls = row['controls']
+    delta = r"/'repo/.git/rebase-merge/end'[1] byte 0: b'2\n' != b'3\n'"
+    progress = controls['continue']
+    require(row['producer'] == 128 and isinstance(progress, list) and len(progress) == 5
+            and progress[:3] == [1, 1, delta]
+            and all(isinstance(s, str) and s.startswith('error: you have staged changes')
+                    and 'not supported by fori' not in s for s in progress[3:])
+            and controls['abort'] == [0, 0], 'invalid retained total controls')
 
 
 def verdict(values, reason, action):
@@ -45,7 +67,7 @@ def verdict(values, reason, action):
         require(native, 'refusal reported as success')
         if reason in ('missing-head-name', 'incomplete-abort-safety'):
             require(git, 'expected Git refusal')
-        if reason == 'unverified-progress':
+        if reason in ('unverified-progress', KEEPS_TOTAL):
             require(action == 'continue', 'unexpected progress check')
         if reason == 'incomplete-mail-count':
             require(action in ('abort', 'quit', 'skip'), 'unexpected mail count check')
@@ -95,6 +117,9 @@ def trace(lines, trial, *, statuses=None):
                 controls, classified = row['controls'], row['classified']
                 require(controls.keys() == set(actions) and classified.keys() <= controls.keys(), 'wrong actions')
                 require(all(isinstance(v, str) and v for v in classified.values()), 'empty reason')
+                if KEEPS_TOTAL in classified.values():
+                    require(first_done(trial[0], key, row['site'], header['writes']), 'wrong retained total site')
+                    check_total(row)
                 for action, values in controls.items():
                     identity = site + (action,)
                     results[identity] = verdict(values, classified.get(action), action)

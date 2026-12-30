@@ -1,5 +1,6 @@
 """Offline controls for mixed-sequence trace coverage and comparisons."""
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -12,17 +13,20 @@ from zipfile import BadZipFile, ZipFile
 from sequence_results import RESTORE, TRIALS, archive, changes, main, report_changes, review, trace, transitions
 
 
-def rows(case='detach', direction='FG'):
+def rows(case='detach', direction='FG', *, start_paths=None):
     actions = ['continue', 'abort', 'quit', 'skip']
     if case in ('detach', 'rebase'):
         actions.append('edit-todo')
     output = []
     for phase in (['start'] if case == 'detach' else ['start', 'abort', 'continue']):
         key = [case, direction, phase]
-        output.append(dict(case=key, writes=[[1, '.git/index.lock']]))
-        for fault, status in [('error', 128), ('kill', -9)]:
-            output.append(dict(case=key, site=[1, '.git/index.lock', fault], producer=status,
-                               controls={a: [0, 0] for a in actions}, classified={}))
+        paths = start_paths if phase == 'start' and start_paths else ['.git/index.lock']
+        writes = [[i, path] for i, path in enumerate(paths, 1)]
+        output.append(dict(case=key, writes=writes))
+        for event in writes:
+            for fault, status in [('error', 128), ('kill', -9)]:
+                output.append(dict(case=key, site=event+[fault], producer=status,
+                                   controls={a: [0, 0] for a in actions}, classified={}))
     return output
 
 
@@ -102,6 +106,81 @@ class SequenceResults(unittest.TestCase):
         after = read(data)[1]
         self.assertIn('exception', after.values())
         self.assertEqual(changes(before, after), {'no later action': 1})
+
+    def test_retained_total_is_a_distinct_first_write_refusal(self):
+        reason = 'keeps the original total'
+        path = '.git/rebase-merge/done.lock'
+        delta = r"/'repo/.git/rebase-merge/end'[1] byte 0: b'2\n' != b'3\n'"
+        err = 'error: you have staged changes in your working tree'
+        for kind in ('sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'):
+            n = 19 if kind.endswith('-reftable') else 18
+            earlier = ['.git/index.lock'] * (n-1)
+            data = rows('rebase', start_paths=earlier+[path])
+
+            def parse(lines, direction='FG'):
+                return trace(map(json.dumps, lines), (kind, 'rebase', direction))[1]
+
+            trial = data[2*n-1]
+            trial['controls']['continue'] = [1, 1, delta, err, err]
+            old = parse(data)
+            trial['classified']['continue'] = reason
+            result = parse(data)
+            key = (kind, 'rebase', 'FG', 'start', n, path, 'error', 'continue')
+            self.assertEqual(old[key], 'unclassified')
+            self.assertEqual(result, {**old, key: reason})
+            self.assertEqual(changes(old, result), {'later '+reason: 1})
+            for bad in ([0, 0], [1, 1], [1, 128, delta, err, err], [1, 1, 'other', err, err],
+                        [1, 1, delta.replace('3', '4'), err, err], [1, 1, delta, err, 'not supported by fori']):
+                damaged = deepcopy(data)
+                damaged[2*n-1]['controls']['continue'] = bad
+                with self.assertRaises(ValueError):
+                    parse(damaged)
+            for target in (1, 2*n, 2*n+2):
+                damaged = deepcopy(data)
+                damaged[target].update(controls=trial['controls'], classified=trial['classified'], producer=128)
+                with self.assertRaises(ValueError):
+                    parse(damaged)
+            for paths, direction in [(earlier+[path], 'GF'), (earlier+['.git/other.lock'], 'FG'),
+                                     (earlier[:-1]+[path, path], 'FG'), (earlier[:-1]+[path], 'FG')]:
+                damaged = rows('rebase', direction, start_paths=paths)
+                damaged[2*len(paths)-1].update(controls=trial['controls'], classified=trial['classified'])
+                with self.assertRaises(ValueError):
+                    parse(damaged, direction)
+            controls = trial['controls']
+            for patch in (dict(producer=1), dict(controls={**controls, 'abort': [1, 1]}),
+                          dict(classified={'skip': reason}, controls={**controls, 'skip': controls['continue']})):
+                damaged = deepcopy(data)
+                damaged[2*n-1].update(patch)
+                with self.assertRaises(ValueError):
+                    parse(damaged)
+
+    def test_retained_total_requires_complete_snapshots(self):
+        from sequence_interrupt import INDEX, check_restored, check_retained
+        journal = 'repo/.git/rebase-merge/'
+        end = journal+'end'
+        todo = journal+'git-rebase-todo'
+        picks = [b'pick first\n', b'pick second\n', b'pick third\n']
+        start = {'references': {b'HEAD': (b'refs/heads/topic', b'tip', b'')},
+                 'objects': {b'tip': (b'commit', b'body')}, INDEX: (33188, {'checksum': True}),
+                 'repo/file': (33188, b'file'), 'repo/.git/logs/HEAD': (33188, b'log')}
+        right = {**start, end: (33188, b'3\n'), todo: (33188, b''.join(picks[1:])),
+                 todo+'.backup': (33188, b''.join(picks)+b'\n# Rebase topic\n')}
+        before = {**right, 'log': b'trace', 'hit': 16832}
+        left = {**right, end: (33188, b'2\n')}
+        check_retained(before, left, right, picks)
+        check_restored(start, start)
+        for key in right.keys() | {journal+'done', 'repo/.git/extra', 'repo/.git/index.lock'}:
+            with self.assertRaises(ValueError):
+                check_retained(before, {**left, key: None}, right, picks)
+            with self.assertRaises(ValueError):
+                check_retained(before, left, {**right, key: None}, picks)
+        for patch in ({end: (33188, b'4\n')}, {todo: (33188, picks[1])}, {journal+'done': (33188, b'')},
+                      {todo+'.backup': (33188, b''.join(reversed(picks)))}, {INDEX: (33188, {'checksum': False})}):
+            with self.assertRaises(ValueError):
+                check_retained({**before, **patch}, {**left, **patch}, {**right, **patch}, picks)
+        for patch in ({'references': {}}, {'objects': {}}, {INDEX: ()}, {'repo/file': ()}, {journal[:-1]: 16832}):
+            with self.assertRaises(ValueError):
+                check_restored(start, {**start, **patch})
 
     def test_every_key_field_matters(self):
         key = next(iter(read(rows())[1]))
