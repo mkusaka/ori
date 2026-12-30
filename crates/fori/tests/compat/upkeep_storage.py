@@ -3116,6 +3116,92 @@ def check_promisor_members(repo, tool):
     git('fsck', '--full', '--strict')
 
 
+def check_promisor_limit(repo, tool, case):
+    git = repo.setup
+    mode = case.removeprefix('promisor-limit-')
+    directory = repo.root / '.git/objects/pack'
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    missing = git('hash-object', '--stdin', data=b'absent').strip()
+    ordinary, promised = set(), set()
+    pinned = {}
+
+    def blob(data):
+        return git('hash-object', '-w', '--stdin', data=data).strip()
+
+    def group(ids, marked):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(ids) + b'\n').strip().decode()
+        path = directory / f'pack-{digest}.pack'
+        if marked:
+            path.with_suffix('.promisor').write_bytes(ids[0] + b'\n')
+        (promised if marked else ordinary).update(ids)
+        return path
+
+    for i in range(3):
+        size = (1 << 20) + 32 if mode == 'singleton' and i == 0 else 360000
+        large = blob(hashlib.shake_256(bytes([i])).digest(size))
+        ids = [large]
+        if mode == 'missing':
+            tree = git('mktree', '--missing', data=b'100644 blob ' + missing + f'\tf{i}\n'.encode()).strip()
+            ids.append(tree)
+        elif mode == 'overlap':
+            ids.append(blob(b'duplicate'))
+        elif mode != 'repeat':
+            ids.append(blob(f'marked {i}'.encode()))
+        group(ids, True)
+        if mode in ('both', 'ordinary', 'shared'):
+            data = hashlib.shake_256(b'ordinary' + bytes([i])).digest(360000 if mode != 'ordinary' else 16)
+            group([blob(data), large if mode == 'shared' else blob(f'local {i}'.encode())], False)
+    if mode in ('kept', 'suffix'):
+        kept = group([blob(f'peer {i}'.encode()) for i in range(16 if mode == 'suffix' else 2)], True)
+        if mode == 'kept':
+            kept.with_suffix('.keep').write_bytes(b'peer\n')
+        pinned = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.glob(kept.stem + '.*')}
+    git('prune-packed')
+    args = ['repack', '-dnq', '--geometric=2']
+    if mode in ('config', 'override', 'zero'):
+        git('config', 'pack.packSizeLimit', '1m')
+        if mode == 'override':
+            args.append('--max-pack-size=2m')
+        elif mode == 'zero':
+            args.append('--max-pack-size=0')
+    else:
+        args.append('--max-pack-size=1m')
+    if mode == 'rewrite':
+        args += ['-F', '--window=0']
+    if mode == 'no-reverse':
+        git('config', 'pack.writeReverseIndex', 'false')
+    for _ in range(3 if mode == 'repeat' else 1):
+        code, out, err = repo.call(tool, args)
+        assert (code, out) == (0, b''), (case, code, out, err)
+        assert all((p.stat().st_ino, p.read_bytes()) == old for p, old in pinned.items())
+        indexes = set(directory.glob('*.idx'))
+        assert set(directory.glob('*.pack')) == {p.with_suffix('.pack') for p in indexes}
+        assert set(directory.glob('*.keep')) == {p for p in pinned if p.suffix == '.keep'}
+        assert all(p.suffix in ('.idx', '.pack', '.rev', '.keep', '.promisor') and p.with_suffix('.idx') in indexes
+                   for p in directory.iterdir())
+        actual = [[], []]
+        for idx in indexes:
+            git('verify-pack', str(idx))
+            rows = [row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()]
+            marker = idx.with_suffix('.promisor')
+            actual[marker.exists()].append(rows)
+            if idx not in pinned:
+                if marker.exists():
+                    assert marker.read_bytes() == b''
+                limit = (2 if mode == 'override' else 1) << 20
+                assert idx.with_suffix('.pack').stat().st_size <= limit or (mode == 'singleton' and len(rows) == 1)
+                if mode == 'no-reverse':
+                    assert not idx.with_suffix('.rev').exists()
+        for groups, expected in zip(actual, (ordinary, promised)):
+            assert sorted(oid for group in groups for oid in group) == sorted(expected), (case, groups)
+        assert (len(actual[1]) > 1) == (mode != 'override')
+        if mode in ('both', 'shared'):
+            assert len(actual[0]) > 1
+        assert objects(repo) == ordinary | promised and missing not in objects(repo)
+        git('fsck', '--strict', '--full')
+
+
 def check_promisor_compaction(repo, tool, geometric):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -8013,6 +8099,21 @@ def main():
                   'index-tag-packed',
                   'index-tag-marked',
                   'index-promisor-errors',
+                  'promisor-limit-marked',
+                  'promisor-limit-both',
+                  'promisor-limit-ordinary',
+                  'promisor-limit-shared',
+                  'promisor-limit-overlap',
+                  'promisor-limit-missing',
+                  'promisor-limit-kept',
+                  'promisor-limit-suffix',
+                  'promisor-limit-singleton',
+                  'promisor-limit-config',
+                  'promisor-limit-override',
+                  'promisor-limit-zero',
+                  'promisor-limit-rewrite',
+                  'promisor-limit-no-reverse',
+                  'promisor-limit-repeat',
                   'geometric-promisor-overlap',
                   'gc-promisor-members',
                   'gc-promisor-compact',
@@ -8294,6 +8395,8 @@ def main():
                 check_index_promisor_tag(repo, args.fori.resolve())
             elif case == 'index-promisor-errors':
                 check_index_promisor_errors(repo, args.fori.resolve())
+            elif case.startswith('promisor-limit-'):
+                check_promisor_limit(repo, args.fori.resolve(), case)
             elif case == 'geometric-promisor-overlap':
                 check_promisor_overlap(repo, args.fori.resolve())
             elif case == 'gc-promisor-members':

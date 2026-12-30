@@ -2537,6 +2537,78 @@ def pack_draft(r):
     r.git(['verify-pack', stem.with_suffix('.idx')])
 
 
+@case('promisor-split-marker')
+@case('promisor-split-keep')
+@case('promisor-split-late')
+@case('promisor-split-source')
+def promisor_split(r):
+    r.git('repack -adn')
+    expected = set()
+    sources = {}
+    for i in range(3):
+        rows = [r.git('hash-object -w --stdin', data) for data in
+                (hashlib.shake_256(bytes([i])).digest(360000), f'marked {i}'.encode())]
+        expected.update(rows)
+        digest = r.git('pack-objects .git/objects/pack/pack', b'\n'.join(rows) + b'\n').decode()
+        marker = r.packs / f'pack-{digest}.promisor'
+        marker.write_bytes(rows[0] + b'\n')
+        sources[marker] = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.glob(marker.stem + '.*')}
+    r.git('prune-packed')
+    r.git('config remote.origin.promisor true')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    cmd = 'repack -dnq --geometric=2 --max-pack-size=1m'
+    late = r.name == 'promisor-split-late'
+    source_edit = r.name == 'promisor-split-source'
+    saved = []
+
+    def intervene():
+        outputs = sorted(set(r.packs.glob('*.promisor')) - sources.keys())
+        check(len(outputs) >= 2, 'missing marked split')
+        check(all(p.with_suffix('.keep').exists() and p.with_suffix('.idx').exists() for p in outputs),
+              'unprotected marked split')
+        path = next(iter(sources)) if source_edit else outputs[0]
+        if r.name == 'promisor-split-keep':
+            path = path.with_suffix('.keep')
+        peer = r.base / 'peer-replacement'
+        peer.write_bytes(path.read_bytes())
+        peer.replace(path)
+        saved.append((path, path.stat().st_ino, path.read_bytes()))
+        r.refusal = r.snapshot()
+
+    if r.exe == GIT:
+        r.overlap(cmd, 'after-rename .idx', 'branch peer', pause_candidate=True)
+    elif late:
+        r.overlap(cmd, 'after-unlink .idx', 'branch peer', pause_candidate=True, receipt=intervene,
+                  success=(False, True), expected_status=128)
+    else:
+        r.overlap(cmd, 'after-link .idx', 'branch peer', pause_candidate=True, next_gate=('.idx', intervene),
+                  success=(source_edit, True), expected_status=0 if source_edit else 128)
+    markers = set(r.packs.glob('*.promisor'))
+    if r.exe != GIT:
+        (peer, ino, body), = saved
+        check((peer.stat().st_ino, peer.read_bytes()) == (ino, body), 'peer file replaced')
+        check(set(r.packs.glob('*.keep')) == ({peer} if peer.suffix == '.keep' else set()), 'wrong keep set')
+        disputed = {peer} if source_edit else set(sources)
+        check(markers.intersection(sources) == disputed, 'wrong marked retirement')
+        lost = []
+        for marker in disputed:
+            for p, old in sources[marker].items():
+                if p.suffix == '.idx' and not p.exists():
+                    lost.append(p)
+                elif p != peer:
+                    check((p.stat().st_ino, p.read_bytes()) == old, 'retired past changed marker')
+        check(len(lost) == int(late), 'unexpected source index retirement')
+        markers -= disputed
+    check(len(markers) > 1, 'missing marked replacements')
+    rows = []
+    for marker in markers:
+        idx = marker.with_suffix('.idx')
+        r.git(['verify-pack', idx])
+        rows.extend(line.split()[1] for line in r.git('show-index', idx.read_bytes()).splitlines())
+    check(sorted(rows) == sorted(expected), 'incomplete marked union')
+    r.git('fsck --strict --full')
+
+
 @case('promisor-after-index')
 @case('promisor-after-pack')
 @case('promisor-source-marker')

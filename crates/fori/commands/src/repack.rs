@@ -290,7 +290,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if cruft && opts.cruft_limit == 0 {
         opts.cruft_limit = opts.pack_limit.unwrap_or_default();
     }
-    if opts.pack_limit.unwrap_or_default() != 0 && !dropping && external.is_none() && crate::fsck::has_promisor(ctx)? {
+    if opts.pack_limit.unwrap_or_default() != 0
+        && !dropping
+        && external.is_none()
+        && geometry.is_none()
+        && crate::fsck::has_promisor(ctx)?
+    {
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
@@ -1540,6 +1545,9 @@ fn apply<H: HashKind>(
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
     let limit = opts.pack_limit.unwrap_or_default();
+    if let Some(batch) = &mut plan.promisor {
+        batch.partition(store, &opts.pack, limit)?;
+    }
     let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
     let mut pending = Vec::new();
     if let Some(cruft) = plan.cruft.filter(|c| !c.ids.is_empty()) {
@@ -1548,7 +1556,7 @@ fn apply<H: HashKind>(
         if limit == 0 {
             pending.push(cruft);
         } else {
-            let parts = store.cruft_parts(&cruft.ids, tuning, (&sources, plan.blobs.as_ref()), opts.cruft_limit)?;
+            let parts = store.indexed_parts(&cruft.ids, tuning, (&sources, plan.blobs.as_ref()), opts.cruft_limit)?;
             let mut start = 0;
             for ids in parts {
                 let mut part = cruft.part(start, ids.len())?;
@@ -1755,7 +1763,7 @@ fn apply<H: HashKind>(
         crate::multi_pack_index::cleanup_sidecars::<H>(&dir, stamp, plan.stale_bitmaps);
     }
     if let Some(batch) = plan.promisor {
-        batch.compact(ctx, store, &opts.pack)?;
+        batch.compact(ctx, store, &opts.pack, limit)?;
     }
     let mut replacements = Vec::new();
     if !plan.old.is_empty() {
@@ -1851,8 +1859,7 @@ pub(super) enum ReplacementProof<'a, H: HashKind> {
         chain: Option<&'a rollup::Published>,
     },
     Promisor {
-        replacement: &'a Pack<H>,
-        receipt: &'a ReceivedPack<H>,
+        replacements: &'a [(Pack<H>, fori_odb::RepackReceipt<H>)],
         source_marker: Stamp,
     },
     Retained {
@@ -1865,14 +1872,17 @@ impl<H: HashKind> ReplacementProof<'_, H> {
     fn current(&self, source: &Path) -> Result<bool> {
         let dir = source.parent().ok_or_else(|| Error::invalid("pack directory missing"))?;
         let (packs, published, chain) = match self {
-            Self::Promisor { replacement, receipt, source_marker } => {
-                if !receipt.protected_promisor(&replacement.path)
-                    || !replacement.verified_unchanged()
-                    || Stamp::get(&replacement.path.with_extension("mtimes"))?.is_some()
-                {
-                    return Err(Error::invalid("promisor replacement changed during retirement"));
+            Self::Promisor { replacements, source_marker } => {
+                for (pack, receipt) in *replacements {
+                    if !receipt.protected_promisor(&pack.path)
+                        || !pack.verified_unchanged()
+                        || Stamp::get(&pack.path.with_extension("mtimes"))?.is_some()
+                    {
+                        return Err(Error::invalid("promisor replacement changed during retirement"));
+                    }
                 }
-                return Ok(replacement.path != source
+                return Ok(!replacements.is_empty()
+                    && replacements.iter().all(|(p, _)| p.path != source)
                     && promisor::standalone(dir)?
                     && Stamp::get(&source.with_extension("keep"))?.is_none()
                     && source_marker.matches(&source.with_extension("promisor")));

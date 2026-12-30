@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub(super) struct Batch<H: HashKind> {
     sources: Vec<(Old<H>, Stamp)>,
-    ids: Vec<Id<H>>,
+    parts: Vec<Vec<Id<H>>>,
 }
 
 // Neither index format can keep pointing at a retired source. The ordinary
@@ -64,7 +64,7 @@ impl<H: HashKind> Batch<H> {
         }
         let mut ids: Vec<_> = ids.into_iter().collect();
         ids.sort_unstable();
-        Ok(Some(Self { sources, ids }))
+        Ok(Some(Self { sources, parts: vec![ids] }))
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -77,7 +77,26 @@ impl<H: HashKind> Batch<H> {
         Ok(())
     }
 
-    pub(super) fn compact(self, ctx: &Context<'_>, store: &ObjectStore<H>, pack: &PackOptions) -> Result<()> {
+    // Plan the pin budget before the ordinary geometric group can publish.
+    pub(super) fn partition(&mut self, store: &ObjectStore<H>, pack: &PackOptions, limit: u64) -> Result<()> {
+        if limit != 0 {
+            let inputs = self.sources.iter().map(|(old, _)| &old.pack.catalog).collect::<Vec<_>>();
+            let [ids] = self.parts.as_slice() else { return Err(Error::invalid("promisor batch already split")) };
+            let parts = store.indexed_parts(ids, pack, (&inputs, None), limit)?;
+            if parts.len() > 1 {
+                self.parts = parts.into_iter().map(<[_]>::to_vec).collect();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn compact(
+        self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        pack: &PackOptions,
+        limit: u64,
+    ) -> Result<()> {
         self.check()?;
         let dir = ctx.repo.layout.objects_dir.join("pack");
         if !standalone(&dir)? {
@@ -86,24 +105,36 @@ impl<H: HashKind> Batch<H> {
         let mut options = receive_options(ctx)?;
         options.promisor = Some(Vec::new());
         let inputs = self.sources.iter().map(|(old, _)| &old.pack.catalog).collect::<Vec<_>>();
-        let receipt = store.install_repack_from(&self.ids, pack, &options, &inputs)?;
+        let mut receipts = Vec::with_capacity(self.parts.len());
+        for ids in &self.parts {
+            let receipt = store
+                .install_repack_bounded(ids, pack, &options, (&inputs, None), limit, |_| Ok(None))?
+                .ok_or_else(|| Error::invalid("promisor pack exceeded planned size"))?;
+            receipts.push(receipt);
+        }
         let missing = || Error::invalid("missing protected promisor replacement");
-        let path = dir.join(format!("pack-{}.pack", receipt.checksum));
-        if !receipt.protected_promisor(&path) {
-            return Err(missing());
-        }
-        let mut replacement = catalogs::<H>(&dir)?.into_iter().find(|p| p.path == path).ok_or_else(missing)?;
-        replacement.verify_output(&receipt)?;
-        if replacement.catalog.count() != self.ids.len() {
-            return Err(missing());
-        }
-        for (row, expected) in self.ids.iter().enumerate() {
-            if replacement.catalog.id(row)? != *expected {
-                return Err(Error::corrupt("promisor replacement membership changed"));
+        let mut inventory = catalogs::<H>(&dir)?;
+        let mut replacements = Vec::with_capacity(receipts.len());
+        for (receipt, ids) in receipts.into_iter().zip(self.parts) {
+            let path = dir.join(format!("pack-{}.pack", receipt.checksum));
+            if !receipt.protected_promisor(&path) {
+                return Err(missing());
             }
+            let slot = inventory.iter().position(|p| p.path == path).ok_or_else(missing)?;
+            let mut replacement = inventory.swap_remove(slot);
+            replacement.verify_output(&receipt)?;
+            if replacement.catalog.count() != ids.len() {
+                return Err(missing());
+            }
+            for (row, expected) in ids.into_iter().enumerate() {
+                if replacement.catalog.id(row)? != expected {
+                    return Err(Error::corrupt("promisor replacement membership changed"));
+                }
+            }
+            replacements.push((replacement, receipt));
         }
         for (old, source_marker) in self.sources {
-            old.retire(ReplacementProof::Promisor { replacement: &replacement, receipt: &receipt, source_marker })?;
+            old.retire(ReplacementProof::Promisor { replacements: &replacements, source_marker })?;
         }
         Ok(())
     }

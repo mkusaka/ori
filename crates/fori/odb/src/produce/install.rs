@@ -79,8 +79,8 @@ impl<H: HashKind> ObjectStore<H> {
         self.bounded_parts(vec![ids], pack, input, limit)
     }
 
-    /// Measure with the same verified recent leaves as the cruft installer.
-    pub fn cruft_parts<'a>(
+    /// Measure with the same indexed sources and optional recent leaves as the installer.
+    pub fn indexed_parts<'a>(
         &self,
         ids: &'a [Id<H>],
         pack: &PackOptions,
