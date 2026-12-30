@@ -1,4 +1,4 @@
-"""Correlate a recursive fetch's deleted child lock with the actual injected close."""
+"""Correlate a recursive fetch's discarded child lock with the actual injected close."""
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +10,17 @@ TARGET = b'refs/remotes/origin/main'
 
 def selected(writer, op, path):
     return writer == 'module-fetch' and op == 'close' and path.removesuffix(' (deleted)') == LOCK
+
+
+def counterpart(candidate, upstream):
+    # Both traces must describe one attempt, not a failed update followed by another reservation.
+    def attempt(events, path):
+        sites = [s for s in events if s[2].removesuffix(' (deleted)') == LOCK]
+        if len(sites) != 1 or sites[0][::2] != ('close', path):
+            raise RuntimeError(('ambiguous child guard sites', sites))
+        return sites[0]
+    attempt(candidate, LOCK + ' (deleted)')
+    return attempt(upstream, LOCK)
 
 
 def symref(r):
@@ -32,7 +43,7 @@ def receipts(r, original, phase, result):
 
 # Use the kernel trace independently of the interposer. A filtered close trace
 # contains neither the original open flags nor writes on that descriptor.
-def run(args, data, root, env, hit):
+def run(args, data, root, env, hit, *, live):
     with tempfile.TemporaryDirectory() as td:
         prefix = Path(td)/'fd'
         calls = ('open,openat,openat2,creat,write,writev,pwrite64,pwritev,pwritev2,close,close_range,'
@@ -50,13 +61,13 @@ def run(args, data, root, env, hit):
 
         streams = {path.suffix: lines(path) for path in prefix.parent.glob('fd.*')}
         try:
-            evidence(streams, str(root/LOCK), str(hit), report=True)
+            evidence(streams, str(root/LOCK), str(hit), live=live, report=True)
         except RuntimeError as exc:
             raise RuntimeError(('child lock trace', str(exc), result.returncode, result.stderr[:160])) from exc
         return result
 
 
-def evidence(streams, lock, hit, *, report=False):
+def evidence(streams, lock, hit, *, live=False, report=False):
     opened = re.compile(r'open(?:at2?)?\(.*?\b(O_\w+(?:\|O_\w+)*)[,}].*\)\s+= (\d+)<' + re.escape(lock) + '>')
     cwd = r'(?:AT_FDCWD(?:<[^>]+>)?, )?'
     unlinked = re.compile(r'unlink(?:at)?\(' + cwd + '"' + re.escape(lock) + r'"(?:, 0)?\)\s+= 0$')
@@ -65,7 +76,8 @@ def evidence(streams, lock, hit, *, report=False):
     marker = re.compile(r'mkdir(?:at)?\(' + cwd + '"' + re.escape(hit) + r'", 0700\)\s+= 0$')
     target = re.compile(r'(\d+)<' + re.escape(lock) + r'(?: \(deleted\))?>')
     # strace 6.8 prints the deletion flag after the closing angle bracket.
-    closed = re.compile(r'close\(\d+<' + re.escape(lock) + r'(?: \(deleted\)>|>\(deleted\))\)\s+= 0')
+    suffix = '>' if live else r'(?: \(deleted\)>|>\(deleted\))'
+    closed = re.compile(r'close\(\d+<' + re.escape(lock) + suffix + r'\)\s+= 0')
     owner = fd = flags = None
     order = []
     writes = total = 0
@@ -92,7 +104,7 @@ def evidence(streams, lock, hit, *, report=False):
                     raise RuntimeError('different or reused child lock descriptor')
                 if op == 'close':
                     if not closed.fullmatch(line):
-                        raise RuntimeError(('expected successful close of deleted child lock', line))
+                        raise RuntimeError(('unexpected child lock close', line))
                     order.append('close')
                 elif op in ('write', 'writev', 'pwrite64', 'pwritev', 'pwritev2'):
                     length = re.search(r'\)\s+= (\d+)$', line)
@@ -109,8 +121,10 @@ def evidence(streams, lock, hit, *, report=False):
     if report:
         print('module-fetch kernel guard', 'tid', owner, 'fd', fd, 'flags', flags,
               'writes', writes, 'bytes', total, 'order', order, flush=True)
-    if order != ['open', 'unlink', 'hit', 'close'] or writes:
-        raise RuntimeError('not an unwritten child lock discarded before close')
+    # Git's delete_tempfile closes first; native Drop unlinks before closing the empty guard.
+    expected = ['open', 'hit', 'close', 'unlink'] if live else ['open', 'unlink', 'hit', 'close']
+    if order != expected or writes:
+        raise RuntimeError(('not an unwritten discarded child lock', order, expected))
     bits = set(flags.split('|'))
     if not {'O_CREAT', 'O_EXCL'} <= bits or not bits.intersection(('O_WRONLY', 'O_RDWR')):
         raise RuntimeError('not an exclusive writable child lock')
@@ -122,6 +136,24 @@ def controls():
     remove = f'unlink("{lock}") = 0'
     mark = 'mkdir("hit", 0700) = 0'
     end = f'close(7<{lock} (deleted)>) = 0'
+    live = f'close(7<{lock}>) = 0'
+    evidence({1: [start, mark, live, remove]}, lock, 'hit', live=True)
+    for bad in ([start, mark, live], [start, mark, end, remove], [start, remove, mark, live],
+                [start, f'write(7<{lock}>, "x", 1) = 1', mark, live, remove], [start, live, mark, remove]):
+        try:
+            evidence({1: bad}, lock, 'hit', live=True)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted ambiguous close-before-unlink history')
+    native = ('close', 28, LOCK+' (deleted)')
+    peer = ('close', 14, LOCK)
+    assert counterpart([native], [peer]) == peer
+    for bad in ([], [native], [peer, peer], [('write', 3, LOCK), peer]):
+        try:
+            counterpart([native], bad)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted ambiguous guard counterpart')
     valid = [start, remove, mark, end]
     evidence({1: valid}, lock, 'hit')
     pinned = f'unlinkat(9<{lock.rsplit("/", 1)[0]}>, "HEAD.lock", 0) = 0'

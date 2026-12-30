@@ -208,6 +208,12 @@ fn listen() -> Result<()> {
 #[derive(Debug)]
 pub struct Guard(Arc<Path>, u64);
 
+enum Publish {
+    Replace,
+    Link,
+    Exclusive,
+}
+
 impl Guard {
     pub fn path(&self) -> &Path {
         &self.0
@@ -220,10 +226,10 @@ impl Guard {
 
     /// Install a previously closed draft without replacing an existing destination.
     pub fn persist_new(self, to: &Path) -> Result<()> {
-        self.publish(to, true)
+        self.publish(to, Publish::Link)
     }
 
-    fn publish(&self, to: &Path, new: bool) -> Result<()> {
+    fn publish(&self, to: &Path, how: Publish) -> Result<()> {
         check_interrupt();
         let mut files = live();
         let std::collections::hash_map::Entry::Occupied(slot) = files.entry(self.1) else {
@@ -232,15 +238,24 @@ impl Guard {
         if slot.get().moved() {
             return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
         }
-        if new || !slot.get().editable {
+        if matches!(how, Publish::Exclusive) && slot.get().editable {
+            return Err(Error::invalid("cannot exclusively publish an editable lock"));
+        }
+        if !matches!(how, Publish::Replace) || !slot.get().editable {
             slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?;
         }
-        if new {
+        if matches!(how, Publish::Link) {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
             // The caller reports this failure; Drop must not retry against a different file.
             slot.remove().unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         } else {
-            fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
+            if matches!(how, Publish::Exclusive) {
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                renameat_with(CWD, self.path(), CWD, to, RenameFlags::NOREPLACE)
+                    .map_err(|e| Error::io("rename to", to, e.into()))?;
+            } else {
+                fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
+            }
             slot.remove();
         }
         Ok(())
@@ -374,7 +389,7 @@ impl TempFile {
     }
 
     pub fn persist(self, to: &Path) -> Result<()> {
-        self.close()?.publish(to, false)
+        self.close()?.publish(to, Publish::Replace)
     }
 
     pub fn persist_new(self, to: &Path) -> Result<()> {
@@ -522,7 +537,12 @@ impl ClosedLock {
     }
 
     pub fn commit(self) -> Result<()> {
-        self.guard.publish(&self.target, false)
+        self.guard.publish(&self.target, Publish::Replace)
+    }
+
+    /// Install and release the reservation in one rename, without replacing a peer.
+    pub fn commit_new(self) -> Result<()> {
+        self.guard.publish(&self.target, Publish::Exclusive)
     }
 
     /// Install the locked draft only if the destination is still absent.
@@ -537,7 +557,7 @@ impl ClosedLock {
 
     /// A failed publication may need to move the locked parent back as well.
     pub fn commit_or_restore(mut self, rollback: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        self.guard.publish(&self.target, false).inspect_err(|_| {
+        self.guard.publish(&self.target, Publish::Replace).inspect_err(|_| {
             // Release the registry before rollback takes other locks.
             let owned = live().get(&self.guard.1).is_some_and(|f| !f.moved() && f.check_identity().is_ok());
             if !owned {

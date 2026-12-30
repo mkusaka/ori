@@ -75,7 +75,14 @@ fn closed_draft_rechecks_source_and_never_clobbers_destination() -> Test {
     let pending = TempFile::new(&dir, FileMode::Private)?.close()?;
     fs::write(&target, b"winner")?;
     assert!(pending.persist_new(&target).is_err());
+    assert!(Lock::take(&target, FileMode::Private)?.close()?.commit_new().is_err());
     assert_eq!(fs::read(&target)?, b"winner");
+    let fresh = dir.join("fresh");
+    let mut lock = Lock::take(&fresh, FileMode::Private)?;
+    lock.write_all(b"ready")?;
+    lock.close()?.commit_new()?;
+    assert_eq!(fs::read(&fresh)?, b"ready");
+    assert!(!dir.join("fresh.lock").exists());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

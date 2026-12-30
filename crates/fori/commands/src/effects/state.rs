@@ -11,12 +11,32 @@ pub(crate) enum Replay<H: HashKind> {
     Revert(Id<H>),
 }
 
-struct Marker {
+pub(super) struct Marker {
     path: PathBuf,
     image: Option<(Stamp, Vec<u8>)>,
 }
 
 impl Marker {
+    pub(super) fn capture(path: PathBuf, budget: &mut Budget) -> Result<Self> {
+        let image =
+            Stamp::get(&path)?.map(|stamp| Self::read(&path, stamp, budget).map(|bytes| (stamp, bytes))).transpose()?;
+        Ok(Self { path, image })
+    }
+
+    pub(super) fn absent(&self) -> bool {
+        self.image.is_none()
+    }
+
+    pub(super) fn unchanged(&self) -> Result<bool> {
+        match (Stamp::get(&self.path)?, &self.image) {
+            (None, None) => Ok(true),
+            (Some(now), Some((old, bytes))) if now == *old => {
+                Ok(Self::read(&self.path, now, &mut Budget::new(bytes.len()))? == *bytes)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn read(path: &Path, stamp: Stamp, budget: &mut Budget) -> Result<Vec<u8>> {
         let (bytes, meta) = budget.regular_file(path)?;
         if stamp != Stamp::from_metadata(&meta) || Stamp::get(path)? != Some(stamp) {
@@ -26,15 +46,7 @@ impl Marker {
     }
 
     fn check(&self) -> Result<()> {
-        match (Stamp::get(&self.path)?, &self.image) {
-            (None, None) => Ok(()),
-            (Some(now), Some((old, bytes)))
-                if now == *old && Self::read(&self.path, now, &mut Budget::new(bytes.len()))? == *bytes =>
-            {
-                Ok(())
-            }
-            _ => Err(changed(&self.path)),
-        }
+        if self.unchanged()? { Ok(()) } else { Err(changed(&self.path)) }
     }
 }
 
@@ -68,13 +80,7 @@ impl<'a, H: HashKind> CommitState<'a, H> {
     ) -> Result<Self> {
         let dir = &ctx.repo.layout.git_dir;
         let mut budget = Budget::new(64 << 20);
-        let mut capture = |name: &str| -> Result<Marker> {
-            let path = dir.join(name);
-            let image = Stamp::get(&path)?
-                .map(|stamp| Marker::read(&path, stamp, &mut budget).map(|bytes| (stamp, bytes)))
-                .transpose()?;
-            Ok(Marker { path, image })
-        };
+        let mut capture = |name: &str| Marker::capture(dir.join(name), &mut budget);
         let markers = ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG"]
             .into_iter()
             .map(&mut capture)

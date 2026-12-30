@@ -258,6 +258,61 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
     print('verified exact published transaction and pending compaction', writer, site, flush=True)
 
 
+def final_compaction(writer, events):
+    # An injected trace contains only one syscall class. Bound the phase on the clean trace instead.
+    first, last = (10, 11) if writer == 'merge-pending' else (1, 7)
+    root = '.git/reftable/'
+    links = [f'{root}0x{n:012x}-0x{last:012x}-#.ref' for n in (last, first)]
+    ranges = [p for op, _, p in events if op == 'link' and p.startswith(root)]
+    moves = [i for i, (op, _, p) in enumerate(events) if (op, p) == ('rename', root+'tables.list')]
+    if ranges[-2:] != links or len(ranges) != len(moves):
+        raise RuntimeError(('missing final transaction or compaction', writer, ranges, moves))
+    phase = events[moves[-2]+1:moves[-1]+1]
+    if not any(op == 'write' and p == root+'tmp' for op, _, p in phase):
+        raise RuntimeError('missing compaction draft')
+    return {event for event in phase if event[2].startswith(root) and event[0] in ('write', 'close', 'link', 'rename')}
+
+
+def check_final(r, writer, initial, clean, algorithm, result, site, tip, index):
+    lines = result.stderr.splitlines()
+    warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
+    hints = [line for line in lines if line.startswith(b"hint: after correcting the error, run 'pack-refs --auto'")]
+    if (result.returncode != 128 or lines.count(warning) != 1 or len(hints) != 1
+            or not hints[0].endswith(b'; verify other command outputs separately')
+            or not any(line.startswith(b'fatal: ') for line in lines)):
+        raise RuntimeError(('missing published transaction diagnostic', writer, site, result.returncode, lines[:5]))
+    if writer == 'pull':
+        if not writers.check_head_commit(r, writer, result, tip, r.published):
+            raise RuntimeError('fast-forward did not publish before compaction')
+        maintenance(r, writer, clean, algorithm, tip, r.published)
+        return
+    writers.check_listed_tables(r)
+    before = writers.retry_state(r, algorithm)
+    base, = parts(initial)
+    tree = r.oid('AUTO_MERGE')
+    if (base['range'] != (1, 9) or r.oid() != tip or r.oid('ORIG_HEAD') != tip
+            or r.oid('keep-tip') != tip or r.git('symbolic-ref HEAD') != b'refs/heads/main'
+            or r.oid('AUTO_MERGE:three') != r.oid('side:three') or (r.dot/'index').read_bytes() != index
+            or any(line.startswith(b'warning: HEAD was updated') for line in lines)):
+        raise RuntimeError('unexpected pending merge publication')
+    header = {key: base[key] for key in ('version', 'width')}
+    orig, auto = ('ref', b'ORIG_HEAD'), ('ref', b'AUTO_MERGE')
+    combined = header | {'range': (10, 11), orig: (0, 1, (tip,)), auto: (1, 1, (tree,))}
+    if assemble(initial, [base, combined]) != members(clean):
+        raise RuntimeError('unexpected uninterrupted merge stack')
+    split = assemble(initial, [base, header | {'range': (10, 10), orig: (0, 1, (tip,))},
+                               header | {'range': (11, 11), auto: (0, 1, (tree,))}])
+    # The ref transaction succeeded, but checkout was rolled back and no merge markers were written.
+    required = clean.copy()
+    for name in ('repo/three', 'repo/.git/MERGE_HEAD', 'repo/.git/MERGE_MODE', 'repo/.git/MERGE_MSG'):
+        if name in initial:
+            raise RuntimeError(('unexpected preexisting merge output', name))
+        del required[name]
+    required['repo/.git/index'] = initial['repo/.git/index']
+    check_maintenance(r, writer, required, algorithm, before, split)
+    print('verified pending merge reference only', site, tree, 'original index; no three or merge markers', flush=True)
+
+
 def maintenance(r, writer, clean, algorithm, old, new):
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
@@ -272,7 +327,7 @@ def check_maintenance(r, writer, clean, algorithm, before, expected):
         raise RuntimeError(('late error changed more than pending compaction', writer))
     # Each maintenance client starts with the same unpublished compaction. Keep the fresh retry independent.
     maintenance_copy(r, algorithm, before, expected, compacted, r.upstream)
-    if writer in ('commit-amend', 'import-checkpoint'):
+    if writer in ('commit-amend', 'import-checkpoint', 'merge-pending', 'pull'):
         maintenance_copy(r, algorithm, before, expected, compacted, r.exe)
         print('verified Git and native maintenance only', writer, [t['range'] for t in parts(clean)], flush=True)
 
