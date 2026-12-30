@@ -406,6 +406,74 @@ fi
     print('reftable' if table else 'files', 'protected branch prune PASS', flush=True)
 
 
+def filtered_pack_retry(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    r.git('config uploadpack.allowFilter true')
+    r.git('tag -am direct direct HEAD:one')
+    r.git('tag tree HEAD:')
+    r.git('branch old HEAD^')
+    r.git('init -q -b main ../client')
+    client = ['-C', '../client']
+    git = base/'client/.git'
+    receipt = git/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (git/'config').read_bytes()
+    gate = base/'gate'
+    gate.write_text('#!/bin/sh\ntouch ../called\nexit 1\n')
+    gate.chmod(0o755)
+    for filters in (['object:type=unknown'], ['sparse:path=local'], ['sparse:oid=main:x^', 'tree:1']):
+        flags = ['--filter='+spec for spec in filters]
+        result = r.run([*client, 'fetch-pack', '--upload-pack=../gate', *flags, '../repo', 'HEAD'], exe=cli)
+        assert result.returncode == 128 and not (base/'called').exists(), result
+        assert receipt.read_bytes() == b'previous\n' and not list((git/'objects/pack').iterdir())
+    hook = r.dot/'send'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\ncat response.pack\n')
+    hook.chmod(0o755)
+    upload = '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack'
+    # Send a valid pack missing a required edge. No object may escape verification.
+    for spec, wants, included in [
+        ('object:type=commit', ['HEAD'], ['HEAD']),
+        ('object:type=tree', ['HEAD'], ['HEAD']),
+        ('object:type=blob', ['refs/tags/tree'], ['HEAD:']),
+        ('object:type=tag', ['refs/tags/direct'], ['refs/tags/direct']),
+        ('object:type=tree', ['HEAD', 'refs/heads/old'], ['HEAD', 'HEAD:', 'HEAD^:']),
+        ('sparse:oid=main:one', ['HEAD'], ['HEAD', 'HEAD^', 'HEAD^:']),
+    ]:
+        ids = r.git(['rev-parse', *included])+b'\n'
+        pack = r.run('pack-objects --stdout', ids)
+        assert pack.returncode == 0, pack
+        (r.dot/'response.pack').write_bytes(pack.stdout)
+        for flags in ([], ['--from-promisor']):
+            result = r.run([*client, 'fetch-pack', '--no-progress', upload, '--filter='+spec,
+                            *flags, '../repo', *wants], exe=cli)
+            assert result.returncode == 128 and not result.stdout, (spec, result)
+            assert b'expected object' in result.stderr or b'is missing' in result.stderr, (spec, result)
+            assert not list((git/'objects/pack').iterdir())
+            assert not r.git([*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)'])
+            assert (git/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    # A rejected filter cannot grant permission to omit the parent or tree.
+    tip = r.run('pack-objects --stdout', r.b.encode()+b'\n')
+    assert tip.returncode == 0, tip
+    (r.dot/'response.pack').write_bytes(tip.stdout)
+    r.git('config uploadpack.allowFilter false')
+    ignored = r.run([*client, 'fetch-pack', '--no-progress', '--from-promisor', upload,
+                     '--filter=object:type=tag', '../repo', 'HEAD'], exe=cli)
+    assert ignored.returncode == 128 and b'filtering not recognized' in ignored.stderr, ignored
+    assert not list((git/'objects/pack').iterdir())
+    r.git('config uploadpack.allowFilter true')
+    retry = r.run([*client, 'fetch-pack', '--no-progress', '--from-promisor', '--filter=object:type=tree',
+                   '../repo', 'HEAD'], exe=cli)
+    assert retry.returncode == 0 and retry.stdout.endswith(r.b.encode()+b' HEAD\n'), retry
+    assert len(list((git/'objects/pack').glob('*.promisor'))) == 1
+    assert not list(git.rglob('*.keep')) and not list(git.rglob('*.lock'))
+    assert (git/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert not r.git([*client, 'for-each-ref'])
+    r.git([*client, 'fsck', '--full', '--strict'])
+    print(algo, 'filtered pack required links and explicit wants; retry PASS', flush=True)
+
+
 def promisor_receipts(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -634,6 +702,7 @@ def check(base, cli):
         competing_head(base/('head'+str(table)), cli, trace, table)
         pack_receipts(base/('pack-receipts'+str(table)), cli, trace, table)
         promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
+        filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)

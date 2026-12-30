@@ -7,17 +7,34 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Omissions {
     blobs: bool,
+    trees: bool,
+    parents: bool,
     depth: Option<usize>,
 }
 
 impl Omissions {
     pub(crate) fn parse(filter: BlobFilter) -> Result<Self> {
         let mut policy = Self::default();
-        for part in BlobFilter::parts(filter.to_string().as_bytes()) {
+        let spec = filter.to_string();
+        for part in BlobFilter::parts(spec.as_bytes()) {
             match part? {
                 FilterPart::BlobLimit(_) => policy.blobs = true,
                 FilterPart::Tree(n) => policy.depth = Some(n.min(policy.depth.unwrap_or(n))),
-                _ => return Err(Error::unsupported("fetch-pack filter combination")),
+                FilterPart::Type(kind) => {
+                    // Combined filters intersect what is sent, so omissions accumulate.
+                    policy.blobs |= kind != ObjectKind::Blob;
+                    policy.trees |= kind != ObjectKind::Tree;
+                    policy.parents |= kind != ObjectKind::Commit;
+                }
+                FilterPart::Sparse(name) => {
+                    // The server resolves the pattern blob. Never read a local path or revision.
+                    if spec.starts_with("combine:")
+                        && !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(b))
+                    {
+                        return Err(Error::unsupported("escaped combined sparse filter"));
+                    }
+                    policy.blobs = true;
+                }
             }
         }
         Ok(policy)
@@ -89,6 +106,7 @@ pub(super) struct FilterLinks<'a, C, H: HashKind> {
     links: &'a mut C,
     policy: Omissions,
     tree: Option<Id<H>>,
+    tag: bool,
     walk: Option<TreeWalk<H>>,
 }
 
@@ -101,7 +119,7 @@ impl<'a, C, H: HashKind> FilterLinks<'a, C, H> {
             incomplete: HashSet::new(),
             malformed: false,
         });
-        Self { links, policy, tree: None, walk }
+        Self { links, policy, tree: None, tag: false, walk }
     }
 }
 
@@ -109,6 +127,7 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for FilterLinks<'_, C, H> 
     fn received(&mut self, id: Id<H>, kind: ObjectKind, body: Option<&[u8]>) {
         self.links.received(id, kind, body);
         self.tree = (kind == ObjectKind::Tree).then_some(id);
+        self.tag = kind == ObjectKind::Tag;
         if let (Some(walk), Some(bytes)) = (&mut self.walk, body) {
             walk.record(id, kind, bytes);
         }
@@ -119,8 +138,10 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for FilterLinks<'_, C, H> 
             Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),
             result => return result,
         }
-        if expected == ObjectKind::Blob && self.policy.blobs
-            || expected == ObjectKind::Tree && self.policy.depth == Some(0)
+        // Explicitly requested tags retain their peel chain regardless of the type filter.
+        if !self.tag
+            && (expected == ObjectKind::Blob && self.policy.blobs
+                || expected == ObjectKind::Tree && (self.policy.trees || self.policy.depth == Some(0)))
         {
             return Ok(());
         }
@@ -138,8 +159,51 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for FilterLinks<'_, C, H> 
     }
 
     fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
-        self.links.check_parent(commit, parent)
+        match self.links.check_parent(commit, parent) {
+            Err(e) if self.policy.parents && matches!(e.reason(), Reason::Missing(_)) => Ok(()),
+            result => result,
+        }
     }
+}
+
+#[test]
+fn type_filters_only_waive_missing_non_explicit_edges() -> Result<()> {
+    use fori_core::Sha1;
+    struct Store;
+    impl Connectivity<Sha1> for Store {
+        fn check(&mut self, id: &Id<Sha1>, _: ObjectKind) -> Result<()> {
+            if id.is_null() {
+                return Err(Error::corrupt("wrong type"));
+            }
+            Err(Reason::Missing(id.to_string()).into())
+        }
+    }
+    let id = Id::<Sha1>::parse(b"1111111111111111111111111111111111111111")?;
+    let bad = Id::<Sha1>::null();
+    for (spec, parent, tree, blob) in [
+        ("object:type=commit", false, true, true),
+        ("object:type=tree", true, false, true),
+        ("object:type=blob", true, true, false),
+        ("object:type=tag", true, true, true),
+        ("combine:object:type=tree+object:type=blob", true, true, true),
+        ("sparse:oid=main:rules", false, false, true),
+    ] {
+        let policy = Omissions::parse(BlobFilter::parse(spec.as_bytes())?)?;
+        let mut store = Store;
+        let mut links = FilterLinks::new(&mut store, policy);
+        links.received(id, ObjectKind::Commit, None);
+        assert_eq!(links.check_parent(&id, &id).is_ok(), parent, "{spec}");
+        assert_eq!(links.check(&id, ObjectKind::Tree).is_ok(), tree, "{spec}");
+        assert!(links.check_parent(&id, &bad).is_err());
+        links.received(id, ObjectKind::Tree, None);
+        assert_eq!(links.check(&id, ObjectKind::Blob).is_ok(), blob, "{spec}");
+        assert!(links.check(&bad, ObjectKind::Blob).is_err());
+        links.received(id, ObjectKind::Tag, None);
+        for kind in [ObjectKind::Commit, ObjectKind::Tree, ObjectKind::Blob, ObjectKind::Tag] {
+            assert!(links.check(&id, kind).is_err(), "{spec}: {kind:?}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

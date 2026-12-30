@@ -3881,12 +3881,43 @@ def pack_promisor(r, mode):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def pack_filter_parts(r, specs, expected, *, marked=False, checked=False, legacy=False):
+def pack_filter_parts(r, specs, expected, **options):
     clone_source(r)
     r.write('dir/b', b'b\n')
     r.write('dir/sub/c', b'sub\n')
     r.setup('add', 'dir')
     r.setup('commit', '-qm', 'nested')
+    names = ['HEAD', 'HEAD:', 'HEAD:a', 'HEAD:dir', 'HEAD:dir/b', 'HEAD:dir/sub', 'HEAD:dir/sub/c']
+    yield from check_pack_filter(r, specs, names, expected, **options)
+
+
+def pack_filter_type(r, specs, expected, **options):
+    clone_source(r)
+    r.setup('branch', 'old')
+    r.write('dir/b', b'b\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'nested')
+    r.setup('tag', '-am', 'tag', 'tag')
+    r.setup('tag', '-am', 'outer', 'outer', 'tag')
+    r.setup('tag', '-am', 'direct', 'direct', 'HEAD:a')
+    names = ['HEAD', 'HEAD^', 'HEAD:', 'HEAD^:', 'HEAD:a', 'HEAD:dir', 'HEAD:dir/b',
+             'refs/tags/tag', 'refs/tags/outer', 'refs/tags/direct']
+    yield from check_pack_filter(r, specs, names, expected, **options)
+
+
+def pack_filter_sparse(r, expected, *, source='main:rules', extra=(), **options):
+    clone_source(r)
+    r.write('dir/b', b'b\n')
+    r.write('rules', b'/dir/\n')
+    r.setup('add', 'dir', 'rules')
+    r.setup('commit', '-qm', 'rules')
+    names = ['HEAD', 'HEAD^', 'HEAD:', 'HEAD^:', 'HEAD:a', 'HEAD:dir', 'HEAD:dir/b', 'HEAD:rules']
+    if source == 'oid':
+        source = r.setup('rev-parse', 'HEAD:rules').strip().decode()
+    yield from check_pack_filter(r, ['sparse:oid='+source, *extra], names, expected, **options)
+
+
+def check_pack_filter(r, specs, names, expected, *, marked=False, checked=False, legacy=False, wants=('HEAD',)):
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('init', '-q', '-b', 'main', '../client')
     client = ('-C', '../client')
@@ -3906,11 +3937,10 @@ def pack_filter_parts(r, specs, expected, *, marked=False, checked=False, legacy
             active.append(spec)
             args.append('--filter='+spec)
     packets = yield from fetch_packets(r, *client, '-c', 'protocol.version='+('0' if legacy else '2'),
-                                       'fetch-pack', *args, '../repo', 'HEAD')
+                                       'fetch-pack', *args, '../repo', *wants)
     wire = ['combine:'+'+'.join(active)] if len(active) > 1 else active
     assert [line.split(b'> filter ')[1].decode() for line in packets.splitlines() if b'> filter ' in line] == wire
-    # Check the root and both sides of each tree boundary without lazy reads.
-    names = ['HEAD', 'HEAD:', 'HEAD:a', 'HEAD:dir', 'HEAD:dir/b', 'HEAD:dir/sub', 'HEAD:dir/sub/c']
+    # Check actual membership without lazy reads.
     ids = r.setup('rev-parse', *names).splitlines()
     present = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
     assert ''.join('1' if oid in present else '0' for oid in ids) == expected
@@ -9796,6 +9826,26 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.promisor-tree': lambda r: pack_promisor(r, 'tree'),
          'fetch-pack.promisor-tree-checked': lambda r: pack_promisor(r, 'tree-checked'),
          'fetch-pack.tree-filter': pack_tree_filter,
+         'fetch-pack.type-commit': lambda r: pack_filter_type(r, ['object:type=commit'], '1100000000'),
+         'fetch-pack.type-tree': lambda r: pack_filter_type(r, ['object:type=tree'], '1011010000', marked=True),
+         'fetch-pack.type-blob': lambda r: pack_filter_type(r, ['object:type=blob'], '1000101000'),
+         'fetch-pack.type-tag': lambda r: pack_filter_type(r, ['object:type=tag'], '1000000000', marked=True),
+         'fetch-pack.type-depth': lambda r: pack_filter_type(r, ['object:type=tree', 'tree:1'], '1011000000'),
+         'fetch-pack.type-intersection': lambda r: pack_filter_type(r, ['object:type=tree', 'object:type=blob'], '1000000000', marked=True),
+         'fetch-pack.type-reset': lambda r: pack_filter_type(r, ['object:type=tree', None], '1111111000'),
+         'fetch-pack.type-legacy': lambda r: pack_filter_type(r, ['object:type=tree'], '1011010000', legacy=True),
+         'fetch-pack.type-strict': lambda r: pack_filter_type(r, ['object:type=tree'], '0000000000', marked=True, checked=True),
+         'fetch-pack.type-peeled': lambda r: pack_filter_type(r, ['object:type=tag'], '1000000110', wants=('refs/tags/outer',)),
+         'fetch-pack.type-direct': lambda r: pack_filter_type(r, ['object:type=tag'], '0000100001', marked=True, wants=('refs/tags/direct',)),
+         'fetch-pack.type-wanted': lambda r: pack_filter_type(r, ['object:type=tree'], '1111010000', wants=('HEAD', 'refs/heads/old')),
+         'fetch-pack.sparse-name': lambda r: pack_filter_sparse(r, '11110110'),
+         'fetch-pack.sparse-id': lambda r: pack_filter_sparse(r, '11110110', source='oid', marked=True),
+         'fetch-pack.sparse-missing': lambda r: pack_filter_sparse(r, '00000000', source='main:missing'),
+         'fetch-pack.sparse-kind': lambda r: pack_filter_sparse(r, '00000000', source='main', marked=True),
+         'fetch-pack.sparse-depth': lambda r: pack_filter_sparse(r, '11110000', extra=['tree:1']),
+         'fetch-pack.sparse-type': lambda r: pack_filter_sparse(r, '10110100', extra=['object:type=tree'], marked=True),
+         'fetch-pack.sparse-reset': lambda r: pack_filter_sparse(r, '11111111', extra=[None]),
+         'fetch-pack.sparse-strict': lambda r: pack_filter_sparse(r, '00000000', checked=True, marked=True),
          'fetch-pack.tree-one': lambda r: pack_filter_parts(r, ['tree:1'], '1100000'),
          'fetch-pack.tree-two': lambda r: pack_filter_parts(r, ['tree:2'], '1111000', marked=True),
          'fetch-pack.tree-three': lambda r: pack_filter_parts(r, ['tree:3'], '1111110'),
