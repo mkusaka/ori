@@ -57,6 +57,81 @@ class LinkedReceipts(unittest.TestCase):
 
 
 class LinkedPublication(unittest.TestCase):
+    def test_second_rename_failure_requires_the_first_move_and_exact_restore(self):
+        common = Path(io.linked_sites.COMMON)
+        private = Path(io.linked_sites.PRIVATE)
+        for first, second, target in ((common, private, io.linked_sites.BRANCH), (private, common, 'HEAD')):
+            with self.subTest(target=target), TemporaryDirectory() as td:
+                root = Path(td).resolve()/'repo'
+                receipts = root.parent/'receipts'
+                receipts.mkdir()
+                one, two = first/'tables.list', second/'tables.list'
+                original = {Path('repo')/one: (1, 30, 0o100644, 1, b'first\n')}
+                boundary = {}
+                rows = []
+                for i, directory in enumerate((first, second)):
+                    n = 5 if directory == common else 4
+                    member = directory/f'0x{n:012x}-0x{n:012x}-1234abcd.ref'
+                    boundary[Path('repo')/member] = (1, 10+i, 0o100644, 1, b'addition')
+                    live = directory/('tables.list.lock' if i else 'tables.list')
+                    boundary[Path('repo')/live] = (1, 20+i, 0o100644, 1, b'prior\n'+member.name.encode()+b'\n')
+                    rows.append(('link', member, 10+i))
+                rows.extend([('link', first/'tables.list.prev', 30), ('rename', one, 20), ('rename', one, 30)])
+
+                def verify(restored):
+                    io.linked_rollback(receipts, root, original, boundary, target, restored=restored)
+
+                for i, (op, name, ino) in enumerate(rows):
+                    (receipts/f'{i}-{op}-1-{ino}').symlink_to(root/name)
+                verify(True)
+                with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                    verify(False)
+                for row in sorted(receipts.iterdir()):
+                    wrong = row.with_name(row.name+'9')
+                    row.rename(wrong)
+                    with self.subTest(row=row.name), self.assertRaisesRegex(RuntimeError, 'generation'):
+                        verify(True)
+                    wrong.rename(row)
+                restore = receipts/'4-rename-1-30'
+                restore.unlink()
+                restore.symlink_to(root/two)
+                with self.assertRaisesRegex(RuntimeError, 'order'):
+                    verify(True)
+                restore.unlink()
+                verify(False)
+                with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                    verify(True)
+                (receipts/'3-rename-1-20').rename(receipts/'3-rename-1-21')
+                with self.assertRaisesRegex(RuntimeError, 'generation'):
+                    verify(False)
+
+    def test_lock_refusal_alone_does_not_prove_exclusion(self):
+        with TemporaryDirectory() as td:
+            controls = Path(td)
+            receipts = controls/'peer'
+            receipts.mkdir()
+            r = SimpleNamespace(base=controls/'fixture', root=controls/'fixture/repo')
+            r.root.mkdir(parents=True)
+            lock = r.root/'tables.list.lock'
+            lock.write_bytes(b'candidate')
+            moves = [e for e in io.linked_sites.publication('HEAD', False) if e[0] == 'rename']
+            peer = 'update-ref refs/heads/peer HEAD'
+            error = b"fatal: update_ref failed for ref 'refs/heads/peer': cannot lock references\n"
+
+            def overlap_trial(*args, **kwargs):
+                kwargs['before_peer']()
+                if transient:
+                    (receipts/'0-rename-1-2').symlink_to(lock)
+                else:
+                    lock.write_bytes(b'changed')
+                kwargs['failed_peer'](CompletedProcess([], 128, b'', error))
+
+            r.overlap = overlap_trial
+            for transient, reason in ((False, 'paused checkout'), (True, 'blocked linked peer publication')):
+                with patch.object(io, 'linked_prefix') as prefix, self.assertRaisesRegex(RuntimeError, reason):
+                    io.linked_peer(r, {}, 'update-ref', moves[0], (*moves[1], errno.EIO), peer, controls, {}, 'HEAD')
+                prefix.assert_called_once()
+
     def test_clean_order_and_prefix_through_each_hit(self):
         for target in ('HEAD', 'refs/heads/linked'):
             for sync in (False, True):
@@ -203,6 +278,50 @@ class LinkedRecovery(unittest.TestCase):
             (receipts/'2-link-0-1').unlink()
             with self.assertRaisesRegex(RuntimeError, 'incomplete'):
                 verify(after)
+
+    def test_released_git_peer_appends_only_to_its_own_stack(self):
+        from tables import table
+        for private in (False, True):
+            name = 'refs/worktree/peer' if private else 'refs/heads/peer'
+            folder = Path(io.linked_sites.PRIVATE if private else io.linked_sites.COMMON)
+            r = overlap.Repo(self.seed.base.parent/name, overlap.GIT, {}, True, seed=self.seed)
+            r.git('worktree add -q -b linked ../linked main')
+            r.git('-C ../linked update-ref -m inspected HEAD HEAD~ HEAD')
+            before = io.physical_tree(r.base)
+            r.git(('-C ../linked ' if private else '')+'update-ref '+name+' HEAD')
+            after = io.physical_tree(r.base)
+            member, = after.keys() - before.keys()
+            live = Path('repo')/folder/'tables.list'
+            receipts = r.base.parent/'receipts'
+            receipts.mkdir()
+            for i, path in enumerate((member, live)):
+                dev, ino = after[path][:2]
+                (receipts/f'{i}-rename-{dev}-{ino}').symlink_to(r.base/path)
+
+            def verify(image):
+                io.linked_peer_append(r, before, image, receipts, name)
+
+            verify(after)
+            for path, entry in after.items():
+                if path not in (live, member, Path('repo/.git/index'), Path('repo/.git/config'), Path('linked/.git')):
+                    continue
+                with self.subTest(name=name, path=path), self.assertRaises(RuntimeError):
+                    verify(after | {path: (entry[0], 0, *entry[2:])})
+            for path in (member, live):
+                entry = after[path]
+                for mode, links in ((entry[2], 2), (entry[2] ^ 0o100, 1)):
+                    with self.assertRaisesRegex(RuntimeError, 'manifest or member'):
+                        verify(after | {path: (*entry[:2], mode, links, entry[-1])})
+            with self.assertRaisesRegex(RuntimeError, 'additions'):
+                verify(after | {Path('repo/other'): after[member]})
+            prior = live.with_name(os.fsdecode(before[live][-1].strip()))
+            base = table(before[prior][-1])
+            decoded = table(after[member][-1])
+            for key in [k for k in decoded if isinstance(k, tuple)]:
+                bad = decoded.copy()
+                del bad[key]
+                with patch('tables.table', side_effect=[base, bad]), self.assertRaisesRegex(RuntimeError, 'records'):
+                    verify(after)
 
     def test_ordinary_retry_stops_on_same_byte_peer_replacement(self):
         opts = SimpleNamespace(io_seed=self.seed, fori=overlap.GIT, trace_env={}, kind='sha1-reftable')

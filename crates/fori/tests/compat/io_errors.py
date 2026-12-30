@@ -1165,8 +1165,10 @@ def linked_prefix(r, original, first, second, phase, *, current=None):
                 or data != wanted):
             raise RuntimeError(('wrong linked addition', member, data))
         line = os.fsencode(member.name) + b'\n'
+        if current[member][2] != original[prior_path][2]:
+            raise RuntimeError(('wrong linked member mode', member))
         if complete:
-            if current[live][2:] != (old[2], 1, line) or current[member][2] != original[prior_path][2]:
+            if current[live][2:] != (old[2], 1, line):
                 raise RuntimeError(('wrong compacted linked stack', directory))
             del expected[prior_path]
             expected[live] = current[live]
@@ -1174,7 +1176,8 @@ def linked_prefix(r, original, first, second, phase, *, current=None):
                 expected[root/'tables.list.prev'] = old
             continue
         manifest = old[-1] + line
-        if phase != 'split' and draft(root/'tables.list.lock') != manifest:
+        lock = root/'tables.list.lock'
+        if phase != 'split' and (draft(lock) != manifest or current[lock][2] != old[2]):
             raise RuntimeError(('incorrect paired list lock', directory))
         if directory == first:
             saved = root/'tables.list.prev'
@@ -1341,17 +1344,37 @@ def linked_trace(target, sync, events, site):
         raise RuntimeError(('shifted linked publication', target, site, events[:len(expected)]))
 
 
-def linked_installed(receipts, root, original, installed, target):
-    # Compaction consumes the first two additions and replaces both lists again.
+def linked_publications(original, target):
     expected = []
-    moves = []
     for op, _, name in linked_sites.publication(target, False):
         if op not in ('link', 'rename'):
             continue
-        if op == 'rename':
-            moves.append(Path(name))
         saved = original[Path('repo')/name.removesuffix('.prev')] if name.endswith('.prev') else None
         expected.append((op, name, saved))
+    return expected
+
+
+def linked_rollback(receipts, root, original, boundary, target, *, restored):
+    # The second move failed. The first list is either still installed or
+    # was replaced by the original backup, never by the second list.
+    expected = linked_publications(original, target)[:-1]
+    _, first, _ = expected[-1]
+    expected[-1] = 'rename', first, boundary[Path('repo')/first]
+    # The second member is still present at the gate, but gone after a split.
+    for i in range(2 if restored else 1):
+        manifest = Path(expected[i][1]).with_name('tables.list.lock' if i else 'tables.list')
+        leaf = boundary[Path('repo')/manifest][-1].splitlines()[-1]
+        member = manifest.with_name(os.fsdecode(leaf))
+        expected[i] = 'link', str(member), boundary[Path('repo')/member]
+    if restored:
+        expected.append(('rename', first, original[Path('repo')/first]))
+    check_publications(receipts, root, expected, 'linked rollback')
+
+
+def linked_installed(receipts, root, original, installed, target):
+    # Compaction consumes the first two additions and replaces both lists again.
+    expected = linked_publications(original, target)
+    moves = [Path(name) for op, name, _ in expected if op == 'rename']
     for manifest in moves:
         entry = installed[Path('repo')/manifest]
         member = manifest.with_name(os.fsdecode(entry[-1].rstrip(b'\n')))
@@ -1460,7 +1483,7 @@ def linked_compensation(events):
         raise RuntimeError(('misordered paired publication', events))
 
 
-def linked_peer(r, trace, cmd, move, site, peer, controls):
+def linked_peer(r, trace, cmd, move, site, peer, controls, original, target):
     # A writer targeting either stack must be excluded until the failed move is undone.
     log, hit = controls/'io.log', controls/'injected'
     log.write_bytes(b'')
@@ -1469,7 +1492,17 @@ def linked_peer(r, trace, cmd, move, site, peer, controls):
                    OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     held = ('reftable/tables.list.lock', 'worktrees/linked/reftable/tables.list.lock')
 
+    boundary = {}
+
+    def paused():
+        boundary.update(physical_tree(r.base))
+        first, second = Path(move[2]).parent, Path(site[2]).parent
+        linked_prefix(r, original, first, second, 'first', current=boundary)
+
     def blocked(p):
+        check_publications(controls/'peer', r.root, [], 'blocked linked peer')
+        if physical_tree(r.base) != boundary:
+            raise RuntimeError('blocked linked peer changed the paused checkout')
         name = peer.split()[-2].encode()
         expected = b"fatal: update_ref failed for ref '"+name+b"': cannot lock references\n"
         if p.returncode != 128 or p.stdout or p.stderr != expected:
@@ -1477,11 +1510,51 @@ def linked_peer(r, trace, cmd, move, site, peer, controls):
 
     with tempfile.TemporaryDirectory() as td:
         codes = r.overlap(cmd, 'after-rename /' + move[2], peer, pause_candidate=True, held=held,
-                          success=(False, False), gate_dir=Path(td), failed_peer=blocked, expected_stdout=b'')
+                          success=(False, False), gate_dir=Path(td), before_peer=paused, failed_peer=blocked,
+                          expected_stdout=b'')
     events = list(sites(log, r.root))
     if not hit.is_dir() or codes != (128, 128) or r.errors or events != [move, site[:3], ('rename', nth + 1, move[2])]:
         raise RuntimeError(('missing lock, peer refusal, second failure or restore', codes, r.errors, events))
+    linked_rollback(controls/'rollback', r.root, original, boundary, target, restored=True)
     return subprocess.CompletedProcess(cmd, codes[0], b'', r.gated_stderr), events
+
+
+def linked_peer_append(r, original, current, receipts, name):
+    from state import TABLE
+    from tables import table
+    private = name == 'refs/worktree/peer'
+    if not private and name != 'refs/heads/peer':
+        raise RuntimeError(('unknown linked peer', name))
+    folder = Path(linked_sites.PRIVATE if private else linked_sites.COMMON)
+    live = folder/'tables.list'
+    manifest = Path('repo')/live
+    prior = original[manifest]
+    previous, = prior[-1].splitlines()
+    base = original[manifest.with_name(os.fsdecode(previous))]
+    added = current.keys() - original.keys()
+    if len(added) != 1:
+        raise RuntimeError(('wrong linked peer additions', sorted(added)))
+    member, = added
+    entry = current[member]
+    leaf = os.fsencode(member.name)
+    match = TABLE.fullmatch(leaf)
+    n, tip = (5, r.a) if private else (6, r.b)
+    if (not match or match[1] != f'0x{n:012x}-0x{n:012x}-'.encode() or member.parent != manifest.parent
+            or entry[2:4] != (base[2], 1) or current[manifest][2:] != (prior[2], 1, prior[-1]+leaf+b'\n')):
+        raise RuntimeError(('wrong linked peer manifest or member', member))
+    # Only the common branch creates a reflog. The private peer records
+    # the linked tip, not HEAD in the original checkout.
+    old = table(base[-1])
+    expected = {'version': old['version'], 'width': old['width'], 'range': (n, n),
+                ('ref', name.encode()): (0, 1, (tip,))}
+    if not private:
+        expected['log', name.encode(), n] = ('0'*len(tip), tip, r.env['GIT_COMMITTER_NAME'].encode(),
+                                             r.env['GIT_COMMITTER_EMAIL'].encode(),
+                                             int(r.env['GIT_COMMITTER_DATE'].split()[0]), 0, b'\n')
+    if table(entry[-1]) != expected or current != original | {manifest: current[manifest], member: entry}:
+        raise RuntimeError('linked peer changed other records or files')
+    check_publications(receipts, r.root, [('rename', str(folder/member.name), entry),
+                                          ('rename', str(live), current[manifest])], 'linked peer')
 
 
 def linked_trials(events, sync, fixed):
@@ -1558,10 +1631,14 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         receipts = controls/'publications'
         receipts.mkdir()
         observed = dict(opts.trace_env, OV_LINKED_PUBLICATIONS=str(receipts))
+        if race or restore:
+            rollback = controls/'rollback'
+            rollback.mkdir()
+            stopped = dict(opts.trace_env, OV_LINKED_PUBLICATIONS=str(rollback))
         if restore:
             prev = r.root/(restore[2] + '.prev')
             original = (r.root/restore[2]).read_bytes()
-            result, events = paired_rename(opts.trace_env, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
+            result, events = paired_rename(stopped, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
             linked_trace(target, sync, events, site)
             check()
             current = snapshot(same_fixture=True)
@@ -1570,6 +1647,7 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                 # Never replay over a visible partial transaction, even with a named backup.
                 split = physical_tree(r.base)
                 member, = linked_prefix(r, physical, first, second, 'split', current=split)
+                linked_rollback(rollback, r.root, physical, split, target, restored=False)
                 paths = prev, r.root/restore[2], r.root/site[2], member
                 linked_receipts(result.stderr, paths)
                 expected = old.copy()
@@ -1586,8 +1664,13 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                                     tip, [record], 'verified first stack only', 'four recovery generations verified',
                                     'offline copy restored; source unchanged'))
         elif race:
+            from copy import copy
             move, peer = race
-            result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer, controls)
+            peer_receipts = controls/'peer'
+            peer_receipts.mkdir()
+            child = copy(r)
+            child.env = dict(r.env, **opts.trace_env, OV_LINKED_PUBLICATIONS=str(peer_receipts))
+            result, events = linked_peer(child, stopped, cmd, move, site, peer, controls, physical, target)
             linked_trace(target, sync, events, site)
         else:
             env = dict(r.env, OV_IO_UNLINK='1') if sync else r.env
@@ -1649,14 +1732,19 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                 or physical_tree(r.base) != installed):
             raise RuntimeError(('linked update final error', result.returncode, updates, changed))
         if race:
-            released = r.run(peer)
+            released = child.run(peer)
+            published = physical_tree(r.base)
             name = peer.split()[-2]
             private = name.startswith('refs/worktree/')
             verify = ('-C ../linked ' if private else '') + 'rev-parse --verify ' + name
-            if (released.returncode or released.stdout or released.stderr
-                    or r.git(verify) != (r.a if private else r.b).encode() or logs() != expected):
+            if released.returncode or released.stdout or released.stderr:
                 raise RuntimeError(('linked peer failed after release', peer, released.stderr[:200]))
+            linked_peer_append(r, installed, published, peer_receipts, name)
+            if r.git(verify) != (r.a if private else r.b).encode() or logs() != expected:
+                raise RuntimeError(('wrong linked peer tip or logs', name))
             check()
+            if physical_tree(r.base) != published:
+                raise RuntimeError('linked peer result changed during inspection')
         return events, image
 
 
