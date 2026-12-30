@@ -839,7 +839,7 @@ fn partial_bitmap<H: HashKind>(
         ids.sort_unstable();
     }
     let members = midx_members(&packs, ids)?;
-    writer.bitmap = bitmap::Bitmaps::for_midx(ctx, store, &members, &packs, None)?;
+    writer.bitmap = bitmap::Bitmaps::for_plan(ctx, store, &members, &packs)?;
     if writer.bitmap.is_none() {
         return Err(Error::unsupported("incomplete MIDX bitmap closure"));
     }

@@ -3325,6 +3325,97 @@ def check_named_bitmap(repo, tool):
         repo.setup('rev-list', '--test-bitmap', tip)
 
 
+def check_live_bitmap(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--bitmap']
+    if case != 'live-flat':
+        write.append('--incremental')
+    append = case not in ('live-first', 'live-flat')
+    if append:
+        git(*write)
+    prior = {p: p.read_bytes() for p in layers.glob('*')}
+    git('checkout', '-q', '--detach')
+    for n in range(4):
+        git('commit', '--allow-empty', '-qm', str(n))
+    git('repack', '-dn')
+    lost = git('rev-parse', 'HEAD').strip().decode()
+    if case == 'live-detached':
+        blob = git('hash-object', '-w', '--stdin', data=b'not a commit')
+        git('update-ref', 'refs/tags/blob', blob.strip().decode())
+    elif case == 'live-tag':
+        git('tag', '-am', 'only root', 'release', 'HEAD^')
+    elif case == 'live-outside':
+        git('checkout', '-qb', 'outside', 'HEAD^')
+        git('commit', '--allow-empty', '-qm', 'loose child')
+    else:
+        git('branch', 'published', 'HEAD^')
+    candidate(repo, tool, *write)
+    if case == 'live-flat':
+        bitmap, = directory.glob('multi-pack-index-*.bitmap')
+    else:
+        names = chain.read_bytes().splitlines()
+        assert len(names) == 1 + int(append)
+        bitmap = layers / ('multi-pack-index-' + names[-1].decode() + '.bitmap')
+        assert all(p.read_bytes() == data for p, data in prior.items() if p != chain)
+    expected = 0 if case == 'live-detached' else 3 + int(not append)
+    assert int.from_bytes(bitmap.read_bytes()[8:12], 'big') == expected
+    git('multi-pack-index', 'verify')
+    for n in range(5):
+        rev = f'{lost}~{n}'
+        code, _, err = repo.call(repo.git, ['rev-list', '--test-bitmap', rev])
+        sampled = n == 4 or (n > 0 and case != 'live-detached')
+        assert (code == 0) == sampled, (rev, code, err)
+    assert git('cat-file', '-t', lost) == b'commit\n'
+    git('fsck', '--full', '--strict')
+
+
+def check_layer_cache(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    layers = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    git(*write)
+    base = objects(repo)
+    repo.write('new', b'new blob')
+    git('add', 'new')
+    git('commit', '-qm', 'fresh')
+    # The new physical pack also covers the entire base and has name hints.
+    digest = git('pack-objects', '--all', '--write-bitmap-index', '.git/objects/pack/pack').strip().decode()
+    source = layers.parent / f'pack-{digest}.bitmap'
+    saved = source.read_bytes()
+    ids = sorted(objects(repo))
+    end = len(saved) - len(digest) // 2
+    cache = saved[end-4*len(ids):end]
+    assert any(cache[i*4:i*4+4] != bytes(4) for i, oid in enumerate(ids) if oid not in base)
+    if case == 'layer-cache-snapshot':
+        repo.write('snapshot', git('rev-parse', 'HEAD'))
+        write.append('--refs-snapshot=snapshot')
+    if case == 'layer-cache-off':
+        git('config', 'pack.writeBitmapHashCache', 'false')
+    git('config', 'pack.writeBitmapLookupTable', 'true')
+    candidate(repo, tool, *write)
+    rows = chain.read_bytes().splitlines()
+    assert len(rows) == 2
+    raw = (layers / ('multi-pack-index-' + rows[1].decode() + '.bitmap')).read_bytes()
+    assert raw[7] & 16 and bool(raw[7] & 4) == (case != 'layer-cache-off')
+    if raw[7] & 4:
+        end = len(raw) - len(digest) // 2
+        size = 4 * len(set(ids) - base)
+        assert raw[end-size:end] == bytes(size)
+    assert source.read_bytes() == saved
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('rev-list', '--test-bitmap', 'HEAD^')
+    git('fsck', '--full', '--strict')
+
+
 def check_layer_preference(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -4471,6 +4562,15 @@ def main():
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'auto-retention', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
+                  'live-flat',
+                  'live-first',
+                  'live-append',
+                  'live-outside',
+                  'live-detached',
+                  'live-tag',
+                  'layer-cache',
+                  'layer-cache-off',
+                  'layer-cache-snapshot',
                   'flat-stem-preference',
                   'layer-snapshot-detached',
                   'layer-preference',
@@ -4801,6 +4901,10 @@ def main():
                 check_limited_bitmap(repo, args.fori.resolve())
             elif case == 'named-bitmap':
                 check_named_bitmap(repo, args.fori.resolve())
+            elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
+                check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case in ('layer-cache', 'layer-cache-off', 'layer-cache-snapshot'):
+                check_layer_cache(repo, args.fori.resolve(), case)
             elif case in ('layer-preference', 'layer-bitmap-preference', 'layer-base-preference',
                           'layer-empty-preference', 'flat-stem-preference'):
                 check_layer_preference(repo, args.fori.resolve(), case)

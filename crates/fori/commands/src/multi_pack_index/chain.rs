@@ -67,57 +67,8 @@ pub(super) fn prepare<H: HashKind>(
                 .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
             Some(maps.encode(sum, rows.into_iter())?)
         }
-        Some((order, rows)) => Some(if let Some(path) = options.snapshot {
-            Bitmaps::snapshot_layer(ctx, store, sum, order, &ids, &rows, path)?
-        } else {
-            extend(ctx, store, sum, order, &ids, &rows)?
-        }),
+        Some((order, rows)) => Some(Bitmaps::layer(ctx, store, sum, order, &ids, &rows, options.snapshot)?),
         None => None,
     };
     Ok(Some(Layer { sum, bytes, bitmap }))
-}
-
-fn extend<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &ObjectStore<H>,
-    sum: Id<H>,
-    base: &[Id<H>],
-    ids: &[Id<H>],
-    rows: &[usize],
-) -> Result<Vec<u8>> {
-    let invalid = || Error::invalid("incomplete incremental bitmap closure");
-    let mut positions = std::collections::HashMap::new();
-    for (pos, &id) in base.iter().enumerate() {
-        positions.insert(id, pos);
-    }
-    let mut kinds = Vec::new();
-    let mut reader = store.reader();
-    let mut selected = None;
-    let head = crate::revision::resolve_in(ctx, b"HEAD", store).ok().map(|rev| rev.id);
-    for &row in rows {
-        let id = *ids.get(row).ok_or_else(invalid)?;
-        positions.insert(id, base.len() + kinds.len());
-        let kind = reader.header(&id)?.0;
-        if kind == fori_core::ObjectKind::Commit && (selected.is_none() || Some(id) == head) {
-            selected = Some(u32::try_from(base.len() + row).map_err(|_| invalid())?);
-        }
-        kinds.push(kind);
-    }
-    // Check closure even for unsampled entries, stopping at the verified base.
-    let mut seen = base.iter().copied().collect();
-    if crate::prune::mark(store, ids.to_vec(), &mut seen)?.len() != ids.len() {
-        return Err(invalid());
-    }
-    // Keep one full tip per layer; earlier layers retain their own samples.
-    let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-    fori_odb::encode_bitmap_layer(sum, base.len(), &kinds, selected.as_slice(), lookup, None, |batch, masks| {
-        for &row in batch {
-            let id = *ids.get(row as usize - base.len()).ok_or_else(invalid)?;
-            for member in crate::prune::mark(store, vec![id], &mut HashSet::new())? {
-                let pos = *positions.get(&member).ok_or_else(invalid)?;
-                *masks.get_mut(pos).ok_or_else(invalid)? = 1;
-            }
-        }
-        Ok(())
-    })
 }

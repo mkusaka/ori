@@ -14,13 +14,11 @@ fn invalid() -> Error {
 fn snapshot<H: HashKind>(
     store: &ObjectStore<H>,
     path: &Path,
-    ids: &[Id<H>],
     positions: &HashMap<&Id<H>, usize>,
-    candidates: &mut Vec<(u64, u32, bool)>,
+    tips: &mut Vec<Id<H>>,
 ) -> Result<HashSet<u32>> {
     let data = std::fs::read_to_string(path).map_err(|e| Error::io("read refs snapshot", path, e))?;
     let mut preferred = HashSet::new();
-    let mut tips = Vec::new();
     let mut scratch = Vec::new();
     for line in data.lines() {
         let raw = line.strip_prefix('+').unwrap_or(line);
@@ -35,15 +33,68 @@ fn snapshot<H: HashKind>(
             }
         }
     }
-    let mut history = History::new(store, Default::default());
-    let mut walk = history.walk(&tips, Default::default())?;
-    let mut page = Page::default();
-    let mut reached = HashSet::<Id<H>>::new();
-    while walk.read_page(Need::Ids, 64, &mut page)? {
-        reached.extend(page.ids());
-    }
-    candidates.retain(|&(_, pos, _)| ids.get(pos as usize).is_some_and(|id| reached.contains(id)));
     Ok(preferred)
+}
+
+// Git selects MIDX samples from refs, not detached HEAD or every packed
+// commit. Loose tips can still reach a commit inside the selected packs.
+fn live_tips<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, tips: &mut Vec<Id<H>>) -> Result<()> {
+    let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
+    let mut scratch = Vec::new();
+    crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+        for row in page.rows() {
+            if let Some(id) = crate::ranges::peel(store, row.id, &mut scratch)? {
+                tips.push(id);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn reachable<H: HashKind>(
+    store: &ObjectStore<H>,
+    mut tips: Vec<Id<H>>,
+    positions: &HashMap<&Id<H>, usize>,
+    kinds: &[ObjectKind],
+    ends: &[usize],
+    edges: &[u32],
+) -> Result<Vec<bool>> {
+    let mut reached = vec![false; positions.len()];
+    let mut pending = Vec::new();
+    tips.retain(|id| {
+        if let Some(&pos) = positions.get(id) {
+            pending.push(pos);
+            false
+        } else {
+            true
+        }
+    });
+    // Reuse the checked graph for indexed tips. fsck::links emits the tree
+    // first, then the commit parents. Only outside roots need a history walk.
+    while let Some(pos) = pending.pop() {
+        if kinds.get(pos) != Some(&ObjectKind::Commit) {
+            return Err(invalid());
+        }
+        if std::mem::replace(reached.get_mut(pos).ok_or_else(invalid)?, true) {
+            continue;
+        }
+        let start = pos.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
+        let end = *ends.get(pos).ok_or_else(invalid)?;
+        pending.extend(edges.get(start + 1..end).ok_or_else(invalid)?.iter().map(|&p| p as usize));
+    }
+    if !tips.is_empty() {
+        let mut history = History::new(store, Default::default());
+        let mut walk = history.walk(&tips, Default::default())?;
+        let mut page = Page::default();
+        while walk.read_page(Need::Ids, 64, &mut page)? {
+            for id in page.ids() {
+                if let Some(&pos) = positions.get(id) {
+                    *reached.get_mut(pos).ok_or_else(invalid)? = true;
+                }
+            }
+        }
+    }
+    Ok(reached)
 }
 
 // pack.preferBitmapTips matches a hierarchy, not a literal ref, glob or
@@ -237,8 +288,9 @@ pub(crate) struct Bitmaps {
 }
 enum Source<'a, H: HashKind> {
     Repack(Option<&'a super::Pack<H>>),
+    Planned(&'a [super::Pack<H>]),
     Multi(&'a [super::Pack<H>], Option<&'a Path>),
-    Layer(&'a [Id<H>], &'a Path),
+    Layer(&'a [Id<H>], Option<&'a Path>),
 }
 
 impl Bitmaps {
@@ -262,6 +314,16 @@ impl Bitmaps {
         Ok(result)
     }
 
+    // Repack and pack-objects supply their own candidate set before publication.
+    pub(crate) fn for_plan<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        ids: &[Id<H>],
+        packs: &[super::Pack<H>],
+    ) -> Result<Option<Self>> {
+        Self::build(ctx, store, ids, Source::Planned(packs))
+    }
+
     pub(crate) fn for_midx<H: HashKind>(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
@@ -272,14 +334,14 @@ impl Bitmaps {
         Self::build(ctx, store, ids, Source::Multi(packs, snapshot))
     }
 
-    pub(crate) fn snapshot_layer<H: HashKind>(
+    pub(crate) fn layer<H: HashKind>(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         sum: Id<H>,
         base: &[Id<H>],
         ids: &[Id<H>],
         rows: &[usize],
-        path: &Path,
+        path: Option<&Path>,
     ) -> Result<Vec<u8>> {
         // Prefix positions are already in pseudo-pack order. New commit rows
         // use the layer's sorted OID table, offset by the full prefix size.
@@ -356,15 +418,27 @@ impl Bitmaps {
         drop(reader);
         drop(scratch);
         let preferred = match source {
-            Source::Multi(_, Some(path)) | Source::Layer(_, path) => {
-                snapshot(store, path, &sorted, &positions, &mut candidates)?
+            Source::Multi(_, path) | Source::Layer(_, path) => {
+                let mut tips = Vec::new();
+                let selected = if let Some(path) = path {
+                    snapshot(store, path, &positions, &mut tips)?
+                } else {
+                    live_tips(ctx, store, &mut tips)?;
+                    preferred(ctx, store, &positions)?
+                };
+                let reached = reachable(store, tips, &positions, &kinds, &ends, &edges)?;
+                candidates.retain(|&(_, pos, _)| reached.get(pos as usize) == Some(&true));
+                selected
             }
             _ => preferred(ctx, store, &positions)?,
         };
         candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
-        let hashes = if base != 0 || !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
+        let hashes = if !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
             None
-        } else if let Source::Multi(packs, _) = source {
+        } else if base != 0 {
+            // The previous MIDX has no name hints for newly indexed IDs.
+            Some(vec![0; ids.len()])
+        } else if let Source::Multi(packs, _) | Source::Planned(packs) = source {
             Some(inherited(packs, &positions)?)
         } else {
             let roots = candidates.iter().map(|&(_, pos, _)| {
@@ -555,7 +629,7 @@ impl Bitmaps {
                 kinds.get(base..).ok_or_else(invalid)?,
                 &self.commits,
                 self.lookup,
-                None,
+                self.hashes.as_deref(),
                 propagate,
             )?
         };
