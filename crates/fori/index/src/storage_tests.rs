@@ -2526,6 +2526,52 @@ fn splice_records_count_across_changed_stages_and_shifted_raw_restarts() -> Resu
 }
 
 #[test]
+fn splice_omits_stale_restarts_but_distinguishes_an_empty_table() -> Result<()> {
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, &[(b"a", 0), (b"b", 0), (b"c", 0)])?
+        .splice(&[], &options)?
+        .with_acceleration(true, 3)
+        .write(None, &mut bytes)?;
+    let image = Image::<Sha1>::open(bytes, Timestamp::default(), false)?;
+    let mut update = image.monitor_update(Some(b"IEOT"))?;
+    update.checked(image.slot(2).ok_or_else(bad)?)?;
+    let edits = [Edit::Remove(b"a"), Edit::Remove(b"b"), Edit::Remove(b"c")];
+    for (removed, requested) in [(1, 0), (1, 1), (2, 3), (3, 3)] {
+        let plan = image.splice(&edits[..removed], &options)?.with_monitor(&update)?.with_acceleration(true, requested);
+        let mut out = Vec::new();
+        let offsets = plan.write_with_offsets(None, &mut out)?;
+        let index = Index::<Sha1>::parse(out)?;
+        index.verify_checksum()?;
+        assert_eq!(index.len(), 3 - removed);
+        assert_eq!(index.extension(b"IEOT"), None);
+        assert!(index.blocks()?.is_empty());
+        let rows = &index.extensions;
+        assert_eq!(rows.iter().map(|r| &r.tag).collect::<Vec<_>>(), [b"FSMN", b"EOIE"]);
+        if !offsets.is_empty() {
+            assert!(index.row(offsets.len() - 1)?.flags.fsmonitor_valid);
+        }
+        let cut = rows[0].payload.start - 8;
+        let mut body = index.as_bytes()[..rows[0].payload.end].to_vec();
+        body.extend_from_slice(b"TEST\0\0\0\x08IEOT\0\0\0\0");
+        for empty in [false, true] {
+            let mut copy = body.clone();
+            if empty {
+                copy.extend_from_slice(b"IEOT\0\0\0\0");
+            }
+            Index::<Sha1>::eoie(&mut copy, 0, cut)?;
+            encode::finish::<Sha1>(&mut copy, 0, false)?;
+            let reopened = Index::<Sha1>::parse(copy)?;
+            reopened.verify_checksum()?;
+            assert_eq!(reopened.extension(b"FSMN"), index.extension(b"FSMN"));
+            assert_eq!(reopened.extension(b"IEOT"), empty.then_some(&[][..]));
+            assert_eq!(reopened.blocks().is_err(), empty);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn splice_restart_lookup_keeps_the_first_table_across_monitor_and_duplicate() -> Result<()> {
     let image = entries(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0)])?;
     let options = WriteOptions { allow_null: true, ..Default::default() };

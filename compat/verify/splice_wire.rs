@@ -178,6 +178,11 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, 
         if count > 1 && requested > 1 {
             let starts = readback(index, offsets, offsets, requested, Ghost(before), around.cut);
             assert(starts is Some);
+        } else {
+            proof { reveal(splice_table::choice); }
+            assert(before.len() == around.cut);
+            assert(super::metadata::view(index) == splice_table::restart(around.tail@));
+            assert(index is None <==> splice_table::restart(around.tail@) is None);
         }
     }
     proof {

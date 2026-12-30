@@ -1,5 +1,5 @@
 //! F119: select the emitted monitor through the index extension table.
-use super::{dispatch, dispatch::Extension, envelope, frame, metadata, retained_rows::retained, sections};
+use super::{dispatch, dispatch::Extension, envelope, frame, metadata, retained_rows::{self, find}, sections};
 use vstd::prelude::*;
 
 verus! {
@@ -138,29 +138,59 @@ pub(super) open spec fn selected(before: Seq<u8>, cut: usize, value: Option<&[u8
     leading(s) ==> metadata::view(value) == Some(s.subrange(8, 8 + sections::length(s)))
 }
 
-// After consuming the leading IEOT, every later record (including any
-// duplicate IEOT) must leave its absolute payload range at index zero.
-proof fn leading_pair(image: Seq<u8>, prefix: Seq<u8>, rest: Seq<u8>, body: usize,
-    cut: usize, rows: Seq<Extension>)
-    requires leading(prefix), cut <= body <= image.len(),
-        image.subrange(cut as int, body as int) == prefix + rest,
-        sections::parse(prefix + rest, body, Seq::empty()) == Ok(rows),
-    ensures metadata::payload(image, rows, [b'I', b'E', b'O', b'T']) ==
-        Some(prefix.subrange(8, 8 + sections::length(prefix))),
+pub(super) open spec fn restart(s: Seq<u8>) -> Option<Seq<u8>> {
+    find(s, [b'I', b'E', b'O', b'T'])
+}
+
+// Skip whole records, not byte strings inside their payloads. An empty
+// matching payload is still a match and blocks fallback to the suffix.
+pub(super) proof fn concatenate(s: Seq<u8>, tail: Seq<u8>)
+    requires super::eoie::complete(s),
+    ensures restart(s + tail) == if restart(s) is Some { restart(s) } else { restart(tail) },
+    decreases s.len(),
 {
-    let tag = [b'I', b'E', b'O', b'T'];
-    let n = 8 + sections::length(prefix);
-    let row = Extension { tag, payload: (cut + 8) as usize..(cut + n) as usize };
-    let s = prefix + rest;
-    reveal_with_fuel(sections::parse, 2);
-    assert(sections::tag(s) == tag && sections::length(s) == n - 8);
-    assert(s.skip(n) =~= prefix.skip(n) + rest);
-    assert(sections::parse(s.skip(n), body, seq![row]) == Ok(rows));
-    retained(seq![row], rows, s.skip(n), body);
-    assert(rows[0] == row);
-    metadata::unique(rows, tag, 0);
-    assert(image.subrange(cut + 8, cut + n) =~= image.subrange(cut as int, body as int).subrange(8, n));
-    assert(s.subrange(8, n) =~= prefix.subrange(8, n));
+    reveal_with_fuel(super::eoie::complete, 2);
+    reveal_with_fuel(find, 2);
+    if s.len() == 0 {
+        assert(s + tail =~= tail);
+    } else {
+        let end = 8 + sections::length(s);
+        assert(end == super::eoie::span(s));
+        assert(sections::length(s + tail) == sections::length(s));
+        assert(sections::tag(s + tail) == sections::tag(s));
+        assert((s + tail).subrange(8, end) =~= s.subrange(8, end));
+        assert((s + tail).skip(end) =~= s.skip(end) + tail);
+        concatenate(s.skip(end), tail);
+    }
+}
+
+#[verifier::opaque]
+pub(super) open spec fn choice(before: Seq<u8>, a: Around, value: Option<&[u8]>) -> bool {
+    let prior = restart(before.skip(a.cut as int));
+    metadata::view(value) == if prior is Some { prior } else { restart(a.tail@) }
+}
+
+proof fn selection(image: Seq<u8>, body: usize, rest: Seq<u8>, before: Seq<u8>,
+    wire: Seq<u8>, a: Around, rows: Seq<Extension>, value: Option<&[u8]>)
+    requires valid(before, a), framed(wire), a.cut <= body <= image.len(),
+        rest == image.subrange(a.cut as int, body as int),
+        rest == before.skip(a.cut as int) + (wire + a.tail@),
+        sections::parse(rest, body, Seq::empty()) == Ok(rows),
+        metadata::view(value) == metadata::payload(image, rows, [b'I', b'E', b'O', b'T']),
+    ensures selected(before, a.cut, value), choice(before, a, value),
+{
+    let key = [b'I', b'E', b'O', b'T'];
+    reveal(choice);
+    retained_rows::resolve(image, body, rest, Seq::empty(), rows, key);
+    let prefix = before.skip(a.cut as int);
+    super::splice_offsets::join(prefix, Seq::empty());
+    assert(prefix + Seq::empty() =~= prefix);
+    concatenate(prefix, wire + a.tail@);
+    reveal_with_fuel(find, 2);
+    assert(sections::tag(wire + a.tail@) == monitor());
+    assert(8 + sections::length(wire + a.tail@) == wire.len());
+    assert((wire + a.tail@).skip(wire.len() as int) =~= a.tail@);
+    assert(restart(wire + a.tail@) == restart(a.tail@));
 }
 
 proof fn table(image: Seq<u8>, before: Seq<u8>, wire: Seq<u8>, a: Around, body: usize)
@@ -216,7 +246,7 @@ fn resolve<'a>(image: &'a [u8], body: usize, rest: &[u8], a: Around,
     requires valid(before, a), framed(wire), image@ == before + wire + a.tail@ + a.trailer@,
         body == before.len() + wire.len() + a.tail@.len(),
         rest@ == image@.subrange(a.cut as int, body as int),
-    ensures data.0@ == wire.skip(8), selected(before, a.cut, data.1),
+    ensures data.0@ == wire.skip(8), selected(before, a.cut, data.1), choice(before, a, data.1),
 {
     proof { table(image@, before, wire, a, body); }
     let (cut, rows) = envelope::finish(body, rest).ok().unwrap();
@@ -225,10 +255,8 @@ fn resolve<'a>(image: &'a [u8], body: usize, rest: &[u8], a: Around,
     let index = lookup(image, &rows);
     proof {
         let prefix = before.skip(cut as int);
-        if leading(prefix) {
-            assert(rest@ =~= prefix + (wire + a.tail@));
-            leading_pair(image@, prefix, wire + a.tail@, body, cut, rows@);
-        }
+        assert(rest@ =~= prefix + (wire + a.tail@));
+        selection(image@, body, rest@, before, wire, a, rows@, index);
     }
     (result.ok().unwrap().unwrap(), index)
 }
@@ -239,6 +267,7 @@ pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around)
         framed(old(out)@.skip(base as int)),
     ensures data.0@ == old(out)@.skip(base as int).skip(8),
         selected(old(out)@.take(base as int), a.cut, data.1),
+        choice(old(out)@.take(base as int), a, data.1),
 {
     let ghost before = out@.take(base as int);
     let ghost wire = out@.skip(base as int);
@@ -265,6 +294,8 @@ pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around)
     }
     let (_, rest) = content.split_at(a.cut);
     assert(rest@ =~= out@.subrange(a.cut as int, body as int));
-    resolve(out, body, rest, Around { tail, digest: None, ..a }, Ghost(before), Ghost(wire))
+    let result = resolve(out, body, rest, Around { tail, digest: None, ..a }, Ghost(before), Ghost(wire));
+    proof { reveal(choice); }
+    result
 }
 }

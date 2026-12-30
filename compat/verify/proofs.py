@@ -1495,6 +1495,9 @@ PROOFS = [
         ("first", INDEX_DISPATCH, "return Some(row);", "return rows.last();", "postcondition not satisfied"),
         ("get", INDEX_METADATA, "ext.payload.start..ext.payload.end", "ext.payload.start..ext.payload.start", "postcondition not satisfied"),
         ("lookup", "compat/verify/splice_table.rs", "metadata::get(out, rows, &[b'I', b'E', b'O', b'T'])", "metadata::get(out, rows, &[b'E', b'O', b'I', b'E'])", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "if !data.is_empty()", "if true", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, "    None\n}", "    rows.first()\n}", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "let ext = dispatch::first(rows, tag)?;", "let Some(ext) = dispatch::first(rows, tag) else { return Some(&[]); };", "postcondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

@@ -31,7 +31,7 @@ pub(super) fn blocks(out: &mut Vec<u8>, data: &[u8], a: Around)
     }
 }
 
-proof fn join(s: Seq<u8>, tail: Seq<u8>)
+pub(super) proof fn join(s: Seq<u8>, tail: Seq<u8>)
     requires neighbors(s), eoie::complete(tail),
     ensures eoie::complete(s + tail), headers(s + tail) == headers(s) + headers(tail),
         neighbors(tail) ==> neighbors(s + tail),
@@ -94,6 +94,7 @@ fn append(out: &mut Vec<u8>, cut: usize, digest: &[u8])
         &&& stat_words::be(final(out)@, end + 8) == cut
         &&& final(out)@.skip(end + 12) == digest@
         &&& neighbors(last) && eoie::complete(last)
+        &&& super::splice_table::restart(last) is None
     }),
 {
     let end = out.len();
@@ -102,6 +103,7 @@ fn append(out: &mut Vec<u8>, cut: usize, digest: &[u8])
         let last = out@.skip(end as int);
         assert(sections::tag(last) == [b'E', b'O', b'I', b'E']);
         assert(sections::length(last) == digest.len() + 4);
+        reveal_with_fuel(super::retained_rows::find, 3);
         reveal_with_fuel(neighbors, 2);
         reveal_with_fuel(eoie::complete, 2);
     }
@@ -113,6 +115,8 @@ pub(super) fn seal(out: &mut Vec<u8>, base: usize, a: Around, digest: &[u8])
     ensures final(out)@.len() == old(out)@.len() + a.tail.len() + 12 + digest.len(),
         final(out)@.take(old(out)@.len() as int) == old(out)@,
         suffix(final(out)@.skip(old(out)@.len() as int), a.sparse),
+        super::splice_table::restart(final(out)@.skip(old(out)@.len() as int)) ==
+            super::splice_table::restart(a.tail@),
         stat_words::be(final(out)@, old(out)@.len() + a.tail.len() + 8) == a.cut,
         final(out)@.skip(old(out)@.len() + a.tail.len() + 12) == digest@,
 {
@@ -132,6 +136,9 @@ pub(super) fn seal(out: &mut Vec<u8>, base: usize, a: Around, digest: &[u8])
     proof {
         let last = out@.skip(end as int);
         after(a.tail@, a.sparse, last);
+        after(a.tail@, a.sparse, Seq::empty());
+        assert(a.tail@ + Seq::empty() =~= a.tail@);
+        super::splice_table::concatenate(a.tail@, last);
         assert(out@.take(end as int) == old(out)@ + a.tail@);
         assert(out@ =~= out@.take(end as int) + last);
         assert((old(out)@ + a.tail@) + last =~= old(out)@ + (a.tail@ + last));

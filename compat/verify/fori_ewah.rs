@@ -488,6 +488,7 @@ fn monitor<'a>(out: &'a mut Vec<u8>, token: &[u8], dirty: &[u64], count: usize, 
         forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
     ensures stream::trimmed(dirty@, decoded.0@),
         splice_table::selected(old(out)@, around.cut, decoded.1),
+        splice_table::choice(old(out)@, around, decoded.1),
 {
     let words = stream::trim(dirty);
     let bits = stream::length(words).unwrap();

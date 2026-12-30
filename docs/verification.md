@@ -3181,8 +3181,8 @@ one production `envelope::finish` result for both `metadata::monitor` and
 record bytes kept by the writer nor an earlier slice of its buffer are
 passed to the restart reader.
 
-`splice_table::leading_pair` connects the first wire header to its absolute
-payload range. F81 and F60 share `retained_rows.rs`: parsing more records
+`retained_rows::resolve` connects the first matching wire header to its
+absolute payload range. F81 and F60 share `retained_rows.rs`: parsing more records
 cannot displace an earlier range, even if later records repeat the tag.
 `splice_wire::written` establishes the header, length and version from
 `records::write`. `readback` then applies F122's acceptance and exact
@@ -3190,11 +3190,33 @@ restart-set theorem to the borrowed selection. A valid later duplicate
 cannot repair a disagreement at a restart in the first table.
 
 This assumes the generated IEOT starts at the supplied row cut and uses
-F119's framing assumptions for the remaining records. It does not prove
-absence when generation is disabled, derive row offsets or verify the
-outer checksum. The regression places good and misplaced tables in both
+F119's framing assumptions for the remaining records. F124 covers disabled
+generation. Neither proof derives row offsets or verifies the outer checksum. The regression places good and misplaced tables in both
 orders around a monitor and an unknown optional extension, rebuilds EOIE
 and the checksum, and checks that only the first table controls acceptance.
+
+### F124 — distinguish missing and empty restart tables (F60/F81)
+
+A splice of an accelerated index can leave too few rows to justify a
+restart table. For at most one output row or at most one requested block,
+F121 produces no pairs and production `records::write` appends nothing.
+F60 now checks what `metadata::get` returns in this case, rather than
+skipping the lookup result when there is no generated table to read.
+
+`splice_table::choice` gives the first IEOT payload among complete records
+before FSMN, or the first in the supplied suffix if there was none before.
+The generated case starts at the row cut, so omitting the table leaves only
+the suffix as a possible source. No matching record means `None`; a real
+zero-length IEOT means `Some` of an empty slice. This distinction matters:
+`Index::blocks` accepts absence but rejects an empty payload.
+
+The shared F81 wire search skips whole payloads. `concatenate` proves the
+first-match rule across complete record sequences, and `splice_offsets::seal`
+proves that appending EOIE leaves the result unchanged. Header-shaped bytes
+in the monitor, digest or trailer cannot supply a restart table. The proof
+checks lookup, not the enclosing `Index::blocks` branch. A Rust regression
+reopens splices with acceleration disabled or zero or one surviving row,
+then contrasts a nested IEOT header with a real empty record.
 
 ## Properties
 
