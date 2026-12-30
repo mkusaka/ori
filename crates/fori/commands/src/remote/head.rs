@@ -41,7 +41,7 @@ pub(super) fn run<'a>(ctx: &mut Context<'_>, args: impl Iterator<Item = &'a [u8]
 }
 
 fn advertised<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
-    let remote = transfer::config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
+    let remote = super::named(ctx, name)?;
     let peer = transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
     let (list, session) = Listing::<H>::read(peer)?;
     session.finish().map_err(transfer::transport_error)?;

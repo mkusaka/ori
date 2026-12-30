@@ -1874,6 +1874,128 @@ def legacy_migrate(r):
     assert not (r.root/'.git/remotes/peer').exists()
 
 
+def legacy_width(r, field):
+    seed(r)
+    local = r.setup('rev-parse', 'HEAD').strip()
+    other = b'a'*(64 if len(local) == 40 else 40)
+    for name, oid in [('invalid', local), ('valid', other)]:
+        data = (b'URL: .\nPull: +refs/heads/*:refs/remotes/'+name.encode()+b'/*\n'
+                + field+b': ^'+oid+b'\n')
+        path = r.write('.git/remotes/'+name, data)
+        receipt = r.write('.git/FETCH_HEAD', b'original\n')
+        yield step('ls-remote', '--get-url', name)
+        yield step('fetch', '-q', name)
+        if oid == local:
+            assert receipt.read_bytes() == b'original\n'
+        else:
+            assert r.setup('rev-parse', name+'/main').strip() == local
+        before = (r.root/'.git/config').read_bytes()
+        yield step('remote', 'rename', name, name)
+        if oid == local:
+            assert path.read_bytes() == data and (r.root/'.git/config').read_bytes() == before
+        else:
+            assert not path.exists()
+            key = 'remote.valid.'+('fetch' if field == b'Pull' else 'push')
+            assert r.setup('config', '--get-all', key).splitlines()[-1] == b'^'+other
+
+
+def legacy_order(r):
+    seed(r)
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('.git/FETCH_HEAD', b'old\n')
+    for first, second in [(b'Push: HEAD:', b'Pull: bad..name'), (b'Pull: refs/*', b'Push: bad..name')]:
+        data = b'URL: .\n'+first+b'\n'+second+b'\n'
+        path = r.write('.git/remotes/nick', data)
+        yield step('fetch', '--upload-pack=./gate', 'nick')
+        yield step('remote', 'rename', 'nick', 'nick')
+        assert path.read_bytes() == data and not (r.root/'called').exists()
+        assert receipt.read_bytes() == b'old\n'
+
+
+def legacy_multiple(r):
+    seed(r)
+    r.write('.git/remotes/nick', b'URL: .\nPull: refs/heads/main:refs/remotes/nick/main\n')
+    r.write('.git/branches/old', b'.#main\n')
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--multiple', 'nick', 'absent')
+    yield step('fetch', '--multiple', '.')
+    assert receipt.read_bytes() == b'previous\n'
+    yield step('fetch', '--multiple', 'nick', 'old')
+    assert len(receipt.read_bytes().splitlines()) == 2
+    for name in ('refs/remotes/nick/main', 'refs/heads/old'):
+        assert r.setup('rev-parse', '--verify', name) == r.setup('rev-parse', 'HEAD')
+    yield step('remote', 'update', 'nick')
+    yield step('fetch', '--multiple', 'up', 'nick')
+    assert len(receipt.read_bytes().splitlines()) == 3
+    yield step('fetch', '--all', '-q')
+    # The configured peer is this repo, which now also advertises old.
+    rows = receipt.read_bytes().splitlines()
+    assert len(rows) == 2 and all(b'\tnot-for-merge\t' in row for row in rows)
+    assert b"branch 'main'" in rows[0] and b"branch 'old'" in rows[1]
+
+
+def remote_update_errors(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for opts in [(), ('-c', 'remote.unused.push=bad..name'), ('-c', 'remote.up.prune=bad')]:
+        yield step(*opts, 'remote', 'update', 'up', 'absent')
+        yield step(*opts, 'fetch', '--multiple', 'up', 'absent')
+        assert receipt.read_bytes() == b'previous\n'
+        assert not r.setup('for-each-ref', 'refs/remotes/up')
+
+
+def remote_policy_guard(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('update-ref', 'refs/remotes/up/main', 'HEAD')
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    before = (r.root/'.git/config').read_bytes()
+    for args in [('remove', 'up'), ('rename', 'up', 'renamed'), ('set-head', 'up', 'main'),
+                 ('set-branches', '--add', 'up', 'other'), ('set-url', 'up', './'), ('add', 'new', '.'),
+                 ('-v',), ('get-url', 'up')]:
+        yield step('-c', 'remote.unused.push=bad..name', 'remote', *args)
+        assert (r.root/'.git/config').read_bytes() == before
+        assert r.setup('rev-parse', '--verify', 'refs/remotes/up/main') == r.setup('rev-parse', 'HEAD')
+    yield step('-c', 'remote.unused.prune=bad', 'remote', 'remove', 'up')
+    yield step('-c', 'branch.unused.merge', 'remote', 'rename', 'up', 'renamed')
+    assert (r.root/'.git/config').read_bytes() == before
+
+
+def remote_negative_width(r):
+    seed(r)
+    local = r.setup('rev-parse', 'HEAD').strip().decode()
+    foreign = 'a'*(64 if len(local) == 40 else 40)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('update-ref', 'refs/remotes/up/main', 'HEAD')
+    r.setup('update-ref', 'refs/remotes/up/gone', 'HEAD')
+    r.setup('config', '--add', 'remote.up.fetch', '^'+foreign)
+    yield step('remote', 'show', '-n', 'up')
+    yield step('remote', 'prune', '-n', 'up')
+    yield step('remote', 'prune', 'up')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/gone')
+    yield step('remote', 'rename', 'up', 'renamed')
+    assert r.setup('config', '--get-all', 'remote.renamed.fetch').splitlines()[-1] == b'^'+foreign.encode()
+    yield step('-c', 'remote.renamed.fetch=^'+local, 'remote', 'remove', 'renamed')
+    assert r.setup('rev-parse', 'renamed/main') == r.setup('rev-parse', 'HEAD')
+    yield step('remote', 'remove', 'renamed')
+    assert not r.setup('for-each-ref', 'refs/remotes/renamed')
+
+
+def remote_query_policy(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('update-ref', 'refs/remotes/up/main', 'HEAD')
+    for args in [('show', '-n', 'up'), ('show', 'up')]:
+        yield step('-c', 'remote.up.mirror', 'remote', *args)
+        yield step('-c', 'remote.up.mirror', '-c', 'remote.up.mirror=', 'remote', *args)
+        yield step('-c', 'remote.up.tagopt', 'remote', *args)
+    yield step('-c', 'remote.up.tagopt', 'remote', 'prune', '-n', 'up')
+    yield step('-c', 'remote.up.tagopt', 'remote', 'update', 'up')
+
+
 def legacy_remote(r):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -8112,6 +8234,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'remote.push-rows': remote_push_rows,
          'remote.push-ties': remote_push_ties,
          'remote.legacy-migrate': legacy_migrate,
+         'fetch.legacy-pull-width': lambda r: legacy_width(r, b'Pull'),
+         'fetch.legacy-push-width': lambda r: legacy_width(r, b'Push'),
+         'fetch.legacy-order': legacy_order,
+         'fetch.legacy-multiple': legacy_multiple,
+         'remote.policy-guard': remote_policy_guard,
+         'remote.update-errors': remote_update_errors,
+         'remote.negative-width': remote_negative_width,
+         'remote.query-policy': remote_query_policy,
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
          'push.receiver': push_receiver,

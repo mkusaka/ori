@@ -47,11 +47,15 @@ pub(crate) fn invalid(raw: &[u8]) -> Error {
     Error::invalid(format!("invalid refspec '{text}'"))
 }
 
+pub(crate) fn check_push(raw: &[u8]) -> Result<()> {
+    check_push_in(raw, None)
+}
+
 /// A push source paired with an explicit destination can be a revision
 /// expression. Wildcards must instead map a reference pattern to a pattern.
-pub(crate) fn check_push(raw: &[u8]) -> Result<()> {
+pub(crate) fn check_push_in(raw: &[u8], format: Option<Format>) -> Result<()> {
     if raw.starts_with(b"^") {
-        return Spec::fetch(raw).map(|_| ());
+        return Spec::fetch_in(raw, format).map(|_| ());
     }
     let rest = raw.strip_prefix(b"+").unwrap_or(raw);
     if rest == b":" {

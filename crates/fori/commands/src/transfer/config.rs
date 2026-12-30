@@ -263,10 +263,10 @@ pub(crate) fn fetch_all_names(config: &Config) -> Result<Vec<&[u8]>> {
 }
 
 fn check_mapping(layout: Option<&Layout>, field: &[u8], raw: &[u8]) -> Result<()> {
-    let result = if field == b"push" && !raw.starts_with(b"^") {
-        super::refspec::check_push(raw)
-    } else {
-        super::refspec::Spec::fetch_in(raw, layout.map(|l| l.format)).map(|_| ())
+    let result = match (field, layout) {
+        (b"push", Some(layout)) => super::refspec::check_push_in(raw, Some(layout.format)),
+        (b"push", None) => super::refspec::check_push(raw),
+        _ => super::refspec::Spec::fetch_in(raw, layout.map(|l| l.format)).map(|_| ()),
     };
     result.map_err(|_| super::refspec::invalid(raw))
 }
@@ -352,6 +352,15 @@ pub(crate) fn optional_remote<'a>(
 ) -> Result<Option<Remote<'a>>> {
     check_services(config, layout)?;
     let Some(layout) = layout else { return remote_for_head(config, None, requested) };
+    validated_remote(config, layout, requested)
+}
+
+// The command has already checked all remote declarations once at dispatch.
+pub(crate) fn validated_remote<'a>(
+    config: &'a Config,
+    layout: &Layout,
+    requested: Option<&'a [u8]>,
+) -> Result<Option<Remote<'a>>> {
     let head = match layout.format {
         Format::Sha1 => revision::head::<Sha1>(layout)?.name,
         Format::Sha256 => revision::head::<Sha256>(layout)?.name,

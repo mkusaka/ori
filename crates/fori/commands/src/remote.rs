@@ -13,19 +13,13 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    // Unlike a valueless URL, a missing tagOpt only warns (remote.c).
-    for (_, key, value) in ctx.repo.config.entries() {
-        if value.is_none()
-            && key.starts_with(b"remote.")
-            && key.ends_with(b".tagopt")
-            && key.len() > b"remote..tagopt".len()
-        {
-            eprintln!("warning: missing value for '{}'", String::from_utf8_lossy(key));
-        }
-    }
     let mut args = args.iter().map(|arg| arg.as_bytes()).peekable();
     let verbose = args.next_if(|arg| matches!(*arg, b"-v" | b"--verbose")).is_some();
     let command = args.next();
+    // Validate even unrelated mappings before edits. Update delegates this to fetch.
+    if command != Some(b"update") {
+        crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
+    }
     let status = match command {
         None => show(ctx, verbose),
         Some(b"add") => add(ctx, &args.collect::<Vec<_>>()),
@@ -89,6 +83,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(if status == ExitStatus::Usage { usage(command) } else { status })
 }
 
+fn named<'a>(ctx: &'a Context<'_>, name: &'a [u8]) -> Result<crate::transfer::config::Remote<'a>> {
+    crate::transfer::config::validated_remote(&ctx.repo.config, &ctx.repo.layout, Some(name))?
+        .ok_or_else(|| Error::invalid("no remote configured"))
+}
+
 fn update<'a>(ctx: &mut Context<'_>, verbose: bool, args: impl Iterator<Item = &'a [u8]>) -> Result<ExitStatus> {
     let mut prune = None;
     let mut names = Vec::new();
@@ -115,7 +114,16 @@ fn update<'a>(ctx: &mut Context<'_>, verbose: bool, args: impl Iterator<Item = &
         fetch.push("--all".into());
     }
     fetch.extend(names.into_iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()));
-    crate::fetch::run(ctx, &fetch)
+    // Git runs fetch as a child and reports its nonzero status as failure.
+    match crate::fetch::run(ctx, &fetch) {
+        Ok(ExitStatus::Success) => Ok(ExitStatus::Success),
+        Ok(_) => Ok(ExitStatus::Failure),
+        Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(_)) => {
+            eprintln!("fatal: {error}");
+            Ok(ExitStatus::Failure)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn usage(command: Option<&[u8]>) -> ExitStatus {
@@ -205,22 +213,21 @@ fn set_branches<'a>(ctx: &Context<'_>, args: impl Iterator<Item = &'a [u8]>) -> 
     if !configured(ctx, name) {
         return Ok(missing(name));
     }
-    let key = [b"remote.", name, b".mirror"].concat();
-    let mirror = ctx
-        .repo
-        .config
-        .entries()
-        .rev()
-        .find(|(_, k, _)| *k == key)
-        .map(|(_, _, value)| fori_repo::config_boolean(value))
-        .transpose()?
-        .unwrap_or(false);
-    let mappings = branch_specs(name, branches, mirror)?;
+    let mappings = branch_specs(name, branches, mirror(&ctx.repo.config, name)?)?;
     if !append {
         config::set_local(ctx, &[b"remote.", name, b".fetch"].concat(), None)?;
     }
     append_specs(ctx, name, &mappings)?;
     Ok(ExitStatus::Success)
+}
+
+fn mirror(config: &fori_repo::Config, name: &[u8]) -> Result<bool> {
+    let key = [b"remote.", name, b".mirror"].concat();
+    config
+        .entries()
+        .rev()
+        .find(|(_, k, _)| *k == key)
+        .map_or(Ok(false), |(_, _, value)| fori_repo::config_boolean(value))
 }
 
 fn branch_specs(name: &[u8], branches: &[&[u8]], mirror: bool) -> Result<Vec<Vec<u8>>> {
@@ -330,8 +337,9 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     let mappings = branch_specs(name, &tracking, mirror_fetch)?;
     if fetch {
         crate::fetch::preflight_recursion(ctx, None)?;
-        let url = crate::transfer::config::fetch_url(&ctx.repo.config, None, Some(url))?;
-        crate::transfer::check_url(&ctx.repo.config, &url)?;
+        let remote = crate::transfer::config::remote_for_head(&ctx.repo.config, None, Some(url))?
+            .ok_or_else(|| Error::invalid("no remote configured"))?;
+        crate::transfer::check_url(&ctx.repo.config, &remote.url)?;
         ctx.repo.config.boolean("fetch.writecommitgraph", false)?;
     }
     let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", name, field].concat(), Some(value));
@@ -472,7 +480,7 @@ fn migrate_legacy(ctx: &Context<'_>, name: &[u8], new: &[u8]) -> Result<bool> {
             return Err(Error::unsupported("unstable or shared legacy remote"));
         }
         let Some((remote, source)) =
-            crate::transfer::config::legacy::parse(&file, &path, directory, &ctx.repo.config, name)?
+            crate::transfer::config::legacy::parse(&file, &path, directory, &ctx.repo.layout, &ctx.repo.config, name)?
         else {
             return Err(Error::unsupported("empty legacy remote"));
         };
@@ -514,7 +522,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
         if key == fetch {
             if let Some(new) = new {
                 let raw = value.ok_or_else(|| Error::invalid("missing fetch refspec"))?;
-                let spec = crate::transfer::refspec::Spec::fetch(raw)?;
+                let spec = crate::transfer::refspec::Spec::fetch_in(raw, Some(ctx.repo.layout.format))?;
                 if let Some(suffix) = spec.destination.and_then(|d| d.strip_prefix(&prefix[..])) {
                     let source = raw.split(|&c| c == b':').next().unwrap_or_default();
                     mappings.push([source, b":refs/remotes/", new, b"/", suffix].concat());
@@ -532,7 +540,8 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
         }
         if new.is_none() && key.starts_with(b"remote.") && key.ends_with(b".fetch") {
             use crate::transfer::refspec::Spec;
-            let spec = Spec::fetch(value.ok_or_else(|| Error::invalid("missing fetch refspec"))?)?;
+            let raw = value.ok_or_else(|| Error::invalid("missing fetch refspec"))?;
+            let spec = Spec::fetch_in(raw, Some(ctx.repo.layout.format))?;
             if let Some(source) = spec.destination {
                 destinations.push((key == fetch, Spec { source, ..spec }));
             }

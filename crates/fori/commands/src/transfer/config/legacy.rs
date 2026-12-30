@@ -30,7 +30,7 @@ pub(super) fn read(layout: &Layout, config: &Config, name: &[u8]) -> Result<Opti
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(Error::io("open", &path, e)),
         };
-        if let Some((remote, _)) = parse(&file, &path, dir, config, name)? {
+        if let Some((remote, _)) = parse(&file, &path, dir, layout, config, name)? {
             return Ok(Some(remote));
         }
     }
@@ -41,6 +41,7 @@ pub(crate) fn parse(
     file: &fs::File,
     path: &std::path::Path,
     dir: &str,
+    layout: &Layout,
     config: &Config,
     name: &[u8],
 ) -> Result<Option<(Legacy, Vec<u8>)>> {
@@ -73,24 +74,26 @@ pub(crate) fn parse(
             }
         };
         remote.urls.push(url.to_vec());
-        remote.fetch.push([b"refs/heads/".as_slice(), branch, b":refs/heads/", name].concat());
-        remote.push.push([b"HEAD:refs/heads/".as_slice(), branch].concat());
+        let fetch = [b"refs/heads/".as_slice(), branch, b":refs/heads/", name].concat();
+        let push = [b"HEAD:refs/heads/".as_slice(), branch].concat();
+        super::check_mapping(Some(layout), b"fetch", &fetch)?;
+        super::check_mapping(Some(layout), b"push", &push)?;
+        remote.fetch.push(fetch);
+        remote.push.push(push);
     } else {
         for line in lines {
             if let Some(value) = line.strip_prefix(b"URL:") {
                 remote.urls.push(value.trim_ascii().to_vec());
             } else if let Some(value) = line.strip_prefix(b"Pull:") {
-                remote.fetch.push(value.trim_ascii().to_vec());
+                let raw = value.trim_ascii();
+                super::check_mapping(Some(layout), b"fetch", raw)?;
+                remote.fetch.push(raw.to_vec());
             } else if let Some(value) = line.strip_prefix(b"Push:") {
-                remote.push.push(value.trim_ascii().to_vec());
+                let raw = value.trim_ascii();
+                super::check_mapping(Some(layout), b"push", raw)?;
+                remote.push.push(raw.to_vec());
             }
         }
-    }
-    for raw in &remote.fetch {
-        crate::transfer::refspec::Spec::fetch(raw)?;
-    }
-    for raw in &remote.push {
-        crate::transfer::refspec::check_push(raw)?;
     }
     Ok((!remote.urls.is_empty()).then_some((remote, data)))
 }
