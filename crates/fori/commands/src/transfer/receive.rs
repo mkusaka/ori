@@ -204,6 +204,30 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
     })
 }
 
+// Keep the original cut reserved during installation without preparing a
+// replacement file when the transfer only depends on the existing roots.
+pub(crate) enum ShallowLock<'a, H: HashKind> {
+    Guard(fori_core::ClosedLock),
+    Write(crate::effects::shallow::Prepared<'a, H>),
+}
+
+impl<'a, H: HashKind> ShallowLock<'a, H> {
+    pub(crate) fn take(boundary: &'a Boundary<H>, write: bool) -> Result<Self> {
+        if write {
+            crate::effects::shallow::prepare(boundary).map(Self::Write)
+        } else {
+            crate::effects::shallow::guard(boundary).map(Self::Guard)
+        }
+    }
+
+    pub(crate) fn finish(self, store: &ObjectStore<H>) -> Result<()> {
+        match self {
+            Self::Guard(lock) => lock.unlock(),
+            Self::Write(prepared) => prepared.commit(store),
+        }
+    }
+}
+
 /// Recheck the staged pack against the real destination, not the staging
 /// store's alternates. Honor the destination's original unpack policy.
 pub(crate) fn install_staged<H: HashKind>(
@@ -742,25 +766,16 @@ fn receive<H: HashKind>(
     if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
     }
-    // A shallow client's filter may rely on its existing cut. Compare it
-    // under lock before installing, but never rewrite it just to fetch objects.
-    let guard = if partial_pack && (ordinary || updating) && !boundary.original.is_empty() {
-        Some(crate::effects::shallow::guard(&boundary)?)
-    } else {
-        None
-    };
-    let prepared = if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
-        Some(crate::effects::shallow::prepare(&boundary)?)
-    } else {
-        None
-    };
-    if prepared.is_some() && (check_objects || partial_depth) {
+    let write_cut = !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty());
+    let guard_cut = partial_pack && (ordinary || updating) && !boundary.original.is_empty();
+    let lock = (write_cut || guard_cut).then(|| ShallowLock::take(&boundary, write_cut)).transpose()?;
+    if write_cut && (check_objects || partial_depth) {
         // Deepening exposes parents even when the wanted tip is an existing ref.
         wants.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
     }
     let installed = if let Some(policy) = options.filtered_plumbing.filter(|_| filtered && !unfiltered) {
         install(options, store, &boundary, stream, keep, &wants, Check::Plumbing(policy))?
-    } else if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
+    } else if check_objects && (ordinary || updating || write_cut || boundary.changed()) {
         let mut links = boundary.links(store);
         let installed = match install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links)) {
             Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
@@ -782,10 +797,10 @@ fn receive<H: HashKind>(
     } else {
         install(options, store, &boundary, stream, keep, &wants, links)?
     };
-    if let Some(prepared) = prepared {
+    if let Some(lock) = lock {
         // A valid filtered pack need not connect the proposed history. Like
         // fetch-pack, retain its receipt but discard the cut and all tip results.
-        if partial_depth && options.source != Source::Clone {
+        if write_cut && partial_depth && options.source != Source::Clone {
             let check =
                 boundary.verify_objects(store, &wants, &[], |id, kind| Ok(registered && promises.promised(id, kind)?));
             if let Err(error) = check {
@@ -795,11 +810,10 @@ fn receive<H: HashKind>(
                 return Err(error);
             }
         }
-        prepared.commit(store)?;
-        return Ok(Receipt::Success(installed));
-    }
-    if let Some(lock) = guard {
-        lock.unlock()?;
+        lock.finish(store)?;
+        if write_cut {
+            return Ok(Receipt::Success(installed));
+        }
     }
     // Rejected shallow updates apply to mapped refs, not fetch-pack's
     // advertisement receipts. Without --update-shallow it writes no refs or cut.

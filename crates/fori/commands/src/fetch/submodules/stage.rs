@@ -121,17 +121,22 @@ pub(super) fn prepare<H: HashKind>(
     fallback: Option<&[u8]>,
     depth: usize,
 ) -> Result<Option<Pending<H>>> {
+    use crate::fetch::Integration;
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let layout = &ctx.repo.layout;
+    let sparse_rebase =
+        opts.integrate == Integration::Rebase && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let deepen = opts.depth.is_some();
     let path = layout.common_dir.join("shallow");
     let local_shallow = path.try_exists().map_err(|e| Error::io("inspect", &path, e))?;
     let stage_boundary = local_shallow || deepen || opts.update_shallow;
     if (deepen || local_shallow) && (opts.filter.is_some() || opts.existing_promises)
-        || opts.integrate != crate::fetch::Integration::None
+        || opts.integrate != Integration::None
             && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
-        || stage_boundary && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
+        || stage_boundary
+            && (sparse_rebase
+                || !matches!(opts.integrate, Integration::None | Integration::Merge | Integration::Rebase))
         || opts.register
     {
         return Err(Error::unsupported("recursive fetch policy"));
@@ -302,12 +307,9 @@ pub(super) fn prepare<H: HashKind>(
     let mut children = children(ctx, &store, tips, shallow.as_ref(), &opts, depth)?;
     // Pull exports its reflog action to fetch and every recursively fetched
     // descendant. A standalone fetch instead uses each child's own argv.
-    if opts.integrate != crate::fetch::Integration::None {
+    if opts.integrate != Integration::None {
         inherit_action(&mut children, action);
     }
-    use crate::fetch::Integration;
-    let sparse_rebase =
-        opts.integrate == Integration::Rebase && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut replay = None;
     if opts.integrate == Integration::Apply {
         let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
@@ -360,7 +362,7 @@ pub(super) fn prepare<H: HashKind>(
                 }
             }
         }
-    } else if opts.integrate != crate::fetch::Integration::None && !opts.dry_run {
+    } else if opts.integrate != Integration::None && !opts.dry_run {
         let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
         let next = candidates.next().ok_or_else(|| Error::unsupported("recursive pull without a merge candidate"))?.new;
         if candidates.next().is_some() {
@@ -370,9 +372,12 @@ pub(super) fn prepare<H: HashKind>(
             revision::head::<H>(layout)?.id.ok_or_else(|| Error::unsupported("recursive pull into unborn branch"))?;
         let (next, _) =
             fori_history::peel(&store, next, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?;
-        let mut history = crate::ranges::history(ctx, &store)?;
-        let target = if opts.integrate == crate::fetch::Integration::Rebase {
-            check_rebase(ctx, &store, before, next)?;
+        let mut history = updates::history(ctx, &store, shallow.as_ref())?;
+        let target = if opts.integrate == Integration::Rebase {
+            if shallow.is_some() && !history.is_ancestor(before, next)? {
+                return Err(Error::unsupported("recursive shallow pull requiring replay"));
+            }
+            check_rebase(ctx, &store, &mut history, before, next)?;
             next
         } else if history.is_ancestor(before, next)? {
             next
@@ -412,8 +417,13 @@ pub(super) fn prepare<H: HashKind>(
 
 // Parent-only replay is safe only if no replayed commit records a child
 // change. Inspect intermediate commits too; a later revert is not enough.
-fn check_rebase<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, before: Id<H>, next: Id<H>) -> Result<()> {
-    let mut history = crate::ranges::history(ctx, store)?;
+fn check_rebase<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut fori_history::History<'_, H>,
+    before: Id<H>,
+    next: Id<H>,
+) -> Result<()> {
     let mut buf = Vec::new();
     let mut scratch = Vec::new();
     for id in history.excluding(&[before], &[next], Default::default())? {
@@ -525,7 +535,8 @@ impl<H: HashKind> Pending<H> {
         }
         let prepared = if let Some(boundary) = &self.shallow {
             options.stage_shallow(self.scratch.path());
-            Some((boundary, effects::shallow::prepare(boundary)?))
+            let write = self.opts.depth.is_some() || boundary.changed();
+            Some((boundary, receive::ShallowLock::take(boundary, write)?))
         } else {
             None
         };
@@ -546,11 +557,8 @@ impl<H: HashKind> Pending<H> {
                 let tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect();
                 boundary.verify_staged_depth(&store, tips)?;
             }
-            // Hold the comparison lock through installation, but preserve the
-            // original file (including its order) on an ordinary shallow fetch.
-            if self.opts.depth.is_some() || boundary.changed() {
-                prepared.commit(&store)?;
-            }
+            // Even a dry run installs objects, so it needs their verified cut.
+            prepared.finish(&store)?;
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self

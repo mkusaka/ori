@@ -1021,6 +1021,53 @@ exec git upload-pack --stateless-rpc "$@"
     print('reftable' if table else 'files', command, 'retained peer boundary; clean retry PASS', flush=True)
 
 
+def shallow_pull_retry(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('clone -q . ../source')
+    r.git('-C ../source branch old')
+    r.git('-C ../source commit --allow-empty -qm next')
+    tip = r.git('-C ../source rev-parse HEAD')
+    r.git('remote add origin ../source')
+    r.git('fetch -q --depth=1 origin old')
+    (r.dot/'modules').mkdir()
+    shallow = r.dot/'shallow'
+    lock = r.dot/'shallow.lock'
+    cut = shallow.read_bytes(), shallow.stat().st_ino
+    receipt = (r.dot/'FETCH_HEAD').read_bytes()
+    refs = r.git('for-each-ref')
+    index = (r.dot/'index').read_bytes()
+    objects = 'cat-file --batch-all-objects --batch-check=%(objectname)'
+    before = r.git(objects)
+    pull = 'pull --recurse-submodules --ff-only'
+
+    def unchanged():
+        assert (shallow.read_bytes(), shallow.stat().st_ino) == cut
+        assert (r.dot/'FETCH_HEAD').read_bytes() == receipt and not (r.dot/'ORIG_HEAD').exists()
+        assert (r.dot/'index').read_bytes() == index and r.git('for-each-ref') == refs
+        assert r.git(objects) == before and not list(r.packs.glob('*.keep'))
+
+    # A depth-one proposal disconnects the tip even though its parent is
+    # present. Never plan the checkout using the live, deeper graph.
+    blocked = r.run(pull+' --depth=1 origin main', exe=cli)
+    assert blocked.returncode == 128 and b'recursive non-fast-forward pull' in blocked.stderr, blocked
+    unchanged()
+    lock.write_bytes(b'peer\n')
+    inode = lock.stat().st_ino
+    for command in ('fetch --dry-run --recurse-submodules --deepen=1', pull):
+        result = r.run(command+' origin main', exe=cli)
+        assert result.returncode and b'shallow.lock' in result.stderr, result
+        assert lock.stat().st_ino == inode and lock.read_bytes() == b'peer\n'
+        unchanged()
+    lock.unlink()
+    retry = r.run(pull+' origin main', exe=cli)
+    assert retry.returncode == 0 and r.git('rev-parse HEAD') == r.git('rev-parse origin/main') == tip, retry
+    assert r.git('rev-parse ORIG_HEAD') == r.b.encode() and (r.dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t\t')
+    assert (shallow.read_bytes(), shallow.stat().st_ino) == cut
+    assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+    r.git('fsck --full --strict')
+    print('reftable' if table else 'files', 'shallow pull preflight, peer lock and retry PASS', flush=True)
+
+
 def competing_staged_shallow(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table, algorithm='sha256' if table else 'sha1')
     r.git('clone -q . ../source')
@@ -1153,6 +1200,7 @@ def check(base, cli):
         competing_pack_depth(base/('partial-depth'+str(table)), cli, trace, table, partial=True)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
+        shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)

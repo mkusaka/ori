@@ -1629,6 +1629,86 @@ def staged_depth_child(r, depth=1, mode='on-demand'):
         r.setup(*where, 'fsck', '--full', '--strict')
 
 
+def staged_shallow_integration(r, command, *flags):
+    clone_source(r)
+    for n in range(4):
+        r.write('a', str(n).encode())
+        r.setup('commit', '-qam', str(n))
+    client = ('-C', '../client')
+    r.setup('clone', '-q', '--depth=2', '--no-local', '.', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    r.write('a', b'after\n')
+    r.setup('commit', '-qam', 'next')
+    history = r.setup('rev-list', 'HEAD').splitlines()
+    tip, old = history[:2]
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    shallow = dot/'shallow'
+    assert shallow.read_bytes() == history[2]+b'\n'
+    inode = shallow.stat().st_ino
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'prior receipt\n')
+    config = (dot/'config').read_bytes()
+    refs = r.setup(*client, 'for-each-ref')
+    log = r.setup(*client, 'reflog', 'show', '--all', '--format=%H %gs')
+    dry = '--dry-run' in flags
+    yield step(*client, command, '--recurse-submodules', *flags, 'origin', 'main')
+    if '--unshallow' in flags:
+        assert not shallow.exists()
+    elif '--deepen=1' in flags:
+        assert shallow.read_bytes() == history[3]+b'\n'
+    elif '--depth=1' in flags or '--depth=2' in flags:
+        new_cut = tip if '--depth=1' in flags else old
+        assert shallow.read_bytes().splitlines() == sorted((history[2], new_cut))
+    else:
+        assert shallow.read_bytes() == history[2]+b'\n' and shallow.stat().st_ino == inode
+    # Dry runs receive the objects and their cut, not the tracking or checkout changes.
+    r.setup(*client, 'cat-file', '-e', tip.decode())
+    if dry:
+        assert receipt.read_bytes() == b'prior receipt\n' and not (dot/'ORIG_HEAD').exists()
+        assert r.setup(*client, 'for-each-ref') == refs
+        assert r.setup(*client, 'reflog', 'show', '--all', '--format=%H %gs') == log
+        assert r.setup(*client, 'rev-parse', 'HEAD').strip() == old
+        assert (dot.parent/'a').read_bytes() == b'3'
+    else:
+        assert receipt.read_bytes().startswith(tip+b'\t\t')
+        assert r.setup(*client, 'rev-parse', 'HEAD', 'origin/main', 'ORIG_HEAD').splitlines() == [tip, tip, old]
+        assert (dot.parent/'a').read_bytes() == b'after\n'
+    assert not r.setup(*client, 'status', '--porcelain') and (dot/'config').read_bytes() == config
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def staged_shallow_gitlink(r, dry, deepen):
+    parent, child = recursive_options_repo(r)
+    # Keep the child stack compacted even when clone path compression varies.
+    r.setup(*child, 'config', 'reftable.geometricFactor', '255')
+    # A dry run won't write refs, so compact the clone's existing stack up front.
+    if r.setup(*child, 'rev-parse', '--show-ref-format').strip() == b'reftable':
+        r.setup(*child, 'pack-refs', '--all')
+        assert len((r.base/'client/.git/modules/sub/reftable/tables.list').read_bytes().splitlines()) == 1
+    # The parent of this shallow root is present but must not be traversed.
+    r.setup(*parent, 'fetch', '-q', '--depth=1', 'origin', 'main')
+    dot = r.base/'client/.git'
+    cut = dot/'shallow'
+    before = [r.setup(*where, 'rev-parse', 'HEAD').strip() for where in (parent, child)]
+    assert cut.read_bytes().strip() == before[0]
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child update')
+    r.setup('commit', '-qam', 'parent update')
+    after = [r.setup(*where, 'rev-parse', 'HEAD').strip() for where in ((), ('-C', 'sub'))]
+    flags = ['--deepen=1'] if deepen else []
+    yield step(*parent, 'pull', '--dry-run' if dry else '--ff-only', '--recurse-submodules', *flags, 'origin', 'main')
+    expected_cut = r.setup('rev-parse', 'HEAD~2').strip() if deepen else before[0]
+    assert cut.read_bytes().strip() == expected_cut
+    for i, where in enumerate((parent, child)):
+        expected = before[i] if dry else after[i]
+        assert r.setup(*where, 'rev-parse', 'HEAD', 'origin/main').splitlines() == [expected, expected]
+        r.setup(*where, 'cat-file', '-e', after[i].decode())
+        assert not r.setup(*where, 'status', '--porcelain')
+        r.setup(*where, 'fsck', '--full', '--strict')
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+
+
 def staged_shallow(r, mode):
     clone_source(r)
     r.setup('commit', '--allow-empty', '-qm', 'cut')
@@ -11826,6 +11906,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.staged-shallow-source-order': lambda r: shallow_source_order(r, True),
          'fetch.staged-shallow-child': lambda r: staged_shallow_child(r, 'on-demand'),
          'fetch.staged-shallow-always': lambda r: staged_shallow_child(r, 'yes'),
+         'fetch.cut-dry': lambda r: staged_shallow_integration(r, 'fetch', '--dry-run'),
+         'fetch.cut-dry-atomic': lambda r: staged_shallow_integration(r, 'fetch', '--dry-run', '--atomic'),
+         'fetch.cut-dry-new': lambda r: staged_shallow_integration(r, 'fetch', '--dry-run', '--depth=1'),
+         'fetch.cut-dry-deeper': lambda r: staged_shallow_integration(r, 'fetch', '--dry-run', '--deepen=1'),
+         'fetch.cut-dry-remove': lambda r: staged_shallow_integration(r, 'fetch', '--dry-run', '--unshallow'),
+         'pull.cut-dry': lambda r: staged_shallow_integration(r, 'pull', '--dry-run'),
+         'pull.cut-forward': lambda r: staged_shallow_integration(r, 'pull', '--ff-only'),
+         'pull.cut-merge': lambda r: staged_shallow_integration(r, 'pull', '--no-rebase'),
+         'pull.cut-rebase': lambda r: staged_shallow_integration(r, 'pull', '--rebase'),
+         'pull.cut-deeper': lambda r: staged_shallow_integration(r, 'pull', '--ff-only', '--deepen=1'),
+         'pull.cut-remove': lambda r: staged_shallow_integration(r, 'pull', '--rebase', '--unshallow'),
+         'pull.cut-new': lambda r: staged_shallow_integration(r, 'pull', '--ff-only', '--depth=2'),
+         'pull.cut-child': lambda r: staged_shallow_gitlink(r, False, False),
+         'pull.cut-child-dry': lambda r: staged_shallow_gitlink(r, True, False),
+         'pull.cut-child-deeper': lambda r: staged_shallow_gitlink(r, False, True),
          'fetch.staged-depth': lambda r: staged_depth(r, '--depth=1', 1),
          'fetch.staged-depth-child': staged_depth_child,
          'fetch.staged-depth-changed': lambda r: staged_depth_child(r, depth=2),
