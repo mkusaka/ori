@@ -632,7 +632,7 @@ def empty_markers(repo, client):
 
 def pair_inputs(repo, client):
     from scenarios.patches import pair_batches
-    raw, _ = pair_batches(repo)
+    raw, single = pair_batches(repo)
     repo.setup('config', 'diff.probe.command', 'touch started')
     repo.setup('config', 'diff.probe.textconv', 'touch started')
     repo.write('.gitattributes', b'* diff=probe\n')
@@ -640,14 +640,18 @@ def pair_inputs(repo, client):
     before = repo.state(raw=True)
     for flags, data in [(['--output=saved'], raw), (['--output', 'created'], raw), (['--ext-diff'], raw),
                         (['--textconv'], raw), (['-I['], raw), (['--stat'], raw[:-1]),
-                        (['--word-diff'], raw + b'invalid\0')]:
+                        (['--word-diff'], raw + b'invalid\0'), (['-M'], raw), (['--relative=sub/'], raw),
+                        (['-C', '--output=saved'], single), (['--rotate-to=f', '--textconv'], single),
+                        (['-M', '--skip-to=f'], single + b'invalid\0')]:
         code, out, err = repo.call(client, ['diff-pairs', '-z', *flags], data)
         assert code and not out and err, (flags, code, out, err)
         assert repo.state(raw=True) == before
-    for flags in (['--line-prefix', '--output=saved'], ['--src-prefix', '--ext-diff'], ['--word-diff']):
+    for flags, data in [(['--line-prefix', '--output=saved'], raw), (['--src-prefix', '--ext-diff'], raw),
+                        (['--word-diff'], raw), (['-M'], single), (['-C', '--skip-to=f'], single),
+                        (['--rotate-to', '--output=saved'], single)]:
         args = ['diff-pairs', '-z', *flags]
-        expected = repo.call(repo.git, args, raw)
-        assert expected[0] == 0 and expected[1] and repo.call(client, args, raw) == expected
+        expected = repo.call(repo.git, args, data)
+        assert expected[0] == 0 and expected[1] and repo.call(client, args, data) == expected
         assert repo.state(raw=True) == before
     assert (repo.root / 'saved').read_bytes() == b'peer\n'
     assert not (repo.root / 'created').exists() and not (repo.root / 'started').exists()

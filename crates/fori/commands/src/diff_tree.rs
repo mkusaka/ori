@@ -807,11 +807,24 @@ impl<H: HashKind> Output<'_, H> {
                 warn_limit("diff.renameLimit", needed);
             }
         }
-        self.queue.filter_objects(opts);
+        // Selection reads bodies again at emission. Never run a conversion driver twice.
+        self.render.preselected = (opts.pickaxe.is_none() || opts.drivers.is_none())
+            && (opts.order.is_some()
+                || opts.rotate.is_some()
+                || opts.detection == Detection::Copies && (opts.pickaxe.is_some() || !opts.find_objects.is_empty()));
+        if self.render.preselected {
+            self.select_ordered()?;
+        } else {
+            self.queue.filter_objects(opts);
+        }
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
         if opts.statuses.active() {
-            self.queue.filter(opts);
+            if self.render.preselected {
+                self.queue.filter_status(opts);
+            } else {
+                self.queue.filter(opts);
+            }
             if self.queue.pairs.is_empty() && (opts.statuses.all_or_none() || self.render.conflicts.is_empty()) {
                 self.queue.clear();
                 return Ok(());
@@ -827,9 +840,39 @@ impl<H: HashKind> Output<'_, H> {
         Ok(())
     }
 
-    // Render an already selected queue. Combined stats still need these pairs
-    // afterwards for the intersection with the remaining parents.
-    fn emit(&mut self) -> Result<()> {
+    fn select_ordered(&mut self) -> Result<()> {
+        let opts = self.opts;
+        // A deleted source becomes a rename only on its last use. Skipped destinations
+        // still count towards the original total, but do not consume a use.
+        let mut uses = std::collections::HashMap::new();
+        if opts.detection == Detection::Copies {
+            for p in &self.queue.pairs {
+                if let Some(from) = &p.from {
+                    let (count, deleted) = uses.entry(from.start).or_insert((0usize, false));
+                    *count += 1;
+                    *deleted |= p.status == b'R';
+                }
+            }
+        }
+        self.queue.filter_objects(opts);
+        if opts.pickaxe.is_some() {
+            self.batches.select(&mut self.queue, opts)?;
+        }
+        self.arrange()?;
+        if !uses.is_empty() {
+            for p in &mut self.queue.pairs {
+                if let Some(from) = &p.from
+                    && let Some((count, true)) = uses.get_mut(&from.start)
+                {
+                    *count -= 1;
+                    p.status = if *count == 0 { b'R' } else { b'C' };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn arrange(&mut self) -> Result<()> {
         let opts = self.opts;
         if opts.order.is_some() {
             let paths = &self.queue.paths;
@@ -851,6 +894,16 @@ impl<H: HashKind> Output<'_, H> {
             } else {
                 self.queue.pairs.rotate_left(pos);
             }
+        }
+        Ok(())
+    }
+
+    // Render an already selected queue. Combined stats still need these pairs
+    // afterwards for the intersection with the remaining parents.
+    fn emit(&mut self) -> Result<()> {
+        let opts = self.opts;
+        if !self.render.preselected {
+            self.arrange()?;
         }
         if let Some(drivers) = &opts.drivers {
             drivers.total.set(self.queue.pairs.len());

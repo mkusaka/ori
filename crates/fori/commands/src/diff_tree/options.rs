@@ -818,7 +818,7 @@ impl Options {
                     options.explicit_algorithm = true;
                     options.unified.diff.minimal = false;
                 }
-                _ if matches!(command, Command::Diff | Command::Log)
+                _ if matches!(command, Command::Diff | Command::Log | Command::Pairs)
                     && (arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=")) =>
                 {
                     let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();

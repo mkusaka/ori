@@ -4501,6 +4501,123 @@ def pair_batches(r):
     return (r.setup('diff-tree', '-r', '-z', '-M', base, first), r.setup('diff-tree', '-r', '-z', first, last))
 
 
+def pair_candidates(r):
+    old = detection_commit(r, {'d/old': b'x\n', 'f': b'y\n', 'g': b'g\n'})
+    new = detection_commit(r, {'d/a': b'x\n', 'd/b': b'y\n', 'f': b'z\n', 'h': b'x\n'}, old)
+    r.setup('reset', '--hard', new)
+    r.write('order', b'h\nf\n')
+    return (r.setup('diff-tree', '-r', '-z', '--no-renames', old, new),
+            r.setup('diff-tree', '-r', '-z', '--no-renames', new, old))
+
+
+def pair_detection(r):
+    a, b = pair_candidates(r)
+    for flags in (('-M',), ('--find-copies',), ('-C', '-C'), ('-C', '--find-copies-harder'),
+                  ('--find-renames=90%',), ('-M100%',), ('-C', '--no-renames'), ('-R', '-M'), ('-R', '-C')):
+        yield step('diff-pairs', '-z', '--raw', '-p', *flags, data=b + b'\0' + a)
+
+
+def pair_relative(r):
+    a, b = pair_candidates(r)
+    for mode in ('--name-status', '--numstat', '-p'):
+        for prefix in ('d', 'd/', 'missing'):
+            yield step('diff-pairs', '-z', mode, '-C', '--relative=' + prefix, '--exit-code', data=a + b'\0' + b)
+
+
+def pair_order(r):
+    a, b = pair_batches(r)
+    r.write('order', b'new\ngone\n')
+    for flags in (('-Oorder',), ('-O', 'order'), ('--rotate-to=f',), ('--rotate-to', 'c'), ('--skip-to', 'f'),
+                  ('--skip-to=zz',), ('-Oorder', '--skip-to=f'), ('--rotate-to=f', '--line-prefix=|')):
+        yield step('diff-pairs', '-z', '--patch-with-raw', *flags, data=a + b'\0' + b)
+
+
+def pair_order_filters(r):
+    a, b = pair_candidates(r)
+    for flags in (('--skip-to=h', '--diff-filter=M*'), ('--skip-to=g', '--diff-filter=A*'),
+                  ('--rotate-to=f', '--diff-filter=AD'), ('--skip-to=f', '-Sg', '--pickaxe-all'),
+                  ('--skip-to=f', '-Sx', '--pickaxe-all'), ('--rotate-to=f', '-Gy'),
+                  ('--skip-to=g', '--find-object', 'HEAD:h'), ('-Oorder', '--skip-to=f', '-Gx')):
+        yield step('diff-pairs', '-z', '--exit-code', '--name-status', *flags, data=b + b'\0' + a)
+
+
+def pair_copy_order(r):
+    a, _ = pair_candidates(r)
+    for flags in (('-Oorder',), ('--rotate-to=f',), ('--skip-to=f',), ('--rotate-to=h', '--diff-filter=R'),
+                  ('-Oorder', '--diff-filter=C'), ('--skip-to=f', '--diff-filter=R'), ('-Oorder', '--summary')):
+        yield step('diff-pairs', '-z', '-C', '--raw', '-p', *flags, data=a)
+
+
+def shared_copy_destinations(r):
+    text = b'keep line\n' * 60
+    old = detection_commit(r, {'old': text})
+    new = detection_commit(r, {'a': text + b'first\n', 'z': text + b'last\n'}, old)
+    r.setup('reset', '--hard', new)
+    r.write('order', b'z\n')
+    return old, new
+
+
+def pair_copy_search(r):
+    old, new = shared_copy_destinations(r)
+    raw = r.setup('diff-tree', '-r', '-z', '--no-renames', old, new)
+    for flags in (('-Glast',), ('-Sfirst',), ('--find-object=HEAD:z',), ('-Glast', '--diff-filter=R'),
+                  ('-Glast', '--diff-filter=C'), ('-Glast', '--pickaxe-all', '-Oorder'),
+                  ('-Glast', '--pickaxe-all', '--diff-filter=C*'), ('-Slast', '--skip-to=a')):
+        yield step('diff-pairs', '-z', '-C', '--name-status', '--exit-code', *flags, data=raw)
+
+
+def diff_copy_selection(r):
+    old, new = shared_copy_destinations(r)
+    for command in (('diff-tree', '-r'), ('diff',), ('diff-index', '--cached')):
+        revs = (old,) if command[0] == 'diff-index' else (old, new)
+        for flags in (('-Glast',), ('-Slast',), ('-Oorder',), ('-Oorder', '--diff-filter=R'),
+                      ('-Glast', '--pickaxe-all', '-Oorder', '--diff-filter=C')):
+            yield step(*command, '-C', '--name-status', *flags, *revs)
+    for command in (('diff-tree', '-r'), ('diff',)):
+        yield step(*command, '-C', '--find-object=HEAD:z', '--name-status', old, new)
+
+
+def pair_rewrites(r):
+    one, two, three = (line * 160 for line in (b'one\n', b'two\n', b'three\n'))
+    old = detection_commit(r, {'first': one, 'm': three, 'old': two})
+    new = detection_commit(r, {'first': two, 'm': one, 'new': three}, old)
+    raw = r.setup('diff-tree', '-r', '-z', '--no-renames', old, new)
+    for flags in (('-M',), ('-C',), ('-B', '-M'), ('-B', '-C'), ('-R', '-B', '-M'),
+                  ('--break-rewrites', '--find-renames', '--diff-filter=R')):
+        yield step('diff-pairs', '-z', '--raw', '--summary', *flags, data=raw)
+
+
+def pair_similarity(r):
+    text = b''.join(b'line %03d\n' % i for i in range(40))
+    old = detection_commit(r, {'old': text, 'empty': b''})
+    new = detection_commit(r, {'new': text.replace(b'line 01', b'edit 01'), 'blank': b''}, old)
+    raw = r.setup('diff-tree', '-r', '-z', '--no-renames', old, new)
+    for flags in (('-M',), ('-M100%',), ('--find-renames=60%',), ('--find-renames=90%',),
+                  ('-C', '--no-rename-empty'), ('-R', '-M', '--rename-empty')):
+        yield step('diff-pairs', '-z', '--patch-with-raw', *flags, data=raw)
+
+
+def pair_limits(r):
+    old = detection_commit(r, {s: (s + '\n').encode() * 20 for s in 'abc'})
+    new = detection_commit(r, {s: (s + '\n').encode() * 20 for s in 'def'}, old)
+    large = r.setup('diff-tree', '-r', '-z', old, new)
+    small = r.setup('diff-tree', '-r', '-z', old, new, '--', 'a', 'd')
+    for mode in ('-M', '-C'):
+        for data in (large, large + b'\0' + large, large + b'\0' + small, small + b'\0' + large, large + b'\0\0'):
+            yield step('diff-pairs', '-z', mode, '-l', '1', '--name-status', data=data)
+
+
+def pair_chunks(r):
+    a, _ = pair_candidates(r)
+    # The source and its destination straddle the internal streaming threshold.
+    header, _, rest = a.partition(b'\0')
+    path, _, rest = rest.partition(b'\0')
+    first = header + b'\0' + path + b'\0'
+    data = first + b''.join(header + b'\0pad/' + str(i).encode() + b'\0' for i in range(64)) + rest
+    for flags in (('-M',), ('-C',), ('--skip-to=pad/9',), ('-Oorder',), ('-C', '--rotate-to=h')):
+        yield step('diff-pairs', '-z', '--name-status', *flags, data=data + b'\0' + a)
+
+
 def pair_stats(r):
     a, b = pair_batches(r)
     for flag in ('--stat', '--stat=25', '--numstat', '--shortstat', '--summary', '--compact-summary',
@@ -6526,6 +6643,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-initial-errors': stream_initial_errors,
          'patches.stream-chunks': stream_chunks,
          'patches.stream-object-types': stream_object_types,
+         'patches.pair-detection': pair_detection,
+         'patches.pair-relative': pair_relative,
+         'patches.pair-order': pair_order,
+         'patches.pair-order-filters': pair_order_filters,
+         'patches.pair-copy-order': pair_copy_order,
+         'patches.pair-copy-search': pair_copy_search,
+         'patches.diff-copy-selection': diff_copy_selection,
+         'patches.pair-rewrites': pair_rewrites,
+         'patches.pair-similarity': pair_similarity,
+         'patches.pair-limits': pair_limits,
+         'patches.pair-chunks': pair_chunks,
          'patches.pair-stats': pair_stats,
          'patches.pair-records': pair_records,
          'patches.pair-hunks': pair_hunks,

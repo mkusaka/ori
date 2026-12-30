@@ -18,6 +18,7 @@ pub(super) struct Render {
     pub external_failed: bool,
     pub check_failed: bool,
     pub(super) selecting: bool,
+    pub(super) preselected: bool,
     picked: bool,
     pub(super) suppressed: bool,
     pub(super) selected: bool,
@@ -171,7 +172,9 @@ impl Render {
     }
 
     pub(super) fn discard(&self, opts: &Options) -> bool {
-        opts.pickaxe_all && !self.picked || opts.pickaxe.is_some() && opts.statuses.all_or_none() && !self.status_hit
+        !self.preselected
+            && (opts.pickaxe_all && !self.picked
+                || opts.pickaxe.is_some() && opts.statuses.all_or_none() && !self.status_hit)
     }
 
     pub(super) fn finish_patch(&mut self, opts: &Options) {
@@ -307,7 +310,9 @@ impl Render {
         } else {
             file
         };
-        if let Some(search) = &opts.pickaxe {
+        if let Some(search) = &opts.pickaxe
+            && !self.preselected
+        {
             let hit = search.matches(&mut self.text, file.old, file.new, unified.force_text, driver_binary)?;
             if self.selecting {
                 if !hit && !opts.pickaxe_all {

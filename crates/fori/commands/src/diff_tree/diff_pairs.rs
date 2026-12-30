@@ -24,20 +24,7 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         let value = arg.as_bytes();
         let key = value.split(|&c| c == b'=').next().unwrap_or_default();
         match key {
-            // Raw input already carries statuses. Do not run fresh detection or external helpers.
-            [b'-', b'M' | b'C' | b'B', ..]
-            | b"--find-renames"
-            | b"--find-copies"
-            | b"--find-copies-harder"
-            | b"--break-rewrites"
-            | b"--output"
-            | b"--ext-diff"
-            | b"--textconv"
-            | b"--submodule"
-            | b"--relative"
-            | b"--ignore-submodules"
-            | b"--max-depth"
-            | [b'-', b'O', ..] => {
+            b"--output" | b"--ext-diff" | b"--textconv" | b"--submodule" | b"--ignore-submodules" | b"--max-depth" => {
                 return Err(Error::unsupported("diff-pairs option"));
             }
             _ => (),
@@ -68,7 +55,11 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         eprintln!("usage: revision arguments not allowed");
         return Ok(ExitStatus::Usage);
     }
+    if opts.break_rewrites && opts.detection == super::Detection::Off {
+        return Err(Error::unsupported("diff-pairs rewrites without rename detection"));
+    }
     opts.stream = true;
+    let limit = opts.walk_limit.insert(Default::default()).clone();
     opts.record_prefix = !opts.line_prefix.is_empty();
     let store = ctx.objects::<H>()?;
     // diff-pairs resets the revision abbreviation after parsing diff flags.
@@ -86,7 +77,10 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         header: None,
         changed: false,
     };
-    let whole = opts.summary()
+    let whole = opts.detection != super::Detection::Off
+        || opts.order.is_some()
+        || opts.rotate.is_some()
+        || opts.summary()
         || opts.pickaxe_all
         || opts.statuses.all_or_none()
         || opts.patch && (opts.names != super::Names::None || opts.moved.active());
@@ -104,13 +98,14 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                 output.changed = false;
             }
         } else {
-            add(&mut output.queue, &meta, &mut input, opts.reverse)?;
+            add(&mut output.queue, &meta, &mut input, &opts)?;
             if !whole && output.queue.pairs.len() >= 64 {
                 output.flush()?;
             }
         }
     }
     output.flush_request()?;
+    super::warn_limit("diff.renameLimit", limit.take());
     Ok(output.receipt().result_code(opts.exit))
 }
 
@@ -145,7 +140,7 @@ fn mode(text: &[u8]) -> Result<u32> {
         _ => Err(invalid()),
     }
 }
-fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead, reverse: bool) -> Result<()> {
+fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead, opts: &Options) -> Result<()> {
     let mut fields = meta.strip_prefix(b":").ok_or_else(invalid)?.split(|&b| b == b' ');
     let a = mode(fields.next().ok_or_else(invalid)?)?;
     let b = mode(fields.next().ok_or_else(invalid)?)?;
@@ -167,8 +162,21 @@ fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead,
         }
         _ => return Err(Error::invalid(format!("unknown diff status: {}", char::from(status)))),
     };
-    // -R swaps ordinary inputs, not the supplied status or explicit two-path pairs.
-    let (old, new) = if reverse && from.is_none() { (new, old) } else { (old, new) };
+    if from.is_some() && (opts.detection != super::Detection::Off || !opts.relative.is_empty()) {
+        return Err(Error::unsupported("reclassifying or relativizing a supplied rename or copy"));
+    }
+    // Without detection Git keeps the input status even when -R swaps the sides.
+    let (old, new) = if opts.reverse && from.is_none() { (new, old) } else { (old, new) };
+    let status = if opts.detection != super::Detection::Off {
+        crate::stage::letter(fori_diff::Change {
+            path: super::queue::name(&queue.paths, path.clone())?,
+            before: (old.mode != 0).then_some(old),
+            after: (new.mode != 0).then_some(new),
+            unmerged: false,
+        })
+    } else {
+        status
+    };
     queue.pairs.push(Pair { path, from, old, new, status, score, unknown: false, dirty: *b".." });
     Ok(())
 }
