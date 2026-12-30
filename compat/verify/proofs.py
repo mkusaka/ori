@@ -116,6 +116,7 @@ INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
+INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
@@ -902,6 +903,23 @@ PROOFS = [
         ("count", INDEX_RANK, "words[i].count_ones()", "words[0].count_ones()", "invariant not satisfied at end of loop body"),
         ("count", INDEX_RANK, "i += 1;", "return n;", "postcondition not satisfied"),
         ("count", INDEX_RANK, "    n\n}", "    words.len()\n}", "postcondition not satisfied"),
+        ("scan", INDEX_BASE, "let mut changes = 0;", "let mut changes = 1;", "invariant not satisfied before loop"),
+        ("scan", INDEX_BASE, "let mut pos = 0;", "let mut pos = len;", "invariant not satisfied before loop"),
+        ("scan", INDEX_BASE, "while pos < len", "while pos < len && len - pos > 1", "postcondition not satisfied"),
+        ("scan", INDEX_BASE, "while pos < len", "while pos <= len", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("scan", INDEX_BASE, "match read(pos)", "match read(changes)", "assertion failed"),
+        ("scan", INDEX_BASE, "slot::action(deleted, replaced, pos)", "slot::action(replaced, deleted, pos)", "assertion failed"),
+        ("scan", INDEX_BASE, "slot::action(deleted, replaced, pos)", "slot::action(deleted, replaced, changes)", "assertion failed"),
+        ("scan", INDEX_BASE, "return Ok(None);", "return Ok(Some((state, changes)));", "postcondition not satisfied"),
+        ("scan", INDEX_BASE, "pos += 1;\n                continue;", "changes += 1; pos += 1;\n                continue;", "loop invariant not satisfied"),
+        ("scan", INDEX_BASE, "pos += 1;\n                continue;", "continue;", "decreases not satisfied at continue"),
+        ("scan", INDEX_BASE, "Some(Action::Keep) => None", "Some(Action::Keep) => Some(changes)", "assertion failed"),
+        ("scan", INDEX_BASE, "let index = changes;", "let index = pos;", "assertion failed"),
+        ("scan", INDEX_BASE, "changes += 1;", "changes += 0;", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_BASE, "Some(index)", "Some(changes)", "assertion failed"),
+        ("scan", INDEX_BASE, "step(state, row, replacement)", "step(state, row, None)", "assertion failed"),
+        ("scan", INDEX_BASE, "pos += 1;\n    }", "pos = len;\n    }", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_BASE, "Ok(Some((state, changes)))", "Ok(Some((state, pos)))", "postcondition not satisfied"),
     ]),
     ("F38", "verus", "compat/verify/fori_forward.rs", set(), [
         ("copy", INDEX_FORWARD, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),

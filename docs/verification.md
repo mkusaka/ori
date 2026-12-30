@@ -1498,6 +1498,28 @@ effects. The row-ID writer is not the byte encoder. The actual closure's
 path updates, offset and monitor writes, raw-run handling and subsequent
 extension publication are not proved together here.
 
+### F58 — split expansion across all original base slots
+
+The F37 runner (`compat/verify/fori_rank.rs`) also imports `split/base.rs`.
+`Index::expand_at` uses `base::scan` after checking the shared index and
+seeking the named additions cursor. The driver reads in original slot order,
+skips deleted slots without consuming a replacement, and passes each
+survivor and its optional replacement ordinal to the merge callback.
+The callback returns the pending named addition for the next survivor.
+
+The loop terminates. A failed read, overlapping marks or callback error
+must follow a successful prefix. On success the replacement count equals
+the number of set bits below the base length. F37 connects that count to
+the seek boundary under the bitmap size and padding assumptions. With an
+infallible ordinal reader and collecting callback the harness proves the
+exact sequence of surviving slots and dense replacement indices, or the
+first overlapping delete and replace marks.
+
+The driver assumes the reader is callable for every base slot and the
+callback accepts each state, row and optional ordinal. It does not prove
+actual entry decoding, the callback's path inheritance and named addition
+loop together, the trailing additions or the encoded result.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

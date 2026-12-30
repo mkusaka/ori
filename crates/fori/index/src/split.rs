@@ -1,4 +1,5 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
+mod base;
 mod forward;
 mod link;
 mod merge;
@@ -10,7 +11,7 @@ pub use write::SplitWrite;
 
 use super::{
     Entry, Index,
-    bitmap::{bitmap, slot, slot::Action},
+    bitmap::{bitmap, slot},
     decode::bad,
     encode,
 };
@@ -56,37 +57,39 @@ impl<H: HashKind> Index<H> {
         })?
         .ok_or_else(bad)?;
         let n = rank::count(&replaced);
-        let mut changes = self.cursor();
         let mut additions = self.cursor();
         additions.seek(n)?;
-        let mut next = additions.raw_advance()?;
-        let mut original = base.cursor();
+        let next = additions.raw_advance()?;
         let mut out =
             Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: Vec::new(), version: self.version, count: 0 };
-        for pos in 0..base.len() {
-            let mut entry = original.advance()?.ok_or_else(bad)?;
-            match slot::action(&deleted, &replaced, pos).ok_or_else(bad)? {
-                Action::Keep => {}
-                Action::Delete => continue,
-                Action::Replace => {
-                    let update = changes.raw_advance()?.ok_or_else(bad)?;
+        let (mut next, consumed) = base::scan(
+            base.len(),
+            &deleted,
+            &replaced,
+            next,
+            |i| base.row(i),
+            |mut next, mut entry, replacement| {
+                if let Some(i) = replacement {
+                    let update = self.row(i)?;
                     let path = slot::inherited(entry.path, update.path).ok_or_else(bad)?;
                     entry = Entry { path, ..update };
                 }
-            }
-            while let Some(e) = next
-                && merge::addition_first(e.path.cmp(entry.path), e.stage, entry.stage).ok_or_else(bad)?
-            {
-                out.push(e)?;
-                next = additions.raw_advance()?;
-            }
-            out.push(entry)?;
-        }
+                while let Some(e) = next
+                    && merge::addition_first(e.path.cmp(entry.path), e.stage, entry.stage).ok_or_else(bad)?
+                {
+                    out.push(e)?;
+                    next = additions.raw_advance()?;
+                }
+                out.push(entry)?;
+                Ok(next)
+            },
+        )?
+        .ok_or_else(bad)?;
         while let Some(e) = next {
             out.push(e)?;
             next = additions.raw_advance()?;
         }
-        if changes.position() != n {
+        if consumed != n {
             return Err(bad());
         }
         out.bytes.get_mut(4..8).ok_or_else(bad)?.copy_from_slice(&out.version.to_be_bytes());
