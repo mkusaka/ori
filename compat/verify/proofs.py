@@ -117,6 +117,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_LOOKUP = "crates/fori/index/src/layout/lookup.rs"
 INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FSMN_WRITE = "crates/fori/index/src/bitmap/extension.rs"
 INDEX_EWAH_READ = "crates/fori/index/src/bitmap/decode.rs"
@@ -772,6 +773,19 @@ PROOFS = [
         ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& !matches(&name[..n])", "postcondition not satisfied"),
         ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& matches(name)",
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("range", INDEX_LOOKUP, "Ok(i) => dirs.get(i)", "Ok(_) => dirs.get(0)", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "Err(_) => None", "Err(i) => dirs.get(i)", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "d.first as usize..d.end as usize", "d.len as usize..d.end as usize", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "d.first as usize..d.end as usize", "d.first as usize..d.first as usize", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "d.first as usize..d.end as usize", "d.first as usize..dirs.len()", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "return d.first as usize..d.end as usize;", "let _ = lower(); return d.first as usize..d.end as usize;", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("range", INDEX_LOOKUP, "let at = lower();", "let at = 0usize;", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "let at = lower();", "let at = match found { Err(i) => i, Ok(_) => lower() };", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "if dirs.is_empty()", "if !dirs.is_empty()", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("range", INDEX_LOOKUP, "at..at + width(at)", "at..width(at)", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "at..at + width(at)", "at..at", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "at..at + width(at)", "at..at + width(0)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("range", INDEX_LOOKUP, "    at..at\n", "    0..0\n", "postcondition not satisfied"),
     ]),
     ("F26", "verus", "compat/verify/fori_validate.rs", set(), [
         ("stage", INDEX_VALIDATE, "((flags >> 12) & 3) as u8", "((flags >> 11) & 3) as u8", "postcondition not satisfied"),

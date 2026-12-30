@@ -8,6 +8,7 @@ pub(super) mod bounds;
 mod components;
 mod compressed;
 mod header;
+mod lookup;
 mod name;
 mod prefix;
 mod ranges;
@@ -118,23 +119,22 @@ impl Layout {
                 .unwrap_or_default();
             bounds::directory(prefix, dir.len(), |head| head.cmp(dir))
         });
-        if let Ok(i) = found
-            && let Some(d) = self.directories.get(i)
-        {
-            return d.first as usize..d.end as usize;
-        }
-        let at = self.rows.partition_point(|s| {
-            s.path(names).is_ok_and(|p| bounds::directory(p, dir.len(), |head| head.cmp(dir)).is_lt())
-        });
-        if self.directories.is_empty() {
-            let below = self
-                .rows
-                .get(at..)
-                .unwrap_or_default()
-                .partition_point(|s| s.path(names).is_ok_and(|p| bounds::below(p, dir.len(), |head| head == dir)));
-            return at..at + below;
-        }
-        at..at
+        lookup::range(
+            &self.directories,
+            found,
+            || {
+                self.rows.partition_point(|s| {
+                    s.path(names).is_ok_and(|p| bounds::directory(p, dir.len(), |head| head.cmp(dir)).is_lt())
+                })
+            },
+            |at| {
+                self.rows.get(at..).map_or(0, |tail| {
+                    tail.partition_point(|s| {
+                        s.path(names).is_ok_and(|p| bounds::below(p, dir.len(), |head| head == dir))
+                    })
+                })
+            },
+        )
     }
 
     pub(super) fn read<H: HashKind, const RANGES: bool, const RACY: bool>(

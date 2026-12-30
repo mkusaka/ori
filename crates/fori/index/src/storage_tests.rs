@@ -1183,6 +1183,39 @@ fn virtual_slash_bounds_match_materialized_keys() -> Result<()> {
 }
 
 #[test]
+fn directory_misses_return_row_offsets_not_table_positions() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[
+        (b"a", 1),
+        (b"a", 3),
+        (b"a-", 0),
+        (b"a/b", 1),
+        (b"a/b", 2),
+        (b"a/c/x", 0),
+        (b"a0", 0),
+        (b"z/a", 0),
+        (b"z/b", 0),
+    ];
+    let full = entries(4, rows)?;
+    let compact = Image::<Sha1>::open_for_diff(full.as_bytes().to_vec())?;
+    for (dir, expected) in [
+        ("0", 0..0),
+        ("a-", 3..3),
+        ("a/", 3..6),
+        ("a/b", 5..5),
+        ("a/c", 5..6),
+        ("a/c/x", 6..6),
+        ("a0", 7..7),
+        ("z", 7..9),
+        ("z/c", 9..9),
+    ] {
+        for image in [&full, &compact] {
+            assert_eq!(image.directory(dir.as_bytes()), expected, "{dir}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {

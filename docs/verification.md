@@ -802,7 +802,8 @@ Controls change stage ties, prefix length, slash ordering and suffix handling.
 These are predicate proofs. They assume correct slice comparison and equality,
 valid path spans and the caller's normalized directory length. They do not prove
 sorting, the standard library's binary searches, directory table construction
-or the resulting range for a malformed index.
+or the resulting range for a malformed index. F87 checks partition monotonicity
+and range selection for valid inputs.
 
 ### F26 — index row validation and directory components
 
@@ -2179,6 +2180,31 @@ The harness verifies a bytewise comparison witness for the native slice
 comparison and uses the actual directory comparator in both directions.
 F84–85 assumptions apply. This establishes table order, not the enclosing
 binary search, fallback for missing directories, or decoder row ordering.
+
+### F87 — directory hits and row insertion points (F25 root)
+
+For a nonempty normalized directory, `Layout::directory` passes the native
+table search result and two lazy row searches to `layout/lookup.rs::range`.
+An in-bounds hit returns the stored half-open range without calling either
+search. Otherwise the start comes from partitioning **rows**, not from the
+insertion index in the directory table. With a nonempty table a miss gives
+an empty range there. With no table, a second partition on the remaining
+rows supplies the width, not the absolute end.
+
+`compat/verify/fori_bounds.rs` proves that F25's actual predicates partition
+nondecreasing byte paths: names less than the virtual slash key form an
+initial segment, then names beginning with the key form an initial segment
+of the remainder. This includes equal paths and a row equal to the key.
+Given the standard library's partition points, the harness proves both
+directions of membership for an arbitrary row and the insertion point for
+an empty result. It also checks that a stored hit requires no callable
+fallback and a nonempty table miss requires no callable width search.
+
+The proof assumes valid spans, native slice comparisons and searches, a
+correct stored range on a hit and no matching rows on a nonempty table
+miss. F85 and F86 check record membership and table order separately. The
+proof does not cover normalization, the root shortcut, table completeness
+for arbitrary queries or the standard library implementations.
 
 ## Properties
 
