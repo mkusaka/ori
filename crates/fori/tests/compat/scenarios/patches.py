@@ -983,6 +983,33 @@ def observe_thread(r, args, stdout):
 am_selection.observe = observe_thread
 
 
+def am_cleanup_refresh(r):
+    r.write('p', b'base\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'base')
+    r.write('p', b'incoming\n')
+    r.setup('commit', '-qam', 'incoming')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('p', b'local\n')
+    r.setup('commit', '-qam', 'local')
+    head = r.setup('rev-parse', 'HEAD')
+    for action in ('--skip', '--abort'):
+        assert r.call(r.git, ['am', '-3'], mail)[0] == 128
+        assert r.setup('ls-files', '-u') and r.setup('rev-parse', '--verify', 'AUTO_MERGE')
+        hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\nset -e\n'
+                       b'grep -q " AUTO_MERGE$" || exit 0\necho "$1" >>.git/cleanup\n'
+                       b'cp .git/index .git/new-index && mv .git/new-index .git/index\n')
+        hook.chmod(0o755)
+        yield step('am', action)
+        hook.unlink()
+        assert r.setup('rev-parse', 'HEAD') == head and not r.setup('ls-files', '-u')
+        assert r.setup('show', ':p') == (r.root / 'p').read_bytes() == b'local\n'
+        assert not (r.root / '.git/rebase-apply').exists()
+        assert r.call(r.git, ['rev-parse', '--verify', 'AUTO_MERGE'])[0] != 0
+    assert (r.root / '.git/cleanup').read_bytes() == b'preparing\nprepared\ncommitted\n' * 4
+
+
 def am_index_refresh(r):
     r.write('p', b'base\n')
     r.setup('add', 'p')
@@ -3671,6 +3698,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-selection': am_selection,
          'patches.am-hook-edits': am_hook_edits,
          'patches.am-index-refresh': am_index_refresh,
+         'patches.am-cleanup-refresh': am_cleanup_refresh,
          'patches.am-attributes': am_attributes,
          'patches.am-rules-same': lambda r: am_rule_change(r, same=True),
          'patches.am-rules-later': am_rule_change,

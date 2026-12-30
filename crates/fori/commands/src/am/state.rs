@@ -348,6 +348,11 @@ impl State {
         self.versions.bind(self.journal.path(), self.last)
     }
 
+    pub(super) fn verify(&self) -> Result<()> {
+        self.position()?;
+        self.versions.verify(self.journal.path(), self.last)
+    }
+
     pub(super) fn active(&self) -> Result<()> {
         self.position()?;
         self.versions.active(self.journal.path(), self.next)
@@ -425,9 +430,8 @@ impl State {
     pub(super) fn lock(ctx: &Context<'_>, prior: Option<&Self>) -> Result<fori_core::ClosedLock> {
         let guard = Apply::lock(ctx)?.close()?;
         if let Some(state) = prior {
-            state.position()?;
+            state.verify()?;
             state.journal.check()?;
-            state.versions.verify(state.journal.path(), state.last)?;
             if state.interrupted() {
                 check_incomplete(state.journal.path(), state.next, state.last, false)?;
             }

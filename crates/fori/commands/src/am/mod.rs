@@ -455,6 +455,9 @@ fn execute<'a, H: HashKind>(
         if !matches!(opts.action, Action::Start | Action::Show(_)) {
             state.bind()?;
         }
+        if matches!(opts.action, Action::Abort | Action::Skip) && state.safe(head)? {
+            check_rewind_locks(ctx)?;
+        }
         if state.interrupted() {
             let safety = state.safe(head)?;
             if opts.action != Action::Quit {
@@ -492,13 +495,15 @@ fn execute<'a, H: HashKind>(
                     if state.interrupted() && !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty() {
                         return Err(Error::invalid("dirty index after interrupted am"));
                     }
-                    let original = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
+                    let name = RefName::new(b"ORIG_HEAD")?;
+                    let prior = refs.read(name)?;
+                    let original = refs.resolve(name)?.id;
                     if original.is_none() != state.unborn() || state.last == 0 && original != head {
                         return Err(Error::invalid("am original head is inconsistent"));
                     }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, &*refs, head, &resolved.name, original, state)?;
+                    let restored = restore(ctx, &objects, &*refs, head, &resolved.name, original, state)?;
                     if let Some(before) = head {
                         let edit = Edit {
                             name: RefName::new(b"HEAD")?,
@@ -507,8 +512,14 @@ fn execute<'a, H: HashKind>(
                             follow: Follow::Dereference,
                             message: b"am --abort",
                         };
-                        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-                        publish_head(ctx, refs.as_ref(), state, &resolved.name, edit, &committer, &before)?;
+                        publish_head(ctx, refs.as_ref(), state, &resolved.name, edit, &committer, || {
+                            state.check_snapshot(ctx, &restored)?;
+                            state.verify()?;
+                            if refs.read(name)? != prior || refs.resolve(name)?.id != original {
+                                return Err(Error::invalid("ORIG_HEAD changed during am abort"));
+                            }
+                            Ok(())
+                        })?;
                     }
                 } else if opts.action == Action::Abort && state.interrupted() {
                     return Err(Error::invalid("state changed while preparing interrupted am"));
@@ -783,6 +794,16 @@ fn refresh<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<(
     Ok(())
 }
 
+const MERGE_FILES: [&str; 5] = ["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"];
+
+fn check_rewind_locks(ctx: &Context<'_>) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let auto = (layout.ref_storage == fori_repo::RefStorage::Files).then_some("AUTO_MERGE");
+    crate::sequence::check_locks(
+        MERGE_FILES.into_iter().chain(auto).map(|name| layout.git_dir.join(name).with_added_extension("lock")),
+    )
+}
+
 // A skip only restores paths. Unlike reset, neither operation replaces
 // ORIG_HEAD or removes another sequencer's state.
 fn restore<H: HashKind>(
@@ -793,21 +814,66 @@ fn restore<H: HashKind>(
     branch: &[u8],
     target: Option<Id<H>>,
     state: &State,
-) -> Result<()> {
+) -> Result<Snapshot<H>> {
+    let original = RefName::new(b"ORIG_HEAD")?;
+    let prior = refs.read(original)?;
+    let auto = RefName::new(b"AUTO_MERGE")?;
+    let merge = refs.read(auto)?;
+    let expected = match &merge {
+        Some(fori_refs::Target::Direct(id, _)) => Expected::Direct(*id),
+        Some(fori_refs::Target::Symbolic(_)) => return Err(Error::invalid("unexpected symbolic AUTO_MERGE")),
+        None => Expected::Missing,
+    };
+    let notify = transaction_hook(ctx)?;
+    let dir = &ctx.repo.layout.git_dir;
+    check_rewind_locks(ctx)?;
+    let markers =
+        || MERGE_FILES.iter().map(|name| crate::prune_packed::Stamp::get(&dir.join(name))).collect::<Result<Vec<_>>>();
+    let saved = markers()?;
     let tree = match target {
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let verify_head = || {
+    let verify = |expected: Option<&fori_refs::Target<H>>, cleared: bool| {
         let current = refs.resolve(RefName::new(b"HEAD")?)?;
         if current.id != head
             || current.name != branch
-            || head != target && refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id != target
+            || refs.read(original)? != prior
+            || head != target && refs.resolve(original)?.id != target
         {
             return Err(Error::invalid("HEAD changed while restoring am"));
         }
+        state.verify()?;
+        let files = markers()?;
+        let changed = if cleared { files.iter().any(Option::is_some) } else { files != saved };
+        if changed || refs.read(auto)?.as_ref() != expected {
+            return Err(Error::invalid("merge state changed while restoring am"));
+        }
         Ok(())
+    };
+    let finish = |restored: Snapshot<H>| {
+        let check = |expected, cleared| {
+            state.check_snapshot(ctx, &restored)?;
+            verify(expected, cleared)
+        };
+        // Git's sequencer cleanup clears AUTO_MERGE before the merge files;
+        // the subsequent merge cleanup issues a second, observable deletion.
+        let mut remaining = merge.as_ref();
+        if notify {
+            check(remaining, false)?;
+            let edit = Edit { name: auto, expected, change: Change::Delete, follow: Follow::NoDeref, message: b"" };
+            let result = refs::publish_with(ctx, refs, &[edit], false, || check(remaining, false));
+            state.check_snapshot(ctx, &restored)?;
+            result?;
+            remaining = None;
+        }
+        let result = sequence::finish_merge_checked(ctx, refs, || check(remaining, false), || check(remaining, true));
+        // A veto or a committed cleanup hook can also leave new staging.
+        state.check_snapshot(ctx, &restored)?;
+        result?;
+        verify(None, true)?;
+        Ok(restored)
     };
     let clean_sparse = if let Some(id) = head
         && snapshot.index.extension(b"sdir").is_some()
@@ -851,9 +917,8 @@ fn restore<H: HashKind>(
                 );
             }
         }
-        drop(LockedIndex::after_preflight(ctx, snapshot)?);
-        verify_head()?;
-        return sequence::finish_merge(ctx, refs);
+        drop(LockedIndex::reserve(ctx, &snapshot)?);
+        return finish(snapshot);
     }
     // Git clean_index writes an intermediate tree: conflicts reset to HEAD,
     // clean paths still staged. Do not publish an intermediate index.
@@ -910,11 +975,22 @@ fn restore<H: HashKind>(
     if let Some(tree) = pending {
         tree.objects.commit()?;
     }
-    verify_head()?;
+    check_rewind_locks(ctx)?;
+    verify(merge.as_ref(), false)?;
     if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }
-    crate::effects::sequence::finish_merge(ctx, refs)
+    // The checkout can run post-index-change. Do not take its result as the baseline.
+    let restored = Snapshot::<H>::read(&ctx.repo.layout.index_file).and_then(|image| {
+        fori_diff::staged(&Store(objects), target.map(|_| tree), &image.index, fori_diff::Intent::Show, |_| {
+            Err(Error::invalid("index changed while restoring am"))
+        })?;
+        Ok(image)
+    });
+    if restored.is_err() {
+        state.mark_dirty(ctx)?;
+    }
+    finish(restored?)
 }
 enum Step<'a> {
     Resume,
@@ -924,12 +1000,16 @@ enum Step<'a> {
     Empty,
     Patch(Box<MailPatch<'a>>),
 }
+fn transaction_hook(ctx: &Context<'_>) -> Result<bool> {
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    let event = "reference-transaction";
+    Ok(hooks.configured(event)?.next().is_some() || hooks.find(event).is_some())
+}
+
 // Git clears REBASE_HEAD at setup and each advance. Only the transaction
 // hooks observe an absent ref; a pre-existing ref is not ours to delete.
 fn rebase_reset<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Option<Edit<'static, H>>> {
-    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-    let event = "reference-transaction";
-    if hooks.configured(event)?.next().is_none() && hooks.find(event).is_none() {
+    if !transaction_hook(ctx)? {
         return Ok(None);
     }
     let name = RefName::new(b"REBASE_HEAD")?;
@@ -981,12 +1061,17 @@ impl State {
             Ok(false) => Error::invalid("index changed during am"),
             Err(err) => err,
         };
-        // Both clients must leave the peer's staged paths alone on abort.
+        self.mark_dirty(ctx)?;
+        Err(error)
+    }
+
+    // Both clients must leave the peer's staged paths alone on abort.
+    fn mark_dirty(&self, ctx: &Context<'_>) -> Result<()> {
         self.position()?;
         if !self.dirty_index()? {
             sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
         }
-        Err(error)
+        Ok(())
     }
 }
 
@@ -997,14 +1082,14 @@ fn publish_head<H: HashKind>(
     branch: &[u8],
     edit: Edit<'_, H>,
     committer: &[u8],
-    before: &Snapshot<H>,
+    check: impl Fn() -> Result<()>,
 ) -> Result<()> {
     // The expected ID alone also matches a different branch at the same tip.
     let edits = [edit];
     let mut update = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
     let result = (|| {
         let prepared = update.prepare(refs)?;
-        state.check_snapshot(ctx, before)?;
+        check()?;
         if refs.resolve(edit.name)?.name != branch {
             return Err(Error::invalid("HEAD changed during am"));
         }
@@ -1012,7 +1097,7 @@ fn publish_head<H: HashKind>(
         prepared.commit()
     })();
     // The committed or aborted callback can stage files too, including on veto.
-    state.check_snapshot(ctx, before)?;
+    check()?;
     result
 }
 
@@ -1331,7 +1416,9 @@ impl<H: HashKind> Session<'_, H> {
             follow: Follow::Dereference,
             message: &message,
         };
-        publish_head(ctx, self.refs, &self.state, self.branch, edit, &committer, &before)?;
+        publish_head(ctx, self.refs, &self.state, self.branch, edit, &committer, || {
+            self.state.check_snapshot(ctx, &before)
+        })?;
         self.head = Some(id);
         Ok(())
     }

@@ -899,6 +899,116 @@ def transaction_boundaries(repo, client):
     assert repo.setup('rev-parse', 'REBASE_HEAD') == base
 
 
+def rewind_callbacks(repo, client):
+    repo.write('p', b'base\n')
+    repo.setup('add', 'p')
+    repo.setup('commit', '-qm', 'base')
+    base = repo.setup('rev-parse', 'HEAD').strip().decode()
+    repo.write('p', b'incoming\n')
+    repo.setup('commit', '-qam', 'incoming')
+    mail = repo.setup('format-patch', '--stdout', '-1')
+    repo.write('q', b'next\n')
+    repo.setup('add', 'q')
+    repo.setup('commit', '-qm', 'next')
+    mail = mail + mail + repo.setup('format-patch', '--stdout', '-1')
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    tables = repo.setup('rev-parse', '--show-ref-format').strip() == b'reftable'
+    for action in ('--skip', '--abort'):
+        cases = ('checkout', 'prepared', 'committed', 'veto', 'second-prepared', 'second-committed',
+                 'message', 'labels', 'auto', 'original', 'past', 'replace', 'intent')
+        for case in cases + (('redirect',) if action == '--abort' else ()):
+            repo.setup('reset', '--hard', base)
+            assert repo.call(repo.git, ['am'], mail)[0] == 128
+            head = repo.setup('rev-parse', 'HEAD')
+            repo.write('p', b'resolved\n')
+            repo.setup('add', 'p')
+            repo.write('peer', b'only staged\n')
+            if case in ('message', 'past'):
+                repo.write('.git/MERGE_MSG', b'original\n')
+            hook = 'post-index-change'
+            guard = 'test "$(git show :p)" != resolved'
+            if case in ('prepared', 'committed', 'veto', 'redirect') or case.startswith('second-'):
+                hook = 'reference-transaction'
+                phase = 'prepared' if case in ('veto', 'redirect') else case.removeprefix('second-')
+                ref = 'refs/heads/main' if case == 'redirect' else 'AUTO_MERGE'
+                # A reftable update needs the stack lock, available only before prepare.
+                if case == 'redirect' and tables:
+                    phase, ref = 'preparing', 'HEAD'
+                guard = f'test "$1" = {phase} && grep -q " {ref}$"'
+                if case.startswith('second-'):
+                    guard += ' && { test -e .git/first || { touch .git/first; exit 0; }; }'
+            edit = {
+                'message': 'echo peer >.git/MERGE_MSG',
+                'labels': 'echo peer >.git/MERGE_LABELS',
+                'auto': 'git update-ref AUTO_MERGE HEAD',
+                'original': 'git update-ref ORIG_HEAD HEAD',
+                'redirect': ('git -c core.hooksPath=/dev/null update-ref ORIG_HEAD HEAD' if tables
+                             else 'git rev-parse HEAD >.git/ORIG_HEAD'),
+                'past': 'echo peer >.git/rebase-apply/0001',
+                'replace': 'cp peer p && git -c core.hooksPath=/dev/null add p',
+                'intent': 'git -c core.hooksPath=/dev/null add -N peer',
+            }.get(case, 'git -c core.hooksPath=/dev/null add peer && rm peer')
+            script = (f'#!/bin/sh\nset -e\n{guard} || exit 0\ntest ! -f .git/ran || exit 0\n'
+                      f'git show :p >.git/ran\n{edit}\nexit {int(case == "veto")}\n')
+            path = repo.write('.git/hooks/' + hook, script.encode())
+            path.chmod(0o755)
+            code, _, err = repo.call(client, ['am', action])
+            path.unlink()
+            assert code == 128 and err, (action, case, code, err)
+            assert (git / 'ran').read_bytes() == (b'base\n' if action == '--abort' else b'incoming\n')
+            (git / 'ran').unlink()
+            (git / 'first').unlink(missing_ok=True)
+            assert repo.setup('rev-parse', 'HEAD') == head and not (repo.root / 'q').exists()
+            assert (journal / 'next').read_bytes() == b'2\n'
+            if case in ('message', 'labels'):
+                assert (git / ('MERGE_MSG' if case == 'message' else 'MERGE_LABELS')).read_bytes() == b'peer\n'
+            elif case in ('auto', 'original', 'redirect'):
+                assert repo.setup('rev-parse', 'AUTO_MERGE' if case == 'auto' else 'ORIG_HEAD') == head
+            elif case == 'past':
+                assert (journal / '0001').read_bytes() == b'peer\n'
+                assert (git / 'MERGE_MSG').read_bytes() == b'original\n'
+            else:
+                assert (journal / 'dirtyindex').read_bytes() == b't\n'
+                if case == 'replace':
+                    assert repo.setup('show', ':p') == b'only staged\n'
+                elif case == 'intent':
+                    assert repo.setup('ls-files', 'peer') == b'peer\n' and repo.setup('show', ':peer') == b''
+                else:
+                    assert not (repo.root / 'peer').exists() and repo.setup('show', ':peer') == b'only staged\n'
+                before = repo.setup('ls-files', '-s')
+                assert repo.call(client if action == '--abort' else repo.git, ['am', '--abort'])[0] == 0
+                assert repo.setup('ls-files', '-s') == before and repo.setup('rev-parse', 'HEAD') == head
+            if journal.exists():
+                assert repo.call(client, ['am', '--quit'])[0] == 0
+            assert not journal.exists() and not (git / 'index.lock').exists() and not (git / 'rebase-apply.lock').exists()
+            for name in ('MERGE_MSG', 'MERGE_LABELS'):
+                (git / name).unlink(missing_ok=True)
+            repo.setup('update-ref', '-d', 'AUTO_MERGE')
+
+
+def rewind_locks(repo, client):
+    mail, _ = series(repo)
+    assert repo.call(repo.git, ['am'], mail + mail)[0] == 128
+    repo.write('p', b'resolved\n')
+    repo.setup('add', 'p')
+    for name in ('MERGE_MSG', 'MERGE_MODE', 'MERGE_RR', 'MERGE_LABELS', 'MERGE_HEAD', 'AUTO_MERGE'):
+        if name == 'AUTO_MERGE':
+            repo.setup('update-ref', name, 'HEAD^{tree}')
+        else:
+            repo.write('.git/' + name, b'original\n')
+        lock = repo.write('.git/' + name + '.lock', b'peer\n')
+        for action in ('--skip', '--abort'):
+            before = repo.state(raw=True)
+            code, out, err = repo.call(client, ['am', action])
+            assert code == 128 and not out and err and before == repo.state(raw=True), (name, action, code, err)
+            assert lock.read_bytes() == b'peer\n' and repo.setup('show', ':p') == b'resolved\n'
+        lock.unlink()
+        if name != 'AUTO_MERGE':
+            (repo.root / '.git' / name).unlink()
+    assert repo.call(client, ['am', '--abort'])[0] == 0
+
+
 def merge_index_peer(repo, client):
     repo.write('p', b'a\nb\nc\nd\n')
     repo.setup('add', '.')
@@ -1061,6 +1171,8 @@ if __name__ == '__main__':
                        'replace', 'quit', 'next', 'patch', 'patch.lock'):
             interactive(Repo(Path(directory) / action, args.upstream, 'sha1-files'), client, action)
         journal_versions(Repo(Path(directory) / 'versions', args.upstream, 'sha256-reftable'), client)
+        rewind_callbacks(Repo(Path(directory) / 'rewind-hooks', args.upstream, 'sha256-reftable'), client)
+        rewind_locks(Repo(Path(directory) / 'rewind-locks', args.upstream, 'sha1-files'), client)
         merge_index_peer(Repo(Path(directory) / 'merge-index', args.upstream, 'sha1-files'), client)
         staged_callbacks(Repo(Path(directory) / 'staged-callbacks', args.upstream, 'sha256-reftable'), client)
         transaction_boundaries(Repo(Path(directory) / 'transactions', args.upstream, 'sha1-files'), client)
