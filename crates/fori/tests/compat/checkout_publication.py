@@ -71,6 +71,92 @@ def partial_hunks(base, trace, filtered):
     r.git('fsck --strict')
 
 
+def linked_hunks(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    original = b''.join(b'%02d\n' % i for i in range(20))
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(original)
+    seed.git('commit -qam base')
+    dirty = original.replace(b'03', b'first').replace(b'18', b'unsaved')
+    cmd = 'restore -p -- one two'
+    args = argv(FORI, cmd)
+    answers = b'y\nn\nn\ny\n'
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        a, b = r.root/'one', r.root/'two'
+        a.write_bytes(dirty)
+        b.unlink()
+        os.link(a, b)
+        return r, a, b
+
+    control, a, b = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode, p.stderr)
+    check(a.read_bytes() == dirty.replace(b'first', b'03') and b.read_bytes() == dirty.replace(b'unsaved', b'18'), sites)
+    check(a.stat().st_nlink == b.stat().st_nlink == 1 and not list(control.dot.glob('.fori-stage-*')), sites)
+    first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    write = next(s for s in sites if s[0] == 'write' and s[2] == 'one')
+    close = next(s for s in sites if s[0] == 'close' and s[2] == 'two')
+    for site, error in ((second, errno.ENOSPC), (write, errno.ENOSPC), (close, errno.EIO)):
+        r, one, two = prepare(site[0])
+        before = (r.dot/'index').read_bytes()
+        old = one.stat()
+        env = dict(r.env, OV_IO_FULL='1') if error == errno.ENOSPC else r.env
+        p, events = io_errors.run(trace, r.base, r.root, args, env, answers, (*site, error), 'restore')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        if site == second:
+            check(events[-3:] == [first, second, ('rename', second[1] + 1, 'one')], events)
+        check(all(os.path.samestat(old, path.stat()) and path.stat().st_nlink == 2
+                  and path.read_bytes() == dirty for path in (one, two)), (site, p.stderr))
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(one.read_bytes() == a.read_bytes() and two.read_bytes() == b.read_bytes(), (site, 'retry mismatch'))
+        r.git('fsck --strict')
+
+    # Replacing the compensation link must not dispose of the original slot,
+    # even though the sibling still names the same inode.
+    r, one, two = prepare('replaced')
+    before = (r.dot/'index').read_bytes()
+    log, hit = r.base/'events', r.base/'injected'
+    log.touch()
+    r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                   OV_IO_NTH=str(second[1]), OV_IO_FULL='1', OV_IO_ERR=str(errno.ENOSPC))
+
+    def replace():
+        check(one.samefile(two) and one.stat().st_nlink == 3, 'missing compensation link')
+        one.unlink()
+        one.write_bytes(b'peer\n')
+
+    r.overlap(cmd, 'after-link one', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+              held=['index.lock'], receipt=replace, success=(False, True))
+    moves = list(io_errors.sites(log, r.root))
+    check(not r.errors and hit.is_dir() and moves[-3:] == [first, second, ('rename', second[1] + 1, 'one')], moves)
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(saved.samefile(two) and two.stat().st_nlink == 2 and two.read_bytes() == dirty, 'lost retired link')
+    check(one.read_bytes() == b'peer\n' and (r.dot/'index').read_bytes() == before, 'lost replacement')
+    writers.check_locks(r)
+    r.git('fsck --strict')
+
+    # An editor can still reach the retired inode through an unselected link.
+    r, one, two = prepare('peer')
+    outside = r.root/'outside'
+    os.link(one, outside)
+    before = (r.dot/'index').read_bytes()
+
+    def edit():
+        check(not one.exists() and not two.exists() and outside.stat().st_nlink == 3, 'missed linked inputs')
+        outside.write_bytes(b'peer edit\n')
+
+    r.overlap(cmd, 'create one', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+              held=['index.lock'], receipt=edit, success=(False, True))
+    saved = list(r.dot.glob('.fori-stage-*/*'))
+    check(not r.errors and len(saved) == 2 and all(path.samefile(outside) for path in saved), (saved, r.errors))
+    check(outside.read_bytes() == b'peer edit\n' and (r.dot/'index').read_bytes() == before, 'lost peer edit')
+    check(not (r.dot/'index.lock').exists(), 'leaked patch lock')
+    r.git('fsck --strict')
+
+
 def checkout_filters(base, trace):
     for prefix in (False, True):
         seed = Repo(base/str(prefix), FORI, trace, False)
@@ -761,6 +847,9 @@ if __name__ == '__main__':
         for filtered in (False, True):
             partial_hunks(root/f'hunks-{filtered}', trace, filtered)
         print('Partial checkout kept rejected hunks through retirement, write and close failures')
+        for table in (False, True):
+            linked_hunks(root/f'linked-{table}', trace, table)
+        print('Interactive checkout restored linked inputs and retained late alias edits')
         checkout_filters(root/'filters', trace)
         print('Conflict and prefix filters preserved edits and cleaned proven outputs without replay')
         read_tree_conversion(root/'read-tree')

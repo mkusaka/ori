@@ -59,6 +59,8 @@ pub(super) struct Preimages {
     location: PathBuf,
     slots: BTreeMap<Vec<u8>, Slot>,
     pruned: Mutex<BTreeMap<Vec<u8>, Pruned>>,
+    // A rename or unlink changes the stat of every other name for the same input.
+    links: Mutex<BTreeMap<Identity, Input>>,
 }
 
 impl Preimages {
@@ -89,7 +91,7 @@ impl Preimages {
                 slots.insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), deletion, ..Slot::default() });
             }
         }
-        Self { patch, directory, location, slots, pruned: Mutex::default() }
+        Self { patch, directory, location, slots, pruned: Mutex::default(), links: Mutex::default() }
     }
 
     fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
@@ -132,6 +134,9 @@ impl Preimages {
         }
         slot.parent.set(identity(&fs::fstat(dir)?)).map_err(|_| Errno::EXIST)?;
         slot.moved.set(held).map_err(|_| Errno::EXIST)?;
+        if held.metadata.nlink > 1 {
+            self.links.lock().map_err(|_| Errno::AGAIN)?.insert(held.identity, held);
+        }
         Ok(true)
     }
 
@@ -218,13 +223,56 @@ impl Preimages {
         Ok(())
     }
 
+    pub(super) fn matches_link(&self, current: Input) -> rustix::io::Result<bool> {
+        Ok(self.links.lock().map_err(|_| Errno::AGAIN)?.get(&current.identity) == Some(&current))
+    }
+
     pub(super) fn check(&self, name: &[u8]) -> rustix::io::Result<()> {
         if let Some(slot) = self.slots.get(name)
             && let Some(held) = slot.moved.get()
-            && self.stat(slot)? != *held
         {
+            if held.metadata.nlink > 1 {
+                let links = self.links.lock().map_err(|_| Errno::AGAIN)?;
+                if links.get(&held.identity) != Some(&self.stat(slot)?) {
+                    return Err(Errno::AGAIN);
+                }
+            } else if self.stat(slot)? != *held {
+                return Err(Errno::AGAIN);
+            }
+        }
+        Ok(())
+    }
+
+    // Failure callbacks can restore siblings concurrently. Serialize only linked
+    // inputs and pin one inode across the change, not one descriptor per slot.
+    fn change_link(
+        &self,
+        slot: &Slot,
+        held: Input,
+        remove: bool,
+        change: impl FnOnce(Input) -> rustix::io::Result<()>,
+    ) -> rustix::io::Result<()> {
+        if held.metadata.nlink == 1 {
+            if self.stat(slot)? != held {
+                return Err(Errno::AGAIN);
+            }
+            return change(held);
+        }
+        let mut links = self.links.lock().map_err(|_| Errno::AGAIN)?;
+        let prior = links.get_mut(&held.identity).ok_or(Errno::AGAIN)?;
+        let pin = fs::openat(&self.directory, slot.leaf.as_str(), flags() | OFlags::NONBLOCK, Mode::empty())?;
+        if Input::from(fs::fstat(&pin)?) != *prior || self.stat(slot)? != *prior {
             return Err(Errno::AGAIN);
         }
+        change(*prior)?;
+        let current = Input::from(fs::fstat(&pin)?);
+        let mut expected = *prior;
+        expected.metadata.nlink -= u64::from(remove);
+        expected.metadata.stat.ctime = current.metadata.stat.ctime;
+        if current != expected {
+            return Err(Errno::AGAIN);
+        }
+        *prior = current;
         Ok(())
     }
 
@@ -234,12 +282,13 @@ impl Preimages {
         let Some(slot) = self.slots.get(name) else { return };
         let Some(&held) = slot.moved.get() else { return };
         slot.restored.get_or_init(|| {
-            self.check(name)?;
-            match fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
-                // Only compensate a known failed rename. An I/O error can have an ambiguous outcome.
-                Err(Errno::NOSPC) => self.relink(slot, held, dir, leaf),
-                result => result,
-            }
+            self.change_link(slot, held, false, |current| {
+                match fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
+                    // Only compensate a known failed rename. An I/O error can have an ambiguous outcome.
+                    Err(Errno::NOSPC) => self.relink(slot, current, dir, leaf),
+                    result => result,
+                }
+            })
         });
     }
 
@@ -248,14 +297,14 @@ impl Preimages {
     fn relink(&self, slot: &Slot, mut held: Input, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
         let source = slot.leaf.as_str();
         let pin = fs::openat(&self.directory, source, flags() | OFlags::NONBLOCK, Mode::empty())?;
-        if held.metadata.nlink != 1 || Input::from(fs::fstat(&pin)?) != held || self.stat(slot)? != held {
+        if Input::from(fs::fstat(&pin)?) != held || self.stat(slot)? != held {
             return Err(Errno::AGAIN);
         }
         fs::linkat(&self.directory, source, dir, leaf, AtFlags::empty())?;
         // Only ctime and the additional link may change. Keep both names on
         // disagreement, including an edit through a descriptor opened earlier.
         let linked = Input::from(fs::fstat(&pin)?);
-        held.metadata.nlink = 2;
+        held.metadata.nlink += 1;
         held.metadata.stat.ctime = linked.metadata.stat.ctime;
         if linked != held
             || Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != held
@@ -272,12 +321,14 @@ impl Preimages {
             let result = match (slot.restored.get(), self.stat(slot)) {
                 (Some(Err(e)), _) => Err(*e),
                 (_, Err(Errno::NOENT)) => continue,
-                (None, Ok(stat))
+                (None, Ok(_))
                     if (!self.patch || published)
                         && (slot.opened.get().is_some() || (published && slot.deletion))
-                        && slot.moved.get() == Some(&stat) =>
+                        && let Some(&held) = slot.moved.get() =>
                 {
-                    fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
+                    self.change_link(slot, held, true, |_| {
+                        fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
+                    })
                 }
                 (_, Ok(_)) => Err(Errno::AGAIN),
                 (_, Err(e)) => Err(e),

@@ -151,7 +151,7 @@ fn install<H: HashKind>(
             work.verify_absent(&missing)?;
         }
         if choices.iter().any(|c| c.partial) {
-            let keep = choices.iter().map(|c| c.before.is_some_and(|(file, _)| file.nlink == 1)).collect::<Vec<_>>();
+            let keep = choices.iter().map(|c| c.before.is_some()).collect::<Vec<_>>();
             if !plan.edits.iter().map(|(name, _)| name.as_bytes()).eq(choices.iter().map(|c| c.name.as_slice())) {
                 return Err(Error::invalid("patch removal order changed"));
             }
@@ -863,7 +863,7 @@ fn interact<H: HashKind>(
             }
             let before = file.stat.zip(if forward { file.old } else { file.new });
             let partial = destination != Destination::Stash
-                && before.is_some_and(|(stat, _)| stat.nlink == 1)
+                && before.is_some()
                 && mode != 0
                 && data != if forward { file.after } else { file.before };
             choices.push(Replacement {
