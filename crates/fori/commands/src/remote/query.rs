@@ -261,7 +261,7 @@ fn pushes<H: HashKind>(
             rows.push((if src.is_empty() { b"(delete)" } else { src }, parts.next().unwrap_or(src), force, None));
         }
     }
-    plan.select(&*store, &patterns, false)?;
+    plan.select(&*store, &patterns, false, false)?;
     plan.patterns(&*store, &advertised, &patterns, false)?;
     plan.exclude(&patterns);
     for row in &plan.rows {

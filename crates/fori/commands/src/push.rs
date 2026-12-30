@@ -624,7 +624,8 @@ fn push_url<H: HashKind>(
     if partial && opts.preview && opts.depth == 0 {
         return Err(Error::unsupported("partial push in a group"));
     }
-    let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
+    let shallow_path = layout.common_dir.join("shallow");
+    let shallow = transfer::shallow::read::<H>(&shallow_path)?;
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let head = selected.name.as_slice();
@@ -642,7 +643,7 @@ fn push_url<H: HashKind>(
         opts.mirror = true;
     }
     let defaults = upstream::defaults(config, opts.plumbing)?;
-    let follow_tags = opts.follow_tags.unwrap_or(defaults.follow_tags);
+    let follow_tags = !opts.mirror && opts.follow_tags.unwrap_or(defaults.follow_tags);
     let receive = opts.receive;
     if receive.is_some_and(|program| program.as_bytes().trim_ascii().is_empty()) {
         return Err(Error::invalid("empty receive-pack program"));
@@ -827,7 +828,7 @@ fn push_url<H: HashKind>(
                 sources.push((source, remap));
             }
         }
-        plan.select(&*refs, &patterns, opts.mirror)
+        plan.select(&*refs, &patterns, opts.mirror, follow_tags)
     };
     if !opts.plumbing {
         select(&mut plan)?;
@@ -866,7 +867,14 @@ fn push_url<H: HashKind>(
     let peer = transfer::open_push(config, push_dir(ctx), (alias, url), receive, controls, &layout.objects_dir)?;
     let mut bases = Vec::new();
     use transfer::source::Download;
-    let (listing, mut session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
+    let (listing, session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
+    let checked = |session: Download<H>| {
+        if let Err(error) = verify_boundary(&shallow_path, &shallow) {
+            session.finish().map_err(transfer::transport_error)?;
+            return Err(error);
+        }
+        Ok(session)
+    };
     let nonce = if opts.signed != Signing::Off {
         let Download::Wire(wire) = &session else {
             return Err(Error::unsupported("signed push via transport helper"));
@@ -915,9 +923,27 @@ fn push_url<H: HashKind>(
             }
         }
     }
-    if follow_tags && !opts.mirror {
-        plan.follow_tags(ctx, &store, &*refs, &advertised)?;
-    }
+    // Selection, lease checks and the outgoing pack must agree on where
+    // history ends, even when discovery blocked behind another writer.
+    let mut session = checked(session)?;
+    let graph = || {
+        if shallow.is_empty() {
+            return ranges::history(ctx, &store);
+        }
+        let mut overrides = ranges::replacements(ctx)?;
+        ranges::read_grafts(ctx, &mut overrides)?;
+        for &id in &shallow {
+            overrides.shallow(id);
+        }
+        Ok(fori_history::History::new(&store, overrides))
+    };
+    let tag_history = if follow_tags {
+        let mut history = graph()?;
+        plan.follow_tags(&store, &mut history, &advertised)?;
+        Some(history)
+    } else {
+        None
+    };
     // Git filters the entire destination list, including unmatched advertisements.
     plan.exclude(&patterns);
     let destinations = || listing.advertised().filter(|(name, _)| !patterns.excluded(name));
@@ -950,18 +976,10 @@ fn push_url<H: HashKind>(
         let mut present = present.into_iter();
         bases.retain(|_| present.next() == Some(true));
     }
-    let mut history = if unchanged {
-        fori_history::History::new(&store, Default::default())
-    } else if shallow.is_empty() {
-        ranges::history(ctx, &store)?
-    } else {
-        // Walk the same snapshot of the boundary we announce on the wire.
-        let mut overrides = ranges::replacements(ctx)?;
-        ranges::read_grafts(ctx, &mut overrides)?;
-        for &id in &shallow {
-            overrides.shallow(id);
-        }
-        fori_history::History::new(&store, overrides)
+    let mut history = match tag_history {
+        Some(history) => history,
+        None if unchanged => fori_history::History::new(&store, Default::default()),
+        None => graph()?,
     };
     let mut scratch = Vec::new();
     let mut rows = Vec::with_capacity(plan.rows.len());
@@ -1170,6 +1188,7 @@ fn push_url<H: HashKind>(
     if let Some(plan) = child_plan
         && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
     {
+        session = checked(session)?;
         plan.publish(ctx, opts.dry)?;
         if opts.recursion == Recursion::Only {
             session.finish().map_err(transfer::transport_error)?;
@@ -1192,14 +1211,15 @@ fn push_url<H: HashKind>(
             threads: storage.pack_threads.unwrap_or_default(),
             ..Default::default()
         };
+        let certificate =
+            nonce.as_deref().map(|n| certificate::sign(ctx, url, n, push_options, &changes)).transpose()?;
+        // A hook, submodule push or signer can run after the first check.
         let exit;
-        (reports, exit) = match session {
+        (reports, exit) = match checked(session)? {
             Download::Helper(batch) => batch.push(&changes, opts.atomic)?,
             Download::Bundle(_) => return Err(Error::unsupported("push to bundle")),
             Download::Wire(session) => session
-                .with_certificate(
-                    nonce.as_deref().map(|n| certificate::sign(ctx, url, n, push_options, &changes)).transpose()?,
-                )
+                .with_certificate(certificate)
                 .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
                     let progress =
                         opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
@@ -1354,6 +1374,25 @@ fn push_url<H: HashKind>(
         hint("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
     }
     Ok(result)
+}
+
+fn verify_boundary<H: HashKind>(path: &std::path::Path, expected: &[Id<H>]) -> Result<()> {
+    if transfer::shallow::read::<H>(path)? != expected {
+        return Err(Error::invalid("shallow boundary changed during push"));
+    }
+    Ok(())
+}
+
+#[test]
+fn removed_shallow_boundary_cannot_authorize_a_send() -> Result<()> {
+    let dir = crate::effects::claim::Claimed::scratch(None)?;
+    let path = dir.path().join("shallow");
+    verify_boundary::<Sha1>(&path, &[])?;
+    let old =
+        Id::<Sha1>::from_hex(b"1111111111111111111111111111111111111111").ok_or_else(|| Error::invalid("test ID"))?;
+    assert!(matches!(verify_boundary(&path, &[old]), Err(e) if e.to_string().contains("shallow boundary changed")));
+    assert!(!path.exists());
+    Ok(())
 }
 
 // A streamed pack commits its count before writing any payload. Verify loose

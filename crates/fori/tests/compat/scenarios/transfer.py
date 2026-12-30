@@ -7242,6 +7242,104 @@ def push_follow(r):
     assert r.setup('-C', '../sink', 'tag') == b'future\nrelease\n'
 
 
+def push_follow_snapshot(r, mode):
+    upstream_peer(r)
+    r.setup('tag', '-am', 'first', 'early')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', '-am', 'second', 'mark')
+    r.setup('tag', 'light')
+    if mode == 'nested':
+        r.setup('tag', '-am', 'nested', 'outer', 'mark')
+    if mode == 'symbolic':
+        r.setup('symbolic-ref', 'refs/tags/alias', 'refs/tags/mark')
+    if mode == 'packed':
+        r.setup('pack-refs', '--all')
+    if mode == 'matching':
+        r.setup('push', '-q', '../peer', 'main')
+    change = {
+        'move': 'git update-ref refs/tags/mark refs/tags/early',
+        'packed': 'git update-ref -d refs/tags/mark',
+        'light': 'git update-ref refs/tags/light refs/tags/early',
+        'nested': 'git update-ref refs/tags/outer refs/tags/early',
+        'symbolic': 'git symbolic-ref refs/tags/alias refs/tags/early',
+    }.get(mode, 'git tag -am late late')
+    r.write('gate', ('#!/bin/sh\necho start >>calls\n'+change+' || exit 32\n'
+                     'exec git-receive-pack "$@"\n').encode()).chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n').chmod(0o755)
+    options = ['--follow-tags']
+    specs = ['main']
+    if mode == 'configured':
+        r.setup('config', 'push.followTags', 'true')
+        options = []
+    elif mode == 'matching':
+        specs = [':']
+    elif mode == 'dry':
+        options.append('--dry-run')
+    elif mode == 'all':
+        options.append('--all')
+        specs = []
+    elif mode == 'exclude':
+        specs.append('^refs/tags/early')
+    names = ['early', 'mark']
+    if mode == 'exclude':
+        names.remove('early')
+    if mode in ('nested', 'symbolic'):
+        names.append('outer' if mode == 'nested' else 'alias')
+    selected = {b'refs/tags/'+n.encode(): r.setup('rev-parse', 'refs/tags/'+n).strip() for n in names}
+    yield step('push', '--porcelain', '--receive-pack=./gate', *options, 'origin', *specs)
+    assert (r.root / 'calls').read_bytes() == b'start\n'
+    rows = [line.split() for line in (r.root / 'updates').read_bytes().splitlines()]
+    assert {row[2]: row[1] for row in rows if row[2].startswith(b'refs/tags/')} == selected
+    tags = r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/tags/')
+    assert dict(line.split() for line in tags.splitlines()) == ({} if mode == 'dry' else selected)
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_follow_urls(r):
+    push_series(r, ('first', 'second'))
+    r.setup('tag', '-am', 'early', 'early')
+    r.write('gate', b'''#!/bin/sh
+if test "$1" = ../first; then git tag -am late late || exit 32; fi
+echo "$1" >>calls
+exec git-receive-pack "$@"
+''').chmod(0o755)
+    yield step('push', '--porcelain', '--follow-tags', '--receive-pack=./gate', 'pair', 'main')
+    assert (r.root / 'calls').read_bytes() == b'../first\n../second\n'
+    assert r.setup('-C', '../first', 'tag') == b'early\n'
+    assert r.setup('-C', '../second', 'tag') == b'early\nlate\n'
+
+
+def push_follow_reservations(r):
+    upstream_peer(r)
+    r.setup('tag', '-am', 'deleted', 'gone')
+    r.setup('tag', '-am', 'added', 'keep')
+    r.setup('tag', '-am', 'occupied', 'taken')
+    yield step('push', '--porcelain', '--follow-tags', 'origin', ':refs/tags/gone',
+               'main:refs/tags/taken', 'main:out')
+    assert r.setup('-C', '../peer', 'tag') == b'keep\ntaken\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'taken') == r.setup('rev-parse', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'keep') == r.setup('rev-parse', 'keep')
+
+
+def push_follow_optional(r, target):
+    upstream_peer(r)
+    r.setup('tag', '-am', 'reachable', 'keep')
+    other = r.setup('commit-tree', '-m', 'unrelated', 'HEAD^{tree}').strip().decode()
+    r.setup('tag', '-am', 'unrelated', 'other', other)
+    missing = other if target else r.setup('rev-parse', 'other').strip().decode()
+    path = r.root/'.git/objects'/missing[:2]/missing[2:]
+    data = path.read_bytes()
+    path.unlink()
+    try:
+        yield step('push', '--porcelain', '--follow-tags', 'origin', 'main')
+        assert not path.exists()
+    finally:
+        path.write_bytes(data)
+    assert r.setup('-C', '../peer', 'tag') == b'keep\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'main')
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_progress(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
@@ -8176,6 +8274,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.matching-exclusions': push_matching_exclusions,
          'push.pattern-priority': push_pattern_priority,
          'push.follow-tags': push_follow,
+         'push.follow-move': lambda r: push_follow_snapshot(r, 'move'),
+         'push.follow-packed': lambda r: push_follow_snapshot(r, 'packed'),
+         'push.follow-light': lambda r: push_follow_snapshot(r, 'light'),
+         'push.follow-nested': lambda r: push_follow_snapshot(r, 'nested'),
+         'push.follow-symbolic': lambda r: push_follow_snapshot(r, 'symbolic'),
+         'push.follow-configured': lambda r: push_follow_snapshot(r, 'configured'),
+         'push.follow-matching': lambda r: push_follow_snapshot(r, 'matching'),
+         'push.follow-dry': lambda r: push_follow_snapshot(r, 'dry'),
+         'push.follow-all': lambda r: push_follow_snapshot(r, 'all'),
+         'push.follow-exclude': lambda r: push_follow_snapshot(r, 'exclude'),
+         'push.follow-urls': push_follow_urls,
+         'push.follow-reservations': push_follow_reservations,
+         'push.follow-optional-tag': lambda r: push_follow_optional(r, False),
+         'push.follow-optional-target': lambda r: push_follow_optional(r, True),
          'push.progress': push_progress,
          'push.negotiate-glob': lambda r: push_negotiate(r, True), 'push.invalid-family': push_invalid_family,
          'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
