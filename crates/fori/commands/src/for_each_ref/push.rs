@@ -11,12 +11,21 @@ use std::collections::BTreeMap;
 // A fresh pass is required under the branch locks, including the remote defaults.
 pub(crate) struct Selectors<'a> {
     mappings: Push<'a>,
+    initial: Option<&'a [u8]>,
     destinations: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl<'a> Selectors<'a> {
     pub(crate) fn read(repo: &'a fori_repo::Repository) -> Result<Self> {
-        Ok(Self { mappings: Push::read(&repo.config, &repo.layout)?, destinations: BTreeMap::new() })
+        let mappings = Push::read(&repo.config, &repo.layout)?;
+        Ok(Self { initial: mappings.implicit, mappings, destinations: BTreeMap::new() })
+    }
+
+    // After comparing configuration under lock, reuse its index without
+    // repeating diagnostics. Never reuse resolved names or operand order.
+    pub(crate) fn restart(&mut self) {
+        self.mappings.implicit = self.initial;
+        self.destinations.clear();
     }
 
     pub(crate) fn register(&mut self, remote: &'a [u8]) {

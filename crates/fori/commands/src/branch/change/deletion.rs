@@ -3,6 +3,23 @@ use super::{Context, Error, HashKind, RefName, RefStore, Result, config, refs};
 use fori_repo::{Config, DiscoverOptions, Repository, Scope};
 use std::collections::BTreeSet;
 
+pub(super) fn check_push_sources(repo: &Repository) -> Result<()> {
+    // Legacy remote files are outside the configuration snapshot checked at publication.
+    for dir in ["remotes", "branches"] {
+        let path = repo.layout.common_dir.join(dir);
+        match std::fs::read_dir(&path) {
+            Ok(mut entries) => {
+                if entries.next().transpose().map_err(|e| Error::io("read", &path, e))?.is_some() {
+                    return Err(Error::unsupported("branch deletion by push destination with legacy remotes"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("open", &path, e)),
+        }
+    }
+    Ok(())
+}
+
 fn entries<'a>(
     config: &'a Config,
     selected: &'a BTreeSet<Vec<u8>>,
@@ -46,11 +63,16 @@ pub(super) fn publish<H: HashKind>(
     }
     let layout = &ctx.repo.layout;
     let expected = &ctx.repo.config;
-    let dependents = !opts.merged.is_empty()
+    let push = if opts.merged.is_empty() {
+        opts.push_operands()
+    } else {
+        opts.merged.iter().any(|spec| crate::branch::push_mark(spec).is_some())
+    };
+    let dependents = push
+        || !opts.merged.is_empty()
         || opts.upstream_operands()
         || !opts.remote && !opts.force && selected.contains(b"branch.HEAD".as_slice());
     let tracking = dependents || !opts.remote && !opts.force;
-    let push = opts.merged.iter().any(|spec| crate::branch::push_mark(spec).is_some());
     let deleted = refs::delete_names(ctx, store, names, || {
         // Re-expand includes and worktree config after the prepared hook, not once per branch.
         let options = DiscoverOptions {

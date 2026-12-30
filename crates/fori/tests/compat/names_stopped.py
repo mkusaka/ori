@@ -2360,6 +2360,7 @@ def deletion_config(base, trace, table, algorithm):
     ordinary = 'branch -d topic twin'
     bulk = 'branch --delete-merged main'
     push = 'branch --delete-merged=@{p}'
+    direct = 'branch -D @{push} twin'
     for case, command, peer in (
         ('merge', ordinary, 'config branch.topic.merge refs/heads/older'),
         ('remote', ordinary, 'config branch.topic.remote team'),
@@ -2374,6 +2375,15 @@ def deletion_config(base, trace, table, algorithm):
         ('push-implicit', push, 'config remote.second.url ../second'),
         ('push-branch', push, 'config branch.main.pushRemote second'),
         ('push-head', push, 'symbolic-ref HEAD refs/heads/survivor'),
+        ('direct-policy', direct, 'config push.default nothing'),
+        ('direct-implicit', direct, 'config remote.second.url ../second'),
+        ('direct-map', direct, 'config remote.team.fetch refs/heads/main:refs/heads/survivor'),
+        ('direct-branch', direct, 'config branch.main.pushRemote second'),
+        ('direct-head', direct, 'symbolic-ref HEAD refs/heads/survivor'),
+        ('direct-shadow', direct, 'tag topic'),
+        ('direct-order', 'branch -d absent @{p} twin', 'update-ref refs/heads/absent HEAD'),
+        ('direct-url', direct, 'config --unset url.../team.insteadOf'),
+        ('direct-legacy', direct, 'config --file .git/remotes/team remote.team.url ../other'),
         ('dependent', bulk, 'config branch.survivor.merge refs/heads/topic'),
         ('unset', bulk, 'config --unset branch.twin.merge'),
         ('unrelated', ordinary, 'config branch.survivor.description peer'),
@@ -2403,6 +2413,18 @@ def deletion_config(base, trace, table, algorithm):
             else:
                 r.git('config extensions.worktreeConfig true')
                 r.git('config --worktree branch.topic.merge refs/heads/main')
+        if case == 'direct-legacy':
+            (r.dot / 'remotes').mkdir(exist_ok=True)
+        if case == 'direct-order':
+            r.git('config branch.absent.remote .')
+            r.git('config branch.absent.merge refs/heads/main')
+        if case == 'direct-url':
+            r.git('config remote.team.url ../team')
+            r.git('config branch.main.pushRemote publish')
+            r.git('config url.../team.insteadOf publish')
+        if case.startswith('direct-'):
+            r.git('config push.default current')
+            r.git('config remote.team.fetch refs/heads/main:refs/heads/topic')
         if command == push:
             r.git('config push.default current')
             r.git('config remote.team.fetch refs/heads/main:refs/heads/main')
@@ -2413,7 +2435,7 @@ def deletion_config(base, trace, table, algorithm):
         saved = []
 
         def state():
-            files = [r.dot / 'config', r.dot / 'config.worktree', r.base / 'upstream']
+            files = [r.dot / 'config', r.dot / 'config.worktree', r.base / 'upstream', r.dot / 'remotes/team']
             for directory in ('logs', 'refs', 'reftable'):
                 files.extend((r.dot / directory).rglob('*'))
             return {p: p.read_bytes() for p in files if p.is_file() and not p.name.endswith('.lock')}
@@ -2421,7 +2443,7 @@ def deletion_config(base, trace, table, algorithm):
         status = r.overlap(command, 'create config.lock' if late else gate, peer, pause_candidate=True,
                            success=(success, True), receipt=lambda: saved.append(state()))
         check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors))
-        if case == 'push-head':
+        if case in ('push-head', 'direct-head'):
             check(r.git('symbolic-ref HEAD') == b'refs/heads/survivor', case)
         if success:
             check(r.git('config branch.survivor.description') == b'peer', case)

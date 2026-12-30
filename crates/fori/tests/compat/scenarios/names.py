@@ -2760,6 +2760,118 @@ def tag_links_delete(r):
     yield step('show-ref')
 
 
+def delete_push_local(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('branch', 'topic-extra')
+    r.setup('checkout', '-qb', 'source', '--track', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('config', 'push.default', 'upstream')
+    r.setup('config', 'branch.topic.description', 'preserve until deletion')
+    for mark in ('@{p}', 'HEAD@{P}', 'source@{push}', '@{-+1}@{PuSh}'):
+        yield step('branch', '-dr', mark)
+        yield step('branch', '-D', mark, 'topic')
+    yield step('branch', '-D', '@{p}', 'source@{u}')
+    yield step('branch', '-D', 'topic', 'missing@{push}')
+    yield step('config', '--get', 'branch.topic.description')
+    yield step('branch', '-D', 'source@{p}-extra')
+    yield step('branch', '-d', '@{-1}@{push}')
+    yield step('config', '--get', 'branch.topic.description')
+    yield step('branch', '-D', '@{push}')
+    yield step('show-ref')
+
+
+def delete_push_remote(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('config', 'push.default', 'current')
+    for name in ('main', 'publish', 'main-extra'):
+        r.setup('update-ref', 'refs/remotes/team/' + name, 'HEAD')
+    r.setup('branch', 'team/main')
+    r.setup('branch', 'keep')
+    r.setup('config', 'branch.main.pushRemote', '../team')
+    yield step('branch', '-D', '@{p}')
+    yield step('branch', '-dr', '@{push}')
+    yield step('show-ref', '--verify', 'refs/heads/team/main')
+    yield step('branch', '-D', 'team/main')
+    yield step('branch', '-dr', 'HEAD@{push}-extra')
+    yield step('branch', '-dr', 'team/main', '@{p}')
+    yield step('branch', '-dr', 'main@{p}')
+    yield step('config', 'branch.main.pushRemote', 'team')
+    yield step('config', 'remote.team.push', 'refs/heads/main:refs/heads/publish')
+    yield step('branch', '-rd', 'keep@{p}')
+    yield step('branch', '-rd', '@{p}', 'team/publish')
+    yield step('branch', '-rdq', '@{push}')
+    yield step('show-ref')
+
+
+def delete_push_order(r):
+    seed(r)
+    r.setup('branch', 'victim')
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('config', 'push.default', 'current')
+    r.setup('config', 'remote.team.fetch', 'refs/heads/main:refs/heads/victim')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('branch', '-d', 'local', '@{p}')
+    yield step('branch', '-D', 'local@{u}', '@{p}')
+    yield step('branch', '-D', 'local@{u}-missing', '@{p}')
+    yield step('branch', '-D', '@{p}', 'local@{u}', 'HEAD@{push}')
+    yield step('branch', '-D', 'local', '@{p}', 'victim')
+    yield step('show-ref')
+    yield step('-c', 'remote.team.tagOpt', 'branch', '-D', 'local', '@{p}')
+    yield step('show-ref')
+
+
+def delete_push_guard(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'newer')
+    r.setup('branch', 'topic')
+    r.setup('branch', 'keep')
+    r.setup('config', 'branch.topic.remote', '.')
+    r.setup('config', 'branch.topic.merge', 'refs/heads/base')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('config', 'push.default', 'upstream')
+    yield step('branch', '-d', '@{p}')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('branch', '-D', 'keep', '@@{push}')
+    yield step('branch', '-D', 'keep', 'missing@{p}')
+    yield step('checkout', '-q', '--detach', 'main')
+    yield step('branch', '-D', 'keep', '@{push}')
+    yield step('branch', '-D', 'keep', 'HEAD@{P}')
+    yield step('show-ref', '--verify', 'refs/heads/keep')
+    yield step('branch', '-D', 'main@{push}')
+    yield step('show-ref')
+
+
+def delete_push_policy(r):
+    seed(r)
+    r.setup('branch', 'target')
+    r.setup('branch', 'target-alt')
+    r.setup('branch', 'keep')
+    r.setup('config', 'remote.team.fetch', 'refs/heads/main:refs/heads/target')
+    r.setup('config', 'branch.main.remote', 'team')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    for policy in ('nothing', 'simple', 'upstream', 'tracking', 'current', 'matching'):
+        yield step('-c', 'push.default=' + policy, 'branch', '-D', 'target', '@{p}')
+    for flag in ('remote.team.push=:', 'remote.team.push=refs/heads/keep:refs/heads/main',
+                 'remote.team.fetch=^refs/heads/main', 'branch.main.pushRemote=missing',
+                 'remote.team.mirror=bad', 'remote.unused.push=bad..name'):
+        yield step('-c', flag, 'branch', '-D', 'keep', '@{p}')
+    yield step('show-ref')
+    yield step('tag', 'target')
+    yield step('branch', '-D', '@{push}')
+    yield step('show-ref', '--verify', 'refs/heads/target')
+    yield step('tag', '-d', 'target')
+    yield step('-c', 'remote.team.mirror=true', '-c', 'push.default=nothing', 'branch', '-D', '@{p}-alt')
+    yield step('branch', '-D', '@{push}')
+    yield step('show-ref')
+
+
 def deletion_checkout(r):
     seed(r)
     r.setup('branch', 'base')
@@ -3545,4 +3657,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-option-boundaries': branch_option_boundaries,
          'names.duplicate-deletes': duplicate_deletes, 'names.tag-links-delete': tag_links_delete,
          'names.deletion-operands': deletion_operands, 'names.deletion-checkout': deletion_checkout,
+         'names.delete-push-local': delete_push_local, 'names.delete-push-remote': delete_push_remote,
+         'names.delete-push-order': delete_push_order, 'names.delete-push-policy': delete_push_policy,
+         'names.delete-push-guard': delete_push_guard,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

@@ -62,6 +62,10 @@ pub(super) struct Options<'a> {
 }
 
 impl Options<'_> {
+    fn push_operands(&self) -> bool {
+        self.names.iter().any(|name| super::push_mark(super::branch_operand(name)).is_some())
+    }
+
     fn upstream_operands(&self) -> bool {
         self.names.iter().any(|name| upstream_mark(super::branch_operand(name)).is_some())
     }
@@ -117,13 +121,7 @@ pub(super) fn upstream_target<'a, H: HashKind>(
     Ok(target)
 }
 
-fn selected_name<H: HashKind>(
-    records: &[upstream::Tracking<'_>],
-    store: &dyn RefStore<H>,
-    branch: &[u8],
-    prefix: &[u8],
-) -> Result<Option<Vec<u8>>> {
-    let target = upstream_target(records, store, branch)?;
+fn selected_name<H: HashKind>(store: &dyn RefStore<H>, target: &[u8], prefix: &[u8]) -> Result<Option<Vec<u8>>> {
     if !target.starts_with(prefix) {
         return Ok(None);
     }
@@ -136,8 +134,11 @@ fn selected_name<H: HashKind>(
 
 fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
     if let Some(branch) = upstream_mark(input)
-        && let Some(full) =
-            selected_name(&upstream::read_with(&ctx.repo.config, store)?, store, branch, b"refs/heads/")?
+        && let Some(full) = selected_name(
+            store,
+            upstream_target(&upstream::read_with(&ctx.repo.config, store)?, store, branch)?,
+            b"refs/heads/",
+        )?
     {
         return Ok(full);
     }
@@ -262,10 +263,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     Ok(ExitStatus::Success)
 }
 
+// Even a skipped operand can register a remote and change a later push mark.
+enum Selection<'a> {
+    Operand(&'a [u8], Option<Vec<u8>>),
+    MergeRemote(Vec<u8>, &'a [u8]),
+}
+
 // Deletion looks up an existing name, not a proposed branch. In particular,
 // an unavailable prior checkout is a miss, not a fatal creation error.
-fn deletion_name<H: HashKind>(
-    records: &[upstream::Tracking<'_>],
+fn deletion_name<'a, H: HashKind>(
+    records: &[upstream::Tracking<'a>],
+    mappings: Option<&mut crate::for_each_ref::Selectors<'a>>,
     store: &dyn RefStore<H>,
     input: &[u8],
     prefix: &[u8],
@@ -286,11 +294,14 @@ fn deletion_name<H: HashKind>(
     if operand.contains(&b':') {
         return Ok(None);
     }
-    if super::push_mark(operand).is_some() {
-        return Err(Error::unsupported("branch deletion by push destination"));
-    }
-    if let Some(branch) = upstream_mark(operand) {
-        let Some(mut full) = selected_name(records, store, branch, prefix)? else { return Ok(None) };
+    let push = super::push_mark(operand);
+    if let Some(branch) = push.or_else(|| upstream_mark(operand)) {
+        let target = match mappings {
+            Some(pass) => super::mark_target(pass, records, store, branch, push.is_some())?,
+            None if push.is_none() => upstream_target(records, store, branch)?,
+            None => return Err(Error::invalid("missing push selector state")),
+        };
+        let Some(mut full) = selected_name(store, target, prefix)? else { return Ok(None) };
         full.extend_from_slice(&name[operand.len()..]);
         return Ok(Some(full));
     }
@@ -307,23 +318,32 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut selectors = Vec::new();
     let mut messages = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
-    let marks = opts.upstream_operands();
+    let push = opts.push_operands();
+    let marks = push || opts.upstream_operands();
+    let mut mappings = if push {
+        deletion::check_push_sources(&ctx.repo)?;
+        Some(crate::for_each_ref::Selectors::read(&ctx.repo)?)
+    } else {
+        None
+    };
     let mut checked = marks;
-    if marks {
+    if marks && !push {
         crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
     }
     let upstreams =
         if marks || !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
     let mut local = std::collections::BTreeMap::new();
-    let mut check_checkout = false;
+    let mut check_checkout = push;
     let mut scratch = Vec::new();
     let mut history = None;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
         let full = if short.windows(2).any(|s| s == b"@{") {
-            let Some(full) = deletion_name(&upstreams, store, short, prefix)? else {
+            let selected = deletion_name(&upstreams, mappings.as_mut(), store, short, prefix)?;
+            selectors.push(Selection::Operand(short, selected.clone()));
+            let Some(full) = selected else {
                 eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
                 result = ExitStatus::Failure;
                 continue;
@@ -332,13 +352,21 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         } else {
             [prefix, short].concat()
         };
-        let input = short;
         let short = full.strip_prefix(prefix).ok_or_else(|| Error::invalid("invalid branch"))?;
         let Ok(name) = RefName::for_deletion(&full) else {
             eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
             result = ExitStatus::Failure;
             continue;
         };
+        let broken = RefName::new(&full).is_err();
+        let merge_check = !broken && !opts.force && !opts.remote;
+        // branch_get("HEAD") selects the checkout for tracking, not for deletion.
+        let owner = if short == b"HEAD" { head.name.strip_prefix(b"refs/heads/") } else { Some(short) };
+        let tracked = owner.filter(|_| merge_check).and_then(|b| upstream::find(&upstreams, b));
+        if push && let Some(row) = tracked {
+            // A missing or occupied branch can become eligible while we wait for locks.
+            selectors.push(Selection::MergeRemote(full.clone(), row.remote));
+        }
         if let Some((path, bisect)) = protected.get(&full)? {
             let reason = if bisect { " for bisect" } else { "" };
             eprintln!(
@@ -357,25 +385,19 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 continue;
             }
         };
-        let broken = RefName::new(&full).is_err();
         if let Target::Direct(id, _) = target
-            && !broken
-            && !opts.force
-            && !opts.remote
+            && merge_check
         {
             // Missing, checked-out and forced branches do not need remote resolution.
             if !checked {
                 crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
                 checked = true;
             }
-            // branch_get("HEAD") selects the checkout for tracking, not for deletion.
-            let owner = if short == b"HEAD" {
-                check_checkout = true;
-                head.name.strip_prefix(b"refs/heads/")
-            } else {
-                Some(short)
-            };
-            let tracked = owner.and_then(|b| upstream::find(&upstreams, b)).filter(|r| !r.target.is_empty());
+            check_checkout |= short == b"HEAD";
+            if let (Some(pass), Some(row)) = (&mut mappings, tracked) {
+                pass.register(row.remote);
+            }
+            let tracked = tracked.filter(|r| !r.target.is_empty());
             let upstream = tracked
                 .map(|r| {
                     let name =
@@ -449,9 +471,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             };
             messages.push([b"Deleted ".as_slice(), kind.as_bytes(), b" ", short, b" (was ", previous, b")."].concat());
         }
-        if input.windows(2).any(|s| s == b"@{") {
-            selectors.push((input, full.clone()));
-        }
         names.push(refs::UnconditionalDelete(full));
         observed.push(target);
     }
@@ -460,13 +479,27 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     }
     // Keep the hook's null old ID, but recheck tips, checkouts and merge evidence under the branch locks.
     if !deletion::publish(ctx, store, &names, opts, || {
-        let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
-        let occupied = in_use_batch(ctx, store, &keys)?;
+        let occupied = protected::Protected::read(ctx, store, None)?;
         let fresh = if marks { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
-        for (input, expected) in selectors {
-            let current = deletion_name(&fresh, store, input, prefix)?;
-            if current != Some(expected) {
-                return Err(Error::invalid("branch selector changed during deletion"));
+        if let Some(pass) = &mut mappings {
+            deletion::check_push_sources(&ctx.repo)?;
+            pass.restart();
+        }
+        for event in selectors {
+            match event {
+                Selection::Operand(input, expected) => {
+                    if deletion_name(&fresh, mappings.as_mut(), store, input, prefix)? != expected {
+                        return Err(Error::invalid("branch selector changed during deletion"));
+                    }
+                }
+                Selection::MergeRemote(name, remote) => {
+                    if let Some(pass) = &mut mappings
+                        && occupied.get(&name)?.is_none()
+                        && matches!(store.read(RefName::new(&name)?)?, Some(Target::Direct(..)))
+                    {
+                        pass.register(remote);
+                    }
+                }
             }
         }
         for (&merge, expected) in &local {
@@ -482,8 +515,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 return Err(Error::invalid("merge target changed during branch deletion"));
             }
         }
-        for ((refs::UnconditionalDelete(name), target), owner) in names.iter().zip(&observed).zip(occupied) {
-            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || owner.is_some() {
+        for (refs::UnconditionalDelete(name), target) in names.iter().zip(&observed) {
+            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || occupied.get(name)?.is_some() {
                 return Err(Error::invalid("branch changed or checked out during deletion"));
             }
         }

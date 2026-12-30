@@ -232,6 +232,27 @@ fn branch_operand(input: &[u8]) -> &[u8] {
     input
 }
 
+fn mark_target<'a, 'b, H: HashKind>(
+    mappings: &'b mut for_each_ref::Selectors<'a>,
+    tracking: &'b [for_each_ref::tracking::Tracking<'a>],
+    store: &dyn RefStore<H>,
+    name: &[u8],
+    push: bool,
+) -> Result<&'b [u8]> {
+    let head;
+    let short = if matches!(name, b"" | b"HEAD") {
+        head = store.resolve(RefName::new(b"HEAD")?)?;
+        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
+    } else {
+        name
+    };
+    if let Some(row) = for_each_ref::tracking::find(tracking, short) {
+        mappings.register(row.remote);
+    }
+    let upstream = || change::upstream_target(tracking, store, short);
+    if push { mappings.target(short, upstream) } else { upstream() }
+}
+
 #[derive(Default)]
 struct Forks<'a> {
     push: Option<for_each_ref::Selectors<'a>>,
@@ -271,24 +292,12 @@ impl<'a> Forks<'a> {
             branch
         };
         let name = if push.is_some() || upstream.is_some() {
-            let head;
-            let short = if matches!(name, b"" | b"HEAD" | b"@") {
-                head = store.resolve(RefName::new(b"HEAD")?)?;
-                head.name
-                    .strip_prefix(b"refs/heads/")
-                    .ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
-            } else {
-                name
-            };
             let mappings = match &mut self.push {
                 Some(mappings) => mappings,
                 None => self.push.insert(for_each_ref::Selectors::read(repo)?),
             };
-            if let Some(row) = for_each_ref::tracking::find(tracking, short) {
-                mappings.register(row.remote);
-            }
-            let upstream = || change::upstream_target(tracking, store, short);
-            let target = if push.is_some() { mappings.target(short, upstream)? } else { upstream()? };
+            let branch = if name == b"@" { b"HEAD" } else { name };
+            let target = mark_target(mappings, tracking, store, branch, push.is_some())?;
             for_each_ref::tracking::short_name(store, target)?
         } else {
             name
