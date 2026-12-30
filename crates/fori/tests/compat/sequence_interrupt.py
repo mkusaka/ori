@@ -1449,8 +1449,148 @@ def check_pick_overlap(base, trace, kind, producer, conflict, first):
                        capture_output=True, timeout=15)
 
 
+def check_pick_tree(base, trace, kind, producer, mode):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args = ['cherry-pick']
+    if mode == 'empty':
+        # The first and second picks have identical metadata and trees. The
+        # last -x line, not an inherited origin, identifies the current one.
+        r.setup('commit', '--allow-empty', '-qm', 'base')
+        inherited = r.setup('rev-parse', 'HEAD').strip().decode()
+        for _ in range(2):
+            r.setup('commit', '--allow-empty', '-qm', f'same\n\n(cherry picked from commit {inherited})')
+        args.extend(['-x', '--allow-empty'])
+    else:
+        for content in (b'base\nx\ny\nz\nlast\n', b'first\nx\ny\nz\nlast\n',
+                        b'first\nx\nsecond\nz\nlast\n' if mode == 'independent' else b'second\nx\ny\nz\nlast\n'):
+            r.write('file', content)
+            r.setup('add', 'file')
+            r.setup('commit', '-qm', 'same')
+    r.write('three', b'third\n')
+    r.setup('add', 'three')
+    r.setup('commit', '-qm', 'third')
+    r.setup('branch', 'topic')
+    r.setup('reset', '-q', '--hard', 'topic~3')
+    if mode == 'rename':
+        r.setup('mv', 'file', 'moved')
+        r.setup('commit', '-qm', 'rename')
+    elif mode != 'empty':
+        r.write('file', b'base\nx\ny\nz\nlocal\n')
+        r.setup('commit', '-qam', 'local')
+    args.append('topic~3..topic')
+    probe = base/'probe'
+    root = shutil.copytree(r.root, probe/'repo')
+    p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, args[0])
+    p.check_returncode()
+    events = writes(probe/'io.log', root)
+    _, second, third = [e for e in events if e[1] == '.git/sequencer/todo.lock']
+    pending = events[second[0]]
+    if mode == 'empty':
+        if producer == TOOLS[0] and kind.endswith('-reftable'):
+            assert pending[1].startswith('.git/reftable/') and pending[1].endswith('-#.temp'), events
+        else:
+            assert pending[1] == ('.git/MERGE_MSG.lock' if producer == TOOLS[0] else '.git/index.lock'), events
+    elif mode != 'rename':
+        assert pending[1].startswith('.git/objects/'), events
+    # For a rename both cuts follow publication, first of row one then two.
+    # Otherwise isolate the two sides of the middle pick.
+    for site in ([second, third] if mode == 'rename' else [pending, third]):
+        trial = base/str(site[0])
+        root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+        assert code == 128 and not (root/'three').exists(), (site, code)
+        if mode == 'same' and site == third:
+            # Reconstruction is read-only even if attributes changed after the cut.
+            attrs = root/'.git/info/attributes'
+            attrs.parent.mkdir(exist_ok=True)
+            attrs.write_bytes(b'file merge=peer\n')
+            before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+            p = subprocess.run([TOOLS[1], '-c', 'merge.peer.driver=touch ran', 'cherry-pick', '--continue'],
+                               cwd=root, env=r.env, capture_output=True, timeout=15)
+            assert p.returncode == 128 and b'custom merge driver' in p.stderr and not (root/'ran').exists(), p
+            assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+            attrs.unlink()
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'cherry-pick', '--continue'], cwd=root, env=r.env,
+                           capture_output=True, timeout=15)
+        if site == pending:
+            assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, (mode, site, p)
+            assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+            subprocess.run([TOOLS[1], 'cherry-pick', '--abort'], cwd=root, env=r.env,
+                           capture_output=True, check=True, timeout=15)
+            assert not (root/'three').exists()
+        else:
+            p.check_returncode()
+            assert (root/'three').read_bytes() == b'third\n'
+            assert not (root/'.git/sequencer').exists()
+            if mode == 'empty':
+                log = subprocess.check_output([r.git, 'log', '--format=%B'], cwd=root, env=r.env, timeout=15)
+                for ref in ('topic~2', 'topic~1', 'topic'):
+                    origin = b'(cherry picked from commit ' + r.setup('rev-parse', ref).strip() + b')'
+                    assert log.count(origin) == 1, log
+            elif mode == 'rename':
+                assert not (root/'file').exists() and (root/'moved').read_bytes() == b'second\nx\ny\nz\nlast\n'
+            else:
+                expected = b'first\nx\nsecond\nz\nlocal\n' if mode == 'independent' else b'second\nx\ny\nz\nlocal\n'
+                assert (root/'file').read_bytes() == expected
+        subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                       capture_output=True, timeout=15)
+
+
+def check_pick_root(base, trace, kind, producer, forward):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    for name in ('first', 'second'):
+        r.write(name, b'file\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+        r.setup('tag', name)
+    r.setup('switch', '--orphan', 'new')
+    if not forward:
+        r.write('other', b'other\n')
+        r.setup('add', 'other')
+        r.setup('commit', '-qm', 'local')
+    args = ['cherry-pick', *(['--ff'] if forward else []), 'first', 'second']
+    probe = base/'probe'
+    root = shutil.copytree(r.root, probe/'repo')
+    p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, args[0])
+    p.check_returncode()
+    _, site = [e for e in writes(probe/'io.log', root) if e[1] == '.git/sequencer/todo.lock']
+    root, code, _ = run(base/'cut', trace, r, producer, args, b'', (*site, 'error'))
+    assert code == 128 and (root/'first').exists() and not (root/'second').exists()
+    subprocess.run([TOOLS[1], 'cherry-pick', '--continue'], cwd=root, env=r.env, check=True,
+                   capture_output=True, timeout=15)
+    assert (root/'first').exists() and (root/'second').exists() and (root/'other').exists() != forward
+    tip = subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15)
+    assert (tip == r.setup('rev-parse', 'second')) == forward
+    subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                   capture_output=True, timeout=15)
+
+
+def check_pick_resolution(base, trace, kind, producer):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, 'cherry-pick')
+    assert r.call(producer, args, data)[0] == 1
+    r.write('file', b'manual resolution\n')
+    r.setup('add', 'file')
+    args = ['cherry-pick', '--continue']
+    _, _, events = run(base/'probe', trace, r, producer, args, b'')
+    site = next(e for e in events if e[1] == '.git/sequencer/todo.lock')
+    root, code, _ = run(base/'cut', trace, r, producer, args, b'', (*site, 'error'))
+    assert code == 128 and not (root/'three').exists()
+    committed = subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15)
+    subprocess.run([TOOLS[1], *args], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+    assert subprocess.check_output([r.git, 'rev-parse', 'HEAD^'], cwd=root, env=r.env, timeout=15) == committed
+    assert (root/'file').read_bytes() == b'manual resolution\n' and (root/'three').exists()
+    subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                   capture_output=True, timeout=15)
+
+
 def check_replay_progress(base, trace, kind):
     for i, producer in enumerate(TOOLS):
+        for mode in ('same', 'independent', 'rename', 'empty'):
+            check_pick_tree(base/'tree'/mode/str(i), trace, kind, producer, mode)
+        check_pick_resolution(base/'resolution'/str(i), trace, kind, producer)
+        for forward in (False, True):
+            check_pick_root(base/'root'/str(forward)/str(i), trace, kind, producer, forward)
         for command in ('cherry-pick', 'revert'):
             check_replay_row(base/'row'/command/str(i), kind, producer, command)
         for conflict in (False, True):

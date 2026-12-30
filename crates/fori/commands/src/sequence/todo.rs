@@ -565,12 +565,59 @@ fn reverted<H: HashKind>(machine: &Replay<'_, H>, id: Id<H>, message: &[u8]) -> 
     Ok(rest.strip_prefix(short).is_some_and(|tail| tail.starts_with(b" (")))
 }
 
-// A local edit can differ from both sides before the pick even starts.
-// Require HEAD itself to have changed a source path away from its input.
-fn unchanged<H: HashKind>(machine: &Replay<'_, H>, source: &Commit<'_, H>, head: &Commit<'_, H>) -> Result<bool> {
+// Adjacent picks can have identical authors and titles and change the same
+// file. Reconstruct an automatic pick from HEAD's parent, not from HEAD.
+fn completed<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    (id, source): (Id<H>, &Commit<'_, H>),
+    tip: Id<H>,
+    head: &Commit<'_, H>,
+) -> Result<bool> {
+    // A fast-forward onto an unborn branch has no parent to replay against.
+    if machine.opts.forward && id == tip {
+        return Ok(true);
+    }
+    let Some(before) = head.parents().next() else { return Ok(false) };
+    let previous = crate::revision::tree(machine.objects, before, &mut Vec::new())?;
     let parent = super::plan::parent(machine.opts.mainline, source)?
         .map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new()))
         .transpose()?;
+    if machine.action == Action::Pick {
+        // Earlier picks can already have added origin lines to the source.
+        if machine.opts.origin {
+            let origin = head
+                .message()
+                .rsplit(|&b| b == b'\n')
+                .find_map(|line| line.strip_prefix(message::ORIGIN)?.strip_suffix(b")"));
+            if origin != Some(id.hex().as_bytes()) {
+                return Ok(false);
+            }
+        }
+        let resolved = machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
+            entry.old == before && entry.new == tip && entry.message.starts_with(b"commit (cherry-pick): ")
+        });
+        if !resolved {
+            let mut pending = fori_diff::merge::Plan::default();
+            let base = match parent {
+                Some(tree) => tree,
+                None => {
+                    let empty = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
+                    pending.trees.insert(empty, Vec::new());
+                    empty
+                }
+            };
+            if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
+                return Ok(false);
+            }
+            let attrs = fori_index::Image::empty();
+            let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, head.tree)?;
+            let merged = replay([base, previous, source.tree], &machine.strategy, &pending)?;
+            return Ok(merged.plan.clean() && merged.root == head.tree);
+        }
+    }
+    // Manual resolutions need not equal the automatic merge. Reverts have
+    // independent source attribution. Keep the path check for both.
     let mut paths = std::collections::HashMap::new();
     let mut budget = crate::bounded::Budget::new(64 << 20);
     let store = crate::stage::Store(machine.objects);
@@ -581,16 +628,14 @@ fn unchanged<H: HashKind>(machine: &Replay<'_, H>, source: &Commit<'_, H>, head:
         Ok(())
     })?;
     if paths.is_empty() {
-        return Ok(false);
+        return Ok(true);
     }
-    let previous =
-        head.parents().next().map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new())).transpose()?;
     let mut overlap = false;
-    fori_diff::tree_to_tree(&store, previous, Some(head.tree), |change| {
+    fori_diff::tree_to_tree(&store, Some(previous), Some(head.tree), |change| {
         overlap |= paths.get(change.path).is_some_and(|&input| input != change.after);
         Ok(())
     })?;
-    Ok(!overlap)
+    Ok(overlap)
 }
 
 pub(super) fn remaining<H: HashKind>(
@@ -647,7 +692,7 @@ pub(super) fn remaining<H: HashKind>(
                     || machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
                         entry.old == tip && entry.new == tip && entry.message == format!("reset: moving to {tip}").as_bytes()
                     }));
-        if !reset && (tip == start || !picked || unchanged(machine, &source, &head)?) {
+        if !reset && (tip == start || !picked || !completed(ctx, machine, (first, &source), tip, &head)?) {
             return Err(Error::invalid(
                 "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
             ));

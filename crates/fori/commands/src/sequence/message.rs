@@ -81,6 +81,8 @@ pub(super) fn comment_instructions(text: &mut Vec<u8>, start: usize, prefix: &[u
     }
 }
 
+pub(super) const ORIGIN: &[u8] = b"(cherry picked from commit ";
+
 pub(super) fn trailers<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -95,7 +97,7 @@ pub(super) fn trailers<H: HashKind>(
     }
     let config = &ctx.repo.config;
     if machine.opts.origin {
-        let line = [b"(cherry picked from commit ".as_slice(), id.hex().as_bytes(), b")\n"].concat();
+        let line = [ORIGIN, id.hex().as_bytes(), b")\n"].concat();
         crate::commit::trailer(text, &line, config);
     }
     if machine.opts.signoff {
