@@ -3690,6 +3690,30 @@ def replay_empty_message(r):
     yield step('cherry-pick', 'topic')
 
 
+def replay_hook_state(command, edit):
+    def run(r):
+        divergence(r, False)
+        r.env['GIT_EDITOR'] = ':'
+        for phase in ('prepare-commit-msg', 'post-commit'):
+            r.write('.git/hooks/'+phase, b'''#!/bin/sh
+{
+    echo "${0##*/}"
+    test ! -f .git/MERGE_MSG || echo message
+    for ref in CHERRY_PICK_HEAD REVERT_HEAD AUTO_MERGE; do
+        git rev-parse -q --verify "$ref" >/dev/null && echo "$ref"
+    done
+} >>seen
+exit 0
+''').chmod(0o755)
+        pick = command == 'cherry-pick'
+        yield step(command, '--edit' if edit else '--no-edit', 'topic' if pick else 'HEAD')
+        state = b'message\n' + (b'CHERRY_PICK_HEAD\n' if pick else b'') + b'AUTO_MERGE\n'
+        expected = b'prepare-commit-msg\n' + state + b'post-commit\n' + (b'' if edit else state)
+        assert (r.root/'seen').read_bytes() == expected
+        assert not (r.root/'.git/MERGE_MSG').exists()
+    return run
+
+
 def replay_hook_veto(r):
     divergence(r, False)
     hook = '.git/hooks/prepare-commit-msg'
@@ -4278,6 +4302,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-trailer-start': rebase_trailer_start, 'sequence.rebase-retry-dirty': rebase_retry_dirty,
          'sequence.replay-signoff': replay_signoff, 'sequence.replay-empty-message': replay_empty_message,
          'sequence.revert-draft': revert_draft,
+         'sequence.replay-hooks-pick': replay_hook_state('cherry-pick', False),
+         'sequence.replay-hooks-pick-edit': replay_hook_state('cherry-pick', True),
+         'sequence.replay-hooks-revert': replay_hook_state('revert', False),
+         'sequence.replay-hooks-revert-edit': replay_hook_state('revert', True),
          'sequence.replay-hook-veto': replay_hook_veto, 'sequence.rebase-no-ident': rebase_no_ident,
          'sequence.rebase-smudge': rebase_smudge, 'sequence.rebase-saved-trailers': rebase_saved_trailers,
          'sequence.rebase-from-git-abort': rebase_from_git('--abort'),

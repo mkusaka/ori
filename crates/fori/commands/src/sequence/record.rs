@@ -6,10 +6,11 @@ use crate::{
         hooks::{Hook, Outcome},
         refs, sequence as state,
     },
+    prune_packed::Stamp,
     revision,
 };
-use fori_core::{HashKind, Id, ObjectKind, Result};
-use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
 
 fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8>>> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -88,23 +89,93 @@ fn template<H: HashKind>(
     super::resolution::changes(ctx, machine.objects, Some(tip), text)
 }
 
+pub(super) struct Pending<'a, H: HashKind> {
+    pub checkout: &'a [u8],
+    pub source: Id<H>,
+    pub tree: Id<H>,
+    pub stamp: Stamp,
+    pub markers: Vec<(&'static str, Option<Stamp>)>,
+    pub text: Vec<u8>,
+}
+
+impl<H: HashKind> Pending<'_, H> {
+    // Edited commits and dropped picks retire more than MERGE_MSG. Snapshot before checkout hooks.
+    pub(super) fn markers(ctx: &Context<'_>, edited: bool, drop: bool) -> Result<Vec<(&'static str, Option<Stamp>)>> {
+        if !edited && !drop {
+            return Ok(Vec::new());
+        }
+        ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MODE"]
+            .into_iter()
+            .chain(drop.then_some("MERGE_RR"))
+            .map(|name| Ok((name, Stamp::get(&ctx.repo.layout.git_dir.join(name))?)))
+            .collect()
+    }
+
+    pub(super) fn drop_redundant(&self, ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>) -> Result<()> {
+        self.clear(ctx, machine, tip)?;
+        state::finish_merge_checked(
+            ctx,
+            machine.refs,
+            || self.check(ctx, machine, tip, false),
+            || self.check_heads(machine, tip, false),
+        )
+    }
+
+    fn clear(&self, ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>) -> Result<()> {
+        state::clear_pick_head(ctx, machine.refs, true, || self.check(ctx, machine, tip, true))
+    }
+
+    fn check_heads(&self, machine: &Replay<'_, H>, tip: Id<H>, active: bool) -> Result<()> {
+        machine.check_head(self.checkout, tip)?;
+        // Clean reverts never set REVERT_HEAD, but the fast path still deletes CHERRY_PICK_HEAD.
+        let expected = (active && machine.action == Action::Pick).then_some(self.source);
+        let actual = match machine.refs.read(RefName::new(b"CHERRY_PICK_HEAD")?)? {
+            Some(Target::Direct(id, _)) => Some(id),
+            Some(Target::Symbolic(_)) => return Err(Error::invalid("symbolic CHERRY_PICK_HEAD during replay")),
+            None => None,
+        };
+        if actual != expected
+            || machine.refs.read(RefName::new(b"REVERT_HEAD")?)?.is_some()
+            || !matches!(machine.refs.read(RefName::new(b"AUTO_MERGE")?)?, Some(Target::Direct(id, _)) if id == self.tree)
+        {
+            return Err(Error::invalid("operation head changed during replay"));
+        }
+        Ok(())
+    }
+
+    fn check(&self, ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>, active: bool) -> Result<()> {
+        self.check_heads(machine, tip, active)?;
+        for &(name, stamp) in &self.markers {
+            if Stamp::get(&ctx.repo.layout.git_dir.join(name))? != stamp {
+                return Err(Error::invalid(format!("{name} changed during replay")));
+            }
+        }
+        let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
+        let (bytes, meta) = crate::bounded::Budget::new(self.text.len()).regular_file(&path)?;
+        if Stamp::from_metadata(&meta) != self.stamp || bytes != self.text || Stamp::get(&path)? != Some(self.stamp) {
+            return Err(Error::invalid("MERGE_MSG changed during replay"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn commit<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     ready: Ready<H>,
-    tree: Id<H>,
-    source_id: Id<H>,
+    pending: Pending<'_, H>,
     source_author: Vec<u8>,
-    mut text: Vec<u8>,
 ) -> Result<Progress<H>> {
     let author = match machine.action {
         Action::Pick => source_author,
         Action::Revert => ctx.repo.config.author()?,
     };
     let edited = machine.opts.edit == Some(true);
+    let tree = pending.tree;
+    let mut text = pending.text.clone();
     if edited {
         let start = text.len();
-        template(ctx, machine, ready.tip, source_id, &author, &mut text)?;
+        template(ctx, machine, ready.tip, pending.source, &author, &mut text)?;
         message::comment_instructions(&mut text, start, editor::comment(ctx)?);
     }
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
@@ -138,31 +209,42 @@ pub(super) fn commit<H: HashKind>(
         follow: Follow::Dereference,
         message: &log,
     };
-    refs::publish_as_in(ctx, machine.objects, machine.refs, &[edit], &committer)?;
+    let verify = || pending.check(ctx, machine, ready.tip, true);
+    verify()?;
+    refs::publish_as_in(ctx, machine.objects, machine.refs, &[edit], &committer, verify)?;
+    let warn = |_: &Error| eprintln!("warning: HEAD was updated to {id} (previously {}); do not retry", ready.tip);
+    let checkout = pending.checkout;
+    pending.check(ctx, machine, id, true).inspect_err(warn)?;
     // Edited picks go through the ordinary commit path in Git. Its
     // post-commit runs after cleanup, unlike the sequencer's fast path.
     if edited {
         if machine.action == Action::Pick {
-            state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
+            pending.clear(ctx, machine, id).inspect_err(warn)?;
         }
-        state::finish_resolution(ctx, machine.refs)?;
+        state::finish_resolution_checked(
+            ctx,
+            machine.refs,
+            || pending.check(ctx, machine, id, false),
+            || pending.check_heads(machine, id, false),
+        )
+        .inspect_err(warn)?;
         if machine.rerere {
             crate::rerere::record::<H>(ctx)?;
         }
     }
     ctx.hook(Hook::PostCommit)?;
+    machine.check_head(checkout, id).inspect_err(warn)?;
     let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
-    let branch = machine.refs.resolve(head)?;
     Summary { old: Some(ready.tree), tree, id, author: show_author, title }.show(
         ctx,
         machine.objects,
-        &branch.name,
+        checkout,
         &committer,
         machine.minimum,
     )?;
     if !edited {
-        state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
-        state::discard(ctx, "MERGE_MSG")?;
+        pending.clear(ctx, machine, id).inspect_err(warn)?;
+        state::remove_merge_message(ctx, || pending.check(ctx, machine, id, false)).inspect_err(warn)?;
     }
     Ok(Progress::Advanced(Ready { tip: id, tree }))
 }

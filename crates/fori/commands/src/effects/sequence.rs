@@ -270,6 +270,21 @@ pub(crate) fn discard(ctx: &Context<'_>, name: &str) -> Result<()> {
     cleanup::remove([ctx.repo.layout.git_dir.join(name)])
 }
 
+pub(crate) fn write_merge_message(ctx: &Context<'_>, data: &[u8]) -> Result<crate::prune_packed::Stamp> {
+    use crate::prune_packed::Stamp;
+    let dir = &ctx.repo.layout.git_dir;
+    let lock = draft(dir, "MERGE_MSG", data)?;
+    let before = lock.path().symlink_metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+    lock.commit()?;
+    Stamp::get(&dir.join("MERGE_MSG"))?
+        .filter(|s| before.is_file() && s.published_from(&before))
+        .ok_or_else(|| Error::invalid("MERGE_MSG changed during replay"))
+}
+
+pub(crate) fn remove_merge_message(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    cleanup::remove_checked([ctx.repo.layout.git_dir.join("MERGE_MSG")], check)
+}
+
 pub(crate) fn operation_head<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
@@ -294,7 +309,7 @@ pub(crate) fn begin(ctx: &Context<'_>) -> Result<()> {
     std::fs::create_dir(&dir).map_err(|e| fori_core::Error::io("create", dir, e))
 }
 
-pub(super) fn clear_pick_head<H: HashKind>(
+pub(crate) fn clear_pick_head<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     pick: bool,
@@ -341,7 +356,7 @@ pub(crate) fn set_operation<H: HashKind>(
         follow: Follow::NoDeref,
         message: b"",
     };
-    refs::publish_as_in(ctx, objects, store, &[update], &ctx.repo.config.reflog_ident()?)
+    refs::publish_as_in(ctx, objects, store, &[update], &ctx.repo.config.reflog_ident()?, || Ok(()))
 }
 
 pub(crate) fn auto_merge<H: HashKind>(
@@ -381,17 +396,42 @@ pub(crate) fn pending_merge<H: HashKind>(
 
 /// Even an absent AUTO_MERGE has a reference-transaction hook boundary.
 pub(crate) fn finish_merge<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
-    finish_files(ctx, store, &["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"])
+    finish_merge_checked(ctx, store, || Ok(()), || Ok(()))
+}
+
+pub(crate) fn finish_merge_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    files: impl FnOnce() -> Result<()>,
+    heads: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let names = ["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"];
+    finish_files(ctx, store, &names, files, heads)
 }
 
 /// Commit must retain MERGE_RR until the resolutions are recorded, just
 /// before post-commit. Abort and quit instead discard the pending list.
 pub(crate) fn finish_resolution<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
-    finish_files(ctx, store, &["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"])
+    finish_resolution_checked(ctx, store, || Ok(()), || Ok(()))
 }
 
-fn finish_files<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, names: &[&str]) -> Result<()> {
+pub(crate) fn finish_resolution_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    files: impl FnOnce() -> Result<()>,
+    heads: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    finish_files(ctx, store, &["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"], files, heads)
+}
+
+fn finish_files<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    names: &[&str],
+    files: impl FnOnce() -> Result<()>,
+    heads: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let paths = names.iter().map(|name| ctx.repo.layout.git_dir.join(name));
-    cleanup::remove(paths)?;
-    refs::cleanup_auto_merge(ctx, store, &ctx.repo.config.reflog_ident()?)
+    cleanup::remove_checked(paths, files)?;
+    refs::cleanup_auto_merge_checked(ctx, store, &ctx.repo.config.reflog_ident()?, heads).map(|_| ())
 }

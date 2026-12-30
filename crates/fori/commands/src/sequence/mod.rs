@@ -179,6 +179,17 @@ struct Replay<'a, H: HashKind> {
     strategy: fori_diff::merge::Options<'static>,
     rerere: bool,
 }
+impl<H: HashKind> Replay<'_, H> {
+    // An ID-only lease also accepts a different branch pointing at the same commit.
+    fn check_head(&self, checkout: &[u8], tip: Id<H>) -> Result<()> {
+        let head = self.refs.resolve(RefName::new(b"HEAD")?)?;
+        if head.name != checkout || head.id != (!tip.is_null()).then_some(tip) {
+            return Err(Error::invalid("HEAD changed during replay; inspect the checkout before recovery"));
+        }
+        Ok(())
+    }
+}
+
 struct Ready<H: HashKind> {
     tip: Id<H>,
     tree: Id<H>,
@@ -354,6 +365,7 @@ impl<H: HashKind> Ready<H> {
         self,
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
+        checkout: &[u8],
         id: Id<H>,
         prepared: todo::Step<H>,
     ) -> Result<Progress<H>> {
@@ -361,17 +373,22 @@ impl<H: HashKind> Ready<H> {
         let todo::Step { plan, author, initial, title, .. } = prepared;
         let plan::Prepared { merged, ancestor, label, text, output, .. } = plan;
         let clean = merged.plan.clean();
+        let commit = clean && !machine.opts.no_commit;
+        let drop = commit && self.tree == merged.root && !initial && machine.opts.redundant == Redundant::Drop;
+        let markers = record::Pending::<H>::markers(ctx, commit && machine.opts.edit == Some(true), drop)?;
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {
             // A refused checkout is a failed strategy, not a published conflict.
             return Err(Error::invalid(format!("{} failed", machine.action.command())));
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
-        state::state(ctx, "MERGE_MSG", &text)?;
+        machine.check_head(checkout, self.tip)?;
+        let stamp = state::write_merge_message(ctx, &text)?;
         if match machine.action {
             Action::Pick => !machine.opts.no_commit,
             Action::Revert => machine.opts.no_commit || !clean,
         } {
             state::set_operation(ctx, objects, machine.refs, machine.action.head(), id)?;
+            machine.check_head(checkout, self.tip)?;
         }
         if !clean {
             merge::submodule_advice(&merged.plan, &ctx.repo.config)?;
@@ -386,18 +403,18 @@ impl<H: HashKind> Ready<H> {
         if machine.opts.no_commit {
             return Ok(Progress::Advanced(Self { tip: self.tip, tree: merged.root }));
         }
+        let pending = record::Pending { checkout, source: id, tree: merged.root, stamp, markers, text };
         if self.tree == merged.root {
-            if !initial && machine.opts.redundant == Redundant::Drop {
-                state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
-                state::finish_merge(ctx, machine.refs)?;
+            if drop {
+                pending.drop_redundant(ctx, machine, self.tip)?;
                 eprintln!("dropping {id} {} -- patch contents already upstream", String::from_utf8_lossy(&title));
                 return Ok(Progress::Advanced(self));
             }
             if !(if initial { machine.opts.allow_empty } else { machine.opts.redundant == Redundant::Keep }) {
-                record::empty(ctx, machine, id, &text)?;
+                record::empty(ctx, machine, id, &pending.text)?;
                 return Ok(Progress::Stopped);
             }
         }
-        record::commit(ctx, machine, self, merged.root, id, author, text)
+        record::commit(ctx, machine, self, pending, author)
     }
 }
