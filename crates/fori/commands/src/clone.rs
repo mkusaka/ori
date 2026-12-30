@@ -16,7 +16,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_net::endpoint::Endpoint;
-use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
 use fori_repo::{Config, Repository};
 use std::{
     collections::HashSet,
@@ -1534,6 +1534,13 @@ fn download<'a, H: HashKind>(
     let mut publish = || -> Result<()> {
         let (initial, followed) =
             edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
+        // Cleanup must not remove a repository once another writer owns a ref in it.
+        let mut keep = || {
+            for directory in pending.drain(..) {
+                directory.keep();
+            }
+        };
+        let branch_name = branch.as_deref().map(RefName::qualified).transpose()?;
         // Reftable records the bundle transaction before the advertised
         // refs. Files must still be empty for initialize_packed.
         let seed_first = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
@@ -1542,32 +1549,34 @@ fn download<'a, H: HashKind>(
         }
         // A detached tip can have no destination. Git still writes the
         // files backend's packed-refs header before publishing detached HEAD.
-        if (!initial.is_empty() || (head.is_some() && !seed_first))
-            && let Err(error) = refs::initialize_refs(&ctx, &*refs, initial, &store)
-        {
-            // A loose writer can arrive under packed-refs.lock, even during a hook veto.
-            if !seed_first && !matches!(refs::files::<H>(&ctx).and_then(|f| f.initial_refs_present()), Ok(false)) {
-                for directory in pending.drain(..) {
-                    directory.keep();
+        if !initial.is_empty() || (head.is_some() && !seed_first) {
+            refs::initialize_refs(&ctx, &*refs, initial, &store).inspect_err(|_| {
+                // Files also reject unrelated dangling symrefs, invisible to resolved ref pages.
+                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                    if !matches!(refs::files::<H>(&ctx).and_then(|f| f.initial_refs_present()), Ok(false)) {
+                        keep();
+                    }
+                    return;
                 }
-            }
-            return Err(error);
+                let names: Vec<_> = initial.iter().map(|edit| edit.name).chain(branch_name).collect();
+                if !matches!(refs.present(&names), Ok(found) if !found.contains(&true)) {
+                    keep();
+                }
+            })?;
         }
         if !seed_first {
             bundles::publish(&ctx, &*refs, &seeds, Default::default())?;
         }
         let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
-        for edit in followed {
-            if let Err(error) = refs::publish(&ctx, &*refs, &[Edit { message: &message, ..*edit }], false) {
-                // A peer can create this tag after the initial transaction.
-                // Do not delete its ref with the failed clone's directory.
+        let mut create = |edit: Edit<'_, H>| {
+            refs::publish(&ctx, &*refs, &[edit], false).inspect_err(|_| {
                 if !matches!(refs.read(edit.name), Ok(None)) {
-                    for directory in pending.drain(..) {
-                        directory.keep();
-                    }
+                    keep();
                 }
-                return Err(error);
-            }
+            })
+        };
+        for edit in followed {
+            create(Edit { message: &message, ..*edit })?;
         }
         if !bare
             && let Some(source) = listing.head.as_deref()
@@ -1584,32 +1593,65 @@ fn download<'a, H: HashKind>(
                     follow: Follow::NoDeref,
                     message: &message,
                 };
-                refs::publish(&ctx, &*refs, &[edit], false)?;
+                create(edit)?;
             }
         }
+        let head_name = RefName::new(b"HEAD")?;
+        // Files bootstrap the chosen symref. Reftable starts without a HEAD record.
+        let bootstrap = (ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files).then(|| {
+            branch.clone().unwrap_or_else(|| [b"refs/heads/".as_slice(), &init::default_branch(config)].concat())
+        });
+        let mapped = branch_name.and_then(|name| initial.iter().find(|row| row.name == name)).map(|row| row.change);
+        let mut update = |edit: Edit<'_, H>, expected: Option<&[u8]>| {
+            // Follow::Dereference locks the entire chain. Check its raw links under those
+            // locks, not just the resolved ID: a peer can redirect us to another unborn ref.
+            let check = || {
+                let same_head = match refs.read(head_name)? {
+                    Some(Target::Symbolic(name)) => Some(name.as_slice()) == expected,
+                    None => expected.is_none(),
+                    _ => false,
+                };
+                if !same_head {
+                    return Err(Error::invalid("HEAD changed during clone"));
+                }
+                if let Some(name) = branch_name {
+                    match (refs.read(name)?, mapped) {
+                        (None, None) => (),
+                        (Some(Target::Direct(id, _)), Some(Change::Set(want))) if id == want => (),
+                        _ => return Err(Error::invalid("branch changed during clone")),
+                    }
+                }
+                Ok(())
+            };
+            refs::publish_with(&ctx, &*refs, &[edit], false, check).inspect_err(|_| {
+                if check().is_err() {
+                    keep();
+                }
+            })
+        };
         // Git builtin/clone.c:update_head publishes the symbolic HEAD even
         // if the files bootstrap already points at the selected branch.
-        if let Some(branch) = branch.as_deref() {
+        if let Some(name) = branch_name {
             let edit = Edit {
-                name: RefName::new(b"HEAD")?,
-                change: Change::Symbolic(RefName::qualified(branch)?),
+                name: head_name,
+                change: Change::Symbolic(name),
                 expected: Expected::Any,
                 follow: Follow::NoDeref,
                 message: b"",
             };
-            refs::publish(&ctx, &*refs, &[edit], false)?;
+            update(edit, bootstrap.as_deref())?;
         }
         if let Some(id) = checkout
             && (!bare || branch.is_none())
         {
             let edit = Edit {
-                name: RefName::new(b"HEAD")?,
+                name: head_name,
                 change: Change::Set(id),
                 expected: Expected::Any,
                 follow: if branch.is_some() { Follow::Dereference } else { Follow::NoDeref },
                 message: &message,
             };
-            refs::publish(&ctx, &*refs, &[edit], false)?;
+            update(edit, branch.as_deref().or(bootstrap.as_deref()))?;
         }
         if !bare
             && let Some(short) = short
