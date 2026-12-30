@@ -68,6 +68,42 @@ fn check<H: HashKind>() -> Test {
 }
 
 #[test]
+fn staged_headers_leave_the_compressed_body_and_next_entry_intact() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("open-headers")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut pack = store.open_pack(&Default::default(), 32768)?;
+        let mut items = Vec::new();
+        for size in [15, 16, 2047, 2048, 0] {
+            let body: Vec<_> = (0..size).map(|i| (i % 239) as u8).collect();
+            let id = pack.append(ObjectKind::Blob, &body)?;
+            assert_eq!(id, hash_object(ObjectKind::Blob, &body)?);
+            // At first this is the last entry. Later reads may have the
+            // following header in their read-ahead buffer as well.
+            assert_eq!(pack.header(&id)?, (ObjectKind::Blob, size as u64));
+            items.push((id, body));
+        }
+        let mut bytes = Vec::new();
+        for (id, body) in items.iter().rev() {
+            assert_eq!(pack.header(id)?, (ObjectKind::Blob, body.len() as u64));
+            assert_eq!(pack.read(id, &mut bytes)?, ObjectKind::Blob);
+            assert_eq!(&bytes, body);
+            bytes.clear();
+            assert_eq!(pack.copy_blob(id, &mut bytes)?, body.len() as u64);
+            assert_eq!(&bytes, body);
+        }
+        assert!(store.all_ids()?.is_empty());
+        assert!(pack.finish_import(&ReceiveOptions::default(), 5)?.is_none());
+        for (id, body) in items {
+            assert_eq!(repo.git(&["cat-file", "blob", &id.to_string()], &[]), body);
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn open_pack() -> Test {
     check::<Sha1>()?;
     check::<Sha256>()
