@@ -266,7 +266,17 @@ def build_trace(base, *, io_errors=False, durability=False):
         flags += ['-DIO_ERRORS', '-I', str(Path(__file__).resolve().parent)]
     if durability:
         flags += ['-DDURABILITY']
-    sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
+    if darwin and os.uname().machine == 'arm64':
+        # Git's shell helpers can run arm64e system tools. Each compiler pass needs its own input.
+        with tempfile.NamedTemporaryFile(dir=base, suffix='.c') as source:
+            source.write(TRACE.encode())
+            source.flush()
+            sp.run(['cc', '-fPIC', '-arch', 'arm64', '-arch', 'arm64e', source.name, '-o', lib, *flags], check=True)
+        arches = sp.check_output(['lipo', '-archs', lib]).split()
+        if not {b'arm64', b'arm64e'}.issubset(arches):
+            raise RuntimeError(('missing trace architecture', arches))
+    else:
+        sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
     return {'DYLD_INSERT_LIBRARIES' if darwin else 'LD_PRELOAD': str(lib)}
 
 

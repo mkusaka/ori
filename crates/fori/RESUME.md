@@ -4,6 +4,8 @@ Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) be
 
 For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers or transport interruptions. For new path logs, compare each schedule with its announced stop count and require the individual peer receipts and final cleanup verdict. Earlier archives lack some of these records.
 
+For [sequence interruptions](tests/compat/README.md#mixed-schedules), compare complete runs with `python3 -B crates/fori/tests/compat/sequence_results.py RUN_ID --before OLD_RUN_ID`. Review both producer steps for every case and format, including all four native detach trials. A successful stash test does not cover the rebase redirect check.
+
 Compare saved writer-error archives with `python3 -B crates/fori/tests/compat/io_delta.py BEFORE AFTER`. Match each directory to its tested revision and verify all expected shards independently. A vanished failure without an exact positive site receipt is not a confirmed repair.
 
 For [durability traces](tests/compat/README.md#review-durability-traces), run `python3 -B crates/fori/tests/compat/durability_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat for `macos-26`. Expect 284 rows per platform, independently of the ordinary writer totals.

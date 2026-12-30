@@ -107,6 +107,25 @@ def registry():
 
 
 class Evidence(unittest.TestCase):
+    def test_trace_requires_both_apple_arm_slices(self):
+        from overlap import TRACE, build_trace
+
+        def compile_trace(args, check):
+            self.assertTrue(check)
+            self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-arch'], ['arm64', 'arm64e'])
+            source, = (Path(arg) for arg in args if str(arg).endswith('.c'))
+            self.assertEqual(source.read_bytes(), TRACE.encode())
+
+        with TemporaryDirectory() as tmp, patch('overlap.sys.platform', 'darwin'), patch('overlap.os.uname') as host, \
+                patch('overlap.sp.run', side_effect=compile_trace), patch('overlap.sp.check_output') as arches:
+            host.return_value.machine = 'arm64'
+            arches.return_value = b'arm64\n'
+            with self.assertRaisesRegex(RuntimeError, 'missing trace architecture'):
+                build_trace(Path(tmp), io_errors=True)
+            arches.return_value = b'arm64 arm64e\n'
+            self.assertIn('DYLD_INSERT_LIBRARIES', build_trace(Path(tmp), io_errors=True))
+            self.assertFalse(list(Path(tmp).glob('*.c')))
+
     def test_observer(self):
         repo = Repo.__new__(Repo)
         for status, output, valid in [(0, b'refs/heads/main\n', True), (1, b'', True),
