@@ -173,9 +173,13 @@ def pack_image(repo):
 ADS = ('info/refs', 'objects/info/packs', 'objects/info/commit-graph')
 
 
+def draft_unwind(site):
+    return site is not None and site[0] == 'close' and site[1] in (20, 21) and site[2] == '.git/objects/pack/tmp'
+
+
 def check_drafts(repo, events, pack, site):
-    # Fault traces contain only the selected operation. Check through the
-    # actual hit, not later cleanup calls, which can use the same descriptor.
+    # A failed pack or reverse-index close leaves the remaining drafts open.
+    # They must be unlinked before close, not published or silently dropped.
     from io_errors import records
     if site and site[2] != '.git/objects/pack/tmp':
         return
@@ -187,8 +191,10 @@ def check_drafts(repo, events, pack, site):
     for i, role in enumerate(roles):
         expected.extend([('fsync', 1+i, role), ('close', 20+i, role)])
     expected.extend([('write', 27, 'keep'), ('write', 28, 'keep'), ('close', 23, 'keep')])
+    unwind = draft_unwind(site)
     if site:
-        expected = [row for row in expected if row[0] == site[0] and row[1] <= site[1]]
+        last = 22 if unwind else site[1]
+        expected = [row for row in expected if row[0] == site[0] and row[1] <= last]
     names = {}
     pid = None
     seen = 0
@@ -210,12 +216,13 @@ def check_drafts(repo, events, pack, site):
             size = {27: message, 28: 1, 23: message + 1}[nth]
         else:
             size = sizes[role]
-        if tag != f'{op}:{size}':
+        action = 'close:unlinked' if unwind and nth > site[1] else op
+        if tag != f'{action}:{size}':
             raise RuntimeError(('wrong GC draft length', role, op, nth, size, tag))
         seen += 1
-        if site and (op, nth, target) == site[:3]:
+        if site and not unwind and (op, nth, target) == site[:3]:
             break
-    if seen != len(expected) or (site and (not seen or expected[-1][:2] != site[:2])):
+    if seen != len(expected) or (site and (not seen or expected[-1][:2] != (site[0], last))):
         raise RuntimeError(('incomplete GC draft trace', site, seen))
 
 

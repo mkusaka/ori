@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -34,11 +35,11 @@ class Drafts(unittest.TestCase):
                      ('fsync:1240', idx), ('close:1240', idx), ('write:31', keep), ('write:1', keep),
                      ('close:32', keep)]
 
-    def trace(self, rows, selected=None):
+    def trace(self, rows, selected=None, *, unwind=None):
         prefix = [('write', 'other')]*23 + [('close', 'other')]*19
         records = [row for row in prefix + rows if not selected or row[0].partition(':')[0] == selected]
         self.log.write_bytes(b''.join(f'{op} {name}'.encode().ljust(1024, b'\0') for op, name in records))
-        return list(io_errors.sites(self.log, self.repo.root, 'gc-full'))
+        return list(io_errors.sites(self.log, self.repo.root, 'gc-full', unwind=unwind))
 
     def test_interposer_records_attempt_not_result_and_stays_opt_in(self):
         base, root = self.repo.base, self.repo.root
@@ -68,7 +69,75 @@ class Drafts(unittest.TestCase):
             op, nth, _ = event
             filtered = self.trace(self.rows, op)
             self.assertEqual(filtered[nth-1], event)
-            gc_faults.check_drafts(self.repo, filtered[:nth], self.pack, (*event, 5))
+            if gc_faults.draft_unwind(event):
+                rows = self.unwound(nth)
+                filtered = self.trace(rows, 'close', unwind=nth)
+            else:
+                filtered = filtered[:nth]
+            gc_faults.check_drafts(self.repo, filtered, self.pack, (*event, 5))
+
+    def unwound(self, nth):
+        return [(tag if i <= nth else tag.replace('close:', 'close:unlinked:'), path)
+                for i, (tag, path) in enumerate(self.rows[4:9:2], 20)]
+
+    def test_unlink_witness_is_only_for_remaining_drafts_after_the_hit(self):
+        for nth in (20, 21):
+            site = ('close', nth, '.git/objects/pack/tmp', errno.EIO)
+            rows = self.unwound(nth)
+            with self.assertRaisesRegex(RuntimeError, 'invalid GC draft record'):
+                self.trace(rows, 'close')
+            for i, (tag, path) in enumerate(rows):
+                for bad in [(tag, path+' (deleted)'), (tag, self.paths[(i+1) % 3]),
+                            (tag+'0', path), (tag, path.replace('123', '321')),
+                            (tag.replace(':unlinked', '') if i+20 > nth else 'close:unlinked:76', path)]:
+                    changed = rows[:i]+[bad]+rows[i+1:]
+                    with self.subTest(nth=nth, bad=bad), self.assertRaisesRegex(RuntimeError, 'GC draft'):
+                        gc_faults.check_drafts(self.repo, self.trace(changed, 'close', unwind=nth), self.pack, site)
+            for bad in (rows[:-1], rows+[rows[-1]], rows[:1]+rows[2:]+rows[1:2]):
+                with self.assertRaisesRegex(RuntimeError, 'GC draft'):
+                    gc_faults.check_drafts(self.repo, self.trace(bad, 'close', unwind=nth), self.pack, site)
+
+    def test_interposer_requires_the_original_unlinked_descriptor(self):
+        program = r'''
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int fd[3];
+    char mode = *argv[1];
+    for (int i = 0; i < 3; i++) {
+        fd[i] = open(argv[i+2], O_CREAT|O_WRONLY|O_TRUNC, 0600);
+        if (fd[i] < 0 || write(fd[i], "abc", i+1) != i+1) return 1;
+    }
+    if (close(fd[0]) != -1 || errno != EIO) return 2;
+    if (mode == 'a' && link(argv[3], "alias")) return 3;
+    if (mode == 'r') {
+        if (unlink(argv[3])) return 4;
+        int other = open(argv[3], O_WRONLY|O_CREAT, 0600);
+        if (ftruncate(other,2) || dup2(other,fd[1]) != fd[1]) return 4;
+    }
+    if (mode == 'd') fd[1] = dup(fd[1]);
+    if (mode == 's' && ftruncate(fd[1], 1)) return 5;
+    if (mode != 'l' && unlink(argv[3])) return 6;
+    if (close(fd[1]) || unlink(argv[4]) || close(fd[2])) return 7;
+    return 0;
+}
+'''
+        base = self.repo.base
+        trace = overlap.build_trace(base, io_errors=True)
+        exe = base/'draft'
+        subprocess.run(['cc', '-x', 'c', '-', '-o', exe], input=program.encode(), check=True)
+        for mode in ('normal', 'linked', 'alias', 'reuse', 'dup', 'short'):
+            root = base/mode
+            (root/'.git/objects/pack').mkdir(parents=True)
+            self.log.write_bytes(b'')
+            env = dict(os.environ, **trace, OV_IO_GC_DRAFTS='close', OV_IO_LOG=str(self.log), OV_IO_OP='close',
+                       OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(root/'hit'))
+            result = subprocess.run([exe, mode, *self.paths[:3]], cwd=root, env=env)
+            self.assertTrue((root/'hit').is_dir())
+            self.assertEqual(result.returncode, 0 if mode == 'normal' else 125, mode)
+            tags = [tag for tag, _ in io_errors.records(self.log, root)]
+            self.assertEqual(tags, ['close:1']+(['close:unlinked:2', 'close:unlinked:3'] if mode == 'normal' else []))
 
     def test_normalized_trace_cannot_distinguish_swapped_drafts(self):
         events = self.trace(self.rows)

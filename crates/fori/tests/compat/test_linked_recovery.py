@@ -129,22 +129,40 @@ class LinkedRecovery(unittest.TestCase):
             return run(repo, cmd, *args, **kwargs)
 
         def substitute(trace, base, root, args, env, data, site, writer):
-            live = root/site[2]
-            peer = live.with_name('peer')
-            peer.write_bytes(live.read_bytes())
-            peer.chmod(live.stat().st_mode)
-            peer.replace(live)
+            live = root/site[2] if replacement is None else root.parent/replacement
+            self.substitute(live)
             return CompletedProcess(args, 128), [site[:3]]
 
         with patch.object(io, 'run', side_effect=substitute), patch.object(overlap.Repo, 'run', capture):
             for target, admin in (('HEAD', 'worktrees/linked/'), ('refs/heads/linked', '')):
                 site = ('rename', 1, '.git/'+admin+'reftable/tables.list', errno.EIO)
-                with self.assertRaisesRegex(RuntimeError, 'not replaying'):
-                    io.linked_update(opts, target, self.seed.a, site, {})
+                for replacement in (None, 'repo/.git/config', 'linked/.git', 'repo/.git/worktrees/linked/gitdir',
+                                    'linked/one', 'repo/.git/index'):
+                    with self.subTest(target=target, replacement=replacement), self.assertRaisesRegex(RuntimeError, 'not replaying'):
+                        io.linked_update(opts, target, self.seed.a, site, {})
         self.assertEqual(replays, [])
 
-    def test_offline_copy_must_recover_both_original_stacks_without_touching_source(self):
-        r = overlap.Repo(self.seed.base.parent/'trial', overlap.GIT, {}, True, seed=self.seed)
+    def test_recheck_after_inspecting_both_stacks_before_retry(self):
+        opts = SimpleNamespace(io_seed=self.seed, fori=overlap.GIT, trace_env={}, kind='sha1-reftable')
+        site = ('rename', 1, '.git/worktrees/linked/reftable/tables.list', errno.EIO)
+        failure = CompletedProcess([], 128), [site[:3]]
+        snapshot = io.writers.retry_state
+        calls = []
+
+        def damage(r, algorithm):
+            image = snapshot(r, algorithm)
+            calls.append(r.root)
+            if len(calls) == 2:
+                self.substitute(r.base/'linked/.git')
+            return image
+
+        with patch.object(io, 'run', return_value=failure), patch.object(io.writers, 'retry_state', damage):
+            with self.assertRaisesRegex(RuntimeError, 'not replaying'):
+                io.linked_update(opts, 'HEAD', self.seed.a, site, {})
+        self.assertEqual(len(calls), 2)
+
+    def split_fixture(self, private_first=True):
+        r = overlap.Repo(self.seed.base.parent/('private' if private_first else 'common'), overlap.GIT, {}, True, seed=self.seed)
         r.git('worktree add -q -b linked ../linked main')
         old = [r.git('-C ../linked reflog --format=%H:%gs '+ref) for ref in ('HEAD', 'refs/heads/linked')]
         before = io.physical_tree(r.base)
@@ -152,14 +170,19 @@ class LinkedRecovery(unittest.TestCase):
         private = r.dot/'worktrees/linked/reftable'
         # Make only the manifest delta here. The live fault trial independently
         # decodes the extra table and checks its raw record before this step.
-        live = private/'tables.list'
-        saved = private/'tables.list.prev'
-        member = private/'extra.ref'
+        first, second = (private, common) if private_first else (common, private)
+        live = first/'tables.list'
+        saved = first/'tables.list.prev'
+        member = first/'extra.ref'
         member.write_bytes(b'retain for inspection')
         live.rename(saved)
         live.write_bytes(saved.read_bytes()+b'extra.ref\n')
-        paths = saved, live, common/'tables.list', member
-        split = io.physical_tree(r.base)
+        paths = saved, live, second/'tables.list', member
+        return r, before, io.physical_tree(r.base), paths, old
+
+    def test_offline_copy_must_recover_both_original_stacks_without_touching_source(self):
+        r, before, split, paths, old = self.split_fixture()
+        saved, live, _, member = paths
         io.offline_linked_copy(r, before, split, paths, old)
         self.assertEqual(io.physical_tree(r.base), split)
         with self.assertRaisesRegex(RuntimeError, 'changed linked logs'):
@@ -184,3 +207,91 @@ class LinkedRecovery(unittest.TestCase):
         peer.replace(member)
         with self.assertRaisesRegex(RuntimeError, 'changed linked recovery source'):
             io.offline_linked_copy(r, before, split, paths, old)
+
+    @staticmethod
+    def substitute(path):
+        peer = path.with_name('peer')
+        peer.write_bytes(path.read_bytes())
+        peer.chmod(path.stat().st_mode)
+        peer.replace(path)
+
+    def test_relocation_must_not_launder_a_replaced_input(self):
+        write = Path.write_bytes
+        for private_first in (True, False):
+            r, before, split, paths, old = self.split_fixture(private_first)
+            pointers = (r.base/'linked/.git', r.dot/'worktrees/linked/gitdir')
+            for victim in (*paths, *pointers, r.dot/'config'):
+                changes = []
+
+                def damage(path, data):
+                    result = write(path, data)
+                    if path.name == '.git' and path.parent.name == 'linked':
+                        copy = path.parent.parent
+                        self.substitute(copy/victim.relative_to(r.base))
+                        changes.append(victim.name)
+                    return result
+
+                with self.subTest(first=private_first, victim=victim.name), patch.object(Path, 'write_bytes', damage):
+                    with patch.object(Path, 'replace', autospec=True, side_effect=Path.replace) as replace:
+                        with self.assertRaisesRegex(RuntimeError, 'changed offline'):
+                            io.offline_linked_copy(r, before, split, paths, old)
+                        self.assertEqual(changes, [victim.name])
+                        self.assertEqual(replace.call_count, 1)  # The substitution, not a restore over it.
+                self.assertEqual(io.physical_tree(r.base), split)
+
+    def test_restore_preserves_the_backup_and_checks_before_quarantine(self):
+        r, before, split, paths, old = self.split_fixture(False)
+        replace = Path.replace
+        for victim in paths[1:]:
+            def damage(path, dest):
+                result = replace(path, dest)
+                if path.name == 'tables.list.prev':
+                    copy = next(p for p in path.parents if p.name == 'copy')
+                    self.substitute(copy/victim.relative_to(r.base))
+                return result
+
+            with self.subTest(victim=victim.name), patch.object(Path, 'replace', damage), patch.object(Path, 'rename') as move:
+                with self.assertRaisesRegex(RuntimeError, 'changed offline'):
+                    io.offline_linked_copy(r, before, split, paths, old)
+                move.assert_not_called()
+        self.assertEqual(io.physical_tree(r.base), split)
+
+    def test_quarantine_never_overwrites_an_obstruction(self):
+        r, before, split, paths, old = self.split_fixture()
+        replace = Path.replace
+        obstructions = []
+
+        def obstruct(saved, live):
+            result = replace(saved, live)
+            scratch = next(p.parent for p in live.parents if p.name == 'copy')
+            peer = scratch/paths[-1].name
+            peer.write_bytes(b'peer')
+            obstructions.append(peer)
+            return result
+
+        with patch.object(Path, 'replace', obstruct), patch.object(Path, 'rename') as move:
+            with self.assertRaisesRegex(RuntimeError, 'changed offline'):
+                io.offline_linked_copy(r, before, split, paths, old)
+            self.assertEqual(len(obstructions), 1)
+            move.assert_not_called()
+        self.assertEqual(io.physical_tree(r.base), split)
+
+    def test_offline_inspection_keeps_the_quarantined_member_and_recovered_files(self):
+        r, before, split, paths, old = self.split_fixture()
+        git = r.git
+        for victim in ('extra.ref', 'copy/repo/.git/config', 'copy/linked/.git',
+                       'copy/repo/.git/worktrees/linked/reftable/tables.list'):
+            changes = []
+
+            def damage(cmd, *, cwd):
+                result = git(cmd, cwd=cwd)
+                if cmd == 'fsck --full --strict' and cwd.name == 'linked':
+                    self.substitute(cwd.parent.parent/victim)
+                    changes.append(victim)
+                return result
+
+            with self.subTest(victim=victim), patch.object(r, 'git', damage):
+                with self.assertRaisesRegex(RuntimeError, 'changed offline'):
+                    io.offline_linked_copy(r, before, split, paths, old)
+                self.assertEqual(changes, [victim])
+            self.assertEqual(io.physical_tree(r.base), split)

@@ -21,6 +21,7 @@ static int event_size(const char *op, const char *path, off_t bytes) {
     if (!log) return 0;
     /* Keep the injection ordinal shared between both stdio paths. */
     const char *tag = op;
+    if (!strcmp(op,"close:unlinked")) op = "close";
     if (!strcmp(op,"server-info")) {
         tag = bytes < 0 ? "write:format" : "write:buffer";
         op = "write";
@@ -78,6 +79,50 @@ static int event_size(const char *op, const char *path, off_t bytes) {
 
 static int event(const char *op, const char *path) {
     return event_size(op,path,-1);
+}
+
+/* The three native pack drafts are written together and closed in order.
+ * Only a failed close may be followed by unlink-before-close cleanup. */
+static int draft_close_trial(const char *op, int fd, const struct stat *st, const char *path, off_t bytes) {
+    static _Thread_local struct draft {
+        int fd;
+        dev_t device;
+        ino_t inode;
+        off_t size;
+        char path[PATH_MAX];
+    } drafts[3];
+    static _Thread_local unsigned written, closed;
+    static _Thread_local int failed;
+    if (!strcmp(op,"write")) {
+        if (written >= 3 || closed || st->st_nlink != 1 || st->st_size || bytes <= 0) _exit(125);
+        struct draft *d = &drafts[written++];
+        d->fd = fd;
+        d->device = st->st_dev;
+        d->inode = st->st_ino;
+        d->size = bytes;
+        memcpy(d->path,path,strlen(path)+1);
+        return 0; /* This trial records only closes. */
+    }
+    if (written != 3 || closed >= 3) _exit(125);
+    struct draft *d = &drafts[closed];
+    if (fd != d->fd || st->st_dev != d->device || st->st_ino != d->inode || st->st_size != d->size) _exit(125);
+    if (failed) {
+        if (strcmp(op,"close") || st->st_nlink != 0) _exit(125);
+#ifdef __linux__
+        size_t len = strlen(d->path);
+        if (strncmp(path,d->path,len) || strcmp(path+len," (deleted)")) _exit(125);
+#else
+        if (strcmp(path,d->path)) _exit(125);
+#endif
+        ++closed;
+        return event_size("close:unlinked",d->path,d->size);
+    }
+    if (st->st_nlink != 1 || strcmp(path,d->path)) _exit(125);
+    if (!strcmp(op,"fsync")) return 0;
+    if (strcmp(op,"close")) _exit(125);
+    ++closed;
+    failed = event_size(op,path,d->size);
+    return failed;
 }
 
 static void gate(const char *, const char *);
@@ -163,6 +208,7 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
     if (getenv("OV_IO_GC_DRAFTS") && strstr(path,"/.git/objects/pack/tmp_")) {
         if (!strcmp(op,"close") || !strcmp(op,"fsync")) bytes = st.st_size;
         errno = saved;
+        if (!strcmp(getenv("OV_IO_GC_DRAFTS"),"close")) return draft_close_trial(op,fd,&st,path,bytes);
         return event_size(op,path,bytes);
     }
     if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);

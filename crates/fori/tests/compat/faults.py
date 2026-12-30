@@ -702,7 +702,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError(('unexpected candidate volume interruption', writer, p.returncode, first_volume))
             else:
                 if gc_pack is not None or (git_writer and git_pack is not None):
-                    env = dict(env, OV_IO_GC_DRAFTS='1')
+                    unwind = gc_pack is not None and gc_faults.draft_unwind(io_site)
+                    env = dict(env, OV_IO_GC_DRAFTS='close' if unwind else '1')
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
                 if gc_pack is not None and io_site:
                     gc_faults.check_drafts(r, events, gc_pack, io_site)

@@ -139,7 +139,7 @@ def records(log, root):
         yield op, os.path.relpath(path, root) if path.startswith('/') else path
 
 
-def sites(log, root, writer=None):
+def sites(log, root, writer=None, *, unwind=None):
     counts = Counter()
     for op, path in records(log, root):
         if writer == trailer_faults.WRITER:
@@ -150,6 +150,10 @@ def sites(log, root, writer=None):
             if (re.fullmatch(r'write:(?:format|buffer:[1-9][0-9]*)', op)
                     and re.fullmatch(r'\.git/(?:info/refs|objects/info/packs)_\w{6}', path)):
                 op = 'write'
+            elif (unwind is not None and unwind <= counts['close'] < 22
+                  and re.fullmatch(r'close:unlinked:[1-9][0-9]*', op)
+                  and re.fullmatch(r'\.git/objects/pack/tmp_fori_[1-9][0-9]*_[0-9]+', path)):
+                op = 'close'
             elif ':' in op:
                 if not (re.fullmatch(r'\.git/objects/pack/tmp_(?:fori_\d+_\d+|(?:pack|idx|rev)_\w{6})', path)
                         and re.fullmatch(r'(write|fsync|close):[0-9]+', op)):
@@ -237,7 +241,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         p = module_guard.run(args, data, root, env, hit, live=path == module_guard.LOCK)
     else:
         p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
-    events = list(sites(log, root, writer))
+    unwind = site[1] if site and env.get('OV_IO_GC_DRAFTS') == 'close' else None
+    events = list(sites(log, root, writer, unwind=unwind))
     if not site and not p.returncode and 'DYLD_INSERT_LIBRARIES' in trace:
         if writer in ('push', 'send-pack') and not any(
                 op == 'link' and '../source/.git/objects/' in path for op, _, path in events):
@@ -1221,8 +1226,19 @@ def offline_linked_copy(r, original, split, paths, old):
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td).resolve()
         base = shutil.copytree(r.base, scratch/'copy', symlinks=True)
-        if contents(physical_tree(base)) != contents(split):
-            raise RuntimeError('changed linked recovery copy')
+        copied = physical_tree(base)
+        check_recovery_copy(split, copied, 'linked')
+        # Track each copied generation through relocation, restore and quarantine.
+        expected = {base/path: entry for path, entry in copied.items()}
+        meta = base.lstat()
+        expected[base] = (meta.st_dev, meta.st_ino, meta.st_mode, None, None)
+
+        def unchanged():
+            if physical_tree(r.base) != split:
+                raise RuntimeError('changed linked recovery source')
+            if {scratch/path: entry for path, entry in physical_tree(scratch).items()} != expected:
+                raise RuntimeError('changed offline recovery files')
+
         # Never let a read from the copied worktree resolve back to the source.
         root = base/'repo'
         admin = root/'.git/worktrees/linked'
@@ -1231,32 +1247,37 @@ def offline_linked_copy(r, original, split, paths, old):
                 or gitfile.read_bytes() != b'gitdir: '+os.fsencode(r.dot/'worktrees/linked')+b'\n'
                 or (admin/'gitdir').read_bytes() != os.fsencode(r.base/'linked/.git')+b'\n'):
             raise RuntimeError('unexpected linked recovery pointers')
-        gitfile.write_bytes(b'gitdir: '+os.fsencode(admin)+b'\n')
-        (admin/'gitdir').write_bytes(os.fsencode(gitfile)+b'\n')
-        expected = contents(original)
-        for pointer in (gitfile, admin/'gitdir'):
+        restored = contents(original)
+        for pointer, data in ((gitfile, b'gitdir: '+os.fsencode(admin)+b'\n'),
+                              (admin/'gitdir', os.fsencode(gitfile)+b'\n')):
             relative = pointer.relative_to(base)
-            expected[relative] = (*expected[relative][:-1], pointer.read_bytes())
+            if split[relative] != original[relative]:
+                raise RuntimeError('changed linked recovery pointer')
+            unchanged()
+            pointer.write_bytes(data)
+            expected[pointer] = (*expected[pointer][:-1], data)
+            restored[relative] = (*restored[relative][:-1], data)
 
-        saved, live, other, member = [base/path.relative_to(r.base) for path in paths]
-        for path in (saved, live, other, member):
-            meta = path.lstat()
-            if (meta.st_mode, meta.st_nlink, path.read_bytes()) != split[path.relative_to(base)][2:]:
-                raise RuntimeError(('changed offline input', path.name))
-        saved.replace(live)
+        saved, live, _, member = [base/path.relative_to(r.base) for path in paths]
         retained = scratch/member.name
+        unchanged()
+        saved.replace(live)
+        expected[live] = expected.pop(saved)
+        unchanged()
         member.rename(retained)
-        if retained.read_bytes() != split[member.relative_to(base)][-1]:
-            raise RuntimeError('did not retain unlisted member')
-        if contents(physical_tree(base)) != expected:
+        expected[retained] = expected.pop(member)
+        unchanged()
+        if contents(physical_tree(base)) != restored:
             raise RuntimeError('offline copy differs from original linked checkout')
         for cwd in (root, gitfile.parent):
             if r.git('rev-parse HEAD', cwd=cwd) != r.b.encode():
                 raise RuntimeError('wrong offline worktree tip')
             r.git('fsck --full --strict', cwd=cwd)
+            unchanged()
         logs = [r.git('reflog --format=%H:%gs '+name, cwd=gitfile.parent) for name in ('HEAD', 'refs/heads/linked')]
-        if logs != old or contents(physical_tree(base)) != expected or physical_tree(r.base) != split:
-            raise RuntimeError('changed linked logs, recovered copy or interrupted source')
+        unchanged()
+        if logs != old:
+            raise RuntimeError('changed linked logs')
 
 
 def linked_damage(opts, target, change):
@@ -1370,9 +1391,9 @@ def linked_compensation(events):
         raise RuntimeError(('misordered paired publication', events))
 
 
-def linked_peer(r, trace, cmd, move, site, peer):
+def linked_peer(r, trace, cmd, move, site, peer, controls):
     # A writer targeting either stack must be excluded until the failed move is undone.
-    log, hit = r.base/'io.log', r.base/'injected'
+    log, hit = controls/'io.log', controls/'injected'
     log.write_bytes(b'')
     op, nth, _, error = site
     r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_OP=op, OV_IO_NTH=str(nth),
@@ -1420,7 +1441,9 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
     cmd = prefix + 'update-ref -m inspected ' + target + ' ' + revision
     algorithm = opts.kind.split('-')[0]
     with tempfile.TemporaryDirectory() as td:
-        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, True, seed=opts.io_seed)
+        # Keep the hit marker and trace outside the image checked before replay.
+        controls = Path(td).resolve()
+        r = overlap.Repo(controls/'fixture', opts.fori, {}, True, seed=opts.io_seed)
         r.git('worktree add -q -b linked ../linked main')
 
         def logs():
@@ -1452,10 +1475,11 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         old = logs()
         before = snapshot(same_fixture=True)
         discard = site and site[0] == 'unlink' and site[2].endswith('/tables.list.prev')
+        if site and not discard:
+            physical = physical_tree(r.base)
         if restore:
             prev = r.root/(restore[2] + '.prev')
             original = (r.root/restore[2]).read_bytes()
-            physical = physical_tree(r.base)
             result, events = paired_rename(opts.trace_env, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
             linked_trace(target, sync, events, site)
             check()
@@ -1483,7 +1507,7 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                                     'offline copy restored; source unchanged'))
         elif race:
             move, peer = race
-            result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
+            result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer, controls)
             linked_trace(target, sync, events, site)
         else:
             env = dict(r.env, OV_IO_UNLINK='1') if sync else r.env
@@ -1497,18 +1521,20 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                     meta = os.fstat(pin.fileno())
                     if (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_nlink, pin.read()) != backup or meta.st_nlink != 1:
                         raise RuntimeError('changed original linked manifest')
-                result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
+                result, events = run(opts.trace_env, controls, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
                 if site or opts.fori != opts.upstream:
                     linked_trace(target, sync, events, site)
                 if discard:
                     linked_discard(result, path, backup, target, r.b, r.a)
         # Both lists moved on a discard failure. Never repeat that update.
         if site and not discard:
+            if physical_tree(r.base) != physical:
+                raise RuntimeError('linked checkout changed before inspection; not replaying')
             check()
             now = logs()
             tip = r.oid('linked')
             unchanged = snapshot(same_fixture=True) == before
-            if result.returncode != 128 or tip != r.b or now != old or not unchanged:
+            if result.returncode != 128 or tip != r.b or now != old or not unchanged or physical_tree(r.base) != physical:
                 raise RuntimeError(('linked update first error; not replaying', result.returncode, tip,
                                     [a != b for a, b in zip(now, old, strict=True)], unchanged))
             result = r.run(cmd, exe=r.exe)
