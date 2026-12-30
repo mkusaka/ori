@@ -8,6 +8,10 @@ Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](h
 
 For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
 
+Check path writers against each live baseline. A contiguous prefix of checkpoints is not enough: removing the last stop must invalidate the archive. Require both stash reservation failures and the individual peer outcomes before crediting the path checks.
+
+For commands that consume standard input before writing a named file, hold the pipe open after the first read. Edit, replace or create the destination before EOF and check that the peer's bytes survive. Test both option orders and implicit standard input.
+
 Check all six durability partitions on each platform. Require the exact policy and method sequence, not just a nonempty log. Inspect the live trace on a mismatch: a flush must follow the final write and precede publication. Keep these results separate from interrupted writes and failed retries.
 
 For paired reftable updates, test both orders of publication. Check each damaged member and the second list draft after the first rename. Keep the failed restore separate from the failed removal of a backup after both lists have moved. Never replay a partial update just to see whether it completes.
