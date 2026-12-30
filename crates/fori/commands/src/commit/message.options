@@ -15,7 +15,7 @@
 --fixup=<commit> --squash=<commit>|prepare an autosquash commit
 --author=<identity> --date=<date>|override author or author date
 --reset-author|use the current author identity
---cleanup=<mode>|choose message cleanup rules
+--cleanup=<mode> --no-cleanup|choose or reset message cleanup rules
 --trailer <text>|append a commit trailer
 -s --signoff --no-signoff|control the sign-off trailer
 -S --gpg-sign[=<key>] --no-gpg-sign|control commit signing

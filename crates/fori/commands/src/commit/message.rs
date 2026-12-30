@@ -114,7 +114,7 @@ impl Options {
         let mut path_file = crate::add::PathFile::default();
         let mut opts =
             Self { verify: true, include_status: ctx.repo.config.boolean("commit.status", true)?, ..Self::default() };
-        let mut cleanup = ctx.repo.config.get("commit.cleanup").unwrap_or(b"default");
+        let mut cleanup = None;
         let mut iter = args.iter();
         let mut editing = None;
         let mut verbose: Option<u8> = None;
@@ -152,6 +152,7 @@ impl Options {
                                 | b"no-file"
                                 | b"no-template"
                                 | b"no-message"
+                                | b"no-cleanup"
                         ) =>
                 {
                     crate::options::no_value(&name[..end], true)?;
@@ -161,11 +162,15 @@ impl Options {
                 b"--include" | b"--no-include" => opts.include = flag == b"--include",
                 b"--dry-run" => opts.dry = true,
                 b"--status" | b"--no-status" => opts.include_status = flag == b"--status",
+                b"--no-cleanup" => cleanup = None,
                 b"--cleanup" => {
-                    let Some(value) = iter.next() else { return Ok(None) };
-                    cleanup = value.as_bytes();
+                    let Some(value) = iter.next() else {
+                        eprintln!("error: option `cleanup' requires a value");
+                        return Ok(None);
+                    };
+                    cleanup = Some(value.as_bytes());
                 }
-                value if let Some(mode) = value.strip_prefix(b"--cleanup=") => cleanup = mode,
+                value if let Some(mode) = value.strip_prefix(b"--cleanup=") => cleanup = Some(mode),
                 b"--short" | b"--porcelain" | b"--long" | b"-z" | b"--null" => {
                     opts.dry = true;
                     opts.status.push(if flag == b"--null" { "-z".into() } else { arg.clone() });
@@ -397,6 +402,7 @@ impl Options {
         opts.edit = editing.unwrap_or(
             reedit || (!explicit && opts.reuse.is_none() && !matches!(opts.autosquash, Some((Autosquash::Fixup, _)))),
         );
+        let cleanup = cleanup.or_else(|| ctx.repo.config.get("commit.cleanup")).unwrap_or(b"default");
         opts.cleanup = Cleanup::parse(cleanup, opts.edit)?;
         if opts.amend && !opts.supplied && opts.reuse.is_none() {
             opts.reuse = Some("HEAD".into());

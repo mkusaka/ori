@@ -84,17 +84,7 @@ pub(super) fn draft(raw: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn instructions(text: &mut Vec<u8>, cleanup: Cleanup) {
-    text.push(b'\n');
-    if cleanup != Cleanup::Scissors {
-        text.extend_from_slice(
-            b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ",
-        );
-        text.extend_from_slice(if cleanup == Cleanup::Strip {
-            b"ignored, and an empty message aborts the commit.\n"
-        } else {
-            b"kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n"
-        });
-    }
+    crate::commit::instructions(text, cleanup, b"#", false);
 }
 
 pub(super) fn clean(text: &mut Vec<u8>, cleanup: Cleanup, prefix: &[u8], edited: bool) {

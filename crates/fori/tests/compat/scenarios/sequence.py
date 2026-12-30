@@ -606,6 +606,125 @@ def replay_gitlink(action, advice):
     return run
 
 
+COMMIT_CUT = ' ------------------------ >8 ------------------------\n'
+
+
+def commit_verbose_cut(mode):
+    def run(r):
+        divergence(r, False)
+        prefix = '//'
+        r.setup('config', 'core.commentString', prefix)
+        args = ['-v']
+        if mode in ('configured', 'disabled'):
+            r.setup('config', 'commit.verbose', 'true')
+            args = ['--no-verbose'] if mode == 'disabled' else []
+        if mode == 'plain':
+            args = []
+        if mode in ('whitespace', 'scissors', 'verbatim', 'strip'):
+            args.append('--cleanup='+mode)
+        before = 'title\n\n// keep\nbody\n'
+        if mode in ('auto', 'auto-hook'):
+            r.setup('config', 'core.commentChar', 'auto')
+            prefix = ';'
+            before = '# title\nbody\n'
+        if mode in ('hook', 'auto-hook'):
+            hook = '#!/bin/sh\nprintf "%s\\n" "'+prefix+COMMIT_CUT.rstrip()+'" tail >>"$1"\n'
+            r.write('.git/hooks/commit-msg', hook.encode()).chmod(0o755)
+        if mode == 'first':
+            before = ''
+        marker = prefix+COMMIT_CUT
+        if mode == 'indented':
+            marker = ' '+marker
+        if mode == 'wrong':
+            marker = '#'+COMMIT_CUT
+        text = before+marker+'tail\n'
+        old = r.setup('rev-parse', 'HEAD')
+        yield step('commit', '--allow-empty', *args, '-m', before if mode in ('hook', 'auto-hook') else text)
+        assert (r.root/'.git/COMMIT_EDITMSG').read_bytes() == text.encode()
+        if mode == 'first':
+            assert r.setup('rev-parse', 'HEAD') == old
+            return
+        # A semicolon present before prefix selection is occupied; one added by a hook is not.
+        if mode in ('plain', 'disabled', 'indented', 'wrong', 'auto'):
+            before = text
+        if mode == 'strip':
+            before = 'title\n\nbody\n'
+        assert r.setup('log', '-1', '--format=%B') == before.encode()+b'\n'
+    return run
+
+
+def commit_verbose_draft(mode):
+    def run(r):
+        divergence(r, False)
+        r.env['GIT_EDITOR'] = ':'
+        r.setup('config', 'core.commentString', 'auto' if mode == 'auto' else '//')
+        prefix = b';' if mode == 'auto' else b'//'
+        if mode not in ('unstaged', 'empty'):
+            r.write('file', b'# staged\n')
+            r.setup('add', 'file')
+        if mode not in ('staged', 'empty'):
+            r.write('file', b'# unstaged\n')
+        args = ['--cleanup=scissors'] if mode == 'scissors' else []
+        yield step('commit', '--allow-empty', '-evv', *args, '-m', '# keep\nbody')
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        assert draft.count(prefix+COMMIT_CUT.encode()) == 1
+        patch = draft.split(b'Everything below it will be ignored.\n', 1)[1]
+        staged = prefix+b'\n'+prefix+b' Changes to be committed:\ndiff --git c/file i/file\n'
+        unstaged = prefix+b' --------------------------------------------------\n'+prefix+b' Changes not staged for commit:\ndiff --git i/file w/file\n'
+        assert (staged in patch) == (mode not in ('empty', 'unstaged'))
+        assert (unstaged in patch) == (mode not in ('empty', 'staged'))
+        if mode == 'auto':
+            assert b'+# staged\n' in patch and b'+# unstaged\n' in patch
+        assert r.setup('log', '-1', '--format=%B') == b'# keep\nbody\n\n'
+    return run
+
+
+def commit_instruction(mode, allow):
+    def run(r):
+        divergence(r, False)
+        r.env['GIT_EDITOR'] = ':'
+        r.setup('config', 'core.commentString', '//')
+        yield step('commit', '-e', '--allow-empty', '--cleanup='+mode, '-m', 'title',
+                   *(['--allow-empty-message'] if allow else []))
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        assert (b'// An empty message aborts the commit.\n' in draft) == (not allow)
+        assert r.setup('log', '-1', '--format=%B') == draft+b'\n'
+    return run
+
+
+def commit_pick_cut(mode):
+    def run(r):
+        divergence(r, True)
+        r.env['GIT_EDITOR'] = ':'
+        r.setup('config', 'core.commentString', '//')
+        if mode == 'existing':
+            r.setup('config', 'commit.cleanup', 'scissors')
+        assert r.call(r.git, ('cherry-pick', 'topic'))[0] == 1
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        yield step('commit', '--cleanup=scissors', *(['-v'] if mode == 'verbose' else []))
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        cut = b'//'+COMMIT_CUT.encode()
+        assert draft.count(cut) == 1 and draft.index(cut) < draft.index(b'It looks like')
+        expected = b'topic\n' if mode == 'existing' else b'topic\n\n// Conflicts:\n//\tfile\n'
+        assert r.setup('log', '-1', '--format=%B') == expected+b'\n'
+        assert r.setup('show', 'HEAD:file') == b'resolved\n'
+    return run
+
+
+def commit_cleanup_reset(r):
+    divergence(r, False)
+    r.setup('config', 'commit.cleanup', 'strip')
+    for args in (['--cleanup'], ['--no-cleanup=x']):
+        before = r.state(raw=True)
+        yield step('commit', '--allow-empty', '-m', 'invalid', *args)
+        assert r.state(raw=True) == before
+    yield step('commit', '--allow-empty', '--cleanup=verbatim', '--no-cleanup', '-m', 'title\n# hidden')
+    assert r.setup('log', '-1', '--format=%B') == b'title\n\n'
+    yield step('commit', '--allow-empty', '--no-cleanup', '--cleanup', 'whitespace', '-m', 'title\n# retained')
+    assert r.setup('log', '-1', '--format=%B') == b'title\n# retained\n\n'
+
+
 def commit_draft_setup(r):
     r.setup('commit', '--allow-empty', '-qm', 'base')
     r.setup('config', 'commit.template', 'config')
@@ -6357,6 +6476,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.commit-noedit-'+k: commit_unedited_template(k) for k in ('unchanged', 'allow', 'verbatim',
              'strip', 'hook', 'signoff', 'signoff-only')},
          'sequence.commit-filename-errors': commit_filename_errors,
+         **{'sequence.commit-cut-'+k: commit_verbose_cut(k) for k in ('configured', 'disabled', 'plain', 'strip',
+             'whitespace', 'scissors', 'verbatim', 'first', 'wrong', 'indented', 'hook', 'auto', 'auto-hook')},
+         **{'sequence.commit-verbose-'+k: commit_verbose_draft(k) for k in ('auto', 'staged', 'unstaged', 'empty', 'both', 'scissors')},
+         **{'sequence.commit-instructions-'+k: commit_instruction(k, False) for k in ('whitespace', 'verbatim')},
+         **{'sequence.commit-instructions-allow-'+k: commit_instruction(k, True) for k in ('whitespace', 'verbatim')},
+         **{'sequence.commit-pick-cut-'+k: commit_pick_cut(k) for k in ('new', 'existing', 'verbose')},
+         'sequence.commit-cleanup-reset': commit_cleanup_reset,
          **{'sequence.commit-source-preview-'+k: commit_source_preview(k) for k in ('only', 'staged', 'selected', 'cleared')},
          'sequence.commit-partial-merge': commit_partial_pending('merge'),
          'sequence.commit-partial-pick': commit_partial_pending('cherry-pick'),

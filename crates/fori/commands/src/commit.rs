@@ -2,7 +2,9 @@
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
-pub(crate) use editor::{append_cut, cut_at, draft_prefix, message_is_empty, read_template, untouched, warn_auto};
+pub(crate) use editor::{
+    append_cut, cut_at, draft_prefix, instructions, message_is_empty, read_template, untouched, warn_auto,
+};
 mod maintenance;
 pub(crate) use maintenance::Auto;
 mod message;
@@ -393,7 +395,7 @@ fn record<H: HashKind>(
     let encoding = encoding.map(<[u8]>::to_vec);
     let mut editor = editor::Editor::prepare(ctx, opts)?;
     let automatic = editor::automatic(ctx);
-    let mut strip_prefix = if !opts.edit && opts.cleanup == message::Cleanup::Strip {
+    let mut cleanup_prefix = if !opts.edit && (opts.cleanup == message::Cleanup::Strip || opts.verbose > 0) {
         Some(crate::config::editor::comment(ctx)?.to_vec())
     } else {
         None
@@ -508,8 +510,16 @@ fn record<H: HashKind>(
         }
     };
     // squash_message already appended MERGE_MSG before cleaning the combined draft.
+    let mut has_cut = false;
     if merge_message && !squash {
-        reused = Some(crate::effects::message::Message::merge_text(ctx)?);
+        let text = crate::effects::message::Message::merge_text(ctx)?;
+        // Git checks the existing MERGE_MSG before selecting an automatic prefix.
+        if opts.cleanup == message::Cleanup::Scissors
+            && let Some(editor) = &editor
+        {
+            has_cut = cut_at(&text, &editor.prefix) < text.len();
+        }
+        reused = Some(text);
     }
     // A template supplies the draft and hook source even with --no-edit.
     let template = if reused.is_some() || opts.supplied || opts.reuse.is_some() {
@@ -606,7 +616,7 @@ fn record<H: HashKind>(
     }
     // Prepare optional status text before reserving either index: unsupported
     // display modes must not be discovered after a hook or object write.
-    let (mut draft, mut comments) = if let Some(editor) = &editor
+    let mut draft = if let Some(editor) = &editor
         && opts.paths.is_empty()
         && !opts.interactive
         && !opts.patch
@@ -614,7 +624,7 @@ fn record<H: HashKind>(
     {
         editor.status(ctx, opts, old_tree, &author, &committer)?
     } else {
-        (Vec::new(), 0)
+        editor::Draft::default()
     };
     let mut blobs = summary::Blobs::default();
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
@@ -643,13 +653,13 @@ fn record<H: HashKind>(
     // Render the checked candidate, without publishing it before the editor.
     if opts.all
         && replay.is_some()
-        && !draft.is_empty()
+        && !draft.comments.is_empty()
         && let (Some(editor), Some(lock)) = (&editor, &candidate.lock)
     {
         let original = std::mem::replace(&mut ctx.repo.layout.index_file, lock.path().to_owned());
         let staged = editor.status(ctx, opts, old_tree, &author, &committer);
         ctx.repo.layout.index_file = original;
-        (draft, comments) = staged?;
+        draft = staged?;
     }
     ctx.author_env = Some(author_env);
     let layout = &ctx.repo.layout;
@@ -688,16 +698,15 @@ fn record<H: HashKind>(
             }
         };
         if let Some(editor) = &mut editor {
-            editor.set_prefix(ch, &mut draft[..comments]);
-        } else if strip_prefix.is_some() {
-            strip_prefix = Some(vec![ch]);
+            editor.set_prefix(ch, &mut draft.comments);
+        } else if cleanup_prefix.is_some() {
+            cleanup_prefix = Some(vec![ch]);
         }
     }
     if let Some(editor) = &editor
         && opts.include_status
     {
-        editor.instructions(&mut message, opts);
-        message.extend_from_slice(&draft);
+        editor.append_status(&mut message, opts, draft, has_cut);
     }
     let draft = crate::effects::message::Message::commit(ctx, &message)?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
@@ -751,24 +760,23 @@ fn record<H: HashKind>(
         lock.seal_edit()?;
     }
     let mut message = draft.read()?;
-    if let Some(editor) = editor {
-        if opts.cleanup == message::Cleanup::Scissors || opts.verbose > 0 {
-            message.truncate(cut_at(&message, &editor.prefix));
-        }
-        if opts.cleanup == message::Cleanup::Strip {
-            strip_prefix = Some(editor.prefix);
-        }
+    let cleanup_prefix = editor.map(|e| e.prefix).or(cleanup_prefix);
+    if (opts.cleanup == message::Cleanup::Scissors || opts.verbose > 0)
+        && let Some(prefix) = &cleanup_prefix
+    {
+        message.truncate(cut_at(&message, prefix));
     }
     if message.contains(&0) {
         return Err(Error::invalid("NUL in commit message"));
     }
     if opts.cleanup != message::Cleanup::Verbatim {
         let raw = std::mem::take(&mut message);
-        crate::config::editor::strip(&raw, strip_prefix.as_deref(), &mut message);
+        let strip_prefix = if opts.cleanup == message::Cleanup::Strip { cleanup_prefix.as_deref() } else { None };
+        crate::config::editor::strip(&raw, strip_prefix, &mut message);
         if !opts.allow_empty_message
             && let Some(initial) = &template
             && !initial.is_empty()
-            && untouched(&message, initial, strip_prefix.as_deref())
+            && untouched(&message, initial, strip_prefix)
         {
             let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
             return Ok(ExitStatus::Failure);

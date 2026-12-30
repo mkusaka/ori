@@ -157,6 +157,37 @@ pub(crate) fn untouched(message: &[u8], template: &[u8], comment: Option<&[u8]>)
     message.strip_prefix(initial.as_slice()).is_some_and(message_is_empty)
 }
 
+pub(crate) fn instructions(text: &mut Vec<u8>, mode: Cleanup, prefix: &[u8], allow_empty: bool) {
+    text.push(b'\n');
+    if mode == Cleanup::Scissors {
+        return;
+    }
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(b" Please enter the commit message for your changes. Lines starting\n");
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(b" with '");
+    text.extend_from_slice(prefix);
+    if mode != Cleanup::Strip {
+        text.extend_from_slice(b"' will be kept; you may remove them yourself if you want to.\n");
+        if !allow_empty {
+            text.extend_from_slice(prefix);
+            text.extend_from_slice(b" An empty message aborts the commit.\n");
+        }
+    } else if allow_empty {
+        text.extend_from_slice(b"' will be ignored.\n");
+    } else {
+        text.extend_from_slice(b"' will be ignored, and an empty message aborts the commit.\n");
+    }
+}
+
+// Keep raw patches out of automatic comment-prefix substitution.
+#[derive(Default)]
+pub(super) struct Draft {
+    pub(super) comments: Vec<u8>,
+    staged: Vec<u8>,
+    unstaged: Vec<u8>,
+}
+
 pub(super) struct Editor {
     program: OsString,
     pub(super) prefix: Vec<u8>,
@@ -189,9 +220,9 @@ impl Editor {
         old_tree: Option<fori_core::Id<H>>,
         author: &[u8],
         committer: &[u8],
-    ) -> Result<(Vec<u8>, usize)> {
+    ) -> Result<Draft> {
         if !opts.include_status {
-            return Ok((Vec::new(), 0));
+            return Ok(Draft::default());
         }
         let mut out = Vec::new();
         out.extend_from_slice(&self.prefix);
@@ -235,36 +266,29 @@ impl Editor {
         if opts.verbose > 0 && opts.cleanup != Cleanup::Scissors {
             append_cut(&mut out, &self.prefix);
         }
-        // Automatic prefix selection must never rewrite the verbose patch.
-        let comments = out.len();
+        let mut draft = Draft { comments: out, ..Draft::default() };
         if opts.verbose > 0 {
             let twice = opts.verbose > 1;
             let baseline = match old_tree {
                 Some(id) => id,
                 None => fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?,
             };
-            if twice {
-                out.extend_from_slice(b"Changes to be committed:\n");
-            }
-            crate::diff_tree::status_patch(ctx, !opts.all, twice, Some(baseline), &mut out)?;
+            crate::diff_tree::status_patch(ctx, !opts.all, twice, Some(baseline), &mut draft.staged)?;
             if twice && !opts.all {
-                let mut unstaged = Vec::new();
-                crate::diff_tree::status_patch::<H>(ctx, false, true, None, &mut unstaged)?;
-                if !unstaged.is_empty() {
-                    out.extend_from_slice(
-                        b"--------------------------------------------------\nChanges not staged for commit:\n",
-                    );
-                    out.extend_from_slice(&unstaged);
-                }
+                crate::diff_tree::status_patch::<H>(ctx, false, true, None, &mut draft.unstaged)?;
             }
         }
-        Ok((out, comments))
+        Ok(draft)
     }
-    pub(super) fn instructions(&self, text: &mut Vec<u8>, opts: &Options) {
+    pub(super) fn append_status(&self, text: &mut Vec<u8>, opts: &Options, draft: Draft, has_cut: bool) {
         if !text.is_empty() && !text.ends_with(b"\n") {
             text.push(b'\n');
         }
+        let add_cut = opts.cleanup == Cleanup::Scissors && !has_cut;
         if opts.picked {
+            if add_cut {
+                append_cut(text, &self.prefix);
+            }
             for line in [
                 "",
                 " It looks like you may be committing a cherry-pick.",
@@ -278,23 +302,25 @@ impl Editor {
             }
             text.push(b'\n');
         }
-        text.push(b'\n');
-        if opts.cleanup == Cleanup::Scissors {
+        instructions(text, opts.cleanup, &self.prefix, opts.allow_empty_message);
+        if !opts.picked && add_cut {
             append_cut(text, &self.prefix);
-            return;
         }
-        text.extend_from_slice(&self.prefix);
-        text.extend_from_slice(b" Please enter the commit message for your changes. Lines starting\n");
-        text.extend_from_slice(&self.prefix);
-        text.extend_from_slice(b" with '");
-        text.extend_from_slice(&self.prefix);
-        text.extend_from_slice(if opts.cleanup != Cleanup::Strip {
-            b"' will be kept; you may remove them yourself if you want to.\n"
-        } else if opts.allow_empty_message {
-            b"' will be ignored.\n"
-        } else {
-            b"' will be ignored, and an empty message aborts the commit.\n"
-        });
+        text.extend_from_slice(&draft.comments);
+        if opts.verbose > 1 && !draft.staged.is_empty() {
+            text.extend_from_slice(&self.prefix);
+            text.push(b'\n');
+            text.extend_from_slice(&self.prefix);
+            text.extend_from_slice(b" Changes to be committed:\n");
+        }
+        text.extend_from_slice(&draft.staged);
+        if !draft.unstaged.is_empty() {
+            text.extend_from_slice(&self.prefix);
+            text.extend_from_slice(b" --------------------------------------------------\n");
+            text.extend_from_slice(&self.prefix);
+            text.extend_from_slice(b" Changes not staged for commit:\n");
+            text.extend_from_slice(&draft.unstaged);
+        }
     }
     pub(super) fn run(&self, ctx: &Context<'_>, index: &Path, path: &Path) -> Result<bool> {
         if self.program == ":" {
