@@ -110,11 +110,14 @@ impl<'a> Atom<'a> {
                 }
                 true
             }
-            b"ahead-behind" => {
+            b"ahead-behind" | b"is-base" => {
                 if arg.is_empty() {
-                    return Err(Error::invalid("expected format: %(ahead-behind:<committish>)"));
+                    return Err(Error::invalid(format!(
+                        "expected format: %({}:<committish>)",
+                        String::from_utf8_lossy(key)
+                    )));
                 }
-                !peel
+                true
             }
             b"describe" => {
                 let mut rest = arg;
@@ -139,7 +142,6 @@ impl<'a> Atom<'a> {
             }
             b"objecttype" | b"deltabase" | b"HEAD" | b"tag" | b"type" | b"object" | b"body" | b"worktreepath"
             | b"numparent" => arg.is_empty(),
-            b"is-base" => !peel && !arg.is_empty(),
             b"raw" => matches!(arg, b"" | b"size"),
             b"contents" if arg.starts_with(b"trailers") => return Err(invalid_arg(arg)),
             b"contents" => {

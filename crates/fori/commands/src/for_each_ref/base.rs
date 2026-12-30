@@ -1,8 +1,21 @@
 //! %(is-base) compares first-parent chains, not general reachability.
-use super::{Context, Error, HashKind, Id, ObjectKind, Result, Row, format, ranges, revision};
+use super::{Context, Error, HashKind, Id, ObjectKind, Result, Row, ranges, revision};
 use fori_history::{History, Position, Tag};
 use fori_odb::ObjectStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
+    if arg.starts_with(b":/") {
+        return ranges::commit(ctx, store, arg);
+    }
+    let rev = revision::display_commit(ctx, arg, store)?;
+    let (id, kind) = fori_history::peel(store, rev.id, fori_history::Peel::Tags, &mut Vec::new())?;
+    if kind != ObjectKind::Commit {
+        eprintln!("error: object {id} is a {}, not a commit", kind.name());
+        return Err(Error::invalid("expected commit"));
+    }
+    Ok(id)
+}
 
 fn candidate<H: HashKind>(store: &ObjectStore<H>, mut id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
     let mut declared: Option<ObjectKind> = None;
@@ -40,7 +53,7 @@ fn parent<H: HashKind>(history: &mut History<'_, H>, pos: Position) -> Result<Op
 pub(super) fn select<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
-    format: &format::Format<'_>,
+    queries: BTreeMap<&[u8], Id<H>>,
     rows: &[Row<'_, H>],
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
     let mut selected = BTreeMap::new();
@@ -54,9 +67,7 @@ pub(super) fn select<H: HashKind>(
     }
     let mut distance = HashMap::new();
     let mut seen = HashSet::new();
-    for atom in format.atoms().filter(|atom| atom.key == b"is-base") {
-        let id = revision::resolve_in(ctx, atom.arg, store)?.id;
-        let id = fori_history::peel(store, id, fori_history::Peel::To(ObjectKind::Commit), &mut buf)?.0;
+    for (arg, id) in queries {
         distance.clear();
         seen.clear();
         let mut next = Some(history.position(id)?);
@@ -90,7 +101,7 @@ pub(super) fn select<H: HashKind>(
             }
         }
         if let Some(name) = winner {
-            selected.insert(atom.arg.to_vec(), name.to_vec());
+            selected.insert(arg.to_vec(), name.to_vec());
         }
     }
     Ok(selected)
