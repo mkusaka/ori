@@ -17,6 +17,27 @@ JOB = dict(id=1, run_id=2, run_attempt=1, name='trial', labels=['linux'], runner
            started_at=START, completed_at=END, steps=[OPEN])
 
 
+class Transfers(unittest.TestCase):
+    def test_pack_and_restore_include_digest_time_but_not_trials(self):
+        for clients in ('static clients', 'interposable clients', 'the release client', 'native clients'):
+            self.assertEqual(stage(f'Restore {clients} and install runtime dependencies'), 'setup')
+        for first in ('compat_clients.sh restore-static', 'transfer.sh restore upstream.tar'):
+            self.assertEqual(stage('Run bash crates/fori/ci/' + first), 'setup')
+        for name in ('Pack the regular release for timed races and interruptions',
+                     'Pack the interposable client and its HTTP sibling',
+                     'Preserve the resolved executable path used by work counts',
+                     'Run cli=$(realpath "$FORI")'):
+            self.assertEqual(stage(name), 'artifacts')
+        self.assertEqual(stage('Restore a repository'), 'other')
+
+    def test_io_compile_and_volume_checks_are_not_restore_time(self):
+        self.assertEqual(stage('Run # Direct Linux syscalls and static binaries bypass LD_PRELOAD.'), 'build')
+        self.assertEqual(stage('Check both loaders before publishing the I/O clients'), 'checks')
+        self.assertEqual(stage('Recover from kernel ENOSPC on a private filesystem'), 'checks')
+        for op in ('add', 'commit', 'stash'):
+            self.assertEqual(stage(f'Interrupt {op} blob workers and publication'), 'checks')
+
+
 class Queue(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

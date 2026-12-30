@@ -242,7 +242,11 @@ number of green jobs. Each report lists closed assigned jobs longest first:
 - `setup`, `native` (the local CI action), `cache/post`, `artifacts`, `build`
   and `checks` use known step names. For sequence interruptions the producer
   build includes packing, setup includes client restoration and checks include
-  the nested trace uploads. `other` includes unrecognized trial steps. Inspect
+  the nested trace uploads. Separate mixed and static archive packaging
+  steps count as `artifacts`. Their restore steps include runtime setup.
+  SHA-256 work is included in those steps, not a separate charge. The I/O
+  compile counts as `build`, loader and volume trials as `checks`.
+  `other` includes unrecognized trial steps. Inspect
   `longest` for the slowest closed step. Overlaps count once in step order;
   `gap` includes missing timings and any tail after a lost connection.
 - Optional full timestamped logs named `JOB_ID.log` beside the JSON give
@@ -395,7 +399,21 @@ architecture and tool script hash. A failed-only rerun skips a successful
 planning job, so it cannot warm a missing cache. Check for a compatible
 entry from another plan before retrying those shares.
 
-For mixed and static-tool jobs, `transfer.sh` records the producer's OS,
+For mixed and static-tool jobs, `transfer.sh` hashes the finished tar and
+publishes its SHA-256 as a job output. Compare the `Transfer SHA-256:` lines
+on both machines. The consumer requires the output from its direct producer
+before inspecting the tar. A missing or different value fails the restore;
+do not fill it in from the downloaded archive. Effects builds in the plan
+job alone. Other mixed jobs get a digest from one platform build, not from
+the plan, a stopped-stash build or a volume trial. Combining two digests
+also fails. The standalone volume builds locally without this transfer.
+
+This binds the whole tar, including `client-origin` and Git, not a separately
+downloaded client archive such as `fori.tar`. It is not a signature, a check
+on the producer itself or a claim about test results. Compare exact run,
+head and job identities separately. Earlier runs lack these transfer lines.
+
+`transfer.sh` records the producer's OS,
 architecture and a hash of its home directory in `client-origin`. If the
 platform matches but the home directory changes, the consumer keeps the
 native clients and builds the pinned Git locally. Its helpers and templates

@@ -31,6 +31,7 @@ class RunnerTransfer(unittest.TestCase):
         (self.work / 'stopped').mkdir()
         self.executable(self.work / 'stopped/fori')
         self.calls = self.root / 'calls'
+        self.digests = {}
         setup = self.root / 'crates/fori/ci/upstream.sh'
         setup.parent.mkdir(parents=True)
         setup.write_text('''set -eu
@@ -54,11 +55,108 @@ fi
         path.write_text(path.name)
         path.chmod(0o755)
 
-    def transfer(self, *args, home=None, success=True):
+    def transfer(self, *args, home=None, success=True, expected=None, **extra):
+        mode, name = args[:2]
+        output = self.root / 'outputs'
+        output.write_text('')
+        if expected is None and mode != 'pack':
+            expected = self.digests[name]
+        env = dict(os.environ, HOME=str(home or self.home), RUNNER_TEMP=str(self.root),
+                   GITHUB_OUTPUT=str(output), FORI_TRANSFER_SHA256=expected or '')
         result = subprocess.run(['bash', SCRIPT.with_name('transfer.sh'), *args], cwd=self.root,
-                                env=dict(os.environ, HOME=str(home or self.home), RUNNER_TEMP=str(self.root)),
-                                capture_output=True)
+                                env={**env, **extra}, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+        if mode == 'pack' and success:
+            digest = hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+            self.assertEqual(output.read_text(), 'transfer=' + digest + '\n')
+            self.digests[name] = digest
+            expected = digest
+        else:
+            self.assertEqual(output.read_text(), '')
+        if success:
+            self.assertIn(f'Transfer SHA-256: {expected}  {Path(name).name}\n', result.stdout)
+        return result.stderr
+
+    def test_transfer_steps_publish_and_consume_direct_job_outputs(self):
+        workflows = SCRIPT.parents[3] / '.github/workflows'
+        for filename, producers, consumers in [('fori-mixed.yml', 4, 4), ('fori.yml', 1, 1)]:
+            workflow = (workflows / filename).read_text()
+            steps = workflow.split('\n      - ')
+            packs = [s for s in steps if 'ci/transfer.sh pack ' in s]
+            restores = [s for s in steps if 'ci/transfer.sh restore' in s]
+            self.assertEqual(len(packs), producers)
+            self.assertEqual(len(restores), consumers)
+            for step in packs:
+                self.assertIn('id: package\n', step)
+            self.assertIn('transfer: ${{ steps.package.outputs.transfer }}', workflow)
+            self.assertIn("FORI_TRANSFER_SHA256: ${{ join(needs.*.outputs.transfer, '') }}", workflow)
+            for step in restores:
+                self.assertRegex(step, r'env: (?:[&*]transfer-input|&upstream-transfer)\n')
+            if filename == 'fori.yml':
+                self.assertIn('run: *restore-static\n        env: *upstream-transfer', workflow)
+            else:
+                self.assertIn('id: package\n        run: *pack-release', workflow)
+                self.assertEqual(workflow.count('outputs: *transfer-output'), 7)
+
+    def test_replaced_archive_with_same_platform_and_prefix_stops_before_tar(self):
+        for name in ('io.tar', 'replacement.tar'):
+            self.transfer('pack', name, '-C', self.client, 'fori', 'fori-http')
+            (self.client / 'fori-http').write_text('different helper')
+        (self.root / 'replacement.tar').replace(self.root / 'io.tar')
+        self.work.rename(self.root / 'old')
+        tar = self.root / 'tar'
+        tar.write_text('#!/bin/sh\ntouch ran-tar\nexit 42\n')
+        tar.chmod(0o755)
+        path = str(self.root) + os.pathsep + os.environ['PATH']
+        for home in (self.home, self.root / 'foreign'):
+            error = self.transfer('restore', 'io.tar', home=home, success=False, PATH=path)
+            self.assertIn('does not match the producer', error)
+            self.assertFalse((home / 'fori-work').exists())
+        self.assertFalse((self.root / 'ran-tar').exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_missing_malformed_or_multiple_outputs_never_restore(self):
+        self.transfer('pack', 'clients.tar', 'fori')
+        self.work.rename(self.root / 'old')
+        digest = self.digests['clients.tar']
+        for value in ('', digest[:8], digest + '\n', digest + digest, '*'):
+            with self.subTest(value=value):
+                self.transfer('restore-sequence', 'clients.tar', expected=value, success=False)
+                self.assertFalse(self.work.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_sequence_producer_uses_absolute_path_but_consumer_uses_basename(self):
+        archive = self.root / 'clients.tar'
+        self.transfer('pack', archive, 'fori')
+        self.work.rename(self.root / 'old')
+        self.transfer('restore-sequence', archive.name, expected=self.digests[archive])
+        self.assertEqual(self.calls.read_text(), 'verify\n')
+
+    def test_failed_pack_or_hash_cannot_publish_a_transfer(self):
+        self.transfer('pack', 'missing.tar', 'absent', success=False)
+        hasher = self.root / 'shasum'
+        hasher.write_text('#!/bin/sh\necho "' + 'a' * 64 + '  -"\nexit 42\n')
+        hasher.chmod(0o755)
+        path = str(self.root) + os.pathsep + os.environ['PATH']
+        self.transfer('pack', 'bad.tar', 'fori', success=False, PATH=path)
+        self.work.rename(self.root / 'old')
+        self.transfer('restore', 'bad.tar', expected='a' * 64, success=False, PATH=path)
+        self.assertFalse(self.work.exists())
+
+    def test_existing_archive_and_link_are_not_replaced_or_restored(self):
+        self.transfer('pack', 'writers.tar', 'fori')
+        archive = self.root / 'writers.tar'
+        saved = archive.read_bytes()
+        link = self.root / 'link.tar'
+        link.symlink_to(archive)
+        os.mkfifo(self.root / 'pipe.tar')
+        (self.root / 'dangling.tar').symlink_to('missing')
+        for name in (archive.name, link.name, 'dangling.tar', 'pipe.tar'):
+            self.transfer('pack', name, success=False)
+            self.assertEqual(archive.read_bytes(), saved)
+        self.work.rename(self.root / 'old')
+        self.transfer('restore', link.name, expected=self.digests[archive.name], success=False)
+        self.assertFalse(self.work.exists())
 
     def test_all_consumers_restore_only_local_prefix_git(self):
         layouts = {'upstream.tar': (), 'clients.tar': ('fori',), 'writers.tar': ('fori',),
@@ -111,7 +209,9 @@ fi
                 (old / 'client-origin').write_text(marker)
                 files.append('client-origin')
             subprocess.run(['tar', '-cf', 'clients.tar', '-C', 'old', *files], cwd=self.root, check=True)
-            self.transfer('restore-sequence', 'clients.tar', success=False)
+            # Match the altered bytes so this still exercises origin validation.
+            digest = hashlib.sha256((self.root / 'clients.tar').read_bytes()).hexdigest()
+            self.transfer('restore-sequence', 'clients.tar', expected=digest, success=False)
             self.assertFalse(self.work.exists())
         self.assertFalse(self.calls.exists())
 
@@ -131,6 +231,7 @@ fi
 ''')
         tar.chmod(0o755)
         env = dict(os.environ, HOME=str(home), REAL_TAR=shutil.which('tar'),
+                   FORI_TRANSFER_SHA256=self.digests['clients.tar'],
                    PATH=str(self.root) + os.pathsep + os.environ['PATH'])
         result = subprocess.run(['/bin/bash', SCRIPT.with_name('transfer.sh'), 'restore', 'clients.tar'],
                                 cwd=self.root, env=env, capture_output=True)
@@ -144,7 +245,9 @@ fi
         subprocess.run(['tar', '-xf', 'writers.tar', '-C', 'old', 'client-origin'], cwd=self.root, check=True)
         subprocess.run(['tar', '-cf', 'writers.tar', '-C', 'old', 'client-origin', 'fori'],
                        cwd=self.root, check=True)
-        self.transfer('restore', 'writers.tar', success=False)
+        digest = hashlib.sha256((self.root / 'writers.tar').read_bytes()).hexdigest()
+        self.transfer('restore', 'writers.tar', expected=digest, success=False)
+        self.assertTrue(self.work.is_dir())
         self.assertFalse(self.calls.exists())
 
 

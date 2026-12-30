@@ -5,15 +5,32 @@ work=$HOME/fori-work
 archive=$2
 platform=$(uname -sm)
 prefix=$(printf '%s' "$HOME" | git hash-object --stdin)
+archive_digest() {
+  test -f "$archive" && test ! -L "$archive" || exit 1
+  local sum
+  sum=$(shasum -a 256 < "$archive")
+  digest=${sum%% *}
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+  printf 'Transfer SHA-256: %s  %s\n' "$digest" "${archive##*/}"
+}
 case $1 in
   pack)
     shift 2
     test -x "$work/upstream-install/bin/git"
     stage=$(mktemp -d "$RUNNER_TEMP/transfer.XXXXXXXX")
     printf '%s\n' "$platform" "$prefix" > "$stage/client-origin"
-    tar -cf "$archive" -C "$stage" client-origin -C "$work" upstream-install "$@"
+    [[ ! -e $archive && ! -L $archive ]] || exit 1
+    set -o noclobber
+    tar -cf - -C "$stage" client-origin -C "$work" upstream-install "$@" > "$archive"
+    archive_digest
+    echo "transfer=$digest" >> "$GITHUB_OUTPUT"
     ;;
   restore|restore-sequence)
+    archive_digest
+    if [[ $digest != "${FORI_TRANSFER_SHA256:-}" ]]; then
+      echo 'Transfer does not match the producer output' >&2
+      exit 1
+    fi
     origin=$(tar -xOf "$archive" client-origin)
     if [[ ${origin%%$'\n'*} != "$platform" ]]; then
       echo 'Client platform changed; rebuild the producer on the selected platform.' >&2
