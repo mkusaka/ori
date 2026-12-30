@@ -167,10 +167,13 @@ def git_outputs(proc, site, outputs, actual):
                               'membership differs', actual[2][:4] != result[:4]))
 
 
-def next_gc(copy, command, data, first, algo):
+def next_gc(copy, command, data, first, algo, source, original):
     check(writers.retry_state(copy, algo) == first, 'changed next GC input')
+    gc_faults.check_copy(original, copy.root)
+    gc_faults.check_source(original, source)
     proc = copy.run(command, data, exe=copy.exe)
     check(not proc.returncode, ('next GC failed', proc.returncode))
+    gc_faults.check_source(original, source)
 
 
 def run(base, algo):
@@ -211,8 +214,10 @@ def run(base, algo):
 
     def recover(directory, repo, expired, visible, layers):
         first = writers.retry_state(repo, algo)
+        original_input = gc_faults.physical(repo.root)
         expected = initial[:2] + (visible, initial[3])
         repaired = late.maintenance(directory, repo, algo, names, expected)
+        gc_faults.check_source(original_input, repo.root)
         if repo.exe == FORI:
             expiry.check_passes(seed_stack, repaired, expired)
             check(expiry.ranges(repaired) == ((1, 4), (5, 4 + len(expired))), 'wrong repaired prefix')
@@ -222,7 +227,7 @@ def run(base, algo):
         for i, tool in enumerate((GIT, FORI)):
             copy = Repo(directory / f'next-{i}', tool, {}, True, seed=repo)
             held = upkeep.private_stamp(expiry.peer(copy))
-            next_gc(copy, command, data, first, algo)
+            next_gc(copy, command, data, first, algo, repo.root, original_input)
             physical, _, _ = expiry.inspect(copy, held, initial, names, original, complete=True)
             if repo.exe == FORI:
                 expiry.check_passes(seed_stack, physical, expired, retry=True)

@@ -247,8 +247,15 @@ class Expiry(unittest.TestCase):
 
     def test_recovery_rejects_repaired_input_and_failed_next_gc(self):
         import gc_recovery as recovery
-        repo = SimpleNamespace(exe='client', run=Mock(return_value=SimpleNamespace(returncode=128)))
-        args = repo, 'gc --quiet', b'', self.once, 'sha1'
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        source = Path(tmp.name)/'source'
+        copy = Path(tmp.name)/'copy'
+        for root in (source, copy):
+            root.mkdir()
+            (root/'object').write_bytes(b'original')
+        repo = SimpleNamespace(root=copy, exe='client', run=Mock(return_value=SimpleNamespace(returncode=128)))
+        args = repo, 'gc --quiet', b'', self.once, 'sha1', source, gc.physical(source)
         with patch.object(writers, 'retry_state', return_value=self.clean):
             with self.assertRaisesRegex(AssertionError, 'changed next GC input'):
                 recovery.next_gc(*args)
@@ -257,6 +264,22 @@ class Expiry(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'next GC failed'):
                 recovery.next_gc(*args)
             repo.run.assert_called_once_with('gc --quiet', b'', exe='client')
+            repo.run.reset_mock()
+            (copy/'object').write_bytes(b'different encoding')
+            with self.assertRaisesRegex(RuntimeError, 'changed or reused GC recovery input'):
+                recovery.next_gc(*args)
+            repo.run.assert_not_called()
+            (copy/'object').write_bytes(b'original')
+
+            def disturb(*a, **kw):
+                replacement = source/'peer'
+                replacement.write_bytes(b'original')
+                replacement.replace(source/'object')
+                return SimpleNamespace(returncode=0)
+
+            repo.run.side_effect = disturb
+            with self.assertRaisesRegex(RuntimeError, 'changed interrupted source'):
+                recovery.next_gc(*args)
 
     def test_supplement_never_replaces_ordinary_verdicts(self):
         import faults

@@ -542,6 +542,9 @@ def paired(r, writer, cmd, clean, algorithm):
         for key in interrupted.keys() | clean.keys():
             if key != 'references' and not key.startswith((ROOT, 'repo/.git/BISECT_')) and interrupted.get(key) != clean.get(key):
                 raise RuntimeError(('bisect changed unrelated state before retry', key))
+    if writer == 'gc-full':
+        import gc_faults
+        original = gc_faults.physical(r.root)
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
@@ -551,6 +554,9 @@ def paired(r, writer, cmd, clean, algorithm):
             other = peer.dot/'reftable'/path.name
             if path.is_file() and (path.read_bytes() != other.read_bytes() or path.stat().st_mode != other.stat().st_mode):
                 raise RuntimeError('copied interrupted stack changed')
+        if writer == 'gc-full':
+            gc_faults.check_copy(original, copy)
+            gc_faults.check_source(original, r.root)
         r.git(cmd, cwd=copy)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
@@ -560,8 +566,10 @@ def paired(r, writer, cmd, clean, algorithm):
         if members(oracle) != retry or oracle['references'] != clean['references']:
             raise RuntimeError('Git retry did not publish the predicted stack')
         logs = r.git('reflog show --all --format=%gD:%H:%gs', cwd=copy)
-        if writer == 'gc-full' and logs:
-            raise RuntimeError('expired Git logs still visible')
+        if writer == 'gc-full':
+            gc_faults.check_source(original, r.root)
+            if logs:
+                raise RuntimeError('expired Git logs still visible')
     return retry, logs
 
 

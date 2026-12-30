@@ -175,11 +175,16 @@ def maintenance(r, algorithm, first):
     # Never let the maintenance command repair the fixture used for retry.
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
-        root = shutil.copytree(r.root, base/'repo', symlinks=True)
         gc = first.outputs is not None
+        if gc:
+            original = gc_faults.physical(r.root)
+        root = shutil.copytree(r.root, base/'repo', symlinks=True)
         initial, before = snapshot(r, algorithm, base, gc=gc)
         if initial != first:
             raise RuntimeError('late retry: changed maintenance input')
+        if gc:
+            copied = gc_faults.check_copy(original, root)
+            gc_faults.check_source(original, r.root)
         tables.compact_copy(r, root, r.exe)
         after, image = snapshot(r, algorithm, base, gc=gc)
         if after.outputs != first.outputs:
@@ -189,6 +194,9 @@ def maintenance(r, algorithm, first):
         expected = {k: v for k, v in before.items() if k not in first.layers} | after.layers
         if image != expected:
             raise RuntimeError('late retry: maintenance changed non-table output')
+        if gc:
+            gc_faults.check_maintenance(copied, root)
+            gc_faults.check_source(original, r.root)
         return after
 
 

@@ -116,6 +116,47 @@ def outputs(repo, root, algorithm, image):
     return fields
 
 
+def physical(root):
+    # The tiny GC fixture has no shared files or symlinks. An alias can
+    # let maintenance on a copy change the next trial's input.
+    from io_errors import physical_tree
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise RuntimeError('invalid GC recovery root')
+    image = physical_tree(root)
+    if not image or any(entry[3] not in (None, 1) for entry in image.values()):
+        raise RuntimeError('missing or shared GC recovery input')
+    return image
+
+
+def check_copy(original, root):
+    # Across copies only device and inode may differ. Object membership
+    # alone hides changes to compressed bytes and even entire repacks.
+    copied = physical(root)
+    if copied.keys() != original.keys() or any(
+            entry[2:] != original[path][2:] or entry[:2] == original[path][:2]
+            for path, entry in copied.items()):
+        raise RuntimeError('changed or reused GC recovery input')
+    return copied
+
+
+def check_source(original, root):
+    if physical(root) != original:
+        raise RuntimeError('GC recovery changed interrupted source')
+
+
+def check_maintenance(before, root):
+    # Only reftable members and the manifest may move during pack-refs.
+    from state import TABLE
+
+    def unchanged(image):
+        return {path: entry for path, entry in image.items()
+                if str(path.parent) != '.git/reftable'
+                or (path.name != 'tables.list' and not TABLE.fullmatch(os.fsencode(path.name)))}
+
+    if unchanged(physical(root)) != unchanged(before):
+        raise RuntimeError('GC maintenance replaced non-table input')
+
+
 def pack_image(repo):
     # Same native fixture and deterministic pack names, including before the
     # index is linked. An unindexed pack is invisible to cat-file and fsck.

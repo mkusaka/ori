@@ -2,14 +2,17 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
 import gc_faults
 import late_retry
 import overlap
+import retry_tables
 import writers
 
 
@@ -194,6 +197,115 @@ class Outputs(unittest.TestCase):
         packed = self.image(self.repo)
         self.assertEqual(original['objects'], packed['objects'])
         self.assertEqual(packed['loose objects'], [])
+
+    def test_recovery_copy_is_private_and_exact_before_maintenance(self):
+        original = gc_faults.physical(self.repo.root)
+        copy = shutil.copytree(self.repo.root, self.base/'copy')
+        gc_faults.check_copy(original, copy)
+        with self.assertRaisesRegex(RuntimeError, 'changed or reused'):
+            gc_faults.check_copy(original, self.repo.root)
+        obj = next((copy/'.git/objects').glob('??/*'))
+        os.link(obj, self.base/'alias')
+        with self.assertRaisesRegex(RuntimeError, 'shared GC recovery input'):
+            gc_faults.check_copy(original, copy)
+        (self.base/'alias').unlink()
+        obj.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, 'changed or reused'):
+            gc_faults.check_copy(original, copy)
+        obj.unlink()
+        obj.symlink_to(self.repo.root/obj.relative_to(copy))
+        with self.assertRaisesRegex(RuntimeError, 'unexpected physical entry'):
+            gc_faults.check_copy(original, copy)
+        gc_faults.check_source(original, self.repo.root)
+
+    def test_table_directory_is_not_a_blanket_exception(self):
+        stack = self.repo.dot/'reftable'
+        manifest = stack/'tables.list'
+        draft = stack/'draft'
+        draft.write_bytes(b'private')
+        before = gc_faults.physical(self.repo.root)
+        for path in (manifest, draft):
+            replacement = self.base/'replacement'
+            shutil.copy2(path, replacement)
+            replacement.replace(path)
+            if path == manifest:
+                gc_faults.check_maintenance(before, self.repo.root)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'maintenance replaced non-table input'):
+                    gc_faults.check_maintenance(before, self.repo.root)
+
+    def test_identical_object_set_is_not_an_unchanged_maintenance_copy(self):
+        run = self.repo.run
+
+        def damage(command, *args, **kwargs):
+            result = run(command, *args, **kwargs)
+            if command == 'pack-refs --auto':
+                objects = kwargs['cwd']/'.git/objects'
+                if packed:
+                    path = next((objects/'pack').glob('*.pack'))
+                    replacement = path.with_name('replacement')
+                    shutil.copy2(path, replacement)
+                    replacement.replace(path)
+                else:
+                    path = next(objects.glob('??/*'))
+                    raw = path.read_bytes()
+                    rewritten = zlib.compress(zlib.decompress(raw), level=0)
+                    self.assertNotEqual(raw, rewritten)
+                    mode = path.stat().st_mode
+                    path.chmod(0o644)
+                    path.write_bytes(rewritten)
+                    path.chmod(mode)
+            return result
+
+        for packed in (False, True):
+            if packed:
+                self.repack(self.repo, 1)
+            first = late_retry.state(self.repo, 'sha1', gc=True)
+            self.assertEqual(late_retry.maintenance(self.repo, 'sha1', first), first)
+            with patch.object(self.repo, 'run', side_effect=damage):
+                with self.assertRaisesRegex(RuntimeError, 'maintenance replaced non-table input'):
+                    late_retry.maintenance(self.repo, 'sha1', first)
+            self.assertEqual(late_retry.state(self.repo, 'sha1', gc=True), first)
+
+    def test_same_state_git_retry_cannot_repair_or_change_its_source(self):
+        r = self.repo
+        cmd, _ = writers.prepare(r, 'gc-full')
+        r.git('branch keep-tip')
+        r.git('config gc.reflogExpire all')
+        r.git('config gc.reflogExpireUnreachable all')
+        r.git(cmd)
+        clean = writers.retry_state(r, 'sha1')
+        original = gc_faults.physical(r.root)
+        self.assertEqual(retry_tables.paired(r, 'gc-full', cmd, clean, 'sha1')[1], b'')
+        gc_faults.check_source(original, r.root)
+        git = r.git
+        copytree = shutil.copytree
+        retries = []
+
+        def changed_input(src, dst, *args, **kwargs):
+            result = copytree(src, dst, *args, **kwargs)
+            if src == r.root:
+                next((dst/'.git/objects/pack').glob('*.pack')).chmod(0o600)
+            return result
+
+        def run(command, *args, **kwargs):
+            result = git(command, *args, **kwargs)
+            if command == cmd:
+                retries.append(command)
+                path = next(r.packs.glob('*.idx'))
+                replacement = self.base/'replacement'
+                shutil.copy2(path, replacement)
+                replacement.replace(path)
+            return result
+
+        with patch.object(r, 'git', side_effect=run):
+            with patch.object(shutil, 'copytree', side_effect=changed_input):
+                with self.assertRaisesRegex(RuntimeError, 'changed or reused GC recovery input'):
+                    retry_tables.paired(r, 'gc-full', cmd, clean, 'sha1')
+            self.assertEqual(retries, [])
+            with self.assertRaisesRegex(RuntimeError, 'changed interrupted source'):
+                retry_tables.paired(r, 'gc-full', cmd, clean, 'sha1')
+            self.assertEqual(retries, [cmd])
 
     def test_maintenance_cannot_change_unrelated_files(self):
         first = late_retry.state(self.repo, 'sha1', gc=True)
