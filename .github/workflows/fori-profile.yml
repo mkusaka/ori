@@ -21,6 +21,8 @@ permissions:
 jobs:
   # Only the hosted ARM matrices using the ordinary release share this build.
   profile-tools:
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
     if: >-
       startsWith(github.ref_name, 'fori-ci/profile-notes-graph-') ||
       startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') ||
@@ -41,9 +43,10 @@ jobs:
       - if: startsWith(github.ref_name, 'fori-ci/profile-http-')
         working-directory: crates/fori
         run: cargo build --locked --release -p fori-net --features plain-http --bin fori-http
-      - env: &profile-client
-          FORI: ${{ github.workspace }}/crates/fori/target/release/fori
-          CLIENT: ${{ startsWith(github.ref_name, 'fori-ci/profile-http-') && 'bench-http' || 'bench' }}
+      - id: package
+        env:
+          FORI: &profile-fori ${{ github.workspace }}/crates/fori/target/release/fori
+          CLIENT: &profile-client ${{ startsWith(github.ref_name, 'fori-ci/profile-http-') && 'bench-http' || 'bench' }}
         run: bash crates/fori/ci/compat_clients.sh "pack-$CLIENT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -138,7 +141,10 @@ jobs:
           name: *profile-archive
       - &profile-restore
         id: client
-        env: *profile-client
+        env:
+          FORI: *profile-fori
+          CLIENT: *profile-client
+          FORI_CLIENT_DIGEST: ${{ needs.profile-tools.outputs.digest }}
         run: bash crates/fori/ci/compat_clients.sh "restore-$CLIENT"
       - shell: bash
         run: |

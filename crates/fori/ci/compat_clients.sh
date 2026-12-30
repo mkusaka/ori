@@ -12,6 +12,12 @@ case ${1:-} in
     files=(target/release/fori)
     ;;
   pack-bench|restore-bench|pack-bench-http|restore-bench-http)
+    if [[ $1 == restore* ]]; then
+      [[ ${FORI_CLIENT_DIGEST:-} =~ ^[0-9a-f]{64}$ ]] || {
+        echo 'Missing or invalid benchmark producer digest' >&2
+        exit 1
+      }
+    fi
     target=target
     archive=bench-client.tar
     files=(target/release/fori)
@@ -60,11 +66,21 @@ if [[ $1 == *-static || $1 == *-bench* ]]; then
 fi
 test "$FORI" -ef "crates/fori/$bin/fori"
 if [[ $1 == *-bench* ]]; then
-  # Identify the exact executables measured by each independent sample.
-  (cd crates/fori && shasum -a 256 "${clients[@]}")
+  # Bind the ordered paths and executable bytes to an independent job output.
+  manifest=$(cd crates/fori && shasum -a 256 "${clients[@]}")
+  printf '%s\n' "$manifest"
+  digest=$(printf '%s\n' "$manifest" | shasum -a 256)
+  digest=${digest%% *}
+  if [[ $1 == restore* && $digest != "$FORI_CLIENT_DIGEST" ]]; then
+    echo 'Benchmark clients differ from the producer' >&2
+    exit 1
+  fi
 fi
 if [[ $1 == pack* ]]; then
   tar -cf "$archive" -C crates/fori "${files[@]}"
+  if [[ $1 == *-bench* ]]; then
+    echo "digest=$digest" >> "$GITHUB_OUTPUT"
+  fi
 elif [[ $RUNNER_OS == Linux ]]; then
   bash crates/fori/ci/static.sh "$FORI"
 fi

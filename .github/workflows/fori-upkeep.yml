@@ -377,12 +377,15 @@ jobs:
           path: retention.jsonl
   # Timing samples share a hosted release, never the configurable functional build.
   bench-tools:
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
     runs-on: &bench-host ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'macos-26' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-      - run: bash crates/fori/ci/compat_clients.sh pack-bench
+      - id: package
+        run: bash crates/fori/ci/compat_clients.sh pack-bench
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: &bench-client upkeep-client-${{ runner.os }}-${{ runner.arch }}
@@ -406,7 +409,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: *bench-client
-      - run: bash crates/fori/ci/compat_clients.sh restore-bench
+      - env:
+          FORI_CLIENT_DIGEST: ${{ needs.bench-tools.outputs.digest }}
+        run: bash crates/fori/ci/compat_clients.sh restore-bench
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/fori-packs
