@@ -19,6 +19,7 @@ use std::{
 #[must_use]
 pub struct TablePrepared<'a> {
     publications: Vec<Pending>,
+    bases: Option<Box<pair::Bases>>,
     settings: Settings,
     auto_compact: fn(&Path, Settings) -> Result<()>,
     hook: Option<&'a mut dyn TransactionHook>,
@@ -187,6 +188,9 @@ impl TablePrepared<'_> {
         drop(self);
     }
     pub fn commit(mut self) -> Result<()> {
+        if let Some(bases) = &self.bases {
+            bases.check(&self.publications)?;
+        }
         let mut hook = self.hook.take();
         // A linked HEAD log and its shared branch must both be ready before either list moves.
         let mut additions = Vec::new();
@@ -207,9 +211,11 @@ impl TablePrepared<'_> {
             [] => (),
             [one] => one.stack.commit(&one.original)?,
             [first, second] => {
-                late = pair::commit(first, second, self.settings)?.discard(&first.original).inspect_err(|error| {
-                    eprintln!("warning: both reference stacks were published; do not repeat the update: {error}");
-                });
+                let bases = self.bases.take().ok_or_else(|| Error::invalid("missing paired list generations"))?;
+                late =
+                    pair::commit(first, second, *bases, self.settings)?.discard(&first.original).inspect_err(|error| {
+                        eprintln!("warning: both reference stacks were published; do not repeat the update: {error}");
+                    });
                 drop(first.stack.list.take());
             }
             _ => return Err(Error::invalid("too many reftable stacks")),
@@ -668,6 +674,7 @@ impl<H: HashKind> Reftable<H> {
         };
         let mut prepared = TablePrepared {
             publications: vec![pending],
+            bases: None,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
@@ -693,6 +700,7 @@ impl<H: HashKind> Reftable<H> {
         tx.begin_log(name, message)?;
         let mut prepared = TablePrepared {
             publications: Vec::new(),
+            bases: None,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
@@ -732,6 +740,7 @@ impl<H: HashKind> Reftable<H> {
         if tx.edits.is_empty() {
             let mut prepared = TablePrepared {
                 publications: Vec::new(),
+                bases: None,
                 settings: self.settings,
                 auto_compact: super::compact::auto::<H>,
                 hook: tx.hook,
@@ -784,13 +793,19 @@ impl<H: HashKind> Reftable<H> {
             publications.reverse();
         }
         let mut prepared = TablePrepared {
+            bases: None,
             publications,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
             lines,
         };
+        prepared.bases = pair::Bases::capture(&prepared.publications)?;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
+        // Do not acknowledge prepare or release the caller to publish other effects after a hook changed a base.
+        if let Some(bases) = &prepared.bases {
+            bases.check(&prepared.publications)?;
+        }
         Ok(prepared)
     }
 }
