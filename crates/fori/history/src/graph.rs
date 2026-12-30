@@ -356,11 +356,6 @@ impl<H: HashKind> Layer<H> {
         Some(())
     }
 
-    fn level(&self, local: usize) -> Option<u32> {
-        let row = self.bytes.row(&self.chunks.data, local, H::LEN + 16)?;
-        Some(word(row.get(H::LEN..)?, 2)? >> 2)
-    }
-
     fn id(&self, local: usize) -> Option<&[u8]> {
         self.bytes.row(&self.chunks.ids, local, H::LEN)
     }
@@ -391,22 +386,20 @@ impl<H: HashKind> Layer<H> {
         None
     }
 
-    // Parent validation needs only the generation, not the parent's own
-    // extra edges. Never rescan an octopus for each child that names it.
-    fn dates(&self, local: usize, data: &[u8], corrected: bool) -> Option<(u64, u64)> {
+    fn corrected_date(&self, local: usize, time: u64) -> Option<u64> {
         let c = &self.chunks;
-        let time = wide(data, 1)? & ((1u64 << 34) - 1);
-        let generation = if corrected {
-            let offset = word(self.bytes.row(&c.dates, local, 4)?, 0)?;
-            let delta = if offset >= HIGH {
-                wide(self.bytes.row(&c.overflow, (offset & !HIGH) as usize, 8)?, 0)?
-            } else {
-                u64::from(offset)
-            };
-            time.checked_add(delta)?
+        let offset = word(self.bytes.row(&c.dates, local, 4)?, 0)?;
+        let delta = if offset >= HIGH {
+            wide(self.bytes.row(&c.overflow, (offset & !HIGH) as usize, 8)?, 0)?
         } else {
-            u64::from(word(data, 2)? >> 2)
+            u64::from(offset)
         };
+        time.checked_add(delta)
+    }
+
+    fn dates(&self, local: usize, data: &[u8], corrected: bool) -> Option<(u64, u64)> {
+        let time = wide(data, 1)? & ((1u64 << 34) - 1);
+        let generation = if corrected { self.corrected_date(local, time)? } else { u64::from(word(data, 2)? >> 2) };
         Some((time, generation))
     }
 
@@ -508,26 +501,7 @@ impl<H: HashKind> Graph<H> {
         if !graph.verify_checksums() {
             return None;
         }
-        for layer in &graph.layers {
-            for local in 0..layer.end.checked_sub(layer.start)? {
-                let entry = layer.entry(local, graph.corrected)?;
-                let level = layer.level(local)?;
-                let mut highest = 0;
-                for pos in entry.parents() {
-                    let base = graph.layers.get(graph.layers.partition_point(|l| l.end <= pos))?;
-                    let i = pos.checked_sub(base.start)?;
-                    let data = base.bytes.row(&base.chunks.data, i, H::LEN + 16)?.get(H::LEN..)?;
-                    let (_, generation) = base.dates(i, data, graph.corrected)?;
-                    if generation >= entry.generation {
-                        return None;
-                    }
-                    highest = highest.max(base.level(i)?);
-                }
-                if level != highest + 1 {
-                    return None;
-                }
-            }
-        }
+        graph.check_repack_generations()?;
         Some(graph)
     }
 

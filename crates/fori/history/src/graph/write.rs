@@ -13,6 +13,8 @@ use std::path::Path;
 mod discovery_tests;
 #[cfg(test)]
 mod parent_tests;
+#[cfg(test)]
+mod repack_tests;
 
 const MAX_LEVEL: u32 = (1 << 30) - 1;
 const DATE_MASK: u64 = (1 << 34) - 1;
@@ -50,12 +52,18 @@ impl<H: HashKind> Layer<H> {
     // Full layers checked every parent list on load. Paged bases (including
     // shallow verification) still need the complete entry check on demand.
     fn parent_generation(&self, local: usize, corrected: bool) -> Option<Generation> {
-        if matches!(self.bytes, super::Image::Paged(_)) {
-            self.entry(local, false)?;
-        }
-        let data = self.bytes.row(&self.chunks.data, local, H::LEN + 16)?.get(H::LEN..)?;
-        let (time, generation) = self.dates(local, data, corrected)?;
-        Some(Generation { level: super::word(data, 2)? >> 2, date: if corrected { generation } else { time } })
+        let (time, level) = match &self.bytes {
+            super::Image::Paged(_) => {
+                let entry = self.entry(local, false)?;
+                (entry.time, entry.generation)
+            }
+            super::Image::Full(_) => {
+                let data = self.bytes.row(&self.chunks.data, local, H::LEN + 16)?.get(H::LEN..)?;
+                self.dates(local, data, false)?
+            }
+        };
+        let date = if corrected { self.corrected_date(local, time)? } else { time };
+        Some(Generation { level: u32::try_from(level).ok()?, date })
     }
 
     fn parent_tree(&self, local: usize) -> Option<Id<H>> {
@@ -73,6 +81,29 @@ impl<H: HashKind> Graph<H> {
         #[cfg(test)]
         discovery_tests::SEARCHES.set(discovery_tests::SEARCHES.get() + 1);
         self.layers.iter().rev().find_map(|layer| layer.start.checked_add(layer.locate(id)?))
+    }
+
+    pub(super) fn check_repack_generations(&self) -> Option<()> {
+        for layer in &self.layers {
+            for local in 0..layer.end.checked_sub(layer.start)? {
+                // Keep the raw level even on corrected chains. Exact level
+                // succession also implies strict ordering on raw chains.
+                let entry = layer.entry(local, false)?;
+                let date = if self.corrected { layer.corrected_date(local, entry.time)? } else { entry.time };
+                let mut highest = 0;
+                for pos in entry.parents() {
+                    let parent = self.generation_at(pos).ok()?;
+                    if self.corrected && parent.date >= date {
+                        return None;
+                    }
+                    highest = highest.max(parent.level);
+                }
+                if entry.generation != u64::from(highest) + 1 {
+                    return None;
+                }
+            }
+        }
+        Some(())
     }
 
     fn generation_at(&self, pos: usize) -> Result<Generation> {

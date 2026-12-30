@@ -29,6 +29,30 @@ fn octopus<H: HashKind>(width: u32, corrected: bool) -> Test<Vec<u8>> {
 }
 
 #[test]
+fn repack_checks_the_last_parent_and_overflowing_corrected_date() -> Test {
+    let bytes = octopus::<Sha256>(65, true)?;
+    let graph = Graph::<Sha256>::parse(bytes.clone()).ok_or("graph")?;
+    graph.check_repack_generations().ok_or("valid overflow")?;
+    let chunks = &graph.layers.first().ok_or("layer")?.chunks;
+    // Parent 64 is the final extra edge. Its corrected date now ties the
+    // merge even though the topological levels are still exact.
+    let mut tied = bytes.clone();
+    tied.get_mut(chunks.dates.start + 64 * 4..)
+        .and_then(|s| s.first_chunk_mut::<4>())
+        .ok_or("last parent")?
+        .copy_from_slice(&1u32.to_be_bytes());
+    let tied = Graph::<Sha256>::parse(tied).ok_or("tied graph")?;
+    assert!(tied.check_repack_generations().is_none());
+    for delta in [3_999_999_989u64, 3_999_999_990, 3_999_999_991] {
+        let mut changed = bytes.clone();
+        changed.get_mut(chunks.overflow.clone()).ok_or("overflow")?.copy_from_slice(&delta.to_be_bytes());
+        let candidate = Graph::<Sha256>::parse(changed).ok_or("candidate")?;
+        assert_eq!(candidate.check_repack_generations().is_some(), delta > 3_999_999_990);
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_octopus_generation_does_not_revisit_extra_edges() -> Test {
     fn check<H: HashKind>() -> Test {
         for corrected in [true, false] {
