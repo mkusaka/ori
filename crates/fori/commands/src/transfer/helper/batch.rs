@@ -314,41 +314,43 @@ impl Batch {
             _ => None,
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
-        // Resolve before import: the scratch bundle no longer has the helper's advertisement order.
+        // Single-branch requests need a name now. A full import can resolve '?' before choosing.
+        let mut deferred = None;
         let inferred = match (&selection, direct) {
             (Some(Snapshot::All { config, .. } | Snapshot::Single { name: None, config, .. }), Some(tip))
                 if !self.helper.private.is_empty() =>
             {
                 if !single && refs.iter().any(|r| r.name.starts_with(b"refs/heads/") && r.hex.is_empty()) {
-                    return Err(Error::unsupported("unknown branch with direct helper HEAD"));
+                    deferred = Some((*config, tip));
+                    None
+                } else {
+                    let matching = refs.iter().filter_map(|r| {
+                        (r.symref.is_none() && r.hex.eq_ignore_ascii_case(&tip.hex)).then_some(r.name.as_slice())
+                    });
+                    crate::transfer::guess_head(config, matching)
                 }
-                let matching = refs.iter().filter_map(|r| {
-                    (r.symref.is_none() && r.hex.eq_ignore_ascii_case(&tip.hex)).then_some(r.name.as_slice())
-                });
-                crate::transfer::guess_head(config, matching)
             }
             _ => None,
         };
         let head = head.or(inferred);
-        let checkout = selected
-            .as_deref()
-            .or(head)
-            .filter(|name| *name != b"HEAD")
-            .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
+        let checkout = selected.as_deref().or(head).filter(|name| *name != b"HEAD");
+        if checkout.is_none() && deferred.is_none() {
+            return Err(Error::unsupported("remote import HEAD"));
+        }
         let private = std::mem::take(&mut self.helper.private);
         let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let tags = private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
-        if inferred.is_some() {
+        if inferred.is_some() || deferred.is_some() {
             // HEAD has no private mapping. Only the matching branch may supply its verified tip.
             request.extend_from_slice(b"import HEAD\n");
         }
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
+            let skip = single && Some(branch.name.as_slice()) != checkout;
             let spec = if branch.name.starts_with(b"refs/tags/") {
-                if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true, .. }))
-                {
+                if skip || matches!(selection, Some(Snapshot::All { skip_tags: true, .. })) {
                     continue;
                 }
                 if tags.is_none() || branch.peeled.is_some() {
@@ -359,7 +361,7 @@ impl Batch {
                 if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() {
                     return Err(Error::unsupported("remote import branch"));
                 }
-                if single && branch.name != checkout {
+                if skip {
                     continue;
                 }
                 mapping
@@ -393,8 +395,8 @@ impl Batch {
         if self.operation == Operation::Clone {
             self.helper.option("cloning true", false)?;
         }
-        // A private tag checkout has no branch to initialize. Keep the scratch HEAD unborn.
-        let initial = if checkout.starts_with(b"refs/tags/") { b"refs/heads/main" } else { checkout };
+        // Private tags and deferred selections leave the scratch HEAD unborn.
+        let initial = checkout.filter(|name| !name.starts_with(b"refs/tags/")).unwrap_or(b"refs/heads/main");
         let mut source = self.helper.import(initial, &request, self.format)?;
         let mismatch = || Error::invalid("imported refs do not match helper list");
         if source.header.format != self.format
@@ -402,6 +404,7 @@ impl Batch {
         {
             return Err(mismatch());
         }
+        let mut matches = HashSet::new();
         let mut target = None;
         let mut current = None;
         for (name, id) in &mut source.header.refs {
@@ -417,12 +420,26 @@ impl Batch {
             if mapping.is_some() {
                 name.clone_from(&branch.name);
             }
-            if name == checkout {
+            if deferred.is_some_and(|(_, tip)| id.eq_ignore_ascii_case(&tip.hex)) && name.starts_with(b"refs/heads/") {
+                matches.insert(branch.name.as_slice());
+                target.get_or_insert_with(|| id.clone());
+            } else if Some(name.as_slice()) == checkout {
                 target = Some(id.clone());
             }
         }
+        if !expected.is_empty() {
+            return Err(mismatch());
+        }
+        let head = if let Some((config, _)) = deferred {
+            // The bundle is in private ref order. Break ties in the original advertisement order.
+            let matching = refs.iter().map(|r| r.name.as_slice()).filter(|name| matches.contains(name));
+            crate::transfer::guess_head(config, matching)
+        } else {
+            head
+        };
+        let checkout = checkout.or(head).ok_or_else(mismatch)?;
         let target = target.ok_or_else(mismatch)?;
-        if !expected.is_empty() || mapping.is_none() && current.as_ref() != Some(&target) {
+        if mapping.is_none() && current.as_ref() != Some(&target) {
             return Err(mismatch());
         }
         // Let clone infer the tracking HEAD from the selected branch only, never a same-tip tag.

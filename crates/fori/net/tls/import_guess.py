@@ -12,6 +12,8 @@ MASTER = HEADS+b'master'
 
 
 def serve(mode):
+    deferred = mode.startswith('resolve-')
+    mode = mode.removeprefix('resolve-')
     root = Path(os.environ['HOME'])
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     with (root/'calls').open('ab') as log:
@@ -48,6 +50,35 @@ def serve(mode):
                     refs[1] = (b'?', MAIN)
                 if mode == 'mismatch':
                     refs[2] = (new, SIDE)
+                if mode == 'invalid':
+                    refs[1] = (b'?extra', MAIN)
+                if mode == 'duplicate':
+                    refs.append((b'?', ALIAS))
+                if deferred:
+                    if mode in ('shift', 'shift-old'):
+                        refs[1] = (b'?', MAIN)
+                        if mode == 'shift-old':
+                            head = old
+                    elif mode == 'other':
+                        refs[2] = (b'?', SIDE)
+                    elif mode == 'unmatched':
+                        head = b'1'*len(new)
+                        refs[1] = (b'?', MAIN)
+                    elif mode == 'only-tag':
+                        head = old
+                        refs.remove((old, SIDE))
+                        refs[0] = (b'?', ALIAS)
+                    elif mode == 'mismatch':
+                        refs[0] = (b'?', ALIAS)
+                    elif mode == 'unknown-master':
+                        refs.append((b'?', MASTER))
+                    elif mode == 'mixed-known':
+                        refs[0] = (b'?', ALIAS)
+                    elif mode == 'malformed':
+                        refs[0] = (b'?', ALIAS)
+                        refs.append((b'?', b'refs/heads/bad..name'))
+                    else:
+                        refs = [(b'?', name) for _, name in refs]
                 rows = [head+b' HEAD', *(oid+b' '+name for oid, name in refs)]
                 out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n'+b'\n'.join(rows)+b'\n\n')
             elif cmd.startswith(b'import '):
@@ -58,6 +89,8 @@ def serve(mode):
                         names.append(cmd[7:])
                     cmd = read()
                 key = b','.join(sorted(names)).replace(b'/', b'_').decode()
+                if deferred and mode in ('foreign', 'public-extra', 'missing-main', 'shift', 'shift-old'):
+                    key = 'shift' if mode == 'shift-old' else mode
                 if mode == 'extra':
                     key = 'extra'
                 if mode == 'substitute':
@@ -83,11 +116,25 @@ def check(root, client, fmt):
     env['DRIVER'] = str(Path(__file__).resolve())
     copy = root/'copy'
     setup('-C', 'source', 'update-ref', MASTER, new)
-    for refs in ([MAIN], [ALIAS], [SIDE], [MASTER], [MAIN, SIDE, ALIAS], [MAIN, SIDE, ALIAS, BASE],
-                 [MAIN, SIDE, ALIAS, MASTER, BASE]):
+    def export(*refs):
+        return setup('-C', 'source', 'fast-export', '--use-done-feature', b'--refspec='+BRANCHES,
+                     b'--refspec='+LABELS, *refs)
+
+    all_refs = [MAIN, SIDE, ALIAS, BASE]
+    for refs in ([MAIN], [ALIAS], [SIDE], [MASTER], [MAIN, ALIAS, BASE], [MAIN, SIDE, ALIAS], all_refs,
+                 [*all_refs, MASTER]):
         key = b','.join(sorted(refs)).replace(b'/', b'_').decode()
-        (root/key).write_bytes(setup('-C', 'source', 'fast-export', '--use-done-feature', b'--refspec='+BRANCHES,
-                                    b'--refspec='+LABELS, *refs))
+        (root/key).write_bytes(export(*refs))
+
+    full = export(*all_refs)
+    (root/'foreign').write_bytes(full.replace(PRIVATE+b'heads/alias', PRIVATE+b'heads/other'))
+    setup('-C', 'source', 'update-ref', 'refs/extra/public', new)
+    (root/'public-extra').write_bytes(export(*all_refs, 'refs/extra/public'))
+    (root/'missing-main').write_bytes(export(ALIAS, SIDE, BASE))
+    # Same list as mixed, different value at the unknown private destination.
+    setup('-C', 'source', 'update-ref', MAIN, old, new)
+    (root/'shift').write_bytes(export(*all_refs))
+    setup('-C', 'source', 'update-ref', MAIN, new, old)
 
     def pair(mode, default, branch, *flags):
         setup('config', '--global', 'init.defaultBranch', default)
@@ -95,7 +142,9 @@ def check(root, client, fmt):
         single = '--single-branch' in flags
         selected = SIDE if 'topic' in flags else branch
         tips = {MAIN: new, SIDE: old, ALIAS: new}
-        if mode == 'master':
+        if mode in ('resolve-shift', 'resolve-shift-old'):
+            tips[MAIN] = old
+        if mode in ('master', 'resolve-master', 'resolve-unknown-master'):
             tips[MASTER] = new
         if '--no-tags' not in flags:
             tips[BASE] = old
@@ -113,7 +162,7 @@ def check(root, client, fmt):
             if bare:
                 assert b'refs/remotes/' not in refs and not (copy/'data').exists()
             else:
-                assert (copy/'data').read_bytes() == (b'base\n' if selected == SIDE else b'new\n')
+                assert (copy/'data').read_bytes() == (b'base\n' if tips[selected] == old else b'new\n')
                 assert setup('-C', 'copy', 'symbolic-ref', 'refs/remotes/origin/HEAD').strip() == (
                     b'refs/remotes/origin/'+branch[len(HEADS):]), refs
                 assert not setup('-C', 'copy', 'status', '--porcelain')
@@ -138,11 +187,30 @@ def check(root, client, fmt):
     pair('mixed', 'main', ALIAS, '--single-branch')
     pair('plain', 'main', MAIN, '--mirror')
     pair('plain', 'main', MAIN, '-b', 'topic')
+    # Unlike --single-branch, a full clone can discover the preferred branch in the stream.
+    pair('mixed', 'main', MAIN)
+    pair('resolve-shift', 'main', ALIAS)
+    pair('resolve-shift-old', 'main', MAIN)
+    pair('resolve-shift-old', 'topic', SIDE)
+    pair('unknown', 'main', MAIN)
+    pair('resolve-plain', 'main', MAIN)
+    pair('resolve-plain', 'other', ALIAS)
+    pair('resolve-reverse', 'other', MAIN)
+    pair('resolve-reverse', 'alias', ALIAS, '--no-tags')
+    pair('resolve-upper', 'main', MAIN, '--bare')
+    pair('resolve-old', 'main', SIDE, '--ref-format=reftable')
+    pair('resolve-old', 'main', SIDE, '--no-tags')
+    pair('resolve-master', 'other', MASTER)
+    pair('resolve-master', 'main', MAIN)
+    pair('resolve-unknown-master', 'other', MASTER)
+    pair('resolve-mixed-known', 'main', MAIN)
+    pair('resolve-other', 'topic', ALIAS)
+    pair('resolve-fallback', 'alias', ALIAS, '--mirror')
+    pair('resolve-fallback', 'main', MAIN, '-b', 'topic')
     if client == git:
         return
 
-    # An unknown preferred sibling could change the full-clone choice after import.
-    for mode in ('unknown', 'mixed', 'absent', 'tag-only'):
+    for mode in ('invalid', 'duplicate', 'absent', 'tag-only'):
         result, names = invoke(client, mode, [])
         assert result.returncode == 128 and not names and not copy.exists(), (mode, names, result.stderr[:180])
     for mode in ('absent', 'unknown', 'tag-only', 'extra', 'substitute', 'public', 'missing', 'mismatch', 'cut', 'late'):
@@ -158,17 +226,59 @@ def check(root, client, fmt):
     print(fmt, 'fourteen failed imports without publication or replay', flush=True)
     pair('plain', 'main', MAIN, '--single-branch')
 
+    for mode in ('unmatched', 'only-tag', 'foreign', 'public-extra', 'missing-main', 'mismatch', 'cut', 'late'):
+        result, names = invoke(client, 'resolve-'+mode, [])
+        assert result.returncode == 128 and not copy.exists(), (mode, result.stderr[:180], names)
+        expected = [b'HEAD', ALIAS, MAIN, BASE] if mode == 'only-tag' else [b'HEAD', ALIAS, MAIN, SIDE, BASE]
+        assert names == expected, (mode, names)
+        if mode not in ('cut', 'late'):
+            assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
+    for mode, flags in [('malformed', []), ('plain', ['--single-branch']), ('plain', ['--revision=HEAD'])]:
+        result, names = invoke(client, 'resolve-'+mode, flags)
+        assert result.returncode == 128 and not names and not copy.exists(), (mode, flags, names)
+    print(fmt, 'eleven unresolved imports refused without publication or replay', flush=True)
+    pair('resolve-plain', 'main', MAIN)
+
+    # Cleanup alone cannot show that a failed import never tried to publish its refs.
+    hooks = root/'hooks'
+    hooks.mkdir()
+    witness = hooks/'reference-transaction'
+    witness.write_text('''#!/bin/sh
+[ "$1" = preparing ] || exit 0
+while read -r old new name; do
+    case "$name" in
+        refs/private/*|refs/remotes/*) echo "$name" >>"$HOME/prepared" ;;
+    esac
+done
+''')
+    witness.chmod(0o700)
+    prepared = root/'prepared'
+    for mode in ('unmatched', 'mismatch', 'only-tag', 'late'):
+        result, names = invoke(client, 'resolve-'+mode, ['-b', 'main'], peer=True)
+        assert result.returncode == 128 and names.count(MAIN) == 1, (mode, names)
+        assert not prepared.exists() and not copy.exists(), mode
+    result, names = invoke(client, 'resolve-plain', ['-b', 'main'], peer=True)
+    assert not result.returncode and names.count(MAIN) == 1, (names, result.stderr[:180])
+    rows = prepared.read_bytes().splitlines()
+    assert PRIVATE+b'heads/main' in rows and b'refs/remotes/origin/main' in rows, rows
+    setup('-C', 'copy', 'fsck', '--strict')
+    shutil.rmtree(copy)
+    shutil.rmtree(hooks)
+    print(fmt, 'four failures before ref preparation and witnessed successful retry', flush=True)
+
     private_peer(root, env, git, old)
     for backend in ('files', 'reftable'):
-        (root/'written').unlink(missing_ok=True)
-        result, names = invoke(client, 'plain', ['--ref-format='+backend], peer=True)
-        assert result.returncode == 128 and (root/'written').exists(), (backend, result.stderr[:180], names)
-        assert names.count(b'HEAD') == names.count(MAIN) == 1
-        refs = setup('-C', 'copy', 'for-each-ref', '--format=%(objectname) %(refname)')
-        assert refs == old+b' '+PRIVATE+b'heads/main\n' and not (copy/'data').exists(), refs
-        shutil.rmtree(copy)
-        print(fmt, backend, 'private peer retained before checkout', flush=True)
-        pair('plain', 'main', MAIN, '--ref-format='+backend)
+        for mode in ('plain', 'resolve-plain'):
+            (root/'written').unlink(missing_ok=True)
+            result, names = invoke(client, mode, ['--ref-format='+backend], peer=True)
+            assert result.returncode == 128 and (root/'written').exists(), (backend, result.stderr[:180], names)
+            assert names == [b'HEAD', ALIAS, MAIN, SIDE, BASE]
+            refs = setup('-C', 'copy', 'for-each-ref', '--format=%(objectname) %(refname)')
+            assert refs == old+b' '+PRIVATE+b'heads/main\n' and not (copy/'data').exists(), refs
+            shutil.rmtree(copy)
+            label = 'deferred private' if mode == 'resolve-plain' else 'private'
+            print(fmt, backend, label, 'peer retained before checkout', flush=True)
+            pair(mode, 'main', MAIN, '--ref-format='+backend)
 
 
 if __name__ == '__main__':
