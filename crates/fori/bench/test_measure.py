@@ -384,17 +384,27 @@ class Measurement(unittest.TestCase):
             run, jobs = load(items[::-1])
             self.assertEqual(run, (123, 'a' * 40))
             self.assertEqual(len(jobs), 10)
+            fetch = 'go/fetch-ssh-little/plain'
+            self.assertEqual(jobs[-1][fetch]['_archive'], path.name)
             for broken in [items[:-1], items + items[:1], [dict(items[0], digest=''), *items[1:]],
                            [dict(items[0], id=1), *items[1:]],
                            [dict(items[0], workflow_run=dict(id=123, head_sha='b' * 40)), *items[1:]]]:
                 with self.assertRaises(ValueError):
                     load(broken)
+
+            def reject(pattern):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('samples.json', json.dumps(rows))
+                items[-1]['digest'] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(ValueError, pattern):
+                    load(items)
+
+            partial = next(r for r in rows if r['name'] == fetch)
+            partial['fetch_first'] = list('ab' * 10)
+            reject('single-start fetch')
+            del partial['fetch_first']
             rows[0]['pairs'].pop()
-            with zipfile.ZipFile(path, 'w') as archive:
-                archive.writestr('samples.json', json.dumps(rows))
-            items[-1]['digest'] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
-            with self.assertRaisesRegex(ValueError, 'invalid row'):
-                load(items)
+            reject('invalid row')
 
     def test_transfer_comparison(self):
         import hour_compare
@@ -1683,6 +1693,8 @@ class Measurement(unittest.TestCase):
             self.assertEqual(observed, [('git', False), ('candidate', False), ('candidate', True)])
             self.assertEqual(check.call_count, 3)
             self.assertEqual(timed.call_count, 2)
+            self.assertTrue(all(call.kwargs['faults'] for call in timed.call_args_list))
+            self.assertEqual(row['fetch_first'], ['a' if timed.call_args_list[0].args[1][0] == 'git' else 'b'])
             self.assertEqual(row['closure_objects'], [5])
             self.assertEqual(row['boundary_blob_edges'], [34])
             self.assertEqual(row['boundary_headers'], [29])
@@ -1690,6 +1702,96 @@ class Measurement(unittest.TestCase):
             self.assertEqual(row['boundary_scan_bytes'], [8000])
             self.assertEqual(row['fetch_phases_us'], [['walk_objects', 120]])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_fetch_pair_resources(self):
+        import hour_compare as hc
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(exe='launcher', pairs=4)
+        commands = [['git'], ['fori']]
+        ok = sp.CompletedProcess([], 0, b'', b'')
+        arms = [sp.CompletedProcess([], 0, f'0 500 0.003 4096 12 3 0.002 24 5 {i} 1000'.encode(), b'')
+                for i in range(8)]
+        for op in ['fetch-ssh-little', 'fetch-ssh-much']:
+            name = f'go/{op}/plain'
+            row = dict(name=name, cold=False, starts=1)
+            with (patch.object(bench.random, 'randrange', side_effect=[1, 0]),
+                  patch.object(bench.cases, 'check_edit', return_value=b'tip'),
+                  patch.object(bench.sp, 'run', side_effect=[ok, ok, *arms]) as launch):
+                bench.run(row, commands, Path(os.devnull), [lambda: None] * 2, args)
+            self.assertEqual(launch.call_count, 10)
+            if op == 'fetch-ssh-much':
+                self.assertNotIn('fetch_first', row)
+                self.assertEqual(set(row['pairs'][0]['b']), {'wall_ns', 'cpu_s', 'rss_bytes'})
+                continue
+            self.assertEqual(row['fetch_first'], list('baab'))
+            self.assertEqual([p['a']['involuntary_switches'] for p in row['pairs']], [1, 2, 4, 7])
+            hc.check_fetch_pairs([{name: row}])
+            for order in [None, 'baab', [], list('ba'), list('aabb'), list('baax'), ['a', 'b', 'b', 1]]:
+                with self.assertRaisesRegex(ValueError, 'order'):
+                    hc.check_fetch_pairs([{name: dict(row, fetch_first=order)}])
+            legacy = copy.deepcopy(row)
+            del legacy['fetch_first']
+            with self.assertRaisesRegex(ValueError, 'without order'):
+                hc.check_fetch_pairs([{name: legacy}])
+            for pair in legacy['pairs']:
+                for arm in pair.values():
+                    for key in hc.join.COLD_METRICS.keys() - {'wall_ns', 'cpu_s'}:
+                        del arm[key]
+            hc.check_fetch_pairs([{name: legacy}])
+            with self.assertRaisesRegex(ValueError, 'mixed fetch'):
+                hc.check_fetch_pairs([{name: row}, {name: legacy}])
+            for key, value in [('input_blocks', -1), ('major_faults', True), ('minor_faults', .5),
+                               ('involuntary_switches', float('inf')), ('cpu_s', float('nan')),
+                               ('system_cpu_s', .004), ('voluntary_switches', None)]:
+                bad = copy.deepcopy(row)
+                arm = bad['pairs'][-1]['b']
+                if value is not None:
+                    arm[key] = value
+                else:
+                    del arm[key]
+                with self.assertRaisesRegex(ValueError, 'fetch'):
+                    hc.check_fetch_pairs([{name: bad}])
+
+    def test_fetch_pair_extremes(self):
+        import hour_compare as hc
+
+        def arm(ms, cpu):
+            return dict(wall_ns=(ms + 5) * 1000000, cpu_s=cpu / 1000, after_server_ns=ms * 1000000,
+                        server_calls=1, server_ns=4000000, before_server_ns=1000000)
+
+        name = 'go/fetch-ssh-little/plain'
+        pairs = [dict(a=arm(30, 33), b=arm(10, 12)), dict(a=arm(9, 14), b=arm(109, 22)),
+                 dict(a=arm(8, 11), b=arm(10, 13)), dict(a=arm(8, 12), b=arm(13, 15))]
+        jobs = [{name: dict(pairs=pairs[:2], _archive='old.zip')}, {},
+                {name: dict(pairs=pairs[2:], _archive='next.zip')}]
+        initial = hc.fetch_tail(name, jobs)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.fetch_extremes(name, jobs)
+        self.assertIn('Below 0.95 in 3/4 individual pairs; 3 of those', out.getvalue())
+        self.assertIn('min after gap -20.000 ms: old.zip, pair 1, first unknown', out.getvalue())
+        self.assertIn('max after gap +100.000 ms: old.zip, pair 2, first unknown', out.getvalue())
+        self.assertIn('fori wall/service/after 114.000/4.000/109.000 ms, CPU 22.000 ms', out.getvalue())
+        self.assertNotIn('switches', out.getvalue())
+        for pair in pairs:
+            for sample in pair.values():
+                sample.update(minor_faults=30, major_faults=0, system_cpu_s=.003, input_blocks=0,
+                              voluntary_switches=5, involuntary_switches=3)
+        for job in (jobs[0], jobs[-1]):
+            job[name]['fetch_first'] = ['b', 'a']  # Deliberately not JSON key order.
+        hc.check_fetch_pairs(jobs)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.fetch_extremes(name, jobs)
+        self.assertIn('Git first (2 pairs): median paired wall/after gap +52.500/+52.500 ms', out.getvalue())
+        self.assertIn('fori first (2 pairs): median paired wall/after gap -9.000/-9.000 ms', out.getvalue())
+        self.assertIn('switches voluntary/involuntary 5/3', out.getvalue())
+        self.assertEqual(hc.fetch_tail(name, jobs), initial)
+        # 19/20 is on the floor. Only the second pair misses, without extra CPU.
+        jobs = [{name: dict(pairs=[dict(a=arm(14, 10), b=arm(15, 11)),
+                                   dict(a=arm(14, 10), b=arm(16, 9))])}]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.fetch_extremes(name, jobs)
+        self.assertIn('Below 0.95 in 1/2 individual pairs; 0 of those', out.getvalue())
 
     def test_fetch_tail_budget(self):
         import hour_compare as hc

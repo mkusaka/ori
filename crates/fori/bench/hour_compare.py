@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -81,11 +82,14 @@ def load(root, platform):
             }
     run, files = archives(root, f'raw-{platform}-', expected)
     jobs = join.load_jobs(files)
-    for job, schedule in zip(jobs, expected.values()):
+    for job, schedule, path in zip(jobs, expected.values(), files):
         if job.keys() != schedule.keys():
             raise ValueError('unexpected operation set')
         model(job.values())
         for name, row in job.items():
+            if '/fetch-ssh-little/' in name:
+                # Keep the verified source even after splitting jobs by CPU.
+                row['_archive'] = path.name
             join.closure_visits(row)
             boundary_searches(row)
             check_phases(row)
@@ -100,6 +104,7 @@ def load(root, platform):
                     if row['group'] == 'Network' and not join.service_observed(name, side, arm):
                         raise ValueError(f'invalid service observation for {name}')
     check_status_age(jobs)
+    check_fetch_pairs(jobs)
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for job in jobs for row in job.values()))
     return run, jobs
 
@@ -238,6 +243,87 @@ def fetch_tail(name, jobs):
     return len(pairs), gaps, excess, statistics.median(tails), max(tails)
 
 
+def check_fetch_pairs(jobs):
+    # Old warm jobs have neither explicit order nor extended wait4 counters.
+    counters = join.COLD_METRICS.keys() - {'wall_ns', 'cpu_s'}
+    formats = set()
+    for job in jobs:
+        for name, row in job.items():
+            if '/fetch-ssh-little/' not in name:
+                if 'fetch_first' in row:
+                    raise ValueError('unexpected fetch order')
+                continue
+            pairs = row['pairs']
+            present = 'fetch_first' in row
+            formats.add(present)
+            if present:
+                order = row['fetch_first']
+                if (not isinstance(order, list) or len(order) != len(pairs) or len(order) % 2
+                        or any(x not in ('a', 'b') for x in order)
+                        or any(x == y for x, y in zip(order[::2], order[1::2]))):
+                    raise ValueError('invalid fetch order')
+            for pair in pairs:
+                for side in 'ab':
+                    arm = pair[side]
+                    if not present:
+                        if counters.intersection(arm):
+                            raise ValueError('fetch resources without order')
+                        continue
+                    for key in join.COLD_METRICS:
+                        value = arm.get(key)
+                        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                                or (key not in ('cpu_s', 'system_cpu_s') and value != int(value))):
+                            raise ValueError(f'invalid single-start fetch {key}')
+                    if arm['system_cpu_s'] > arm['cpu_s']:
+                        raise ValueError('fetch system CPU exceeds total CPU')
+    if len(formats) > 1:
+        raise ValueError('mixed fetch resource evidence')
+
+
+def fetch_extremes(name, jobs):
+    samples = []
+    for j, job in enumerate(jobs, 1):
+        if name not in job:
+            continue
+        row = job[name]
+        order = row.get('fetch_first')
+        for i, pair in enumerate(row['pairs'], 1):
+            first = order[i - 1] if order is not None else None
+            samples.append((row.get('_archive', f'job {j}'), i, pair, first))
+
+    def gap(sample, key):
+        pair = sample[2]
+        return (pair['b'][key] - pair['a'][key]) / 1e6
+
+    # Count individual misses without rounding a ratio at the floor.
+    misses = [p for _, _, p, _ in samples if 19 * p['b']['wall_ns'] > 20 * p['a']['wall_ns']]
+    both = sum(p['b']['cpu_s'] > p['a']['cpu_s'] and p['b']['after_server_ns'] > p['a']['after_server_ns']
+               for p in misses)
+    print(f'- Below 0.95 in {len(misses)}/{len(samples)} individual pairs; '
+          f'{both} of those also used more CPU and took longer after service.')
+    if samples[0][3] is not None:
+        for first, client in [('a', 'Git'), ('b', 'fori')]:
+            subset = [s for s in samples if s[3] == first]
+            wall, after = (statistics.median(gap(s, k) for s in subset) for k in ('wall_ns', 'after_server_ns'))
+            print(f'- {client} first ({len(subset)} pairs): median paired wall/after gap {wall:+.3f}/{after:+.3f} ms.')
+    # Show both directions and keep the two arms of each actual pair together.
+    for label, pick in [('min', min), ('max', max)]:
+        sample = pick(samples, key=lambda s: gap(s, 'after_server_ns'))
+        source, i, pair, first = sample
+        client_first = {'a': 'Git', 'b': 'fori', None: 'unknown'}[first]
+        print(f'- {label} after gap {gap(sample, "after_server_ns"):+.3f} ms: {source}, pair {i}, first {client_first}.')
+        for side, client in [('a', 'Git'), ('b', 'fori')]:
+            arm = pair[side]
+            times = '/'.join(f'{arm[k] / 1e6:.3f}' for k in ('wall_ns', 'server_ns', 'after_server_ns'))
+            line = f'  - {client} wall/service/after {times} ms, CPU {arm["cpu_s"] * 1000:.3f} ms'
+            if first is not None:
+                line += (f', system {arm["system_cpu_s"] * 1000:.3f} ms, '
+                         f'faults minor/major {arm["minor_faults"]:.0f}/{arm["major_faults"]:.0f}, '
+                         f'input blocks {arm["input_blocks"]:.0f}, switches voluntary/involuntary '
+                         f'{arm["voluntary_switches"]:.0f}/{arm["involuntary_switches"]:.0f}')
+            print(line)
+
+
 def status_report(before, after, *, counts_only=False):
     rows = [(side, i, name, row) for side, jobs in [('old', before), ('new', after)]
             for i, job in enumerate(jobs, 1) for name, row in job.items() if name.endswith('/status-clean/plain')]
@@ -308,6 +394,8 @@ def compare(before, after):
                       f'service {service:+.3f}, after {last:+.3f}, wall {wall:+.3f}; '
                       f'median paired fori − Git/0.95 {excess:+.3f} ms; '
                       f'paired after gap median/max {typical:+.3f}/{largest:+.3f} ms.')
+                if '/fetch-ssh-little/' in name:
+                    fetch_extremes(name, jobs)
     phase_report((f'{side} job {i} {name}', row)
                  for side, jobs in [('old', before), ('new', after)]
                  for i, job in enumerate(jobs, 1) for name, row in job.items())
