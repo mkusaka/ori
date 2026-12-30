@@ -444,6 +444,114 @@ def check_branch_config(r):
     yield step('check-ref-format', '--branch', os.fsdecode(b'bad-\xff..'))
 
 
+def mark_namespace(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', '--create-reflog', 'protected')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/tags/protected')
+    r.setup('config', 'branch.alias.description', 'keep')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/alias')
+    r.setup('config', 'push.default', 'upstream')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    for name in ('@{u}', 'HEAD@{upstream}', 'main@{push}'):
+        yield step('branch', '-f', name, 'HEAD~')
+        yield step('branch', '-D', name)
+        yield step('branch', name + '-copy')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('show-ref', '--verify', 'refs/tags/protected')
+    yield step('symbolic-ref', '--no-recurse', 'refs/heads/alias')
+    yield step('config', 'branch.alias.description')
+    yield step('reflog', 'show', 'refs/tags/protected')
+
+
+def mark_aliases(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('pack-refs', '--all')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/mid')
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/topic')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/alias')
+    r.setup('config', 'branch.topic.description', 'terminal')
+    r.setup('config', 'branch.alias.description', 'keep')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('branch', '@{u}')
+    yield step('branch', '-f', 'HEAD@{U}', 'HEAD')
+    yield step('branch', '--set-upstream-to=main', '@{u}')
+    yield step('config', 'branch.topic.merge')
+    yield step('branch', '--unset-upstream', '@{u}')
+    yield step('branch', '--track', '@{upstream}-copy', 'main')
+    yield step('config', '--get-regexp', '^branch[.]topic-copy[.]')
+    yield step('branch', '-D', 'main@{u}', 'topic')
+    yield step('branch', '-D', '@{u}')
+    yield step('symbolic-ref', '--no-recurse', 'refs/heads/alias')
+    yield step('config', 'branch.topic.description')
+    yield step('config', 'branch.alias.description')
+    r.setup('update-ref', 'refs/heads/topic', 'HEAD')
+    yield step('-c', 'remote...fetch=refs/heads/alias:refs/heads/mid', 'check-ref-format', '--branch', '@{u}')
+    yield step('show-ref', '--heads')
+
+
+def mark_dangling(r):
+    seed(r)
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('symbolic-ref', 'refs/heads/gone', 'refs/heads/missing')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    for merge in ('gone', 'loop', 'refs/heads/gone', 'refs/heads/loop'):
+        yield step('-c', 'branch.main.merge=' + merge, 'check-ref-format', '--branch', '@{u}')
+        yield step('-c', 'branch.main.merge=' + merge, 'branch', '@{u}-new')
+    yield step('-c', 'branch.main.merge=gone', 'branch', '-D', '@{u}')
+    yield step('-c', 'branch.main.merge=loop', 'branch', '-D', '@{u}')
+    r.setup('config', 'branch.unrelated.remote', '.')
+    r.setup('config', 'branch.unrelated.merge', 'loop')
+    yield step('branch', '-d', 'unrelated@{u}')
+    yield step('branch', '-d', 'loop-new')
+    yield step('branch', '-D', 'gone-new')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/gone')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/loop')
+    yield step('show-ref', '--heads')
+
+
+def create_marks(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('checkout', '-qb', 'source', '--track', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('config', 'push.default', 'upstream')
+    yield step('branch', '-f', '@{p}', 'HEAD')
+    yield step('branch', '--track', '@{push}-copy', 'main')
+    yield step('config', '--get-regexp', '^branch[.]topic-copy[.]')
+    for name in ('@{-+1}', '@{-1}-new', '@{-01}@{u}-other', '@{-1}@{P}-previous',
+                 'HEAD@{UPSTREAM}x', 'source@{Push}', '@{u}@{u}', '@{push}..bad',
+                 '@{-99}@{p}', 'unknown@{u}-copy', 'main@{p}:bad'):
+        yield step('branch', name, 'HEAD~')
+    yield step('-c', 'push.default=nothing', 'branch', '-f', '@{push}', 'HEAD~')
+    yield step('-c', 'advice.refSyntax=false', 'branch', '@{u}..bad')
+    yield step('show-ref', '--heads')
+
+
+def create_push_mapping(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('config', 'remote.team.fetch', 'refs/heads/main:refs/heads/topic')
+    r.setup('config', 'push.default', 'current')
+    yield step('branch', '@{push}', 'HEAD~')
+    yield step('branch', '-f', 'main@{p}', 'HEAD')
+    yield step('branch', 'HEAD@{P}-extra')
+    yield step('-c', 'remote.team.tagOpt', 'branch', '-f', '@{push}', 'HEAD~')
+    yield step('-c', 'remote.other.url=../other', 'branch', '-f', '@{push}', 'HEAD')
+    yield step('-c', 'branch.main.pushRemote=other', 'branch', '-f', '@{p}', 'HEAD')
+    yield step('-c', 'remote.team.push=bad..name', 'branch', '-f', '@{p}', 'HEAD')
+    yield step('show-ref', '--heads')
+    yield step('reflog', 'show', '--format=%H:%gs', 'topic')
+
+
 def check_branch_scope(r):
     seed(r)
     r.setup('branch', '--track', 'child.with.dots', 'main')
@@ -3923,6 +4031,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.merged-order': merged_order,
          'names.merged-stack': merged_stack,
          'names.check-branch-marks': check_branch_marks, 'names.check-branch-push': check_branch_push,
+         'names.mark-namespace': mark_namespace, 'names.mark-aliases': mark_aliases,
+         'names.mark-dangling': mark_dangling, 'names.create-marks': create_marks,
+         'names.create-push-mapping': create_push_mapping,
          'names.check-branch-config': check_branch_config, 'names.check-ref-usage': check_ref_usage,
          'names.rejected-branch-marks': rejected_branch_marks, 'names.check-branch-scope': check_branch_scope,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,

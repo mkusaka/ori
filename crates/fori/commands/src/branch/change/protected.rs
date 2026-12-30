@@ -29,9 +29,13 @@ impl<H: HashKind> Reset<H> {
         store: &dyn RefStore<H>,
         name: RefName<'_>,
         first: Target<H>,
+        selector: bool,
     ) -> Result<Self> {
         let mut chain = vec![name.as_bytes().to_vec()];
         let resolved = fori_refs::Resolved::follow(name, Some(first), |next| {
+            if selector && !next.as_bytes().starts_with(b"refs/heads/") {
+                return Err(Error::unsupported("branch selector reset outside refs/heads"));
+            }
             chain.push(next.as_bytes().to_vec());
             store.read(next)
         })?;

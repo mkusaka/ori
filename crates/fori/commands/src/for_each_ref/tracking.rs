@@ -18,7 +18,7 @@ pub(crate) struct Tracking<'a> {
     pub(crate) remote: &'a [u8],
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
-    shorthand: bool,
+    local_fallback: bool,
 }
 
 // Unlike a fetch, tracking lookup preserves shorthand destinations verbatim.
@@ -157,7 +157,7 @@ fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Trac
         } else {
             mapped.unwrap_or_default()
         };
-        records.push(Tracking { branch, owner: branch, remote, merge, target, shorthand });
+        records.push(Tracking { branch, owner: branch, remote, merge, target, local_fallback: local });
     }
     Ok(records)
 }
@@ -235,8 +235,27 @@ pub(crate) fn dwim_target<H: HashKind>(
     store: &dyn RefStore<H>,
     merge: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    expand_target(config, store, merge, Expansion::Strict)
+}
+
+#[derive(PartialEq)]
+enum Expansion {
+    Strict,
+    Mark,
+    Replay,
+}
+
+// A branch mark follows Git's set_merge even for a fully qualified local
+// name. Other readers retain their strict store errors and existing labels.
+fn expand_target<H: HashKind>(
+    config: &Config,
+    store: &dyn RefStore<H>,
+    merge: &[u8],
+    mode: Expansion,
+) -> Result<Option<Vec<u8>>> {
     let warn = config.boolean("core.warnambiguousrefs", true)?;
     let mut found = None;
+    let mut ambiguous = false;
     for &(prefix, suffix) in crate::revision::REF_RULES {
         let key = [prefix, merge, suffix].concat();
         let Some(name) = candidate(&key) else {
@@ -247,17 +266,37 @@ pub(crate) fn dwim_target<H: HashKind>(
             }
             continue;
         };
-        let resolved = store.resolve(name)?;
+        let dangling = || {
+            if mode == Expansion::Mark && key != b"HEAD" {
+                eprintln!("warning: ignoring dangling symref {}", String::from_utf8_lossy(&key));
+            }
+        };
+        let resolved = match store.resolve(name) {
+            Ok(resolved) => resolved,
+            Err(e)
+                if mode != Expansion::Strict
+                    && matches!(e.reason(), fori_core::Reason::Corrupt(msg) if msg == "too many symbolic reference levels") =>
+            {
+                dangling();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if resolved.id.is_some() {
             if found.replace(resolved.name).is_some() {
-                return Ok(None);
+                if mode != Expansion::Mark {
+                    return Ok(None);
+                }
+                ambiguous = true;
             }
             if !warn {
                 break;
             }
+        } else if resolved.name != key {
+            dangling();
         }
     }
-    Ok(found)
+    Ok(if ambiguous { None } else { found })
 }
 
 // A missing or ambiguous shorthand is a display label, not a path to read inside the repository.
@@ -311,7 +350,20 @@ pub(crate) fn branch_target<H: HashKind>(
 
 impl Tracking<'_> {
     pub(crate) fn shorthand(&self) -> bool {
-        self.shorthand
+        self.local_fallback && !self.merge.starts_with(b"refs/") && !self.merge.is_empty()
+    }
+
+    pub(crate) fn resolve_mark<H: HashKind>(
+        &mut self,
+        config: &Config,
+        store: &dyn RefStore<H>,
+        warn: bool,
+    ) -> Result<()> {
+        if self.local_fallback && !self.merge.is_empty() {
+            let mode = if warn { Expansion::Mark } else { Expansion::Replay };
+            self.target = expand_target(config, store, self.merge, mode)?.unwrap_or_else(|| self.merge.to_vec());
+        }
+        Ok(())
     }
 }
 
@@ -324,8 +376,13 @@ pub(crate) fn read_for<'a, H: HashKind>(
     config: &'a Config,
     store: &dyn RefStore<H>,
     branch: &[u8],
+    warn: bool,
 ) -> Result<Vec<Tracking<'a>>> {
-    resolve_local(config, store, read_matching(config, Some(branch))?)
+    let mut records = read_matching(config, Some(branch))?;
+    for record in &mut records {
+        record.resolve_mark(config, store, warn)?;
+    }
+    Ok(records)
 }
 
 fn resolve_local<'a, H: HashKind>(

@@ -2260,6 +2260,15 @@ def overwrite_races(base, trace, table, algorithm):
         ('dangling', 'branch topic HEAD~', 'symbolic-ref refs/heads/topic refs/heads/absent'),
         ('mark-reset', 'branch -f main@{u} HEAD~', 'tag topic'),
         ('mark-delete', 'branch -D main@{u}', 'tag topic'),
+        ('mark-config', 'branch -f main@{u} HEAD~', 'config branch.main.merge refs/heads/other'),
+        ('mark-via', 'branch -f @{u} HEAD~', 'symbolic-ref refs/heads/alias refs/heads/other'),
+        ('mark-drop', 'branch -D @{u} twin', 'symbolic-ref refs/heads/alias refs/heads/other'),
+        ('mark-push', 'branch -f @{p} HEAD~', 'config push.default nothing'),
+        ('mark-publish', 'branch -f HEAD@{push} HEAD~', 'config branch.main.pushRemote other'),
+        ('mark-suffix', 'branch -f @{u}pic HEAD~', 'config branch.main.merge refs/heads/other'),
+        ('mark-history', 'branch -f @{-1}@{u} HEAD~', 'checkout -q other'),
+        ('mark-head', 'branch -f @{u} HEAD~', 'checkout -q other'),
+        ('mark-head-delete', 'branch -D HEAD@{u}', 'checkout -q other'),
         ('prior-delete', 'branch -D @{-+1}', 'checkout -q other'),
         ('suffix-delete', 'branch -D main@{u}pic', 'config branch.main.merge refs/heads/other'),
         ('tag-reset', 'tag -f topic HEAD~', 'symbolic-ref refs/tags/topic refs/heads/main'),
@@ -2317,6 +2326,24 @@ def overwrite_races(base, trace, table, algorithm):
             if case.startswith('mark-'):
                 r.git('config branch.main.remote .')
                 r.git('config branch.main.merge refs/heads/topic')
+                if case in ('mark-via', 'mark-drop'):
+                    r.git('branch other')
+                    r.git('branch twin')
+                    r.git('symbolic-ref refs/heads/alias refs/heads/topic')
+                    r.git('config branch.main.merge refs/heads/alias')
+                if case in ('mark-push', 'mark-publish'):
+                    r.git('config push.default current')
+                    r.git('config remote...fetch refs/heads/main:refs/heads/topic')
+                if case == 'mark-suffix':
+                    r.git('branch to')
+                    r.git('config branch.main.merge refs/heads/to')
+                if case in ('mark-head', 'mark-head-delete'):
+                    r.git('branch --track other topic')
+                if case == 'mark-history':
+                    r.git('branch other')
+                    r.git('config branch.main.merge refs/heads/other')
+                    r.git('checkout -qb source --track topic')
+                    r.git('checkout -q main')
         slot = 'refs/tags/topic' if tag else 'refs/heads/topic'
         gate = 'create ' + ('tables.list.lock' if table else slot + '.lock')
 
@@ -2341,6 +2368,14 @@ def overwrite_races(base, trace, table, algorithm):
                   receipt=lambda: saved.append(state()), expected_stdout=b'')
         after = state()
         check(not r.errors and saved == [after], (case, r.errors))
+        if case == 'mark-push':
+            # A fetch mapping can point at a branch alias that escapes into tags.
+            r.git('tag --create-reflog keep')
+            r.git('symbolic-ref refs/heads/topic refs/tags/keep')
+            before = state()
+            p = r.run('-c push.default=current branch -f @{p} HEAD~', exe=FORI)
+            check(p.returncode == 128 and not p.stdout and b'outside refs/heads' in p.stderr, p)
+            check(state() == before and not r.errors, (case, r.errors))
         if case == 'tag-link-branch':
             # Refuse an existing cross-namespace chain before writing even a tag object.
             p = r.run('tag -fm blocked topic HEAD~', exe=FORI)

@@ -10,7 +10,7 @@ pub(super) fn check_push_sources(repo: &Repository) -> Result<()> {
         match std::fs::read_dir(&path) {
             Ok(mut entries) => {
                 if entries.next().transpose().map_err(|e| Error::io("read", &path, e))?.is_some() {
-                    return Err(Error::unsupported("branch deletion by push destination with legacy remotes"));
+                    return Err(Error::unsupported("branch selection by push destination with legacy remotes"));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -45,6 +45,33 @@ fn entries<'a>(
     })
 }
 
+// Re-expand includes and worktree config after the prepared hook, not once per branch.
+pub(super) fn unchanged(
+    ctx: &Context<'_>,
+    selected: &BTreeSet<Vec<u8>>,
+    tracking: bool,
+    dependents: bool,
+    push: bool,
+) -> Result<bool> {
+    let layout = &ctx.repo.layout;
+    let options = DiscoverOptions {
+        git_dir: Some(&layout.git_dir),
+        worktree: layout.worktree.as_deref(),
+        overrides: &ctx.overrides,
+    };
+    let fresh = Repository::discover_with_ref_dirs(&ctx.cwd, &options)?;
+    Ok(fresh.layout.ref_dirs() == layout.ref_dirs()
+        && fresh.layout.ref_storage == layout.ref_storage
+        && fresh.layout.format == layout.format
+        && entries(&ctx.repo.config, selected, tracking, dependents, push).eq(entries(
+            &fresh.config,
+            selected,
+            tracking,
+            dependents,
+            push,
+        )))
+}
+
 pub(super) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
@@ -74,24 +101,7 @@ pub(super) fn publish<H: HashKind>(
         || !opts.remote && !opts.force && selected.contains(b"branch.HEAD".as_slice());
     let tracking = dependents || !opts.remote && !opts.force;
     let deleted = refs::delete_names(ctx, store, names, || {
-        // Re-expand includes and worktree config after the prepared hook, not once per branch.
-        let options = DiscoverOptions {
-            git_dir: Some(&layout.git_dir),
-            worktree: layout.worktree.as_deref(),
-            overrides: &ctx.overrides,
-        };
-        let fresh = Repository::discover_with_ref_dirs(&ctx.cwd, &options)?;
-        if fresh.layout.ref_dirs() != layout.ref_dirs()
-            || fresh.layout.ref_storage != layout.ref_storage
-            || fresh.layout.format != layout.format
-            || !entries(expected, &selected, tracking, dependents, push).eq(entries(
-                &fresh.config,
-                &selected,
-                tracking,
-                dependents,
-                push,
-            ))
-        {
+        if !unchanged(ctx, &selected, tracking, dependents, push)? {
             return Err(Error::invalid("branch configuration changed during deletion"));
         }
         check()

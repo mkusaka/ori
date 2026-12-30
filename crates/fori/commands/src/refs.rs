@@ -350,6 +350,10 @@ pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
         None
     };
     let full = [b"refs/heads/".as_slice(), expanded.as_deref().unwrap_or(input)].concat();
+    checked_branch(input, full)
+}
+
+pub(super) fn checked_branch(input: &[u8], full: Vec<u8>) -> Result<Vec<u8>> {
     if !valid_branch(input, &full) {
         return Err(Error::invalid(format!("'{}' is not a valid branch name", String::from_utf8_lossy(input))));
     }

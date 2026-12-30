@@ -12,7 +12,11 @@ use std::path::PathBuf;
 use tracking::Mode;
 
 pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
-    match crate::refs::branch_name(ctx, input) {
+    with_advice(ctx, crate::refs::branch_name(ctx, input))
+}
+
+fn with_advice(ctx: &Context<'_>, result: Result<Vec<u8>>) -> Result<Vec<u8>> {
+    match result {
         Err(e)
             if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.ends_with("is not a valid branch name"))
                 && ctx.repo.config.boolean("advice.refsyntax", true)? =>
@@ -127,8 +131,8 @@ fn selected_name<H: HashKind>(store: &dyn RefStore<H>, target: &[u8], prefix: &[
 
 fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
     if let Some(branch) = upstream_mark(input) {
-        let records = upstream::read_with(&ctx.repo.config, store)?;
         let short = super::mark_branch(store, branch)?;
+        let records = upstream::read_for(&ctx.repo.config, store, &short, true)?;
         let target = upstream_target(&records, store, &short)?;
         if let Some(full) = selected_name(store, target, b"refs/heads/")? {
             return Ok(full);
@@ -176,18 +180,27 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         return super::usage_error();
     }
     let input = *short;
-    let full = local_name(ctx, &*store, input)?;
+    let mut settings = None;
+    let selector = input.windows(2).any(|s| s == b"@{");
+    let checkout = selector && super::branch_marks(input).any(|(branch, _, _)| matches!(branch, b"" | b"HEAD"));
+    let head_name = RefName::new(b"HEAD")?;
+    let head = store.resolve(head_name)?;
+    let full = if selector {
+        let expanded = expand_name(ctx, &*store, input, &mut settings, false)?.unwrap_or_default();
+        with_advice(ctx, crate::refs::checked_branch(input, expanded))?
+    } else {
+        branch_name(ctx, input)?
+    };
     let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
     let name = RefName::new(&full)?;
     let before = match store.read(name)? {
         Some(_) if !opts.force => {
             return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(short))));
         }
-        Some(first) => Some(protected::Reset::read(ctx, &*store, name, first)?),
+        Some(first) => Some(protected::Reset::read(ctx, &*store, name, first, selector)?),
         None => None,
     };
     let existing = before.is_some();
-    let head = store.resolve(RefName::new(b"HEAD")?)?;
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
     let objects = ctx.objects::<H>()?;
     let (id, tracking) = if let Some(pos) = start.windows(3).position(|part| part == b"...") {
@@ -219,13 +232,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         if let Some(plan) = &tracking {
             plan.check_source(ctx, short, false)?;
         }
-        if input.windows(2).any(|s| s == b"@{") && local_name(ctx, &*store, input)? != full {
-            return Err(Error::invalid("branch selector changed during creation"));
+        if selector {
+            if let Some(pass) = &mut settings {
+                let push = super::branch_marks(input).any(|(_, push, _)| push);
+                if !deletion::unchanged(ctx, &Default::default(), true, true, push)? {
+                    return Err(Error::invalid("branch configuration changed during creation"));
+                }
+                pass.restart();
+            }
+            if checkout && store.resolve(head_name)?.name != head.name
+                || expand_name(ctx, &*store, input, &mut settings, false)?.as_ref() != Some(&full)
+            {
+                return Err(Error::invalid("branch selector changed during creation"));
+            }
         }
         if let Some(expected) = before {
             let changed = || Error::invalid("branch changed during force update");
             let first = store.read(name)?.ok_or_else(changed)?;
-            if protected::Reset::read(ctx, &*store, name, first)? != expected {
+            if protected::Reset::read(ctx, &*store, name, first, selector)? != expected {
                 return Err(changed());
             }
         }
@@ -267,14 +291,21 @@ enum Selection<'a> {
 // Deletion looks up an existing name, not a proposed branch. In particular,
 // an unavailable prior checkout is a miss, not a fatal creation error.
 fn deletion_name<'a, H: HashKind>(
+    config: &fori_repo::Config,
     records: &[upstream::Tracking<'a>],
     mut mappings: Option<&mut crate::for_each_ref::Selectors<'a>>,
     store: &dyn RefStore<H>,
     input: &[u8],
     prefix: &[u8],
+    warn: bool,
 ) -> Result<Option<Vec<u8>>> {
     copy_name(store, input, prefix, |branch, push| {
         let short = super::mark_branch(store, branch)?;
+        let mut record = upstream::find(records, &short).cloned();
+        if let Some(row) = &mut record {
+            row.resolve_mark(config, store, warn)?;
+        }
+        let records = record.as_slice();
         let target = match mappings.as_deref_mut() {
             Some(pass) => super::mark_target(pass, records, store, &short, push)?,
             None if !push => upstream_target(records, store, &short)?,
@@ -286,20 +317,34 @@ fn deletion_name<'a, H: HashKind>(
 
 pub(crate) fn check_name<H: HashKind>(ctx: &Context<'_>, input: &[u8]) -> Result<Option<Vec<u8>>> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
+    expand_name(ctx, &*store, input, &mut None, true)
+}
+
+fn expand_name<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
+    store: &dyn RefStore<H>,
+    input: &[u8],
+    settings: &mut Option<crate::for_each_ref::Selectors<'a>>,
+    validation: bool,
+) -> Result<Option<Vec<u8>>> {
     let prefix = b"refs/heads/".as_slice();
-    let mut settings = None;
-    copy_name(&*store, input, prefix, |branch, push| {
-        let pass = match &mut settings {
+    let warn = settings.is_none();
+    copy_name(store, input, prefix, |branch, push| {
+        if push && !validation {
+            deletion::check_push_sources(&ctx.repo)?;
+        }
+        let pass = match settings {
             Some(pass) => pass,
-            None => settings.insert(crate::for_each_ref::Selectors::for_validation(&ctx.repo)?),
+            None if validation => settings.insert(crate::for_each_ref::Selectors::for_validation(&ctx.repo)?),
+            None => settings.insert(crate::for_each_ref::Selectors::read(&ctx.repo)?),
         };
-        let short = super::mark_branch(&*store, branch)?;
-        let records = upstream::read_for(&ctx.repo.config, &*store, &short)?;
-        let target = super::mark_target(pass, &records, &*store, &short, push)?;
+        let short = super::mark_branch(store, branch)?;
+        let records = upstream::read_for(&ctx.repo.config, store, &short, warn)?;
+        let target = super::mark_target(pass, &records, store, &short, push)?;
         if !target.starts_with(prefix) {
             return Ok(None);
         }
-        Ok(Some([prefix, upstream::short_name(&*store, target)?].concat()))
+        Ok(Some([prefix, upstream::short_name(store, target)?].concat()))
     })
 }
 
@@ -356,18 +401,17 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     if marks && !push {
         crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
     }
-    let upstreams =
-        if marks || !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
+    let upstreams = if marks || !opts.force && !opts.remote { upstream::read(&ctx.repo.config)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
     let mut local = std::collections::BTreeMap::new();
-    let mut check_checkout = push;
+    let mut check_checkout = marks;
     let mut scratch = Vec::new();
     let mut history = None;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
         let full = if short.windows(2).any(|s| s == b"@{") {
-            let selected = deletion_name(&upstreams, mappings.as_mut(), store, short, prefix)?;
+            let selected = deletion_name(&ctx.repo.config, &upstreams, mappings.as_mut(), store, short, prefix, true)?;
             selectors.push(Selection::Operand(short, selected.clone()));
             let Some(full) = selected else {
                 eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
@@ -423,11 +467,24 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             if let (Some(pass), Some(row)) = (&mut mappings, tracked) {
                 pass.register(row.remote);
             }
-            let tracked = tracked.filter(|r| !r.target.is_empty());
-            let upstream = tracked
-                .map(|r| {
+            // Only an eligible tip needs a merge base. Cache local spellings, not
+            // resolutions of every configured branch in the repository.
+            let base = match tracked {
+                Some(row) if row.shorthand() => {
+                    use std::collections::btree_map::Entry;
+                    let target = match local.entry(row.merge) {
+                        Entry::Occupied(slot) => slot.into_mut(),
+                        Entry::Vacant(slot) => slot.insert(upstream::local_target(&ctx.repo.config, store, row.merge)?),
+                    };
+                    Some(target.as_slice())
+                }
+                Some(row) if !row.target.is_empty() => Some(row.target.as_slice()),
+                _ => None,
+            };
+            let upstream = base
+                .map(|target| {
                     let name =
-                        upstream::candidate(&r.target).ok_or_else(|| Error::unsupported("special upstream name"))?;
+                        upstream::candidate(target).ok_or_else(|| Error::unsupported("special upstream name"))?;
                     store.resolve(name)
                 })
                 .transpose()?;
@@ -460,16 +517,13 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 }
             }
             if merged {
-                if let Some(record) = tracked {
-                    if record.shorthand() {
-                        local.insert(record.merge, record.target.as_slice());
-                    }
-                    if bases.insert(record.target.as_slice(), raw).is_some_and(|prior| prior != raw) {
-                        return Err(Error::invalid("merge target changed during branch deletion"));
-                    }
+                if let Some(base) = base
+                    && bases.insert(base.to_vec(), raw).is_some_and(|prior| prior != raw)
+                {
+                    return Err(Error::invalid("merge target changed during branch deletion"));
                 }
                 if tip.is_none() {
-                    bases.insert(b"HEAD".as_slice(), head.id);
+                    bases.insert(b"HEAD".to_vec(), head.id);
                 }
             } else {
                 eprintln!("error: the branch '{label}' is not fully merged");
@@ -506,7 +560,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     // Keep the hook's null old ID, but recheck tips, checkouts and merge evidence under the branch locks.
     if !deletion::publish(ctx, store, &names, opts, || {
         let occupied = protected::Protected::read(ctx, store, None)?;
-        let fresh = if marks { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
         if let Some(pass) = &mut mappings {
             deletion::check_push_sources(&ctx.repo)?;
             pass.restart();
@@ -514,7 +567,9 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         for event in selectors {
             match event {
                 Selection::Operand(input, expected) => {
-                    if deletion_name(&fresh, mappings.as_mut(), store, input, prefix)? != expected {
+                    if deletion_name(&ctx.repo.config, &upstreams, mappings.as_mut(), store, input, prefix, false)?
+                        != expected
+                    {
                         return Err(Error::invalid("branch selector changed during deletion"));
                     }
                 }
@@ -536,7 +591,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         if check_checkout && store.resolve(RefName::new(b"HEAD")?)?.name != head.name {
             return Err(Error::invalid("checkout changed during branch deletion"));
         }
-        for (&base, &expected) in &bases {
+        for (base, &expected) in &bases {
             if upstream::target_id(store, base)? != expected {
                 return Err(Error::invalid("merge target changed during branch deletion"));
             }
