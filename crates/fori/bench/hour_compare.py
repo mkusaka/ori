@@ -540,11 +540,15 @@ def transfer(root):
                         raise ValueError('missing pack probe for walk work')
                     transfer_profile.check_walk(row['walk_work'], row.get('closure_objects', []),
                                                 row.get('boundary_blob_edges', []))
-                overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
+                if 'parse_work' in row:
+                    if 'walk_work' not in row:
+                        raise ValueError('missing timed walk for boundary parse')
+                    transfer_profile.check_parse(row['parse_work'], row)
+                overlaps.add(('parse_work' in row, 'pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
                               'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {}),
                               'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {})))
-            elif 'pack_overlap' in row or 'walk_work' in row:
+            elif 'pack_overlap' in row or 'walk_work' in row or 'parse_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
                 reads = row.get('receiver_pread', {})
@@ -705,6 +709,14 @@ def compare_transfer(before, after, *, counts_only=False):
             row = rows[name]['fori'][1]
             if 'pack_overlap' in row:
                 print(f'\n{side} {name} pack probe calls/B/within-stream repeats B: {overlap_report(row)}')
+            if 'parse_work' in row:
+                p = row['parse_work']
+                print(f"  requested prefixes/compressed B {p['prefix_count']}/{p['prefix_compressed']}")
+                if not counts_only:
+                    reads, nested = p['ordered_read_ns'], p['prefix_read_ns']
+                    exclusive = p['prefix_ns'] - nested
+                    print(f"  boundary parse {p['parse_us']} µs: ordered reads {reads} ns "
+                          f"(inside prefixes {nested} ns), prefixes excluding ordered reads {exclusive} ns")
             if 'walk_work' in row:
                 w = row['walk_work']
                 print(f"{side} {name} verified trees/B {w['walk_trees']}/{w['walk_tree_bytes']}, "

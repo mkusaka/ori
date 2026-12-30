@@ -438,6 +438,28 @@ attributing a large time share to a block type. `hour_compare.py --by-cpu`
 shows only counts and bytes across unmatched CPUs. Older panels without the
 whole partition remain readable; a partial or inconsistent split is invalid.
 
+The clocked fetch also records `parse_work` for the `boundary_parse`
+region **after** the walk. Use its own `parse_us`, not the duration of
+another restored fetch. It separates two potentially overlapping costs:
+
+- `ordered_read_ns` measures the ordered scanner's bounded file reads,
+  including continuations. It does not count separate base-window reads.
+- `prefix_ns` measures the requested delta size checks, including inflater
+  setup or reset, input refills and decoding both sizes. `prefix_read_ns`
+  is the part spent in ordered reads inside those checks. Subtract it
+  once before adding the two costs. Base-window refills inside a prefix
+  remain in prefix time. The rest of the region includes header parsing,
+  base searches, chain checks, final stability checks and probe overhead.
+- `prefix_count` must match the separate range probe's `prefixes`.
+  `prefix_compressed` counts zlib input consumed to produce up to 20 bytes
+  per requested delta, not the size of the delta or the file reads.
+
+For example, 7 µs in reads and 6 µs in checks with 3 µs of nested reads
+account for 10 µs, not 13. The comparison prints reads and checks net of
+those reads, and suppresses all clocks for unmatched CPUs. It rejects
+partial records, mixed coverage and impossible overlaps. Older runs omit
+`parse_work`. This is a diagnostic breakdown, not a speed estimate.
+
 New `pack_overlap.sources` counters describe successful first-time parses
 in the boundary scan, not visits to already marked offsets. `targets` counts
 distinct requested offsets; `ofs` and `ref` include incidental delta bases,

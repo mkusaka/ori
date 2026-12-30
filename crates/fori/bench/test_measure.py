@@ -490,11 +490,20 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['pack_overlap'] = sample['pack_overlap']
+            hour_compare.load(None, 'transfer')  # Before boundary parse clocks.
+            sample['fetch_phases_us'] = other['fetch_phases_us'] = [['boundary_parse', 12]]
+            sample['parse_work'] = dict(parse_us=10, ordered_read_ns=7531, prefix_ns=0, prefix_read_ns=0,
+                                        prefix_count=0, prefix_compressed=0)
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['parse_work'] = sample['parse_work']
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     hour_compare.compare_transfer(old, measured, counts_only=counts_only)
                 self.assertIn('verified trees/B 1/29', out.getvalue())
+                self.assertIn('requested prefixes/compressed B 0/0', out.getvalue())
+                self.assertEqual('ordered reads 7531 ns' in out.getvalue(), not counts_only)
                 self.assertIn('requested OFS rows 1/2–8/9+/unrequested 0/0/0/0', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
                 self.assertIn('fixed 1/29/25', out.getvalue())
@@ -1730,6 +1739,46 @@ class Measurement(unittest.TestCase):
         for job in jobs:
             job[name].pop('fetch_phases_us', None)
         self.assertEqual(output(), '')
+
+    def test_boundary_parse_work(self):
+        import transfer_profile as tp
+
+        start = dict(sid='client', event='cmd_name', name='fetch')
+        enter = dict(sid='client', thread='main', event='region_enter', category='fetch', label='boundary_parse')
+        leave = dict(enter, event='region_leave', t_rel=.000010)
+        done = dict(sid='client', event='exit', code=0)
+        # 7000 + 6000 exceeds the enclosing clock unless the refill is counted once.
+        values = dict(ordered_read_ns=7000, prefix_ns=6000, prefix_read_ns=3000, prefix_count=2, prefix_compressed=53)
+        events = [dict(enter, event='data', key=k, value=str(v)) for k, v in values.items()]
+        timed = {}
+        bench.fetch_visits(map(json.dumps, [start, enter, *events, dict(events[0], thread='worker'),
+                                            dict(events[1], sid='client/server'), leave, done]), timed)
+        row = dict(pack_overlap=dict(sources=dict(prefixes=2)), fetch_phases_us=[['boundary_parse', 91]])
+        work = tp.parse_summary(row, timed)
+        self.assertEqual(work, dict(values, parse_us=10))
+        for field in bench.PARSE_FIELDS:
+            for invalid in ([], [0, 1], [True], [-1]):
+                with self.assertRaises(ValueError):
+                    tp.parse_summary(row, dict(timed, **{field: invalid}))
+            with self.assertRaises(ValueError):
+                tp.check_parse({k: v for k, v in work.items() if k != field}, row)
+        for change in (dict(prefix_count=3), dict(prefix_compressed=1), dict(prefix_read_ns=6001),
+                       dict(ordered_read_ns=2999), dict(prefix_read_ns=1999), dict(parse_us=8)):
+            with self.assertRaises(ValueError):
+                tp.check_parse(dict(work, **change), row)
+        for path in ([], [['boundary_parse', 1]] * 2, [['boundary_parse', 1], ['boundary_retry', 1]]):
+            with self.assertRaises(ValueError):
+                tp.parse_summary(row, dict(timed, fetch_phases_us=path))
+            with self.assertRaises(ValueError):
+                tp.check_parse(work, dict(row, fetch_phases_us=path))
+        with self.assertRaisesRegex(ValueError, 'outside boundary parse'):
+            bench.fetch_visits(map(json.dumps, [start, *events, done]), {})
+        empty = dict(row, pack_overlap=dict(sources=dict(prefixes=0)))
+        zero = dict.fromkeys(work, 0)
+        tp.check_parse(zero, empty)
+        for key in ('prefix_ns', 'prefix_read_ns', 'prefix_compressed'):
+            with self.assertRaises(ValueError):
+                tp.check_parse(dict(zero, **{key: 1}), empty)
 
     def test_fetch_phase_trace(self):
         import hour_compare as hc

@@ -1,13 +1,47 @@
 //! Read ahead to known header positions, rather than guessing the stream
 //! direction from the last two misses. Random delta bases use their own window.
 use super::Region;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, Read};
+use std::time::{Duration, Instant};
 
 const SPAN: usize = 65536;
 const PREFIX: usize = 128;
 
+// The prefix decoder may refill the same scan while its timer is running.
+#[derive(Default)]
+pub(super) struct Work {
+    reads: Cell<Duration>,
+    prefixes: Cell<u64>,
+    compressed: Cell<u64>,
+    elapsed: Cell<Duration>,
+    nested: Cell<Duration>,
+}
+
+impl Work {
+    pub(super) fn start(&self) -> (Instant, Duration) {
+        (Instant::now(), self.reads.get())
+    }
+
+    pub(super) fn record(&self, (start, before): (Instant, Duration), bytes: u64) {
+        self.elapsed.set(self.elapsed.get() + start.elapsed());
+        self.nested.set(self.nested.get() + (self.reads.get() - before));
+        self.prefixes.set(self.prefixes.get() + 1);
+        self.compressed.set(self.compressed.get() + bytes);
+    }
+
+    pub(super) fn emit(&self) {
+        fori_core::trace::number("fetch", "ordered_read_ns", self.reads.get().as_nanos());
+        fori_core::trace::number("fetch", "prefix_read_ns", self.nested.get().as_nanos());
+        fori_core::trace::number("fetch", "prefix_ns", self.elapsed.get().as_nanos());
+        fori_core::trace::number("fetch", "prefix_count", self.prefixes.get());
+        fori_core::trace::number("fetch", "prefix_compressed", self.compressed.get());
+    }
+}
+
 pub(super) struct Scan<'a> {
+    pub(super) work: Option<&'a Work>,
     region: Region<'a>,
     // Keep the consumed prefix too: an OFS base may precede this target.
     buffer: Vec<u8>,
@@ -21,7 +55,7 @@ pub(super) struct Scan<'a> {
 impl<'a> Scan<'a> {
     pub(super) fn buffered(file: &'a File, end: u64) -> Self {
         let region = Region { file, pos: 0, end };
-        Self { region, buffer: vec![0; SPAN], filled: 0, used: 0, last: 0, calls: 0, bytes: 0 }
+        Self { work: None, region, buffer: vec![0; SPAN], filled: 0, used: 0, last: 0, calls: 0, bytes: 0 }
     }
 
     pub(super) fn buffered_at(&self, pos: u64) -> &[u8] {
@@ -70,7 +104,11 @@ impl BufRead for Scan<'_> {
             // PREFIX is a read-ahead allowance, not a limit on compressed input.
             let start = self.region.pos;
             let limit = if start <= self.last { (self.last - start) as usize + PREFIX } else { 4096 };
+            let clock = self.work.map(|_| Instant::now());
             let n = self.region.read(&mut self.buffer[..limit.min(SPAN)])?;
+            if let (Some(work), Some(clock)) = (self.work, clock) {
+                work.reads.set(work.reads.get() + clock.elapsed());
+            }
             self.used = 0;
             self.filled = n;
             if super::trace_ranges() {
@@ -177,6 +215,44 @@ impl Sources {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn prefix_work_counts_only_requested_input_and_nested_refills() -> Result<(), Box<dyn std::error::Error>> {
+        use fori_core::{FileMode, Sha1, TempFile};
+        use std::io::Write;
+
+        let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        let mut data = vec![0; 24];
+        // OFS, then empty stored blocks spanning the initial read and a continuation.
+        data.extend_from_slice(b"\x64\x0c\x78\x01");
+        data.extend_from_slice(&[0, 0, 0, 255, 255].repeat(900));
+        data.extend_from_slice(b"\x01\x04\0\xfb\xff\x01\x01\x01b\0\x6f\0\x66");
+        let end = data.len() as u64;
+        data.extend_from_slice(&[0; 64]);
+        file.write_all(&data)?;
+        let reader = File::open(file.path())?;
+        let work = Work::default();
+        let mut state = None;
+        for requested in [false, true, true] {
+            let mut scan = Scan::buffered(&reader, data.len() as u64);
+            scan.work = Some(&work);
+            scan.position(24, &[]);
+            let before = work.reads.get();
+            scan.fill_buf()?;
+            let initial = work.reads.get() - before;
+            let nested = work.nested.get();
+            let compressed = work.compressed.get();
+            super::super::boundary_entry::<Sha1>(&mut scan, 24, requested, &mut state, Some(&work))?;
+            assert_eq!(scan.calls, if requested { 3 } else { 1 });
+            assert_eq!(work.nested.get() - nested, work.reads.get() - before - initial);
+            let consumed = scan.region.pos - (scan.filled - scan.used) as u64;
+            assert_eq!(work.compressed.get() - compressed, consumed - 26);
+            assert!(consumed <= end);
+        }
+        assert_eq!(work.prefixes.get(), 2);
+        assert!(work.elapsed.get() >= work.nested.get());
+        Ok(())
+    }
 
     #[test]
     fn prior_rows_match_full_search_for_every_backward_offset() {

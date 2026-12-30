@@ -148,6 +148,37 @@ def check_walk(work, visits, blob_edges=()):
         raise ValueError('inconsistent walk tree counts')
 
 
+def parse_summary(row, timed):
+    # Only use the phase clock from the same restored fetch as the inner timers.
+    phases = timed.get('fetch_phases_us', [])
+    path = [name for name, _ in phases]
+    if (path != [name for name, _ in row.get('fetch_phases_us', [])] or path.count('boundary_parse') != 1
+            or any(len(timed.get(k, [])) != 1 for k in bench.PARSE_FIELDS)):
+        raise ValueError('expected one timed boundary parse on the original path')
+    work = {key: timed[key][0] for key in bench.PARSE_FIELDS}
+    work['parse_us'] = dict(phases)['boundary_parse']
+    check_parse(work, row)
+    return work
+
+
+def check_parse(work, row):
+    sources = row.get('pack_overlap', {}).get('sources', {})
+    path = [name for name, _ in row.get('fetch_phases_us', [])]
+    if (path.count('boundary_parse') != 1 or 'boundary_retry' in path
+            or not isinstance(work, dict) or set(work) != {*bench.PARSE_FIELDS, 'parse_us'}
+            or any(type(n) is not int or n < 0 for n in work.values())
+            or work['prefix_count'] != sources.get('prefixes')):
+        raise ValueError('invalid boundary parse work')
+    reads, prefixes, nested = work['ordered_read_ns'], work['prefix_ns'], work['prefix_read_ns']
+    count, compressed = work['prefix_count'], work['prefix_compressed']
+    # Only requested deltas consume a prefix. total_in stops at the decoder's
+    # input position, which need not include a complete compressed stream.
+    if (compressed < count or not count and (compressed or prefixes)
+            or nested > min(reads, prefixes)
+            or reads + prefixes - nested > (work['parse_us'] + 1) * 1000):
+        raise ValueError('inconsistent boundary parse work')
+
+
 def check_sources(s, row, base_calls):
     fields = set(bench.SCAN_FIELDS)
     if (not isinstance(s, dict) or set(s) not in (fields, fields.union(bench.OFS_FIELDS))
@@ -441,6 +472,8 @@ def profile(args, root):
                         raise ValueError('missing boundary scan counters')
                     if 'ofs_adjacent' not in row['pack_overlap']['sources']:
                         raise ValueError('missing requested OFS distances')
+                    row['parse_work'] = parse_summary(row, timed)
+                    print(label, 'boundary parse work', row['parse_work'])
                     print(label, 'walk work', row['walk_work'])
                     print(label, 'pack coverage', row['pack_overlap'])
             if client == bench.A:

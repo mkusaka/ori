@@ -96,6 +96,7 @@ odb/src/bitmap/mod.rs TempFile::new file.write_all*3
 odb/src/index/tests.rs TempFile::new*5 file.write_all*3 fs::create_dir*2 fs::remove_dir_all*2 fs::remove_file fs::write*10
 odb/src/loose.rs .append .create writeln!
 odb/src/pack/boundary_tests.rs .set_modified*3 TempFile::new*2 fs::create_dir*2 fs::remove_dir_all*3 fs::remove_file*2
+odb/src/pack/ordered.rs TempFile::new file.write_all
 odb/src/produce/open.rs .set_len .set_permissions TempFile::new*2 file.write
 odb/src/produce/open/catalog.rs TempFile::new*2
 odb/src/produce/open/catalog/index.rs TempFile::new

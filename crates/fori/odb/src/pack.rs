@@ -526,7 +526,9 @@ fn blob_headers<H: HashKind>(
     if trace {
         fori_core::trace::number("odb", "boundary_pack", index.checksum);
     }
+    let work = std::env::var_os("FORI_TRACE_FETCH_WORK").map(|_| ordered::Work::default());
     let mut scan = ordered::Scan::buffered(file, end);
+    scan.work = work.as_ref();
     let mut sources = ordered::Sources::default();
     let mut bases = window::Window::default();
     // Requested offsets already have dense slots. Only unrequested bases need a map.
@@ -560,13 +562,14 @@ fn blob_headers<H: HashKind>(
             // Keep the ordered scan resident during out-of-order base reads.
             let entry = if pos == start {
                 scan.position(pos, &offsets[row + 1..]);
-                boundary_entry::<H>(&mut scan, pos, true, &mut state)?
+                boundary_entry::<H>(&mut scan, pos, true, &mut state, work.as_ref())?
             } else {
                 // Borrow either side of the ordered cursor without moving it.
                 let prefix = scan.buffered_at(pos);
                 let next = pos + prefix.len() as u64;
                 let mut tail = bases.cursor(index.checksum, Region { file, pos: next, end });
-                let entry = boundary_entry::<H>(prefix.chain(&mut tail), pos, target.is_some(), &mut state)?;
+                let entry =
+                    boundary_entry::<H>(prefix.chain(&mut tail), pos, target.is_some(), &mut state, work.as_ref())?;
                 if trace {
                     sources.base(pos, start, next, tail.region.pos);
                 }
@@ -600,6 +603,9 @@ fn blob_headers<H: HashKind>(
     if trace {
         sources.emit(offsets.len());
     }
+    if let Some(work) = &work {
+        work.emit();
+    }
     Ok(Some((offsets.len() + extra.len(), scan.calls, scan.bytes)))
 }
 
@@ -608,11 +614,16 @@ fn boundary_entry<H: HashKind>(
     pos: u64,
     requested: bool,
     state: &mut Option<zlib_rs::Inflate>,
+    work: Option<&ordered::Work>,
 ) -> Result<Entry<H>> {
     let (entry, size) = buffered_header::<H>(&mut input, pos)?;
     // A forward REF can reach a later target before its ordered turn.
     if requested && !matches!(entry, Entry::Whole(_)) {
+        let start = work.map(ordered::Work::start);
         delta_size(input, size, state)?;
+        if let (Some(work), Some(start), Some(z)) = (work, start, state.as_ref()) {
+            work.record(start, z.total_in());
+        }
     }
     Ok(entry)
 }
