@@ -91,6 +91,69 @@ def listing_metadata(r):
     yield step('ls-remote', '--tags', '--sort=objectsize', '.')
 
 
+def listing_peeled(r):
+    seed(r)
+    r.setup('tag', 'light')
+    r.setup('tag', '-am', 'commit', 'a')
+    r.setup('tag', '-am', 'nested', 'outer', 'a')
+    r.setup('tag', '-am', 'tree', 'tree', 'HEAD:')
+    for name, data in [('a1', b''), ('blob', b'ten bytes\n'), ('blob2', b'xx')]:
+        r.setup('tag', '-am', name, name, r.setup('hash-object', '-w', '--stdin', data=data).strip())
+    for key in ('*objectname', '-*objecttype', '*objectsize', '*objectsize:disk', '*raw:size',
+                '*deltabase', 'v:*objectsize', '-v:*objectname:short=4', '*objectname:short'):
+        yield step('ls-remote', '--refs', '--sort=-refname', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=*objectname', '--sort=objecttype', '--sort=*objecttype', '.')
+    yield step('ls-remote', '--sort=objectname:short=5', '--sort=*objectname:short=4', '.')
+    r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+    yield step('ls-remote', '--sort=*objectsize:disk', '--sort=-*deltabase', '--tags', '.')
+
+
+def listing_peeled_names(r):
+    seed(r)
+    r.setup('branch', 'a')
+    r.setup('branch', 'a1')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/a')
+    r.setup('tag', '-am', 'tag', 'a')
+    r.setup('tag', 'a1')
+    for key in ('*refname', '*refname:short', '-*refname:strip=2', 'v:*refname', '*symref',
+                '*symref:short', '*HEAD', '*flag', '*worktreepath'):
+        yield step('ls-remote', '--symref', '--sort=-refname', '--sort='+key, '.')
+    for key in ('*refname:bad', '*objectname:bad', '*objectname:short=0', '*objecttype:bad'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+
+
+def listing_peeled_missing(r):
+    seed(r)
+    r.setup('tag', '-am', 'tag', 'a')
+    r.setup('tag', 'b')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    cmd = ('-C', '../empty', 'ls-remote', '--show-object-format', '--tags', '--refs')
+    yield step(*cmd, '--sort=*objectname', '../repo', 'a')
+    for key in ('*objecttype', '*objectname:short', '*refname'):
+        yield step(*cmd, '--sort='+key, '../repo')
+    r.setup('tag', 'c', 'HEAD:a')
+    yield step(*cmd, '--sort=*objectname:short=4', '../repo')
+    r.setup('tag', '-d', 'c')
+    raw = r.setup('cat-file', 'tag', 'a')
+    r.setup('-C', '../empty', 'hash-object', '-w', '-t', 'tag', '--stdin', data=raw)
+    before = r.setup('-C', '../empty', 'cat-file', '--batch-all-objects', '--batch-check')
+    yield step(*cmd, '--sort=*objectsize', '../repo')
+    yield step(*cmd, '--sort=*objectname:short', '--sort=refname', '../repo')
+    assert r.setup('-C', '../empty', 'cat-file', '--batch-all-objects', '--batch-check') == before
+
+
+def listing_peeled_replace(r):
+    seed(r)
+    r.setup('tag', '-am', 'one', 'one', 'HEAD:')
+    r.setup('tag', '-am', 'two', 'two', 'HEAD:a')
+    r.setup('tag', '-am', 'outer', 'outer', 'one')
+    r.setup('replace', 'one', 'two')
+    for key in ('*objecttype', '*objectsize', '*objectname'):
+        yield step('ls-remote', '--refs', '--tags', '--sort='+key, '.')
+    r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    yield step('ls-remote', '--refs', '--tags', '--sort=*objecttype', '.')
+
+
 def listing_storage(r):
     seed(r)
     for i in range(4):
@@ -2341,6 +2404,50 @@ def wildcard_symref(r):
     assert r.setup('rev-parse', 'origin/main') == r.setup('-C', '../source', 'rev-parse', 'HEAD')
 
 
+def merge_shorthand(r, staged=False):
+    seed(r)
+    r.setup('tag', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'topic')
+    r.setup('config', 'remote.up.url', '.')
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'topic')
+    if staged:
+        (r.root/'.git/modules').mkdir()
+    fetch = ('fetch', '--recurse-submodules' if staged else '--no-recurse-submodules', '--no-tags', 'up')
+    head = r.root/'.git/FETCH_HEAD'
+    for namespaces in [('heads',), ('heads', 'tags'), ('tags', 'heads')]:
+        for ns in namespaces:
+            r.setup('config', '--add', 'remote.up.fetch', '+refs/'+ns+'/*:refs/test/'+ns+'/*')
+        yield step(*fetch)
+        expected = r.setup('rev-parse', 'refs/'+namespaces[0]+'/topic').strip()
+        assert [line.split(b'\t')[0] for line in head.read_bytes().splitlines() if b'\t\t' in line] == [expected]
+        r.setup('config', '--unset-all', 'remote.up.fetch')
+    r.setup('config', '--add', 'remote.up.fetch', '+refs/heads/*:refs/test/heads/*')
+    r.setup('config', '--add', 'remote.up.fetch', '+refs/tags/*:refs/test/tags/*')
+    r.setup('config', '--add', 'remote.up.fetch', '^refs/heads/topic')
+    yield step(*fetch)
+    assert b'\t\t' not in head.read_bytes()
+
+
+def merge_prefix(r, staged=False):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('config', 'remote.up.url', '.')
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'topic')
+    if staged:
+        (r.root/'.git/modules').mkdir()
+    fetch = ('fetch', '--recurse-submodules' if staged else '--no-recurse-submodules', '--no-tags', 'up')
+    head = r.root/'.git/FETCH_HEAD'
+    for protocol in ('0', '2'):
+        yield step('-c', 'protocol.version='+protocol, *fetch)
+        assert bool(head.read_bytes()) == (protocol == '0')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    yield step('-c', 'protocol.version=2', *fetch)
+    assert b"\t\tbranch 'topic'" in head.read_bytes()
+
+
 def implicit_head(r):
     seed(r)
     r.setup('remote', 'add', 'tracked', '.')
@@ -3664,6 +3771,23 @@ def pull_missing(r):
     yield step('pull', '-q', '--rebase', '.', 'main', 'other')
     r.setup('checkout', '-q', '--detach')
     yield step('pull', '-q')
+
+
+def pull_merge_shorthand(r):
+    seed(r)
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('clone', '-q', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'tag', 'topic')
+    r.setup('-C', '../peer', 'checkout', '-qb', 'topic')
+    r.write('../peer/a', b'branch tip\n')
+    r.setup('-C', '../peer', 'commit', '-qam', 'next')
+    r.setup('remote', 'add', 'up', '../peer')
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'topic')
+    yield step('pull', '--ff-only')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('-C', '../peer', 'rev-parse', 'HEAD')
+    assert r.setup('rev-parse', 'ORIG_HEAD') == old
+    assert (r.root/'a').read_bytes() == b'branch tip\n'
 
 
 def pull_integrated_heads(r):
@@ -6038,11 +6162,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.negotiation-objects': negotiation_objects,
          'fetch.negotiation-tagged-ancestors': negotiation_tagged_ancestors,
          'fetch.negotiation-alternate': negotiation_alternate,
+         'pull.merge-shorthand': pull_merge_shorthand,
+         'fetch.merge-shorthand': merge_shorthand,
+         'fetch.merge-shorthand-staged': lambda r: merge_shorthand(r, True),
+         'fetch.merge-prefix': merge_prefix,
+         'fetch.merge-prefix-staged': lambda r: merge_prefix(r, True),
          'ls-remote.legacy': legacy_listing,
          'ls-remote.prefixes': listing_prefixes,
          'ls-remote.reset': listing_reset,
          'ls-remote.sort': listing_sort,
          'ls-remote.metadata': listing_metadata,
+         'ls-remote.peeled': listing_peeled,
+         'ls-remote.peeled-names': listing_peeled_names,
+         'ls-remote.peeled-missing': listing_peeled_missing,
+         'ls-remote.peeled-replace': listing_peeled_replace,
          'ls-remote.storage': listing_storage,
          'ls-remote.missing': listing_missing,
          'ls-remote.metadata-errors': listing_metadata_errors,

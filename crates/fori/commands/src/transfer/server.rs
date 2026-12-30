@@ -43,8 +43,10 @@ pub(crate) fn fetch_prefixes<H: HashKind>(
         }
     }
     if explicit.is_empty() {
+        // branch.merge contributes a literal prefix, unlike a fetch refspec.
+        // Expanding shorthand here can introduce a different merge candidate.
         for source in merge {
-            expand(wire, source)?;
+            wire.ref_prefix(source)?;
         }
         if configured.is_empty() && merge.is_empty() {
             wire.ref_prefix(b"HEAD")?;
