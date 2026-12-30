@@ -1159,8 +1159,9 @@ def linked_receipts(stderr, paths):
     # Expected generations come from the writer, not a restat after the failed restore.
     import hashlib
     lines = stderr.splitlines()
-    if not any(line.startswith(b'warning: linked update may be split; do not retry;') for line in lines):
-        raise RuntimeError(('missing split warning', stderr[:240]))
+    warning = b'warning: linked update may be split; do not retry; check linked stack recovery at '
+    if [line for line in lines if line.startswith(b'warning: linked update')] != [warning + os.fsencode(paths[0])]:
+        raise RuntimeError(('wrong split warning or backup', stderr[:240]))
     expected = []
     for path in paths:
         meta = path.lstat()
@@ -1169,6 +1170,63 @@ def linked_receipts(stderr, paths):
                         f' dev={meta.st_dev} ino={meta.st_ino} sha256={digest}'.encode())
     if [line for line in lines if line.startswith(b'warning: expected ')] != expected:
         raise RuntimeError(('wrong linked recovery generations', stderr[:480]))
+
+
+def offline_linked_copy(r, original, split, paths, old):
+    """Exercise the documented offline steps only on an isolated copy of the tiny fixture."""
+    import shutil
+
+    def contents(image):
+        # A copy changes device/inode, never the modes, link counts or file contents.
+        return {path: entry[2:] for path, entry in image.items()}
+
+    if physical_tree(r.base) != split:
+        raise RuntimeError('changed linked recovery source')
+    saved, live, other, member = paths
+    if ({live, other} != {r.dot/'reftable/tables.list', r.dot/'worktrees/linked/reftable/tables.list'}
+            or saved != live.with_name('tables.list.prev') or member.parent != live.parent
+            or member.suffix != '.ref' or member.relative_to(r.base) in original
+            or live.read_bytes() != saved.read_bytes()+os.fsencode(member.name)+b'\n'):
+        raise RuntimeError('not an isolated first-stack append')
+    with tempfile.TemporaryDirectory() as td:
+        scratch = Path(td).resolve()
+        base = shutil.copytree(r.base, scratch/'copy', symlinks=True)
+        if contents(physical_tree(base)) != contents(split):
+            raise RuntimeError('changed linked recovery copy')
+        # Never let a read from the copied worktree resolve back to the source.
+        root = base/'repo'
+        admin = root/'.git/worktrees/linked'
+        gitfile = base/'linked/.git'
+        if ((admin/'commondir').read_bytes() != b'../..\n'
+                or gitfile.read_bytes() != b'gitdir: '+os.fsencode(r.dot/'worktrees/linked')+b'\n'
+                or (admin/'gitdir').read_bytes() != os.fsencode(r.base/'linked/.git')+b'\n'):
+            raise RuntimeError('unexpected linked recovery pointers')
+        gitfile.write_bytes(b'gitdir: '+os.fsencode(admin)+b'\n')
+        (admin/'gitdir').write_bytes(os.fsencode(gitfile)+b'\n')
+        expected = contents(original)
+        for pointer in (gitfile, admin/'gitdir'):
+            relative = pointer.relative_to(base)
+            expected[relative] = (*expected[relative][:-1], pointer.read_bytes())
+
+        saved, live, other, member = [base/path.relative_to(r.base) for path in paths]
+        for path in (saved, live, other, member):
+            meta = path.lstat()
+            if (meta.st_mode, meta.st_nlink, path.read_bytes()) != split[path.relative_to(base)][2:]:
+                raise RuntimeError(('changed offline input', path.name))
+        saved.replace(live)
+        retained = scratch/member.name
+        member.rename(retained)
+        if retained.read_bytes() != split[member.relative_to(base)][-1]:
+            raise RuntimeError('did not retain unlisted member')
+        if contents(physical_tree(base)) != expected:
+            raise RuntimeError('offline copy differs from original linked checkout')
+        for cwd in (root, gitfile.parent):
+            if r.git('rev-parse HEAD', cwd=cwd) != r.b.encode():
+                raise RuntimeError('wrong offline worktree tip')
+            r.git('fsck --full --strict', cwd=cwd)
+        logs = [r.git('reflog --format=%H:%gs '+name, cwd=gitfile.parent) for name in ('HEAD', 'refs/heads/linked')]
+        if logs != old or contents(physical_tree(base)) != expected or physical_tree(r.base) != split:
+            raise RuntimeError('changed linked logs, recovered copy or interrupted source')
 
 
 def linked_damage(opts, target, change):
@@ -1321,12 +1379,14 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
             for admin in ('', 'worktrees/linked'):
                 writers.check_listed_tables(r, admin)
                 directory = r.dot/admin/'reftable'
-                manifest = (directory/'tables.list').read_bytes()
-                members = [(directory/os.fsdecode(name)).read_bytes() for name in manifest.splitlines()]
-                # Across fixtures only the random filenames differ. Keep order and encoded bytes.
-                if not same_fixture:
-                    manifest = TABLE.sub(rb'\1SALT.ref', manifest)
-                image['raw stack ' + admin] = manifest, members
+                if same_fixture:
+                    # A byte-identical peer replacement is not our restored generation.
+                    image['raw stack ' + admin] = physical_tree(directory)
+                else:
+                    manifest = (directory/'tables.list').read_bytes()
+                    members = [(directory/os.fsdecode(name)).read_bytes() for name in manifest.splitlines()]
+                    # Across fixtures only the random filenames differ. Keep order and encoded bytes.
+                    image['raw stack ' + admin] = TABLE.sub(rb'\1SALT.ref', manifest), members
             return image
 
         def check():
@@ -1351,21 +1411,31 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
             current = snapshot(same_fixture=True)
             if (result.returncode != 128 or current != before or logs() != old or r.oid('linked') != r.b
                     or physical_tree(r.base) != physical):
-                retained = (prev.is_file() and not prev.is_symlink() and prev.read_bytes() == original
-                            and os.fsencode(prev) in result.stderr)
                 # Never replay over a visible partial transaction, even with a named backup.
-                member, = linked_prefix(r, physical, Path(restore[2]).parent, Path(site[2]).parent, 'split')
-                linked_receipts(result.stderr, (prev, r.root/restore[2], r.root/site[2], member))
-                raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', retained,
-                                    r.oid('linked'), linked_records(current), 'verified first stack only',
-                                    'four recovery generations verified'))
+                first, second = Path(restore[2]).parent, Path(site[2]).parent
+                split = physical_tree(r.base)
+                member, = linked_prefix(r, physical, first, second, 'split')
+                paths = prev, r.root/restore[2], r.root/site[2], member
+                linked_receipts(result.stderr, paths)
+                expected = old.copy()
+                slot = 0 if target == 'HEAD' else 1
+                expected[slot] = r.a.encode()+b':inspected\n'+old[slot]
+                tip = r.b if target == 'HEAD' else r.a
+                record = ('repo/'+str(first), target.encode(), r.b, r.a)
+                if (result.returncode != 128 or result.stdout or prev.read_bytes() != original
+                        or logs() != expected or r.oid('linked') != tip or r.git(prefix+'rev-parse HEAD') != tip.encode()
+                        or linked_records(current) != [record]):
+                    raise RuntimeError(('unexpected linked split state', target, result.returncode))
+                offline_linked_copy(r, physical, split, paths, old)
+                raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', True,
+                                    tip, [record], 'verified first stack only', 'four recovery generations verified',
+                                    'offline copy restored; source unchanged'))
         elif race:
             move, peer = race
             result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
         else:
             env = dict(r.env, OV_IO_UNLINK='1') if sync else r.env
             result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
-        initial_error = None
         if discard:
             # The transaction is already visible. Never repeat the update to clean up its backup.
             warning = b'warning: both reference stacks were published; do not repeat the update:'
@@ -1378,8 +1448,8 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
             tip = r.oid('linked')
             unchanged = snapshot(same_fixture=True) == before
             if result.returncode != 128 or tip != r.b or now != old or not unchanged:
-                initial_error = (result.returncode, tip, [a != b for a, b in zip(now, old, strict=True)], unchanged)
-            # A successful replay on this disposable fixture must not hide a split first image.
+                raise RuntimeError(('linked update first error; not replaying', result.returncode, tip,
+                                    [a != b for a, b in zip(now, old, strict=True)], unchanged))
             result = r.run(cmd, exe=r.exe)
         check()
         expected = [r.a.encode() + b':inspected\n' + log for log in old]
@@ -1392,9 +1462,9 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         records = linked_records(image)
         wanted = [('repo/.git/reftable', b'refs/heads/linked', r.b, r.a),
                   ('repo/.git/worktrees/linked/reftable', b'HEAD', r.b, r.a)]
-        if (initial_error or (result.returncode and not discard) or r.oid('linked') != r.a or logs() != expected
+        if ((result.returncode and not discard) or r.oid('linked') != r.a or logs() != expected
                 or records != wanted or changed):
-            raise RuntimeError(('linked update first error', initial_error, 'replay', result.returncode, records, changed))
+            raise RuntimeError(('linked update final error', result.returncode, records, changed))
         if race:
             r.git(peer)  # The same peer must succeed when both guards have been released.
             check()

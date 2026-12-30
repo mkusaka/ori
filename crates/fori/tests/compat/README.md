@@ -195,6 +195,8 @@ After verifying the tested revision, archive digests and shard assignments, run 
 
 Require 64 successful probes per hash. Each target (`HEAD` or `refs/heads/linked`) needs four draft changes, twelve relative-revision sites, five fixed-ID trials and eleven durability and backup sites. The target determines which stack moves first. Both racing writers must contend while that stack is visible. A single failed rename does not cover running out of space again while restoring the original list. A failure removing `tables.list.prev` after both lists moved is a separate no-replay case.
 
+Ordinary interrupted updates are retried only after both stacks match the original files, including device and inode. A byte-identical replacement is not a restored file. For a failed restore, check which log gained the entry, which tip is visible and whether the warning identifies the saved list and all four generations. `offline copy restored; source unchanged` means the [offline procedure](../../COMMANDS.md#interrupted-linked-reftable-updates) restored both tips, logs and file contents on a separate disposable copy and both worktrees passed strict fsck. The interrupted repository must remain untouched. This detail on a `FAIL` line never earns a successful restore or retry.
+
 The reviewer checks the printed trial schedule and result counts. The live checks inspect both stacks, reflogs, retained backups and strict `fsck` results. A green linked review does not cover ordinary retries, interrupted maintenance or other writers in the archive.
 
 ## Review retirement probes
