@@ -174,11 +174,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if run.blocked(ctx)? || tasks.is_empty() {
         return Ok(ExitStatus::Success);
     }
-    // A re-exec turns an unsupported error into a child exit status, which
-    // would commit the parent's deferred trace even though no task ran.
-    if detach && tasks == [Task::Rerere] {
-        return Err(Error::unsupported("detached rerere maintenance"));
-    }
     let execute = |ctx: &mut Context<'_>, invocation| match ctx.repo.layout.format {
         fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, invocation, &tasks),
         fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, invocation, &tasks),
@@ -194,12 +189,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         return background::supervise(ctx, rest);
     }
-    if detach
-        && !child
-        && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental))
-    {
+    let cleanup = tasks.iter().any(|t| matches!(t, Task::Worktrees | Task::Rerere));
+    let writer =
+        tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental));
+    if detach && !child && (writer || cleanup) {
         check_combination(&tasks)?;
-        if tasks.len() > 1 && tasks.iter().any(|task| matches!(task, Task::Loose | Task::Incremental)) {
+        // A refusal after re-exec would commit the parent's deferred trace.
+        if !writer || (tasks.len() > 1 && tasks.iter().any(|task| matches!(task, Task::Loose | Task::Incremental))) {
             let status = execute(ctx, Invocation { phase: Phase::Check, ..run })?;
             if status != ExitStatus::Success {
                 return Ok(status);
@@ -327,7 +323,11 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
             if run.auto && !crate::rerere::gc_needed::<H>(ctx)? {
                 return Ok(ExitStatus::Success);
             }
+            crate::rerere::enabled(ctx)?;
             let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+            if run.child {
+                background::release(None)?;
+            }
             rerere(ctx, run.auto)
         }
         [Task::Incremental] if run.auto && !needed::<H>(ctx, tasks)? => Ok(ExitStatus::Success),
@@ -615,6 +615,11 @@ pub(super) fn group<H: fori_core::HashKind>(
         }
     }
     if run.child {
+        // An automatic prune may only have seen debris before the scheduling hook.
+        // Report a broken store to the parent before acknowledging any real removal.
+        if worktrees_only && gc::worktrees(ctx, false)?.is_some() {
+            preflight_refs::<H>(ctx)?;
+        }
         background::release(None)?;
     }
     let grouped = Invocation { phase: Phase::Grouped, child: false, ..run };

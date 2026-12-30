@@ -139,10 +139,11 @@ def compare(base, kind, native):
         broken = admin / 'broken'
         broken.mkdir()
         before = inventory(admin)
-        p = r.run('maintenance run --no-detach ' + TASK, exe=FORI)
-        check(p.returncode == 128 and b'reftable stack' in p.stderr and b'broken' in p.stderr,
-              ('missed invalid peer store', p))
-        check(inventory(admin) == before and broken.is_dir() and not outer.exists(), 'partial prune')
+        for flag in ('--no-detach', '--detach'):
+            p = r.run(f'maintenance run {flag} ' + TASK, exe=FORI)
+            check(p.returncode == 128 and b'reftable stack' in p.stderr and b'broken' in p.stderr,
+                  ('missed invalid peer store', flag, p))
+            check(inventory(admin) == before and broken.is_dir() and not outer.exists(), 'partial prune')
         broken.rmdir()
         print('PASS native reftable preflight retained', kind, flush=True)
     (r.root / 'protect').touch()
