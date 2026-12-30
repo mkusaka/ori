@@ -565,37 +565,40 @@ fn reverted<H: HashKind>(machine: &Replay<'_, H>, id: Id<H>, message: &[u8]) -> 
     Ok(rest.strip_prefix(short).is_some_and(|tail| tail.starts_with(b" (")))
 }
 
-// The todo names the current step even before checkout. If every changed
-// path still has its input value, a matching title and author are not proof
-// that the step ran. The caller has already verified the index against HEAD.
-fn unchanged<H: HashKind>(
-    machine: &Replay<'_, H>,
-    source: &Commit<'_, H>,
-    index: &fori_index::Image<H>,
-) -> Result<bool> {
+// A local edit can differ from both sides before the pick even starts.
+// Require HEAD itself to have changed a source path away from its input.
+fn unchanged<H: HashKind>(machine: &Replay<'_, H>, source: &Commit<'_, H>, head: &Commit<'_, H>) -> Result<bool> {
     let parent = super::plan::parent(machine.opts.mainline, source)?
         .map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new()))
         .transpose()?;
-    let mut cursor = index.cursor();
-    let mut changed = false;
-    let mut untouched = true;
-    fori_diff::tree_to_tree(&crate::stage::Store(machine.objects), parent, Some(source.tree), |change| {
-        changed = true;
-        if untouched {
-            let input = if machine.action == Action::Pick { change.before } else { change.after };
-            let current = cursor.get(change.path, 0)?.map(|e| fori_diff::Item { mode: e.mode, id: e.id });
-            untouched = current == input;
-        }
+    let mut paths = std::collections::HashMap::new();
+    let mut budget = crate::bounded::Budget::new(64 << 20);
+    let store = crate::stage::Store(machine.objects);
+    fori_diff::tree_to_tree(&store, parent, Some(source.tree), |change| {
+        let input = if machine.action == Action::Pick { change.before } else { change.after };
+        budget.charge(change.path.len().saturating_add(96))?;
+        paths.insert(change.path.to_vec(), input);
         Ok(())
     })?;
-    Ok(changed && untouched)
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let previous =
+        head.parents().next().map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new())).transpose()?;
+    let mut overlap = false;
+    fori_diff::tree_to_tree(&store, previous, Some(head.tree), |change| {
+        overlap |= paths.get(change.path).is_some_and(|&input| input != change.after);
+        Ok(())
+    })?;
+    Ok(!overlap)
 }
 
 pub(super) fn remaining<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     text: Vec<u8>,
-    committed: Option<(Id<H>, &fori_index::Image<H>)>,
+    operation: Option<Id<H>>,
+    committed: Option<(Id<H>, Id<H>)>,
 ) -> Result<Todo<H>> {
     let mut steps = Vec::new();
     let mut offset = 0usize;
@@ -613,40 +616,44 @@ pub(super) fn remaining<H: HashKind>(
         }
         offset = offset.saturating_add(line.len());
     }
-    if let Some(&(first, _)) = steps.first() {
-        if let Some((tip, index)) = committed {
-            let mut source = Vec::new();
-            let mut head = Vec::new();
-            machine.objects.read(&first, &mut source)?;
-            machine.objects.read(&tip, &mut head)?;
-            let source = Commit::<H>::parse(&source)?;
-            let head = Commit::<H>::parse(&head)?;
-            let subject = message::subject(source.message());
-            let picked = match machine.action {
-                Action::Pick => {
-                    source.headers().find_map(|h| h.value(b"author")) == head.headers().find_map(|h| h.value(b"author"))
-                        && subject == message::subject(head.message())
-                }
-                Action::Revert => reverted(machine, first, head.message())?,
-            };
-            // Resetting an empty resolution clears the operation ref without
-            // advancing HEAD, but leaves the attempted draft and ORIG_HEAD.
-            let reset = !picked
-                && machine.refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id == Some(tip)
-                && (machine.action == Action::Pick && super::resume::read(&ctx.repo.layout.git_dir, "COMMIT_EDITMSG")?
+    let &(first, _) = steps.first().ok_or_else(|| Error::invalid("missing current sequencer command"))?;
+    if operation.is_some_and(|id| id != first) {
+        return Err(Error::invalid(
+            "sequencer todo does not match the pending operation; inspect the journal before restarting",
+        ));
+    }
+    if let Some((start, tip)) = committed {
+        let mut source = Vec::new();
+        let mut head = Vec::new();
+        machine.objects.read(&first, &mut source)?;
+        machine.objects.read(&tip, &mut head)?;
+        let source = Commit::<H>::parse(&source)?;
+        let head = Commit::<H>::parse(&head)?;
+        let subject = message::subject(source.message());
+        let picked = match machine.action {
+            Action::Pick => {
+                source.headers().find_map(|h| h.value(b"author")) == head.headers().find_map(|h| h.value(b"author"))
+                    && subject == message::subject(head.message())
+            }
+            Action::Revert => reverted(machine, first, head.message())?,
+        };
+        // Resetting an empty resolution clears the operation ref without
+        // advancing HEAD, but leaves the attempted draft and ORIG_HEAD.
+        let reset = !picked
+            && machine.refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id == Some(tip)
+            && (machine.action == Action::Pick && super::resume::read(&ctx.repo.layout.git_dir, "COMMIT_EDITMSG")?
                     .is_some_and(|draft| message::subject(&draft) == subject)
                     // --skip resets to the exact tip before locking the next todo.
                     || machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
                         entry.old == tip && entry.new == tip && entry.message == format!("reset: moving to {tip}").as_bytes()
                     }));
-            if !reset && (!picked || unchanged(machine, &source, index)?) {
-                return Err(Error::invalid(
-                    "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
-                ));
-            }
+        if !reset && (tip == start || !picked || unchanged(machine, &source, &head)?) {
+            return Err(Error::invalid(
+                "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
+            ));
         }
-        steps.remove(0);
     }
+    steps.remove(0);
     Ok(Todo { steps, first_body: None, text, persist: true })
 }
 

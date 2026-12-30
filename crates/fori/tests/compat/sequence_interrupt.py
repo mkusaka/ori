@@ -1371,7 +1371,92 @@ def check_interactive_progress(base, trace, kind):
                                capture_output=True, timeout=15)
 
 
+def check_replay_row(base, kind, producer, command):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, command)
+    assert r.call(producer, args, data)[0] == 1
+    journal = r.root/'.git/sequencer'
+    todo = journal/'todo'
+    original = todo.read_bytes()
+    current, tail = original.splitlines(keepends=True)
+    assert current.endswith(b' second\n')
+    # A displaced first row is not a request to consume its successor.
+    for action in ('--skip', '--continue'):
+        if action == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        for damaged, error in [(tail, b'does not match the pending operation'),
+                               (b'# no command\n', b'missing current sequencer command')]:
+            todo.write_bytes(damaged)
+            before = r.state(raw=True)
+            code, _, err = r.call(TOOLS[1], [command, action])
+            assert code == 128 and error in err, (command, action, code, err)
+            assert r.state(raw=True) == before
+    # An explicit repair with full IDs and a comment is still valid.
+    marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+    full = r.setup('rev-parse', marker).strip()
+    todo.write_bytes(b'# repaired\n' + current.replace(current.split()[1], full, 1) + tail)
+    code, _, err = r.call(TOOLS[1], [command, '--continue'])
+    assert code == 0 and not journal.exists(), (command, code, err)
+    assert (r.root/'file').read_bytes() == b'resolved\n'
+    assert (r.root/'three').exists() == (command == 'cherry-pick')
+    assert (r.root/'one').exists() == (command == 'cherry-pick')
+    r.setup('fsck', '--strict')
+
+
+def check_pick_overlap(base, trace, kind, producer, conflict, first):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    for path, body in [('file', b'base\nline\nlast\n'), ('one', b'first\n'),
+                       ('file', b'second\nline\nlast\n'), ('three', b'third\n')]:
+        r.write(path, body)
+        r.setup('add', path)
+        r.setup('commit', '-qm', 'same')
+    r.setup('branch', 'topic')
+    r.setup('reset', '-q', '--hard', 'topic~3')
+    local = b'opposing\nline\nlast\n' if conflict else b'base\nline\nlocal\n'
+    r.write('file', local)
+    r.setup('commit', '-qam', 'same')
+    # On the first row the starting commit itself touched the same file.
+    args = ['cherry-pick', 'topic~2..topic' if first else 'topic~3..topic']
+    probe = base/'probe'
+    root = shutil.copytree(r.root, probe/'repo')
+    p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, args[0])
+    assert p.returncode == int(conflict), p
+    events = writes(probe/'io.log', root)
+    todos = [e for e in events if e[1] == '.git/sequencer/todo.lock']
+    pending = events[todos[0 if first else 1][0]]
+    assert pending[1].startswith('.git/objects/'), events
+    # The file was already different from both source versions before the
+    # first pick. A genuine merged pick changes it again, without matching either.
+    for site in ([pending] if conflict else [pending, todos[-1]]):
+        trial = base/str(site[0])
+        root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+        assert code == 128 and (root/'one').exists() != first and not (root/'three').exists(), site
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'cherry-pick', '--continue'], cwd=root, env=r.env,
+                           capture_output=True, timeout=15)
+        if site == pending:
+            assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+            assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+            assert (root/'file').read_bytes() == local
+            subprocess.run([TOOLS[1], 'cherry-pick', '--abort'], cwd=root, env=r.env,
+                           capture_output=True, check=True, timeout=15)
+            assert not (root/'one').exists() and (root/'file').read_bytes() == local
+        else:
+            p.check_returncode()
+            assert (root/'file').read_bytes() == b'second\nline\nlocal\n' and (root/'three').exists()
+        subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                       capture_output=True, timeout=15)
+
+
 def check_replay_progress(base, trace, kind):
+    for i, producer in enumerate(TOOLS):
+        for command in ('cherry-pick', 'revert'):
+            check_replay_row(base/'row'/command/str(i), kind, producer, command)
+        for conflict in (False, True):
+            for first in (False, True):
+                work = base/'local'/str(conflict)/str(first)/str(i)
+                check_pick_overlap(work, trace, kind, producer, conflict, first)
     # The opposing edit makes the pending revert's path differ from both
     # sides. The last revert's attribution belongs to a different source.
     for i, producer in enumerate(TOOLS):

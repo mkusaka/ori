@@ -239,7 +239,7 @@ pub(super) fn run<H: HashKind>(
     // An empty resolution still prepares the commit draft, but cannot start the tail.
     let empty = resolution.is_some() && tree == revision::tree(objects, tip, &mut Vec::new())?;
     let mut inputs = None;
-    let batch = if multiple && !empty {
+    let batch = if let Some(start) = stopped.start.filter(|_| !empty) {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         // The todo is published before checkout. A missing operation ref does
         // not by itself mean that the first entry was committed manually.
@@ -251,15 +251,12 @@ pub(super) fn run<H: HashKind>(
                         "unfinished pick; save edits and check 'git status' before restarting the sequence",
                     ));
                 }
-            } else if let Some(start) = stopped.start
-                && start != tip
-                && tree == revision::tree(objects, start, &mut Vec::new())?
-            {
+            } else if start != tip && tree == revision::tree(objects, start, &mut Vec::new())? {
                 return Err(Error::invalid("index matches the pre-sequence tree; check for an interrupted abort"));
             }
         }
         let verify = control == Control::Continue && resolution.is_none();
-        let remaining = todo::remaining(ctx, &machine, text, verify.then_some((tip, &image.index)))?;
+        let remaining = todo::remaining(ctx, &machine, text, stopped.operation, verify.then_some((start, tip)))?;
         Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining, &mut inputs)?)
     } else {
         None
