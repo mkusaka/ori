@@ -1,13 +1,10 @@
 //! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
-use super::{
-    Entry, Slot, Timestamp,
-    decode::{bad, take, varint},
-    fixed, flags,
-};
+use super::{Entry, Slot, Timestamp, decode::bad, fixed, flags, varint};
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
 
 pub(super) mod bounds;
+mod compressed;
 mod name;
 mod prefix;
 mod stack;
@@ -64,17 +61,15 @@ pub(super) struct Layout {
 }
 
 fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usize) -> Result<(usize, usize)> {
-    let keep = previous.checked_sub(varint(data)?).ok_or_else(bad)?;
-    let suffix = take(data, memchr::memchr(0, data).ok_or_else(bad)?)?;
-    take(data, 1)?;
-    let name = names.len();
-    let (prefix, len) = name::expanded(name, previous, keep, suffix.len(), limit).map_err(|error| match error {
-        name::Failure::Invalid => bad(),
-        name::Failure::Limit => Error::unsupported("expanded index names exceed storage limit"),
-    })?;
-    names.extend_from_within(prefix);
-    names.extend_from_slice(suffix);
-    Ok((name, len))
+    let start = names.len();
+    let parts =
+        compressed::read(data, start, previous, limit, |s| memchr::memchr(0, s)).map_err(|error| match error {
+            name::Failure::Invalid => bad(),
+            name::Failure::Limit => Error::unsupported("expanded index names exceed storage limit"),
+        })?;
+    names.extend_from_within(parts.prefix);
+    names.extend_from_slice(parts.suffix);
+    Ok((start, parts.len))
 }
 
 #[inline]
@@ -263,10 +258,35 @@ fn aligned_names_still_require_eight_zero_bytes() -> Result<()> {
 }
 
 #[test]
+fn compressed_name_failures_stop_at_the_offending_field_without_appending() -> Result<()> {
+    let mut names = vec![b'x'; 129];
+    for (encoded, rest) in [
+        (&b"\x80"[..], &b""[..]),
+        (b"\x80\x01bad\0next", b"bad\0next"),
+        (b"\x80\0missing", b"missing"),
+        (b"\x01missing", b"missing"),
+    ] {
+        let mut data = encoded;
+        let error = compressed(&mut data, &mut names, 128, 258).unwrap_err();
+        assert!(matches!(error.reason(), fori_core::Reason::Corrupt(_)));
+        assert_eq!(data, rest);
+        assert_eq!(names, [b'x'; 129]);
+    }
+    let mut data = b"\x80\0a\0\0\0next".as_slice();
+    assert_eq!(compressed(&mut data, &mut names, 128, 131)?, (129, 1));
+    assert_eq!(compressed(&mut data, &mut names, 1, 131)?, (130, 1));
+    assert_eq!(&names[129..], b"aa");
+    assert_eq!(data, b"next");
+    Ok(())
+}
+
+#[test]
 fn compressed_name_uses_only_the_last_prefix_and_fits_exactly() -> Result<()> {
     let mut names = b"olderdir/a".to_vec();
     let mut data = b"\x01b\0next".as_slice();
-    assert!(compressed(&mut data, &mut names, 5, 14).is_err());
+    let error = compressed(&mut data, &mut names, 5, 14).unwrap_err();
+    assert!(matches!(error.reason(), fori_core::Reason::Unsupported(_)));
+    assert_eq!(data, b"next");
     assert_eq!(names, b"olderdir/a");
     let mut data = b"\x01b\0next".as_slice();
     let (start, len) = compressed(&mut data, &mut names, 5, 15)?;

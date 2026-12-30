@@ -1,7 +1,9 @@
-//! F18: biased varints. F42: compressed index v4 names.
+//! F18: biased varints. F42/F71: compressed index v4 names.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/compress.rs"]
 mod compress;
+#[path = "../../crates/fori/index/src/layout/compressed.rs"]
+mod compressed;
 #[path = "../../crates/fori/index/src/layout/name.rs"]
 mod name;
 #[path = "../../crates/fori/index/src/varint.rs"]
@@ -127,6 +129,50 @@ proof fn maximal(previous: Seq<u8>, path: Seq<u8>, n: int)
     }
 }
 
+// An executable instance of the first-NUL contract supplied by memchr.
+fn find(s: &[u8]) -> (r: Option<usize>)
+    ensures compressed::first(s@, r),
+{
+    let mut i = 0;
+    while i < s.len()
+        invariant i <= s@.len(), forall|j: int| 0 <= j < i ==> #[trigger] s@[j] != 0,
+        decreases s@.len() - i,
+    {
+        if s[i] == 0 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn missing(strip: usize, previous: usize, suffix: &[u8], used: usize, limit: usize)
+    requires used <= limit, forall|i: int| 0 <= i < suffix@.len() ==> suffix@[i] != 0,
+{
+    let mut bytes = Vec::new();
+    varint::encode(&mut bytes, strip, 0);
+    bytes.extend_from_slice(suffix);
+    assert(bytes@ =~= encoded(strip as int, 0) + suffix@);
+    proof { inverse(strip as int, 0, suffix@); }
+    let mut data = bytes.as_slice();
+    let result = compressed::read(&mut data, used, previous, limit, find);
+    proof { compressed::unique(suffix@, None); }
+    assert(result == Err(name::Failure::Invalid));
+    assert(data@ == suffix@);
+}
+
+fn excessive(strip: usize, previous: usize, rest: &[u8], used: usize, limit: usize)
+    requires previous < strip, used <= limit,
+{
+    let mut bytes = Vec::new();
+    varint::encode(&mut bytes, strip, 0);
+    bytes.extend_from_slice(rest);
+    assert(bytes@ =~= encoded(strip as int, 0) + rest@);
+    proof { inverse(strip as int, 0, rest@); }
+    let mut data = bytes.as_slice();
+    let result = compressed::read(&mut data, used, previous, limit, find);
+    assert(result == Err(name::Failure::Invalid));
+    assert(data@ == rest@);
+}
+
 fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &[u8], limit: usize)
     requires previous@.len() <= arena@.len() <= limit,
         arena@.skip(arena@.len() - previous@.len()) == previous@,
@@ -158,16 +204,22 @@ fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &
     assert(data@.skip(suffix.len() as int + 1) =~= rest@);
     let len = path.len() - keep;
     let used = arena.len();
-    let plan = name::expanded(used, previous.len(), keep, len, limit);
+    proof { compressed::unique(data@, Some(len)); }
+    let mut cursor = bytes.as_slice();
+    let plan = compressed::read(&mut cursor, used, previous.len(), limit, find);
+    assert(cursor@ == rest@);
     assert(plan is Ok <==> used + path@.len() <= limit);
-    if let Ok((range, total)) = plan {
-        assert(range.start == used - previous@.len());
-        assert(range.end - range.start == n);
-        assert(total == path@.len());
-        let prefix = name::path(arena, range.start, keep);
+    assert(plan == Err(name::Failure::Limit) <==> used + path@.len() > limit);
+    if let Ok(parts) = plan {
+        assert(parts.prefix.start == used - previous@.len());
+        assert(parts.prefix.end - parts.prefix.start == n);
+        assert(parts.len == path@.len());
+        let prefix = name::path(arena, parts.prefix.start, keep);
         assert(prefix is Some);
         assert(prefix->Some_0@ =~= previous@.take(n));
-        assert(prefix->Some_0@ + data@.take(len as int) =~= path@);
+        assert(parts.suffix@ == data@.take(len as int));
+        assert(prefix->Some_0@ + parts.suffix@ =~= path@);
+        assert(arena@.subrange(parts.prefix.start as int, parts.prefix.end as int) + parts.suffix@ =~= path@);
     }
 }
 

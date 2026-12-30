@@ -1162,9 +1162,8 @@ ending in the previous name, F17's `expanded` accepts exactly when the new
 name fits. Its retained range, read with `name::path`, followed by the
 suffix reconstructs the original path.
 
-This does not verify block scheduling, delimiter search, arena mutation,
-allocation or the surrounding entry layout. The F18 runner row includes
-both sets of controls; the compression controls mutate production code.
+F71 connects these bytes to the production reader. The F18 runner row
+covers the varint, compressed writer and reader controls.
 
 ### F43 — index entry offset table runs and prefix reuse
 
@@ -1784,6 +1783,30 @@ This assumes a stage in 0–3, successful allocation and exact big-endian
 conversion as in F49. The caller supplies the field values, ID width,
 format, predecessor and restart decision. This does not verify path validity,
 name parsing, stream selection, checksums or whole-index round trips.
+
+### F71 — compressed name consumption (same F18 proof root)
+
+`layout::compressed` calls `index/src/layout/compressed.rs::read` before
+appending anything to the name arena. For an arena within its limit, the
+reader verifies the following decisions under a first-NUL search contract:
+
+* F18's varint parser determines the cursor on overflow or truncation. A
+  strip larger than the previous name is invalid and consumes no suffix.
+* A missing terminator is invalid and leaves the suffix untouched. Otherwise
+  the reader advances through the first NUL, even if expansion then fails.
+* F17 checks the reconstructed length and previous span. Length overflow is
+  invalid; a representable length beyond the remaining budget reports the
+  storage limit before checking the previous span. Success selects exactly
+  the retained prefix of the last name and the suffix before the NUL.
+
+`compat/verify/fori_varint.rs` proves a linear instance of the search
+contract. It passes F42's output through `read` for NUL-free names, including
+restarts and empty suffixes. Given the correct previous name at the end of
+the arena, success is equivalent to fitting the budget. The two selected
+slices concatenate to the original path and arbitrary following bytes remain
+unread. The proof assumes production `memchr` returns the first match. It
+does not cover the subsequent arena copies, allocation, path validation or
+block scheduling.
 
 ## Properties
 

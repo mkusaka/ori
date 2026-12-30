@@ -101,6 +101,7 @@ INDEX_RECORDS = "crates/fori/index/src/offsets/records.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
 INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
+INDEX_COMPRESSED = "crates/fori/index/src/layout/compressed.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
@@ -584,6 +585,21 @@ PROOFS = [
         ("write", INDEX_COMPRESS, "out.push(0);", "out.push(1);", "postcondition not satisfied"),
         ("write", INDEX_COMPRESS, "out.push(0);", "out.push(0); out.push(0);", "postcondition not satisfied"),
         ("write", INDEX_COMPRESS, "    Some(())", "    None", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "decode(data).ok_or(Failure::Invalid)", "decode(data).ok_or(Failure::Limit)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "previous.checked_sub(strip)", "previous.checked_sub(0)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "previous.checked_sub(strip)", "strip.checked_sub(previous)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "checked_sub(strip).ok_or(Failure::Invalid)", "checked_sub(strip).ok_or(Failure::Limit)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "end.ok_or(Failure::Invalid)?", "end.unwrap_or(0)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "end.ok_or(Failure::Invalid)?", "end.ok_or(Failure::Limit)?", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = tail;", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = suffix;", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "expanded(used, previous, keep,", "expanded(used, keep, keep,", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "expanded(used, previous, keep,", "expanded(used, previous, previous,", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "keep, suffix.len(), limit)", "keep, tail.len(), limit)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "keep, suffix.len(), limit)", "keep, suffix.len(), usize::MAX)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix: 0..keep, suffix, len })", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix, suffix: tail, len })", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix, suffix, len: suffix.len() })", "postcondition not satisfied"),
     ]),
     ("F19", "verus", "compat/verify/fori_bitmap.rs", set(), [
         ("pack", BITMAP_MARKER, "(literals as u64) << 33", "(literals as u64) << 32", "postcondition not satisfied"),
