@@ -79,7 +79,12 @@ three `transfer-profile-*.zip` files per run. These are ratios of full-command
 medians (five independent starts per client, not paired samples). Compare
 fori's process-tree `pread64` totals separately from successful receiver
 pack/index reads, repeated bytes and untimed closure visits. Each field
-shows old → new. A dash means unavailable, not zero.
+shows old → new. A dash means unavailable, not zero. The reader checks
+both clients before separating CPU models. All fetch rows from one run must
+have the same receiver fields. The receiver's successful call count must fit
+inside the process-tree count, and the range unions must fit the number of
+calls and bytes. These checks can reject inconsistent summaries; they cannot
+recover missing events from a trace.
 
 Add `--by-cpu` to either comparison to split verified panels by recorded
 processor model. Check runner labels and hosting class in job metadata
@@ -239,8 +244,22 @@ installation. An index promoted in several reads contributes only its first
 read if that read qualifies. Short reads and small resident indexes can give
 zero even when a file was reopened. Compare the subtotal with total index
 traffic and the unchanged receiver object counts, not as a promotion count.
-Missing historical counts appear as dashes
-in the transfer comparison, not zero. This is a measure
+
+`Distinct B` is the union size for each file type. The comparison splits
+repeats into three disjoint contributions:
+
+- the repeated bytes in the large-read subtotal above;
+- `other_repeated_bytes`, repeats within the remaining calls (for indexes
+  this includes **all** nonzero offsets, even large reads);
+- cross repeats, the bytes covered by both classes, counted once each.
+
+The `other/cross` columns show the last two. For example, a byte returned
+three times by large reads and twice by other calls contributes two large,
+one other and one cross repeat. Subtracting only large repeats from the
+total would conflate the last two. Equal distinct counts across revisions
+need not cover identical offsets. The partition makes no assumption about
+read order, the cause of a read or which header stream used the bytes.
+Missing historical counts appear as dashes, not zero. This is a measure
 of repeated copy work, not physical I/O or a cache miss count. Paths refer
 to immutable pack names in the disposable receiver. Source reads, alternate
 stores and mappings are excluded; a zero is not evidence of no object access.

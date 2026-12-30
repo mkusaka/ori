@@ -313,6 +313,15 @@ class Measurement(unittest.TestCase):
             patch.object(hour_compare.join, 'read_archive', side_effect=archive),
         ):
             _, old = hour_compare.load(None, 'transfer')
+            # The loader checks the reference and candidate before CPU filtering.
+            git = next(r for r in data['go'] if r['op'] == 'fetch-ssh-little' and r['client'] == 'git')
+            git['receiver_pread'] = {'.pack': dict(calls=6, bytes=100), '.idx': dict(calls=2, bytes=40)}
+            with self.assertRaisesRegex(ValueError, 'exceed process preads'):
+                hour_compare.load(None, 'transfer')
+            git['receiver_pread']['.pack']['calls'] = 5
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            del git['receiver_pread']
             new = copy.deepcopy(old)
             name = 'go/fetch-ssh-little'
             new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
@@ -333,6 +342,10 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'repeated bytes'), contextlib.redirect_stdout(io.StringIO()):
                 hour_compare.compare_transfer(old, new)
             reads['.pack'].update(bytes=10000, over_4k=dict(calls=2, bytes=9000, repeated_bytes=101))
+            # Two calls in the large class leave no call to supply the remaining 1000 bytes.
+            with self.assertRaisesRegex(ValueError, 'invalid large pack reads'):
+                hour_compare.receiver(new[name]['fori'][1])
+            reads['.pack']['calls'] = 3
             self.assertEqual(hour_compare.receiver(new[name]['fori'][1])[-2:], ('2/9000/101', '—'))
             reads['.pack']['over_4k']['repeated_bytes'] = 102
             with self.assertRaisesRegex(ValueError, 'invalid large pack reads'):
@@ -868,8 +881,10 @@ class Measurement(unittest.TestCase):
             '7 0.000005 read(3</client/.git/objects/pack/a.pack>, "x", 1) = 1',
         ]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
-            '.pack': dict(calls=1, bytes=2, repeated_bytes=0, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
-            '.idx': dict(calls=1, bytes=1, repeated_bytes=0, prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.pack': dict(calls=1, bytes=2, repeated_bytes=0, other_repeated_bytes=0,
+                          over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.idx': dict(calls=1, bytes=1, repeated_bytes=0, other_repeated_bytes=0,
+                         prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
         })
 
     def test_fetch_receiver_overlap(self):
@@ -885,8 +900,10 @@ class Measurement(unittest.TestCase):
                  pread('a.pack', 5, 10, ') = 999'), pread('a.pack', 15, 4), pread('a.pack', 19, 0),
                  pread('b.pack', 0, 8), pread('a.idx', 0, 5), pread('a.idx', 4, 3)]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
-            '.pack': dict(calls=7, bytes=44, repeated_bytes=17, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
-            '.idx': dict(calls=2, bytes=8, repeated_bytes=1, prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.pack': dict(calls=7, bytes=44, repeated_bytes=17, other_repeated_bytes=17,
+                          over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.idx': dict(calls=2, bytes=8, repeated_bytes=1, other_repeated_bytes=1,
+                         prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
         })
         with self.assertRaises(ValueError):
             transfer_profile.fetch_reads([pread('a.pack', '?', 1)], Path('/client'))
@@ -922,6 +939,69 @@ class Measurement(unittest.TestCase):
         pack = transfer_profile.fetch_reads(lines, Path('/client'))['.pack']
         self.assertEqual(pack['repeated_bytes'], 8192)
         self.assertEqual(pack['over_4k'], dict(calls=3, bytes=20481, repeated_bytes=5120))
+
+    def test_receiver_repeat_partition(self):
+        import hour_compare as hc
+        import transfer_profile
+
+        # Same file offsets can be copied repeatedly by both classes. Bytes in
+        # both unions count once in cross, independent of process and order.
+        reads = [('a.pack', 0, 8192), ('a.pack', 4096, 8192), ('a.pack', 6144, 4096),
+                 ('a.pack', 6144, 4096), ('b.pack', 6144, 4096), ('a.pack', 0, 0),
+                 ('a.idx', 0, 70000), ('a.idx', 0, 66000), ('a.idx', 1, 80000),
+                 ('a.idx', 0, 65536), ('a.idx', 2, 8)]
+        lines = [f'{i+1} 0.01 pread64(3</client/.git/objects/pack/{name}>, "...", 80000, {start}) = {size}'
+                 for i, (name, start, size) in enumerate(reads)]
+        totals = transfer_profile.fetch_reads(lines, Path('/client'))
+        self.assertEqual(totals, transfer_profile.fetch_reads(reversed(lines), Path('/client')))
+        row = dict(receiver_pread=totals)
+        self.assertEqual(hc.receiver(row)[3:], (
+            '12288/201543', '16384/80001', '4096/4096', '65543/70000',
+            '2/16384/4096', '2/136000/66000'))
+        old = copy.deepcopy(row)
+        del old['receiver_pread']['.pack']['other_repeated_bytes']
+        with self.assertRaisesRegex(ValueError, 'incomplete receiver overlap'):
+            hc.receiver(old)
+        del old['receiver_pread']['.idx']['other_repeated_bytes']
+        self.assertEqual(hc.receiver(old)[4:7], ('16384/80001', '—', '—'))
+        for arm in (old, row):
+            arm['calls'] = dict(pread64=11)
+        name = 'go/fetch-ssh-little'
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.compare_transfer({name: {'fori': (0, old)}}, {name: {'fori': (0, row)}}, counts_only=True)
+        table = [line for line in out.getvalue().splitlines() if line.startswith('|')]
+        self.assertEqual(len(table), 3)
+        self.assertEqual(len({line.count('|') for line in table}), 1)
+        self.assertIn('|— → 4096/4096|— → 65543/70000|', table[-1])
+
+    def test_receiver_impossible_coverage(self):
+        import hour_compare as hc
+
+        empty = dict(calls=0, bytes=0, repeated_bytes=0)
+        self.assertEqual(hc.receiver(dict(receiver_pread={'.pack': empty, '.idx': empty}))[4], '0/0')
+        for parts in (None, {}, {'.pack': empty}, {'.pack': empty, '.idx': dict(calls=0, bytes=0)}):
+            with self.assertRaisesRegex(ValueError, 'incomplete receiver'):
+                hc.receiver(dict(receiver_pread=parts))
+        for change in (dict(calls=0, bytes=1), dict(calls=-1), dict(calls=True), dict(bytes=1.0),
+                       dict(calls=1, bytes=400, repeated_bytes=400), dict(calls=3, bytes=10, repeated_bytes=7)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'totals'):
+                hc.receiver(dict(receiver_pread={'.pack': dict(empty, **change), '.idx': empty}))
+        scan = dict(calls=1, bytes=9000, repeated_bytes=0)
+        pack = dict(calls=2, bytes=10000, repeated_bytes=4000, over_4k=scan)
+        for change in ({}, dict(bytes=14000, repeated_bytes=0), dict(over_4k=None),
+                       dict(over_4k={}), dict(over_4k=dict(scan, repeated_bytes=1))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'large pack'):
+                hc.receiver(dict(receiver_pread={'.pack': dict(pack, **change), '.idx': empty}))
+        index = dict(empty, prefix_over_64k=empty, other_repeated_bytes=0)
+        for within in (True, None, -1, 1, 1001):
+            bad = dict(pack, repeated_bytes=1000, other_repeated_bytes=within)
+            with self.subTest(within=within), self.assertRaisesRegex(ValueError, 'pack overlap split'):
+                hc.receiver(dict(receiver_pread={'.pack': bad, '.idx': index}))
+        # A single 4097-byte scan cannot share 5000 distinct bytes with other reads.
+        bad = dict(calls=3, bytes=10000, repeated_bytes=5000, other_repeated_bytes=0,
+                   over_4k=dict(scan, bytes=4097))
+        with self.assertRaisesRegex(ValueError, 'pack overlap split'):
+            hc.receiver(dict(receiver_pread={'.pack': bad, '.idx': index}))
 
     def test_git_fetch_boundary_replay(self):
         import transfer_profile
@@ -967,6 +1047,9 @@ class Measurement(unittest.TestCase):
                          '21 (batched blob edges: 31) (headers parsed: 34)')
         scan = dict(closure_objects=counts, **boundary, boundary_scan_reads=[2], boundary_scan_bytes=[8192])
         self.assertIn('ordered reads/B: 2/8192', join.closure_visits(scan))
+        for key in scan.keys() - {'closure_objects'}:
+            with self.assertRaisesRegex(ValueError, 'without closure counts'):
+                join.closure_visits({key: scan[key]})
         for key in ('boundary_scan_reads', 'boundary_scan_bytes', 'boundary_headers'):
             incomplete = scan.copy()
             del incomplete[key]

@@ -352,6 +352,9 @@ def cold_report(jobs):
 
 def closure_visits(row):
     if 'closure_objects' not in row:
+        if any(key in row for key in ('boundary_blob_edges', 'boundary_headers',
+                                      'boundary_scan_reads', 'boundary_scan_bytes')):
+            raise ValueError('boundary data without closure counts')
         return '—'
     visits = row['closure_objects']
     if not isinstance(visits, list) or any(type(v) is not int or v < 0 for v in visits):
