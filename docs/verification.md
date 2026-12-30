@@ -3052,6 +3052,31 @@ not verify the capturing `emit.rs` closure, the origin of changed-entry
 evidence, bitmap serialization or token freshness. F116 checks the
 separate split-expansion reader, not this writer's complete round trip.
 
+### F118 — round-trip the remapped dirty bits (F60 root)
+
+`compat/verify/splice_wire.rs::persist` passes the F117 result directly
+to the F63 monitor round trip. It uses production `bitmap/extension.rs::write`
+and `bitmap/fsmn.rs::parse` with the **output** row count. The token must be
+NUL-free and at most 65,535 bytes. The result of the parser, rather than a
+second trim of the input, is checked against every raw or changed piece.
+
+F63 requires the bit length to fit the count. `bounded` derives that fact
+for any valid plan with a `u32` count. Even a vector of the right word
+length could have a dirty padding bit. For a nonempty trimmed map, the
+highest set bit is located using the last word's leading zeros. F117's
+clean tail puts that position below the count, so the length fits before
+any conversion to `u32`. `minimal` also rules out set bits at or above the
+encoded length and requires a set bit just below each positive length.
+Removing zero words preserves membership, including a wholly clean map.
+
+The regression removes the first of 66 entries, checks wire lengths 0,
+1, 64 and 65 and reopens all 65 remaining rows for each case. An empty
+bitmap still carries the new token. The proof uses F117's input and
+allocation assumptions and F63's exact big-endian and first-NUL callback
+contracts. It checks a single appended extension at a known boundary,
+not the capturing emitter, extension selection or the freshness of the
+update.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

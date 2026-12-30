@@ -1477,6 +1477,9 @@ PROOFS = [
         ("maps", INDEX_LINK, "if !tail.is_empty()", "if tail.len() > 1", "postcondition not satisfied"),
         ("maps", INDEX_LINK, "let (deleted, rest) = read(input)?;", "let (deleted, rest) = read(input)?; if rest.is_empty() { return Ok(Some((deleted, Vec::new()))); }", "postcondition not satisfied"),
         ("action", BITMAP_SLOT, "(set(deleted, pos), set(replaced, pos))", "(set(deleted, pos), set(replaced, 0))", "postcondition not satisfied"),
+        ("trim", INDEX_STREAM, "&input[..n]", "input", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "let dirty = decode::bitmap", "let dirty = Vec::<u64>::new(); let _ = decode::bitmap", "assertion failed"),
+        ("persist", "compat/verify/splice_wire.rs", "monitor(out, token, &dirty,", "monitor(out, token, input,", "precondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

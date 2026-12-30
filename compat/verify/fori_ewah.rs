@@ -22,6 +22,14 @@ mod delta;
 mod link;
 #[path = "../../crates/fori/index/src/bitmap/slot.rs"]
 mod slot;
+#[path = "../../crates/fori/index/src/bitmap/dirty.rs"]
+mod dirty;
+#[path = "../../crates/fori/index/src/splice/plan.rs"]
+mod plan;
+#[path = "../../crates/fori/index/src/splice/visit.rs"]
+mod visit;
+mod splice_monitor;
+mod splice_wire;
 use vstd::prelude::*;
 verus! {
 // Walk the writer's groups in the same direction as the independent reader.
@@ -414,7 +422,7 @@ proof fn payload(s: Seq<u8>, token: Seq<u8>, words: Seq<u64>, count: usize)
 
 fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
-    read: impl Fn(&[u8]) -> Option<u64>)
+    read: impl Fn(&[u8]) -> Option<u64>) -> (out: Vec<u64>)
     requires fsmn::valid(data@, 5 + token.len() as int, count),
         data@.subrange(4, 4 + token.len() as int) == token@,
         frame::be(data@, 0) == 2,
@@ -423,12 +431,14 @@ fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
         forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
         forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
         forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
+    ensures out@ == words@,
 {
     let result = fsmn::parse(data, count, find, trailer, read);
     assert(result is Ok);
     let (t, decoded) = result.ok().unwrap();
     assert(decoded@ == words@);
     assert(match t { fsmn::Token::Opaque(b) => b@ == token@, _ => false });
+    decoded
 }
 
 // Exercise the production writer and reader for any baseline token and
@@ -436,7 +446,7 @@ fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
 fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
     field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
-    read: impl Fn(&[u8]) -> Option<u64>)
+    read: impl Fn(&[u8]) -> Option<u64>) -> (decoded: Vec<u64>)
     requires token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
         forall|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) ==>
             stream::bits(w) <= u32::MAX && stream::bits(w) <= count,
@@ -447,6 +457,7 @@ fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
         forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
         forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
         forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
+    ensures stream::trimmed(dirty@, decoded@),
 {
     let words = stream::trim(dirty);
     let bits = stream::length(words).unwrap();
@@ -469,6 +480,6 @@ fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
     let (_, data) = out.as_slice().split_at(base + 8);
     assert(data@ =~= out@.skip(base as int).skip(8));
     assert(fsmn::valid(data@, 5 + token.len() as int, count));
-    recover(data, token, words, count, find, trailer, read);
+    recover(data, token, words, count, find, trailer, read)
 }
 }

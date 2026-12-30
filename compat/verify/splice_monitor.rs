@@ -1,19 +1,55 @@
 //! F117: dirty evidence follows the splice's output ordinals, not piece indices.
-use super::{dirty, plan, preserve, slot, visit};
+use super::{dirty, plan, slot, visit};
+use slot::present;
 use plan::{Piece, Source};
 use vstd::prelude::*;
 verus! {
 
+proof fn isolate(word: u64, bit: u64, other: u64)
+    requires bit < 64, other < 64,
+    ensures ((word | (1u64 << bit)) & (1u64 << other) != 0) ==
+        (other == bit || word & (1u64 << other) != 0),
+{
+    assert(((word | (1u64 << bit)) & (1u64 << other) != 0) ==
+        (other == bit || word & (1u64 << other) != 0)) by (bit_vector)
+        requires bit < 64u64, other < 64u64;
+}
+
+pub(super) proof fn preserve(before: Seq<u64>, after: Seq<u64>, pos: usize, other: usize)
+    requires before.len() <= pos / 64 + 1, after.len() == pos / 64 + 1,
+        forall|i: int| 0 <= i < pos / 64 ==> #[trigger] after[i] ==
+            if i < before.len() { before[i] } else { 0u64 },
+        after.last() == ((if pos / 64 < before.len() { before.last() } else { 0u64 }) |
+            (1u64 << (pos % 64))),
+    ensures present(after, pos), present(after, other) == (other == pos || present(before, other)),
+{
+    let prior = if pos / 64 < before.len() { before.last() } else { 0u64 };
+    isolate(prior, (pos % 64) as u64, (pos % 64) as u64);
+    assert(0u64 & (1u64 << (other % 64)) == 0) by (bit_vector);
+    if other / 64 == pos / 64 {
+        isolate(prior, (pos % 64) as u64, (other % 64) as u64);
+        assert(other == pos <==> other % 64 == pos % 64);
+        assert(after[other as int / 64] == after.last());
+        assert(other / 64 < before.len() ==> before[other as int / 64] == prior);
+        assert(present(after, other) == (other == pos || present(before, other)));
+    } else if other / 64 < pos / 64 {
+        assert(after[other as int / 64] == if other / 64 < before.len() {
+            before[other as int / 64]
+        } else { 0u64 });
+        assert(present(after, other) == present(before, other));
+    }
+}
+
 // A changed entry contributes its fsmonitor_valid flag. Raw runs refer to
 // the update for the original image, which can omit trailing clean words.
-spec fn expected(input: Seq<u64>, source: Source<bool>, offset: int) -> bool {
+pub(super) open spec fn expected(input: Seq<u64>, source: Source<bool>, offset: int) -> bool {
     match source {
         Source::Changed(valid) => !valid,
         Source::Raw(range) => dirty::bit(input, range.start + offset),
     }
 }
 
-spec fn ready(words: Seq<u64>, start: int) -> bool {
+pub(super) open spec fn ready(words: Seq<u64>, start: int) -> bool {
     &&& words.len() <= start / 64 + 1
     &&& forall|q: usize| q >= start ==> !#[trigger] slot::present(words, q)
 }
@@ -75,7 +111,7 @@ spec fn next(pieces: Seq<Piece<bool>>, count: usize, n: int) -> int {
     if n < pieces.len() { pieces[n].first as int } else { count as int }
 }
 
-spec fn placed(input: Seq<u64>, words: Seq<u64>, piece: Piece<bool>) -> bool {
+pub(super) open spec fn placed(input: Seq<u64>, words: Seq<u64>, piece: Piece<bool>) -> bool {
     forall|q: usize| piece.first <= q < piece.first + plan::width(piece.source) ==>
         #[trigger] slot::present(words, q) == expected(input, piece.source, q - piece.first)
 }
@@ -120,7 +156,7 @@ proof fn trace<F: FnMut(Vec<u64>, usize, &Source<bool>) -> Result<Vec<u64>, ()>>
     assert(prefix(pieces, count, input, words@, n));
 }
 
-fn remap(pieces: &[Piece<bool>], count: usize, input: &[u64]) -> (out: Vec<u64>)
+pub(super) fn remap(pieces: &[Piece<bool>], count: usize, input: &[u64]) -> (out: Vec<u64>)
     requires plan::valid(pieces@, count),
     ensures ready(out@, count as int),
         forall|j: int| 0 <= j < pieces.len() ==> #[trigger] placed(input@, out@, pieces@[j]),

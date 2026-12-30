@@ -9,6 +9,7 @@ mod plan;
 #[path = "../../crates/fori/index/src/splice/visit.rs"]
 mod visit;
 mod splice_monitor;
+use splice_monitor::preserve;
 #[path = "../../crates/fori/index/src/split/merge.rs"]
 mod merge;
 #[path = "../../crates/fori/index/src/split/tally.rs"]
@@ -23,16 +24,6 @@ use vstd::prelude::*;
 use slot::{Action, present};
 
 verus! {
-proof fn isolate(word: u64, bit: u64, other: u64)
-    requires bit < 64, other < 64,
-    ensures ((word | (1u64 << bit)) & (1u64 << other) != 0) ==
-        (other == bit || word & (1u64 << other) != 0),
-{
-    assert(((word | (1u64 << bit)) & (1u64 << other) != 0) ==
-        (other == bit || word & (1u64 << other) != 0)) by (bit_vector)
-        requires bit < 64u64, other < 64u64;
-}
-
 // Include the zero-filled gap and all positions beyond the new last word.
 fn single(words: &mut Vec<u64>, pos: usize, other: usize)
     requires old(words)@.len() <= pos / 64 + 1,
@@ -44,27 +35,6 @@ fn single(words: &mut Vec<u64>, pos: usize, other: usize)
     assert(result is Some);
     proof {
         preserve(before, words@, pos, other);
-    }
-}
-
-proof fn preserve(before: Seq<u64>, after: Seq<u64>, pos: usize, other: usize)
-    requires before.len() <= pos / 64 + 1, record::marked(before, after, pos),
-    ensures present(after, pos), present(after, other) == (other == pos || present(before, other)),
-{
-    let prior = if pos / 64 < before.len() { before.last() } else { 0u64 };
-    isolate(prior, (pos % 64) as u64, (pos % 64) as u64);
-    assert(0u64 & (1u64 << (other % 64)) == 0) by (bit_vector);
-    if other / 64 == pos / 64 {
-        isolate(prior, (pos % 64) as u64, (other % 64) as u64);
-        assert(other == pos <==> other % 64 == pos % 64);
-        assert(after[other as int / 64] == after.last());
-        assert(other / 64 < before.len() ==> before[other as int / 64] == prior);
-        assert(present(after, other) == (other == pos || present(before, other)));
-    } else if other / 64 < pos / 64 {
-        assert(after[other as int / 64] == if other / 64 < before.len() {
-            before[other as int / 64]
-        } else { 0u64 });
-        assert(present(after, other) == present(before, other));
     }
 }
 

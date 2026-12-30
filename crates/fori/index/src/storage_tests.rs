@@ -1786,6 +1786,34 @@ fn splice_monitor_relocates_raw_runs_around_changed_stages() -> Result<()> {
 }
 
 #[test]
+fn splice_monitor_wire_length_ends_at_the_last_surviving_dirty_bit() -> Result<()> {
+    let original = two_word_image()?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    // Deleting file00 shifts the last two source positions to 63 and 64.
+    // A dirty deletion alone must leave an empty map, not an absent FSMN.
+    for (dirty, bits) in [(0, 0u32), (1, 1), (64, 64), (65, 65)] {
+        let mut update = original.monitor_update(Some(b"next"))?;
+        for slot in original.slots() {
+            if slot.index() != dirty {
+                update.checked(slot)?;
+            }
+        }
+        let mut bytes = Vec::new();
+        original.splice(&[Edit::Remove(b"file00")], &options)?.with_monitor(&update)?.write(None, &mut bytes)?;
+        let index = Index::<Sha1>::parse(bytes)?;
+        assert_eq!(index.len(), 65);
+        let data = index.extension(b"FSMN").ok_or_else(bad)?;
+        assert_eq!(&data[..9], b"\0\0\0\x02next\0");
+        assert_eq!(&data[9..13], &((data.len() - 13) as u32).to_be_bytes());
+        assert_eq!(&data[13..17], &bits.to_be_bytes());
+        for i in 0..index.len() {
+            assert_eq!(index.row(i)?.flags.fsmonitor_valid, i + 1 != dirty, "source {dirty}, row {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn monitor_budget_exhaustion_discards_inherited_clean_bits() -> Result<()> {
     let original = entries(4, &[(b"Dir", 0), (b"dir/a", 0), (b"dir/b", 0), (b"direct", 0)])?;
     let options = WriteOptions { allow_null: true, ..Default::default() };
