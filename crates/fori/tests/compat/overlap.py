@@ -1439,6 +1439,77 @@ def staging_directory(r):
         check(not list((r.base / 'moved').iterdir()), 'private link left in moved directory')
 
 
+@case('retire-loose-file')
+@case('retire-loose-directory')
+@case('retire-loose-neighbor')
+@case('retire-loose-repack')
+def retire_loose(r):
+    data = b'private cleanup after publication\n'
+    oid = r.git('hash-object --stdin', data).decode()
+    objects = r.dot / 'objects'
+    public = objects / oid[:2] / oid[2:]
+    peer = {}
+
+    def image(path):
+        return path.stat().st_ino, path.read_bytes() if path.is_file() else None
+
+    donors = {}
+    if r.name.endswith('repack'):
+        r.git('hash-object -w --stdin', data)
+        name = r.git('pack-objects .git/objects/pack/pack', (oid + '\n').encode()).decode()
+        r.git('prune-packed')
+        check(not public.exists(), 'source is not pack-only')
+        for ext in ('pack', 'idx'):
+            path = r.packs / f'pack-{name}.{ext}'
+            donors[path] = image(path)
+        cmd, stdin, stdout = 'repack -Adn', b'', b''
+    else:
+        cmd, stdin, stdout = 'hash-object -w --stdin', data, (oid + '\n').encode()
+
+    def replace():
+        peer[public] = image(public)
+        if r.exe == GIT:
+            # Git writes directly under the fanout, outside this directory.
+            directory = objects / 'tmp_objdir-peer'
+            directory.mkdir()
+            source = directory / 'draft'
+        else:
+            directory, = objects.glob('tmp_objdir-fori-*')
+            source, = directory.iterdir()
+            check(source.samefile(public), 'missing private link at publication')
+        if r.name.endswith('directory'):
+            directory.rename(r.base / 'moved')
+            directory.mkdir()
+            peer[directory] = image(directory)
+        elif r.name.endswith('file'):
+            # A different inode with identical bytes is still not ours.
+            draft = r.base / 'peer'
+            draft.write_bytes(public.read_bytes())
+            draft.replace(source)
+            peer[source] = image(source)
+        else:
+            path = directory / 'neighbor'
+            path.write_bytes(b'peer')
+            peer[path] = image(path)
+
+    status = r.overlap(cmd, 'after-link ' + oid[2:], 'branch peer', pause_candidate=True,
+                       receipt=replace, stdin=stdin, success=(r.exe == GIT, True),
+                       expected_stdout=stdout if r.exe == GIT else b'')
+    check(status == (0 if r.exe == GIT else 128, 0), status)
+    blob = r.run('cat-file blob ' + oid)
+    check(not blob.returncode and blob.stdout == data and r.oid('peer') == r.b, 'lost published object or peer')
+    for path, prior in peer.items():
+        check(image(path) == prior, ('changed receipt', path))
+    if r.exe != GIT:
+        for path, prior in donors.items():
+            check(image(path) == prior, ('retired donor after failed cleanup', path))
+    retry = r.run(cmd, stdin, r.exe)
+    check(not retry.returncode and retry.stdout == stdout, retry)
+    check(not any(path.exists() for path in donors), 'successful retry left donor')
+    for path, prior in peer.items():
+        check(image(path) == prior, ('retry changed receipt', path))
+
+
 @case('restore-linked-blob')
 @case('restore-linked-commit')
 @case('restore-linked-import')

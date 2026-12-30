@@ -120,12 +120,33 @@ impl<H: HashKind> Drop for Transaction<'_, H> {
             private::warn(&source.path, source.remove(id), io::stderr());
         }
         if let Some(dir) = &self.dir {
-            private::warn(&dir.path, dir.check().and_then(|()| fs::remove_dir(&dir.path)), io::stderr());
+            private::warn(&dir.path, dir.remove(), io::stderr());
         }
     }
 }
 
+impl Directory {
+    fn remove(&self) -> io::Result<()> {
+        self.check()?;
+        fs::remove_dir(&self.path)
+    }
+}
+
 impl<H: HashKind> Transaction<'_, H> {
+    // A single-object caller may start destructive work as soon as write returns.
+    // Keep the public link even if retiring its private name fails.
+    fn retire(mut self) -> Result<()> {
+        while let Some(entry) = self.pending.first_entry() {
+            let source = entry.get();
+            source.remove(entry.key()).map_err(|e| Error::io("remove temporary object", &source.path, e))?;
+            entry.remove();
+        }
+        if let Some(dir) = self.dir.take() {
+            dir.remove().map_err(|e| Error::io("remove temporary object directory", &dir.path, e))?;
+        }
+        Ok(())
+    }
+
     fn private_dir(&mut self) -> Result<&Path> {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -627,6 +648,6 @@ impl<H: HashKind> ObjectStore<H> {
         {
             *slot = identity;
         }
-        Ok(())
+        staging.retire()
     }
 }
