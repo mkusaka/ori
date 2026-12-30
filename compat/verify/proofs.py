@@ -120,6 +120,7 @@ INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
 SPLIT_WALK = "crates/fori/index/src/split/walk.rs"
+SPLIT_DELTA = "crates/fori/index/src/split/delta.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
@@ -1404,6 +1405,28 @@ PROOFS = [
         ("compare", SPLIT_WALK, "i += 1;", "i += 0;", "assertion failed"),
         ("compare", SPLIT_WALK, "j += 1;", "j += 0;", "assertion failed"),
         ("compare", SPLIT_WALK, "match push(state, edit)", "match push(state, Edit::Delete(i))", "assertion failed"),
+    ]),
+    ("F66", "verus", "compat/verify/fori_rollover.rs", set(), [
+        ("new", SPLIT_DELTA, "count: 0,", "count: 1,", "postcondition not satisfied"),
+        ("new", SPLIT_DELTA, "added: 0,", "added: 1,", "postcondition not satisfied"),
+        ("resolve", SPLIT_DELTA, "return Ok((id, None));", "*changes = new(); return Ok((id, None));", "postcondition not satisfied"),
+        ("resolve", SPLIT_DELTA, "*changes = new();", "changes.count = 0;", "postcondition not satisfied"),
+        ("resolve", SPLIT_DELTA, "*changes = new();", "*changes = new(); changes.deleted.push(1);", "postcondition not satisfied"),
+        ("resolve", SPLIT_DELTA, "Ok((id, Some(base)))\n}", "Ok((id, None))\n}", "postcondition not satisfied"),
+        ("entries", SPLIT_DELTA, "let v = field(version)", "let v = field(changes.count)", "postcondition not satisfied"),
+        ("entries", SPLIT_DELTA, "let n = field(changes.count)", "let n = field(changes.added)", "postcondition not satisfied"),
+        ("entries", SPLIT_DELTA, "b'C', v[0]", "b'X', v[0]", "assertion failed"),
+        ("entries", SPLIT_DELTA, "n[1], n[2], n[3]];", "n[2], n[1], n[3]];", "postcondition not satisfied"),
+        ("entries", SPLIT_DELTA, "out.extend_from_slice(&changes.replacements);", "out.extend_from_slice(&changes.additions);", "assertion failed"),
+        ("entries", SPLIT_DELTA, "out.extend_from_slice(&changes.additions);", "out.extend_from_slice(&changes.previous);", "assertion failed"),
+        ("payload", SPLIT_DELTA, "out.extend_from_slice(id);", "out.push(0);", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(out, &changes.deleted)", "write(out, &changes.replaced)", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(first, &changes.replaced)", "write(first, &changes.deleted)", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(first, &changes.replaced)", "Ok(first)", "postcondition not satisfied"),
+        ("entries", SPLIT_DELTA, "u32::try_from(link.len()).ok()?", "link.len() as u32", "precondition not satisfied"),
+        ("append", SPLIT_DELTA, "b'k', n[0]", "b'K', n[0]", "assertion failed"),
+        ("append", SPLIT_DELTA, "n[2], n[3]]);", "n[3], n[2]]);", "postcondition not satisfied"),
+        ("append", SPLIT_DELTA, "out.extend_from_slice(link);", "out.push(0);", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

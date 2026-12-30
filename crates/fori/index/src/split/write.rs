@@ -1,4 +1,4 @@
-use super::{policy, tally, walk, walk::Edit};
+use super::{delta, delta::Changes, policy, tally, walk, walk::Edit};
 use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
@@ -6,17 +6,6 @@ use fori_core::{Error, HashKind, Result};
 pub struct SplitWrite<H: HashKind> {
     pub base: Option<Index<H>>,
     pub delta: Vec<u8>,
-}
-
-#[derive(Default)]
-struct Changes {
-    deleted: Vec<u64>,
-    replaced: Vec<u64>,
-    replacements: Vec<u8>,
-    additions: Vec<u8>,
-    count: u32,
-    added: u32,
-    previous: Vec<u8>,
 }
 
 impl Changes {
@@ -31,7 +20,7 @@ impl Changes {
     }
 
     fn compare<H: HashKind>(base: &Index<H>, current: &Index<H>, removed: &[u64]) -> Result<Self> {
-        let mut changes = Self::default();
+        let mut changes = delta::new();
         let compressed = current.version == 4;
         // encode_split has already excluded linked inputs on both sides.
         walk::compare(
@@ -77,9 +66,8 @@ impl<H: HashKind> Index<H> {
         {
             return Err(Error::invalid("invalid split index input"));
         }
-        let mut changes = Changes::default();
-        let mut fresh = None;
-        let id = policy::select(base, self.len(), percent, |base| {
+        let mut changes = delta::new();
+        let reuse = policy::select(base, self.len(), percent, |base| {
             if !policy::plain(
                 base.shared_id()?.is_some(),
                 || base.extension(b"sdir").is_some(),
@@ -90,29 +78,17 @@ impl<H: HashKind> Index<H> {
             changes = Changes::compare(base, self, removed)?;
             Ok((base.checksum, changes.added))
         })?;
-        let id = match id {
-            Some(id) => id,
-            None => {
-                changes = Changes::default();
-                let mut bytes = self.bytes.get(..self.end).ok_or_else(bad)?.to_vec();
-                encode::finish::<H>(&mut bytes, 0, false)?;
-                let index = Self::parse(bytes)?;
-                let id = index.checksum;
-                fresh = Some(index);
-                id
-            }
-        };
-        let mut delta = b"DIRC".to_vec();
-        delta.extend_from_slice(&self.version.to_be_bytes());
-        delta.extend_from_slice(&changes.count.to_be_bytes());
-        delta.extend_from_slice(&changes.replacements);
-        delta.extend_from_slice(&changes.additions);
-        let mut link = id.as_bytes().to_vec();
-        bitmap::write(&mut link, &changes.deleted)?;
-        bitmap::write(&mut link, &changes.replaced)?;
-        delta.extend_from_slice(b"link");
-        delta.extend_from_slice(&u32::try_from(link.len()).map_err(|_| bad())?.to_be_bytes());
-        delta.extend_from_slice(&link);
+        let (id, fresh) = delta::resolve(&mut changes, reuse, || {
+            let mut bytes = self.bytes.get(..self.end).ok_or_else(bad)?.to_vec();
+            encode::finish::<H>(&mut bytes, 0, false)?;
+            let index = Self::parse(bytes)?;
+            Ok::<_, Error>((index.checksum, index))
+        })?;
+        let link = delta::payload(id.as_bytes(), &changes, |mut out, words| {
+            bitmap::write(&mut out, words)?;
+            Ok::<_, Error>(out)
+        })?;
+        let mut delta = delta::entries(self.version, &changes, &link, u32::to_be_bytes).ok_or_else(bad)?;
         super::forward::copy::<false>(&self.extensions, &self.bytes, &mut delta).ok_or_else(bad)?;
         encode::finish::<H>(&mut delta, 0, self.checksum.is_null())?;
         Ok(SplitWrite { base: fresh, delta })

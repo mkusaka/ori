@@ -561,6 +561,23 @@ fn split_rollover_counts_only_added_names_and_keeps_exact_ties() -> Result<()> {
         let delta = Index::<Sha1>::parse(write.delta)?;
         assert_eq!(delta.shared_id()?, Some(selected.checksum()));
         assert_eq!(delta.len(), if fresh { 0 } else { 2 });
+        // A fresh base must not inherit either map, even for an old slot
+        // that is still in range in the new index.
+        let link = delta.extension(b"link").ok_or_else(bad)?;
+        let mut maps = &link[Sha1::LEN..];
+        let deleted = bitmap::bitmap(&mut maps, selected.len())?;
+        let replaced = bitmap::bitmap(&mut maps, selected.len())?;
+        assert!(maps.is_empty());
+        if fresh {
+            assert!(deleted.is_empty() && replaced.is_empty());
+            assert_eq!(&delta.as_bytes()[12..16], b"link");
+        } else {
+            assert_eq!(deleted, [1 << 4]);
+            assert_eq!(replaced, [1]);
+            assert_eq!(delta.row(0)?.path, b"");
+            assert_eq!(delta.row(0)?.stat.size, 7);
+            assert_eq!(delta.row(1)?.path, b"new");
+        }
         assert_eq!(delta.expand_split(selected)?.as_bytes(), current.as_bytes());
     }
     assert!(current.split_write(None, 100)?.base.is_some());

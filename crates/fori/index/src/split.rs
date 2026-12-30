@@ -1,6 +1,7 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
 mod additions;
 mod base;
+mod delta;
 mod forward;
 mod link;
 mod merge;

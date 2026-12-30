@@ -1099,8 +1099,8 @@ addition, monotonicity, admission on empty indexes and the default 20% rule.
 The caller checks the percentage and supplies the decoded flags, current row
 count and comparison result. The endpoint at 100% assumes additions do not
 exceed current rows. F40 checks local row decisions and counters. Neither
-proof establishes checksum integrity, reset of discarded changes, installation
-of a fresh base, or retirement of an old one.
+proof establishes checksum integrity, installation of a fresh base or
+retirement of an old one. F66 covers reset of discarded changes.
 
 ### F40 — split writer row decisions and counts
 
@@ -1671,6 +1671,30 @@ The proof does not check `Index::row`, the supplied path order or deletion
 bitmap, metadata equality, or the side effects of the production emitter.
 In particular it does not prove that serializing and expanding the edits
 recovers the logical index.
+
+### F66 — split rollover and delta framing
+
+`Index::encode_split` uses `index/src/split/delta.rs` after F39 selects
+whether to reuse a shared index. `resolve` preserves the entire comparison
+result on reuse. Otherwise it clears both bitmaps, both row buffers, the
+previous path and both counters, and returns the fresh builder's identifier
+and base together or propagates its error. `compat/verify/fori_rollover.rs`
+composes this with F39 for a supplied comparison result. A comparison error
+cannot authorize rollover. A tie with a positive threshold retains the base.
+
+`payload` starts with the identifier and threads the deletion writer's
+result into the replacement writer. Given exact frame appends, F30's
+`parts` recovers the identifier and the two frames in order. `entries`
+rejects a link length outside `u32` and otherwise emits `DIRC`, version,
+total count, replacement bytes, addition bytes and the length-prefixed
+`link` extension. The harness reads all three numeric fields with F32's
+`field`. After rollover the link starts at byte 12 and both maps are empty.
+
+This assumes successful allocation and native big-endian conversion. It
+does not establish that the supplied row bytes agree with their count,
+that the bitmap callback meets its append contract, or that the builder
+returns the right checksum. Further extensions, the trailer and publication
+are outside this proof.
 
 ## Properties
 
