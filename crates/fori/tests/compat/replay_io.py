@@ -8,40 +8,82 @@ from zipfile import BadZipFile, ZipFile
 from mixed_jobs import io_jobs
 
 
-def receipts(path, row):
+def marker(line, path, kind, assigned, seen, counts):
+    fields = line.split(maxsplit=4)
+    baseline = fields[2:3] == [b'baseline']
+    if len(fields) != 5 or (baseline and fields[0] != b'FAIL'):
+        raise ValueError(f'{path.name}: malformed retirement marker')
+    writer = fields[3 if baseline else 2].decode()
+    if writer not in assigned or len(seen) >= 1024:
+        raise ValueError(f'{path.name}: unexpected retirement marker')
+    if fields[0] == b'verified':
+        label = line.rstrip()
+        if len(label) > 4096 or label in seen:
+            raise ValueError(f'{path.name}: invalid or repeated retirement label')
+        seen.add(label)
+    counts[kind, writer, fields[0].decode()] += 1
+
+
+def receipts(path, row, *, retirements=None, stream=None):
     groups = [line.split() for line in row['writers'].splitlines()]
     expected = [kind + '.log' for kind, *_ in groups]
     if row['shard'] < 6:
         expected.append('durability.log')
     totals = Counter()
-    with ZipFile(path) as archive:
+    with ZipFile(path if stream is None else stream) as archive:
         if sorted(archive.namelist()) != sorted(expected):
             raise ValueError(f'{path.name}: wrong log inventory, expected {expected}')
         if row['shard'] < 6 and not archive.getinfo('durability.log').file_size:
             raise ValueError(f'{path.name}: empty durability evidence')
         for kind, *writers in groups:
-            with archive.open(kind + '.log') as lines:
-                baselines = []
-                failed = 0
-                summaries = []
-                for line in lines:
+            member = archive.getinfo(kind + '.log')
+            if member.file_size > 128 << 20:
+                raise ValueError(f'{path.name}: oversized {kind} log')
+            with archive.open(member) as lines:
+                remaining = iter(writers)
+                failed = retirement_failures = 0
+                seen = set()
+                assigned = set(writers)
+                result = None
+                while line := lines.readline(1 << 20):
+                    if len(line) == 1 << 20 and not line.endswith(b'\n'):
+                        raise ValueError(f'{path.name}: oversized {kind} line')
+                    if retirements is not None and line.startswith(b'verified merge cleanup without replay '):
+                        cleanup = re.fullmatch(rb"verified merge cleanup without replay "
+                                               rb"\('unlink', [1-9]\d*, '\.git/\.fori-stage-#(/0)?', (28|5)\)",
+                                               line.rstrip())
+                        if not cleanup or 'merge-driver' not in assigned:
+                            raise ValueError(f'{path.name}: unexpected merge cleanup')
+                        if cleanup.groups() in seen:
+                            raise ValueError(f'{path.name}: repeated merge cleanup')
+                        seen.add(cleanup.groups())
+                        retirements[kind, 'merge-driver', 'cleanup'] += 1
+                        continue
+                    if line.startswith((b'verified retirement ', b'FAIL retirement ')):
+                        retirement_failures += line.startswith(b'FAIL ')
+                        if retirements is not None:
+                            marker(line, path, kind, assigned, seen, retirements)
+                        continue
                     match = re.match(rb'^(\S+) (sha\S+) baseline ', line)
-                    if match:
-                        baselines.append(tuple(field.decode() for field in match.groups()))
                     missed = re.match(rb'^FAIL (\S+) baseline ', line)
-                    if missed:
-                        baselines.append((missed[1].decode(), kind))
-                        failed += 1
+                    if match or missed:
+                        writer = (match or missed)[1].decode()
+                        if writer != next(remaining, None) or (match and match[2].decode() != kind):
+                            raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
+                        failed += bool(missed)
                     summary = re.fullmatch(rb'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)',
                                            line.rstrip())
                     if summary:
-                        summaries.append(tuple(map(int, summary.groups())))
-            if baselines != [(writer, kind) for writer in writers]:
+                        if result is not None:
+                            raise ValueError(f'{path.name}: expected one {kind} summary')
+                        result = tuple(map(int, summary.groups()))
+            if next(remaining, None) is not None:
                 raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
-            if len(summaries) != 1:
+            if result is None:
                 raise ValueError(f'{path.name}: expected one {kind} summary')
-            count, planned, passed, failures = summaries[0]
-            if count != len(writers) or not planned or passed > planned or failures < failed:
+            count, planned, passed, failures = result
+            if (count != len(writers) or not planned or not len(seen) <= passed <= planned
+                    or failures < failed + retirement_failures):
                 raise ValueError(f'{path.name}: invalid {kind} totals')
             totals.update(writers=count, baseline_failures=failed, planned=planned, passed=passed, failures=failures)
     return totals
