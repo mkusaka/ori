@@ -1542,8 +1542,16 @@ fn download<'a, H: HashKind>(
         }
         // A detached tip can have no destination. Git still writes the
         // files backend's packed-refs header before publishing detached HEAD.
-        if !initial.is_empty() || (head.is_some() && !seed_first) {
-            refs::initialize_refs(&ctx, &*refs, initial, &store)?;
+        if (!initial.is_empty() || (head.is_some() && !seed_first))
+            && let Err(error) = refs::initialize_refs(&ctx, &*refs, initial, &store)
+        {
+            // A loose writer can arrive under packed-refs.lock, even during a hook veto.
+            if !seed_first && !matches!(refs::files::<H>(&ctx).and_then(|f| f.initial_refs_present()), Ok(false)) {
+                for directory in pending.drain(..) {
+                    directory.keep();
+                }
+            }
+            return Err(error);
         }
         if !seed_first {
             bundles::publish(&ctx, &*refs, &seeds, Default::default())?;

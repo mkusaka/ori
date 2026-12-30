@@ -112,7 +112,54 @@ impl<H: HashKind> Files<H> {
         self.pack_selected(false, true, |_| true, peel)
     }
 
-    /// Clone owns the unpublished store exclusively. Like Git's files_transaction_finish_initial,
+    /// Check the shared store after a failed initialization, once our guards have
+    /// dropped. Count broken refs, dangling links and pending writers, not the
+    /// bootstrap HEAD. An inspection error is not proof of absence.
+    pub fn initial_refs_present(&self) -> Result<bool> {
+        for name in ["packed-refs.lock", "packed-refs.new"] {
+            let path = self.common.join(name);
+            match path.symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("inspect packed transaction", path, e)),
+            }
+        }
+        self.initial_names_present()
+    }
+
+    fn initial_names_present(&self) -> Result<bool> {
+        let packed = self.common.join("packed-refs");
+        match packed.symlink_metadata() {
+            Ok(meta) if !meta.is_file() || meta.len() != 0 => return Ok(true),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("inspect packed references", packed, e)),
+        }
+        // Only names matter. Never open an untrusted leaf or follow a dangling symref.
+        let mut dirs = vec![self.common.join("refs")];
+        while let Some(dir) = dirs.pop() {
+            match dir.symlink_metadata() {
+                Ok(meta) if !meta.is_dir() => return Ok(true),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io("inspect reference directory", dir, e)),
+            }
+            let list = |e| Error::io("list references", &dir, e);
+            for entry in fs::read_dir(&dir).map_err(list)? {
+                let entry = entry.map_err(list)?;
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                if !entry.file_type().map_err(list)?.is_dir() {
+                    return Ok(true);
+                }
+                dirs.push(entry.path());
+            }
+        }
+        Ok(false)
+    }
+
+    /// Like Git's files_transaction_finish_initial,
     /// prepare the outer transaction without loose locks and the nested one under packed-refs.lock.
     pub fn initialize_packed(
         &self,
@@ -150,15 +197,18 @@ impl<H: HashKind> Files<H> {
         phase(Phase::Preparing)?;
         phase(Phase::Prepared)?;
         let guard = self.lock_packed_at(self.common.join("packed-refs"))?;
-        let mut loose = BTreeMap::new();
-        let mut broken = BTreeSet::new();
-        self.overlay(b"refs/", false, &mut loose, &mut broken)?;
-        if !loose.is_empty() || !broken.is_empty() || !self.packed()?.is_empty() {
-            return Err(Error::invalid("initial reference store is not empty"));
-        }
+        let require_empty = || {
+            if self.initial_names_present()? {
+                return Err(Error::invalid("initial reference store is not empty"));
+            }
+            Ok(())
+        };
+        require_empty()?;
         phase(Phase::Preparing)?;
         let tmp = self.stage_packed(&guard.path, records, peel)?;
         phase(Phase::Prepared)?;
+        // The packed lock does not exclude a loose writer during peeling or hooks.
+        require_empty()?;
         guard.install(tmp)?;
         Ok(())
     }
