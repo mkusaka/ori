@@ -200,6 +200,53 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
+def empty_patch_inputs(base, trace):
+    # Restore a deleted empty path, remove another and replace a regular file together.
+    seed = Repo(base/'seed', FORI, trace, False)
+    (seed.root/'absent').touch()
+    seed.git('add absent')
+    seed.git('commit -qm empty')
+    (seed.root/'absent').unlink()
+    (seed.root/'extra').touch()
+    (seed.root/'one').write_bytes(b'staged text\n')
+    seed.git('add -A')
+    cmd = 'checkout -p HEAD -- absent extra one'
+    args = argv(FORI, cmd)
+    answers = b'y\ny\ny\n'
+    reference = Repo(base/'reference', GIT, trace, False, seed=seed)
+    expected = reference.run(cmd, answers, exe=GIT)
+    check(not expected.returncode and expected.stdout.count(b'(1/1)') == 3, expected)
+
+    def restored(r):
+        check((r.root/'absent').read_bytes() == b'' and not (r.root/'extra').exists(), cmd)
+        check((r.root/'one').read_bytes() == b'one\n', cmd)
+        check(r.git('ls-files -s -z') == reference.git('ls-files -s -z'), cmd)
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode and p.stdout == expected.stdout, (cmd, p.stdout, p.stderr))
+    restored(control)
+    for n, (op, leaf) in enumerate((('rename', '1'), ('close', 'absent'), ('write', 'one'),
+                                    ('write', '.git/index.lock'), ('close', '.git/index.lock'),
+                                    ('rename', '.git/index'))):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/str(n), FORI, trace, False, seed=seed)
+        before = (r.dot/'index').read_bytes()
+        originals = [(path, path.stat(), path.read_bytes()) for path in (r.root/'extra', r.root/'one')]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        check(not (r.root/'absent').exists() and not list(r.dot.glob('.fori-stage-*')), site)
+        for path, stat, data in originals:
+            check(os.path.samestat(stat, path.stat()) and path.read_bytes() == data, (site, path))
+        writers.check_locks(r)
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        restored(r)
+
+
 def patch_name_preflight(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         r = Repo(base/command, FORI, trace, False)
@@ -2360,6 +2407,8 @@ if __name__ == '__main__':
         for table in (False, True):
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
+        empty_patch_inputs(root/'empty-patch', trace)
+        print('Mixed empty patch changes recovered across worktree and index failures')
         patch_name_preflight(root/'patch-names-preflight', trace)
         binary_patch_inputs(root/'binary-patch', trace)
         print('Interactive checkout, restore and reset preserved binary inputs and applied forced text')

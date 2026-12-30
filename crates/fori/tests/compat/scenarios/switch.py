@@ -391,6 +391,59 @@ def manual_source_help(r, command):
     assert (r.root / 'a').read_bytes() == r.setup('show', ':a') == b'next\n'
 
 
+def empty_change(command, case):
+    def scenario(r):
+        seed(r)
+        name = 'empty file'
+        path = r.root / name
+        staged = command == 'reset'
+        manual = case.startswith('manual-')
+        kind = case.removeprefix('manual-')
+        added = kind in ('add', 'intent', 'keep', 'source-delete')
+        source = kind.startswith('source-')
+        if not added:
+            r.write(name, b'')
+            if kind == 'exec':
+                path.chmod(0o755)
+            r.setup('add', '--', name)
+            r.setup('commit', '-qm', 'empty')
+            path.unlink()
+        else:
+            os.utime(r.write(name, b''), (1577880000,) * 2)
+        if kind == 'intent':
+            r.setup('add', '-N', '--', name)
+        elif staged or added or source:
+            r.setup('add', '-A')
+        flags = []
+        if manual:
+            flags.append('--no-auto-advance')
+        if source:
+            r.setup('commit', '-qm', 'change')
+            flags.append('--source=HEAD^' if command == 'restore' else 'HEAD^')
+        elif added and not staged:
+            flags.append('-SW' if command == 'restore' else 'HEAD')
+        selected = kind not in ('keep', 'skip', 'quit')
+        if manual:
+            answers = b'n\ny\nq\nn\n' if selected else b'y\nn\nq\ny\n'
+        else:
+            answers = b'y\n' if selected else b'q\ny\n' if kind == 'quit' else b'n\n'
+        original = path.stat() if added else None
+        yield step(command, '-p', *flags, '--', name, data=answers)
+        if added and (staged or not selected):
+            assert os.path.samestat(original, path.stat()) and path.read_bytes() == b''
+        elif not added and not staged and selected:
+            assert path.read_bytes() == b'' and bool(path.stat().st_mode & 0o111) == (kind == 'exec')
+        else:
+            assert not path.exists()
+        in_index = added or not (staged or source)
+        if selected and (staged or command == 'checkout' and source or added and not source):
+            in_index = not added
+        assert bool(r.setup('ls-files', '-z', '--', name)) == in_index
+        if in_index:
+            assert r.setup('show', ':' + name) == b''
+    return scenario
+
+
 def manual_empty(r, command):
     seed(r)
     r.write('empty', b'')
@@ -6091,6 +6144,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.manual-hunks': pin_replaced(lambda r: manual_hunks(r, 'reset')),
          'checkout.manual-source-help': lambda r: manual_source_help(r, 'checkout'),
          'reset.manual-source-help': lambda r: manual_source_help(r, 'reset'),
+         **{f'{cmd}.patch-zero-{case}': empty_change(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('add', 'delete', 'exec', 'intent', 'keep', 'skip', 'quit', 'source-delete', 'source-add')},
+         **{f'{cmd}.patch-zero-manual-{case}': empty_change(cmd, 'manual-' + case)
+            for cmd in ('checkout', 'reset') for case in ('add', 'delete', 'keep', 'skip', 'source-delete')},
          'checkout.manual-empty': lambda r: manual_empty(r, 'checkout'),
          'reset.manual-empty': lambda r: manual_empty(r, 'reset'),
          **{f'restore.patch-options-{case}': patch_options('restore', case)

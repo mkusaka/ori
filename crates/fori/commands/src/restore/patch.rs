@@ -870,7 +870,7 @@ fn collect<H: HashKind>(
         {
             objects.read(&new.id, &mut after)?;
         }
-        let empty_addition = destination.forward() && old.is_some() && new.is_none() && before.is_empty();
+        let structural = old.is_none() != new.is_none();
         let binary = if destination == Destination::Stash {
             is_binary(&before) || is_binary(&after)
         } else {
@@ -880,7 +880,7 @@ fn collect<H: HashKind>(
             files.push(None);
             continue;
         }
-        if binary || before == after && !empty_addition {
+        if binary || before == after && (!structural || destination == Destination::Stash) {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
         let index = if matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
@@ -941,7 +941,7 @@ fn interact<H: HashKind>(
             write!(header, " {:o}", item.mode).map_err(output_error)?;
         }
         header.push(b'\n');
-        let empty = patch.is_empty() && file.old.is_none() && file.after.is_empty();
+        let empty = file.before.is_empty() && file.after.is_empty();
         if !empty {
             patch_labels(&mut header, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
         }
@@ -978,34 +978,6 @@ fn interact<H: HashKind>(
             Some(prepared) => prepared,
             None => prepare(&file)?,
         };
-        if empty {
-            let selected = if manual {
-                // The empty addition already received its decision during navigation.
-                pieces.any_selected()
-            } else {
-                ctx.out.write_all(&header).map_err(output_error)?;
-                let prompt = format!("(1/1) {} [y,n,q,a,d,?]? ", destination.prompt(true, false));
-                let answer = crate::add::patch::answer(ctx.out, &mut input, prompt.as_bytes())?;
-                ctx.line(b"")?;
-                if answer == b'q' {
-                    break;
-                }
-                matches!(answer, b'y' | b'a')
-            };
-            if selected {
-                choices.push(Replacement {
-                    name: file.name,
-                    before: None,
-                    recipe: file.recipe,
-                    mode: file.new.ok_or_else(|| Error::invalid("missing addition"))?.mode,
-                    data: Vec::new(),
-                    saved: None,
-                    work_only: false,
-                    index_data: None,
-                });
-            }
-            continue;
-        }
         let quit = if manual {
             false
         } else {
@@ -1020,7 +992,8 @@ fn interact<H: HashKind>(
         } else {
             pieces.assemble_reverse()?
         };
-        if !hunks.is_empty() {
+        // Empty additions and deletions change existence without changing any bytes.
+        if !hunks.is_empty() || empty && pieces.any_selected() {
             if matches!(destination, Destination::ApplyBoth | Destination::Both)
                 && file.stat.is_none()
                 && file.old.is_some()

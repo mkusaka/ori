@@ -115,6 +115,9 @@ impl Pieces {
     pub(crate) fn new(patch: &[u8], mode: Option<Vec<u8>>, prompt: &'static str, editable: bool) -> Self {
         let mut hunks = Vec::new();
         let has_mode = mode.is_some();
+        let header_only = patch.is_empty()
+            && !has_mode
+            && (prompt.starts_with("Apply ") || prompt.starts_with("Unstage ") || prompt.starts_with("Discard "));
         if let Some(text) = mode {
             hunks.push(Piece { text, display: None, answer: None, overlap: 0 });
         }
@@ -125,7 +128,7 @@ impl Pieces {
             }
             text.extend_from_slice(line);
         }
-        if !text.is_empty() {
+        if !text.is_empty() || header_only {
             hunks.push(Piece { text, display: None, answer: None, overlap: 0 });
         }
         Self {
@@ -133,7 +136,7 @@ impl Pieces {
             current: 0,
             mode: has_mode,
             prompt,
-            editable,
+            editable: editable && !header_only,
             paint: Paint::default(),
             manual_files: 0,
             backwards: false,
@@ -359,8 +362,10 @@ impl Pieces {
                 options.push_str("e,");
             }
             // A header-only addition has a decision but no hunk to print.
-            let empty_addition =
-                self.manual_files != 0 && piece.text.is_empty() && self.prompt.starts_with("Apply addition");
+            let empty_addition = piece.text.is_empty()
+                && (self.prompt.starts_with("Apply addition")
+                    || self.prompt.starts_with("Unstage addition")
+                    || self.prompt.starts_with("Discard addition"));
             if !empty_addition {
                 if self.manual_files > 1 {
                     options.push_str(">,<,");
