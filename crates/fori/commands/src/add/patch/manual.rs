@@ -26,18 +26,11 @@ pub(super) fn choose<'a, H: HashKind>(
     let count = files.len();
     while let Some(file) = files.get_mut(pos) {
         ctx.out.write_all(&file.header).map_err(output_error)?;
-        if file.pieces.interact(&ctx.repo, ctx.out, input, Edit::Manual(&store, file.old, &mut old))? {
+        let Some(next) = file.pieces.visit(ctx, input, Edit::Manual(&store, file.old, &mut old), pos, count)? else {
             break;
-        }
-        pos = if file.pieces.backwards {
-            pos.checked_sub(1).unwrap_or_else(|| count.saturating_sub(1))
-        } else if pos.saturating_add(1) < count {
-            pos.saturating_add(1)
-        } else {
-            0
         };
+        pos = next;
     }
-    ctx.out.write_all(b"\n").map_err(output_error)?;
     let mut selected = Vec::new();
     for file in files {
         if !file.pieces.any_selected() {

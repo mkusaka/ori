@@ -1215,6 +1215,137 @@ def stash_patch_options(r):
     yield step('stash', 'list')
 
 
+def stash_quiet_patch(r):
+    stash_operands(r)
+    r.write('b', b'leave\n')
+    yield step('stash', 'push', '-pqmselected', data=b'y\nn\n')
+    assert r.setup('show', 'stash:a') == b'worktree edit\n'
+    assert (r.root / 'a').read_bytes() == b'base\n'
+    assert (r.root / 'b').read_bytes() == b'leave\n'
+    yield step('stash', 'save', '--quiet', '--patch', 'rest', data=b'y\n')
+    yield step('stash', 'push', '-pq')
+    yield step('stash', 'list')
+
+
+def stash_quiet_skip(r):
+    stash_operands(r)
+    yield step('stash', 'push', '-pq', data=b'n\n')
+    yield step('stash', 'save', '-qp', data=b'q\n')
+    yield step('stash', '-pq', data=b'')
+    yield step('stash', 'push', '-pq', '--no-quiet', data=b'n\n')
+    assert not r.setup('stash', 'list')
+    assert (r.root / 'a').read_bytes() == b'worktree edit\n'
+
+
+def stash_manual_refresh(r):
+    stash_operands(r)
+    os.utime(r.write('a', b'base\n'), (1650000000,) * 2)
+    yield step('stash', 'push', '-pq', '--no-auto-advance')
+    assert b'mtime: 1650000000:0' in r.setup('ls-files', '--debug', 'a')
+    assert not r.setup('stash', 'list')
+    os.utime(r.write('b', b'base\n'), (1650000001,) * 2)
+    r.write('a', b'new work\n')
+    yield step('stash', 'push', '-p', '--no-auto-advance', data=b'n\nq\n')
+    assert b'mtime: 1650000001:0' in r.setup('ls-files', '--debug', 'b')
+    assert (r.root / 'a').read_bytes() == b'new work\n'
+    assert not r.setup('stash', 'list')
+
+
+def stash_manual_single(r):
+    stash_operands(r)
+    yield step('stash', 'push', '-p', '--no-auto-advance', data=b'y\nn\nq\n')
+    assert not r.setup('stash', 'list')
+    yield step('stash', 'push', '-p', '--no-auto-advance', data=b'>\n<\nn\ny\nq\n')
+    assert r.setup('show', 'stash:a') == b'worktree edit\n'
+    yield step('stash', 'list')
+
+
+def stash_manual_revisit(r):
+    stash_operands(r)
+    r.write('b', b'second\n')
+    yield step('stash', 'save', '--no-auto-advance', '-p', 'revised', data=b'y\n>\ny\n<\nn\nq\n')
+    assert r.setup('show', 'stash:a') == b'base\n'
+    assert r.setup('show', 'stash:b') == b'second\n'
+    assert (r.root / 'a').read_bytes() == b'worktree edit\n'
+    assert (r.root / 'b').read_bytes() == b'base\n'
+    yield step('stash', 'list')
+
+
+def stash_manual_wrap(r):
+    stash_operands(r)
+    r.write('b', b'second\n')
+    r.write('sub/nest/c', b'third\n')
+    yield step('stash', '-pq', '--no-auto-advance', data=b'<\ny\n>\nY\nQ\n')
+    assert r.setup('show', 'stash:a') == b'worktree edit\n'
+    assert r.setup('show', 'stash:sub/nest/c') == b'third\n'
+    assert (r.root / 'b').read_bytes() == b'second\n'
+    yield step('stash', 'show', '--name-status')
+
+
+def stash_manual_scope(r):
+    stash_operands(r)
+    r.write('b', b'outside\n')
+    yield step('stash', 'push', '-p', '--no-auto-advance', '--', 'a', data=b'y\n')
+    assert (r.root / 'b').read_bytes() == b'outside\n'
+    yield step('stash', 'push', '-pq', '--no-auto-advance', '--auto-advance', data=b'y\n')
+    yield step('stash', 'list')
+
+
+def stash_manual_index(r):
+    stash_operands(r)
+    r.setup('add', 'a')
+    r.write('a', b'new work\n')
+    r.write('b', b'other work\n')
+    yield step('stash', 'push', '-pq', '--no-auto-advance', '--no-keep-index', data=b'n\n>\nn\n<\ny\nq\n')
+    assert r.setup('show', 'stash^2:a') == b'worktree edit\n'
+    assert r.setup('show', 'stash:a') == b'new work\n'
+    assert r.setup('show', ':a') == b'base\n'
+    assert (r.root / 'b').read_bytes() == b'other work\n'
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def manual_hunks(r):
+    before = b''.join(b'%02d\n' % n for n in range(24))
+    r.write('a', before)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', before.replace(b'03', b'first').replace(b'19', b'second'))
+    return before
+
+
+def stash_manual_hunks(r):
+    before = manual_hunks(r)
+    yield step('stash', 'push', '-p', '--no-auto-advance', data=b'y\ny\nn\nq\n')
+    assert r.setup('show', 'stash:a') == before.replace(b'19', b'second')
+    assert (r.root / 'a').read_bytes() == before.replace(b'03', b'first')
+    yield step('stash', 'show', '-p')
+
+
+def stash_manual_bulk(r):
+    before = manual_hunks(r)
+    yield step('stash', 'push', '-p', '--no-auto-advance', data=b'n\nK\na\nq\n')
+    assert r.setup('show', 'stash:a') == before.replace(b'19', b'second')
+    assert (r.root / 'a').read_bytes() == before.replace(b'03', b'first')
+    yield step('stash', '-pq', '--no-auto-advance', data=b'y\nd\nq\n')
+    assert (r.root / 'a').read_bytes() == before
+
+
+def manual_help(r, command):
+    stash_operands(r)
+    r.write('b', b'other\n')
+    yield step(command, '-p', '--no-auto-advance', data=b'?\nn\n?\n>\ny\n?\nq\n')
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def add_manual_revisit(r):
+    stash_operands(r)
+    r.write('b', b'other\n')
+    yield step('add', '-p', '--no-auto-advance', data=b'y\n>\nn\n<\nn\n>\ny\nq\n')
+    assert r.setup('show', ':a') == b'base\n'
+    assert r.setup('show', ':b') == b'other\n'
+    yield step('diff', '--cached')
+
+
 def stash_cleanup_order(r):
     seed(r)
     for name in ('flat', 'dir/mid', 'sub/dir/deep'):
@@ -3455,6 +3586,19 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-missing-paths': stash_missing_paths,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
+         'ordinary.stash-quiet-patch': stash_quiet_patch,
+         'ordinary.stash-quiet-skip': stash_quiet_skip,
+         'ordinary.stash-manual-single': stash_manual_single,
+         'ordinary.stash-manual-refresh': stash_manual_refresh,
+         'ordinary.stash-manual-revisit': stash_manual_revisit,
+         'ordinary.stash-manual-wrap': stash_manual_wrap,
+         'ordinary.stash-manual-scope': stash_manual_scope,
+         'ordinary.stash-manual-index': stash_manual_index,
+         'ordinary.stash-manual-hunks': stash_manual_hunks,
+         'ordinary.stash-manual-bulk': stash_manual_bulk,
+         'ordinary.stash-manual-help': lambda r: manual_help(r, 'stash'),
+         'ordinary.add-manual-help': lambda r: manual_help(r, 'add'),
+         'ordinary.add-manual-revisit': add_manual_revisit,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
          'ordinary.stash-bare-drop': stash_bare_drop,
          'ordinary.stash-bare-replay': stash_bare_replay,

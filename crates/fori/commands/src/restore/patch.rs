@@ -566,7 +566,7 @@ fn select<H: HashKind>(
         crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
     }
     let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
-    let files = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
+    let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
     if expand
         && let Some(rules) = &rules
         && files.iter().any(|file| rules.includes(&file.name))
@@ -581,7 +581,7 @@ fn select<H: HashKind>(
         ctx.line(b"No changes.")?;
         return Ok(ExitStatus::Success);
     }
-    let choices = interact(ctx, &objects, files, destination, unified).map_err(after_input)?;
+    let choices = interact(ctx, &objects, files, destination, unified, false).map_err(after_input)?;
     if expand
         && !choices.is_empty()
         && let Some(rules) = &rules
@@ -609,12 +609,18 @@ fn after_input(err: Error) -> Error {
     if matches!(err.reason(), fori_core::Reason::Unsupported(_)) { Error::invalid(err.to_string()) } else { err }
 }
 
+pub(crate) struct StashOptions<'a> {
+    pub unified: Unified<'a>,
+    pub manual: bool,
+    pub quiet: bool,
+}
+
 pub(crate) fn stash<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     snapshot: Snapshot<H>,
     spec: Pathspec,
-    unified: Unified<'_>,
+    StashOptions { unified, manual, quiet }: StashOptions<'_>,
     base: Id<H>,
     publish: impl FnOnce(&mut Context<'_>, Option<Id<H>>, Id<H>) -> Result<Option<Vec<OsString>>>,
 ) -> Result<ExitStatus> {
@@ -635,12 +641,17 @@ pub(crate) fn stash<H: HashKind>(
         Ok(())
     })?;
     crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
-    let files = collect(ctx, objects, &snapshot, Some(&work), Destination::Stash, spec, Some(base))?;
+    let (files, updates) = collect(ctx, objects, &snapshot, Some(&work), Destination::Stash, spec, Some(base))?;
     if files.is_empty() {
-        ctx.line(b"No local changes to save")?;
+        if !updates.is_empty() {
+            LockedIndex::reserve(ctx, &snapshot)?.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
+        }
+        if !quiet {
+            ctx.line(b"No local changes to save")?;
+        }
         return Ok(ExitStatus::Success);
     }
-    let choices = interact(ctx, objects, files, Destination::Stash, unified).map_err(after_input)?;
+    let choices = interact(ctx, objects, files, Destination::Stash, unified, manual).map_err(after_input)?;
     let reservation = LockedIndex::reserve(ctx, &snapshot).map_err(after_input)?;
     let mut edits = std::collections::BTreeMap::new();
     let mut cursor = snapshot.index.cursor();
@@ -679,11 +690,10 @@ pub(crate) fn stash<H: HashKind>(
     }
     // Hooks may read or update the real index. Recheck both the index and
     // the selected files after the stash receipt is safely published.
-    let snapshot = if snapshot.index.extension(b"TREE") == Some(&cache) {
+    let snapshot = if updates.is_empty() && snapshot.index.extension(b"TREE") == Some(&cache) {
         drop(reservation);
         snapshot
     } else {
-        let updates = Updates::for_image(&snapshot);
         let mut index = reservation.bind(snapshot)?.check(ctx, updates).map_err(after_input)?;
         index.prime(ctx, &cache).map_err(after_input)?;
         index.publish(ctx).map_err(after_input)?;
@@ -695,7 +705,9 @@ pub(crate) fn stash<H: HashKind>(
     };
     let reset = publish(ctx, (!choices.is_empty()).then_some(tree), index_tree).map_err(after_input)?;
     if choices.is_empty() {
-        eprintln!("No changes selected");
+        if !quiet {
+            eprintln!("No changes selected");
+        }
         return Ok(ExitStatus::Failure);
     }
     install(ctx, objects, snapshot, choices, Some(work), Destination::Stash).map_err(after_input)?;
@@ -713,8 +725,9 @@ fn collect<H: HashKind>(
     destination: Destination,
     spec: Pathspec,
     tree: Option<Id<H>>,
-) -> Result<Vec<File<H>>> {
+) -> Result<(Vec<File<H>>, Updates<H>)> {
     working::check_write_config(ctx)?;
+    let mut updates = Updates::for_image(snapshot);
     let roots = crate::checkout_index::promised(ctx, objects, || Ok(tree.into_iter().collect()))?;
     let objects = roots.as_ref().unwrap_or(objects);
     let leaves = if snapshot.index.extension(b"sdir").is_some() {
@@ -822,6 +835,14 @@ fn collect<H: HashKind>(
                     return Err(Error::unsupported("interactive line ending conversion"));
                 }
                 new = Some(Item { mode, id: hash_object::<H>(ObjectKind::Blob, &after)? });
+                // A previous reverse patch can leave a clean file with stale index stats.
+                if destination == Destination::Stash
+                    && new == index
+                    && let Some(entry) = e
+                    && !entry.stat.matches(&file.stat, policy)
+                {
+                    updates.push(name, Action::Refresh(file.stat));
+                }
             } else {
                 new = None;
             }
@@ -869,7 +890,7 @@ fn collect<H: HashKind>(
         }
         files.push(File { name: name.to_vec(), old, new, stat, recipe, index, before, after });
     }
-    Ok(files)
+    Ok((files, updates))
 }
 
 fn interact<H: HashKind>(
@@ -878,12 +899,13 @@ fn interact<H: HashKind>(
     files: Vec<File<H>>,
     destination: Destination,
     unified: Unified<'_>,
+    manual: bool,
 ) -> Result<Vec<Replacement<H>>> {
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
     let mut input = io::stdin().lock();
     let mut workspace = Workspace::default();
     let mut choices = Vec::new();
-    for file in files {
+    let mut prepare = |file: &File<H>| -> Result<_> {
         let mut patch = Vec::new();
         workspace.unified(&file.before, &file.after, unified, &mut patch)?;
         let path = &file.name;
@@ -905,7 +927,37 @@ fn interact<H: HashKind>(
             write!(header, " {:o}", item.mode).map_err(output_error)?;
         }
         header.push(b'\n');
-        if patch.is_empty() && file.old.is_none() && file.after.is_empty() {
+        let empty = patch.is_empty() && file.old.is_none() && file.after.is_empty();
+        if !empty {
+            labels(&mut header, path, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
+        }
+        let pieces =
+            Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
+        Ok((header, pieces, empty))
+    };
+    // Manual navigation can revisit any file. Assemble the saved and reversed
+    // patches only after the final visit, from the same observed file images.
+    let mut pending = Vec::new();
+    if manual {
+        pending = files.iter().map(&mut prepare).collect::<Result<Vec<_>>>()?;
+        let mut pos = 0;
+        while let Some(file) = files.get(pos) {
+            let (header, pieces, _) = pending.get_mut(pos).ok_or_else(|| Error::invalid("missing patch selection"))?;
+            ctx.out.write_all(header).map_err(output_error)?;
+            let Some(next) = pieces.visit(ctx, &mut input, Edit::<H>::Restore(&file.before), pos, files.len())? else {
+                break;
+            };
+            pos = next;
+        }
+    }
+    let mut pending = pending.into_iter();
+    for file in files {
+        let path = &file.name;
+        let (header, mut pieces, empty) = match pending.next() {
+            Some(prepared) => prepared,
+            None => prepare(&file)?,
+        };
+        if empty {
             ctx.out.write_all(&header).map_err(output_error)?;
             let prompt = format!("(1/1) {} [y,n,q,a,d,?]? ", destination.prompt(true, false));
             let answer = crate::add::patch::answer(ctx.out, &mut input, prompt.as_bytes())?;
@@ -926,11 +978,12 @@ fn interact<H: HashKind>(
             }
             continue;
         }
-        labels(&mut header, path, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
-        let mut pieces =
-            Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
-        ctx.out.write_all(&header).map_err(output_error)?;
-        let quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Restore(&file.before))?;
+        let quit = if manual {
+            false
+        } else {
+            ctx.out.write_all(&header).map_err(output_error)?;
+            pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Restore(&file.before))?
+        };
         // Stash builds a forward patch for the saved tree, then reverses
         // that same patch. Checkout and reset select in reverse directly.
         let forward = destination.forward();
@@ -1006,7 +1059,9 @@ fn interact<H: HashKind>(
                 index_data,
             });
         }
-        ctx.line(b"")?;
+        if !manual {
+            ctx.line(b"")?;
+        }
         if quit {
             break;
         }

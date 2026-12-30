@@ -537,7 +537,7 @@ def stash_selector_guards(base, table, trace):
 
 def stash_slot_peers(base, trace):
     for table in (False, True):
-        for case in ('store', 'clear', 'push', 'missing', 'changed', 'committed', 'interactive'):
+        for case in ('store', 'clear', 'push', 'missing', 'changed', 'committed', 'interactive', 'manual'):
             r = Repo(base/str(table)/case, FORI, {}, table)
             (r.root/'two').write_text('original\n')
             r.git('stash push -qm original')
@@ -587,9 +587,12 @@ def stash_slot_peers(base, trace):
                 action = 'update-ref refs/stash HEAD'
             if case in ('push', 'committed'):
                 cmd = 'stash push -q'
+            answers = b''
             if case == 'interactive':
-                cmd = 'stash push -p'
-            if case in ('committed', 'interactive'):
+                cmd, answers = 'stash push -p', b'y\n'
+            if case == 'manual':
+                cmd, answers = 'stash push -pq --no-auto-advance', b'n\ny\nq\n'
+            if case in ('committed', 'interactive', 'manual'):
                 phase = 'committed'
                 action = 'update-ref refs/heads/peer refs/stash && git -c core.hooksPath=/dev/null ' + action
             hook = r.dot/'hooks/reference-transaction'
@@ -600,7 +603,7 @@ if test "$1" = {phase} && grep ' refs/stash$' >.git/observed; then
 fi
 ''')
             hook.chmod(0o755)
-            result = r.run(cmd, b'y\n' if case == 'interactive' else b'', exe=FORI)
+            result = r.run(cmd, answers, exe=FORI)
             check(result.returncode == 128 and (r.dot/'swapped').read_bytes() == b'yes\n', (case, result.stderr))
             observed = (r.dot/'observed').read_text().split()
             check(observed[0] == (old if case == 'clear' else '0' * len(old)), (case, observed))

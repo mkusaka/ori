@@ -102,8 +102,8 @@ pub(crate) struct Pieces {
     prompt: &'static str,
     editable: bool,
     paint: Paint,
-    manual: bool,
-    pub(super) backwards: bool,
+    manual_files: usize,
+    backwards: bool,
 }
 pub(crate) enum Step {
     Edit(Vec<u8>),
@@ -135,7 +135,7 @@ impl Pieces {
             prompt,
             editable,
             paint: Paint::default(),
-            manual: false,
+            manual_files: 0,
             backwards: false,
         }
     }
@@ -167,13 +167,32 @@ impl Pieces {
         }
         Ok(())
     }
-    pub(super) fn manual(mut self) -> Self {
-        self.manual = true;
+    pub(crate) fn visit<H: fori_core::HashKind>(
+        &mut self,
+        ctx: &mut crate::Context<'_>,
+        input: &mut impl BufRead,
+        source: super::Edit<'_, H>,
+        pos: usize,
+        count: usize,
+    ) -> Result<Option<usize>> {
+        // Re-enter at the first hunk, retaining the decisions from earlier visits.
+        self.current = 0;
+        self.manual_files = count;
         if self.hunks.is_empty() {
             self.editable = false;
             self.hunks.push(Piece { text: Vec::new(), display: None, answer: None, overlap: 0 });
         }
-        self
+        let quit = self.interact(&ctx.repo, ctx.out, input, source)?;
+        ctx.line(b"")?;
+        Ok(if quit {
+            None
+        } else if self.backwards {
+            Some(pos.checked_sub(1).unwrap_or_else(|| count.saturating_sub(1)))
+        } else if pos.saturating_add(1) < count {
+            Some(pos.saturating_add(1))
+        } else {
+            Some(0)
+        })
     }
     pub(super) fn any_selected(&self) -> bool {
         self.hunks.iter().any(|p| p.answer == Some(true))
@@ -296,11 +315,8 @@ impl Pieces {
         let next = self.current.saturating_add(1);
         let mut order = (next..self.hunks.len()).chain(0..self.current);
         let pending = |i: &usize| self.hunks.get(*i).is_some_and(|p| p.answer.is_none());
-        self.current = if back { order.rev().find(pending) } else { order.find(pending) }.unwrap_or(if self.manual {
-            self.current
-        } else {
-            self.hunks.len()
-        });
+        self.current = if back { order.rev().find(pending) } else { order.find(pending) }
+            .unwrap_or(if self.manual_files != 0 { 0 } else { self.hunks.len() });
     }
     fn list(&self, out: &mut dyn Write) -> Result<()> {
         for (index, p) in self.hunks.iter().enumerate() {
@@ -336,14 +352,14 @@ impl Pieces {
             if n > 1 {
                 options.push_str(if other { "k,K,j,J,g,/," } else { "K,J,g,/," });
             }
-            if self.manual {
-                options.push_str("<,>,");
-            }
             if split_ok {
                 options.push_str("s,");
             }
             if !mode && self.editable {
                 options.push_str("e,");
+            }
+            if self.manual_files > 1 {
+                options.push_str(">,<,");
             }
             let prompt = if mode { "Stage mode change" } else { self.prompt };
             let was = match piece.answer {
@@ -372,6 +388,10 @@ impl Pieces {
                 continue;
             };
             let arg = arg.trim_ascii();
+            let key = match key {
+                b'Y' | b'N' | b'A' | b'D' | b'Q' if self.manual_files != 0 => key.to_ascii_lowercase(),
+                _ => key,
+            };
             match key {
                 b'g' | b'/' if n > 1 => {
                     let reply;
@@ -415,15 +435,25 @@ impl Pieces {
                 }
                 b'y' | b'n' | b'a' | b'd' => {
                     let accept = matches!(key, b'y' | b'a');
-                    self.hunks.get_mut(self.current).ok_or_else(invalid)?.answer = Some(accept);
-                    if matches!(key, b'a' | b'd') {
-                        for p in self.hunks.iter_mut().skip(ordinal) {
+                    let previous = self.current;
+                    let rest = matches!(key, b'a' | b'd');
+                    if !rest || self.manual_files == 0 {
+                        self.hunks.get_mut(self.current).ok_or_else(invalid)?.answer = Some(accept);
+                    }
+                    if rest {
+                        for p in self.hunks.iter_mut().skip(self.current) {
                             p.answer.get_or_insert(accept);
                         }
                     }
                     self.advance(false);
+                    print = self.current != previous;
                 }
-                b'>' | b'<' if self.manual => {
+                b'>' | b'<' if self.manual_files == 1 => {
+                    let direction = if key == b'>' { "next" } else { "previous" };
+                    writeln!(out, "No {direction} file").map_err(output_error)?;
+                    print = false;
+                }
+                b'>' | b'<' if self.manual_files > 1 => {
                     self.backwards = key == b'<';
                     return Ok(Step::Done);
                 }
@@ -445,11 +475,6 @@ impl Pieces {
                 }
                 b'p' | b'P' => (),
                 b'?' => {
-                    if self.manual && self.hunks.iter().all(|p| p.answer.is_some()) {
-                        let yes = self.hunks.iter().filter(|p| p.answer == Some(true)).count();
-                        writeln!(out, "HUNKS SUMMARY - Hunks: {n}, USE: {yes}, SKIP: {}", n.saturating_sub(yes))
-                            .map_err(output_error)?;
-                    }
                     let action = self.prompt.split_whitespace().next().unwrap_or("accept").to_ascii_lowercase();
                     write!(out, "y - {action} this hunk\nn - do not {action} this hunk\nq - quit; do not {action} this hunk or any of the remaining ones\na - {action} this hunk and all later hunks in the file\nd - do not {action} this hunk or any of the later hunks in the file\n").map_err(output_error)?;
                     for (option, text) in [
@@ -466,10 +491,17 @@ impl Pieces {
                             writeln!(out, "{option} - {text}").map_err(output_error)?;
                         }
                     }
-                    out.write_all(
-                        b"p - print the current hunk\nP - print the current hunk using the pager\n? - print help\n",
-                    )
-                    .map_err(output_error)?;
+                    out.write_all(b"p - print the current hunk\nP - print the current hunk using the pager\n")
+                        .map_err(output_error)?;
+                    if self.manual_files > 1 {
+                        out.write_all(b"> - go to the next file, roll over at the bottom\n< - go to the previous file, roll over at the top\n").map_err(output_error)?;
+                    }
+                    out.write_all(b"? - print help\n").map_err(output_error)?;
+                    if self.manual_files != 0 && self.hunks.iter().all(|p| p.answer.is_some()) {
+                        let yes = self.hunks.iter().filter(|p| p.answer == Some(true)).count();
+                        writeln!(out, "HUNKS SUMMARY - Hunks: {n}, USE: {yes}, SKIP: {}\n", n.saturating_sub(yes))
+                            .map_err(output_error)?;
+                    }
                     print = false;
                 }
                 _ => {

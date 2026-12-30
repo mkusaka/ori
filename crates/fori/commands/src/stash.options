@@ -4,7 +4,7 @@
 -S --staged --no-staged|control whether to save only staged changes
 -p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
 -s|suppress diff output in stash list or show
---auto-advance|advance to the next file in patch mode
+--auto-advance --no-auto-advance|advance automatically or revisit files in patch mode
 --end-of-options|treat following arguments as operands
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
 --pathspec-from-file=<file> --no-pathspec-from-file|read pathspecs from file or stdin; negation retains prior input

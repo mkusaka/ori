@@ -335,7 +335,7 @@ pub(crate) fn plan<H: HashKind>(
                     work_mode,
                     stat,
                     header,
-                    pieces: pieces.manual(),
+                    pieces,
                 });
                 continue;
             }

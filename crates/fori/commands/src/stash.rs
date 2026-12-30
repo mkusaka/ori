@@ -666,7 +666,7 @@ fn create_inner<H: HashKind>(
         eprintln!("Can't use {mode} and --include-untracked or --all at the same time");
         return Ok(failed);
     }
-    if patch && (manual || quiet || capture.is_some()) {
+    if patch && capture.is_some() {
         return Err(Error::unsupported("combined interactive stash options"));
     }
     staged &= !patch;
@@ -785,7 +785,7 @@ fn create_inner<H: HashKind>(
             &objects,
             snapshot,
             spec,
-            unified,
+            crate::restore::patch::StashOptions { unified, manual, quiet },
             base.tree,
             |ctx, work_tree, index_tree| {
                 let saved = save_index(index_tree)?;
@@ -794,7 +794,9 @@ fn create_inner<H: HashKind>(
                 store::publish(ctx, store, previous, stash, &summary)?;
                 *recovery = Some(Recovery::new("stash@{0}", stash));
                 verify_saved(ctx, stash)?;
-                ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
+                if !quiet {
+                    ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
+                }
                 Ok(unstage.then(|| {
                     let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
                     args.extend(paths);
