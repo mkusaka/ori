@@ -11,8 +11,9 @@ use crate::{
     add::patch::{Edit, labels, pieces::Pieces},
     output_error, working,
 };
-use fori_core::Id;
+use fori_core::{FileDigest, Id};
 use fori_diff::text::{Unified, Workspace, is_binary};
+use fori_index::StatData;
 use fori_odb::ObjectStore;
 use fori_work::FileStat;
 use std::io::{self, Write};
@@ -20,7 +21,6 @@ use std::io::{self, Write};
 struct Replacement<H: HashKind> {
     name: Vec<u8>,
     before: Option<(FileStat, Item<H>)>,
-    partial: bool,
     recipe: Recipe,
     mode: u32,
     data: Vec<u8>,
@@ -36,12 +36,13 @@ fn install<H: HashKind>(
     objects: &ObjectStore<H>,
     snapshot: Snapshot<H>,
     choices: Vec<Replacement<H>>,
-    work: Option<Worktree>,
-    staged: bool,
+    mut work: Option<Worktree>,
+    destination: Destination,
 ) -> Result<()> {
     if choices.is_empty() {
         return Ok(());
     }
+    let staged = !matches!(destination, Destination::Work | Destination::ApplyWork | Destination::Stash);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
     let mut states = Vec::new();
     let mut bodies = Vec::new();
@@ -51,6 +52,15 @@ fn install<H: HashKind>(
     let mut refresh = Vec::new();
     let mut observed = Vec::new();
     let mut missing = Vec::new();
+    let mut rules = (!staged && destination != Destination::Stash && choices.iter().any(|c| c.before.is_none()))
+        .then(|| {
+            fori_work::Cleaner::with_blobs(
+                &ctx.repo,
+                &snapshot.index,
+                checkout_index::blobs(objects, "expected attribute blob"),
+            )
+        })
+        .transpose()?;
     for choice in &choices {
         let path = RepoPath::new(&choice.name)?;
         let target = if choice.mode == 0 {
@@ -59,6 +69,7 @@ fn install<H: HashKind>(
             let id = hash_object::<H>(ObjectKind::Blob, &choice.data)?;
             Some(Item { id, mode: choice.mode })
         };
+        let mut restored = false;
         if staged && !choice.work_only {
             let action = if let Some(item) = target {
                 let id = match &choice.index_data {
@@ -74,6 +85,27 @@ fn install<H: HashKind>(
                 Action::Remove
             };
             updates.push(path.as_bytes(), action);
+        } else if let Some(rules) = &mut rules
+            && choice.before.is_none()
+            && choice.recipe == (None, None)
+            && !choice.data.contains(&b'\r')
+            && let Some(item) = target
+            && let Some(entry) = cursor.get(path.as_bytes(), 0)?
+            && !entry.flags.skip_worktree
+            && !entry.flags.intent_to_add
+            && (entry.id, entry.mode) == (item.id, item.mode)
+        {
+            // Git refreshes after applying a deletion in reverse. Indexed rules
+            // may become visible once we create the previously missing parent.
+            use fori_repo::Attribute;
+            let attrs = rules.indexed_attributes(path.as_bytes())?;
+            if !matches!(attrs.get(b"filter"), Attribute::Value(_))
+                && attrs.get(b"ident") != Attribute::Set
+                && attrs.get(b"working-tree-encoding") == Attribute::Unspecified
+            {
+                updates.push(path.as_bytes(), Action::Stage(0, item.id, item.mode, Default::default(), entry.flags));
+                restored = true;
+            }
         } else if !staged
             && choice.recipe != (None, None)
             && let Some((file, prior)) = choice.before
@@ -105,7 +137,9 @@ fn install<H: HashKind>(
             if target.is_some() {
                 bodies.push(choice.data.as_slice());
                 // A one-shot driver need not round-trip to the staged blob.
-                refresh.push(staged && !choice.work_only && choice.index_data.is_none() && choice.recipe.1.is_none());
+                refresh.push(
+                    restored || staged && !choice.work_only && choice.index_data.is_none() && choice.recipe.1.is_none(),
+                );
             }
         }
     }
@@ -115,27 +149,31 @@ fn install<H: HashKind>(
     plan.expect_removals(observed)?;
     // Hunks, object IDs and staged data use canonical bytes. Only the worktree
     // copy is converted, after confirming the rules shown during selection.
-    let mut converted = None;
-    if work.is_some() && choices.iter().any(|c| c.mode != 0 && c.recipe != (None, None)) {
-        let mut prepared = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
+    let converted;
+    if work.is_some() && destination != Destination::Stash && !plan.files.is_empty() {
+        let prepared = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
         let selected = choices.iter().filter(|c| c.mode != 0).map(|c| &c.recipe);
         if !prepared.recipes().iter().eq(selected.clone()) {
             return Err(Error::invalid("attributes changed during patch selection"));
         }
-        let mut input = bodies.iter();
-        prepared.preconvert(ctx, &snapshot, &plan, |_, out| {
-            out.extend_from_slice(input.next().ok_or_else(|| Error::invalid("patch body count"))?);
-            Ok(())
-        })?;
-        if prepared.has_filters() {
-            let current = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
-            if !current.recipes().iter().eq(selected) {
-                return Err(Error::invalid("attributes changed during patch conversion"));
+        if prepared.recipes().iter().any(|r| *r != (None, None)) {
+            let mut input = bodies.iter();
+            converted = prepared.preconvert(ctx, &snapshot, &plan, |_, out| {
+                out.extend_from_slice(input.next().ok_or_else(|| Error::invalid("patch body count"))?);
+                Ok(())
+            })?;
+            if prepared.has_filters() {
+                let current = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
+                if !current.recipes().iter().eq(selected) {
+                    return Err(Error::invalid("attributes changed during patch conversion"));
+                }
             }
+            bodies = converted.iter().map(AsRef::as_ref).collect();
         }
-        converted = Some(prepared);
     }
     let publish = !updates.is_empty();
+    let original = (publish && work.is_some()).then(|| index_identity(&snapshot));
+    let mut written = None;
     let apply = || {
         if publish && !stat_only {
             let mut transaction = objects.transaction();
@@ -146,11 +184,11 @@ fn install<H: HashKind>(
             }
             transaction.commit()?;
         }
-        let Some(mut work) = work else { return Ok(Vec::new()) };
+        let Some(work) = &mut work else { return Ok(Vec::new()) };
         if !plan.removals.is_empty() {
             work.verify_absent(&missing)?;
         }
-        if choices.iter().any(|c| c.partial) {
+        if destination != Destination::Stash && !plan.removals.is_empty() {
             let keep = choices.iter().map(|c| c.before.is_some()).collect::<Vec<_>>();
             if !plan.edits.iter().map(|(name, _)| name.as_bytes()).eq(choices.iter().map(|c| c.name.as_slice())) {
                 return Err(Error::invalid("patch removal order changed"));
@@ -160,42 +198,59 @@ fn install<H: HashKind>(
             work.save_patch_inputs(pin, dir.path(), &plan, &keep);
             dir.retain();
         }
-        let result = if let Some(prepared) = converted {
-            checkout_index::materialize(ctx, objects, prepared, &work, &plan)
-        } else {
-            checkout_index::write_bodies(&work, &plan, &bodies)
-        };
-        if result.is_err() {
-            work.restore_unopened();
-        }
-        let release = work.release_inputs(result.is_ok());
-        if result.is_err()
-            && let Err(error) = &release
-        {
-            eprintln!("error: {error}");
-        }
-        let stats = result?;
-        release?;
+        let stats = checkout_index::write_bodies(work, &plan, &bodies).inspect_err(|_| work.restore_unopened())?;
+        let stats = written.insert(stats);
         // A hunk applied to a different index image cannot borrow the worktree stat.
         Ok(plan
             .files
             .iter()
-            .zip(stats)
+            .zip(stats.iter().copied())
             .zip(refresh)
             .filter(|(_, same)| publish && *same)
             .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
             .collect())
     };
-    if !publish {
-        return apply().map(drop);
-    }
-    let checked = lock.bind(snapshot)?.check(ctx, updates)?;
-    if stat_only {
-        // Reuse the checked stat-only publication path to retain the existing cache-tree.
-        checked.publish_sparse(ctx, None, apply)
+    let result = if publish {
+        let checked = lock.bind(snapshot)?.check(ctx, updates)?;
+        if stat_only { checked.publish_sparse(ctx, None, apply) } else { checked.publish_paths(ctx, apply) }
     } else {
-        checked.publish_paths(ctx, apply)
+        apply().map(drop)
+    };
+    let Some(mut work) = work else { return result };
+    if result.is_err()
+        && let Some(stats) = written
+    {
+        // A hook may have failed after installing the index. Reacquire the
+        // reservation and prove the original image before undoing any path.
+        if let Ok(current) = LockedIndex::<H>::take(ctx)
+            && Some(index_identity(current.base())) == original
+        {
+            for (((path, _), stat), data) in plan.files.iter().zip(stats).zip(&bodies) {
+                checkout_index::discard_filtered(&work, path.as_bytes(), stat, data);
+            }
+            work.restore_unopened();
+        } else {
+            eprintln!("error: cannot verify the original index; inspect the worktree before retrying");
+        }
     }
+    if let Err(error) = work.release_inputs(result.is_ok()) {
+        if result.is_ok() {
+            if publish {
+                eprintln!("warning: patch index was installed; inspect the worktree before retrying");
+            }
+            return Err(error);
+        }
+        eprintln!("error: {error}");
+    }
+    result
+}
+
+fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u64, u64, StatData)>, Id<H>) {
+    use std::os::unix::fs::MetadataExt;
+    let file = snapshot.metadata.as_ref().map(|m| (m.dev(), m.ino(), StatData::from(m)));
+    let mut digest = H::File::default();
+    digest.update(snapshot.index.original_bytes());
+    (file, digest.finish())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -466,8 +521,7 @@ fn select<H: HashKind>(
         trees.publish(ctx, snapshot, updates, rules, || Ok(Vec::new())).map_err(after_input)?;
         return Ok(ExitStatus::Success);
     }
-    install(ctx, &objects, snapshot, choices, work, !matches!(destination, Destination::Work | Destination::ApplyWork))
-        .map_err(after_input)?;
+    install(ctx, &objects, snapshot, choices, work, destination).map_err(after_input)?;
     Ok(ExitStatus::Success)
 }
 
@@ -564,7 +618,7 @@ pub(crate) fn stash<H: HashKind>(
         eprintln!("No changes selected");
         return Ok(ExitStatus::Failure);
     }
-    install(ctx, objects, snapshot, choices, Some(work), false).map_err(after_input)?;
+    install(ctx, objects, snapshot, choices, Some(work), Destination::Stash).map_err(after_input)?;
     if let Some(args) = reset {
         return crate::reset::run(ctx, &args).map_err(after_input);
     }
@@ -653,9 +707,9 @@ fn collect<H: HashKind>(
             {
                 continue;
             }
-            if cleaner.would_convert(name)? {
-                let attrs = cleaner.attributes(name, false)?;
-                if destination == Destination::Stash {
+            if destination == Destination::Stash {
+                if cleaner.would_convert(name)? {
+                    let attrs = cleaner.attributes(name, false)?;
                     use fori_repo::Attribute;
                     if attrs.get(b"eol") != Attribute::Value(b"lf")
                         || attrs.get(b"ident") == Attribute::Set
@@ -664,15 +718,15 @@ fn collect<H: HashKind>(
                     {
                         return Err(Error::unsupported("interactive converted stash path"));
                     }
-                } else {
-                    let config = &ctx.repo.policies()?.conversion;
-                    recipe = checkout_index::recipe(&attrs, config)?;
-                    if conflicted_rules && recipe.1.is_some() {
-                        return Err(Error::unsupported("interactive filter with conflicted attributes"));
-                    }
-                    if recipe.1.as_deref().and_then(|n| config.driver(n)).is_some_and(|d| d.process.is_some()) {
-                        return Err(Error::unsupported("interactive process filter"));
-                    }
+                }
+            } else {
+                let config = &ctx.repo.policies()?.conversion;
+                recipe = checkout_index::recipe(&cleaner.checkout_attributes(name)?, config)?;
+                if conflicted_rules && recipe.1.is_some() {
+                    return Err(Error::unsupported("interactive filter with conflicted attributes"));
+                }
+                if recipe.1.as_deref().and_then(|n| config.driver(n)).is_some_and(|d| d.process.is_some()) {
+                    return Err(Error::unsupported("interactive process filter"));
                 }
             }
             if let Some(file) = stat {
@@ -780,7 +834,6 @@ fn interact<H: HashKind>(
                 b'y' | b'a' => choices.push(Replacement {
                     name: file.name,
                     before: None,
-                    partial: false,
                     recipe: file.recipe,
                     mode: file.new.ok_or_else(|| Error::invalid("missing addition"))?.mode,
                     data: Vec::new(),
@@ -862,14 +915,9 @@ fn interact<H: HashKind>(
                 }
             }
             let before = file.stat.zip(if forward { file.old } else { file.new });
-            let partial = destination != Destination::Stash
-                && before.is_some()
-                && mode != 0
-                && data != if forward { file.after } else { file.before };
             choices.push(Replacement {
                 name: file.name,
                 before,
-                partial,
                 recipe: file.recipe,
                 mode,
                 data,

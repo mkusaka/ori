@@ -588,7 +588,8 @@ impl<H: HashKind> Prepared<H> {
         if !self.has_filters() {
             return Ok(());
         }
-        self.preconvert(ctx, base, plan, load)
+        self.filtered = Some(self.preconvert(ctx, base, plan, load)?.into());
+        Ok(())
     }
 
     pub(super) fn recipes(&self) -> &[Recipe] {
@@ -596,12 +597,12 @@ impl<H: HashKind> Prepared<H> {
     }
 
     pub(super) fn preconvert(
-        &mut self,
+        &self,
         ctx: &Context<'_>,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Box<[u8]>>> {
         let config = &ctx.repo.policies()?.conversion;
         if plan.files.len() > 128
             || self
@@ -635,8 +636,7 @@ impl<H: HashKind> Prepared<H> {
         if !base.unchanged(&ctx.repo.layout.index_file) {
             return Err(Error::invalid("index changed during checkout filter"));
         }
-        self.filtered = Some(bodies.into());
-        Ok(())
+        Ok(bodies)
     }
 
     pub(super) fn has_filters(&self) -> bool {
@@ -644,7 +644,7 @@ impl<H: HashKind> Prepared<H> {
     }
 }
 
-fn discard_filtered(work: &Worktree, path: &[u8], stat: StatData, data: &[u8]) {
+pub(super) fn discard_filtered(work: &Worktree, path: &[u8], stat: StatData, data: &[u8]) {
     if stat != StatData::default() && !RepoPath::new(path).is_ok_and(|name| work.discard_written(name, stat, data)) {
         warn_left(path);
     }
@@ -745,8 +745,8 @@ pub(super) fn prepare_paths<H: HashKind>(
     let refreshed = promised(ctx, store, || {
         Ok(plan.files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id).collect())
     })?;
-    let mut prepared =
-        prepare_resolved(ctx, refreshed.as_ref().unwrap_or(store), base, source, plan, worktree_attributes)?;
+    let rules = if worktree_attributes { Rules::Indexed } else { Rules::Snapshot };
+    let mut prepared = prepare_with_attributes(ctx, refreshed.as_ref().unwrap_or(store), base, source, plan, rules)?;
     prepared.refreshed = refreshed;
     Ok(prepared)
 }
@@ -762,7 +762,15 @@ pub(super) fn prepare_resolved<H: HashKind>(
 ) -> Result<Prepared<H>> {
     // A path checkout reads local attributes, unlike a branch transition
     // which must take attributes from the incoming tree.
-    prepare_with_attributes(ctx, store, base, source, plan, worktree_attributes, None)
+    let rules = if worktree_attributes { Rules::Worktree } else { Rules::Snapshot };
+    prepare_with_attributes(ctx, store, base, source, plan, rules)
+}
+
+pub(super) enum Rules<'a> {
+    Snapshot,
+    Worktree,
+    Indexed,
+    Prefix(&'a mut fori_repo::Attributes),
 }
 
 pub(super) fn prepare_with_attributes<H: HashKind>(
@@ -771,10 +779,9 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
     base: &Snapshot<H>,
     source: Option<Id<H>>,
     plan: &Plan<'_, H>,
-    worktree_attributes: bool,
-    mut prefix: Option<fori_repo::Attributes>,
+    mut rules: Rules<'_>,
 ) -> Result<Prepared<H>> {
-    let mut local = worktree_attributes
+    let mut local = matches!(rules, Rules::Worktree | Rules::Indexed)
         .then(|| fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob")))
         .transpose()?;
     let mut reader = store.reader();
@@ -784,10 +791,10 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
     // A local Cleaner already resolves both worktree and index attributes.
     // Opening the tree resolver too would read the root tree and rule files
     // again without ever querying them.
-    let mut attrs = match (local.is_some() || prefix.is_some(), source) {
-        (true, _) => None,
-        (false, Some(id)) => Some(SnapshotAttributes::from_tree(&ctx.repo, id, read)?),
-        (false, None) => Some(SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?),
+    let mut attrs = match (&rules, source) {
+        (Rules::Snapshot, Some(id)) => Some(SnapshotAttributes::from_tree(&ctx.repo, id, read)?),
+        (Rules::Snapshot, None) => Some(SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?),
+        _ => None,
     };
     let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
     let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
@@ -798,8 +805,9 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
             return Err(Error::unsupported("checkout file mode"));
         }
         let recipe = if item.mode & 0o170000 == 0o100000 {
-            let resolved = match (&mut prefix, &mut local, &mut attrs) {
-                (Some(attrs), _, _) => attrs.query(path.as_bytes(), false),
+            let resolved = match (&mut rules, &mut local, &mut attrs) {
+                (Rules::Prefix(attrs), _, _) => attrs.query(path.as_bytes(), false),
+                (Rules::Indexed, Some(cleaner), _) => cleaner.indexed_attributes(path.as_bytes())?,
                 (_, Some(cleaner), _) => cleaner.checkout_attributes(path.as_bytes())?,
                 (_, _, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
                 _ => return Err(Error::invalid("missing attribute source")),

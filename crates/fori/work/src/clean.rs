@@ -30,6 +30,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     conversion: &'a fori_repo::Conversion,
     writing: bool,
     index_first: bool,
+    missing_layers: usize,
     symlinks: Vec<std::path::PathBuf>,
     repo: &'a Repository,
     index: Cursor<'a, H>,
@@ -66,13 +67,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         prefix: RepoPath<'_>,
     ) -> Result<Attributes> {
         let mut this = Self::open(repo, index, blobs, true)?;
-        let name = prefix.as_bytes();
-        if this.find_parent(name)?.is_none() {
-            let loaded = this.base.len();
-            for end in memchr::memchr_iter(b'/', name).filter(|&i| i > loaded) {
-                this.load_index(name.split_at(end).0)?;
-            }
-        }
+        this.indexed_parents(prefix.as_bytes())?;
         Ok(this.attrs)
     }
     fn open(repo: &'a Repository, index: &'a Index<H>, blobs: F, index_first: bool) -> Result<Self> {
@@ -86,6 +81,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             conversion: &repo.policies()?.conversion,
             writing: false,
             index_first,
+            missing_layers: 0,
             symlinks: Vec::new(),
             repo,
             index: index.cursor(),
@@ -151,8 +147,28 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     fn parent<'b>(&mut self, name: &'b [u8]) -> Result<&'b [u8]> {
         self.find_parent(name)?.ok_or_else(changed)
     }
+    // Index-only layers have no corresponding open directory. Remove them
+    // before walking physical parents, keeping compiled rules for sibling queries.
+    fn clear_missing(&mut self) {
+        for _ in 0..std::mem::take(&mut self.missing_layers) {
+            self.attrs.pop();
+        }
+    }
+    fn indexed_parents(&mut self, name: &[u8]) -> Result<()> {
+        if self.find_parent(name)?.is_none() {
+            let loaded = self.base.len();
+            for end in memchr::memchr_iter(b'/', name).filter(|&i| i > loaded) {
+                let base = name.split_at(end).0;
+                if self.attrs.resume(base) || self.load_index(base)? {
+                    self.missing_layers += 1;
+                }
+            }
+        }
+        Ok(())
+    }
     fn find_parent<'b>(&mut self, name: &'b [u8]) -> Result<Option<&'b [u8]>> {
         RepoPath::new(name)?;
+        self.clear_missing();
         while !self.base.is_empty() && !name.strip_prefix(self.base.as_slice()).is_some_and(|r| r.starts_with(b"/")) {
             self.dirs.pop();
             self.attrs.pop();
@@ -209,6 +225,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.find_parent(name)?;
         Ok(self.attrs.query(name, false))
     }
+    /// Like checkout_attributes, but callers with a loaded index also consult
+    /// tracked rules beneath directories missing from the worktree.
+    pub fn indexed_attributes(&mut self, name: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        self.indexed_parents(name)?;
+        Ok(self.attrs.query(name, false))
+    }
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {
         crate::encoding::Encoding::select(&self.attributes(name, false)?).map(|_| ())
     }
@@ -246,6 +268,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     /// the descriptor cached before the child ran.
     pub fn stat(&mut self, name: &[u8]) -> Result<Option<FileStat>> {
         RepoPath::new(name)?;
+        self.clear_missing();
         while self.dirs.len() > 1 {
             self.dirs.pop();
             self.attrs.pop();

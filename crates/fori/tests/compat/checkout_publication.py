@@ -157,6 +157,150 @@ def linked_hunks(base, trace, table):
     r.git('fsck --strict')
 
 
+def patch_publication(base, trace, filtered):
+    seed = Repo(base/'seed', FORI, trace, False)
+    names = ('one', 'two')
+    original = b''.join(b'%02d\n' % i for i in range(20))
+    current = original.replace(b'03', b'first').replace(b'18', b'second')
+    for body in (original, current):
+        for name in names:
+            (seed.root/name).write_bytes(body)
+        seed.git('commit -qam state')
+    if filtered:
+        (seed.dot/'info/attributes').write_text('* filter=view\n')
+        seed.git('config filter.view.required true')
+        seed.git(['config', 'filter.view.clean', 'sed "s/^S://"'])
+        seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; sed "s/^/S:/"'])
+
+    def display(data):
+        return b''.join(b'S:' + line for line in data.splitlines(True)) if filtered else data
+
+    for name in names:
+        (seed.root/name).write_bytes(display(current))
+    cmd = 'restore -p -SW --source=HEAD^ -- one two'
+    args = argv(FORI, cmd)
+    answers = (b'y\nn\n' if filtered else b'y\ny\n') * 2
+    selected = current.replace(b'first', b'03') if filtered else original
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode, p.stderr)
+    for name in names:
+        staged = control.run('show :' + name)
+        check(not staged.returncode and staged.stdout == selected and (control.root/name).read_bytes() == display(selected), name)
+    for op in ('write', 'close', 'rename'):
+        target = '.git/index' if op == 'rename' else '.git/index.lock'
+        site = next(s for s in sites if s[0] == op and s[2] == target)
+        r = Repo(base/op, FORI, trace, False, seed=seed)
+        before = (r.dot/'index').read_bytes()
+        files = [r.root/n for n in names]
+        old = [path.stat() for path in files]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        check(all(os.path.samestat(stat, path.stat()) and path.read_bytes() == display(current)
+                  for stat, path in zip(old, files)), (site, 'lost preimage'))
+        if filtered:
+            check((r.dot/'calls').read_text().splitlines() == list(names), 'replayed filter during recovery')
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(r.git('ls-files -s') == control.git('ls-files -s'), 'wrong retry index')
+        check(all(path.read_bytes() == display(selected) for path in files), 'wrong retry worktree')
+        r.git('fsck --strict')
+
+    if filtered:
+        return
+    # A full selection can discard edits absent from every repository object.
+    r = Repo(base/'unsaved', FORI, trace, False, seed=seed)
+    dirty = current.replace(b'first', b'uncommitted')
+    files = [r.root/n for n in names]
+    for path in files:
+        path.write_bytes(dirty)
+    old = [path.stat() for path in files]
+    before = (r.dot/'index').read_bytes()
+    work = 'restore -p --source=HEAD^ -- one two'
+    ok = Repo(base/'work-control', FORI, trace, False, seed=r)
+    p, events = io_errors.run(trace, ok.base, ok.root, argv(FORI, work), ok.env, answers, None, 'restore')
+    check(not p.returncode and all((ok.root/n).read_bytes() == original for n in names), p.stderr)
+    site = next(s for s in events if s[0] == 'close' and s[2] == 'two')
+    p, _ = io_errors.run(trace, r.base, r.root, argv(FORI, work), r.env, answers, (*site, errno.EIO), 'restore')
+    check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, p.stderr)
+    check(all(os.path.samestat(stat, path.stat()) and path.read_bytes() == dirty for stat, path in zip(old, files)), site)
+    check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+    r.git('fsck --strict')
+
+    for case in ('editor', 'index'):
+        r = Repo(base/case, FORI, trace, False, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        index = r.dot/'index'
+        before = index.read_bytes()
+        hit, log = r.base/'injected', r.base/'events'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                       OV_IO_NTH='1', OV_IO_LEAF=str(index), OV_IO_ERR=str(errno.EIO))
+
+        def replace():
+            check(one.read_bytes() == selected and not two.exists(), 'missed patch output')
+            if case == 'editor':
+                one.write_bytes(b'peer edit\n')
+            else:
+                peer = r.dot/'peer'
+                peer.write_bytes(before)
+                peer.replace(index)
+
+        status = r.overlap(cmd, 'create two', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+                           held=['index.lock'], receipt=replace, success=(False, True))
+        check(status == (128, 0) and not r.errors and hit.is_dir(), (case, status, r.errors))
+        check(index.read_bytes() == before and not (r.dot/'index.lock').exists(), case)
+        saved = list(r.dot.glob('.fori-stage-*/*'))
+        check(len(saved) == (1 if case == 'editor' else 2) and all(f.read_bytes() == current for f in saved), case)
+        check(one.read_bytes() == (b'peer edit\n' if case == 'editor' else selected), case)
+        check(two.read_bytes() == (current if case == 'editor' else selected), case)
+        r.git('fsck --strict')
+
+
+def patch_siblings(base, trace):
+    seed = Repo(base/'seed', FORI, trace, False)
+    (seed.root/'dir').mkdir()
+    (seed.root/'dir/new').write_bytes(b'new\n')
+    seed.git('add dir')
+    seed.git('commit -qm target')
+    (seed.root/'dir/new').rename(seed.root/'dir/old')
+    (seed.root/'dir/old').write_bytes(b'old\n')
+    seed.git('add dir')
+    seed.git('commit -qm base')
+    cmd = 'restore -p -SW --source=HEAD^ -- dir'
+    args, answers = argv(FORI, cmd), b'y\ny\n'
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    watch = dict(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    p, sites = io_errors.run(trace, control.base, control.root, args, dict(control.env, **watch), answers, None, 'restore')
+    check(not p.returncode and (control.root/'dir/new').read_bytes() == b'new\n', p.stderr)
+    check(not (control.root/'dir/old').exists(), 'deletion not selected')
+    site = next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index')
+    r = Repo(base/'failed', FORI, trace, False, seed=seed)
+    old = r.root/'dir/old'
+    parent, child = old.parent.stat(), old.stat()
+    before = (r.dot/'index').read_bytes()
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), 'restore')
+    check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, p.stderr)
+    check(os.path.samestat(parent, old.parent.stat()) and os.path.samestat(child, old.stat()), p.stderr)
+    check(old.read_bytes() == b'old\n' and not (r.root/'dir/new').exists(), 'wrong sibling recovery')
+    check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), p.stderr)
+    r.run(cmd, answers, exe=FORI).check_returncode()
+    check(not old.exists() and (r.root/'dir/new').read_bytes() == b'new\n', 'sibling retry')
+    r.git('fsck --strict')
+
+    # Once the index was installed, a failed cleanup must not undo the patch.
+    site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/1')
+    r = Repo(base/'installed', FORI, trace, False, seed=seed)
+    p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch), answers, (*site, errno.EIO), 'restore')
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(p.returncode == 128 and b'patch index was installed' in p.stderr and os.fsencode(saved) in p.stderr, p.stderr)
+    check(saved.read_bytes() == b'old\n' and r.git('ls-files -s') == control.git('ls-files -s'), site)
+    check(not (r.root/'dir/old').exists() and (r.root/'dir/new').read_bytes() == b'new\n', site)
+    writers.check_locks(r)
+    r.git('fsck --strict')
+
+
 def checkout_filters(base, trace):
     for prefix in (False, True):
         seed = Repo(base/str(prefix), FORI, trace, False)
@@ -850,6 +994,10 @@ if __name__ == '__main__':
         for table in (False, True):
             linked_hunks(root/f'linked-{table}', trace, table)
         print('Interactive checkout restored linked inputs and retained late alias edits')
+        for filtered in (False, True):
+            patch_publication(root/f'patch-publication-{filtered}', trace, filtered)
+        patch_siblings(root/'patch-siblings', trace)
+        print('Interactive checkout kept originals until index publication and preserved peer edits')
         checkout_filters(root/'filters', trace)
         print('Conflict and prefix filters preserved edits and cleaned proven outputs without replay')
         read_tree_conversion(root/'read-tree')

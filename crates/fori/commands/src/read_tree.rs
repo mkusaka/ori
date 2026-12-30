@@ -278,14 +278,20 @@ fn prefix_update<H: HashKind>(
         return Err(Error::unsupported("unsafe prefixed read-tree addition"));
     };
     crate::effects::index::check_checkout(ctx, &plan)?;
-    let attrs = fori_work::Cleaner::prefix_attributes(
+    let mut attrs = fori_work::Cleaner::prefix_attributes(
         &ctx.repo,
         &snapshot.index,
         checkout_index::blobs(objects, "expected attribute blob"),
         path,
     )?;
-    let mut prepared =
-        checkout_index::prepare_with_attributes(ctx, objects, &snapshot, None, &plan, false, Some(attrs))?;
+    let mut prepared = checkout_index::prepare_with_attributes(
+        ctx,
+        objects,
+        &snapshot,
+        None,
+        &plan,
+        checkout_index::Rules::Prefix(&mut attrs),
+    )?;
     if !snapshot.index.racy().is_empty() {
         let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
         crate::effects::index::preflight_racy(&snapshot, &mut cleaner)?;
