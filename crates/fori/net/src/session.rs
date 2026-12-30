@@ -42,6 +42,7 @@ struct Capabilities {
     progress: Option<bool>,
     local_progress: bool,
     thin: bool,
+    ofs_delta: bool,
     export: Option<push::Export>,
     report: bool,
     report_v2: bool,
@@ -133,6 +134,7 @@ impl Capabilities {
             b"no-done" => self.no_done = true,
             b"no-progress" => self.no_progress = true,
             b"thin-pack" => self.thin = true,
+            b"ofs-delta" => self.ofs_delta = true,
             b"ls-refs" => {
                 self.list = true;
                 self.unborn = value.split(|&c| c == b' ').any(|feature| feature == b"unborn");
