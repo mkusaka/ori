@@ -1034,12 +1034,14 @@ fn push_url<H: HashKind>(
     if matches!(&session, Download::Helper(_)) && !shallow.is_empty() {
         return Err(Error::unsupported("shallow helper push"));
     }
-    let helper_options =
-        !opts.plumbing && !opts.dry && !opts.preview && opts.depth == 0 && opts.recursion == Recursion::No;
-    let export_options = helper_options
+    let helper_options = !opts.plumbing
+        && !opts.dry
+        && !opts.preview
+        && opts.depth == 0
+        && opts.recursion == Recursion::No
         && opts.signed == Signing::Off
-        && shallow.is_empty()
-        && matches!(&session, Download::Wire(wire) if wire.supports_export_options());
+        && shallow.is_empty();
+    let export_options = helper_options && matches!(&session, Download::Wire(wire) if wire.supports_export_options());
     let capability_error = if nonce.is_none() && opts.signed == Signing::Required {
         Some("the receiving end does not support --signed push")
     } else if !push_options.is_empty()
@@ -1278,6 +1280,8 @@ fn push_url<H: HashKind>(
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
+    let required =
+        fori_net::session::HelperPushOptions { force_if_includes: helper_options && includes, values: push_options };
     let mut push_options = push_options;
     let mut outgoing = rows.iter().filter(|r| r.decision.send()).peekable();
     match &mut session {
@@ -1286,10 +1290,14 @@ fn push_url<H: HashKind>(
                 let name = r.change.name;
                 expectations.get(name).map(|lease| (name, lease.old))
             });
-            batch.prepare_options(leases, opts.atomic, push_options)?;
+            batch.prepare_options(leases, opts.atomic, required)?;
         }
-        Download::Wire(wire) if export_options && !push_options.is_empty() && outgoing.peek().is_some() => {
-            wire.prepare_export_options(push_options)?;
+        Download::Wire(wire)
+            if (required.force_if_includes && wire.is_helper_export()
+                || export_options && !push_options.is_empty())
+                && outgoing.peek().is_some() =>
+        {
+            wire.prepare_export_options(required)?;
             push_options = &[];
         }
         _ => (),

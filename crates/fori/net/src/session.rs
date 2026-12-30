@@ -19,8 +19,14 @@ mod object_info;
 pub mod push;
 pub use fetch::{Pack, Progress};
 
+/// Required options shared by batch push and snapshot export helpers.
+pub struct HelperPushOptions<'a> {
+    pub force_if_includes: bool,
+    pub values: &'a [&'a [u8]],
+}
+
 /// Negotiate values with an export helper before dispatching its stream.
-pub type ExportOptions = fn(&mut Upload, bool, &[&[u8]]) -> fori_core::Result<()>;
+pub type ExportOptions = fn(&mut Upload, bool, HelperPushOptions<'_>) -> fori_core::Result<()>;
 
 #[derive(Default)]
 struct Capabilities {
@@ -582,17 +588,21 @@ impl<H: HashKind> Session<H> {
         Ok(lines)
     }
 
+    pub fn is_helper_export(&self) -> bool {
+        self.caps.export.is_some()
+    }
+
     pub fn supports_export_options(&self) -> bool {
         self.caps.export_options.is_some()
     }
 
     /// These are helper commands, not receive-pack push-options packets.
-    pub fn prepare_export_options(&mut self, values: &[&[u8]]) -> fori_core::Result<()> {
+    pub fn prepare_export_options(&mut self, options: HelperPushOptions<'_>) -> fori_core::Result<()> {
         let (Channel::Stream(upload), Some((quote_high, send))) = (&mut self.upload, self.caps.export_options.take())
         else {
             return Err(fori_core::Error::unsupported("helper export options"));
         };
-        send(upload, quote_high, values)
+        send(upload, quote_high, options)
     }
 
     pub fn http_legacy(&self) -> bool {

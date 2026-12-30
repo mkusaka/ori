@@ -3,7 +3,10 @@ use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::{
     process::{Family, Upload},
     protocol::{Depth, Reference},
-    session::push::{Reports, Status, Update},
+    session::{
+        HelperPushOptions,
+        push::{Reports, Status, Update},
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -232,8 +235,11 @@ fn option(upload: &mut Upload, value: &[u8], required: bool) -> Result<bool> {
     Ok(reply == b"ok")
 }
 
-pub(super) fn push_options(upload: &mut Upload, quote_high: bool, values: &[&[u8]]) -> Result<()> {
-    for value in values {
+pub(super) fn push_options(upload: &mut Upload, quote_high: bool, options: HelperPushOptions<'_>) -> Result<()> {
+    if options.force_if_includes {
+        option(upload, b"force-if-includes true", true)?;
+    }
+    for value in options.values {
         if value.contains(&0) || value.contains(&b'\n') {
             return Err(Error::invalid("invalid push option"));
         }
@@ -516,13 +522,13 @@ impl Batch {
         &mut self,
         leases: impl Iterator<Item = (&'a [u8], Id<H>)>,
         atomic: bool,
-        values: &[&[u8]],
+        options: HelperPushOptions<'_>,
     ) -> Result<()> {
         let Operation::Push { quote_high, .. } = self.operation else {
             return Err(Error::invalid("helper not opened for push"));
         };
         let mut leases = leases.peekable();
-        if !atomic && values.is_empty() && leases.peek().is_none() {
+        if !atomic && !options.force_if_includes && options.values.is_empty() && leases.peek().is_none() {
             return Ok(());
         }
         if !self.helper.option {
@@ -541,7 +547,7 @@ impl Batch {
         if atomic {
             self.helper.option("atomic true", true)?;
         }
-        push_options(&mut self.helper.upload, quote_high, values)
+        push_options(&mut self.helper.upload, quote_high, options)
     }
 
     pub(crate) fn push<H: HashKind>(
