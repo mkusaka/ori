@@ -94,6 +94,12 @@ static int descriptor(const char *op, int fd) {
     if (n < 0 || n == sizeof path) _exit(125);
     path[n] = 0;
 #endif
+#ifdef DURABILITY
+    if (!strcmp(op,"flush") && (!st.st_size || !strstr(path,"/.git/packed-refs.new"))) {
+        errno = saved;
+        return 0;
+    }
+#endif
     if (!strcmp(op,"server-info") || !strcmp(op,"marks")) {
         if (!strcmp(op,"marks") ? strcmp(path,getenv("OV_IO_MARKS")) :
             (!strstr(path,"/.git/info/refs_") && !strstr(path,"/.git/objects/info/packs_"))) {
@@ -169,6 +175,17 @@ POSITIONED(pwritev64,const struct iovec *,int,off64_t)
 #define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; return REAL(f)(fd); } RECORD(f)
 SYNC(fsync)
 #ifdef DURABILITY
+/* The packed-refs writer flushes stdio before syncing the draft. libc's
+ * internal write need not pass through the interposed write function. */
+WRAP(fflush)(FILE *stream) {
+    int result = REAL(fflush)(stream);
+    if (!result && stream) {
+        int saved = errno;
+        descriptor("flush",fileno(stream));
+        errno = saved;
+    }
+    return result;
+} RECORD(fflush)
 #ifdef __APPLE__
 /* Only loaded by the single-process durability fixtures. Do not guess the
  * variadic argument type of an unfamiliar operation. */

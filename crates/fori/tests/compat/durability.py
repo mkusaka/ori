@@ -1,6 +1,7 @@
 """Trace a tiny publication of each core.fsync component, independent of object names."""
 import argparse
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -29,6 +30,75 @@ def policies():
     yield 'all', 63
 
 
+PACKED = '.git/packed-refs.new'
+LIST = '.git/reftable/tables.list'
+
+
+def publications(command, events, links, writes, lists, native):
+    # The fixture has one append followed by one compaction. Native prepares
+    # the list before installing the table; Git writes it after installation.
+    targets = [path for _, path in links]
+    tables = [p for p in writes if p.startswith('.git/reftable/')]
+    if tables or lists:
+        if command != 'update-ref' or len(tables) != 2 or len(lists) != 2 or len(links) != 4:
+            raise RuntimeError(('missing table or list publication', events))
+        previous = -1
+        for n, start in enumerate((4, 1)):
+            install, name = links[2*n]
+            commit, _ = links[2*n+1]
+            prefix = f'.git/reftable/0x{start:012x}-0x000000000004-'
+            if (not re.fullmatch(re.escape(prefix)+r'[0-9a-f]{8}\.ref', name)
+                    or events[commit] != ('rename', LIST) or not previous < writes[tables[n]] < install
+                    or not previous < lists[n][1] < commit):
+                raise RuntimeError(('wrong table publication order or range', events))
+            previous = commit
+        return
+
+    if command == 'pack-objects':
+        packs = [p for p in writes if p.startswith('.git/objects/pack/')]
+        stem = targets[0].removesuffix('.pack')
+        if (len(packs) != 3 or not re.fullmatch(r'\.git/objects/pack/pack-[0-9a-f]{40}', stem)
+                or targets != [stem+suffix for suffix in ('.pack', '.rev', '.idx')]
+                or any(writes[path] >= links[0][0] for path in packs)):
+            raise RuntimeError(('expected pack, reverse index and index', events))
+        return
+
+    # Native linkat uses a pinned fanout directory, so only the leaf is logged.
+    obj = r'(?:\.git/objects/[0-9a-f]{2}/)?[0-9a-f]{38}'
+    expected = {
+        'hash-object': ['object'], 'add': ['object', '.git/index'],
+        'commit': ['object', '.git/index', 'object', '.git/refs/heads/main'],
+        'update-ref': ['.git/refs/heads/new'], 'pack-refs': ['.git/packed-refs'],
+        'commit-graph': ['.git/objects/info/commit-graph'],
+    }[command]
+    loose = [p for p in writes if p.startswith('.git/objects/') and not p.endswith('/commit-graph.lock')]
+    actual = ['object' if re.fullmatch(obj, p) else p for p in targets]
+    if actual != expected or len(loose) != expected.count('object'):
+        raise RuntimeError(('unexpected publication schedule', command, events))
+    previous = -1
+    objects = iter(loose)
+    for (end, path), role in zip(links, expected):
+        if role == 'object':
+            draft = next(objects)
+        else:
+            if events[end][0] != 'rename':
+                raise RuntimeError(('expected atomic replacement', path, events))
+            draft = PACKED if command == 'pack-refs' else path+'.lock'
+        if not previous < writes.get(draft, -1) < end:
+            raise RuntimeError(('missing draft before publication', draft, events))
+        previous = end
+    if command == 'pack-refs':
+        output = 'write' if native else 'flush'
+        if (output, PACKED) not in events:
+            raise RuntimeError(('missing packed reference ' + output, events))
+    if command in ('commit', 'update-ref'):
+        logs = ['.git/logs/'+targets[-1].removeprefix('.git/')]
+        if command == 'commit':
+            logs.append('.git/logs/HEAD')
+        if any(not writes[targets[-1]+'.lock'] < writes.get(log, -1) < links[-1][0] for log in logs):
+            raise RuntimeError(('missing reflog before publication', events))
+
+
 def check(events, command, mask, method, native):
     # Track distinct drafts, even when the normalized names used by fault replay coincide.
     writes = {}
@@ -36,12 +106,14 @@ def check(events, command, mask, method, native):
     links = []
     lists = []
     for i, (op, path) in enumerate(events):
-        if op == 'write':
+        if op == 'write' or (op == 'flush' and path == PACKED):
             writes[path] = i
         elif op in ('link', 'rename') and 'tmp_objdir' not in path:
             links.append((i, path))
-            if path == '.git/reftable/tables.list':
+            if path == LIST:
                 draft = path + '.lock'
+                if draft not in writes:
+                    raise RuntimeError(('missing manifest draft', events))
                 lists.append((draft, writes.pop(draft)))
         elif op in ('fsync', 'fullfsync', 'writeout'):
             sync.setdefault(path, []).append((i, op))
@@ -50,11 +122,11 @@ def check(events, command, mask, method, native):
     writeout = HARD if native and sys.platform == 'linux' else SOFT
     regular = writeout if method == 'writeout-only' or (not method and sys.platform == 'darwin') else HARD
     seen = []
-    packs = [p for p in writes if p.startswith('.git/objects/pack/')]
+    first_pack = next((p for p in writes if p.startswith('.git/objects/pack/')), None)
     for path, last in [*writes.items(), *lists]:
         private = 'tmp_objdir' in path and command in ('add', 'commit')
-        if path in packs:
-            bit = 1 if path == packs[0] else 2
+        if path.startswith('.git/objects/pack/'):
+            bit = 1 if path == first_pack else 2
         elif path.endswith('/commit-graph.lock'):
             bit = 3
         elif path == '.git/index.lock':
@@ -80,16 +152,12 @@ def check(events, command, mask, method, native):
         barrier = next((i for i, op in sync.get(path, []) if i > last and op == required), None)
         if end is None or barrier is None or barrier >= end:
             raise RuntimeError(('missing barrier before publication', path, required, events))
-        if private and method == 'batch' and not any(
-                barrier < i < end and op == HARD for p in sync if p != path for i, op in sync[p]):
-            raise RuntimeError(('missing batch barrier', events))
-    if command == 'pack-objects' and len(packs) != 3:
-        raise RuntimeError(('expected pack, index and reverse index', events))
-    tables = [p for p in writes if p.startswith('.git/reftable/')]
-    if tables or lists:
-        installed = [p for _, p in links if p.startswith('.git/reftable/') and p.endswith('.ref')]
-        if not len(tables) == len(installed) == len(lists):
-            raise RuntimeError(('missing table or list publication', events))
+        if private and method == 'batch':
+            name = r'tmp_fori_\d+_\d+' if native else r'bulk_fsync_\w{6}'
+            if not any(barrier < i < end and op == HARD and p not in writes
+                       and re.fullmatch(r'\.git/objects/'+name, p) for p in sync for i, op in sync[p]):
+                raise RuntimeError(('missing batch barrier', events))
+    publications(command, events, links, writes, lists, native)
     return set(seen)
 
 
@@ -114,9 +182,9 @@ def trace_case(seed, trace, exe, policy, mask, method, table):
             if result.returncode:
                 raise RuntimeError((cmd, result.returncode, result.stderr[:300]))
             events = list(io_errors.records(base/'io.log', r.root))
-            if table and not any(op == 'rename' and path == '.git/reftable/tables.list' for op, path in events):
-                raise RuntimeError(('missing stack publication', events))
-            seen.update(check(events, cmd.split()[0], mask, method, exe == overlap.FORI))
+            if table != (('rename', LIST) in events):
+                raise RuntimeError(('unexpected stack publication for backend', table, events))
+            seen.update(check(events, cmd.split()[0], mask, method, exe != overlap.GIT))
         expected = {'reference'} if table else {*COMPONENTS, 'reflog'}
         if seen != expected:
             raise RuntimeError(('missing components', expected - seen))
