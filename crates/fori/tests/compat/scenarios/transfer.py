@@ -4072,27 +4072,38 @@ def pack_local_selection(r, mode):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def pack_empty_link(r):
+def pack_empty_link(r, *, fresh=False, history=False, tag=False):
     clone_source(r)
     tree = r.setup('mktree', data=b'').strip()
     tip = r.setup('commit-tree', tree.decode(), '-m', 'empty').strip()
+    incoming = {tip, tree}
+    if history:
+        for i in range(3):
+            tip = r.setup('commit-tree', tree.decode(), '-p', tip.decode(), '-m', str(i)).strip()
+            incoming.add(tip)
     r.setup('update-ref', 'refs/heads/main', tip.decode())
+    want = 'HEAD'
+    if tag:
+        r.setup('tag', '-am', 'empty', 'empty', tree.decode())
+        want = 'refs/tags/empty'
+        incoming = {tree, r.setup('rev-parse', want).strip()}
     client = ('-C', '../client')
     r.setup('init', '-qb', 'local', '../client')
     dot = r.base/'client/.git'
     packs = dot/'objects/pack'
-    r.setup(*client, 'fetch-pack', '--no-progress', '../repo', 'HEAD')
-    assert (dot/'objects'/tree[:2].decode()/tree[2:].decode()).is_file()
+    if not fresh:
+        r.setup(*client, 'fetch-pack', '--no-progress', '../repo', 'HEAD')
+    assert (dot/'objects'/tree[:2].decode()/tree[2:].decode()).is_file() == (not fresh)
     assert not list(packs.iterdir()) and not r.setup(*client, 'for-each-ref')
     before = (dot/'config').read_bytes()
     for _ in range(2):
-        yield step(*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', 'HEAD')
+        yield step(*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', want)
         groups = []
         for idx in packs.glob('*.idx'):
             assert idx.with_suffix('.promisor').read_bytes() == b''
             r.setup(*client, 'verify-pack', str(idx))
             groups.append({line.split()[1] for line in r.setup(*client, 'show-index', data=idx.read_bytes()).splitlines()})
-        assert {tip, tree} in groups and {tree} in groups and len(groups) == 2, groups
+        assert incoming in groups and {tree} in groups and len(groups) == 2, groups
         assert not list(packs.glob('*.keep')) and not list(dot.rglob('*.lock'))
         assert not (dot/'FETCH_HEAD').exists() and not r.setup(*client, 'for-each-ref')
         assert (dot/'config').read_bytes() == before
@@ -4198,6 +4209,110 @@ def pack_diag_policy(r):
     yield from pack_diagnostic(r, 'host:repo', config='protocol.ssh.allow=never')
     del r.env['GIT_ALLOW_PROTOCOL']
     yield from pack_diagnostic(r, 'file://host/repo', 'host:repo', config='protocol.version=9')
+
+
+def pack_filtered_retarget(r):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowRefInWant', 'true')
+    r.setup('switch', '-qc', 'next')
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    moved, tree, blob = r.setup('rev-parse', 'HEAD', 'HEAD:', 'HEAD:a').splitlines()
+    r.setup('switch', '-q', 'main')
+    r.setup('init', '-qb', 'local', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'commit', '--allow-empty', '-qm', 'unrelated')
+    local = r.setup(*client, 'rev-parse', 'HEAD').strip()
+    # After ls-refs and an unacknowledged offer, change only the named want.
+    r.write('../client/move', b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git upload-pack --stateless-rpc "$@"
+git -C "$1" symbolic-ref HEAD refs/heads/next
+exec git upload-pack --stateless-rpc "$@"
+''').chmod(0o755)
+    packets = yield from fetch_packets(r, *client, '-c', 'protocol.version=2', 'fetch-pack', '--no-progress',
+                                       '--upload-pack=./move', '--filter=blob:none', '../repo', 'HEAD')
+    request = [b'filter blob:none', b'want-ref HEAD']
+    assert filter_packets(packets) == [*request, b'have '+local, *request, b'done']
+    assert r.setup('rev-parse', 'HEAD').strip() == moved
+    ids = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert {local, moved, tree} <= ids and blob not in ids
+    assert r.setup(*client, 'rev-parse', 'HEAD').strip() == local
+    assert not (r.base/'client/.git/FETCH_HEAD').exists()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def filter_packets(packets):
+    sent = (line.split(b'> ', 1)[1] for line in packets.splitlines() if b'> ' in line)
+    return [p for p in sent if p.startswith((b'filter ', b'want ', b'want-ref ', b'have ', b'done'))]
+
+
+def pack_filter_rounds(r, specs, wire, expected, *, mode='common'):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('branch', 'base')
+    r.write('dir/b', b'b\n')
+    r.write('x^', b'/dir/\n')
+    r.setup('add', 'dir', 'x^')
+    r.setup('commit', '-qm', 'filtered')
+    tip, old, root, sub, blob, rules = r.setup('rev-parse', 'HEAD', 'HEAD^', 'HEAD:', 'HEAD:dir',
+                                                'HEAD:dir/b', 'HEAD:x^').splitlines()
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    dot = r.base/'client/.git'
+    if mode in ('unrelated', 'batch'):
+        offers = []
+        for i in range(18 if mode == 'batch' else 1):
+            r.setup(*client, 'commit', '--allow-empty', '-qm', str(i))
+            offers.insert(0, r.setup(*client, 'rev-parse', 'HEAD').strip())
+    else:
+        if mode == 'marked':
+            r.setup(*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', 'refs/heads/base')
+            r.setup(*client, 'update-ref', 'refs/heads/base', old.decode())
+        else:
+            r.setup(*client, 'fetch', '-q', '../repo', 'base:refs/heads/base')
+        offers = [old]
+    before = r.setup(*client, 'for-each-ref')
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    args = ['-c', 'protocol.version=2']
+    if mode == 'noop':
+        args.extend(['-c', 'fetch.negotiationAlgorithm=noop'])
+    args.extend(['fetch-pack', '--no-progress'])
+    if mode == 'marked':
+        args.append('--from-promisor')
+    if mode == 'refetch':
+        args.append('--refetch')
+    args.extend('--filter='+part if part is not None else '--no-filter' for part in specs)
+    packets = yield from fetch_packets(r, *client, *args, '../repo', 'HEAD')
+    sent = filter_packets(packets)
+    request = ([b'filter '+wire.encode()] if wire else []) + [b'want '+tip]
+    if mode in ('noop', 'refetch'):
+        sequence = request + [b'done']
+    else:
+        sequence = []
+        for start in range(0, len(offers), 16):
+            sequence.extend(request)
+            sequence.extend(b'have '+oid for oid in offers[start:start+16])
+        # A common tip lets the server return the pack immediately. With no
+        # common history the final done must repeat the same filter and want.
+        if mode in ('unrelated', 'batch'):
+            sequence.extend([*request, b'done'])
+    assert sent == sequence, (sent, sequence)
+    ids = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert tip in ids and old in ids
+    assert ''.join('1' if oid in ids else '0' for oid in (root, sub, blob, rules)) == expected
+    assert r.setup(*client, 'for-each-ref') == before and receipt.read_bytes() == b'previous\n'
+    assert (dot/'config').read_bytes() == config and not list(dot.rglob('*.lock'))
+    assert not list(dot.rglob('*.keep'))
+    markers = list(dot.rglob('*.promisor'))
+    assert len(markers) == (2 if mode == 'marked' else 0)
+    assert all(not marker.read_bytes() and marker.with_suffix('.idx').is_file() for marker in markers)
+    r.setup(*client, 'fsck', '--full', '--strict')
 
 
 def pack_filter_parts(r, specs, expected, **options):
@@ -10341,6 +10456,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.sparse-missing': lambda r: pack_filter_sparse(r, '00000000', source='main:missing'),
          'fetch-pack.sparse-kind': lambda r: pack_filter_sparse(r, '00000000', source='main', marked=True),
          'fetch-pack.sparse-depth': lambda r: pack_filter_sparse(r, '11110000', extra=['tree:1']),
+         'fetch-pack.round-retarget': pack_filtered_retarget,
+         'fetch-pack.round-ready': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100'),
+         'fetch-pack.round-final': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100', mode='unrelated'),
+         'fetch-pack.round-batch': lambda r: pack_filter_rounds(r, ['tree:1', 'blob:none'], 'combine:tree:1+blob:none', '1000', mode='batch'),
+         'fetch-pack.round-marked': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100', mode='marked'),
+         'fetch-pack.round-noop': lambda r: pack_filter_rounds(r, ['tree:0'], 'tree:0', '0000', mode='noop'),
+         'fetch-pack.round-refetch': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100', mode='refetch'),
+         'fetch-pack.round-reset': lambda r: pack_filter_rounds(r, ['blob:none', None], None, '1111'),
+         'fetch-pack.round-nested': lambda r: pack_filter_rounds(r, ['tree:2', 'combine:blob:none+tree:1'], 'combine:tree:2+combine:blob:none%2btree:1', '1000'),
+         'fetch-pack.round-sparse': lambda r: pack_filter_rounds(r, ['sparse:oid=main:x^', 'tree:1'], 'combine:sparse:oid=main:x%5e+tree:1', '1000'),
+         'fetch-pack.round-escaped': lambda r: pack_filter_rounds(r, ['tree:2', 'combine:sparse:oid=main:x%5e+blob:none'], 'combine:tree:2+combine:sparse:oid=main:x%255e%2bblob:none', '1100', mode='unrelated'),
+         'fetch-pack.round-append': lambda r: pack_filter_rounds(r, ['combine:tree:2+blob:none', 'tree:1'], 'combine:tree:2+blob:none+tree:1', '1000'),
+         'fetch-pack.round-limit': lambda r: pack_filter_rounds(r, ['tree:2', 'combine:tree:2+blob:none', 'blob:limit=1k'], 'combine:tree:2+combine:tree:2%2bblob:none+blob:limit=1k', '1100'),
          'fetch-pack.sparse-type': lambda r: pack_filter_sparse(r, '10110100', extra=['object:type=tree'], marked=True),
          'fetch-pack.sparse-reset': lambda r: pack_filter_sparse(r, '11111111', extra=[None]),
          'fetch-pack.sparse-strict': lambda r: pack_filter_sparse(r, '00000000', checked=True, marked=True),
@@ -10383,6 +10511,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.local-marked': lambda r: pack_local_selection(r, 'marked'),
          'fetch-pack.local-detached': lambda r: pack_local_selection(r, 'detached'),
          'fetch-pack.links-empty': pack_empty_link,
+         'fetch-pack.links-virtual': lambda r: pack_empty_link(r, fresh=True),
+         'fetch-pack.links-history': lambda r: pack_empty_link(r, fresh=True, history=True),
+         'fetch-pack.links-tag': lambda r: pack_empty_link(r, fresh=True, tag=True),
          'fetch-pack.local-alternate': lambda r: pack_local_selection(r, 'alternate'),
          'fetch-pack.local-mixed': lambda r: pack_local_selection(r, 'mixed'),
          'fetch-pack.local-tags': lambda r: pack_local_selection(r, 'tags'),

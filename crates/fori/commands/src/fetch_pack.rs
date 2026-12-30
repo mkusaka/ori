@@ -63,9 +63,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if let Some(value) = arg.strip_prefix(b"--filter=") => {
                 let next = receive::blob_filter(value)?;
                 let filter = match opts.filter {
-                    Some(_) if value.starts_with(b"combine:") => {
-                        return Err(Error::unsupported("nested fetch-pack filter"));
-                    }
                     Some((previous, _)) => previous.combine(next)?,
                     None => next,
                 };

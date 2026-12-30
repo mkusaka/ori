@@ -3,6 +3,7 @@
 use super::transport_error;
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{History, Position};
+use fori_net::protocol::BlobFilter;
 use fori_net::session::{Pack, Progress, Session};
 use fori_odb::ObjectStore;
 use std::{
@@ -484,13 +485,13 @@ pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    wants: &[Id<H>],
+    (wants, filter): (&[Id<H>], Option<BlobFilter>),
     tips: &[Id<H>],
     include: &std::collections::BTreeSet<Id<H>>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
-        session.fetch_with(wants, haves, &[], None, None, change).map_err(transport_error)
+        session.fetch_with(wants, haves, &[], None, filter, change).map_err(transport_error)
     };
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
@@ -566,7 +567,10 @@ pub(super) fn start_with<H: HashKind>(
             break finish(session, &haves, change)?;
         }
         let previous = common.len();
-        session = match session.negotiate_with(wants, &haves, &mut common, &mut change).map_err(transport_error)? {
+        session = match session
+            .negotiate_filtered_with(wants, &haves, &mut common, filter, &mut change)
+            .map_err(transport_error)?
+        {
             Progress::Ready(pack) => break pack,
             Progress::Continue(next) => next,
         };

@@ -623,8 +623,12 @@ fn receive<H: HashKind>(
         negotiate::clone_window(&session, store, options.algorithm, &mut offers)?;
     }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
-    let direct =
-        filtered || depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth();
+    // Filtered plumbing can negotiate v2; lazy wants and borrowed clones keep their direct offers.
+    let direct = filtered && (options.filtered_plumbing.is_none() || !session.supports_rounds())
+        || depth.is_some()
+        || !boundary.original.is_empty()
+        || accept_boundary && session.supports_depth();
+    let filter = filtered.then_some(options.filter);
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
         offers.extend(include);
@@ -657,7 +661,7 @@ fn receive<H: HashKind>(
         let original = std::mem::take(&mut boundary.original);
         let direct_v2 = session.supports_rounds();
         let stream = session
-            .fetch_with(&wants, &offers, &original, depth.clone(), filtered.then_some(options.filter), |id, add| {
+            .fetch_with(&wants, &offers, &original, depth.clone(), filter, |id, add| {
                 if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
                 }
@@ -674,7 +678,7 @@ fn receive<H: HashKind>(
         boundary.original = original;
         stream
     } else {
-        negotiate::start_with(session, store, options.algorithm, &wants, &offers, include, |id, add| {
+        negotiate::start_with(session, store, options.algorithm, (&wants, filter), &offers, include, |id, add| {
             boundary.source_change(id, add)
         })?
     };

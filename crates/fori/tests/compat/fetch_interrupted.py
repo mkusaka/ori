@@ -423,7 +423,11 @@ def filtered_pack_retry(base, cli, trace, table):
     gate = base/'gate'
     gate.write_text('#!/bin/sh\ntouch ../called\nexit 1\n')
     gate.chmod(0o755)
-    for filters in (['object:type=unknown'], ['sparse:path=local'], ['sparse:oid=main:x^', 'tree:1']):
+    # Separate options encode a literal caret. In a pre-combined argument it must already be escaped.
+    for filters in (['object:type=unknown'], ['sparse:path=local'], ['combine:sparse:oid=main:x^+tree:1'],
+                    ['tree:1', 'combine:blob:none+tree:bad'], ['tree:1', 'combine:sparse:oid=main:x%00+tree:1'],
+                    ['blob:none', 'combine:tree:2+combine:tree:1%2bobject:type=unknown'],
+                    ['tree:1', 'combine:sparse:oid=main:x%250a+tree:1', 'sparse:oid='+'x'*100]):
         flags = ['--filter='+spec for spec in filters]
         result = r.run([*client, 'fetch-pack', '--upload-pack=../gate', *flags, '../repo', 'HEAD'], exe=cli)
         assert result.returncode == 128 and not (base/'called').exists(), result
@@ -472,6 +476,51 @@ def filtered_pack_retry(base, cli, trace, table):
     assert not r.git([*client, 'for-each-ref'])
     r.git([*client, 'fsck', '--full', '--strict'])
     print(algo, 'filtered pack required links and explicit wants; retry PASS', flush=True)
+    filtered_round_retry(r, cli, upload)
+
+
+def filtered_round_retry(r, cli, upload):
+    # Exercise verification both when the server is ready after the first
+    # have and when the receiver must issue a separate final request.
+    r.git('tag explicit HEAD:two')
+    for common in (True, False):
+        client = ['-C', '../round-'+str(common)]
+        r.git(['init', '-qb', 'main', client[1]])
+        if common:
+            r.git([*client, 'fetch', '-q', '../repo', 'old:refs/heads/base'])
+        else:
+            r.git([*client, 'commit', '--allow-empty', '-qm', 'unrelated'])
+        dot = r.base/('round-'+str(common))/'.git'
+        receipt = dot/'FETCH_HEAD'
+        receipt.write_bytes(b'previous\n')
+        config = (dot/'config').read_bytes()
+        refs = r.git([*client, 'for-each-ref'])
+        inventory = [*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)']
+        before = r.git(inventory)
+        args = [*client, '-c', 'protocol.version=2', 'fetch-pack', '--no-progress',
+                '--filter=tree:2', '--filter=combine:blob:none+tree:1']
+        # The nested tree limit allows subtrees to be absent, never the root
+        # tree, a requested commit, or an explicitly wanted blob.
+        for names, omitted in [(['HEAD'], 'HEAD:'), (['HEAD'], 'HEAD'), (['HEAD', 'refs/tags/explicit'], 'HEAD:two')]:
+            ids = r.git('rev-list --objects --no-object-names HEAD').splitlines()
+            missing = r.git('rev-parse '+omitted).strip()
+            assert missing in ids and missing not in before.splitlines()
+            pack = r.run('pack-objects --stdout', b''.join(oid+b'\n' for oid in ids if oid != missing))
+            assert pack.returncode == 0, pack
+            (r.dot/'response.pack').write_bytes(pack.stdout)
+            for flags in ([], ['--from-promisor', '-k', '--lock-pack']):
+                result = r.run([*args, upload, *flags, '../repo', *names], exe=cli)
+                assert result.returncode == 128 and not result.stdout, (common, omitted, result)
+                assert b'expected object' in result.stderr or b'is missing' in result.stderr, result
+                assert r.git(inventory) == before and not list((dot/'objects/pack').iterdir())
+                assert r.git([*client, 'for-each-ref']) == refs and receipt.read_bytes() == b'previous\n'
+                assert (dot/'config').read_bytes() == config and not list(dot.rglob('*.lock'))
+        retry = r.run([*args, '../repo', 'HEAD'], exe=cli)
+        assert retry.returncode == 0 and retry.stdout == r.b.encode()+b' HEAD\n', retry
+        assert r.git('rev-parse HEAD:').strip() in r.git(inventory).splitlines()
+        assert r.git([*client, 'for-each-ref']) == refs and receipt.read_bytes() == b'previous\n'
+        r.git([*client, 'fsck', '--full', '--strict'])
+    print('nested filters: ready and final pack validation, no publication, clean retries PASS', flush=True)
 
 
 def promisor_receipts(base, cli, trace, table):
