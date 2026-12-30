@@ -121,7 +121,8 @@ exit 9''')
         # Run the real CI shell and reviewer with a one-scenario registry.
         suite = self.root / 'crates/fori/tests/compat'
         suite.mkdir(parents=True)
-        (suite / 'results.py').write_bytes((ROOT / 'crates/fori/tests/compat/results.py').read_bytes())
+        for name in ('results.py', 'tables.py'):
+            (suite / name).write_bytes((ROOT / 'crates/fori/tests/compat' / name).read_bytes())
         (suite / 'run.py').write_text('''import json, os, sys
 from pathlib import Path
 cases = ['case']
