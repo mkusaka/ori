@@ -169,7 +169,8 @@ impl Summary {
         let disk = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
         for slot in base.index.slots() {
             let e = base.index.entry(slot)?;
-            if self.cached && e.stage != 0 {
+            // These entries contribute only staged differences, never a worktree pair.
+            if self.cached && e.stage != 0 || e.stage == 0 && (e.flags.skip_worktree || e.flags.assume_valid) {
                 continue;
             }
             // A tracked blob may have been replaced by an embedded repository.
@@ -190,8 +191,8 @@ impl Summary {
                 links.entry(e.path.to_vec()).or_insert((Id::null(), e.id, Change::Unmerged));
             }
         }
+        let store = ctx.objects::<H>()?;
         if !self.files {
-            let store = ctx.objects::<H>()?;
             let tree = start.map(|id| revision::tree(&store, id, &mut Vec::new())).transpose()?;
             fori_diff::staged(&stage::Store(&store), tree, &base.index, fori_diff::Intent::Hide, |change| {
                 let old = change.before.filter(|i| i.mode == 0o160000);
@@ -233,6 +234,11 @@ impl Summary {
             if !selection.selected(&path)? {
                 continue;
             }
+            // diff-index can be index-only for a single path even without --cached.
+            let cached = self.cached
+                || !self.files
+                    && old != index
+                    && cursor.get(&path, 0)?.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid);
             let file = disk.stat(fori_core::RepoPath::new(&path)?)?;
             let regular = file.is_some_and(|f| f.mode & 0o170000 == 0o100000);
             let dir = root.join(std::ffi::OsStr::from_bytes(&path));
@@ -247,7 +253,7 @@ impl Summary {
                     continue;
                 }
             }
-            if index.is_null() && kind != Change::Unmerged || !self.cached && file.is_none() {
+            if index.is_null() && kind != Change::Unmerged || !cached && file.is_none() {
                 if !old.is_null() {
                     out.extend_from_slice(b"* ");
                     out.extend_from_slice(&display);
@@ -255,20 +261,32 @@ impl Summary {
                 }
                 continue;
             }
-            if regular && (kind == Change::FromBlob || old.is_null() || self.cached && kind != Change::ToBlob) {
+            if regular && (kind == Change::FromBlob || old.is_null() || cached && kind != Change::ToBlob) {
                 continue;
             }
             if regular || kind == Change::ToBlob && !file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
-                let blob = if self.cached {
+                let blob = if cached {
                     index
                 } else {
                     let mut data = Vec::new();
-                    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-                    if !regular || cleaner.would_convert(&path)? || !cleaner.read_raw(&path, &mut data)? {
-                        return Err(Error::unsupported(
-                            "submodule summary with converted or unstable replacement blob",
-                        ));
+                    let gitlink = cursor.get(&path, 0)?.filter(|e| e.mode == 0o160000).map(|e| e.id);
+                    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                        // text=auto checks for CRLF in the indexed blob. A gitlink has no such blob.
+                        if Some(*id) == gitlink {
+                            return Ok(());
+                        }
+                        store.read(id, buf).map(drop)
+                    })?;
+                    let Some(stat) = file.filter(|_| regular) else {
+                        return Err(Error::unsupported("non-regular submodule replacement"));
+                    };
+                    // Apply built-in clean conversions without starting external drivers.
+                    if let fori_repo::Attribute::Value(driver) = cleaner.attributes(&path, false)?.get(b"filter")
+                        && ctx.repo.policies()?.conversion.driver(driver).is_some()
+                    {
+                        return Err(Error::unsupported("filtered submodule replacement"));
                     }
+                    cleaner.read(&path, &stat, &mut data)?;
                     fori_core::hash_object::<H>(ObjectKind::Blob, &data)?
                 };
                 // The old gitlink's abbreviation is looked up from the
@@ -307,19 +325,19 @@ impl Summary {
                 continue;
             }
             let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::GitDir)?;
-            let new = if self.cached { index } else { revision::head::<H>(&session.repo.layout)?.id.unwrap_or(index) };
+            let new = if cached { index } else { revision::head::<H>(&session.repo.layout)?.id.unwrap_or(index) };
             let mut sink = io::sink();
             let child = session.context(dir, &mut sink);
             // diff-files emits the unmerged worktree pair before the optional ours pair.
             if show_unmerged {
-                self.describe(&child, Id::null(), new, Change::Link, &display, &mut out)?;
+                self.describe(&child, (Id::null(), new), Change::Link, &display, &mut out, &mut diagnostics)?;
                 if old.is_null() {
                     continue;
                 }
             }
             // diff-index has already queued a dirty gitlink even if HEAD returned to the tree tip.
-            if old != new || !self.files && !self.cached && index != new {
-                self.describe(&child, old, new, kind, &display, &mut out)?;
+            if old != new || !self.files && !cached && index != new {
+                self.describe(&child, (old, new), kind, &display, &mut out, &mut diagnostics)?;
             }
         }
         io::stderr().write_all(&diagnostics).map_err(output_error)?;
@@ -330,11 +348,11 @@ impl Summary {
     fn describe<H: HashKind>(
         &self,
         child: &Context<'_>,
-        old: Id<H>,
-        new: Id<H>,
+        (mut old, mut new): (Id<H>, Id<H>),
         kind: Change,
         path: &[u8],
         out: &mut Vec<u8>,
+        diagnostics: &mut Vec<u8>,
     ) -> Result<()> {
         let store = child.objects::<H>()?;
         let width = revision::minimum(&child.repo.config, &store)?;
@@ -346,23 +364,29 @@ impl Summary {
             Change::FromBlob => (b"(blob)->", b"(submodule)"),
             Change::ToBlob => (b"(submodule)->", b"(blob)"),
         };
+        let mut data = Vec::new();
         for (sep, id, blob) in
-            [(b" ".as_slice(), old, kind == Change::FromBlob), (separator, new, kind == Change::ToBlob)]
+            [(b" ".as_slice(), &mut old, kind == Change::FromBlob), (separator, &mut new, kind == Change::ToBlob)]
         {
             out.extend_from_slice(sep);
-            let hex = id.hex();
             if !id.is_null() && !blob {
-                match store.header(&id) {
-                    Ok((ObjectKind::Commit, _)) => {
-                        out.extend_from_slice(revision::abbreviated(&store, id, &hex, width)?);
+                // rev-parse --short <id>^0 uses the peeled tip for both display and traversal.
+                match fori_history::peel(&store, *id, fori_history::Peel::Tags, &mut data) {
+                    Ok((tip, ObjectKind::Commit)) => {
+                        *id = tip;
+                        out.extend_from_slice(revision::abbreviated(&store, tip, &tip.hex(), width)?);
                         continue;
                     }
-                    Ok(_) => return Err(Error::unsupported("non-commit gitlink")),
-                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => missing.push(id),
+                    Ok((_, actual)) => {
+                        writeln!(diagnostics, "error: object {id} is a {}, not a commit", actual.name())
+                            .map_err(output_error)?;
+                    }
+                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),
                     Err(e) => return Err(e),
                 }
+                missing.push(*id);
             }
-            out.extend(hex.as_bytes().iter().take(7));
+            out.extend(id.hex().as_bytes().iter().take(7));
         }
         out.extend_from_slice(suffix);
         let source_only = matches!(kind, Change::ToBlob | Change::Unmerged);
@@ -399,32 +423,26 @@ impl Summary {
             }
         }
         let mut count = 0usize;
-        let mut data = Vec::new();
+        let utf8 = crate::log::Encoding::parse(b"UTF-8")?;
+        let output = crate::log::Encoding::configured(&child.repo.config)?;
+        let mut decoded = Vec::new();
+        let mut converted = Vec::new();
+        let mut subject = Vec::new();
         let mut subjects = Vec::new();
         for id in history.excluding(&tips, &bases, options)? {
             let id = id?;
             if count < limit {
                 store.read(&id, &mut data)?;
-                let commit = Commit::<H>::parse(&data)?;
-                if commit.encoding().is_some() {
-                    return Err(Error::unsupported("encoded submodule summary"));
+                // Git formats %s in UTF-8 before converting the rendered line, not the entire body.
+                let mut commit = Commit::<H>::parse(&data)?;
+                if let Some(source) = commit.encoding() {
+                    commit = Commit::<H>::parse(utf8.convert(Some(source), &data, &mut decoded)?)?;
                 }
                 let marker = if source_only || left.contains(&id) { b'<' } else { b'>' };
                 subjects.extend_from_slice(&[b' ', b' ', marker, b' ']);
-                let mut first = true;
-                for line in commit.message().split(|b| *b == b'\n').map(<[u8]>::trim_ascii_end) {
-                    if line.is_empty() {
-                        if first {
-                            continue;
-                        }
-                        break;
-                    }
-                    if !first {
-                        subjects.push(b' ');
-                    }
-                    first = false;
-                    subjects.extend_from_slice(line);
-                }
+                subject.clear();
+                crate::pretty::commit_subject(commit.message(), &mut subject);
+                subjects.extend_from_slice(output.convert(None, &subject, &mut converted)?);
                 subjects.push(b'\n');
             }
             count = count.saturating_add(1);

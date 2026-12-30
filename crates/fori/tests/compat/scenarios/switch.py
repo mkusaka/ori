@@ -6862,6 +6862,89 @@ def module_summary_conflicts(r):
     assert r.setup('ls-files', '--stage') == before
 
 
+def module_summary_encoding(r):
+    registered_child(r)
+    child = ('-C', 'sub')
+    for encoding, message in [('ISO-8859-1', b'\n caf\xe9  \n suite\t\n\nbody\n'),
+                              ('UTF-8', b'\xc3\xa9t\xc3\xa9\n\n\xe2\x82\xac\n'),
+                              ('ISO-8859-2', b'\xb3\xf3d\xbc\n')]:
+        r.setup(*child, '-c', 'i18n.commitEncoding=' + encoding, 'commit', '--allow-empty',
+                '--cleanup=verbatim', '-q', '-F', '-', data=message)
+    r.setup('config', 'i18n.logOutputEncoding', 'ASCII')
+    r.setup(*child, 'config', 'i18n.commitEncoding', 'ISO-8859-1')
+    yield step('submodule', 'summary')
+    for output in ('UTF-8', 'ISO-8859-1', 'ASCII'):
+        r.setup(*child, 'config', 'i18n.logOutputEncoding', output)
+        yield step('submodule', 'summary', '--files')
+        yield step('submodule--helper', 'summary', '-n2')
+    r.setup('add', 'sub')
+    r.setup(*child, 'checkout', '-q', 'HEAD~3')
+    yield step('submodule', 'summary', '--cached')
+    yield step('submodule', 'summary', '--files')
+
+
+def module_summary_tips(r):
+    registered_child(r)
+    child = ('-C', 'sub')
+    r.setup(*child, 'config', 'core.abbrev', '12')
+    r.setup(*child, 'tag', '-a', '-m', 'prior', 'prior', 'HEAD^')
+    r.setup(*child, 'tag', '-a', '-m', 'nested', 'outer', 'prior')
+    r.setup(*child, 'tag', '-a', '-m', 'blob', 'payload', 'HEAD:a')
+    r.setup(*child, 'tag', '-a', '-m', 'same', 'same', 'HEAD')
+    for name in ('prior', 'outer', 'same', 'HEAD:a', 'HEAD^{tree}', 'payload'):
+        oid = r.setup(*child, 'rev-parse', name).strip().decode()
+        r.setup('update-index', '--cacheinfo', '160000', oid, 'sub')
+        index = (r.root/'.git/index').read_bytes()
+        yield step('submodule', 'summary', '--cached')
+        yield step('submodule--helper', 'summary', '--files')
+        assert (r.root/'.git/index').read_bytes() == index
+    r.setup('add', 'sub')
+    r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_summary_index_flags(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'three')
+    for target in ('HEAD~', 'HEAD~2'):
+        oid = r.setup('-C', 'sub', 'rev-parse', target).strip().decode()
+        for flag in ('--skip-worktree', '--assume-unchanged', '--no-assume-unchanged'):
+            r.setup('update-index', '--cacheinfo', '160000', oid, 'sub')
+            r.setup('update-index', flag, 'sub')
+            index = (r.root/'.git/index').read_bytes()
+            for args in [(), ('--files',), ('--cached',), ('--for-status',)]:
+                yield step('submodule', 'summary', *args)
+            assert (r.root/'.git/index').read_bytes() == index
+    assert r.setup('-C', 'sub', 'log', '-1', '--format=%s') == b'three\n'
+
+
+def module_summary_clean(r):
+    registered_child(r)
+    (r.root/'sub').rename(r.base/'saved')
+    index = (r.root/'.git/index').read_bytes()
+    for rules, data in [('text', b'a\r\nb\r\n'), ('text=auto', b'auto\r\n'),
+                        ('ident', b'$Id: expanded $\n'), ('ident eol=lf', b'$Id: expanded $\r\n'),
+                        ('-text', b'raw\r\n'), ('working-tree-encoding=UTF-16LE', b'a\x00b\x00'),
+                        ('filter=unconfigured', b'unfiltered')]:
+        r.write('.gitattributes', ('sub ' + rules + '\n').encode())
+        r.write('sub', data)
+        yield step('submodule', 'summary')
+        yield step('submodule--helper', 'summary', '--files')
+        assert (r.root/'.git/index').read_bytes() == index
+        assert (r.root/'sub').read_bytes() == data
+    # Once a regular file is staged, text=auto must inspect its previous line endings.
+    for original in (b'one\r\n', b'two\n'):
+        r.write('.gitattributes', b'sub -text\n')
+        r.write('sub', original)
+        r.setup('add', 'sub')
+        r.write('.gitattributes', b'sub text=auto\n')
+        r.write('sub', b'next\r\n')
+        yield step('submodule', 'summary')
+        yield step('submodule', 'summary', '--cached')
+        assert r.setup('show', ':sub') == original
+        assert (r.root/'sub').read_bytes() == b'next\r\n'
+    assert (r.base/'saved/a').read_bytes() == b'two'
+
+
 def module_summary_unborn(r):
     module_source(r)
     r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'initial')
@@ -8775,6 +8858,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.summary-limits': module_summary_limits,
          'submodule.summary-operands': module_summary_operands,
          'submodule.summary-unborn': module_summary_unborn,
+         'submodule.summary-encoding': module_summary_encoding,
+         'submodule.summary-tips': module_summary_tips,
+         'submodule.summary-index-flags': module_summary_index_flags,
+         'submodule.summary-clean': module_summary_clean,
          'submodule.summary-helper': module_summary_helper,
          'submodule.summary-conflicts': module_summary_conflicts,
          'submodule.summary-replacement': module_summary_replacement,
