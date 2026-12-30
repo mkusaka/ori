@@ -497,18 +497,11 @@ impl Options {
             return tree_to_tree_with_limit(store, before, after, self.max_depth, emit);
         }
         fori_diff::tree_to_tree_with_directories(store, before, after, self.max_depth, |c| {
-            if c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
-                if !self.find_objects.is_empty()
-                    && ![c.before, c.after]
-                        .into_iter()
-                        .flatten()
-                        .any(|item| self.find_objects.contains(item.id.as_bytes()))
-                {
-                    return Ok(());
-                }
-                if self.patch || self.summary() {
-                    return Err(Error::unsupported("tree object patch or stat"));
-                }
+            if c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY)
+                && !self.find_objects.is_empty()
+                && ![c.before, c.after].into_iter().flatten().any(|item| self.find_objects.contains(item.id.as_bytes()))
+            {
+                return Ok(());
             }
             emit(c)
         })
@@ -565,8 +558,17 @@ impl<H: HashKind> Output<'_, H> {
         }
         Ok(())
     }
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            changed: self.changed,
+            checked: self.render.check_failed,
+            selected: self.render.selected,
+            patch_start: self.render.patch_start,
+        }
+    }
+
     // Batch after path selection, before similarity scoring reads any blobs.
-    fn finish(mut self, ctx: Option<&Context<'_>>) -> Result<(bool, bool)> {
+    fn finish(mut self, ctx: Option<&Context<'_>>) -> Result<Receipt> {
         if let Some(ctx) = ctx {
             let opts = self.opts;
             let mut ids = Vec::new();
@@ -618,11 +620,11 @@ impl<H: HashKind> Output<'_, H> {
                     fori_core::Reason::Unsupported(_) => Error::invalid(e.to_string()),
                     _ => e,
                 })?;
-                return Ok((output.changed, output.render.check_failed));
+                return Ok(output.receipt());
             }
         }
         self.flush()?;
-        Ok((self.changed, self.render.check_failed))
+        Ok(self.receipt())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -730,8 +732,14 @@ impl<H: HashKind> Output<'_, H> {
                 .map_err(output_error)?;
         }
         self.changed |= changed;
+        self.render.selected |= changed || suppressed;
         if !opts.quiet {
             let records = self.render.framed_len(opts);
+            let mut separator = opts.names == Names::Raw
+                || opts.stat
+                || opts.numstat
+                || opts.shortstat
+                || opts.dirstat.is_some_and(dirstat::Settings::by_line);
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
                 if let Some(settings) = opts.dirstat {
@@ -741,13 +749,17 @@ impl<H: HashKind> Output<'_, H> {
                     if !self.render.omitted.is_empty() {
                         self.queue.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
                     }
+                    let before = self.render.raw.len();
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
+                    separator |= self.render.raw.len() != before;
                 }
             }
-            if !self.render.raw.is_empty() && !self.render.patch.is_empty()
-                || suppressed && opts.stat && opts.patch && self.render.patch.is_empty()
-            {
+            // Git separates requested raw/stat sections even when the selected
+            // pairs have no printable hunks or line counts.
+            if separator && (!self.render.patch.is_empty() || suppressed && opts.patch) {
                 self.render.raw.push(opts.term());
+                // Mail has no line prefix and queues all stats before the first hunk.
+                self.render.patch_start = Some(self.render.raw.len());
             }
             if opts.record_prefix {
                 self.render.write(opts, self.out, records)?;
@@ -1167,7 +1179,7 @@ fn compare<H: HashKind>(
             opts,
         )?;
     }
-    let (changed, checked) = output.finish(promisor)?;
+    let receipt = output.finish(promisor)?;
     if partial {
         ctx.out.write_all(&buffered).map_err(output_error)?;
     }
@@ -1188,16 +1200,27 @@ fn compare<H: HashKind>(
     if let Some(drivers) = &opts.drivers {
         drivers.publish(ctx);
     }
-    Ok(result_code(opts.exit, changed, checked))
+    Ok(receipt.result_code(opts.exit))
 }
 
-fn result_code(exit: bool, changed: bool, checked: bool) -> ExitStatus {
-    if checked {
-        ExitStatus::Code(2 + u8::from(exit && changed))
-    } else if exit && changed {
-        ExitStatus::Failure
-    } else {
-        ExitStatus::Success
+#[derive(Default)]
+struct Receipt {
+    changed: bool,
+    checked: bool,
+    selected: bool,
+    patch_start: Option<usize>,
+}
+
+impl Receipt {
+    fn result_code(self, exit: bool) -> ExitStatus {
+        let Self { changed, checked, .. } = self;
+        if checked {
+            ExitStatus::Code(2 + u8::from(exit && changed))
+        } else if exit && changed {
+            ExitStatus::Failure
+        } else {
+            ExitStatus::Success
+        }
     }
 }
 
@@ -1328,6 +1351,18 @@ impl LogDiff {
         Ok(diff)
     }
 
+    pub(crate) fn render_mail<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        parent: Option<Id<H>>,
+        tree: Id<H>,
+        out: &mut Vec<u8>,
+    ) -> Result<(bool, Option<usize>)> {
+        let receipt = self.render_receipt(None, &crate::show::Trees::new(store), minimum, (parent, tree), out, None)?;
+        Ok((receipt.selected, receipt.patch_start))
+    }
+
     pub(crate) fn mail_combined(&mut self, all_paths: bool) -> Result<()> {
         if self.opts.rotate.is_some() || !self.opts.anchors.is_empty() || self.opts.detection == Detection::Copies {
             return Err(Error::unsupported("combined mail with rotation, anchors or copies"));
@@ -1342,6 +1377,9 @@ impl LogDiff {
         self.opts.stat = cover_stat;
         self.opts.merge_summary = cover_stat.then_some(self.high);
         self.opts.numstat = false;
+        self.opts.shortstat = false;
+        self.opts.names = Names::None;
+        self.opts.compact_summary = false;
     }
 
     pub(crate) fn with_merge_summary(mut self) -> Self {
@@ -1404,8 +1442,9 @@ impl LogDiff {
         }
         if changes.is_empty() {
             let trees = crate::show::Trees::new(store);
-            let (changed, checked) = self.render_receipt(None, &trees, minimum, (base, work), out, None)?;
-            return Ok(result_code(self.opts.exit, changed, checked));
+            return Ok(self
+                .render_receipt(None, &trees, minimum, (base, work), out, None)?
+                .result_code(self.opts.exit));
         }
         fori_diff::tree_to_tree(&reader, None, Some(work), |c| {
             if changes.contains_key(c.path) {
@@ -1427,8 +1466,7 @@ impl LogDiff {
                 output.push(Change { path: &path, before, after, unmerged: false })?;
             }
         }
-        let (changed, checked) = output.finish(None)?;
-        Ok(result_code(self.opts.exit, changed, checked))
+        Ok(output.finish(None)?.result_code(self.opts.exit))
     }
     fn multi<H: HashKind>(&self, ctx: &mut Context<'_>, revs: &[&[u8]]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
@@ -1497,6 +1535,9 @@ impl LogDiff {
                 let mut side = Queue::default();
                 self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
                     if c.path.starts_with(&self.opts.relative) && self.paths.matches(c.path, None)? {
+                        if self.opts.patch && c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
+                            return Err(Error::unsupported("combined directory patch"));
+                        }
                         side.add(c, false);
                     }
                     Ok(())
@@ -1617,7 +1658,13 @@ impl LogDiff {
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
-        Ok(self.render_receipt(ctx, trees, minimum, pair, out, follow)?.0)
+        let receipt = self.render_receipt(ctx, trees, minimum, pair, out, follow)?;
+        // Revision filters select file pairs, even when -I or -w hides their hunks.
+        if self.opts.pickaxe.is_some() || !self.opts.find_objects.is_empty() || self.opts.statuses.active() {
+            Ok(receipt.selected)
+        } else {
+            Ok(receipt.changed)
+        }
     }
     fn render_receipt<H: HashKind>(
         &self,
@@ -1627,7 +1674,7 @@ impl LogDiff {
         (parent, tree): (Option<Id<H>>, Id<H>),
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<Receipt> {
         let store = trees.store;
         let before = parent.map(|p| trees.parent_tree(p)).transpose()?;
         let mut output = self.output(store, minimum, out);
@@ -1648,7 +1695,7 @@ impl LogDiff {
             q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
             q.detect_configured(store, Detection::Copies, &self.opts)?;
             let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
-                return Ok((false, false));
+                return Ok(Receipt::default());
             };
             let selected = q.pairs.swap_remove(i);
             if let Some(span) = &selected.from {

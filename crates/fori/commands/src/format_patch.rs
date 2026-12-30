@@ -450,8 +450,13 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--name-only" | b"--name-status" | b"--check" => {
                 return Err(Error::invalid(format!("{} does not make sense", arg.to_string_lossy())));
             }
-            b"--numstat" => {
-                // Numstat suppresses the implicit stat, not an explicit one.
+            b"--compact-summary" => {
+                opts.stat = true;
+                opts.summary = false;
+                opts.diff.push(arg.clone());
+            }
+            b"--numstat" | b"--shortstat" | b"--summary" | b"--raw" => {
+                // An explicit format suppresses the implicit stat, not an explicit one.
                 if opts.summary {
                     opts.stat = false;
                 }
@@ -960,11 +965,12 @@ fn series<H: HashKind>(
             }
             let mut patch = Vec::new();
             let mut earlier = Vec::new();
+            let (mut selected, mut patch_start) = (false, None);
             if let Mode::Combined { all_paths, .. } = mode {
                 diff.mail_combined(all_paths)?;
                 diff.merge(&store, minimum, &commit, &mut patch)?;
             } else if mode != Mode::Off {
-                diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
+                (selected, patch_start) = diff.render_mail(&store, minimum, parent, commit.tree, &mut patch)?;
                 if mode == Mode::Separate {
                     for id in commit.parents().skip(1) {
                         let tree = revision::tree(&store, id, &mut scratch)?;
@@ -1020,11 +1026,11 @@ fn series<H: HashKind>(
             budget.charge(body.len())?;
             let mut content = Vec::new();
             let notes = search.display(id, strict)?;
+            // A selected tree opens the diff section even without a printable file patch.
+            let section = selected || !patch.is_empty();
             // Only the original body opens the text part; a generated signoff comes later.
             if opts.multipart.is_some()
-                && (in_body
-                    || !body.is_empty()
-                    || signoff.is_none() && !opts.stat && notes.is_empty() && !patch.is_empty())
+                && (in_body || !body.is_empty() || signoff.is_none() && !opts.stat && notes.is_empty() && section)
             {
                 content.push(b'\n');
             }
@@ -1044,35 +1050,27 @@ fn series<H: HashKind>(
             if let Some((signoff, _)) = &signoff {
                 signoff.append(&mut content, body_start)?;
             }
-            if !notes.is_empty() || opts.stat && !mode.combined() && !patch.is_empty() {
+            if !notes.is_empty() || opts.stat && !mode.combined() && section {
                 content.extend_from_slice(b"---\n");
                 content.extend_from_slice(notes);
             } else if mode.combined()
-                || !patch.is_empty() && (in_body || !body.is_empty() || signoff.is_some() || opts.multipart.is_none())
+                || section && (in_body || !body.is_empty() || signoff.is_some() || opts.multipart.is_none())
             {
                 content.push(b'\n');
             }
-            if !notes.is_empty() && (mode.combined() || !patch.is_empty()) {
+            if !notes.is_empty() && (mode.combined() || section) {
                 content.push(b'\n');
             }
             budget.charge(content.len().saturating_sub(body.len()))?;
             content.try_reserve_exact(patch.len()).map_err(|_| Error::invalid("patch allocation"))?;
             if opts.multipart.is_some() {
-                // Search only the rendered diff, never the user's message or notes.
-                let offset = if patch.is_empty() || patch.starts_with(b"diff --git ") {
-                    0
-                } else {
-                    patch
-                        .windows(12)
-                        .position(|p| p == b"\ndiff --git ")
-                        .map(|i| i + 1)
-                        .ok_or_else(|| Error::unsupported("multipart patch without a file header"))?
-                };
+                let text =
+                    patch.get(..patch_start.unwrap_or(0)).ok_or_else(|| Error::corrupt("invalid mail separator"))?;
                 // Multipart text declares UTF-8 regardless of the requested header encoding.
-                if recode && (!content.is_ascii() || !patch[..offset].is_ascii()) {
+                if recode && (!content.is_ascii() || !text.is_ascii()) {
                     return Err(Error::unsupported("non-ASCII multipart text with legacy output"));
                 }
-                splits.push(content.len().saturating_add(offset));
+                splits.push((content.len().saturating_add(text.len()), patch_start.is_some()));
             }
             message_info.push(merges::Letter { first_line, eight_bit, author, prefix: content.len(), earlier });
             content.extend_from_slice(&patch);
@@ -1333,11 +1331,10 @@ fn series<H: HashKind>(
             }
             if let Some(mime) = mime {
                 let name = names.get(index).ok_or_else(|| Error::invalid("missing patch filename"))?;
-                let (text, patch) = splits
-                    .pop()
-                    .and_then(|offset| content.split_at_checked(offset))
-                    .ok_or_else(|| Error::invalid("missing MIME part"))?;
-                mime.write(&mut header, if opts.stat && !patch.is_empty() { name } else { &[] }, text, patch)?;
+                let (offset, separate) = splits.pop().ok_or_else(|| Error::invalid("missing MIME part"))?;
+                let (text, patch) =
+                    content.split_at_checked(offset).ok_or_else(|| Error::invalid("invalid MIME offset"))?;
+                mime.write(&mut header, if separate { name } else { &[] }, text, patch)?;
             } else {
                 header.extend_from_slice(&content);
             }

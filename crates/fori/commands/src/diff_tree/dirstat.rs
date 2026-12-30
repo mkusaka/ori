@@ -34,6 +34,10 @@ fn threshold(value: &[u8]) -> Option<usize> {
 }
 
 impl Settings {
+    pub(super) fn by_line(self) -> bool {
+        matches!(self.measure, Measure::Lines)
+    }
+
     pub(super) fn option(&mut self, arg: &[u8]) -> Result<bool> {
         let params = match arg {
             b"--dirstat" => b"".as_slice(),
@@ -124,9 +128,20 @@ impl Directories {
         new: &[u8],
         filesystem: bool,
     ) {
+        self.add(path, settings.damage(stat, old, new, filesystem));
+    }
+
+    pub(super) fn tree(&mut self, settings: Settings, path: &[u8]) {
+        // A changed tree has no line counts, but contributes the minimum
+        // damage of one in both file and change mode.
+        if !settings.by_line() {
+            self.add(path, 1);
+        }
+    }
+
+    fn add(&mut self, path: &[u8], weight: usize) {
         let start = self.paths.len();
         self.paths.extend_from_slice(path);
-        let weight = settings.damage(stat, old, new, filesystem);
         self.total = self.total.saturating_add(weight);
         self.rows.push((start..self.paths.len(), weight));
     }

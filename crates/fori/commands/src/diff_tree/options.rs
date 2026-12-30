@@ -174,6 +174,7 @@ pub(super) struct Options {
     pub combined_tree: bool,
     pub combined_paths: bool,
     pub show_trees: bool,
+    pub content_exit: bool,
     pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
@@ -459,6 +460,9 @@ impl Options {
     }
     pub(super) fn summary(&self) -> bool {
         self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
+    }
+    pub(super) fn content_filter(&self) -> bool {
+        self.content_exit || !self.ignored.is_empty() || self.unified.diff.whitespace != Whitespace::Exact
     }
     pub(super) fn bodies(&self) -> bool {
         self.patch
@@ -1031,6 +1035,8 @@ impl Options {
         words.compile(ctx, config, &mut options)?;
         options.pickaxe = search.compile(!options.find_objects.is_empty(), options.pickaxe_all)?;
         options.pickaxe_all &= options.pickaxe.is_some();
+        options.recursive |= options.pickaxe.is_some();
+        options.content_exit = external && options.exit;
         let no_output = suppressed
             && !options.patch
             && !options.summary()
@@ -1103,14 +1109,8 @@ impl Options {
                 .collect();
             options.order = (!order.is_empty()).then_some(order);
         }
-        if options.show_trees
-            && options.find_objects.is_empty()
-            && (options.patch
-                || options.summary()
-                || options.detection != Detection::Off
-                || options.tree_levels.is_some())
-        {
-            return Err(Error::unsupported("recursive tree entries with patch, stat, rename or depth options"));
+        if options.show_trees && options.tree_levels.is_some() {
+            return Err(Error::unsupported("recursive tree entries with depth options"));
         }
         if options.combined_paths
             && (!options.combined_tree || revs.len() != 1 || options.detection == Detection::Copies)

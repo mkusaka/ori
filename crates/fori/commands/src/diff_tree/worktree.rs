@@ -309,7 +309,7 @@ pub(super) fn compare<H: HashKind>(
                     let tip = if e.mode == 0o160000
                         && let Some(links) = &output.links
                     {
-                        links.inspect::<H>(path, ignore, &mut plans.children)?.map(|(id, state)| {
+                        links.inspect::<H>(path, ignore, output.opts, &mut plans.children)?.map(|(id, state)| {
                             dirty = state;
                             id
                         })

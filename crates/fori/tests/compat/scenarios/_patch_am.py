@@ -372,6 +372,48 @@ def output_peer(repo, client, action, trailing):
     assert (repo.root / 'input').read_bytes() == b'right\n'
 
 
+def external_child(repo, client):
+    from scenarios.nested import external_gitdir
+    list(external_gitdir(repo))
+    index = repo.base / 'external/.git/index'
+
+    def image():
+        st = index.stat()
+        assert not index.with_name('index.lock').exists()
+        return st.st_dev, st.st_ino, st.st_mtime_ns, index.read_bytes()
+
+    before = image()
+    expected = repo.call(repo.git, ['--no-optional-locks', 'diff', '-p'])
+    assert expected[0] == 0 and b'-dirty' in expected[1]
+    assert repo.call(client, ['diff', '-p']) == expected and image() == before
+
+    def refused():
+        code, out, err = repo.call(client, ['diff', '-p'])
+        assert code == 128 and not out and err and image() == before, (code, out, err)
+
+    # Refuse helper-capable scans before a filter can cause a side effect.
+    repo.write('sub/.gitattributes', b'f filter=probe\n')
+    repo.setup('-C', 'sub', 'config', 'filter.probe.clean', 'echo started > ran; cat')
+    refused()
+    assert not (repo.root / 'sub/ran').exists()
+    repo.setup('-C', 'sub', 'config', '--unset', 'filter.probe.clean')
+    repo.setup('-C', 'sub', 'config', 'core.fsmonitor', './monitor')
+    repo.write('sub/monitor', b'#!/bin/sh\necho started > ran\n').chmod(0o755)
+    refused()
+    assert not (repo.root / 'sub/ran').exists()
+    repo.setup('-C', 'sub', 'config', '--unset', 'core.fsmonitor')
+    link = repo.root / 'sub/.git'
+    link.rename(link.with_name('saved'))
+    link.symlink_to('saved')
+    refused()
+    link.unlink()
+    link.with_name('saved').rename(link)
+    # Restoring the bytes with a different stat would require a real refresh.
+    os.utime(repo.write('sub/f', b'one\n'), (1577880100,) * 2)
+    assert repo.call(client, ['--no-optional-locks', 'diff', '-p']) == (0, b'', b'')
+    refused()
+
+
 def output_guard(repo, client):
     a = repo.write('left/a', b'one\n')
     repo.write('right/a', b'two\n')
@@ -1267,6 +1309,7 @@ if __name__ == '__main__':
         foreign_mail(Repo(Path(directory) / 'foreign', args.upstream, 'sha256-reftable'), client)
         rule_preflight(Repo(Path(directory) / 'rules', args.upstream, 'sha1-files'), client)
         split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
+        external_child(Repo(Path(directory) / 'external-child', args.upstream, 'sha1-files'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)

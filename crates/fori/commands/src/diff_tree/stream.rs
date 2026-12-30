@@ -3,7 +3,6 @@
 use super::{Batches, Command, Options, Output, Queue, Render, gitlinks, top_level};
 use crate::{Context, ExitStatus, output_error, revision, stage};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::tree_to_tree_with_limit;
 use fori_history::Commit;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read};
@@ -34,9 +33,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--stdin" => (),
             b"--always" => always = true,
-            b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-z" | b"--root" | b"--raw"
-            | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev" | b"--no-abbrev" | b"--quiet"
-            | b"--exit-code" => flags.push(arg.clone()),
+            b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-t" | b"-z" | b"--root"
+            | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev" | b"--no-abbrev"
+            | b"--quiet" | b"--exit-code" => flags.push(arg.clone()),
             value if value.starts_with(b"--abbrev=") => flags.push(arg.clone()),
             _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
         }
@@ -153,7 +152,7 @@ fn render<H: HashKind>(
             }
         };
         if opts.recursive {
-            tree_to_tree_with_limit(&stage::Store(&store), before, Some(after), opts.max_depth, |c| output.push(c))?;
+            opts.walk(&stage::Store(&store), before, Some(after), |c| output.push(c))?;
         } else {
             top_level(&store, before, Some(after), |c| output.push(c))?;
         }

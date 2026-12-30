@@ -20,6 +20,8 @@ pub(super) struct Render {
     pub(super) selecting: bool,
     picked: bool,
     pub(super) suppressed: bool,
+    pub(super) selected: bool,
+    pub(super) patch_start: Option<usize>,
     status_hit: bool,
     pub omitted: std::collections::HashSet<usize>,
     pub moves: super::colour::moved::Buffer,
@@ -192,6 +194,25 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut rewritten;
+        // A tree participates in raw output and summaries, but has no file
+        // contents to check, convert, count or emit as a patch.
+        if file.pair.directory() {
+            if opts.pickaxe.is_some() {
+                return Err(fori_core::Error::invalid("unable to read files to diff"));
+            }
+            self.suppressed = true;
+            let path = opts.display_path(file.path);
+            if !opts.content_filter() && !opts.quiet && opts.names != Names::None {
+                let from = file.from.map(|p| opts.display_path(p));
+                File { path, from, ..file }.names(opts, &mut self.raw)?;
+            }
+            if let Some(settings) = opts.dirstat
+                && file.pair.old.id != file.pair.new.id
+            {
+                self.directories.tree(settings, path);
+            }
+            return Ok(!opts.content_filter());
+        }
         let file = if opts.break_rewrites && !opts.filesystem && !opts.queue_rewrites() && file.pair.rewrite_candidate()
         {
             rewritten = file.pair.clone();

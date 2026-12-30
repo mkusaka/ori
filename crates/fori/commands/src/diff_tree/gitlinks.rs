@@ -120,20 +120,47 @@ impl<'a> Links<'a> {
         &self,
         path: &[u8],
         ignore: Ignore,
+        opts: &Options,
         pending: &mut Vec<ChildRefresh<H>>,
     ) -> Result<Option<(Id<H>, [u8; 2])>> {
         use fori_work::Untracked;
         let mut sink = std::io::sink();
         let Some(ctx) = self.child(path, &mut sink)? else { return Ok(None) };
-        if self.refresh_children && ignore != Ignore::Dirty {
-            crate::submodule::children::check_refresh(self.repo, &ctx.repo, path)?;
+        // Only defer the external-location refusal, never a layout or mapping
+        // error. The read-only scan must not start helpers or descend again.
+        let mut denied = None;
+        if self.refresh_children
+            && ignore != Ignore::Dirty
+            && let Err(err) = crate::submodule::children::check_refresh(self.repo, &ctx.repo, path)
+        {
+            if !matches!(err.reason(), fori_core::Reason::Unsupported(s) if s == "external submodule refresh")
+                || self.command != Command::Diff
+                || opts.submodule != super::options::Submodule::Short
+                || opts.drivers.is_some()
+                || crate::submodule::children::partial(&ctx.repo)
+                || ctx
+                    .repo
+                    .config
+                    .entries()
+                    .any(|(_, key, _)| matches!(key, b"core.fsmonitor" | b"fori.watch") || key.starts_with(b"filter."))
+            {
+                return Err(err);
+            }
+            denied = Some(err);
         }
-        let Some(head) = crate::revision::head::<H>(&ctx.repo.layout)?.id else { return Ok(None) };
+        let Some(head) = crate::revision::head::<H>(&ctx.repo.layout)?.id else { return denied.map_or(Ok(None), Err) };
         if ignore == Ignore::Dirty {
             return Ok(Some((head, *b"..")));
         }
         let store = ctx.objects::<H>()?;
         let base = crate::ls_files::snapshot(&ctx.repo)?;
+        if denied.is_some() {
+            for slot in base.index.slots() {
+                if base.index.entry(slot)?.mode == 0o160000 {
+                    return Err(Error::unsupported("nested external submodule scan"));
+                }
+            }
+        }
         let mut modified = b'.';
         crate::stage::changes(&store, Some(head), &base.index, false, |_| {
             modified = b'M';
@@ -151,6 +178,9 @@ impl<'a> Links<'a> {
         // The child status invoked by diff also refreshes its index, including
         // marking stat-identical dirty files racy. Do not lock during inspection.
         if self.refresh_children && !updates.is_empty() && crate::working::check_write_config(&ctx).is_ok() {
+            if let Some(err) = denied {
+                return Err(err);
+            }
             pending.push(ChildRefresh { repo: ctx.repo, cwd: ctx.cwd, base, updates });
         }
         Ok(Some((head, [modified, untracked])))

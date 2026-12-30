@@ -30,6 +30,10 @@ pub(crate) struct Pair<H: HashKind> {
 }
 
 impl<H: HashKind> Pair<H> {
+    pub(super) fn directory(&self) -> bool {
+        self.old.mode == fori_diff::DIRECTORY || self.new.mode == fori_diff::DIRECTORY
+    }
+
     // A rewrite replaces one path. Blob and filesystem comparisons can have two labels.
     pub(super) fn rewrite_candidate(&self) -> bool {
         self.from.is_none() && self.status == b'M' && self.old.mode & 0o170000 == 0o100000 && self.old.id != self.new.id

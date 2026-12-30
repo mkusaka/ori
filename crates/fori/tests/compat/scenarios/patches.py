@@ -2443,6 +2443,130 @@ def diff_objects(r):
         yield step('diff-tree', '-r', '--name-status', 'HEAD', *flags)
 
 
+def directory_series(r):
+    r.write('a', b'base\n')
+    r.write('dir/n/file', b'old\n')
+    r.write('dir/b', b'unchanged\n')
+    r.write('gone/f', b'gone\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'base')
+    r.setup('rm', '-qr', 'gone')
+    r.write('a', b'changed\n')
+    r.write('dir/n/file', b'new\n')
+    r.write('fresh/file', b'fresh\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'update')
+
+
+def directory_objects(r):
+    directory_series(r)
+    for obj in ('HEAD:dir', 'HEAD:dir/n', 'HEAD:fresh', 'HEAD^:gone'):
+        flag = '--find-object=' + obj
+        yield step('diff', '--stat', '-p', flag, 'HEAD^', 'HEAD')
+        yield step('diff-tree', '--summary', '-p', flag, 'HEAD')
+        yield step('diff-tree', '--check', flag, 'HEAD')
+        yield step('diff', '-R', '--raw', '-p', flag, 'HEAD^', 'HEAD')
+
+
+def directory_records(r):
+    directory_series(r)
+    for flags in (('--numstat', '-z'), ('--shortstat',), ('--raw', '-z'), ('--raw', '--stat'),
+                  ('--stat', '-z'), ('--summary',), ('--dirstat=lines',)):
+        yield step('diff-tree', '-p', '--line-prefix=|', '--find-object=HEAD:dir', *flags, 'HEAD')
+        yield step('diff', '-p', '--find-object=HEAD:fresh', *flags, 'HEAD^', 'HEAD')
+
+
+def directory_status(r):
+    directory_series(r)
+    for flags in (('-p',), ('--raw',), ('--name-status',), ('--stat',), ('-p', '--no-ext-diff'),
+                  ('-p', '--ext-diff'), ('-p', '-w'), ('-p', '-Inew')):
+        yield step('diff', '--exit-code', '--find-object=HEAD:dir', *flags, 'HEAD^', 'HEAD')
+        yield step('diff-tree', '--exit-code', '--find-object=HEAD:dir', *flags, 'HEAD')
+
+
+def directory_patches(r):
+    directory_series(r)
+    for flags in (('-p',), ('--raw', '-p'), ('--stat', '-p'), ('--summary', '-p'), ('--check',),
+                  ('--stat', '-p', '--diff-filter=A'), ('--name-status', '-w'), ('--numstat', '-p', '-z')):
+        yield step('diff-tree', '-t', *flags, 'HEAD')
+        yield step('diff-tree', '-t', '-M', *flags, 'HEAD^', 'HEAD')
+
+
+def directory_weights(r):
+    directory_series(r)
+    for flag in ('--dirstat=files', '--dirstat=files,cumulative', '--dirstat=lines', '--dirstat=changes'):
+        yield step('diff-tree', '-t', '-p', flag, 'HEAD')
+        yield step('diff', '--find-object=HEAD:dir/n', '-p', flag, 'HEAD^', 'HEAD')
+        yield step('diff', '--find-object=HEAD:dir', '--find-object=HEAD:dir/n/file', '-p', flag, 'HEAD^', 'HEAD')
+
+
+def directory_moves(r):
+    directory_series(r)
+    r.setup('mv', 'dir', 'moved')
+    r.setup('rm', '-qr', 'fresh')
+    r.write('fresh', b'now-file\n')
+    r.write('moved/a', b'new\n')
+    r.write('copy/file', b'fresh\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'move')
+    for flags in (('--name-status',), ('--summary', '-p'), ('--numstat', '-z'), ('--raw', '--stat', '-p')):
+        yield step('diff-tree', '-t', '-M', *flags, 'HEAD')
+        yield step('diff', '--find-object=HEAD:moved/n', *flags, 'HEAD^', 'HEAD')
+        yield step('diff-tree', '-t', '-C', '--diff-filter=R', *flags, 'HEAD')
+
+
+def directory_stream(r):
+    directory_series(r)
+    tip = r.setup('rev-parse', 'HEAD')
+    trees = r.setup('rev-parse', 'HEAD^{tree}', 'HEAD^:').splitlines()
+    data = tip + b'between\n' + b' '.join(trees) + b'\n' + tip
+    for flags in (('--raw',), ('--name-status', '-z'), ('-p',), ('--raw', '-p'), ('--name-only', '--no-commit-id')):
+        yield step('diff-tree', '--stdin', '-t', *flags, data=data)
+
+
+def directory_pickaxe(r):
+    directory_series(r)
+    # A recursive search is implicit even without -r, including in raw mode.
+    for search in ('-Snew', '-Gold', '-Sabsent'):
+        yield step('diff-tree', search, 'HEAD')
+        yield step('diff-tree', search, '--name-status', 'HEAD^', 'HEAD')
+        yield step('diff-tree', search, '-s', '--exit-code', 'HEAD')
+        yield step('diff-tree', '-t', search, 'HEAD')
+
+
+def directory_selection(r):
+    directory_series(r)
+    for flags in (('--find-object=HEAD:dir',), ('--find-object=HEAD:dir', '-I.'),
+                  ('--find-object=HEAD:a', '-I.'), ('--find-object=HEAD:dir', '-w'),
+                  ('--find-object=HEAD:dir', '--find-object=HEAD:dir/n/file')):
+        yield step('log', '-1', '--format=%s', '-p', '--stat', *flags)
+        yield step('diff-tree', '--stat', '-p', *flags, 'HEAD')
+
+
+def mail_directory_objects(r):
+    directory_series(r)
+    for obj in ('HEAD:dir', 'HEAD:fresh', 'HEAD^:gone'):
+        for flags in ((), ('--no-stat',), ('--stat',), ('--raw',), ('--shortstat',), ('--summary',)):
+            yield step('format-patch', '--stdout', '-1', '--find-object=' + obj, *flags)
+
+
+def mail_directory_parts(r):
+    directory_series(r)
+    # A stat separator opens the patch part even when no file hunk follows.
+    for obj in ('HEAD:dir', 'HEAD:fresh', 'HEAD:dir/n/file'):
+        for flags in (('--attach=part',), ('--inline=part', '--no-stat'), ('--attach=part', '--summary'),
+                      ('--inline=part', '--numstat'), ('--attach=part', '--raw'), ('--inline=part', '--stat', '-I.')):
+            yield step('format-patch', '--stdout', '-1', '--find-object=' + obj, *flags)
+
+
+def mail_sections(r):
+    directory_series(r)
+    for flags in (('--summary', '--stat'), ('--summary', '--numstat'), ('--raw', '--stat'),
+                  ('--shortstat', '--summary'), ('--compact-summary',), ('--no-stat', '--summary')):
+        yield step('format-patch', '--stdout', '-1', *flags)
+        yield step('format-patch', '--stdout', '-1', '--find-object=HEAD:fresh/file', *flags)
+
+
 def diff_pickaxe_lines(r):
     for text in (b'old', b'new'):
         r.write('a', b'before\n' + text + b'\nafter\n')
@@ -5223,6 +5347,18 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-pickaxe-conflicts': mail_pickaxe_conflicts,
          'patches.mail-objects': mail_objects,
          'patches.diff-objects': diff_objects,
+         'patches.directory-objects': directory_objects,
+         'patches.directory-records': directory_records,
+         'patches.directory-status': directory_status,
+         'patches.directory-patches': directory_patches,
+         'patches.directory-weights': directory_weights,
+         'patches.directory-moves': directory_moves,
+         'patches.directory-stream': directory_stream,
+         'patches.directory-pickaxe': directory_pickaxe,
+         'patches.directory-selection': directory_selection,
+         'patches.mail-directory-objects': mail_directory_objects,
+         'patches.mail-directory-parts': mail_directory_parts,
+         'patches.mail-sections': mail_sections,
          'patches.diff-pickaxe-lines': diff_pickaxe_lines,
          'patches.mail-detection': mail_detection,
          'patches.mail-copy-modes': mail_copy_modes,
