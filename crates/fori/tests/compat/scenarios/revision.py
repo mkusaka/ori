@@ -499,6 +499,17 @@ def empty_head_log(r):
     yield step('log', '-g', '--format=%gD:%gs', 'HEAD')
 
 
+def empty_head_selectors(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('reflog', 'expire', '--expire=all', 'HEAD')
+    for cmd in (('log', '-g', '--format=%gD:%gs'), ('rev-list', '-g', '--count')):
+        for target in ('HEAD', 'HEAD@{0}', 'HEAD@{1}', 'HEAD@{2023-11-14 22:13:21 +0000}'):
+            yield step(*cmd, target)
+    r.setup('reflog', 'drop', 'HEAD')
+    yield step('reflog', 'show', '--format=%gD:%gs', 'HEAD@{1}')
+
+
 def reflog_limits(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -3940,6 +3951,7 @@ cases = {
     'revision.reflog-patches': reflog_patches,
     'revision.reflog-limits': reflog_limits,
     'revision.empty-head-log': empty_head_log,
+    'revision.empty-head-selectors': empty_head_selectors,
     'revision.bisect-gitlink': bisect_gitlink,
     'revision.everyday': everyday,
     'revision.release-history': release_history,

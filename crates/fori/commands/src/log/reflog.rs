@@ -450,7 +450,18 @@ fn display<H: HashKind>(
                         && full.strip_prefix(b"refs/heads/") != Some(label)));
             let full = if dwim && !own { target.name } else { full };
             let label = if dwim { full.as_slice() } else { label };
-            let log = walk_log(RefName::new(&full)?, !stash_list || start.unwrap_or(0) == 0)?;
+            // refs.c:read_ref_at validates historical selectors before the walk can
+            // follow an empty symbolic log. A missing log and @{0} still fall back.
+            let historical = start.is_some_and(|n| n != 0) || cutoff.is_some();
+            let log = if own && historical && !stash_list {
+                let log = refs.reflog(RefName::new(&full)?)?;
+                if log.entries().next().is_none() {
+                    return Err(Error::invalid(format!("log for {} is empty", String::from_utf8_lossy(&full))));
+                }
+                Some(log)
+            } else {
+                walk_log(RefName::new(&full)?, !stash_list || start.unwrap_or(0) == 0)?
+            };
             if let Some(n) = start.filter(|&n| n != 0)
                 && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
             {
