@@ -31,6 +31,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_add_preflight()?;
         Fixture::new(hash)?.worktree_move_preflight()?;
         Fixture::new(hash)?.worktree_search_parent()?;
+        Fixture::new(hash)?.worktree_blocked_destination()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -765,6 +766,86 @@ echo post >>.git/seen"#,
         for path in ["parent/moved", "parent/added"] {
             assert_eq!(self.setup(&["-C", path, "show", ":a"])?.stdout, b"one\n");
         }
+        // Neither a same-parent rename with the same link nor an in-place
+        // registration without a checkout requires writing the other directory.
+        fs::set_permissions(parent.join("moved"), fs::Permissions::from_mode(0o555))?;
+        self.driver(&["worktree", "move", "parent/moved", "parent/again"])?;
+        fs::set_permissions(parent.join("again"), fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(parent.join("empty"))?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))?;
+        let added = self.driver(&["worktree", "add", "--no-checkout", "--detach", "parent/empty"]);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+        added?;
+        assert!(parent.join("empty/.git").is_file());
+        Ok(())
+    }
+
+    fn worktree_blocked_destination(&self) -> Test {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        self.setup(&["branch", "saved"])?;
+        self.setup(&["commit", "--allow-empty", "-qm", "next"])?;
+        self.setup(&["worktree", "add", "-q", "--detach", "parent/held"])?;
+        self.setup(&["worktree", "add", "-q", "--detach", "from/source"])?;
+        self.write("parent/held/pending", b"private staging\n")?;
+        self.setup(&["-C", "parent/held", "add", "pending"])?;
+        let parent = self.dir.join("parent");
+        let target = parent.join("held");
+        fs::rename(&target, self.dir.join("offline"))?;
+        let files = [".git/config", ".git/worktrees/held/index", ".git/worktrees/held/gitdir", "from/source/.git"];
+        let snapshot = || -> Test<Vec<_>> {
+            files
+                .iter()
+                .map(|p| {
+                    let file = self.dir.join(p);
+                    Ok((file.metadata()?.ino(), fs::read(file)?))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let tip = self.setup(&["rev-parse", "saved"])?.stdout;
+        let refuse = |args: &[&str]| -> Test {
+            let out = self.command(true)?.args(["-c", "core.configLockTimeout=0", "worktree"]).args(args).output()?;
+            assert_eq!(out.status.code(), Some(128), "{args:?}: {out:?}");
+            assert_eq!(snapshot()?, before, "{args:?}");
+            assert_eq!(self.setup(&["rev-parse", "saved"])?.stdout, tip);
+            Ok(())
+        };
+        let reset = ["add", "-f", "--relative-paths", "-B", "saved", "parent/held", "HEAD"];
+        let moved = ["move", "-f", "--relative-paths", "from/source", "parent/held"];
+        fs::remove_dir(&parent)?;
+        symlink("missing", &parent)?;
+        refuse(&reset)?;
+        assert!(parent.is_symlink());
+        fs::remove_file(&parent)?;
+        fs::create_dir(&parent)?;
+        self.write(".git/config.lock", b"peer\n")?;
+        refuse(&reset)?;
+        refuse(&["add", "-f", "--relative-paths", "--detach", "parent/held"])?;
+        refuse(&moved)?;
+        assert_eq!(fs::read(self.dir.join(".git/config.lock"))?, b"peer\n");
+        fs::remove_file(self.dir.join(".git/config.lock"))?;
+        for (name, args) in [
+            ("parent", reset.as_slice()),
+            ("parent", &moved),
+            ("from", &moved),
+            ("from/source", &moved),
+            (".git/config", &reset),
+            ("parent/held", &reset),
+        ] {
+            let path = self.dir.join(name);
+            if path == target {
+                fs::create_dir(&path)?;
+            }
+            let original = path.metadata()?.permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(original.mode() & !0o222))?;
+            if rustix::fs::access(&path, rustix::fs::Access::WRITE_OK).is_err() {
+                refuse(args)?;
+            }
+            fs::set_permissions(&path, original)?;
+        }
+        fs::remove_dir(target)?;
+        self.driver(&["worktree", "repair", "offline"])?;
+        assert_eq!(self.setup(&["-C", "offline", "show", ":pending"])?.stdout, b"private staging\n");
         Ok(())
     }
 

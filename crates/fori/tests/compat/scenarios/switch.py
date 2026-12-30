@@ -2414,6 +2414,34 @@ def worktree_selection_negate(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_relative_tracking(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    r.setup('worktree', 'add', '-q', '--detach', '../held')
+    (r.base / 'held').rename(r.base / 'offline')
+    yield step('worktree', 'add', '-f', '--relative-paths', '--track', '-b', 'topic', '../held', 'origin/topic')
+    for key, value in [('core.repositoryformatversion', b'1'), ('extensions.relativeWorktrees', b'true'),
+                       ('branch.topic.remote', b'origin'), ('branch.topic.merge', b'refs/heads/topic')]:
+        assert r.setup('config', '--local', '--get-all', key).splitlines() == [value]
+    assert (r.base / 'held/.git').read_bytes().startswith(b'gitdir: ../')
+    assert r.setup('-C', '../held', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'origin/topic')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_relative_parents(r):
+    seed(r)
+    (r.base / 'folder').mkdir()
+    (r.base / 'alias').symlink_to('folder')
+    yield step('worktree', 'add', '-q', '--detach', '--relative-paths', '../alias/missing/deep/linked')
+    linked = r.base / 'folder/missing/deep/linked'
+    assert linked.joinpath('a').read_bytes() == b'first\n'
+    assert r.setup('-C', '../alias/missing/deep/linked', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    yield step('worktree', 'move', '--relative-paths', 'linked', '../folder/next')
+    assert r.setup('-C', '../folder/next', 'show', ':a') == b'first\n'
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_destination_reuse(r):
     seed(r)
     folder = r.base / 'folder'
@@ -5041,6 +5069,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.move-prefix': worktree_move_prefix,
          'worktree.selection-end': worktree_selection_end, 'worktree.selection-help': worktree_selection_help,
          'worktree.selection-negate': worktree_selection_negate,
+         'worktree.relative-tracking': worktree_relative_tracking,
+         'worktree.relative-parents': worktree_relative_parents,
          'worktree.destination-reuse': worktree_destination_reuse,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.literal-suffix': worktree_literal_suffix,

@@ -956,6 +956,58 @@ def destination_peer(base, trace, table, command, change):
     print('Verified destination peer', 'reftable' if table else 'files', command, change, flush=True)
 
 
+def relative_format_peer(base, trace, table, command, enabled=False):
+    r = Repo(base, FORI, trace, table)
+    if enabled:
+        r.git('config core.repositoryformatversion 1')
+        r.git('config extensions.relativeWorktrees true')
+    r.git('worktree add -q --detach ../held HEAD')
+    (base/'held/pending').write_bytes(b'private staging\n')
+    r.git('-C ../held add pending')
+    (base/'held').rename(base/'offline')
+    index = r.dot/'worktrees/held/index'
+    config = r.dot/'config'
+    saved = []
+
+    def image(path):
+        return path.stat().st_ino, path.read_bytes()
+
+    original = image(index)
+    if command == 'move':
+        r.git('worktree add -q --detach ../source HEAD')
+        argv = 'worktree move -f --relative-paths ../source ../held'
+    else:
+        argv = 'worktree add -f --relative-paths --detach ../held HEAD'
+    peer = 'config extensions.relativeWorktrees false' if enabled else 'config worktree.useRelativePaths false'
+    result = r.overlap(argv, 'after-create worktrees/held/index.lock', peer,
+                       pause_candidate=True, held=['worktrees/held/gitdir.lock', 'worktrees/held/index.lock'],
+                       receipt=lambda: saved.append(image(config)), success=(False, True))
+    check(result == (128, 0) and not r.errors, (command, result, r.errors))
+    check(saved == [image(config)], 'changed peer config during format upgrade')
+    check(image(index) == original and not (base/'held').exists(), 'retired offline checkout')
+    check(r.git('-C ../offline show :pending') == b'private staging', 'lost staged file')
+    if command == 'move':
+        check(r.git('-C ../source rev-parse HEAD').decode() == r.b, 'moved source')
+    check(not list(r.dot.rglob('*.lock')), 'leaked format or registration lock')
+    if not table and not enabled:
+        # On a clean retry, the first rename must publish both keys, and the
+        # offline index must still exist until the format change succeeds.
+        retry = base/'retry'
+        retry.mkdir()
+
+        def draft():
+            for key, value in [('core.repositoryformatversion', b'1'), ('extensions.relativeWorktrees', b'true')]:
+                check(r.git('config --file .git/config.lock --get-all ' + key) == value, ('incomplete draft', key))
+            check(image(index) == original, 'retired before format publication')
+
+        result = r.overlap(argv, 'rename repo/.git/config', 'rev-parse HEAD', pause_candidate=True,
+                           held=['config.lock'], receipt=draft, gate_dir=retry)
+        check(result == (0, 0) and not r.errors, (command, result, r.errors))
+        check(r.git('-C ../held rev-parse HEAD').decode() == r.b, 'missing relative checkout')
+        check(not list(r.dot.rglob('*.lock')), 'leaked retry lock')
+    r.git('fsck --full --strict')
+
+
 def retire_refs(base, trace, table):
     prune = 'worktree prune --expire 2.days.ago'
     private = 'update-ref refs/worktree/peer HEAD^'
@@ -1041,6 +1093,8 @@ def retire_refs(base, trace, table):
     check(not list((r.dot/'worktrees/linked').rglob('*.lock')), 'leaked refresh lock')
     r.git('fsck --full --strict')
     for command in ('add', 'move'):
+        relative_format_peer(base/command/'format', trace, table, command)
+        relative_format_peer(base/command/'enabled', trace, table, command, enabled=True)
         for change in ('create', 'create-file', 'replace', 'populate', 'parent'):
             destination_peer(base/command/change, trace, table, command, change)
     for change in ('lock', 'source-lock', 'last-rename'):

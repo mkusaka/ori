@@ -11,10 +11,10 @@ use std::{
     path::Path,
 };
 
-pub(super) enum RelativeLinks {
-    Upgrade,
-    Enable,
-    Enabled,
+pub(super) struct RelativeLinks {
+    original: Vec<u8>,
+    enabled: Option<fs::Metadata>,
+    upgrade: bool,
 }
 
 // Repository format comes from the common config alone, never a command
@@ -27,39 +27,56 @@ pub(super) fn link_format(ctx: &Context<'_>, relative: bool) -> Result<Option<Re
     if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(Error::unsupported("relative worktrees without regular config"));
     }
-    let data = fs::read(&file).map_err(|e| Error::io("read repository format", &file, e))?;
+    let (original, metadata) = crate::bounded::Budget::new(16 << 20).regular_file(&file)?;
     let mut local = fori_repo::Config::default();
-    local.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: Some(file) }, &data)?;
+    local.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, &original)?;
     let upgrade = local.integer("core.repositoryformatversion", 0)? == 0;
     if upgrade && local.entries().any(|(_, key, _)| key.starts_with(b"extensions.")) {
         return Err(Error::unsupported("repository format upgrade with extensions"));
     }
-    Ok(Some(if upgrade {
-        RelativeLinks::Upgrade
-    } else if local.boolean("extensions.relativeworktrees", false)? {
-        RelativeLinks::Enabled
-    } else {
-        RelativeLinks::Enable
-    }))
+    let enabled = !upgrade && local.boolean("extensions.relativeworktrees", false)?;
+    if !enabled {
+        rustix::fs::access(&file, rustix::fs::Access::WRITE_OK)
+            .map_err(|e| Error::io("write repository format", &file, e.into()))?;
+    }
+    Ok(Some(RelativeLinks { original, enabled: enabled.then_some(metadata), upgrade }))
 }
 
-pub(super) fn links(
-    ctx: &Context<'_>,
-    format: Option<RelativeLinks>,
-    root: &Path,
-    dir: &Path,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+impl RelativeLinks {
+    // Compare the whole image under config.lock: a new extension can make a
+    // previously safe v0 upgrade invalid even if neither edited key changed.
+    pub(super) fn enable(self, ctx: &Context<'_>) -> Result<()> {
+        use crate::config::{
+            LocalPair::{Check, ReplaceAll},
+            Outcome, Request,
+        };
+        let path = ctx.repo.layout.common_dir.join("config");
+        if let Some(metadata) = self.enabled {
+            return fori_core::verify_file(&path, &metadata, &self.original);
+        }
+        let version = b"core.repositoryformatversion";
+        let pairs = [
+            if self.upgrade { ReplaceAll(version, Some(b"1")) } else { Check(version) },
+            ReplaceAll(b"extensions.relativeWorktrees", Some(b"true")),
+        ];
+        let request = Request::Batch { path: &path, expected: &ctx.repo.config, pairs: &pairs, series: None };
+        let timeout = ctx.repo.config.integer("core.configlocktimeout", 1000)?;
+        let display = path.strip_prefix(&ctx.cwd).unwrap_or(&path);
+        let result =
+            crate::effects::config::apply_locked(&path, request, timeout, display, None, Some(&self.original))?;
+        if result != Outcome::Changed {
+            return Err(Error::invalid("cannot enable relative worktrees"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn links(relative: bool, root: &Path, dir: &Path) -> (Vec<u8>, Vec<u8>) {
     let link = root.join(".git");
-    if let Some(format) = format {
-        if matches!(format, RelativeLinks::Upgrade) {
-            crate::config::set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
-        }
-        if !matches!(format, RelativeLinks::Enabled) {
-            crate::config::set_local(ctx, b"extensions.relativeWorktrees", Some(b"true"))?;
-        }
-        Ok((crate::rev_parse::relative(dir, &link), crate::rev_parse::relative(root, dir)))
+    if relative {
+        (crate::rev_parse::relative(dir, &link), crate::rev_parse::relative(root, dir))
     } else {
-        Ok((link.as_os_str().as_bytes().to_vec(), dir.as_os_str().as_bytes().to_vec()))
+        (link.as_os_str().as_bytes().to_vec(), dir.as_os_str().as_bytes().to_vec())
     }
 }
 
@@ -322,7 +339,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if let Some(leaf) = path.file_name() {
         path = path.with_file_name(leaf);
     }
-    let relative = link_format(ctx, relative)?;
+    let mut format = link_format(ctx, relative)?;
     let inherited = inherited_config(ctx)?;
     let config = &ctx.repo.config;
     // Read before creating the branch or registration. The child must use
@@ -508,6 +525,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     {
         return Err(Error::unsupported("unsafe worktree name"));
     }
+    let stage = checkout && !orphan;
     if orphan {
         branch_name = Some(new_branch(ctx, &*store, create.unwrap_or(basename), false)?);
     } else if let Some(name) = create {
@@ -523,23 +541,35 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
         branch_args.push(name.to_owned());
         branch_args.push(start.to_owned());
+        if format.as_ref().is_some_and(|plan| plan.enabled.is_none()) {
+            // Check lock availability before creating or resetting a branch.
+            crate::config::set_local_checked(ctx, &[crate::config::LocalPair::Check(b"core.repositoryformatversion")])?;
+        }
+        candidate.verify_add(stage)?;
         let status = branch::run(ctx, &branch_args)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
+        // Tracking configuration can legitimately change the common file.
+        format = link_format(ctx, relative)?;
     }
     let common = &ctx.repo.layout.common_dir;
-    if let Some(stale) = candidate.reserve()? {
-        stale.erase_if(|| candidate.verify().map(drop))?;
+    let stale = candidate.reserve()?;
+    candidate.verify_add(stage)?;
+    if let Some(format) = format {
+        format.enable(ctx)?;
+    }
+    if let Some(stale) = stale {
+        stale.erase_if(|| candidate.verify_add(stage).map(drop))?;
     }
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;
-    let existing = candidate.verify()?;
+    let existing = candidate.verify_add(stage)?;
     let reuse_root = existing.is_some();
     let root = pending.prepare(parent, &path, existing)?;
     drop(candidate);
     let link = root.join(".git");
-    let (backlink, target) = links(ctx, relative, &root, pending.dir())?;
+    let (backlink, target) = links(relative, &root, pending.dir());
     pending.connect(link, &backlink, &target)?;
     let dir = pending.dir();
     let (_, shared) = ctx.repo.layout.ref_dirs();

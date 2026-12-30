@@ -173,11 +173,29 @@ impl<'a> Candidate<'a> {
         self.stale.take().map(|plan| plan.reserve(self.force)).transpose()
     }
 
-    pub(super) fn verify(&self) -> Result<Option<fs::Metadata>> {
+    pub(super) fn verify_add(&self, stage: bool) -> Result<Option<fs::Metadata>> {
+        if self.existing.is_some() {
+            writable(&self.root)?;
+        }
+        // A full checkout stages beside the root, even when reusing it.
+        self.verify(stage || self.existing.is_none())
+    }
+
+    fn verify(&self, write_parent: bool) -> Result<Option<fs::Metadata>> {
         let changed = || Error::invalid("worktree destination changed");
         let (base, tail) = super::resolve_prefix(self.path.parent().ok_or_else(changed)?)?;
         if !unchanged(&base, &self.parent) || self.root.parent() != Some(base.join(tail).as_path()) {
             return Err(changed());
+        }
+        // canonicalize also reports ENOENT for a dangling symlink. It is
+        // not a missing directory that create_dir_all can populate.
+        if let Some(first) = tail.iter().next()
+            && !base.join(first).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(changed());
+        }
+        if write_parent {
+            writable(&base)?;
         }
         match &self.existing {
             Some(file) if unchanged(self.path, file) && empty(self.path)? => {
@@ -187,6 +205,12 @@ impl<'a> Candidate<'a> {
             _ => Err(changed()),
         }
     }
+}
+
+fn writable(dir: &Path) -> Result<()> {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    accessat(CWD, dir, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS)
+        .map_err(|e| Error::io("write worktree directory", dir, e.into()))
 }
 
 fn empty(path: &Path) -> Result<bool> {
@@ -445,8 +469,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             {
                 return Err(Error::invalid("worktree ownership changed during repair"));
             }
-            let (backlink, target) = super::add::links(ctx, format.take(), root, dir)?;
-            format = relative.then_some(super::add::RelativeLinks::Enabled);
+            if let Some(format) = format.take() {
+                format.enable(ctx)?;
+            }
+            let (backlink, target) = super::add::links(relative, root, dir);
             repair.publish(backlink, target)?;
             eprintln!("repair: {reason}: {}", label.display());
         }
@@ -510,18 +536,28 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         let (target, label) = move_target(ctx, &wt.root, dest)?;
         // The outgoing link can be relative even when the current config
         // requests absolute links. Both ends must follow the new location.
-        let format = super::add::link_format(
-            ctx,
-            relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?),
-        )?;
+        let relative = relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?);
+        let format = super::add::link_format(ctx, relative)?;
         let mut candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
         let source = OwnedRegistration::take(wt, registration, force)?;
         let stale = candidate.reserve()?;
-        pins.check(wt)?;
-        candidate.verify()?;
         let target = &candidate.root;
-        let (backlink, link) = super::add::links(ctx, format, target, &wt.dir)?;
-        let moved = source.relocate(pins, target, &backlink, stale, || candidate.verify())?;
+        let (backlink, link) = super::add::links(relative, target, &wt.dir);
+        let expected = [b"gitdir: ".as_slice(), &link].concat();
+        let verify = || {
+            writable(wt.root.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?)?;
+            // A different parent changes `..`; a changed gitfile needs .git.lock.
+            if wt.root.parent() != target.parent() || link_data(&wt.root.join(".git"))?.as_deref() != Some(&expected) {
+                writable(&wt.root)?;
+            }
+            candidate.verify(true)
+        };
+        pins.check(wt)?;
+        verify()?;
+        if let Some(format) = format {
+            format.enable(ctx)?;
+        }
+        let moved = source.relocate(pins, target, &backlink, stale, verify)?;
         moved.publish(&link).map_err(|e| {
             Error::invalid(format!(
                 "could not finish worktree move from '{}' to '{}': {e}",
