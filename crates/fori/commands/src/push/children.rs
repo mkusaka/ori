@@ -148,9 +148,24 @@ pub(super) struct Preview<H: HashKind> {
     required: Vec<Id<H>>,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
+    // When the child itself recurses, keep one descendant plan per URL, even if empty.
+    descendants: VecDeque<Plan<H>>,
 }
 
 impl<H: HashKind> Preview<H> {
+    pub(super) fn descendants(
+        &mut self,
+        preview: bool,
+        prepare: impl FnOnce() -> Result<Plan<H>>,
+    ) -> Result<Option<Plan<H>>> {
+        if preview {
+            self.descendants.push_back(prepare()?);
+            return Ok(None);
+        }
+        // Never authorize new work by repeating discovery after an ancestor hook.
+        self.descendants.pop_front().map(Some).ok_or_else(|| Error::invalid("missing recursive push preflight"))
+    }
+
     fn selection(&mut self, rows: &[Row<'_, H>], advertised: &HashMap<&[u8], Id<H>>, preview: bool) -> Result<()> {
         if preview {
             self.selections.push_back(
@@ -256,28 +271,29 @@ impl<H: HashKind> Task<H> {
     }
 }
 
-pub(super) struct Plan<'a, H: HashKind> {
+pub(super) struct Plan<H: HashKind> {
     tasks: Vec<Task<H>>,
     checks: Vec<Task<H>>,
-    request: Request<'a>,
+    request: Request,
 }
 
-struct Request<'a> {
-    name: Option<&'a [u8]>,
-    specs: Vec<&'a [u8]>,
-    options: Vec<&'a [u8]>,
+// The preview's repository and any borrowed configuration are gone at dispatch.
+struct Request {
+    name: Option<Vec<u8>>,
+    specs: Vec<Vec<u8>>,
+    options: Vec<Vec<u8>>,
     depth: usize,
 }
 
-impl<'a, H: HashKind> Plan<'a, H> {
+impl<H: HashKind> Plan<H> {
     pub(super) fn prepare(
         ctx: &Context<'_>,
         objects: &ObjectStore<H>,
         ids: &[Id<H>],
         opts: &Options<'_, H>,
-        name: &'a [u8],
-        specs: Vec<&'a [u8]>,
-        options: &[&'a [u8]],
+        name: &[u8],
+        specs: Vec<&[u8]>,
+        options: &[&[u8]],
     ) -> Result<Self> {
         if opts.depth >= 32 {
             return Err(Error::unsupported("recursive push depth"));
@@ -331,8 +347,13 @@ impl<'a, H: HashKind> Plan<'a, H> {
             tasks.push(Task { path, repo: child.repo, head: Some(head), preview, urls: Vec::new() });
         }
         modules.finish()?;
-        let mut plan =
-            Self { tasks, checks, request: Request { name, specs, options: options.to_vec(), depth: opts.depth + 1 } };
+        let request = Request {
+            name: name.map(<[u8]>::to_vec),
+            specs: specs.into_iter().map(<[u8]>::to_vec).collect(),
+            options: options.iter().map(|v| v.to_vec()).collect(),
+            depth: opts.depth + 1,
+        };
+        let mut plan = Self { tasks, checks, request };
         for task in &mut plan.tasks {
             plan.request.run(ctx, task, true, true)?;
         }
@@ -340,7 +361,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
     }
 }
 
-impl Request<'_> {
+impl Request {
     fn run<H: HashKind>(&self, parent: &Context<'_>, task: &mut Task<H>, dry: bool, preview: bool) -> Result<()> {
         let cwd = task.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
@@ -359,13 +380,13 @@ impl Request<'_> {
         opts.recursion = opts.recursion.for_child(!preview);
         opts.depth = self.depth;
         if !self.options.is_empty() {
-            opts.push_options.clone_from(&self.options);
+            opts.push_options = self.options.iter().map(Vec::as_slice).collect();
         }
         if super::push::<H>(
             &child,
             opts,
-            self.name,
-            self.specs.clone(),
+            self.name.as_deref(),
+            self.specs.iter().map(Vec::as_slice).collect(),
             &mut super::Receipts::default(),
             Some(&mut task.preview),
             &mut task.urls,
@@ -377,7 +398,7 @@ impl Request<'_> {
     }
 }
 
-impl<H: HashKind> Plan<'_, H> {
+impl<H: HashKind> Plan<H> {
     pub(super) fn publish(mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {

@@ -1,4 +1,4 @@
-use super::{Decision, Preview, Request, Row, Task};
+use super::{Decision, Plan, Preview, Request, Row, Task};
 use crate::{revision, submodule::children::context};
 use fori_core::{Id, ObjectKind, Sha1};
 use fori_net::session::push::Update;
@@ -42,6 +42,29 @@ fn recursive_selection_binds_each_destination_to_its_preview() -> Result<(), Box
     Ok(())
 }
 
+#[test]
+fn descendants_use_each_url_preflight_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut preview = Preview::<Sha1>::default();
+    let unexpected = || panic!("repeated descendant discovery");
+    assert!(preview.descendants(false, unexpected).is_err());
+    for spec in [b"first".as_slice(), b"second"] {
+        let request = Request {
+            name: Some(b"origin".to_vec()),
+            specs: vec![spec.to_vec()],
+            options: vec![b"forwarded".to_vec()],
+            depth: 2,
+        };
+        assert!(preview.descendants(true, || Ok(Plan { tasks: Vec::new(), checks: Vec::new(), request }))?.is_none());
+    }
+    for spec in [b"first".as_slice(), b"second"] {
+        let plan = preview.descendants(false, unexpected)?.ok_or("missing saved plan")?;
+        assert_eq!(plan.request.specs, [spec]);
+        assert_eq!(plan.request.options, [b"forwarded"]);
+    }
+    assert!(preview.descendants(false, unexpected).is_err());
+    Ok(())
+}
+
 fn repositories(case: &str) -> std::io::Result<std::path::PathBuf> {
     let root = std::env::temp_dir().join(format!("fori-push-child-{case}-{}", std::process::id()));
     fs::create_dir(&root)?;
@@ -82,7 +105,8 @@ fn child_consumes_the_original_url_check_before_contact() -> Result<(), Box<dyn 
             nested: Vec::new(),
         }],
     };
-    let request = Request { name: Some(b"origin"), specs: vec![b"main"], options: Vec::new(), depth: 1 };
+    let request =
+        Request { name: Some(b"origin".to_vec()), specs: vec![b"main".to_vec()], options: Vec::new(), depth: 1 };
     for changed in ["URL: ../other\n", "URL: ../original\nURL: ../other\n"] {
         fs::write(&legacy, changed)?;
         let error = request.run(&parent, &mut task, false, false).unwrap_err();

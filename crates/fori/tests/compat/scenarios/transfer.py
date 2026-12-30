@@ -8468,6 +8468,83 @@ def push_child_source(r, case):
         assert r.setup('-C', '../child.git', 'rev-parse', 'release^{}').strip() == child
 
 
+def push_option_receipt(r, peer, advertise=True):
+    if advertise:
+        r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n'
+            b'printf "%s|%s|%s\\n" "$GIT_PUSH_OPTION_COUNT" "$GIT_PUSH_OPTION_0" '
+            b'"$GIT_PUSH_OPTION_1" >receipt\n').chmod(0o755)
+
+
+def push_descendants(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    paths = ['.', 'sub']
+    peers = ['../parent.git', '../child.git']
+    for depth in range(2, 4 if case == 'deep' else 3):
+        parent = paths[-1]
+        path = parent+'/nested'
+        peer = f'../leaf{depth}.git'
+        r.setup('init', '-qb', 'main', path)
+        r.setup('-C', path, 'commit', '--allow-empty', '-qm', 'base')
+        r.setup('init', '-q', '--bare', '-b', 'main', peer)
+        r.setup('-C', path, 'remote', 'add', 'origin', '../'*depth+peer)
+        r.setup('-C', path, 'push', '-q', 'origin', 'main')
+        r.setup('-C', parent, 'submodule', 'add', './nested', 'nested')
+        r.setup('-C', parent, 'config', 'push.recurseSubmodules', 'on-demand')
+        paths.append(path)
+        peers.append(peer)
+    leaf = paths[-1]
+    r.setup('-C', leaf, 'commit', '--allow-empty', '-qm', 'leaf')
+    for path in reversed(paths[:-1]):
+        r.setup('-C', path, 'commit', '-qam', 'include child')
+    old = [r.setup('-C', peer, 'rev-parse', 'main') for peer in peers]
+    new = [r.setup('-C', path, 'rev-parse', 'main') for path in paths]
+    for path in paths:
+        r.setup('-C', path, 'branch', 'topic')
+        r.write(path+'/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    action = 'git -C '+leaf+' branch unrelated main^'
+    if case == 'restore':
+        action = f'git -C {leaf} branch -f topic main^ && git -C {leaf} branch -f topic main'
+    elif case == 'packed':
+        action = f'git -C {leaf} pack-refs --all'
+    elif case == 'covered':
+        action = f'git -C {leaf} update-ref refs/remotes/origin/proof main'
+    elif case == 'check':
+        r.setup('-C', 'sub', 'config', 'push.recurseSubmodules', 'check')
+        r.setup('-C', leaf, 'update-ref', 'refs/remotes/origin/proof', 'main')
+    elif case == 'veto':
+        r.write(leaf+'/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\nexit 1\n').chmod(0o755)
+    elif case == 'absorb':
+        r.setup('submodule', 'absorbgitdirs')
+    elif case in ('forward', 'local'):
+        r.setup('-C', 'sub', 'config', 'push.pushOption', 'from child')
+        r.setup('-C', leaf, 'config', 'push.pushOption', 'leaf default')
+        for peer in peers:
+            push_option_receipt(r, peer)
+    r.write('.git/hooks/pre-push', ('#!/bin/sh\ncat >seen\n'+action+'\n').encode()).chmod(0o755)
+    mode = 'only' if case == 'only' else 'on-demand'
+    flags = ['--dry-run'] if case == 'dry' else []
+    if case == 'forward':
+        flags.extend(['-o', 'from parent', '-o', 'last'])
+    yield step('push', '--porcelain', *flags, '--recurse-submodules='+mode, 'origin', 'topic:main')
+    for path, peer, before, after in zip(paths, peers, old, new):
+        skip = path == leaf and case in ('covered', 'check')
+        seen = r.root/path/'seen'
+        if skip:
+            assert not seen.exists()
+        else:
+            assert seen.read_bytes().split() == [b'refs/heads/topic', after.strip(), b'refs/heads/main', before.strip()]
+        sent = not skip and case not in ('veto', 'dry') and not (case == 'only' and path == '.')
+        expected = after if sent else before
+        assert r.setup('-C', peer, 'rev-parse', 'main') == expected
+        assert r.setup('-C', path, 'rev-parse', 'origin/main') == expected
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/unrelated')
+        if case in ('local', 'forward'):
+            options = b'0||\n' if path == '.' else b'1|from child|\n'
+            assert (r.root/peer/'receipt').read_bytes() == (b'2|from parent|last\n' if case == 'forward' else options)
+
+
 def push_child_mode(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -8517,11 +8594,7 @@ def push_child_options(r, mode):
     elif mode == 'dry':
         args.append('--dry-run')
     for peer in ('../child.git', '../parent.git'):
-        if mode != 'unsupported' or peer == '../parent.git':
-            r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
-        r.write(peer + '/hooks/pre-receive', b'#!/bin/sh\ncat >input\n'
-                b'printf "%s|%s|%s\\n" "$GIT_PUSH_OPTION_COUNT" "$GIT_PUSH_OPTION_0" '
-                b'"$GIT_PUSH_OPTION_1" >receipt\n').chmod(0o755)
+        push_option_receipt(r, peer, mode != 'unsupported' or peer == '../parent.git')
     yield step('push', *args, 'origin', 'HEAD:main')
     sent = mode not in ('dry', 'unsupported')
     for src, peer, expected in [('sub', '../child.git', child), ('.', '../parent.git', parent)]:
@@ -11019,6 +11092,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-track-dry-unmapped': lambda r: push_child_tracking(r, 'dry-unmapped'),
          'push.child-only-current': push_child_only_current,
          'push.child-only-current-dry': lambda r: push_child_only_current(r, True),
+         'push.descendants-forward': lambda r: push_descendants(r, 'forward'),
+         'push.descendants-local': lambda r: push_descendants(r, 'local'),
+         'push.descendants-deep': lambda r: push_descendants(r, 'deep'),
+         'push.descendants-restore': lambda r: push_descendants(r, 'restore'),
+         'push.descendants-packed': lambda r: push_descendants(r, 'packed'),
+         'push.descendants-covered': lambda r: push_descendants(r, 'covered'),
+         'push.descendants-check': lambda r: push_descendants(r, 'check'),
+         'push.descendants-veto': lambda r: push_descendants(r, 'veto'),
+         'push.descendants-absorb': lambda r: push_descendants(r, 'absorb'),
+         'push.descendants-only': lambda r: push_descendants(r, 'only'),
+         'push.descendants-dry': lambda r: push_descendants(r, 'dry'),
          'push.child-source-packed': lambda r: push_child_source(r, 'packed'),
          'push.child-source-restore': lambda r: push_child_source(r, 'restore'),
          'push.child-source-wildcard': lambda r: push_child_source(r, 'wildcard'),

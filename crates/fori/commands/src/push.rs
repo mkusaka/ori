@@ -688,7 +688,7 @@ fn push_url<H: HashKind>(
     selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
     receipts: &mut Receipts,
-    child: Option<&mut children::Preview<H>>,
+    mut child: Option<&mut children::Preview<H>>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -1116,7 +1116,7 @@ fn push_url<H: HashKind>(
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
-    if let Some(child) = child {
+    if let Some(child) = child.as_deref_mut() {
         session = checked(session, child.verify(ctx, &rows, &bases, &advertised, opts.preview))?;
     }
     let check_partial = partial && opts.preview;
@@ -1135,15 +1135,22 @@ fn push_url<H: HashKind>(
         }
     }
     let child_plan = if let Some(specs) = child_specs {
-        // A previous nonrecursive push may already have sent the parent
-        // commit but not its child. Include up-to-date tips in the check.
-        let inspect: Vec<_> = rows
-            .iter()
-            .filter(|r| !matches!(r.decision, Decision::Reject(_)) && !r.change.new.is_null())
-            .map(|r| r.change.new)
-            .collect();
-        match children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options) {
-            Ok(plan) => Some(plan),
+        let prepare = || {
+            // A previous nonrecursive push may already have sent the parent
+            // commit but not its child. Include up-to-date tips in the check.
+            let inspect: Vec<_> = rows
+                .iter()
+                .filter(|r| !matches!(r.decision, Decision::Reject(_)) && !r.change.new.is_null())
+                .map(|r| r.change.new)
+                .collect();
+            children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options)
+        };
+        let plan = match child {
+            Some(child) => child.descendants(opts.preview, prepare),
+            None => prepare().map(Some),
+        };
+        match plan {
+            Ok(plan) => plan,
             Err(error) => {
                 session.finish().map_err(transfer::transport_error)?;
                 return Err(error);
