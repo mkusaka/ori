@@ -89,6 +89,7 @@ BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
 BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
 BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
+MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -604,6 +605,25 @@ PROOFS = [
         ("update", BITMAP_EVIDENCE, "*word &= !mask;", "*word &= mask;", "postcondition not satisfied"),
         ("update", BITMAP_EVIDENCE, "*word &= !mask;", "*word = 0;", "postcondition not satisfied"),
         ("update", BITMAP_EVIDENCE, "Some(())\n}", "None\n}", "postcondition not satisfied"),
+    ]),
+    ("F23", "verus", "compat/verify/fori_event.rs", set(), [
+        ("charge", MONITOR_EVENT, "if exact <= *remaining", "if exact < *remaining", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "below <= *remaining - exact", "below < *remaining - exact", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "below <= *remaining - exact", "below <= *remaining", "possible arithmetic underflow/overflow"),
+        ("charge", MONITOR_EVENT, "*remaining -= exact + below;", "*remaining -= exact;", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "*remaining -= exact + below;", "*remaining -= below;", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "return true;", "return false;", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "*words = baseline(count);", "", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "*words = baseline(count);", "*words = baseline(0);", "postcondition not satisfied"),
+        ("charge", MONITOR_EVENT, "false\n}", "true\n}", "postcondition not satisfied"),
+        ("prefix", MONITOR_EVENT, "split_at_checked(len)", "split_at_checked(0)", "postcondition not satisfied"),
+        ("prefix", MONITOR_EVENT, "None | Some(b'/')", "Some(b'/')", "postcondition not satisfied"),
+        ("prefix", MONITOR_EVENT, "Some(b'/')", "Some(b'.')", "postcondition not satisfied"),
+        ("prefix", MONITOR_EVENT, "then_some(head)", "then_some(tail)", "postcondition not satisfied"),
+        ("baseline", MONITOR_EVENT, "vec![u64::MAX;", "vec![0u64;", "postcondition not satisfied"),
+        ("baseline", MONITOR_EVENT, "crate::bitmap::marker::capacity(count)", "count / 64", "postcondition not satisfied"),
+        ("baseline", MONITOR_EVENT, "*last >>= 64 - count % 64;", "*last <<= 64 - count % 64;", "postcondition not satisfied"),
+        ("baseline", MONITOR_EVENT, "*last >>= 64 - count % 64;", "*last >>= count % 64;", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

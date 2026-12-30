@@ -4,7 +4,7 @@ use fori_core::{Error, Result};
 
 mod dirty;
 pub(super) mod evidence;
-mod marker;
+pub(super) mod marker;
 pub(super) mod slot;
 pub(super) use slot::set;
 
@@ -88,13 +88,10 @@ impl Monitor {
         if token.contains(&0) || token.len() > 65535 {
             return Err(Error::invalid("invalid FSMN token"));
         }
-        let mut dirty = vec![u64::MAX; count.div_ceil(64)];
-        if !count.is_multiple_of(64)
-            && let Some(last) = dirty.last_mut()
-        {
-            *last >>= 64 - count % 64;
-        }
-        Ok(Self { version: 2, token: token.to_vec(), dirty })
+        Ok(Self { version: 2, token: token.to_vec(), dirty: super::changes::event::baseline(count) })
+    }
+    pub(super) fn charge(&mut self, count: usize, remaining: &mut usize, exact: usize, below: usize) -> bool {
+        super::changes::event::charge(&mut self.dirty, count, remaining, exact, below)
     }
     pub(super) fn inherit(&mut self, before: &Self) {
         evidence::inherit(&mut self.dirty, &before.dirty);

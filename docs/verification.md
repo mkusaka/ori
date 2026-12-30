@@ -737,6 +737,28 @@ word availability, not the logical end of the last word. The proof does not
 establish token freshness, event completeness, worktree observations or whether
 a particular slot may be declared checked.
 
+### F23 — monitor event boundaries and conservative fallback
+
+`compat/verify/fori_event.rs` imports `crates/fori/index/src/changes/event.rs`,
+F19's `bitmap/marker.rs` and F20's `bitmap/slot.rs`. `Image::after_monitor`
+charges a whole-image scan for each folded event, or the exact and descendant
+row counts for an ordinary event. `charge` accepts an exact fit, subtracts
+both costs and leaves the bitmap unchanged. If their mathematical sum exceeds
+the remaining budget, even on machine overflow, it leaves the budget unchanged
+and replaces all inherited evidence with a fresh dirty bitmap. The caller stops
+processing events and keeps the new token.
+
+The harness composes two charges, checks the folded scan cost and proves with
+the production bit reader that the fallback marks exactly positions below the
+row count. `prefix` supplies a candidate for case-insensitive comparison only
+when the name ends at the requested length or the next byte is a slash. Its
+returned bytes are exactly that prefix. Controls alter charges, skip the reset,
+change component boundaries or corrupt the word count, fill and final mask.
+
+The proof assumes the caller supplies the correct count, costs and event length.
+It does not prove case folding, path validation, directory search, initial budget
+selection, token handling, allocation success or the event loop itself.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

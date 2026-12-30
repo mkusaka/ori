@@ -63,7 +63,7 @@ pub(super) fn decode(word: u64, used: usize, capacity: usize, input: &[u8]) -> O
     ensures ret == (bits + 63) / 64,
 ))]
 #[inline]
-pub(super) fn capacity(bits: usize) -> usize {
+pub(crate) fn capacity(bits: usize) -> usize {
     bits / 64 + (!bits.is_multiple_of(64)) as usize
 }
 
