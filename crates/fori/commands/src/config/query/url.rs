@@ -114,7 +114,7 @@ pub(super) fn get(output: &mut Output<'_, '_>, config: &Config, key: &[u8], url:
     for (field, choice) in selected {
         name.truncate(start);
         name.extend_from_slice(field);
-        if let Row::Value(value) = output.render(choice.source, &name, choice.value)? {
+        if let Row::Value(value) = output.render(Some(choice.source), &name, choice.value)? {
             output.write(choice.source, &name, value.as_deref())?;
         }
     }

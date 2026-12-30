@@ -30,7 +30,8 @@ mod parse;
 mod pathspec;
 mod precompose;
 pub use config::{
-    Config, Scope, Source, boolean as config_boolean, integer as config_integer, unsigned as config_unsigned,
+    Config, ConfigNumberError, Scope, Source, boolean as config_boolean, checked_integer as checked_config_integer,
+    integer as config_integer, unsigned as config_unsigned,
 };
 pub use parse::parse;
 pub use pathspec::{PathMatch, Pathspec, PathspecDefaults};

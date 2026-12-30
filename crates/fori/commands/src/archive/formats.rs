@@ -121,7 +121,7 @@ fn numeric_mask(raw: &[u8]) -> Result<u32> {
     let invalid = |reason: &str| {
         Error::invalid(format!("bad numeric config value '{}' for 'tar.umask': {reason}", String::from_utf8_lossy(raw)))
     };
-    let value = fori_repo::config_integer(raw).map_err(|_| invalid("invalid unit"))?;
+    let value = fori_repo::checked_config_integer(raw).map_err(|e| invalid(e.reason()))?;
     let mask = i32::try_from(value).map_err(|_| invalid("out of range"))?;
     if !(0..=0o7777).contains(&mask) {
         return Err(Error::unsupported("tar.umask outside permission bits"));

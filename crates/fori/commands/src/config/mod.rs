@@ -197,7 +197,7 @@ fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<Exit
                 crate::colour::parse(v)
                     .map_err(|_| Error::invalid(format!("cannot parse color '{}'", String::from_utf8_lossy(v))))?;
             }
-            value = other.map(|v| convert(args.kind, Some(v), true)).transpose()?;
+            value = other.map(|v| convert(args.kind, Some(v), key, String::new)).transpose()?;
             edit::Transition::Rewrite(Request::Pair {
                 key,
                 value: value.as_deref(),
@@ -441,7 +441,12 @@ impl<'a> Matcher<'a> {
 
 pub(super) fn path_value<'a>(cwd: &std::path::Path, raw: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
     let optional = raw.strip_prefix(b":(optional)");
-    let path = convert(Some(args::Kind::Path), Some(optional.unwrap_or(raw)), false)?;
+    let raw = optional.unwrap_or(raw);
+    let path = if raw.starts_with(b"~") {
+        Cow::Owned(fori_repo::Config::expand_path(raw)?.into_os_string().into_vec())
+    } else {
+        Cow::Borrowed(raw)
+    };
     if optional.is_some() {
         if path.is_empty() {
             return Ok(None);
@@ -460,23 +465,16 @@ pub(super) fn path_value<'a>(cwd: &std::path::Path, raw: &'a [u8]) -> Result<Opt
     Ok(Some(path))
 }
 
-fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Result<Cow<'_, [u8]>> {
+fn convert<'a>(
+    kind: Option<args::Kind>,
+    input: Option<&'a [u8]>,
+    key: &[u8],
+    origin: impl Fn() -> String,
+) -> Result<Cow<'a, [u8]>> {
     use args::Kind;
     let value = input.unwrap_or_default();
-    match kind {
-        None => return Ok(Cow::Borrowed(value)),
-        Some(Kind::Expiry) if write => return Ok(Cow::Borrowed(value)),
-        Some(Kind::Expiry) => {
-            let seconds = expiry::parse(value).ok_or_else(|| Error::invalid("invalid expiry date"))?;
-            return Ok(Cow::Owned(seconds.to_string().into_bytes()));
-        }
-        Some(Kind::Path) => {
-            if !write && value.starts_with(b"~") {
-                return Ok(Cow::Owned(fori_repo::Config::expand_path(value)?.into_os_string().into_vec()));
-            }
-            return Ok(Cow::Borrowed(value));
-        }
-        Some(Kind::Bool | Kind::BoolOrInt | Kind::BoolOrStr | Kind::Int) => (),
+    if matches!(kind, None | Some(Kind::Expiry | Kind::Path)) {
+        return Ok(Cow::Borrowed(value));
     }
     if kind == Some(Kind::BoolOrStr)
         && let Ok(boolean) = fori_repo::config_boolean(input)
@@ -489,14 +487,30 @@ fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Resul
     let word =
         [b"true".as_slice(), b"false", b"yes", b"no", b"on", b"off", b""].iter().any(|v| value.eq_ignore_ascii_case(v));
     if kind == Some(Kind::Bool) || kind != Some(Kind::Int) && word {
-        return Ok(Cow::Borrowed(if fori_repo::config_boolean(input)? { b"true" } else { b"false" }));
+        let boolean = fori_repo::config_boolean(input).map_err(|_| {
+            Error::invalid(format!(
+                "bad boolean config value '{}' for '{}'",
+                String::from_utf8_lossy(value),
+                String::from_utf8_lossy(key)
+            ))
+        })?;
+        return Ok(Cow::Borrowed(if boolean { b"true" } else { b"false" }));
     }
     if kind == Some(Kind::BoolOrStr) {
         return Ok(Cow::Borrowed(value));
     }
-    let number = fori_repo::config_integer(value)?;
+    let invalid = |why: fori_repo::ConfigNumberError| {
+        let file = origin();
+        Error::invalid(format!(
+            "bad numeric config value '{}' for '{}'{file}: {}",
+            String::from_utf8_lossy(value),
+            String::from_utf8_lossy(key),
+            why.reason()
+        ))
+    };
+    let number = fori_repo::checked_config_integer(value).map_err(invalid)?;
     if kind == Some(Kind::BoolOrInt) && i32::try_from(number).is_err() {
-        return Err(Error::invalid("invalid config number"));
+        return Err(invalid(fori_repo::ConfigNumberError::OutOfRange));
     }
     Ok(Cow::Owned(number.to_string().into_bytes()))
 }

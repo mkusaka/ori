@@ -96,16 +96,26 @@ pub(super) fn run(
     };
     let exact = if args.regexp { None } else { key.map(canonical).transpose()? };
     let mut output = Output { args, out: ctx.out, cwd, explicit, list: key.is_none() };
+    let matches = |name: &[u8], value: Option<&[u8]>| {
+        exact.as_deref().is_none_or(|k| k == name) && pattern.accepts(Some(name)) && matcher.accepts(value)
+    };
+    // Git collects typed matches before printing. Validate pure conversions without buffering the output.
+    use super::args::Kind;
+    if args.all && !output.list && matches!(args.kind, Some(Kind::Int | Kind::BoolOrInt | Kind::Bool)) {
+        for (source, name, value) in config.entries() {
+            if matches(name, value) {
+                output.render(Some(source), name, value)?;
+            }
+        }
+    }
     let mut found = false;
     let mut last = None;
     for (index, (source, name, value)) in config.entries().enumerate() {
-        if exact.as_deref().is_some_and(|k| k != name) || !pattern.accepts(Some(name)) || !matcher.accepts(value) {
+        if !matches(name, value) {
             continue;
         }
-        let Row::Value(rendered) = output.render(source, name, value).map_err(|error| {
-            if (args.color
-                || args.kind == Some(super::args::Kind::Expiry)
-                || args.kind == Some(super::args::Kind::Path) && value.is_none())
+        let Row::Value(rendered) = output.render(Some(source), name, value).map_err(|error| {
+            if (args.color || args.kind == Some(Kind::Expiry) || args.kind == Some(Kind::Path) && value.is_none())
                 && let Some(path) = output.path(source)
                 && let Some(line) = config.entry_line(index)
             {
@@ -136,8 +146,8 @@ pub(super) fn run(
     if let Some(default) = args.default {
         let source = Source { scope: Scope::Command, file: None };
         let key = key.unwrap_or_default();
-        let row = output.render(&source, key, Some(default)).map_err(|e| {
-            if args.kind != Some(super::args::Kind::Expiry) {
+        let row = output.render(None, key, Some(default)).map_err(|e| {
+            if args.kind != Some(Kind::Expiry) {
                 return e;
             }
             eprintln!("error: {e}");

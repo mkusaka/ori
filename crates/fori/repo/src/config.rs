@@ -404,8 +404,28 @@ pub fn boolean(value: Option<&[u8]>) -> Result<bool> {
 fn number_error() -> Error {
     Error::invalid("invalid config number")
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigNumberError {
+    InvalidUnit,
+    OutOfRange,
+}
+
+impl ConfigNumberError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidUnit => "invalid unit",
+            Self::OutOfRange => "out of range",
+        }
+    }
+}
+
+pub fn checked_integer(v: &[u8]) -> std::result::Result<i64, ConfigNumberError> {
+    let n = scaled_integer(v, true)?;
+    i64::try_from(n).map_err(|_| ConfigNumberError::OutOfRange)
+}
+
 pub fn integer(v: &[u8]) -> Result<i64> {
-    i64::try_from(scaled_integer(v)?).map_err(|_| number_error())
+    checked_integer(v).map_err(|_| number_error())
 }
 
 pub fn unsigned(v: &[u8]) -> Result<u64> {
@@ -413,31 +433,63 @@ pub fn unsigned(v: &[u8]) -> Result<u64> {
     if v.contains(&b'-') {
         return Err(number_error());
     }
-    u64::try_from(scaled_integer(v)?).map_err(|_| number_error())
+    u64::try_from(scaled_integer(v, false).map_err(|_| number_error())?).map_err(|_| number_error())
 }
 
-fn scaled_integer(v: &[u8]) -> Result<i128> {
-    let (digits, scale) = match v.split_last() {
-        Some((b'k' | b'K', r)) => (r, 1024),
-        Some((b'm' | b'M', r)) => (r, 1 << 20),
-        Some((b'g' | b'G', r)) => (r, 1 << 30),
-        _ => (v, 1),
+fn scaled_integer(v: &[u8], signed: bool) -> std::result::Result<i128, ConfigNumberError> {
+    use ConfigNumberError::{InvalidUnit, OutOfRange};
+    let start = v.iter().position(|b| !matches!(b, b' ' | b'\t'..=b'\r')).ok_or(InvalidUnit)?;
+    let (neg, digits) = match &v[start..] {
+        [sign @ (b'+' | b'-'), rest @ ..] => (*sign == b'-', rest),
+        rest => (false, rest),
     };
-    let text = std::str::from_utf8(digits).map_err(|_| number_error())?.trim_ascii_start();
-    let neg = text.starts_with('-');
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let (num, radix) = if let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
-        (hex, 16)
-    } else if unsigned.starts_with('0') {
-        (unsigned, 8)
-    } else {
-        (unsigned, 10)
+    let (digits, radix) = match digits {
+        [b'0', b'x' | b'X', rest @ ..] => (rest, 16),
+        [b'0', ..] => (digits, 8),
+        _ => (digits, 10),
     };
-    if num.starts_with(['+', '-']) {
-        return Err(number_error());
+    // Git checks strtoimax overflow before examining the suffix, then checks the scaled result.
+    let mut n = 0i128;
+    let mut end = 0;
+    for &b in digits {
+        let Some(d) = char::from(b).to_digit(radix) else { break };
+        n = n * i128::from(radix) + i128::from(d);
+        if n > i128::from(u64::MAX) {
+            return Err(OutOfRange);
+        }
+        end += 1;
     }
-    let n = i128::from_str_radix(num, radix).map_err(|_| number_error())?;
-    n.checked_mul(if neg { -scale } else { scale }).ok_or_else(number_error)
+    if end == 0 {
+        return Err(InvalidUnit);
+    }
+    if neg {
+        n = -n;
+    }
+    if signed && i64::try_from(n).is_err() {
+        return Err(OutOfRange);
+    }
+    let scale = match &digits[end..] {
+        [] => 1,
+        [b'k' | b'K'] => 1024,
+        [b'm' | b'M'] => 1 << 20,
+        [b'g' | b'G'] => 1 << 30,
+        _ => return Err(InvalidUnit),
+    };
+    Ok(n * scale)
+}
+
+#[test]
+fn signed_number_diagnostics() {
+    use ConfigNumberError::{InvalidUnit, OutOfRange};
+    for input in ["", " ", "K", "-", "++1", "0x", "0x+1", "08", "1KiB", "2147483648x", "1 "] {
+        assert_eq!(checked_integer(input.as_bytes()), Err(InvalidUnit), "{input}");
+    }
+    for input in ["9223372036854775808x", "-9223372036854775809", "8589934592g", "0x8000000000000000"] {
+        assert_eq!(checked_integer(input.as_bytes()), Err(OutOfRange), "{input}");
+    }
+    assert_eq!(checked_integer(&[b'9'; 1024]), Err(OutOfRange));
+    assert_eq!(checked_integer(b"\x0b-0X8000000000000000"), Ok(i64::MIN));
+    assert_eq!(checked_integer(b" +017k"), Ok(15 << 10));
 }
 
 #[test]

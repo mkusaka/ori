@@ -10,7 +10,7 @@ pub(super) enum Row<'v> {
 
 impl Output<'_, '_> {
     // A skipped entry must contribute neither origin/scope nor a replacement for a previous match.
-    pub(super) fn render<'v>(&self, source: &Source, name: &[u8], input: Option<&'v [u8]>) -> Result<Row<'v>> {
+    pub(super) fn render<'v>(&self, source: Option<&Source>, name: &[u8], input: Option<&'v [u8]>) -> Result<Row<'v>> {
         let args = self.args;
         if args.only_names || args.kind.is_none() && !args.color {
             return Ok(Row::Value(input.map(Cow::Borrowed)));
@@ -38,20 +38,32 @@ impl Output<'_, '_> {
                 None => Row::Skip,
             });
         }
-        match convert(args.kind, input, false) {
+        if args.kind == Some(Kind::Expiry) {
+            let raw = input.unwrap_or_default();
+            let Some(seconds) = crate::config::expiry::parse(raw) else {
+                if self.list {
+                    return Ok(Row::Skip);
+                }
+                let value = String::from_utf8_lossy(raw);
+                return Err(Error::invalid(format!("'{value}' for '{key}' is not a valid timestamp")));
+            };
+            return Ok(Row::Value(Some(Cow::Owned(seconds.to_string().into_bytes()))));
+        }
+        let origin = || {
+            let Some(source) = source else { return String::new() };
+            if let Some(path) = self.path(source) {
+                return format!(" in file {}", path.display());
+            }
+            match args.location {
+                crate::config::Location::File(b"-") => " in standard input".to_owned(),
+                crate::config::Location::Blob(blob) => format!(" in blob {}", String::from_utf8_lossy(blob)),
+                _ => String::new(),
+            }
+        };
+        match convert(args.kind, input, name, origin) {
             Ok(v) => Ok(Row::Value(Some(v))),
             Err(_) if self.list => Ok(Row::Skip),
-            Err(_) => {
-                let value = String::from_utf8_lossy(input.unwrap_or_default());
-                if args.kind == Some(Kind::Expiry) {
-                    return Err(Error::invalid(format!("'{value}' for '{key}' is not a valid timestamp")));
-                }
-                if args.kind == Some(Kind::Bool) {
-                    return Err(Error::invalid(format!("bad boolean config value '{value}' for '{key}'")));
-                }
-                let file = self.path(source).map_or_else(String::new, |p| format!(" in file {}", p.display()));
-                Err(Error::invalid(format!("bad numeric config value '{value}' for '{key}'{file}: invalid unit")))
-            }
+            Err(error) => Err(error),
         }
     }
 }
