@@ -346,7 +346,8 @@ fn compressed_scan_keeps_each_stage_id_and_uses_only_the_last_length() -> Result
             .enumerate()
     {
         offsets.push(bytes.len());
-        bytes.extend_from_slice(&[0; 40]);
+        bytes.extend_from_slice(&[0; 36]);
+        bytes.extend_from_slice(&(100 + i as u32).to_be_bytes());
         bytes.extend_from_slice(&[i as u8 + 1; Sha1::LEN]);
         bytes.extend_from_slice(&bits.to_be_bytes());
         if i == 1 {
@@ -362,11 +363,19 @@ fn compressed_scan_keeps_each_stage_id_and_uses_only_the_last_length() -> Result
     assert_eq!(layout.conflicts, [0, 1, 2]);
     assert_eq!(layout.extended, [1]);
     assert_eq!(layout.names, b"dir/aadir/aadir/aadir/bz");
-    for (i, path) in [b"dir/aa".as_slice(), b"dir/aa", b"dir/aa", b"dir/b", b"z"].into_iter().enumerate() {
+    // Repeated paths have different arena starts, stat words, flags and IDs.
+    // Reproject out of order so no previous cursor can supply the answer.
+    let paths = [b"dir/aa".as_slice(), b"dir/aa", b"dir/aa", b"dir/b", b"z"];
+    for i in [4, 1, 3, 0, 2] {
+        let path = paths[i];
         let row = layout.rows[i];
         assert_eq!(row.offset as usize, offsets[i]);
+        assert_eq!(row.name, [0, 6, 12, 18, 23][i]);
+        assert_eq!(row.len as usize, path.len());
         let entry = row.entry::<Sha1>(&bytes, row.path(&layout.names)?, false)?;
         assert_eq!(entry.path, path);
+        assert_eq!(entry.stat.size, 100 + i as u32);
+        assert_eq!(entry.flags.skip_worktree, i == 1);
         assert_eq!(entry.stage, [1, 2, 3, 0, 0][i]);
         assert_eq!(entry.id.as_bytes(), &[i as u8 + 1; Sha1::LEN]);
     }

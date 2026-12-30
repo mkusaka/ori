@@ -1,5 +1,6 @@
 //! F78: link successive v4 header and strip decisions to the expanded names.
-use super::{arena, compressed, find, fixed, flags, header, name, scan, varint, word};
+use super::{arena, compressed, envelope, find, fixed, flags, header, name, scan, storage, varint, word};
+use std::ops::Range;
 use vstd::prelude::*;
 verus! {
 #[derive(Clone, Copy)]
@@ -12,6 +13,9 @@ struct Cursor<'a> {
 
 #[derive(Clone, Copy)]
 struct Row<'a> {
+    ordinal: u32,
+    remaining: usize,
+    extra: u16,
     id: &'a [u8],
     bits: u16,
     field: &'a [u8],
@@ -51,6 +55,8 @@ spec fn accepted(c: Cursor, p: usize, row: Row, next: Cursor) -> bool {
     let h = at + if row.bits & 0x4000 != 0 { 4int } else { 2int };
     let (strip, tail) = varint::parse(row.field@, 0);
     let end = compressed::zero(tail);
+    &&& row.remaining == s.len()
+    &&& row.extra == if row.bits & 0x4000 != 0 { fixed::word(s, at + 2) } else { 0u16 }
     &&& h < s.len() && row.field@ == s.skip(h)
     &&& row.id@ == s.subrange(40, at) && row.bits == fixed::word(s, at)
     &&& row.bits & 0x4000 != 0 ==> fixed::word(s, at + 2) & 0x9fff == 0
@@ -73,11 +79,12 @@ spec fn rejected(c: Cursor, p: usize, rest: Seq<u8>) -> bool {
 
 fn read<'a>(i: u32, prior: Option<Row<'a>>, c: &mut Cursor<'a>) -> (ret: Result<Row<'a>, u32>)
     ensures final(c).width == old(c).width, final(c).limit == old(c).limit,
-        ret is Ok ==> accepted(*old(c), previous(prior), ret->Ok_0, *final(c)),
+        ret is Ok ==> ret->Ok_0.ordinal == i && accepted(*old(c), previous(prior), ret->Ok_0, *final(c)),
         ret is Err ==> ret->Err_0 == i && final(c).used == old(c).used &&
             (old(c).used <= old(c).limit ==> rejected(*old(c), previous(prior), final(c).data@)),
 {
     if c.used > c.limit { return Err(i); }
+    let remaining = c.data.len();
     let width = c.width as usize;
     let h = match header::read(&mut c.data, width, word) {
         Ok(h) => h,
@@ -106,7 +113,7 @@ fn read<'a>(i: u32, prior: Option<Row<'a>>, c: &mut Cursor<'a>) -> (ret: Result<
         assert(c.data@ =~= old(c).data@.skip(old(c).data@.len() - c.data@.len()));
     }
     c.used += parts.len;
-    Ok(Row { id: h.id, bits: h.bits, field, start, len: parts.len })
+    Ok(Row { ordinal: i, remaining, extra: h.extra, id: h.id, bits: h.bits, field, start, len: parts.len })
 }
 
 spec fn last_path(rows: Seq<Row>) -> Seq<u8>
@@ -214,11 +221,14 @@ pub(super) closed spec fn complete(input: &[u8], width: u8, count: usize, limit:
         rows.len() == count && current.data == rest && valid(rows, current)
 }
 
-pub(super) fn check(input: &[u8], width: u8, count: usize, limit: usize) -> (ret: Option<&[u8]>)
+fn collect(input: &[u8], width: u8, count: usize, limit: usize) -> (ret: Option<(Vec<Row<'_>>, Cursor<'_>)>)
     requires input@.len() <= u32::MAX,
-    ensures count == 0 ==> ret == Some(input),
-        ret is Some ==> complete(input, width, count, limit, ret->Some_0) &&
-            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
+    ensures count == 0 ==> ret is Some && ret->Some_0.1.data == input,
+        ret is Some ==> ({
+            let (rows, current) = ret->Some_0;
+            &&& rows.len() == count <= u32::MAX
+            &&& scan::chain(read, rows@, Cursor { data: input, width, used: 0, limit }, current)
+        }),
 {
     let Some(total) = scan::admit(input.len(), width as usize, count) else { return None; };
     let initial = Cursor { data: input, width, used: 0, limit };
@@ -241,6 +251,159 @@ pub(super) fn check(input: &[u8], width: u8, count: usize, limit: usize) -> (ret
     }
     if result.is_err() { return None; }
     assert(complete(input, width, count, limit, cursor.data));
+    Some((rows, cursor))
+}
+
+pub(super) fn check(input: &[u8], width: u8, count: usize, limit: usize) -> (ret: Option<&[u8]>)
+    requires input@.len() <= u32::MAX,
+    ensures count == 0 ==> ret == Some(input),
+        ret is Some ==> complete(input, width, count, limit, ret->Some_0) &&
+            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
+{
+    let (rows, cursor) = collect(input, width, count, limit)?;
+    proof { prefix(rows@, Cursor { data: input, width, used: 0, limit }, cursor); }
     Some(cursor.data)
+}
+
+// F99: keep row starts relative to the end until the body is known.
+spec fn after(rows: Seq<Row>, current: Cursor, j: int) -> int {
+    if j+1 == rows.len() { current.data@.len() as int } else { rows[j+1].remaining as int }
+}
+
+spec fn located(input: Seq<u8>, width: u8, r: Row, j: int, next: int) -> bool {
+    let s = input.skip(input.len() - r.remaining);
+    let at = 40 + width as int;
+    let h = at + if r.bits & 0x4000 != 0 { 4int } else { 2int };
+    let tail = varint::parse(r.field@, 0).1;
+    let nul = compressed::zero(tail);
+    &&& r.ordinal == j
+    &&& j == 0 ==> r.remaining == input.len()
+    &&& 0 <= next < r.remaining <= input.len()
+    &&& h < s.len() && r.field@ == s.skip(h)
+    &&& r.id@ == s.subrange(40, at)
+    &&& r.bits == fixed::word(s, at)
+    &&& r.extra == if r.bits & 0x4000 != 0 { fixed::word(s, at + 2) } else { 0u16 }
+    &&& r.extra & 0x9fff == 0
+    &&& nul is Some && next == tail.len() - nul->Some_0 - 1
+}
+
+proof fn locate(rows: Seq<Row>, initial: Cursor, current: Cursor, j: int)
+    requires scan::chain(read, rows, initial, current), rows.len() <= u32::MAX, initial.used == 0,
+        0 <= j < rows.len(),
+    ensures located(initial.data@, initial.width, rows[j], j, after(rows, current, j)),
+        current.data@.len() <= after(rows, current, j),
+    decreases rows.len(),
+{
+    reveal_with_fuel(scan::chain, 2);
+    reveal(scan::permits);
+    let prev = rows.drop_last();
+    let prior = choose|s| scan::chain(read, prev, initial, s) &&
+        #[trigger] scan::permits(read, prev, s, current, Ok(rows.last()));
+    prefix(prev, initial, prior);
+    let r = rows.last();
+    assert(accepted(prior, previous(scan::last(prev)), r, current));
+    if j < prev.len() {
+        locate(prev, initial, prior, j);
+        assert(prev[j] == rows[j]);
+        if j+1 < prev.len() { assert(prev[j+1] == rows[j+1]); }
+        assert(after(rows, current, j) == after(prev, prior, j));
+    } else {
+        if j == 0 { assert(prior == initial); }
+        assert(0u16 & 0x9fff == 0) by (bit_vector);
+        assert(r.ordinal == j);
+    }
+}
+
+fn project<'a>(body: &[u8], width: u8, r: Row, j: usize, next: Ghost<int>, arena: &'a [u8]) -> (value: &'a [u8])
+    requires 12 <= body.len() <= u32::MAX, located(body@.skip(12), width, r, j as int, next@),
+        r.start + r.len <= arena.len() <= u32::MAX,
+    ensures value@ == arena@.subrange(r.start as int, r.start + r.len),
+{
+    let offset = body.len() - r.remaining;
+    let span = storage::span(offset, r.start, r.len, r.bits, r.extra);
+    let fields = storage::fields(span, body, width as usize).unwrap();
+    let ghost disk = body@.skip(12).skip(body.len() - 12 - r.remaining);
+    let ghost at = 40 + width as int;
+    assert(disk =~= body@.skip(offset as int));
+    assert(fields.stat@ =~= disk.take(40));
+    assert(fields.id@ =~= disk.subrange(40, at));
+    assert(fields.id@ == r.id@);
+    assert(fields.tail@ =~= disk.skip(at));
+    assert(fixed::word(fields.tail@, 0) == fixed::word(disk, at));
+    if flags::extended(span.bits) {
+        assert(fixed::word(fields.tail@, 2) == fixed::word(disk, at+2));
+    }
+    let mut tail = fields.tail;
+    let flags = fixed::read(&mut tail);
+    assert(flags == Ok((span.bits, span.extra)));
+    assert(tail@ =~= r.field@);
+    let path = storage::path(span, arena).unwrap();
+    assert(path@ == arena@.subrange(r.start as int, r.start + r.len));
+    assert(r.ordinal == j && 12 <= span.offset < body.len() - next@);
+    path
+}
+
+// Replay the measured transitions through the real arena expander. Only the
+// proof harness needs two passes; the production scan builds spans in place.
+fn build(rows: &[Row], initial: Ghost<Cursor>, current: Ghost<Cursor>, limit: usize,
+    copy: impl FnOnce(&mut Vec<u8>, Range<usize>) + Copy) -> (out: Vec<u8>)
+    requires wire(rows@, initial@, current@), current@.limit == limit, initial@.used == 0,
+        forall|v: &mut Vec<u8>, r: Range<usize>| r.start <= r.end <= v@.len() && v@.len() + r.end - r.start <= limit
+            ==> #[trigger] copy.requires((v, r)),
+        forall|v: &mut Vec<u8>, r: Range<usize>| #[trigger] copy.ensures((v, r), ()) &&
+            r.start <= r.end <= v@.len() && v@.len() + r.end - r.start <= limit ==>
+            final(v)@ == v@ + v@.subrange(r.start as int, r.end as int),
+    ensures out@ == bytes(rows@), out.len() == current@.used <= limit,
+    decreases rows.len(),
+{
+    reveal_with_fuel(wire, 2);
+    if rows.is_empty() { return Vec::new(); }
+    let (prev, last) = rows.split_at(rows.len()-1);
+    let r = last[0];
+    assert(prev@ =~= rows@.drop_last());
+    let ghost prior = choose|c: Cursor| wire(prev@, initial@, c) && c.width == current@.width &&
+        c.limit == current@.limit && #[trigger] accepted(c, previous(scan::last(prev@)), r, current@);
+    let mut arena = build(prev, initial, Ghost(prior), limit, copy);
+    let p = if prev.is_empty() { 0 } else { prev[prev.len()-1].len };
+    assert(p == previous(scan::last(prev@)));
+    let expected = flags::expected(r.bits);
+    let mut data = r.field;
+    let result = arena::expand(&mut data, &mut arena, p, limit, expected, find, copy);
+    proof {
+        assert(accepted(prior, p, r, current@));
+        assert(result is Ok);
+        assert(data@ == current@.data@);
+        assert(arena@ == bytes(rows@));
+        assert(result == Ok((r.start, r.len)));
+    }
+    arena
+}
+
+fn image(bytes_on_disk: &[u8], width: u8, j: usize,
+    copy: impl FnOnce(&mut Vec<u8>, Range<usize>) + Copy)
+    requires forall|v: &mut Vec<u8>, r: Range<usize>| r.start <= r.end <= v@.len() && v@.len() + r.end - r.start <= usize::MAX
+            ==> #[trigger] copy.requires((v, r)),
+        forall|v: &mut Vec<u8>, r: Range<usize>| #[trigger] copy.ensures((v, r), ()) &&
+            r.start <= r.end <= v@.len() && v@.len() + r.end - r.start <= usize::MAX ==>
+            final(v)@ == v@ + v@.subrange(r.start as int, r.end as int),
+{
+    let Ok(e) = envelope::read(bytes_on_disk, width as usize) else { return; };
+    if e.version != 4 { return; }
+    let Some(limit) = storage::budget(e.body.len()) else { return; };
+    assert(e.rows@ =~= e.body@.skip(12));
+    let Some((rows, current)) = collect(e.rows, width, e.count, limit) else { return; };
+    if j >= rows.len() { return; }
+    let initial = Cursor { data: e.rows, width, used: 0, limit };
+    let ghost next = after(rows@, current, j as int);
+    proof {
+        prefix(rows@, initial, current);
+        locate(rows@, initial, current, j as int);
+        assert(stored(rows@, j as int));
+        assert(j == 0 ==> e.body.len() - rows@[j as int].remaining == 12);
+        assert(e.body.len() - next <= e.body.len() - current.data.len());
+    }
+    let arena = build(&rows, Ghost(initial), Ghost(current), limit, copy);
+    let path = project(e.body, width, rows[j], j, Ghost(next), &arena);
+    assert(path@ == last_path(rows@.take(j+1)));
 }
 }

@@ -2484,6 +2484,30 @@ It does not prove their association, derive the v4 field stream from this
 body, or validate stat semantics, path contents or the checksum. The limit
 is an admission policy, not a guarantee that all Git indexes fit.
 
+### F99 — associate v4 ordinals with stored IDs and names (F77 root)
+
+`compat/verify/v4_fields.rs::image` starts from `envelope::read` and the
+production F98 body budget. On a successful F78 field scan, `locate` derives
+the fixed-field offset for any in-range ordinal from the cursor before that
+read. The first row starts at byte 12. Each row ends immediately after its
+suffix NUL, at the next row's start or the final unread slice. No disk
+offset or separate v4 name stream is supplied by the caller.
+
+`build` replays those same measured fields through production `arena::expand`
+with the preceding measured length, the decoded length bits and the original
+budget. Every replay succeeds, returns the recorded span and remaining bytes,
+and builds exactly the concatenation of reconstructed paths. `project` calls
+`storage::span`, `storage::fields` and `storage::path`. The stored offset
+selects the original stat bytes, object ID and both flag words, and the name
+range selects that ordinal's reconstructed path in the completed arena.
+
+Only the harness uses a second pass. Production still fills the arena while
+scanning. The result assumes successful allocation, F75's prefix-copy contract
+and F77's word and first-NUL witnesses. It checks field decoding and storage,
+not the enclosing `Layout::read` closure, component or order validation,
+checksum verification, or the semantic interpretation of stat bytes. F98's
+plain-row projection still takes an offset as input.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

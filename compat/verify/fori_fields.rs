@@ -24,6 +24,8 @@ mod uncompressed;
 mod scan;
 #[path = "../../crates/fori/index/src/layout/arena.rs"]
 mod arena;
+#[path = "../../crates/fori/index/src/layout/storage.rs"]
+mod storage;
 mod v4_fields;
 #[path = "../../crates/fori/index/src/envelope.rs"]
 mod envelope;
