@@ -2834,6 +2834,90 @@ def mail_parent_limits(r):
         yield step('format-patch', '--stdout', '--root', *args)
 
 
+def mail_merge_selection(r):
+    width_merge(r)
+    for flags in (('-m',), ('-m', '--first-parent'), ('--dd',), ('-c',), ('--diff-merges=cc',),
+                  ('--merges', '-m'), ('--no-max-parents', '-m', '--no-merges')):
+        yield step('format-patch', '--stdout', '-1', *flags)
+    yield step('format-patch', '--stdout', '-m', '--root', '--first-parent', '--cover-letter')
+
+
+def mail_merge_modes(r):
+    width_merge(r)
+    for flags in ((), ('--first-parent',), ('--dd',), ('--diff-merges=first-parent',), ('--diff-merges', '1'),
+                  ('--dd', '--no-diff-merges'), ('--diff-merges=none',), ('--diff-merges=off',),
+                  ('--remerge-diff', '--dd'), ('--dd', '--diff-merges=separate')):
+        yield step('format-patch', '--stdout', '--max-parents=2', '-1', *flags)
+
+
+def mail_merge_separate(r):
+    width_merge(r)
+    r.setup('notes', 'add', '-m', 'detail')
+    for flags in (('-m',), ('--diff-merges', 'separate'), ('--diff-merges=on',), ('--diff-merges=m', '--no-stat'),
+                  ('-m', '--notes', '-s'), ('-m', '--first-parent'), ('-m', '--zero-commit', '--no-signature'),
+                  ('-m', '--from=Other <other@example.org>', '--numbered', '--cc=one@example.org')):
+        yield step('format-patch', '--stdout', '--no-max-parents', '-1', *flags)
+
+
+def mail_merge_combined(r):
+    width_merge(r)
+    r.setup('notes', 'add', '-m', 'detail')
+    for mode in ('-c', '--diff-merges=cc', '--diff-merges=combined', '--diff-merges=dense-combined'):
+        for flags in ((), ('--no-stat',), ('--notes', '-s'), ('--combined-all-paths',)):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, *flags)
+
+
+def mail_merge_files(r):
+    width_merge(r)
+    for n, mode in enumerate(('-m', '--dd', '--diff-merges=separate', '--no-diff-merges')):
+        yield step('format-patch', '--no-max-parents', '-1', mode, '-o', 'series-' + str(n))
+        yield step('format-patch', '--no-max-parents', '-2', mode, '--reverse', '--output=stream-' + str(n))
+    yield step('format-patch', '--no-max-parents', '-1', '--dd', '--attach=part', '-o', 'attached')
+
+
+def mail_merge_empty(r):
+    _, left, right = width_merge(r)
+    for other in (left, right):
+        oid = r.setup('commit-tree', other + '^{tree}', '-p', left, '-p', right, '-m', 'join').strip().decode()
+        for mode in ('-m', '--dd', '-c', '--diff-merges=cc'):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, '--no-stat', oid)
+    same = r.setup('commit-tree', left + '^{tree}', '-p', left, '-m', 'same').strip().decode()
+    oid = r.setup('commit-tree', left + '^{tree}', '-p', left, '-p', same, '-m', 'both').strip().decode()
+    for mode in ('-m', '-c', '--dd'):
+        yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, oid)
+
+
+def mail_merge_cover(r):
+    _, left, right = width_merge(r)
+    oid = r.setup('commit-tree', 'HEAD^{tree}', '-p', left, '-p', right, '-p', left + '^',
+                  '-m', 'octopus').strip().decode()
+    for mode in ('-m', '--dd', '--no-diff-merges', '-c'):
+        yield step('format-patch', '--stdout', '--no-max-parents', '--cover-letter', '-1', mode, oid)
+        yield step('format-patch', '--stdout', '--no-max-parents', '--cover-letter', '--root', '--merges', mode)
+
+
+def mail_merge_config(r):
+    width_merge(r)
+    for value in ('first-parent', 'separate', 'c', 'cc', 'off', 'bad'):
+        yield step('-c', 'log.diffMerges=' + value, 'format-patch', '--stdout', '--no-max-parents', '-1', '-m')
+    r.setup('config', 'log.diffMerges', 'bad')
+    yield step('format-patch', '--stdout', '-1')
+
+
+def mail_merge_errors(r):
+    width_merge(r)
+    for flags in (('--diff-merges',), ('--diff-merges=bad',), ('--diff-merges', '--output=unexpected'),
+                  ('--remerge-diff',), ('--diff-merges=r',), ('--combined-all-paths',)):
+        yield step('format-patch', '--stdout', '-1', *flags)
+
+
+def combined_labels(r):
+    width_merge(r)
+    for flag in ('--no-prefix', '--src-prefix=old/', '--dst-prefix=new/', '--diff-filter=A', '--diff-filter=M'):
+        yield step('format-patch', '--stdout', '--no-max-parents', '-1', '-c', flag)
+        yield step('diff-tree', '-c', '-p', flag, 'HEAD')
+
+
 def mail_merge_walk(r):
     walk_series(r)
     tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
@@ -4922,6 +5006,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-dates': mail_dates,
          'patches.mail-skew': mail_skew,
          'patches.mail-parent-limits': mail_parent_limits,
+         'patches.mail-merge-selection': mail_merge_selection,
+         'patches.mail-merge-modes': mail_merge_modes,
+         'patches.mail-merge-separate': mail_merge_separate,
+         'patches.mail-merge-combined': mail_merge_combined,
+         'patches.mail-merge-files': mail_merge_files,
+         'patches.mail-merge-empty': mail_merge_empty,
+         'patches.mail-merge-cover': mail_merge_cover,
+         'patches.mail-merge-config': mail_merge_config,
+         'patches.mail-merge-errors': mail_merge_errors,
+         'patches.combined-labels': combined_labels,
          'patches.mail-merge-walk': mail_merge_walk,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,

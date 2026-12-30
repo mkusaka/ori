@@ -444,8 +444,7 @@ impl Render {
     fn patch<H: HashKind>(&mut self, file: &File<'_, H>, opts: &Options, stat: Stat) -> Result<()> {
         let p = file.pair;
         let out = &mut self.patch;
-        let (a, b) = opts.prefixes.unwrap_or((b"a/", b"b/"));
-        let (a, b) = (opts.source.as_deref().unwrap_or(a), opts.destination.as_deref().unwrap_or(b));
+        let (a, b) = opts.patch_prefixes();
         let (a, b) = if opts.reverse { (b, a) } else { (a, b) };
         label(&mut self.a, &mut self.scratch, a, &opts.submodule_prefix, file.from.unwrap_or(file.path), file.high);
         label(&mut self.b, &mut self.scratch, b, &opts.submodule_prefix, file.path, file.high);

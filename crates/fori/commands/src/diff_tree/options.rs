@@ -470,6 +470,10 @@ impl Options {
             || self.unified.diff.whitespace != Whitespace::Exact
             || self.unified.diff.ignore_blank_lines
     }
+    pub(super) fn patch_prefixes(&self) -> (&[u8], &[u8]) {
+        let (a, b) = self.prefixes.unwrap_or((b"a/", b"b/"));
+        (self.source.as_deref().unwrap_or(a), self.destination.as_deref().unwrap_or(b))
+    }
     pub(super) fn width(&self) -> usize {
         self.abbrev.filter(|&n| n != 0).unwrap_or(self.default_abbrev)
     }

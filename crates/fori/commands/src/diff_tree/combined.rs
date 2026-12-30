@@ -185,14 +185,15 @@ impl<H: HashKind> Combined<'_, H> {
             }
             out.push(b'\n');
         };
+        let (a, b) = opts.patch_prefixes();
         if !opts.combined_paths {
-            header(b"--- ", b"a/", self.path, created);
+            header(b"--- ", a, self.path, created);
         } else {
             for (source, parent) in self.sources.iter().zip(self.parents) {
-                header(b"--- ", b"a/", source, parent.mode == 0);
+                header(b"--- ", a, source, parent.mode == 0);
             }
         }
-        header(b"+++ ", b"b/", self.path, c.mode == 0);
+        header(b"+++ ", b, self.path, c.mode == 0);
         if (c.mode != 0 || self.work.is_none())
             && let Some((result, parents)) = contents.split_last()
         {

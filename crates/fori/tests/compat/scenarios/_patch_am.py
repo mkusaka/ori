@@ -588,6 +588,22 @@ def empty_markers(repo, client):
         assert repo.state(raw=True) == before
 
 
+def combined_outputs(repo, client):
+    from scenarios.patches import width_merge
+    width_merge(repo)
+    for mode in ('-c', '--diff-merges=cc'):
+        args = ['format-patch', '--no-max-parents', mode]
+        expected = repo.setup(*args, '-1', '--stdout')
+        assert b'\n@@@ ' in expected
+        code, out, err = repo.call(client, [*args, '-1', '-o', 'combined'])
+        assert (code, out, err) == (0, b'combined/0001-merge.patch\n', b'')
+        assert (repo.root / 'combined/0001-merge.patch').read_bytes() == expected
+        for flags in (['-1'], ['-2', '--reverse']):
+            expected = repo.setup(*args, *flags, '--stdout')
+            assert repo.call(client, [*args, *flags, '--output=series']) == (0, b'', b'')
+            assert (repo.root / 'series').read_bytes() == expected
+
+
 def patch_outputs(repo, client):
     for i in range(3):
         repo.write('p', f'{i}\n'.encode())
@@ -713,6 +729,20 @@ def patch_outputs(repo, client):
             code, out, err = repo.call(client, ['format-patch', '--always', *destination, *flags])
             assert code == 128 and not out and reason in err, (flags, code, out, err)
             assert repo.state(raw=True) == before, flags
+    # A later unsupported merge must not leave the earlier non-merge patch behind.
+    merge = repo.setup('commit-tree', tree, '-p', 'HEAD', '-p', wide, '-m', 'merge').strip().decode()
+    child = repo.setup('commit-tree', tree, '-p', merge, '-m', 'child').strip().decode()
+    for flags, reason in ((['-m', '--attach=part'], b'multipart parent diffs'),
+                          (['-c', '--inline=part'], b'multipart parent diffs'),
+                          (['--diff-merges=cc', '-Stext'], b'combined mail with pickaxe'),
+                          (['--diff-merges', 'bad'], b"invalid value for '--diff-merges'"),
+                          (['--remerge-diff'], b'--remerge-diff does not make sense')):
+        for dest in (['--output=saved-series'], ['-o', 'unsent-merge']):
+            before = repo.state(raw=True)
+            args = ['format-patch', '--no-max-parents', '-2', '--always', child, *dest, *flags]
+            code, out, err = repo.call(client, args)
+            assert code == 128 and not out and reason in err, (args, code, out, err)
+            assert repo.state(raw=True) == before, args
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):
@@ -1238,6 +1268,7 @@ if __name__ == '__main__':
         split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
         trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)
         mailinfo_peers(Repo(Path(directory) / 'info', args.upstream, 'sha1-files'), client)

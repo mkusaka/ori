@@ -18,11 +18,13 @@ use std::{
 mod comparison;
 mod cover;
 mod headers;
+mod merges;
 mod mime;
 mod options;
 mod progress;
 mod search;
 mod text;
+use merges::Mode;
 use mime::{Disposition, Multipart};
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
@@ -58,7 +60,7 @@ struct Mail<'a> {
     summary: bool,
     graph: bool,
     no_binary: bool,
-    per_parent: bool,
+    merges: Mode,
     keep: bool,
     zero: bool,
     dir: Option<&'a [u8]>,
@@ -172,7 +174,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         summary: true,
         graph: false,
         no_binary: false,
-        per_parent: false,
+        merges: Mode::Off,
         keep: false,
         zero: false,
         dir: None,
@@ -415,6 +417,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     if let Some(mode) = description {
         opts.comparison.description = cover::Mode::parse(mode)?;
     }
+    let default_merge = Mode::configured(ctx)?;
     let mut search = Vec::new();
     let mut standard_notes = opts.comparison.notes.defaults.then_some(true);
     let mut notes_by_default = false;
@@ -472,13 +475,15 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
             b"--do-walk" => opts.no_walk = None,
-            b"--encoding" | b"--grep" | b"--author" | b"--committer" | b"--grep-reflog" => {
+            b"--encoding" | b"--diff-merges" | b"--grep" | b"--author" | b"--committer" | b"--grep-reflog" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?
                     .as_bytes();
                 if arg == "--encoding" {
                     opts.encoding = value;
+                } else if arg == "--diff-merges" {
+                    opts.merges = Mode::parse(value, default_merge)?;
                 } else {
                     search.push(Cow::Owned([arg.as_bytes(), b"=", value].concat()));
                 }
@@ -547,7 +552,20 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 opts.comparison.notes.add(name);
             }
             v if let Some(name) = v.strip_prefix(b"--notes=") => opts.comparison.notes.add(name),
-            b"-m" => opts.per_parent = true,
+            b"-m" => opts.merges = default_merge,
+            b"--dd" => opts.merges = Mode::First,
+            b"-c" => opts.merges = Mode::Combined { dense: false, all_paths: false },
+            b"--combined-all-paths" => {
+                let Mode::Combined { all_paths, .. } = &mut opts.merges else {
+                    return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
+                };
+                *all_paths = true;
+            }
+            b"--no-diff-merges" => opts.merges = Mode::Off,
+            b"--remerge-diff" => opts.merges = Mode::Remerge,
+            v if let Some(value) = v.strip_prefix(b"--diff-merges=") => {
+                opts.merges = Mode::parse(value, default_merge)?
+            }
             b"--no-always" => return Err(Error::invalid("unrecognized argument: --no-always")),
             word if options::invalid_negation(word) => {
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
@@ -609,6 +627,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         standard_notes = Some(true);
     }
     notes.defaults = standard_notes.unwrap_or(false);
+    if opts.merges == Mode::Remerge {
+        return Err(Error::invalid("--remerge-diff does not make sense"));
+    }
     if standard_notes == Some(false) && notes.extra.is_empty() {
         notes.enabled = Some(false);
     }
@@ -805,7 +826,8 @@ fn series<H: HashKind>(
         Ok(diff) => diff,
         Err(error) => return crate::diff_tree::option_error(error),
     };
-    let diff = if opts.stat && opts.summary { diff.with_merge_summary() } else { diff };
+    let diff = diff.non_dense(matches!(opts.merges, Mode::Combined { dense: false, .. }));
+    let mut diff = if opts.stat && opts.summary { diff.with_merge_summary() } else { diff };
     let mut upstream = if opts.ignore_upstream || opts.cherry_pick {
         let ([head], [base]) = (range.tips.as_slice(), range.negative.as_slice()) else {
             return Err(Error::unsupported("ignore-if-in-upstream without a two-endpoint range"));
@@ -850,9 +872,6 @@ fn series<H: HashKind>(
     let encoding = crate::log::Encoding::parse(charset)?;
     let mut search = search::Search::new(ctx, opts, &store, recode.then_some(&encoding))?;
     let mut converted = Vec::new();
-    if opts.per_parent {
-        walk_opts.parents.max = None;
-    }
     let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
     if no_walk {
         walk.tips_only(!opts.unsorted)?;
@@ -908,11 +927,28 @@ fn series<H: HashKind>(
                 skip -= 1;
                 continue;
             }
-            if commit.parents().nth(1).is_some() {
-                return Err(Error::unsupported("per-parent merge mail"));
+            let merge = commit.parents().nth(1).is_some();
+            let mode = if merge { opts.merges } else { Mode::First };
+            if merge {
+                let count = commit.parents().count();
+                if count > MAX_PATCHES || mode.combined() && count >= u64::BITS as usize {
+                    return Err(Error::unsupported("too many merge patch parents"));
+                }
+                budget.charge(count.saturating_mul(std::mem::size_of::<fori_core::Id<H>>()))?;
+            }
+            if merge
+                && (upstream.is_some()
+                    || opts.graph
+                    || opts.multipart.is_some() && (mode.combined() || mode == Mode::Separate))
+            {
+                return Err(Error::unsupported("merge mail with patch IDs, graph or multipart parent diffs"));
             }
             remaining = remaining.saturating_sub(1);
-            let parent = commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
+            let parent = if matches!(mode, Mode::First | Mode::Separate) {
+                commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?
+            } else {
+                None
+            };
             if let Some(index) = &mut upstream
                 && index.contains(&store, parent, commit.tree)?
             {
@@ -923,7 +959,27 @@ fn series<H: HashKind>(
                 return Err(Error::unsupported("unconvertible patch encoding"));
             }
             let mut patch = Vec::new();
-            diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
+            let mut earlier = Vec::new();
+            if let Mode::Combined { all_paths, .. } = mode {
+                diff.mail_combined(all_paths)?;
+                diff.merge(&store, minimum, &commit, &mut patch)?;
+            } else if mode != Mode::Off {
+                diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
+                if mode == Mode::Separate {
+                    for id in commit.parents().skip(1) {
+                        let tree = revision::tree(&store, id, &mut scratch)?;
+                        let mut next = Vec::new();
+                        diff.render(&store, minimum, Some(tree), commit.tree, &mut next)?;
+                        if !next.is_empty() {
+                            if !patch.is_empty() {
+                                budget.charge(patch.len())?;
+                                earlier.push(patch);
+                            }
+                            patch = next;
+                        }
+                    }
+                }
+            }
             if series.len() >= MAX_PATCHES {
                 return Err(Error::invalid("too many patches in series"));
             }
@@ -959,7 +1015,6 @@ fn series<H: HashKind>(
             let eight_bit = !msg.is_ascii()
                 || in_body && !person.name.is_ascii()
                 || signoff.as_ref().is_some_and(|(_, high)| *high);
-            message_info.push((first_line, eight_bit, author));
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
@@ -989,15 +1044,15 @@ fn series<H: HashKind>(
             if let Some((signoff, _)) = &signoff {
                 signoff.append(&mut content, body_start)?;
             }
-            if !notes.is_empty() || opts.stat && !patch.is_empty() {
+            if !notes.is_empty() || opts.stat && !mode.combined() && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
                 content.extend_from_slice(notes);
-            } else if !patch.is_empty()
-                && (in_body || !body.is_empty() || signoff.is_some() || opts.multipart.is_none())
+            } else if mode.combined()
+                || !patch.is_empty() && (in_body || !body.is_empty() || signoff.is_some() || opts.multipart.is_none())
             {
                 content.push(b'\n');
             }
-            if !notes.is_empty() && !patch.is_empty() {
+            if !notes.is_empty() && (mode.combined() || !patch.is_empty()) {
                 content.push(b'\n');
             }
             budget.charge(content.len().saturating_sub(body.len()))?;
@@ -1019,9 +1074,10 @@ fn series<H: HashKind>(
                 }
                 splits.push(content.len().saturating_add(offset));
             }
+            message_info.push(merges::Letter { first_line, eight_bit, author, prefix: content.len(), earlier });
             content.extend_from_slice(&patch);
             base = commit.parents().next();
-            parents.extend(base);
+            parents.extend(commit.parents());
             ids.push(id);
             series.try_reserve(1).map_err(|_| Error::invalid("patch series allocation"))?;
             series.push((header, title, content));
@@ -1087,7 +1143,7 @@ fn series<H: HashKind>(
                 let mut name = reroll.clone();
                 write!(name, "{n:04}-").map_err(output_error)?;
                 let subject = match message_info.get(index) {
-                    Some((len, _, _)) => title.get(..*len).unwrap_or(title),
+                    Some(letter) => title.get(..letter.first_line).unwrap_or(title),
                     None => b"cover-letter".as_slice(),
                 };
                 crate::pretty::filename(subject, &mut name);
@@ -1151,7 +1207,8 @@ fn series<H: HashKind>(
         if let Some(from) = &from {
             let label = if cover && index == count { b"UTF-8" } else { charset };
             headers::sender(header, from, opts.encode, label)?;
-        } else if let Some((_, _, span)) = message_info.get(index) {
+        } else if let Some(letter) = message_info.get(index) {
+            let span = &letter.author;
             let tail = header.split_off(span.end);
             let name = header.split_off(span.start);
             text::field(header, &name, true, opts.encode, charset)?;
@@ -1189,6 +1246,8 @@ fn series<H: HashKind>(
     let numbered = last > 0 && opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
     let mut files = Vec::new();
     let mut rendered = crate::bounded::Budget::new(SERIES_BYTES);
+    // Repeated parent headers can exceed the final size limit. Check the whole stream before writing it.
+    let stage = opts.output.is_some() || opts.stdout && message_info.iter().any(|letter| !letter.earlier.is_empty());
     let mut stream = Vec::new();
     let mut progress = opts.progress.then(|| progress::Progress::new(series.len()));
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
@@ -1213,11 +1272,12 @@ fn series<H: HashKind>(
             }
             header.extend_from_slice(b"] ");
         }
-        let eight_bit = if is_cover {
-            cover_eight_bit
+        let letter = if is_cover {
+            None
         } else {
-            message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?.1
+            Some(message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?)
         };
+        let eight_bit = letter.as_ref().map_or(cover_eight_bit, |letter| letter.eight_bit);
         // The pretty printer trims an empty Subject only when it ends the original message.
         if title.is_empty()
             && !is_cover
@@ -1241,6 +1301,9 @@ fn series<H: HashKind>(
         if mime.is_none() {
             header.push(b'\n');
         }
+        if let Some(letter) = letter {
+            letter.repeat(&mut header, &content, &mut final_size)?;
+        }
         if let Some(mail) = capture.as_deref_mut() {
             if count != 1 || cover || mime.is_some() {
                 return Err(Error::unsupported("non-single rebase mail"));
@@ -1260,7 +1323,7 @@ fn series<H: HashKind>(
             }
             ctx.out.write_all(signature).map_err(output_error)?;
         } else {
-            let out: &mut dyn Write = if opts.output.is_some() { &mut stream } else { ctx.out };
+            let out: &mut dyn Write = if stage { &mut stream } else { ctx.out };
             if opts.stdout && index != 0 && !(cover && index == 1) {
                 out.write_all(b"\n").map_err(output_error)?;
             }
@@ -1315,6 +1378,8 @@ fn series<H: HashKind>(
     }
     if let Some(dest) = output {
         dest.publish(&stream)?;
+    } else if stage {
+        ctx.out.write_all(&stream).map_err(output_error)?;
     }
     if let Some(progress) = progress {
         progress.finish()?;

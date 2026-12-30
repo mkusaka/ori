@@ -1324,6 +1324,18 @@ impl LogDiff {
         Ok(diff)
     }
 
+    pub(crate) fn mail_combined(&mut self, all_paths: bool) -> Result<()> {
+        if self.opts.pickaxe.is_some()
+            || self.opts.rotate.is_some()
+            || !self.opts.anchors.is_empty()
+            || self.opts.detection == Detection::Copies
+        {
+            return Err(Error::unsupported("combined mail with pickaxe, rotation, anchors or copies"));
+        }
+        self.opts.combined_paths = all_paths;
+        Ok(())
+    }
+
     // Reuse the same path selection, order file and diff rules for the whole series.
     pub(crate) fn mail_comparison(&mut self, cover_stat: bool) {
         self.opts.patch = !cover_stat;
@@ -1466,6 +1478,8 @@ impl LogDiff {
                 if self.opts.detection == Detection::Renames {
                     side.detect_configured(store, self.opts.detection, &self.opts)?;
                 }
+                // Status selection applies to each parent before intersecting the paths.
+                side.filter(&self.opts);
                 side.pairs.sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
                 if ordinal == 0 {
                     candidates = side;

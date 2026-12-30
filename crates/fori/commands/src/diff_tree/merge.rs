@@ -33,8 +33,10 @@ pub(super) fn show<H: HashKind>(
     }
     let mut result = Vec::new();
     let (header, term) = (!opts.no_id, opts.term());
+    // Combined output retains the merge heading even when no path survives.
+    let combined = opts.combined_tree;
     let mut append = |body: &[u8]| {
-        if body.is_empty() {
+        if body.is_empty() && !combined {
             return;
         }
         if header {
