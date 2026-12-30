@@ -124,8 +124,10 @@ def retirement_editor(r, cmd, edit, link, directory=None):
     if directory is None:
         first, second, slot = r.root/'one', r.root/'two', '0'
     else:
-        first, second, slot = directory/'first', directory/'second', '2'
+        first, second = directory/'first', directory/'second'
+        slot = '2' if cmd.startswith('checkout-index') else '0'
     original = first.lstat()
+    head = r.oid('HEAD') if cmd.startswith('sparse-checkout') else r.b
     gates = r.base/'moves'
     gates.mkdir()
     env = dict(r.env, **r.trace, OV_MOVE_DIR=str(gates))
@@ -150,7 +152,7 @@ def retirement_editor(r, cmd, edit, link, directory=None):
                         check(second.read_bytes() == b'second edit\n', cmd)
                         lock = r.dot/'index.lock'
                         held = lock.stat()
-                        check(r.git('rev-parse HEAD').decode() == r.b and os.path.samestat(held, lock.stat()), cmd)
+                        check(r.git('rev-parse HEAD').decode() == head and os.path.samestat(held, lock.stat()), cmd)
                         edit()
                         stopped = True
                     marker.unlink()
@@ -286,6 +288,41 @@ def read_tree_patterns(base, trace):
         check(not r.errors, r.errors)
 
 
+def sparse_patterns(base, trace):
+    for i, cmd in enumerate(('sparse-checkout clean -f', 'sparse-checkout reapply')):
+        for late in (False, True):
+            r = Repo(base/f'{i}-{late}', FORI, trace, False)
+            d = r.root/'outside'
+            d.mkdir()
+            (d/'tracked').write_bytes(b'tracked\n')
+            r.git('add outside')
+            r.git('commit -qm outside')
+            r.git('sparse-checkout set --no-sparse-index inside')
+            (r.dot/'info/exclude').write_bytes(b'outside/\n')
+            d.mkdir()
+            first, second = d/'first', d/'second'
+            first.write_bytes(b'first edit\n')
+            second.write_bytes(b'second edit\n')
+            original = first.lstat(), second.lstat()
+            before = (r.dot/'index').read_bytes()
+            patterns = r.dot/'info/sparse-checkout'
+
+            def edit():
+                patterns.write_bytes(b'/*\n')
+
+            if late:
+                retirement_editor(r, cmd, edit, False, d)
+            else:
+                status = r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', pause_candidate=True,
+                                   held=['index.lock'], receipt=edit, success=(False, True))
+                check(status == (128, 0), (cmd, status))
+            check(patterns.read_bytes() == b'/*\n' and (r.dot/'index').read_bytes() == before, cmd)
+            check(first.read_bytes() == b'first edit\n' and second.read_bytes() == b'second edit\n', cmd)
+            check(all(os.path.samestat(old, f.lstat()) for old, f in zip(original, (first, second))), cmd)
+            r.verify()
+            check(not r.errors, r.errors)
+
+
 def directory_editor(base, trace):
     for i, cmd in enumerate(('reset --hard HEAD', 'checkout-index -fu two',
                              'sparse-checkout clean -f', 'sparse-checkout reapply')):
@@ -308,7 +345,7 @@ def directory_editor(base, trace):
         def edit():
             (directory/'second').write_bytes(b'peer')
 
-        if cmd.startswith('checkout-index'):
+        if cmd.startswith(('checkout-index', 'sparse-checkout')):
             (directory/'first').write_bytes(b'first edit\n')
             (directory/'second').write_bytes(b'second edit\n')
             retirement_editor(r, cmd, edit, False, directory)
@@ -329,6 +366,8 @@ def main():
         trace = build_trace(root)
         for exe in (FORI, GIT):
             require_dynamic(exe, trace, root)
+        sparse_patterns(root/'patterns', trace)
+        print('Sparse cleanup kept excluded files when patterns changed before or during removal')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
         patch_filters(root/'patch-filters', trace)

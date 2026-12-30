@@ -326,6 +326,137 @@ def displaced_inputs(base, trace, update):
         r.git('fsck --strict')
 
 
+def sparse_inputs(base, trace, kind):
+    table = kind == 'reapply'
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    cmd = 'sparse-checkout ' + {'clean': 'clean -f', 'reapply': 'reapply --no-sparse-index',
+                                'set': 'set incoming'}[kind]
+    args = argv(FORI, cmd)
+    for name in ('out', 'in', 'incoming'):
+        d = seed.root/name
+        d.mkdir()
+        (d/'tracked').write_bytes(name.encode() + b'\n')
+    seed.git('add out in incoming')
+    seed.git('commit -qm sparse')
+    seed.git('sparse-checkout set ' + ('--sparse-index' if table else '--no-sparse-index') + ' in')
+    if kind != 'clean':
+        (seed.dot/'info/exclude').write_bytes(b'out/\n')
+    if kind == 'reapply':
+        (seed.dot/'info/sparse-checkout').write_bytes(b'/*\n!/*/\n/incoming/\n')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        d = r.root/'out'
+        (d/'empty').mkdir(parents=True)
+        (d/'nest').mkdir()
+        local = d/'nest/file'
+        local.write_bytes(b'private\n')
+        os.link(local, d/'alias')
+        (d/'link').symlink_to('../one')
+        os.mkfifo(d/'pipe')
+        return r, (local, d/'alias', d/'link', d/'pipe', r.root/'in/tracked')
+
+    def verify(r):
+        check(not (r.root/'out').exists() and not list(r.dot.glob('.fori-stage-*')), cmd)
+        check((r.root/'incoming/tracked').exists() == (kind != 'clean'), cmd)
+        check((r.root/'in/tracked').exists() == (kind == 'clean'), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    if kind == 'reapply':
+        for replace_index in (False, True):
+            r, paths = prepare(f'peer-{replace_index}')
+            index = r.dot/'index'
+            before = index.read_bytes()
+            log, hit = r.base/'events', r.base/'injected'
+            log.touch()
+            r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                           OV_IO_NTH='1', OV_IO_LEAF=str(index), OV_IO_ERR=str(errno.EIO))
+
+            def edit():
+                check(not (r.root/'out').exists() and not paths[-1].exists(), cmd)
+                if replace_index:
+                    peer = r.dot/'peer'
+                    peer.write_bytes(before)
+                    peer.replace(index)
+                else:
+                    (r.root/'out').mkdir()
+                    (r.root/'out/peer').write_bytes(b'keep\n')
+
+            status = r.overlap(cmd, 'create tracked', 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(False, True))
+            check(status == (128, 0) and hit.is_dir() and not r.errors, (status, r.errors))
+            check(index.read_bytes() == before, cmd)
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            check(len(saved) == (5 if replace_index else 4), saved)
+            if replace_index:
+                check(not (r.root/'out').exists() and not paths[-1].exists(), cmd)
+                check((r.root/'incoming/tracked').read_bytes() == b'incoming\n', cmd)
+            else:
+                check((r.root/'out/peer').read_bytes() == b'keep\n' and not paths[0].exists(), cmd)
+                check(paths[-1].read_bytes() == b'in\n' and not (r.root/'incoming/tracked').exists(), cmd)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
+    if kind == 'set':
+        # Without ignored inputs the installed index backs every eviction.
+        tracked = Repo(base/'tracked', FORI, trace, table, seed=seed)
+        p, sites = io_errors.run(trace, tracked.base, tracked.root, args, tracked.env, b'', None, 'sparse')
+        check(p.returncode == 0, (cmd, p.stderr))
+        verify(tracked)
+        site = next(s for s in sites if s[0] == 'rename' and s[2] == '.git/info/sparse-checkout')
+        r = Repo(base/'late', FORI, trace, table, seed=seed)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'sparse')
+        check(p.returncode == 128 and b'sparse index update was installed' in p.stderr, site)
+        verify(r)
+        check(r.git('ls-files -t') == tracked.git('ls-files -t'), site)
+        r.run(cmd, exe=FORI).check_returncode()
+        verify(r)
+        check((r.dot/'info/sparse-checkout').read_bytes() == (tracked.dot/'info/sparse-checkout').read_bytes(), site)
+
+    control, _ = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'sparse')
+    check(p.returncode == 0, (cmd, p.stderr))
+    verify(control)
+    moves = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check(len(moves) == (4 if kind == 'clean' else 5), (cmd, sites))
+    targets = [moves[-1], next(s for s in sites if s[0] == 'close' and s[2] == '.git/index.lock')]
+    if kind != 'clean':
+        targets.extend(next(s for s in sites if (s[0], s[2]) == pair)
+                       for pair in [('write', 'incoming/tracked'), ('rename', '.git/index')])
+    if kind == 'set':
+        targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/info/sparse-checkout'))
+    for i, site in enumerate(targets):
+        r, paths = prepare(str(i))
+        before = (r.dot/'index').read_bytes()
+        rules = (r.dot/'info/sparse-checkout').read_bytes()
+        old = [f.lstat() for f in paths]
+        full = site[0] == 'write'
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'',
+                             (*site, errno.ENOSPC if full else errno.EIO), 'sparse', full=full)
+        check(p.returncode == 128 and not p.stdout, (cmd, site, p.returncode, p.stderr))
+        check((r.dot/'info/sparse-checkout').read_bytes() == rules, site)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        if site[2] == '.git/info/sparse-checkout':
+            check(b'sparse index update was installed' in p.stderr, site)
+            check((r.dot/'index').read_bytes() != before and not (r.root/'in').exists(), site)
+            check((r.root/'incoming/tracked').read_bytes() == b'incoming\n', site)
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            check(len(saved) == len(paths) and all(os.fsencode(f) in p.stderr for f in saved), site)
+            check(sorted(f.lstat().st_ino for f in saved) == sorted(st.st_ino for st in old), site)
+            continue
+        check((r.dot/'index').read_bytes() == before and not list(r.dot.glob('.fori-stage-*')), site)
+        check((r.root/'out/empty').is_dir() and not (r.root/'incoming/tracked').exists(), site)
+        for f, st in zip(paths, old):
+            check(os.path.samestat(st, f.lstat()) and st.st_nlink == f.lstat().st_nlink, (site, f))
+        check(paths[0].read_bytes() == b'private\n' and os.readlink(paths[2]) == '../one', site)
+        check(paths[-1].read_bytes() == b'in\n', site)
+        r.run(cmd, exe=FORI).check_returncode()
+        verify(r)
+        check(r.git('ls-files -t') == control.git('ls-files -t'), site)
+
+
 def conflict_inputs(base, trace, kind):
     table = kind in ('undo', 'driver', 'symlink')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -1407,6 +1538,9 @@ if __name__ == '__main__':
         for update in (False, True):
             displaced_inputs(root/f'displaced-{update}', trace, update)
         print('Forced checkout-index recovered displaced trees and left peer directories untouched')
+        for kind in ('clean', 'reapply', 'set'):
+            sparse_inputs(root/f'sparse-{kind}', trace, kind)
+        print('Sparse cleanup retained tracked and private files through unlock, index and pattern failures')
         for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')

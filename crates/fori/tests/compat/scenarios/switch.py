@@ -220,8 +220,9 @@ def restore_missing_rules(r, interactive):
     import shutil
     r.write('dir/.gitattributes', b'*.txt text eol=crlf\n')
     r.write('dir/deep/.gitattributes', b'b.txt text eol=lf\n')
+    # A same-size recreation within one timestamp tick must still need a refresh.
     for name in ('dir/deep/a.txt', 'dir/deep/b.txt', 'dir/deep/c.txt', 'other/a.txt'):
-        r.write(name, b'line\n')
+        os.utime(r.write(name, b'line\n'), (1577880000,) * 2)
     r.setup('add', '.')
     r.setup('commit', '-qm', 'nested rules')
     shutil.rmtree(r.root/'dir')
@@ -231,6 +232,12 @@ def restore_missing_rules(r, interactive):
     for name in ('dir/deep/a.txt', 'dir/deep/c.txt'):
         assert (r.root/name).read_bytes() == (b'line\n' if interactive else b'line\r\n')
     assert (r.root/'dir/deep/b.txt').read_bytes() == (r.root/'other/a.txt').read_bytes() == b'line\n'
+    if interactive:
+        stat = (r.root/'dir/deep/b.txt').stat()
+        cached = r.setup('ls-files', '--debug', 'dir/deep/b.txt').splitlines()
+        for key, stamp in (('ctime', stat.st_ctime_ns), ('mtime', stat.st_mtime_ns)):
+            seconds, nanos = divmod(stamp, 10**9)
+            assert f'  {key}: {seconds}:{nanos}'.encode() in cached, cached
     assert not (r.root/'dir/.gitattributes').exists()
     assert not (r.root/'dir/deep/.gitattributes').exists()
 
