@@ -299,6 +299,8 @@ def stagger_report(batches, limit):
 
 
 def saved_jobs(path, seen):
+    if path.stat().st_size > 8 << 20:
+        raise ValueError(f'{path}: oversized jobs snapshot')
     data = json.loads(path.read_text())
     if data['total_count'] != len(data['jobs']):
         raise ValueError(f'{path}: incomplete jobs response')
@@ -309,15 +311,14 @@ def saved_jobs(path, seen):
     return data['jobs']
 
 
-def queue_report(path):
-    """Reconcile a saved run listing with adjacent RUN_ID/jobs.json snapshots."""
+def listed_jobs(path):
+    """Match a saved run listing to adjacent RUN_ID/jobs.json snapshots."""
+    if path.stat().st_size > 8 << 20:
+        raise ValueError(f'{path}: oversized listing')
     runs = json.loads(path.read_text())
     if not isinstance(runs, list) or not runs:
         raise ValueError('need a nonempty run list')
     seen_runs, seen_jobs = set(), set()
-    pools = {}
-    oldest = {}
-    totals = Counter()
     for run in runs:
         number = run['databaseId']
         if type(number) is not int or number <= 0 or number in seen_runs:
@@ -335,6 +336,16 @@ def queue_report(path):
         if (any(type(n) is not int or n < 1 for n in attempts) or len(attempts) > 1
                 or (attempts and 'attempt' in run and run['attempt'] not in attempts)):
             raise ValueError(f'{number}: attempt mismatch')
+        yield run, jobs
+
+
+def queue_report(path):
+    pools = {}
+    oldest = {}
+    totals = Counter()
+    for run, jobs in listed_jobs(path):
+        number, head = run['databaseId'], run['headSha']
+        closed = run['status'] == 'completed'
         pending = [j for j in jobs if j['status'] != 'completed']
         label = f"run {number} head={head} {run['workflowName']} {run['headBranch']}"
         if closed:
@@ -355,7 +366,7 @@ def queue_report(path):
             continue
         # Artifacts can outlive a rerun. Don't promote them to job verdicts,
         # but flag an apparently untouched queue when outputs already exist.
-        manifest = source.with_name('artifacts.json')
+        manifest = path.parent / str(number) / 'artifacts.json'
         if not any(j.get('runner_id') for j in jobs) and manifest.is_file():
             artifacts = json.loads(manifest.read_text())['artifacts']
             if any(a['workflow_run']['id'] != number or a['workflow_run']['head_sha'] != head
@@ -390,7 +401,7 @@ def queue_report(path):
             created, number, job = oldest[pool]
             detail = f'oldest-created={created.isoformat()}Z run={number} job={job}'
         print('pool', pool, dict(states), detail)
-    print('snapshot', len(runs), 'runs', dict(totals))
+    print('snapshot', totals['terminal'] + totals['active'], 'runs', dict(totals))
     return int(bool(totals['active'] or totals['reconcile']))
 
 
