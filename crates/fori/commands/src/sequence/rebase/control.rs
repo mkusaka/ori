@@ -259,11 +259,23 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let action = super::reflog_action();
     let name = read(&dir, "head-name")?.unwrap_or_default();
     let branch = name.trim_ascii_end();
+    let partial = || -> Result<()> {
+        if command == b"--skip"
+            && saved.is_none()
+            && let Some(journal) = &mail
+        {
+            super::apply::skip_partial(ctx, &*refs, &dir, journal, &name)?;
+        }
+        Ok(())
+    };
     let target = if branch == b"detached HEAD" {
         None
     } else if branch.starts_with(b"refs/heads/") {
         Some(RefName::new(branch)?)
     } else {
+        if name.is_empty() {
+            partial()?;
+        }
         eprintln!("error: invalid rebase head-name");
         return Ok(ExitStatus::Failure);
     };
@@ -273,6 +285,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         if !apply && target.is_some() && matches!(command, b"--continue" | b"--skip") && saved.is_none() {
             refresh_start(ctx, &*refs, branch)?;
         }
+        partial()?;
         eprintln!("error: incomplete rebase state");
         return Ok(ExitStatus::Failure);
     };

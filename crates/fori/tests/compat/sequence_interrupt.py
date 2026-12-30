@@ -1506,8 +1506,9 @@ def check_refresh_faults(base, trace, r, source, cmd):
     return events
 
 
-def check_interrupted_damage(base, r, source, cmd):
-    for event in ('file', 'staged', 'auto', 'operation', 'undo', 'unrelated', 'reflog', 'labels', 'observer', 'draft',
+def check_interrupted_damage(base, r, source, cmd, partial=False):
+    extra = ('branch', 'other', 'author-script', 'original-commit', 'final-commit', 'stages') if partial else ('undo', 'unrelated')
+    for event in ('file', 'staged', 'auto', 'operation', *extra, 'reflog', 'labels', 'observer', 'draft',
                   'next', 'last', 'abort-safety', '0001', '0003', 'patch', 'patch-merge-index', 'rewritten',
                   'MERGE_LABELS.lock', 'MERGE_MSG', 'index.lock'):
         trial = base/event
@@ -1524,6 +1525,14 @@ def check_interrupted_damage(base, r, source, cmd):
             git('update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
         elif event == 'operation':
             git('update-ref', 'REBASE_HEAD', 'main')
+        elif event == 'branch':
+            git('update-ref', 'refs/heads/topic', 'main')
+        elif event == 'other':
+            (repo/'one').write_bytes(b'private edit\n')
+        elif event == 'stages':
+            blob = r.setup('rev-parse', 'main:file').strip()
+            subprocess.run([r.git, 'update-index', '--index-info'], input=b'100644 '+blob+b' 3\tfile\n',
+                           cwd=repo, env=r.env, check=True)
         elif event == 'undo':
             git('update-index', '--clear-resolve-undo')
         elif event == 'unrelated':
@@ -1551,10 +1560,61 @@ def check_interrupted_damage(base, r, source, cmd):
         assert p.returncode in (1, 128) and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (event, p)
 
 
+def check_partial_header(base, trace, r, args, data, events):
+    journal = '.git/rebase-apply/'
+    cmd = [TOOLS[1], 'rebase', '--skip']
+    for name in ('head-name', 'onto', 'orig-head'):
+        site = next(e for e in events if e[1] == journal+name)
+        trial = base/name
+        root, code, _ = run(trial, trace, r, TOOLS[0], args, data, (*site, 'error'))
+        assert code and (root/journal/name).read_bytes() == b'' and b'<<<<<<<' in (root/'file').read_bytes()
+        before = {p.name: p.read_bytes() for p in (root/journal).iterdir()}
+        for j, tool in enumerate(TOOLS):
+            dest = trial/str(j)
+            result, state, err = recover(dest, root, r, 'rebase', 'skip', tool)
+            repo = dest/'repo'
+            assert result == 1 and (repo/'file').read_bytes() == b'opposing edit\n', err
+            assert b'AUTO_MERGE' not in state['references'] and not (repo/'.git/MERGE_LABELS').exists()
+            assert {p.name: p.read_bytes() for p in (repo/journal).iterdir()} == before
+            if not j:
+                expected = state
+            else:
+                assert not difference(expected, state), difference(expected, state)
+        if name == 'head-name':
+            check_interrupted_damage(base/'damage', r, root, cmd, partial=True)
+        if name != 'orig-head':
+            continue
+        for peer in ('file', journal+'final-commit'):
+            case = base/Path(peer).name
+            repo = shutil.copytree(root, case/'repo')
+            stopped_peer(case, trace, r, cmd, 'after-create', repo/'.git/index.lock',
+                         lambda: (repo/peer).write_bytes(b'peer\n'))
+            assert (repo/peer).read_bytes() == b'peer\n' and (repo/'.git/index').read_bytes() == (root/'.git/index').read_bytes()
+            assert (repo/'.git/MERGE_LABELS').is_file()
+        logs = base/'logs'
+        logs.mkdir()
+        repo = shutil.copytree(root, base/'baseline/repo')
+        p, writes = io_errors.run(trace, logs, repo, cmd, r.env, b'', None, 'rebase')
+        assert p.returncode == 1 and not (repo/'.git/MERGE_LABELS').exists(), p
+        for op, path in [('write', 'file'), ('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')]:
+            cut = next(e for e in writes if e[0] == op and e[2] == path)
+            case = base/(op+'-'+Path(path).name)
+            repo = shutil.copytree(root, case/'repo')
+            original = (repo/'file').stat().st_ino
+            before = snapshot(r.git, case, r.env, r.algo)
+            log = logs/case.name
+            log.mkdir()
+            p, _ = io_errors.run(trace, log, repo, cmd, r.env, b'', (*cut, errno.EIO), 'rebase')
+            assert p.returncode == 128 and (repo/'file').stat().st_ino == original, (cut, p)
+            after = snapshot(r.git, case, r.env, r.algo)
+            assert not difference(before, after), (cut, difference(before, after))
+
+
 def check_apply_opening(base, trace, kind):
     r = Repo(base/'seed', TOOLS[0], kind)
     args, data = series(r, 'apply')
     _, _, events = run(base/'clean', trace, r, TOOLS[0], args, data)
+    check_partial_header(base/'partial', trace, r, args, data, events)
     last = next(n for n, path in events if path == '.git/rebase-apply/last')
     site = next((n, path, 'error') for n, path in events if n > last and path == '.git/index.lock')
     root, code, _ = run(base/'cut', trace, r, TOOLS[0], args, data, site)

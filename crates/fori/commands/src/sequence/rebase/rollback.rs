@@ -192,6 +192,11 @@ fn completed<H: HashKind>(
 
 // A later clean mail can leave the earlier fallback's AUTO_MERGE in place.
 // Identify that patch in the series and recompute its conflict without drivers.
+pub(super) enum Resolution<'a, H: HashKind> {
+    Completed(Option<&'a fori_index::Image<H>>),
+    Pending(&'a fori_index::Image<H>),
+}
+
 pub(super) fn mail_conflict<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -199,7 +204,7 @@ pub(super) fn mail_conflict<H: HashKind>(
     count: usize,
     onto: Id<H>,
     patch_number: usize,
-    undo: Option<&fori_index::Image<H>>,
+    resolution: Resolution<'_, H>,
 ) -> Result<Option<Id<H>>> {
     let mut budget = crate::bounded::Budget::new(128 << 20);
     let labels = ctx.repo.layout.git_dir.join("MERGE_LABELS");
@@ -250,15 +255,6 @@ pub(super) fn mail_conflict<H: HashKind>(
                 return Ok(None);
             }
         }
-        let Some(row) = rows.next() else { return Ok(None) };
-        let Some(id) = row
-            .strip_prefix(source.hex().as_bytes())
-            .and_then(|r| r.strip_prefix(b" "))
-            .and_then(|r| r.strip_suffix(b"\n"))
-            .and_then(Id::<H>::from_hex)
-        else {
-            return Ok(None);
-        };
         if objects.read(&source, &mut raw)? != fori_core::ObjectKind::Commit {
             return Ok(None);
         }
@@ -292,6 +288,21 @@ pub(super) fn mail_conflict<H: HashKind>(
             }
             candidate = Some((parent, previous, commit.tree, subject.to_vec()));
         }
+        if n == count && matches!(resolution, Resolution::Pending(_)) {
+            if !matches {
+                return Ok(None);
+            }
+            break;
+        }
+        let Some(row) = rows.next() else { return Ok(None) };
+        let Some(id) = row
+            .strip_prefix(source.hex().as_bytes())
+            .and_then(|r| r.strip_prefix(b" "))
+            .and_then(|r| r.strip_suffix(b"\n"))
+            .and_then(Id::<H>::from_hex)
+        else {
+            return Ok(None);
+        };
         if objects.read(&id, &mut raw)? != fori_core::ObjectKind::Commit
             || !Commit::<H>::parse(&raw)?.parents().eq([previous])
         {
@@ -315,7 +326,16 @@ pub(super) fn mail_conflict<H: HashKind>(
     let Some((path, stages @ [_, Some(_), Some(incoming)])) = merged.plan.conflicts.first_key_value() else {
         return Ok(None);
     };
-    if let Some(index) = undo {
+    if let Resolution::Pending(index) = resolution {
+        let mut cursor = index.cursor();
+        for (stage, expected) in (1..=3).zip(stages) {
+            let Some(actual) = cursor.get(path, stage)? else { return Ok(None) };
+            if !expected.is_some_and(|item| item.mode == actual.mode && item.id == actual.id) {
+                return Ok(None);
+            }
+        }
+    }
+    if let Resolution::Completed(Some(index)) = resolution {
         let mut saved = index.resolve_undo();
         let Some(record) = saved.next().transpose()? else { return Ok(None) };
         if saved.next().is_some()
@@ -400,7 +420,9 @@ pub(super) fn published<H: HashKind>(
             return Ok(false);
         }
         let index = (!abort && undo).then_some(&snapshot.index);
-        let Some(root) = mail_conflict(ctx, objects, dir, mails, onto, mails, index)? else { return Ok(false) };
+        let Some(root) = mail_conflict(ctx, objects, dir, mails, onto, mails, Resolution::Completed(index))? else {
+            return Ok(false);
+        };
         if cleaned {
             if objects.read(&root, &mut buf)? != fori_core::ObjectKind::Tree {
                 return Ok(false);

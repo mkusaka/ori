@@ -12,8 +12,10 @@ use std::path::Path;
 mod conflict;
 mod interrupted;
 mod journal;
+mod partial;
 mod start;
 pub(super) use journal::Journal;
+pub(super) use partial::skip_partial;
 pub(super) use start::Series;
 
 pub(super) struct Session<'a, H: HashKind> {

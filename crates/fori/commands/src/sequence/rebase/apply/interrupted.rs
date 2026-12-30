@@ -12,11 +12,24 @@ struct Boundary<H: HashKind> {
     active: Option<Id<H>>,
 }
 
-impl<H: HashKind> Session<'_, H> {
+pub(super) struct Prefix<H: HashKind> {
+    pub mapped: usize,
+    pub onto: Id<H>,
+    pub pending: Option<Id<H>>,
+    completed: (Id<H>, Id<H>),
+}
+
+impl<H: HashKind> Prefix<H> {
     // Require a contiguous source chain ending at the original branch and a
     // connected prefix of replacement commits from onto to detached HEAD.
-    fn boundary(&self, objects: &ObjectStore<H>, refs: &dyn RefStore<H>, last: usize) -> Result<Option<Boundary<H>>> {
-        let dir = self.dir;
+    pub(super) fn read(
+        dir: &std::path::Path,
+        objects: &ObjectStore<H>,
+        refs: &dyn RefStore<H>,
+        last: usize,
+        original: Id<H>,
+        before: Id<H>,
+    ) -> Result<Option<Self>> {
         let required = |name| read(dir, name)?.ok_or_else(|| Error::invalid("missing apply receipt"));
         let mut budget = crate::bounded::Budget::new(128 << 20);
         let (rewritten, _) = budget.regular_file(&dir.join("rewritten"))?;
@@ -31,8 +44,8 @@ impl<H: HashKind> Session<'_, H> {
         let head = refs.reflog(RefName::new(b"HEAD")?)?;
         let mut log = head.checked_entries().rev();
         let mut rows = rewritten.split_inclusive(|&b| b == b'\n').rev();
-        let mut tip = self.before.tip;
-        let mut source = self.original;
+        let mut tip = before;
+        let mut source = original;
         let mut completed = None;
         let mut pending = None;
         let mut raw = Vec::new();
@@ -67,13 +80,25 @@ impl<H: HashKind> Session<'_, H> {
             source = parent;
         }
         let Some(start) = log.next().transpose()? else { return Ok(None) };
-        if tip != self.onto
-            || start.new != tip
-            || start.old != self.original
-            || !start.message.starts_with(b"rebase (start): checkout ")
-        {
+        if start.new != tip || start.old != original || !start.message.starts_with(b"rebase (start): checkout ") {
             return Ok(None);
         }
+        Ok(completed.map(|completed| Self { mapped, onto: tip, pending, completed }))
+    }
+}
+
+impl<H: HashKind> Session<'_, H> {
+    fn boundary(&self, objects: &ObjectStore<H>, refs: &dyn RefStore<H>, last: usize) -> Result<Option<Boundary<H>>> {
+        let dir = self.dir;
+        let Some(Prefix { mapped, onto, pending, completed }) =
+            Prefix::read(dir, objects, refs, last, self.original, self.before.tip)?
+        else {
+            return Ok(None);
+        };
+        if onto != self.onto {
+            return Ok(None);
+        }
+        let required = |name| read(dir, name)?.ok_or_else(|| Error::invalid("missing apply receipt"));
         let next = required("next")?;
         let safety = required("abort-safety")?;
         let advanced = next == format!("{}\n", mapped + 1).as_bytes();
@@ -81,7 +106,7 @@ impl<H: HashKind> Session<'_, H> {
             return Ok(None);
         }
         // Git can truncate the target, while a failed lock publication keeps its old value.
-        let Some((picked, parent)) = completed else { return Ok(None) };
+        let (picked, parent) = completed;
         let prior = safety == format!("{parent}\n").as_bytes();
         if safety != format!("{}\n", self.before.tip).as_bytes()
             && (advanced || next.is_empty() || !safety.is_empty() && !prior)
@@ -116,6 +141,7 @@ impl<H: HashKind> Session<'_, H> {
             boundary.patch = mapped + 1;
         } else {
             // The native producer writes the author and message before the operation ref.
+            let mut raw = Vec::new();
             objects.read(&id, &mut raw)?;
             let commit = Commit::<H>::parse(&raw)?;
             if script != Some(Mail::script(&raw)?) || text.is_some_and(|t| t != commit.message()) {
@@ -155,11 +181,42 @@ impl<H: HashKind> Session<'_, H> {
             boundary.mapped,
             self.onto,
             boundary.patch,
-            Some(&snapshot.index),
+            rebase::rollback::Resolution::Completed(Some(&snapshot.index)),
         )?
         else {
             return Ok(());
         };
+        if super::plan::preview_index(ctx, objects, &snapshot.index)?.0 != self.before.tree {
+            return Ok(());
+        }
+        let scan = fori_work::scan(&ctx.repo, &snapshot.index, fori_work::Untracked::No)?;
+        let mut dirty = false;
+        let ((), mut updates) =
+            crate::status::refresh_after(ctx, &snapshot, objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+        if dirty {
+            return Ok(());
+        }
+        self.cleanup(ctx, refs, journal, (stamp, auto, boundary.active), |check| {
+            updates.discard_undo = true;
+            let lock = crate::working::LockedIndex::after_preflight(ctx, snapshot)?;
+            let mut checked = lock.check(ctx, updates)?;
+            if checked.tree(ctx, objects)? != self.before.tree {
+                return Err(Error::invalid("index changed during apply rebase"));
+            }
+            checked.publish_after(ctx, check)
+        })
+    }
+
+    pub(super) fn cleanup(
+        &self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        journal: &Journal<'_>,
+        (stamp, auto, active): (Stamp, Id<H>, Option<Id<H>>),
+        publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let git = &ctx.repo.layout.git_dir;
+        let labels = git.join("MERGE_LABELS");
         let direct = |key: &[u8]| -> Result<_> {
             match refs.read(RefName::new(key)?)? {
                 Some(Target::Direct(id, _)) => Ok(Some(id)),
@@ -188,7 +245,7 @@ impl<H: HashKind> Session<'_, H> {
             }
             if direct(self.branch)? != Some(self.original)
                 || direct(b"ORIG_HEAD")? != Some(self.original)
-                || direct(b"REBASE_HEAD")? != boundary.active
+                || direct(b"REBASE_HEAD")? != active
                 || direct(b"AUTO_MERGE")? != Some(auto)
                 || direct(b"CHERRY_PICK_HEAD")?.is_some()
                 || direct(b"REVERT_HEAD")?.is_some()
@@ -204,24 +261,8 @@ impl<H: HashKind> Session<'_, H> {
             }
             Ok(())
         };
-        if super::plan::preview_index(ctx, objects, &snapshot.index)?.0 != self.before.tree {
-            return Ok(());
-        }
-        let scan = fori_work::scan(&ctx.repo, &snapshot.index, fori_work::Untracked::No)?;
-        let mut dirty = false;
-        let ((), mut updates) =
-            crate::status::refresh_after(ctx, &snapshot, objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
-        if dirty {
-            return Ok(());
-        }
         check()?;
-        updates.discard_undo = true;
-        let lock = crate::working::LockedIndex::after_preflight(ctx, snapshot)?;
-        let mut checked = lock.check(ctx, updates)?;
-        if checked.tree(ctx, objects)? != self.before.tree {
-            return Err(Error::invalid("index changed during apply rebase"));
-        }
-        checked.publish_after(ctx, check)?;
+        publish(&check)?;
         state::finish_merge_checked(ctx, refs, check, verify)?;
         if direct(b"AUTO_MERGE")?.is_some() || Stamp::get(&labels)?.is_some() {
             return Err(Error::invalid("incomplete apply conflict cleanup"));

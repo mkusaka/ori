@@ -82,6 +82,20 @@ impl<'a> Journal<'a> {
             && (2..=count).all(|n| self.files.contains_key(&format!("{n:04}")))
     }
 
+    pub(super) fn partial(&self, count: usize) -> bool {
+        let draft = ["patch", "patch-merge-index", "rewritten", "original-commit", "author-script", "final-commit"];
+        let required =
+            Self::HEADER.iter().filter(|&&name| !matches!(name, "onto" | "orig-head") || self.files.contains_key(name));
+        let mut expected = 0;
+        for &name in required.chain(&draft) {
+            if !self.files.contains_key(name) {
+                return false;
+            }
+            expected += 1;
+        }
+        self.files.len() == expected + count - 1 && (2..=count).all(|n| self.files.contains_key(&format!("{n:04}")))
+    }
+
     pub(super) fn interrupted(&self, count: usize) -> bool {
         let required = ["patch", "patch-merge-index", "rewritten"];
         let drafts = ["author-script", "final-commit", "original-commit"];
