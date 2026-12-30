@@ -2,7 +2,7 @@
 use super::{Error, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     Off,
     First,
     Separate,
@@ -33,7 +33,7 @@ impl Mode {
         Ok(default)
     }
 
-    pub(super) fn parse(value: &[u8], default: Self) -> Result<Self> {
+    pub(crate) fn parse(value: &[u8], default: Self) -> Result<Self> {
         Ok(match value {
             b"off" | b"none" => Self::Off,
             b"1" | b"first-parent" => Self::First,

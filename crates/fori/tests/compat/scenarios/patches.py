@@ -1671,6 +1671,100 @@ def reverse_separate(r):
             yield step('diff-tree', '-m', '-r', '-R', flag, *flags, 'HEAD')
 
 
+def separate_headings(r):
+    width_merge(r)
+    for fmt in ('--pretty=medium', '--pretty=oneline', '--oneline', '-v', '--format=%s', '--format=format:%h:%p'):
+        for flags in (('--raw',), ('--stat', '-p'), ('--name-status', '-z'), ('--line-prefix=|', '-p')):
+            yield step('diff-tree', '-m', fmt, *flags, 'HEAD')
+
+
+def separate_notes(r):
+    merge, _, _ = width_merge(r)
+    r.setup('notes', 'add', '-m', 'annotation', merge)
+    for fmt in ('--format=%s%n%N', '--pretty=medium', '--pretty=email', '--pretty=mboxrd'):
+        for flags in (('--notes', '-s'), ('--no-notes', '--raw', '-z'), ('--notes', '--stat', '-p')):
+            yield step('diff-tree', '-m', fmt, '--line-prefix=|', *flags, 'HEAD')
+
+
+def separate_labels(r):
+    width_merge(r)
+    for mode in ('-m', '--dd'):
+        for fmt in ('--pretty=oneline', '--pretty=fuller', '--format=%h%00%p', '--format=%s'):
+            yield step('diff-tree', mode, fmt, '--parents', '--abbrev-commit', '--abbrev=6', '--name-only', 'HEAD')
+            yield step('diff-tree', mode, fmt, '-v', '--color=always', '--date=iso', '-s', 'HEAD')
+
+
+def separate_modes(r):
+    width_merge(r)
+    for mode in ('separate', 'on', 'm', '1', 'first-parent', 'off', 'none', 'c', 'combined', 'cc', 'dense-combined'):
+        yield step('diff-tree', '--diff-merges=' + mode, '--pretty=oneline', '--name-status', 'HEAD')
+        yield step('diff-tree', '--diff-merges', mode, '--stat', '-p', 'HEAD')
+
+
+def separate_overrides(r):
+    width_merge(r)
+    for modes in (('-m', '--dd'), ('--dd', '-m'), ('--cc', '-m'), ('-m', '--no-diff-merges'),
+                  ('--no-diff-merges', '--diff-merges=separate'), ('-m', '--diff-merges=cc')):
+        for flags in (('--format=%s', '--raw'), ('--always', '-s'), ('--pretty=oneline', '--name-only', '-z')):
+            yield step('diff-tree', *modes, *flags, 'HEAD')
+
+
+def separate_arguments(r):
+    width_merge(r)
+    for args in (('--diff-merges',), ('--diff-merges=', 'HEAD'), ('--diff-merges', 'invalid', 'HEAD'),
+                 ('--diff-merges', '--stdin'), ('--dd', '--combined-all-paths', 'HEAD'), ('-m',),
+                 ('-m', '--format=%s', 'missing'), ('-m', '--pretty=unknown', 'HEAD'),
+                 ('-m', '--format=%s', 'HEAD', '--', '--stdin'), ('-m', '--format=%s', 'HEAD', '--', '--dd'),
+                 ('--dd', '-S', '-m', 'HEAD'), ('-m', '--line-prefix', '--dd', '--name-only', 'HEAD')):
+        yield step('diff-tree', *args, data=b'not a request\n')
+
+
+def separate_revisions(r):
+    width_merge(r)
+    for names in (('HEAD^',), ('HEAD~2',), ('HEAD^..HEAD',), ('HEAD^@',), ('HEAD^!',), ('HEAD', 'HEAD^', 'HEAD^2')):
+        yield step('diff-tree', '-m', '--format=%s', '--root', '-p', *names)
+        yield step('diff-tree', '--dd', '--pretty=oneline', '--stat', *names)
+    for names in ((), ('HEAD',), ('HEAD^', 'HEAD')):
+        yield step('diff-tree', '--diff-merges=separate', '--merge-base', *names)
+        yield step('diff-tree', '-m', '--format=%s', '--merge-base', *names)
+
+
+def separate_checks(r):
+    left = detection_commit(r, dict(a=b'left\n'))
+    right = detection_commit(r, dict(a=b'new \n'))
+    merge = detection_commit(r, dict(a=b'new \n'), left, right)
+    for mode in (('-m',), ('--dd',), ('-m', '--format=%s'), ('-m', '--no-commit-id')):
+        for flags in (('--check',), ('--check', '--exit-code'), ('--check', '--line-prefix=|'),
+                      ('--exit-code', '--name-status'), ('--exit-code', '-s'), ('--quiet',)):
+            yield step('diff-tree', *mode, *flags, merge)
+
+
+def separate_selection(r):
+    searched_merge(r)
+    for flags in (('--quiet',), ('--quiet', '--diff-filter=M'), ('-s', '--exit-code'), ('--word-diff=plain',),
+                  ('--exit-code', '-w', '-p'), ('--format=%s', '--always', '--name-only')):
+        for path in ('a', 'gone', 'missing'):
+            yield step('diff-tree', '-m', *flags, 'HEAD', '--', path, data=b'ignored\n')
+
+
+def separate_octopus(r):
+    parents = [detection_commit(r, {'x': value, 'd/a': value}) for value in (b'left\n', b'right\n', b'third\n')]
+    merge = detection_commit(r, {'x': b'right\n', 'd/a': b'right\n'}, *parents)
+    for mode in (('-m',), ('--dd',), ('-m', '--exit-code'), ('-m', '--quiet')):
+        for flags in (('--pretty=medium', '--raw'), ('--format=%s', '-p'), ('--parents', '--name-only')):
+            yield step('diff-tree', *mode, *flags, merge, '--', 'd/a')
+            yield step('diff-tree', *mode, *flags, merge, '--', 'missing')
+
+
+def stream_parent_modes(r):
+    merge, left, right = width_merge(r)
+    data = requests(merge, left, 'literal', ' '.join((merge, right, left)), merge)
+    for mode in ('--dd', '--diff-merges=1', '--diff-merges=separate', '--no-diff-merges', '--diff-merges=cc'):
+        for flags in (('--pretty=oneline', '--name-only'), ('--format=%s', '--raw', '-z'),
+                      ('--always', '-s', '-v'), ('--stat', '-p')):
+            yield step('diff-tree', '--stdin', mode, *flags, data=data)
+
+
 def separate_late_miss(r):
     left = detection_commit(r, dict(a=b'base\n', b=b'left\n'))
     right = detection_commit(r, dict(a=b'other\n', b=b'right\n'))
@@ -7176,6 +7270,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.reverse-copies': reverse_copies,
          'patches.reverse-stream': reverse_stream,
          'patches.reverse-separate': reverse_separate,
+         'patches.separate-headings': separate_headings,
+         'patches.separate-notes': separate_notes,
+         'patches.separate-labels': separate_labels,
+         'patches.separate-modes': separate_modes,
+         'patches.separate-overrides': separate_overrides,
+         'patches.separate-arguments': separate_arguments,
+         'patches.separate-revisions': separate_revisions,
+         'patches.separate-checks': separate_checks,
+         'patches.separate-selection': separate_selection,
+         'patches.separate-octopus': separate_octopus,
+         'patches.stream-parent-modes': stream_parent_modes,
          'patches.separate-late-miss': separate_late_miss,
          'patches.reverse-remerge': reverse_remerge,
          'patches.remerge-order': remerge_order,

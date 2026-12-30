@@ -76,9 +76,19 @@ fn plumbing(name: &[u8], result: Result<ExitStatus>) -> Result<ExitStatus> {
 
 fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
-    if flags.clone().any(|s| s == "--stdin") {
+    if flags.clone().any(|s| {
+        matches!(
+            s.as_bytes(),
+            b"--stdin" | b"-m" | b"--dd" | b"-v" | b"--always" | b"--no-diff-merges" | b"--diff-merges"
+        ) || s.as_bytes().starts_with(b"--diff-merges=")
+    }) {
         return stream::run(ctx, args);
     }
+    direct(ctx, args)
+}
+
+fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
     let suppress = flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"));
     if let Some(pos) = flags.clone().position(|arg| {
         matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline")
@@ -1199,7 +1209,14 @@ fn compare<H: HashKind>(
             let commit = Commit::<H>::parse(&data)?;
             let mut parents = commit.parents();
             let parent = parents.next();
-            if parents.next().is_some() || parent.is_none() && !opts.root {
+            if parents.next().is_some() {
+                // Direct-only options cannot use the formatted parent loop.
+                if opts.separate {
+                    return Err(Error::unsupported("formatted separate merge with direct-only options"));
+                }
+                return Ok(ExitStatus::Success);
+            }
+            if parent.is_none() && !opts.root {
                 return Ok(ExitStatus::Success);
             }
             if !opts.no_id {

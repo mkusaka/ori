@@ -1,7 +1,7 @@
-//! `diff-tree --stdin` multiplexes object requests and literal lines. Use one
-//! store and renderer for the stream, flushing each record independently.
+//! Command-line and streamed diff-tree requests share the parent loop. Use one
+//! store and renderer, flushing each comparison independently.
 use super::{AttrWalk, Command, DisplayTrees, Header, Options, Output, gitlinks, top_level};
-use crate::{Context, ExitStatus, log::Encoding, output_error, pretty, ranges, revision};
+use crate::{Context, ExitStatus, format_patch::Mode, log::Encoding, output_error, pretty, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Peel, peel};
 use fori_odb::ObjectStore;
@@ -10,8 +10,11 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read};
 use std::os::unix::ffi::OsStrExt;
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut always = false;
+pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitStatus> {
+    let mut invocation = Invocation::default();
+    let mut mode = Mode::Off;
+    let mut ordinary = false;
+    let mut merge_base = false;
     let mut flags = Vec::new();
     let mut paths = false;
     let mut fmt = pretty::Format { raw_mail_headers: true, ..Default::default() };
@@ -26,8 +29,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         })
     };
     let mut all_paths = false;
-    let explicit = args.iter().any(|arg| arg == "--");
-    let mut args = args.iter();
+    let explicit = original.iter().any(|arg| arg == "--");
+    let mut args = original.iter();
     while let Some(arg) = args.next() {
         if paths {
             flags.push(arg.clone());
@@ -71,6 +74,11 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             b"--pretty" => select(&mut fmt, b"medium")?,
+            b"-v" => {
+                if fmt.style.is_empty() {
+                    select(&mut fmt, b"medium")?;
+                }
+            }
             b"--oneline" => {
                 select(&mut fmt, b"oneline")?;
                 fmt.abbrev = true;
@@ -86,7 +94,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--no-notes" => notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
             arg if let Some(name) = arg.strip_prefix(b"--notes=") => notes.add(name),
-            b"--quiet" => flags.push(arg.clone()),
+            b"--quiet" | b"--no-textconv" | b"--no-ext-diff" => flags.push(arg.clone()),
             b"--" => {
                 paths = true;
                 flags.push(arg.clone());
@@ -97,7 +105,11 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 flags.push(arg.clone());
             }
             rev if !rev.starts_with(b"-") => flags.push(arg.clone()),
-            b"--stdin" => (),
+            b"--stdin" => invocation.stdin = true,
+            b"--merge-base" => {
+                merge_base = true;
+                flags.push(arg.clone());
+            }
             b"--no-binary"
             | b"--no-check"
             | b"--no-parents"
@@ -109,12 +121,20 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             | b"--no-minimal" => {
                 return crate::help::usage_error(b"diff-tree");
             }
-            b"--merge-base" => {
-                return Err(Error::invalid("options '--stdin' and '--merge-base' cannot be used together"));
-            }
-            b"--always" => always = true,
+            b"--always" => invocation.always = true,
             b"--combined-all-paths" => all_paths = true,
-            b"-m" | b"-c" | b"--cc" => flags.push(arg.clone()),
+            b"-m" => mode = Mode::Separate,
+            b"--dd" => mode = Mode::First,
+            b"-c" | b"--cc" => mode = Mode::Combined { dense: arg == "--cc", all_paths: false },
+            b"--no-diff-merges" => mode = Mode::Off,
+            b"--remerge-diff" => mode = Mode::Remerge,
+            b"--diff-merges" => {
+                let value = args.next().ok_or_else(|| Error::invalid("Option '--diff-merges' requires a value"))?;
+                mode = Mode::parse(value.as_bytes(), Mode::Separate)?;
+            }
+            value if let Some(value) = value.strip_prefix(b"--diff-merges=") => {
+                mode = Mode::parse(value, Mode::Separate)?;
+            }
             [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B' | b'I' | b'U' | b'O', ..] => flags.push(arg.clone()),
             value => {
                 // arguments() already joined detached values. Leave validation to
@@ -189,11 +209,36 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--relative"
                     | b"--no-relative"
                     | b"--find-object" => (),
-                    _ => return Err(Error::unsupported("diff-tree --stdin option")),
+                    _ => ordinary = true,
                 }
                 flags.push(arg.clone());
             }
         }
+    }
+    if merge_base && invocation.stdin {
+        return Err(Error::invalid("options '--stdin' and '--merge-base' cannot be used together"));
+    }
+    if ordinary {
+        // Keep direct-only options (notably external drivers) on their guarded path.
+        if invocation.stdin {
+            return Err(Error::unsupported("diff-tree --stdin option"));
+        }
+        return super::direct(ctx, original);
+    }
+    if all_paths && !matches!(mode, Mode::Combined { .. }) {
+        return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
+    }
+    // Bind only the final mode. A first-parent comparison has no (from ...) label.
+    invocation.first = mode == Mode::First;
+    match mode {
+        Mode::Off => (),
+        Mode::Separate | Mode::First => flags.insert(0, "-m".into()),
+        Mode::Combined { dense, .. } => flags.insert(0, if dense { "--cc" } else { "-c" }.into()),
+        Mode::Remerge => return Err(Error::unsupported("diff-tree request with remerge")),
+    }
+    // A merge-base request compares two trees without a commit heading.
+    if merge_base {
+        return super::dispatch(ctx, &flags, Command::Tree);
     }
     if !fmt.style.is_empty() {
         fmt.notes_disabled = notes.enabled == Some(false);
@@ -203,6 +248,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             notes.enabled.get_or_insert(true);
         }
         if fmt.decorations() {
+            if !invocation.stdin {
+                return super::direct(ctx, original);
+            }
             return Err(Error::unsupported("diff-tree stream decorations"));
         }
         if fmt.mapped_identities() {
@@ -228,8 +276,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     };
     let display = Display { fmt, notes, encoding };
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, display, all_paths),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, display, all_paths),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, invocation, display, all_paths),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, invocation, display, all_paths),
     }
 }
 
@@ -251,6 +299,13 @@ fn date_mode(value: &[u8]) -> Result<()> {
     }
 }
 
+#[derive(Default)]
+struct Invocation {
+    stdin: bool,
+    always: bool,
+    first: bool,
+}
+
 struct Display {
     fmt: pretty::Format,
     notes: crate::log::notes::Selection,
@@ -260,15 +315,12 @@ struct Display {
 fn render<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
-    always: bool,
+    Invocation { stdin, always, first: first_parent }: Invocation,
     Display { mut fmt, notes, encoding }: Display,
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
-    if all_paths && !opts.combined_tree {
-        return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
-    }
-    if !revs.is_empty() && paths.patterns().next().is_some() {
+    if stdin && !revs.is_empty() && paths.patterns().next().is_some() {
         return Err(Error::unsupported("diff-tree --stdin revisions with pathspecs"));
     }
     fmt.colour = opts.colour.clone();
@@ -276,7 +328,7 @@ fn render<H: HashKind>(
     if opts.combined_tree {
         opts.prepare_combined();
     }
-    opts.stream = true;
+    opts.stream = stdin;
     opts.record_prefix = !opts.line_prefix.is_empty();
     let limit = opts.walk_limit.insert(Default::default()).clone();
     let mut advice = super::queue::Limit::default();
@@ -286,6 +338,9 @@ fn render<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let mut excluded = HashSet::new();
     let pending = initial(ctx, &store, &revs, args.iter().any(|arg| arg == "--"), &mut excluded)?;
+    if !stdin && pending.is_empty() {
+        return crate::help::usage_error(b"diff-tree");
+    }
     let trees = DisplayTrees::<_, false> { store: &store, visit_equal: paths.has_object_mode() };
     let snapshot;
     let mut source = if paths.needs_attributes() {
@@ -362,7 +417,7 @@ fn render<H: HashKind>(
         }
         _ => None,
     };
-    let mut input = io::stdin().lock();
+    let mut input = stdin.then(|| io::stdin().lock());
     let mut line = Vec::new();
     let mut raw = Vec::new();
     loop {
@@ -379,9 +434,10 @@ fn render<H: HashKind>(
         let (id, rest) = if let Some(id) = positional {
             (id, &[][..])
         } else {
+            let Some(input) = input.as_mut() else { break };
             line.clear();
             // fgets consumes the whole chunk, but fputs and strlen stop at NUL.
-            if (&mut input)
+            if input
                 .take(999)
                 .read_until(b'\n', &mut line)
                 .map_err(|e| Error::io("read diff-tree requests", "stdin", e))?
@@ -505,9 +561,13 @@ fn render<H: HashKind>(
                     // A root has one comparison against an empty tree.
                     for parent in std::iter::once(first).chain(list.map(Some)) {
                         let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
-                        output.header = if opts.no_id { None } else { Some(header(parent.filter(|_| merge))?) };
+                        output.header =
+                            if opts.no_id { None } else { Some(header(parent.filter(|_| merge && !first_parent))?) };
                         compare(&mut output, base, commit.tree)?;
                         shown |= !opts.no_id && output.header.is_none();
+                        if first_parent {
+                            break;
+                        }
                     }
                 }
                 if always && !shown {
@@ -551,7 +611,7 @@ fn render<H: HashKind>(
         advice.needed = advice.needed.max(current.needed);
         advice.degraded |= current.degraded;
     }
-    super::warn_limit("diff.renameLimit", advice);
+    super::warn_limit("diff.renameLimit", if stdin { advice } else { limit.take() });
     Ok(output.receipt().result_code(opts.exit))
 }
 

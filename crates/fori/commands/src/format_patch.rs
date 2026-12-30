@@ -24,7 +24,7 @@ mod options;
 mod progress;
 mod search;
 mod text;
-use merges::Mode;
+pub(crate) use merges::Mode;
 use mime::{Disposition, Multipart};
 pub(crate) use text::stream_mail;
 struct Mail<'a> {
