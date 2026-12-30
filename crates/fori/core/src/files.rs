@@ -524,6 +524,23 @@ impl Lock {
         Ok(ClosedLock { target: self.target, guard: self.temp.close()? })
     }
 
+    /// Protect a completed draft across a hook, including cleanup on early return.
+    /// Take the generation from the writer, never from a possibly replaced pathname.
+    pub fn close_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
+        let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
+        {
+            let mut files = live();
+            let file = files.get_mut(&self.temp.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
+            file.sealed = Some(Box::new(stamp.clone()));
+        }
+        let lock = self.close()?;
+        if stamp.nlink() != 1 {
+            lock.guard.keep();
+            return Err(Error::invalid("expected a private lock"));
+        }
+        Ok((lock, stamp))
+    }
+
     pub fn commit(self) -> Result<()> {
         self.close()?.commit()
     }
