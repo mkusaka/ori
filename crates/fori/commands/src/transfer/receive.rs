@@ -719,10 +719,14 @@ fn receive<H: HashKind>(
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
-    // Negotiate depth on v2 fetches, but keep clone and hydration offers direct.
+    // Filters constrain the pack, not the v2 history walk. Raw hydration
+    // requests have no walk and clones use their own reference window.
     let rounds = session.supports_rounds() && matches!(options.source, Source::Fetch | Source::UpdateShallow);
-    let direct = filtered && (options.filtered_plumbing.is_none() || !rounds)
-        || !rounds && (depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth());
+    let direct = !rounds
+        && (filtered
+            || depth.is_some()
+            || !boundary.original.is_empty()
+            || accept_boundary && session.supports_depth());
     // Advertise grafts in object order without disturbing the original file
     // order used for the publication check. Never echo a server addition.
     let shallow: Vec<_> = boundary.current().iter().copied().collect();
@@ -733,22 +737,13 @@ fn receive<H: HashKind>(
         negotiate::initial_window(&session, store, options.algorithm, &mut offers, &shallow)?;
     }
     let filter = filtered.then_some(options.filter);
+    let queued = !direct && options.algorithm == Algorithm::Skipping && session.stateful_rounds();
+    if (session.http_legacy() || session.stateful_rounds()) && !queued && !shallow_window && offers.len() > 1 {
+        negotiate::order_legacy(&session, store, &mut offers, depth.is_some())?;
+    }
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
         offers.splice(..0, include.iter());
-    }
-    let date_order = session.http_legacy() && offers.len() >= 16;
-    if date_order {
-        // The first stateless batch should propose recent commits, not a
-        // random prefix of the IDs sorted for membership tests above.
-        let mut history = fori_history::History::new(store, Default::default());
-        let mut dated = Vec::with_capacity(offers.len());
-        for id in offers.drain(..) {
-            let pos = history.position(id)?;
-            dated.push((std::cmp::Reverse(history.get(pos)?.time), id));
-        }
-        dated.sort_unstable();
-        offers.extend(dated.into_iter().map(|(_, id)| id));
     }
     let links = if filtered && !unfiltered {
         // Only a mapped fetch may request bases. Raw lazy wants must not recurse.
@@ -895,6 +890,18 @@ fn receive<H: HashKind>(
 // Only a negotiated filter or a filtered bundle can promise absent tree links.
 pub(crate) struct TreePromises<'a, C>(pub(crate) &'a mut C);
 impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for TreePromises<'_, C> {
+    fn received(&mut self, id: Id<H>, kind: fori_core::ObjectKind, body: Option<&[u8]>) {
+        self.0.received(id, kind, body);
+    }
+
+    fn shallow_cut(&self, commit: &Id<H>) -> bool {
+        self.0.shallow_cut(commit)
+    }
+
+    fn local_link(&mut self, id: &Id<H>) {
+        self.0.local_link(id);
+    }
+
     fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
         match self.0.check(id, expected) {
             Err(e)
@@ -1152,6 +1159,10 @@ fn install<'a, H: HashKind>(
         let mut local = promises::LocalLinks::new(links, mode);
         let result = if options.from_promisor {
             plumbing.unwrap_or_default().verify(incoming, &mut local, wants)
+        } else if options.protect_local && tree_promises && !check_pack {
+            // A promised tree is not a local protection root. Only waive
+            // its absence after the underlying store has checked the link.
+            incoming.verify_with_bases(&mut TreePromises(&mut local), Some(wants), recover)
         } else if options.protect_local {
             incoming.verify_with_bases(&mut local, Some(wants), recover)
         } else {

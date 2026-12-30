@@ -640,9 +640,11 @@ pub(super) fn offers<H: HashKind>(
     restricted: Option<&[Id<H>]>,
     seeds: &[Id<H>],
 ) -> Result<Vec<Id<H>>> {
+    // Equal-date queue entries follow ref or argument order, including
+    // the first spelling of a commit reached through an annotated tag.
     let mut tips = tips(ctx, store, refs, restricted, seeds)?;
-    tips.sort_unstable();
-    tips.dedup();
+    let mut seen = HashSet::new();
+    tips.retain(|id| seen.insert(*id));
     let mut reader = store.reader();
     let mut buf = Vec::new();
     let mut peeled = false;
@@ -666,10 +668,31 @@ pub(super) fn offers<H: HashKind>(
         }
     }
     if peeled {
-        commits.sort_unstable();
-        commits.dedup();
+        seen.clear();
+        commits.retain(|id| seen.insert(*id));
     }
     Ok(commits)
+}
+
+// Direct legacy requests bypass the queue. Git inserts known common refs
+// before local tips, then prioritizes newer commits with stable date ties.
+pub(super) fn order_legacy<H: HashKind>(
+    session: &Session<H>,
+    store: &ObjectStore<H>,
+    offers: &mut Vec<Id<H>>,
+    deepening: bool,
+) -> Result<()> {
+    let mut history = History::new(store, Default::default());
+    let mut dated = Vec::with_capacity(offers.len());
+    for id in offers.drain(..) {
+        let pos = history.position(id)?;
+        // mark_complete_and_common_ref skips completeness when deepening.
+        let common = !deepening && session.advertised(&id);
+        dated.push((Reverse(history.get(pos)?.time), !common, id));
+    }
+    dated.sort_by_key(|&(date, local, _)| (date, local));
+    offers.extend(dated.into_iter().map(|(_, _, id)| id));
+    Ok(())
 }
 
 fn from_tips<'a, H: HashKind>(

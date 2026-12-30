@@ -13,8 +13,12 @@ pub(crate) struct Omissions {
 }
 
 impl Omissions {
+    pub(crate) fn keeps_history(&self) -> bool {
+        !self.parents
+    }
+
     pub(crate) fn blobs_only(&self) -> bool {
-        !self.parents && !self.trees && self.depth.is_none()
+        self.keeps_history() && !self.trees && self.depth.is_none()
     }
 
     pub(crate) fn parse(filter: BlobFilter) -> Result<Self> {

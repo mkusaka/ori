@@ -188,16 +188,22 @@ def locked_submodule_head(base, cli, trace):
 
 def protected_registration(base, cli, table):
     from run import Repo
-    from scenarios.transfer import register_filter, register_with_child
+    from scenarios.transfer import fetch_filter_rounds, register_filter, register_with_child
     kind = 'sha256-reftable' if table else 'sha1-files'
     client = ('-C', '../client', '--no-lazy-fetch')
     # Locally generated protection packs can use different compression. Check
     # each pack's membership and read every object back after pruning loose copies.
-    for mode in ('child', 'direct', 'staged'):
+    for mode in ('child', 'direct', 'staged', 'ready', 'deepen', 'tree', 'recursive', 'include', 'restrict', 'skip'):
         results = []
         for label, exe in (('git', overlap.GIT), ('candidate', cli)):
             r = Repo(base/mode/label, overlap.GIT, kind)
-            steps = register_with_child(r) if mode == 'child' else register_filter(r, 'refetch', staged=mode == 'staged')
+            if mode == 'child':
+                steps = register_with_child(r)
+            elif mode in ('direct', 'staged'):
+                steps = register_filter(r, 'refetch', staged=mode == 'staged')
+            else:
+                phase = 'staged' if mode == 'recursive' else mode
+                steps = fetch_filter_rounds(r, phase, initial_filter=False)
             args, data = next(steps)
             code, out, err = r.call(exe, args, data)
             assert code == 0 and next(steps, None) is None, (args, code, err)

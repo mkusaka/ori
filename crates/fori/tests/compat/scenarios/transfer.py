@@ -3087,6 +3087,60 @@ def fetch_packets(r, *args):
             del r.env['GIT_TRACE_PACKET']
 
 
+def negotiation_tip_order(r, mode):
+    clone_source(r)
+    r.setup('branch', 'old')
+    r.setup('commit', '--allow-empty', '-qm', 'new')
+    tip, base = r.setup('rev-parse', 'HEAD', 'old').splitlines()
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'fetch', '-q', '--no-tags', '../repo', 'old:refs/heads/base')
+    r.setup(*c, 'switch', '-q', 'base')
+    tree = r.setup(*c, 'rev-parse', 'HEAD:').strip().decode()
+    legacy = mode in ('0', '1', 'depth')
+    ids = []
+    for i in range(5):
+        if legacy:
+            r.env['GIT_COMMITTER_DATE'] = f'{1700000000+i%3} +0000'
+        oid = r.setup(*c, 'commit-tree', tree, '-m', str(i)).strip()
+        r.setup(*c, 'branch', f'tip{i}', oid.decode())
+        ids.append(oid)
+    version = '0' if mode == 'depth' else mode if legacy else '2'
+    args = ['-c', 'protocol.version='+version]
+    if mode == 'pack':
+        args.extend(['fetch-pack', '--no-progress', '../repo', 'refs/heads/main'])
+    else:
+        args.extend(['fetch', '-q', '--no-tags', '--no-auto-maintenance'])
+        if mode == 'tags':
+            r.setup(*c, 'tag', '-am', 'inner', 'inner', 'tip3')
+            r.setup(*c, 'tag', '-am', 'outer', 'outer', 'inner')
+            args.extend('--negotiation-tip='+s for s in ('outer', 'tip2', 'tip3', 'inner', 'base', 'tip0'))
+        if legacy:
+            r.setup(*c, 'branch', 'aaa', 'tip3')
+            if mode == 'depth':
+                args.append('--depth=2')
+            else:
+                args.append('--negotiation-include=tip0')
+        args.extend(['../repo', 'main:refs/remotes/up/main'])
+    packets = yield from fetch_packets(r, *c, *args)
+    sent = [line.split(b'> have ')[1] for line in packets.splitlines() if b'> have ' in line]
+    if mode == 'tags':
+        # The first spelling survives peeling, even when a later alias points directly to it.
+        expected = [ids[3], ids[2], base, ids[0]]
+    elif mode == 'depth':
+        # A depth request cannot treat the advertised old tip as complete.
+        expected = [ids[2], ids[1], ids[4], ids[3], base, ids[0]]
+    elif legacy:
+        # Include first, then newest dates. The known common ref precedes local ties.
+        expected = [ids[0], ids[2], ids[1], ids[4], base, ids[3]]
+    else:
+        expected = [base, *ids]
+    assert sent == expected, (sent, expected)
+    if mode != 'pack':
+        assert r.setup(*c, 'rev-parse', 'up/main').strip() == tip
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
 def negotiation_order(r, mode):
     from tempfile import NamedTemporaryFile
     tree = r.setup('mktree').strip().decode()
@@ -5545,6 +5599,73 @@ exec git upload-pack --stateless-rpc "$@"
 def filter_packets(packets):
     sent = (line.split(b'> ', 1)[1] for line in packets.splitlines() if b'> ' in line)
     return [p for p in sent if p.startswith((b'filter ', b'want ', b'want-ref ', b'have ', b'done'))]
+
+
+def fetch_filter_rounds(r, mode, *, initial_filter=True):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('branch', 'old')
+    if mode == 'batch':
+        r.setup('switch', '--orphan', 'isolated')
+    r.write('a', b'new contents\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'remote')
+    name = 'isolated' if mode == 'batch' else 'main'
+    tip, tree, blob = r.setup('rev-parse', 'HEAD', 'HEAD:', 'HEAD:a').splitlines()
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'remote', 'add', 'origin', '../repo')
+    initial = ['--filter=blob:none'] if initial_filter else []
+    if mode == 'deepen':
+        initial.append('--depth=1')
+    r.setup(*c, 'fetch', '-q', '--no-tags', *initial, 'origin', 'old:refs/heads/base')
+    r.setup(*c, 'switch', '-q', 'base')
+    dot = r.base/'client/.git'
+    if mode == 'staged':
+        (dot/'modules').mkdir()
+    for i in range(18 if mode == 'batch' else 3):
+        r.setup(*c, 'commit', '--allow-empty', '-qm', str(i))
+    local = r.setup(*c, 'rev-list', 'HEAD').splitlines()
+    # The local branch and the old tracking ref are equally dated. The
+    # already queued tracking ref precedes newly discovered parents.
+    haves = [local[0], local[-1], *local[1:-1]]
+    args = ['-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--no-auto-maintenance',
+            '--recurse-submodules' if mode == 'staged' else '--no-recurse-submodules']
+    spec = 'tree:0' if mode == 'tree' else 'blob:none'
+    if mode != 'default':
+        args.append('--filter='+spec)
+    request = [b'filter '+spec.encode(), b'want '+tip]
+    if mode == 'deepen':
+        args.append('--deepen=1')
+        request = [b'shallow '+local[-1], b'deepen 1', b'deepen-relative', *request]
+    if mode == 'include':
+        args.append('--negotiation-include=HEAD^')
+        haves = [local[1], local[0], local[-1]]
+    if mode == 'restrict':
+        args.append('--negotiation-tip=HEAD~2')
+        haves = local[2:]
+    if mode == 'skip':
+        args[:0] = ['-c', 'fetch.negotiationAlgorithm=skipping']
+        haves = [local[0], local[-1], local[2]]
+    packets = yield from fetch_packets(r, *c, *args, 'origin', name+':refs/remotes/up/tip')
+    sent = [line.split(b'fetch> ')[1] for line in packets.splitlines() if b'fetch> ' in line]
+    sent = [p for p in sent if p.startswith((b'shallow ', b'deepen', b'filter ', b'want ', b'have ', b'done'))]
+    offers = [b'have '+oid for oid in haves]
+    if mode == 'batch':
+        # The first ACK is common but unrelated to the want. Repeat it in
+        # both the second walk window and the terminal request.
+        expected = [*request, *offers[:16], *request, offers[1], *offers[16:], *request, offers[1], b'done']
+    else:
+        expected = [*request, *offers]
+    assert sent == expected, (sent, expected)
+    assert r.setup(*c, 'rev-parse', 'up/tip').strip() == tip
+    assert (dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t')
+    default = b'blob:none' if initial_filter else spec.encode()
+    assert r.setup(*c, 'config', 'remote.origin.partialclonefilter').strip() == default
+    ids = set(r.setup(*c, '--no-lazy-fetch', 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert tip in ids and blob not in ids and (tree in ids) == (mode != 'tree')
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
 def pack_filter_rounds(r, specs, wire, expected, *, mode='common'):
@@ -12770,6 +12891,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.sparse-kind': lambda r: pack_filter_sparse(r, '00000000', source='main', marked=True),
          'fetch-pack.sparse-depth': lambda r: pack_filter_sparse(r, '11110000', extra=['tree:1']),
          'fetch-pack.round-retarget': pack_filtered_retarget,
+         'fetch.round-ready': lambda r: fetch_filter_rounds(r, 'ready'),
+         'fetch.round-default': lambda r: fetch_filter_rounds(r, 'default'),
+         'fetch.round-deepen': lambda r: fetch_filter_rounds(r, 'deepen'),
+         'fetch.round-tree': lambda r: fetch_filter_rounds(r, 'tree'),
+         'fetch.round-staged': lambda r: fetch_filter_rounds(r, 'staged'),
+         'fetch.round-include': lambda r: fetch_filter_rounds(r, 'include'),
+         'fetch.round-restrict': lambda r: fetch_filter_rounds(r, 'restrict'),
+         'fetch.round-skip': lambda r: fetch_filter_rounds(r, 'skip'),
+         'fetch.round-batch': lambda r: fetch_filter_rounds(r, 'batch'),
          'fetch-pack.round-ready': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100'),
          'fetch-pack.round-final': lambda r: pack_filter_rounds(r, ['blob:none'], 'blob:none', '1100', mode='unrelated'),
          'fetch-pack.round-batch': lambda r: pack_filter_rounds(r, ['tree:1', 'blob:none'], 'combine:tree:1+blob:none', '1000', mode='batch'),
@@ -12962,6 +13092,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.tip-order': lambda r: negotiation_tip_order(r, 'refs'),
+         'fetch.tip-order-tags': lambda r: negotiation_tip_order(r, 'tags'),
+         'fetch.tip-order-v0': lambda r: negotiation_tip_order(r, '0'),
+         'fetch.tip-order-v1': lambda r: negotiation_tip_order(r, '1'),
+         'fetch.tip-order-depth': lambda r: negotiation_tip_order(r, 'depth'),
+         'fetch-pack.tip-order': lambda r: negotiation_tip_order(r, 'pack'),
          'fetch.negotiation-order': lambda r: negotiation_order(r, 'tips'),
          'fetch.negotiation-order-repeat': lambda r: negotiation_order(r, 'repeat'),
          'fetch.negotiation-order-duplicate': lambda r: negotiation_order(r, 'duplicate'),
