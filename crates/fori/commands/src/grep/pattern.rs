@@ -319,10 +319,18 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
 // Keep only operators whose byte semantics agree. Escapes such as \d are
 // not interchangeable between POSIX, GNU BRE and Rust's regex syntax.
 pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
-    if !text.is_ascii() {
+    translate_posix(text, settings.syntax, false)
+}
+
+pub(crate) fn message_expression(text: &str) -> Result<String> {
+    translate_posix(text, Syntax::Extended, true)
+}
+
+fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> {
+    if !message && !text.is_ascii() {
         return Err(Error::unsupported("locale-dependent regular expression"));
     }
-    let basic = settings.syntax == Syntax::Basic;
+    let basic = syntax == Syntax::Basic;
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     let mut repeated = false;
@@ -339,6 +347,17 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
                     out.push(next);
                 } else if ".*+?()[]{}\\^$|".contains(next) {
                     out.push('\\');
+                    out.push(next);
+                } else if message {
+                    // BSD ERE treats these as quoted literals. GNU also has
+                    // word and whitespace escapes, but not Perl's \d.
+                    if !cfg!(target_os = "macos") {
+                        if "wWsSbB".contains(next) {
+                            out.push('\\');
+                        } else if "123456789<>`'".contains(next) {
+                            return Err(Error::unsupported("message expression escape"));
+                        }
+                    }
                     out.push(next);
                 } else {
                     return Err(Error::unsupported("regular expression escape"));
@@ -393,8 +412,9 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
                 }
                 out.push_str(r"\{");
             }
-            '^' if !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
-            '$' if chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
+            '(' if message && chars.peek() == Some(&'?') => return Err(Error::invalid("invalid ERE group")),
+            '^' if !message && !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
+            '$' if !message && chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
             '+' | '?' | '(' | ')' | '{' | '}' | '|' if basic => {
                 out.push('\\');
                 out.push(c);

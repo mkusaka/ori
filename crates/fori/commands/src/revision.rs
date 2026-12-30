@@ -98,6 +98,30 @@ pub(super) fn ambiguous_argument(arg: &[u8], reason: &str) -> Error {
     ))
 }
 
+pub(super) fn message_search(spec: &[u8]) -> bool {
+    spec.starts_with(b":/")
+        || memchr::memmem::find(spec, b"^{/").is_some()
+        || memchr::memmem::find(spec, b"..:/").is_some()
+}
+
+pub(super) fn top_path_exists(ctx: &Context<'_>, arg: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(path), Some(root)) = (arg.strip_prefix(b":/"), &ctx.repo.layout.worktree) else { return false };
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+    root.join(path.strip_prefix("/").unwrap_or(path)).symlink_metadata().is_ok()
+}
+
+pub(super) fn is_missing(error: &Error) -> bool {
+    matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision")
+}
+
+pub(super) fn invalid_object(spec: &[u8], error: Error) -> Error {
+    if message_search(spec) && is_missing(&error) {
+        return Error::invalid(format!("Not a valid object name {}", String::from_utf8_lossy(spec)));
+    }
+    error
+}
+
 fn missing() -> Error {
     Error::invalid("Needed a single revision")
 }
@@ -541,12 +565,16 @@ pub(super) fn index_path<H: HashKind>(
     Err(missing())
 }
 
-fn search<H: HashKind>(
+pub(super) fn search<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     start: Option<Id<H>>,
     pattern: &[u8],
 ) -> Result<Id<H>> {
+    if pattern.is_empty() {
+        // Only a peeled commit accepts an empty search. Bare :/ is path magic.
+        return start.ok_or_else(missing);
+    }
     let (pattern, invert) = match pattern {
         [b'!', b'-', rest @ ..] => (rest, true),
         [b'!', b'!', ..] => (pattern.strip_prefix(b"!").ok_or_else(missing)?, false),
@@ -554,24 +582,32 @@ fn search<H: HashKind>(
         _ => (pattern, false),
     };
     let pattern = std::str::from_utf8(pattern).map_err(|_| Error::unsupported("non-UTF8 message pattern"))?;
-    let regex = regex::bytes::RegexBuilder::new(pattern)
-        .unicode(false)
-        .dot_matches_new_line(true)
-        .build()
-        .map_err(|_| Error::invalid("invalid commit message pattern"))?;
+    let pattern = crate::grep::pattern::message_expression(pattern)
+        .map_err(|error| if matches!(error.reason(), fori_core::Reason::Invalid(_)) { missing() } else { error })?;
+    let regex = regex::bytes::RegexBuilder::new(&pattern).unicode(false).dot_matches_new_line(true).build().map_err(
+        |error| match error {
+            regex::Error::Syntax(_) => missing(),
+            _ => Error::unsupported("commit message pattern size"),
+        },
+    )?;
     let mut history = crate::ranges::history(ctx, objects)?;
     let mut range = crate::ranges::Range::default();
     if let Some(id) = start {
         range.tips.push(id);
     } else {
         range.add(ctx, objects, &mut history, b"--all")?;
+        // Git prepends each ref and finally this worktree's HEAD. The date
+        // queue is stable, so the insertion order breaks equal-time ties.
+        range.tips.reverse();
     }
     let mut walk = history.walk(&range.tips, Default::default())?;
     let mut page = fori_history::Page::default();
     let mut limit = 1;
     while walk.read_page(fori_history::Need::Bodies, limit, &mut page)? {
         for (id, body) in page.bodies() {
-            if regex.is_match(fori_history::Commit::<H>::parse(body)?.message()) != invert {
+            let message = fori_history::Commit::<H>::parse(body)?.message();
+            let text = message.split(|&b| b == 0).next().unwrap_or_default();
+            if regex.is_match(text) != invert {
                 return Ok(id);
             }
         }
@@ -637,22 +673,35 @@ pub(super) fn display_commit<H: HashKind>(
     resolve_using(ctx, arg, Hint::Committish, false, Source::Display(objects))
 }
 
+// A search expression can itself contain a closing brace, e.g. a{2}.
+fn peel_parts(types: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = memchr::memchr_iter(b'}', types)
+        .find(|&i| !types.starts_with(b"/") || matches!(types.get(i + 1), None | Some(b'^' | b'~')))?;
+    Some((types.get(..end)?, types.get(end + 1..)?))
+}
+
 pub(super) fn split_path(arg: &[u8]) -> (&[u8], Option<&[u8]>) {
     // Colons within a reflog clock or a subject search are not tree paths.
-    let mut braced = false;
-    let mut parts = arg.splitn(2, |&b| match b {
-        b'{' => {
-            braced = true;
-            false
+    let mut depth = 0usize;
+    let mut prev = 0;
+    for (i, &b) in arg.iter().enumerate() {
+        match b {
+            b'{' if matches!(prev, b'^' | b'@') => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => {
+                let (name, tail) = arg.split_at(i);
+                // Git tries a complete search before looking for a path. An
+                // interval's closing brace can precede a colon in that search.
+                if arg.ends_with(b"}") && memchr::memmem::find(name, b"^{/").is_some() {
+                    break;
+                }
+                return (name, tail.strip_prefix(b":"));
+            }
+            _ => (),
         }
-        b'}' => {
-            braced = false;
-            false
-        }
-        b':' => !braced,
-        _ => false,
-    });
-    (parts.next().unwrap_or_default(), parts.next())
+        prev = b;
+    }
+    (arg, None)
 }
 
 fn resolve_using<H: HashKind>(
@@ -671,8 +720,8 @@ fn resolve_using<H: HashKind>(
     // Parent and ancestor lookups restart with commit-ish flags, without quiet.
     let mut outer = suffix;
     while let Some(peel) = outer.strip_prefix(b"^{") {
-        let Some(end) = peel.iter().position(|&b| b == b'}') else { break };
-        outer = peel.split_at(end + 1).1;
+        let Some((_, rest)) = peel_parts(peel) else { break };
+        outer = rest;
     }
     let report_base = report || matches!(source, Source::Parse(..)) && matches!(outer, [b'^' | b'~', ..]);
     let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report_base, &mut source)?;
@@ -710,9 +759,8 @@ fn resolve_using<H: HashKind>(
         if op == b'^'
             && let Some(types) = tail.strip_prefix(b"{")
         {
-            let mut parts = types.splitn(2, |c| *c == b'}');
-            let want = parts.next().ok_or_else(missing)?;
-            suffix = parts.next().ok_or_else(missing)?;
+            let (want, rest) = peel_parts(types).ok_or_else(missing)?;
+            suffix = rest;
             let expression = if report_peel { spec.strip_suffix(suffix) } else { None };
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
                 let tip = peel(objects, &replacements, rev.id, expression, b"commit", &mut buf, &mut || Ok(()))?;

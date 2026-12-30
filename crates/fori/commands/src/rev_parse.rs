@@ -535,8 +535,9 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         if is_path(ctx, &path, output_prefix.is_some()) {
                             continue;
                         }
-                        if !spec.contains(&b':')
-                            && (revision::upstream_selector(spec) || !spec.windows(2).any(|s| s == b"@{"))
+                        if spec.starts_with(b":/")
+                            || (revision::split_path(spec).1.is_none()
+                                && (revision::upstream_selector(spec) || !spec.windows(2).any(|s| s == b"@{")))
                         {
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
                             if spec.starts_with(b"-") {
@@ -547,8 +548,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                             }
                             return Err(revision::unknown_argument(arg.as_bytes()));
                         }
-                        let mut parts = spec.splitn(2, |&b| b == b':');
-                        if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
+                        if let (name, Some(path)) = revision::split_path(spec) {
                             let diagnosis = diagnose::<H>(ctx, name, path, lookup.index.as_ref());
                             if diagnosis
                                 .as_ref()
@@ -758,6 +758,9 @@ fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
             _ => (),
         }
     }
+    if arg.starts_with(b":/") {
+        return revision::top_path_exists(ctx, arg);
+    }
     let base = if prefixed { ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd) } else { &ctx.cwd };
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }
@@ -773,19 +776,23 @@ fn expand<H: HashKind>(
     report: bool,
     mut emit: impl FnMut(&[u8], bool),
 ) -> Result<bool> {
-    if spec.contains(&b':') || spec == b".." || spec.starts_with(b"^") {
+    if spec.contains(&b':') && !revision::message_search(spec) || spec == b".." || spec.starts_with(b"^") {
         return Ok(false);
     }
     let mut lookup = Lookup::<H>::default();
-    if let Some(i) = spec.windows(2).position(|w| w == b"..") {
-        let (left, tail) = spec.split_at(i);
-        let right = &tail[2..];
-        let symmetric = right.starts_with(b".");
-        let right = right.strip_prefix(b".").unwrap_or(right);
+    if let Some((left, right, symmetric)) = crate::ranges::dots(spec) {
         let left = if left.is_empty() { b"HEAD" } else { left };
         let right = if right.is_empty() { b"HEAD" } else { right };
-        let a = lookup.resolve(ctx, left, Hint::Committish, report)?;
-        let b = lookup.resolve(ctx, right, Hint::Committish, report)?;
+        let pair = lookup
+            .resolve(ctx, left, Hint::Committish, report)
+            .and_then(|a| lookup.resolve(ctx, right, Hint::Committish, report).map(|b| (a, b)));
+        let (a, b) = match pair {
+            Ok(pair) => pair,
+            Err(error) if revision::message_search(spec) && revision::is_missing(&error) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let (first, second) = (a.0.id, b.0.id);
         emit(&render(ctx, right, b, short, names)?, false);
         emit(&render(ctx, left, a, short, names)?, !symmetric);

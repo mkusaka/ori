@@ -1369,6 +1369,105 @@ def filters(r):
     yield step('rev-list', '--objects', '--quiet', '--filter-print-omitted', '--filter=blob:none', 'HEAD^')
 
 
+def message_tips(r):
+    seed(r)
+    # All dates tie. HEAD precedes the refs, then later names come first.
+    r.setup('commit', '--allow-empty', '-qm', 'current match')
+    for name in ('aa', 'zz'):
+        oid = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', '-m', 'side match ' + name)
+        r.setup('branch', name, oid.strip().decode())
+    yield step('rev-parse', '--verify', ':/match')
+    yield step('rev-list', '-1', ':/side', '--')
+    r.setup('tag', '-a', '-m', 'annotation', 'last', 'aa')
+    yield step('show', '-s', '--format=%s', ':/side', '--')
+    yield step('merge-base', 'aa', ':/^side')
+    yield step('rev-list', '-1', ':/!-current', '--')
+    yield step('rev-parse', '--verify', 'HEAD^{/side}')
+    r.setup('pack-refs', '--all')
+    yield step('log', '-1', '--format=%H', ':/side', '--')
+    r.setup('checkout', '-q', '--detach')
+    r.setup('commit', '--allow-empty', '-qm', 'detached match')
+    yield step('rev-parse', '--verify', ':/match')
+    r.setup('worktree', 'add', '-q', '--detach', '../peer')
+    r.setup('-C', '../peer', 'commit', '--allow-empty', '-qm', 'peer only')
+    yield step('rev-parse', '--verify', '-q', ':/peer only')
+    yield step('-C', '../peer', 'rev-parse', '--verify', ':/peer only')
+
+
+def message_patterns(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', '!note 123: title', '-m', 'body line')
+    r.setup('commit', '--allow-empty', '-qm', 'latest')
+    yield step('rev-list', '-1', ':/!!note', '--')
+    yield step('log', '-1', '--format=%s', ':/^!note.*body', '--')
+    yield step('rev-list', '-1', ':/[[:digit:]]+', '--')
+    yield step('rev-parse', '--verify', r'HEAD^{/\!note}')
+    yield step('rev-parse', '--verify', r'HEAD^{/\w+}')
+    yield step('rev-parse', '--verify', 'HEAD^{/(^first|[0-9])}')
+    yield step('rev-parse', '--verify', 'HEAD^{/1[0-9]{2}:}')
+    yield step('show', '-s', '--format=%s', 'HEAD^{/[0-9]{3}}^', '--')
+    yield step('rev-list', '--count', ':/fi..t', '--')
+    yield step('rev-parse', 'HEAD^{/fi..t}')
+    yield step('show', '-s', '--format=%s', ':/la..st')
+    yield step('show', '-s', '--format=%s', 'HEAD^{/la..st}')
+    yield step('show', '-s', '--format=%s', ':/la.*t^!')
+    yield step('rev-parse', ':/first..HEAD', 'HEAD~2..:/latest')
+    yield step('rev-list', '--count', ':/first..HEAD')
+    yield step('show', '-s', '--format=%s', ':/first..HEAD')
+    yield step('rev-parse', ':/latest^!', ':/latest^@')
+    yield step('show', '-s', '--format=%s', ':/latest^@')
+    yield step('cat-file', '-p', 'HEAD^{/note 123:}:a')
+    yield step('log', '--format=%s', 'HEAD^{/note 123:}:a')
+    yield step('log', '--format=%s', 'HEAD^{/note}^{tree}')
+    yield step('rev-parse', '--verify', 'HEAD^{/1[0-9]{2}:}:a')
+    yield step('rev-parse', 'HEAD^{/}', 'HEAD^{/!-latest}', 'HEAD^{/!!note}:a')
+    yield step('merge-base', 'HEAD', ':/^!note [0-9]+')
+
+
+def message_paths(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'alpha 7')
+    yield step('rev-list', '--count', ':/a')
+    yield step('log', '-1', '--format=%s', ':/a')
+    yield step('show', '-s', '--format=%s', ':/a')
+    yield step('log', '-1', '--format=%s', ':/a', '--')
+    yield step('log', '-1', '--format=%s', '--', ':/a')
+    yield step('log', '-1', '--format=%s', ':/')
+    yield step('rev-list', '--count', ':/[0-9]+')
+    yield step('log', '-1', '--format=%s', ':/fi.*t')
+    yield step('log', '-1', '--format=%s', ':/a*.txt')
+    yield step('log', '-1', '--format=%s', 'HEAD^{/[abc}')
+
+
+def revision_usage(r):
+    seed(r)
+    yield step('rev-list', '--count', ':/')
+    yield step('rev-list', '--count', 'HEAD^{/[abc}')
+    yield step('rev-list', '--', 'a')
+    yield step('rev-list', '--ignore-missing')
+    yield step('rev-list', '--3', 'HEAD')
+    yield step('rev-list', '-g')
+    yield step('rev-list', '--exclude-hidden=fetch', '--branches')
+
+
+def message_errors(r):
+    seed(r)
+    yield step('rev-parse', '--verify', ':/')
+    yield step('rev-parse', ':/')
+    yield step('rev-parse', ':/absent')
+    yield step('rev-parse', '--verify', ':/[abc')
+    yield step('rev-parse', '--verify', ':/(?i)[F]irst')
+    yield step('rev-parse', '--verify', '--quiet', 'HEAD^{/[abc}')
+    yield step('log', ':/!invalid', '--')
+    yield step('rev-list', 'HEAD^{/absent}', '--')
+    yield step('show', '-s', ':/absent', '--')
+    yield step('merge-base', 'HEAD', ':/absent')
+    yield step('cat-file', '-t', ':/first')
+    yield step('cat-file', '--filters', ':/first')
+    yield step('cat-file', '-t', 'HEAD^{/first}')
+    yield step('cat-file', '--batch-check', data=b':/first\n:/absent\nHEAD^{/first}\n')
+
+
 def search(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -1962,6 +2061,11 @@ cases = {
     'revision.partial-walk': partial_walk,
     'revision.filters': filters,
     'revision.search': search,
+    'revision.message-tips': message_tips,
+    'revision.message-patterns': message_patterns,
+    'revision.message-errors': message_errors,
+    'revision.message-paths': message_paths,
+    'revision.message-usage': revision_usage,
     'revision.pulls': pulls,
     'revision.rewritten': rewritten,
     'revision.reachable-counts': reachable_counts,

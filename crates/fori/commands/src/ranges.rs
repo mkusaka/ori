@@ -1,7 +1,7 @@
 pub(crate) mod groups;
 use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::{Commit, Graph, History, Overrides, Peel};
+use fori_history::{Graph, History, Overrides, Peel};
 use fori_odb::ObjectStore;
 use fori_refs::{Next, Query, RefPage, RefStore};
 use fori_repo::Config;
@@ -276,35 +276,28 @@ fn refs<H: HashKind>(
     Ok(tips)
 }
 
+pub(super) fn dots(arg: &[u8]) -> Option<(&[u8], &[u8], bool)> {
+    let (left, tail) = arg.split_at(memchr::memmem::find(arg, b"..")?);
+    let right = tail.strip_prefix(b"..")?;
+    Some((left, right.strip_prefix(b".").unwrap_or(right), right.starts_with(b".")))
+}
+
 pub(super) fn parent_range(arg: &[u8]) -> Result<Option<(&[u8], usize)>> {
     let Some(at) = arg.iter().rposition(|&b| b == b'^') else { return Ok(None) };
     let (name, suffix) = arg.split_at(at);
     let Some(digits) = suffix.strip_prefix(b"^-") else { return Ok(None) };
+    if revision::message_search(arg) && !digits.iter().all(u8::is_ascii_digit) {
+        return Ok(None);
+    }
     let n = if digits.is_empty() { 1 } else { revision::number(digits)? };
     Ok(Some((name, n.checked_sub(1).ok_or_else(|| Error::invalid("invalid parent number"))?)))
 }
 
 pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
-    let mut buf = Vec::new();
-    if let Some(text) = arg.strip_prefix(b":/") {
-        if text.iter().any(|b| b"!^$.*[\\".contains(b)) {
-            return Err(Error::unsupported("revision message pattern"));
-        }
-        let tips = refs(ctx, store, b"refs/", None, Access::Strict, &groups::Exclusions::default(), None)?;
-        let mut history = history(ctx, store)?;
-        let mut walk = history.walk(&tips, Default::default())?;
-        let mut page = fori_history::Page::default();
-        let mut limit = 1;
-        while walk.read_page(fori_history::Need::Bodies, limit, &mut page)? {
-            for (id, body) in page.bodies() {
-                if text.is_empty() || Commit::<H>::parse(body)?.message().windows(text.len()).any(|w| w == text) {
-                    return Ok(id);
-                }
-            }
-            limit = 32;
-        }
-        return Err(Error::invalid("no matching commit"));
+    if let Some(pattern) = arg.strip_prefix(b":/") {
+        return revision::search(ctx, store, None, pattern);
     }
+    let mut buf = Vec::new();
     let rev = revision::resolve_as(
         ctx,
         if arg.is_empty() { b"HEAD" } else { arg },
@@ -510,21 +503,28 @@ impl<H: HashKind> Range<H> {
             let tips = refs(ctx, store, prefix, glob, self.access, &self.exclusions, self.labels.as_mut())?;
             self.exclusions = groups::Exclusions::default();
             self.side(false).extend(tips);
-        } else if let Some(i) = arg.windows(2).position(|w| w == b"..") {
-            let (first, rest) = arg.split_at(i);
-            let left = walk_tip(ctx, store, history, first)?;
-            if let Some(last) = rest.strip_prefix(b"...") {
-                let right = walk_tip(ctx, store, history, last)?;
+        } else if let Some((first, last, symmetric)) = dots(arg) {
+            let pair = walk_tip(ctx, store, history, first).and_then(|left| {
+                let right = if symmetric { walk_tip(ctx, store, history, last)? } else { commit(ctx, store, last)? };
+                Ok((left, right))
+            });
+            let (left, right) = match pair {
+                Ok(pair) => pair,
+                Err(error) if revision::message_search(arg) && revision::is_missing(&error) => {
+                    // Two dots can also be consecutive wildcards in the search.
+                    let tip = walk_with(ctx, store, history, arg, self.access)?;
+                    self.side(false).push(tip);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            if symmetric {
                 self.side(true).extend(history.merge_bases(left, &[right])?);
                 self.side(false).extend([left, right]);
                 self.left.push(left);
             } else {
                 self.side(true).push(left);
-                self.side(false).push(commit(
-                    ctx,
-                    store,
-                    rest.strip_prefix(b"..").ok_or_else(|| Error::invalid("range"))?,
-                )?);
+                self.side(false).push(right);
             }
         } else if let Some(name) = arg.strip_prefix(b"^") {
             self.side(true).push(commit(ctx, store, name)?);

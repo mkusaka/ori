@@ -253,6 +253,14 @@ fn display_blob<H: HashKind>(
     Ok(data)
 }
 
+// Single-object cat-file uses GET_OID_ONLY_TO_DIE, unlike the batch reader.
+fn single_name(name: &[u8]) -> Result<()> {
+    if name.starts_with(b":/") {
+        return Err(Error::invalid(format!("Not a valid object name {}", String::from_utf8_lossy(name))));
+    }
+    Ok(())
+}
+
 fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut path = None;
     let mut name = None;
@@ -270,9 +278,8 @@ fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Ex
         }
     }
     let Some(name) = name else { return Ok(ExitStatus::Usage) };
-    let mut parts = name.splitn(2, |&c| c == b':');
-    let rev = parts.next().unwrap_or_default();
-    let suffix = parts.next();
+    single_name(name)?;
+    let (rev, suffix) = revision::split_path(name);
     let resolved = if let Some(raw) = name.strip_prefix(b":") {
         revision::index_path::<H>(ctx, raw, &mut None)
     } else {
@@ -422,7 +429,8 @@ fn single<H: HashKind>(
     name: &[u8],
     mapping: &mailmap::Mapping,
 ) -> Result<ExitStatus> {
-    let logical = if let Some(path) = name.strip_prefix(b":").filter(|p| !p.starts_with(b"/")) {
+    single_name(name)?;
+    let logical = if let Some(path) = name.strip_prefix(b":") {
         let mut index = None;
         revision::index_path::<H>(ctx, path, &mut index)
             .or_else(|error| {
@@ -433,7 +441,7 @@ fn single<H: HashKind>(
             })?
             .id
     } else {
-        revision::resolve::<H>(ctx, name)?.id
+        revision::resolve::<H>(ctx, name).map_err(|error| revision::invalid_object(name, error))?.id
     };
     if op == b"-e" {
         if store.contains(&logical)? {

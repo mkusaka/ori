@@ -89,8 +89,12 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
         ctx.line(id.hex().as_bytes())?;
         return Ok(ExitStatus::Success);
     }
-    let tips =
-        names.iter().map(|name| ranges::display_tip(ctx, &store, &mut history, name)).collect::<Result<Vec<_>>>()?;
+    let tips = names
+        .iter()
+        .map(|name| {
+            ranges::display_tip(ctx, &store, &mut history, name).map_err(|error| revision::invalid_object(name, error))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let Some((&first, rest)) = tips.split_first() else { return Ok(ExitStatus::Usage) };
     let bases = match mode {
         Mode::Octopus => history.octopus(&tips)?,

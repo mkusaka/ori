@@ -218,6 +218,18 @@ pub(crate) fn approximate(text: &str, author: bool) -> Result<u64> {
     stamp.as_second().try_into().map_err(|_| invalid())
 }
 
+pub(super) fn resolves(ctx: &Context<'_>, arg: &[u8]) -> Result<bool> {
+    let result = match ctx.repo.layout.format {
+        Format::Sha1 => revision::resolve::<Sha1>(ctx, arg).map(|_| ()),
+        Format::Sha256 => revision::resolve::<Sha256>(ctx, arg).map(|_| ()),
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if revision::is_missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl<'a> Listing<'a> {
     pub(crate) fn parse(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Self> {
         Self::parse_log(ctx, args, false)
@@ -294,11 +306,31 @@ impl<'a> Listing<'a> {
                         _ => return Err(Error::unsupported("rev-list option")),
                     }
                 }
+                _ if !explicit && revision::message_search(arg) && !arg.starts_with(b"-") => {
+                    let file = revision::top_path_exists(ctx, arg);
+                    // Glob punctuation is also ordinary ERE syntax. Only a failed
+                    // lookup may fall back to a wildcard pathspec.
+                    if file || arg.iter().any(|c| b"*?[".contains(c)) && ranges::dots(arg).is_none() {
+                        let name = arg
+                            .strip_suffix(b"^!")
+                            .or_else(|| arg.strip_suffix(b"^@"))
+                            .or(ranges::parent_range(arg)?.map(|(name, _)| name))
+                            .unwrap_or(arg);
+                        if !resolves(ctx, name)? {
+                            first_path = Some(arg);
+                            break;
+                        }
+                        if file {
+                            return Err(revision::ambiguous_argument(arg, "both revision and filename"));
+                        }
+                    }
+                    list.revs.push(arg);
+                }
                 _ if !explicit
                     && (arg.starts_with(b":(")
                         || arg.iter().any(|&c| b"*?[".contains(&c))
                             && !arg.starts_with(b"-")
-                            && (!arg.contains(&b':') || arg.starts_with(b":/"))
+                            && !arg.contains(&b':')
                             && !(arg.ends_with(b"}") && arg.windows(2).any(|w| matches!(w, b"^{" | b"@{")))) =>
                 {
                     first_path = Some(arg);
@@ -375,10 +407,8 @@ impl<'a> Listing<'a> {
         Ok(())
     }
 
-    fn range_error(&self, index: usize, arg: &[u8], err: Error) -> Error {
-        if revision::upstream_selector(arg)
-            && matches!(err.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision")
-        {
+    pub(super) fn range_error(&self, index: usize, arg: &[u8], err: Error) -> Error {
+        if (revision::upstream_selector(arg) || revision::message_search(arg)) && revision::is_missing(&err) {
             return self.invalid_revision(index, arg);
         }
         if self.exclude_promisor
@@ -497,6 +527,55 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
         }
     }
     Ok(std::borrow::Cow::Owned(bound))
+}
+
+// Git 2.98 builtin/rev-list.c: rev_list_usage (also printed for path-only input).
+pub(super) const USAGE: &str = "usage: git rev-list [<options>] <commit>... [--] [<path>...]
+
+  limiting output:
+    --max-count=<n>
+    --max-age=<epoch>
+    --min-age=<epoch>
+    --sparse
+    --no-merges
+    --min-parents=<n>
+    --no-min-parents
+    --max-parents=<n>
+    --no-max-parents
+    --remove-empty
+    --all
+    --branches
+    --tags
+    --remotes
+    --stdin
+    --exclude-hidden=[fetch|receive|uploadpack]
+    --quiet
+  ordering output:
+    --topo-order
+    --date-order
+    --reverse
+  formatting output:
+    --parents
+    --children
+    --objects | --objects-edge
+    --disk-usage[=human]
+    --unpacked
+    --header | --pretty
+    --[no-]object-names
+    --abbrev=<n> | --no-abbrev
+    --abbrev-commit
+    --left-right
+    --count
+    -z
+  special purpose:
+    --bisect
+    --bisect-vars
+    --bisect-all";
+
+pub(super) fn usage_error() -> Result<ExitStatus> {
+    use std::io::Write;
+    writeln!(std::io::stderr().lock(), "{USAGE}").map_err(output_error)?;
+    Ok(ExitStatus::Usage)
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -765,7 +844,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         .take_while(|s| *s != "--")
         .any(|s| s.as_bytes().strip_prefix(b"--").and_then(|rest| rest.first()).is_some_and(u8::is_ascii_digit))
     {
-        return Ok(ExitStatus::Usage);
+        return usage_error();
     }
     let mut list = Listing::parse_args(ctx, args, false, input_args)?;
     if list.revs.is_empty()
@@ -885,7 +964,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
         }
         if list.revs.iter().all(|&arg| arg == b"--ignore-missing") {
-            return Ok(ExitStatus::Usage);
+            return usage_error();
         }
     }
     if (header || parents) && incremental {
@@ -954,7 +1033,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && !list.has_paths()
         && crate::fsck::has_promisor(ctx)?;
     if list.revs.is_empty() && !stdin && !empty_objects {
-        return Ok(ExitStatus::Usage);
+        return usage_error();
     }
     match ctx.repo.layout.format {
         Format::Sha1 => show::<Sha1>(ctx, list, checking, incremental, single),
@@ -1049,7 +1128,7 @@ fn show<H: HashKind>(
                 }
             }
             if range.exclusions.incompatible(arg) {
-                return Ok(ExitStatus::Usage);
+                return usage_error();
             }
             if list.patterns.is_some() || list.quiet {
                 range.add(ctx, &store, &mut history, arg).map_err(|err| list.range_error(index, arg, err))?;

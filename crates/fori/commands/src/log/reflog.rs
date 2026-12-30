@@ -245,7 +245,7 @@ fn display<H: HashKind>(
         }
     }
     if rev_list && targets.is_empty() && !all && branches.is_empty() {
-        return crate::help::usage_error(b"rev-list");
+        return crate::rev_list::usage_error();
     }
     let (multiline, template) = match style.style.as_slice() {
         b"" | b"oneline" => (None, None),

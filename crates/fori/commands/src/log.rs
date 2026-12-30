@@ -79,10 +79,7 @@ fn magic_paths(ctx: &Context<'_>, args: &mut Vec<OsString>) -> Result<()> {
         if raw == b":" {
             return Err(Error::invalid("ambiguous argument ':'"));
         }
-        let top = raw.strip_prefix(b":/");
-        let path = if let Some(rest) = top {
-            rest
-        } else if let Some(rest) = raw.strip_prefix(b":^").or_else(|| raw.strip_prefix(b":!")) {
+        let path = if let Some(rest) = raw.strip_prefix(b":^").or_else(|| raw.strip_prefix(b":!")) {
             rest
         } else if raw.starts_with(b":(") {
             if let Err(error) = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, std::slice::from_ref(arg)) {
@@ -96,19 +93,10 @@ fn magic_paths(ctx: &Context<'_>, args: &mut Vec<OsString>) -> Result<()> {
         } else {
             continue;
         };
-        let Some(root) = ctx.repo.layout.worktree.as_deref() else { continue };
-        let base = if top.is_some() { root } else { &ctx.cwd };
-        if !path.is_empty() && base.join(std::ffi::OsStr::from_bytes(path)).symlink_metadata().is_err() {
+        if ctx.repo.layout.worktree.is_none()
+            || !path.is_empty() && ctx.cwd.join(std::ffi::OsStr::from_bytes(path)).symlink_metadata().is_err()
+        {
             continue;
-        }
-        if top.is_some() && !path.is_empty() {
-            let revision = match ctx.repo.layout.format {
-                fori_core::Format::Sha1 => revision::resolve::<Sha1>(ctx, raw).is_ok(),
-                fori_core::Format::Sha256 => revision::resolve::<Sha256>(ctx, raw).is_ok(),
-            };
-            if revision {
-                return Err(Error::invalid("ambiguous argument: both revision and filename"));
-            }
         }
         args.insert(pos, "--".into());
         break;
@@ -851,19 +839,35 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     // `show` defaults to no walk, but an explicit count or a range
     // asks for ordinary history traversal with show's patch defaults.
-    let parents_only = matches!(list.revs.as_slice(), [arg] if !arg.contains(&b':') && arg.ends_with(b"^@"));
+    let revision_only = |arg: &[u8]| arg.starts_with(b":/") || revision::split_path(arg).1.is_none();
+    let parents_only = matches!(list.revs.as_slice(), [arg] if revision_only(arg) && arg.ends_with(b"^@"));
     let show_tips = show && list.walk.max_count.is_none() && (list.revs.contains(&b"--all".as_slice()) || parents_only);
     if show_tips {
         list.no_walk = Some(!parents_only);
     }
-    let objects_only = show
-        && !show_tips
-        && list.walk.max_count.is_none()
-        && !list.revs.iter().any(|rev| {
-            rev.starts_with(b"^")
-                || !rev.contains(&b':') && (rev.ends_with(b"^!") || rev.windows(2).any(|p| p == b"^-"))
-                || rev.split(|&b| b == b':').next().is_some_and(|name| name.windows(2).any(|p| p == b".."))
-        });
+    let mut objects_only = show && !show_tips && list.walk.max_count.is_none();
+    if objects_only {
+        for &rev in &list.revs {
+            if rev.starts_with(b"^")
+                || revision_only(rev) && (rev.ends_with(b"^!") || ranges::parent_range(rev)?.is_some())
+            {
+                objects_only = false;
+                break;
+            }
+            let name = if rev.starts_with(b":/") { rev } else { revision::split_path(rev).0 };
+            if let Some((left, right, _)) = ranges::dots(name) {
+                // A search containing two wildcard dots still shows just one commit.
+                if revision::message_search(rev)
+                    && ((!right.is_empty() && !crate::rev_list::resolves(ctx, right)?)
+                        || (!left.is_empty() && !crate::rev_list::resolves(ctx, left)?))
+                {
+                    continue;
+                }
+                objects_only = false;
+                break;
+            }
+        }
+    }
     if objects_only && graph.enabled {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
@@ -1297,8 +1301,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         }
         let history = history.as_mut().ok_or_else(|| Error::invalid("missing show history"))?;
         let mut commits_only = true;
-        for &arg in &list.revs {
-            let id = revision::resolve_in(ctx, arg, &store)?.id;
+        for (index, &arg) in list.revs.iter().enumerate() {
+            let id = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
             commits_only &= history.tip_kind(id)? == fori_core::ObjectKind::Commit;
             range.tips.push(id);
         }
@@ -1315,12 +1319,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         let id = match head {
             Some(id) => id,
             None => {
-                let resolved = revision::resolve_in(ctx, arg, &store)?;
+                let resolved = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(0, arg, err))?;
                 if opts.blob_textconv
                     && let Some(diff) = &opts.diff
                     && let Some(mode) = resolved.mode
                     && mode & 0o170000 == 0o100000
-                    && let Some(path) = arg.splitn(2, |&c| c == b':').nth(1)
+                    && let (_, Some(path)) = revision::split_path(arg)
                 {
                     let path = revision::revision_path(ctx, path)?;
                     let mut data = Vec::new();
@@ -1353,7 +1357,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         {
             range.tips.push(id);
         } else {
-            for &arg in &list.revs {
+            for (index, &arg) in list.revs.iter().enumerate() {
                 let start = range.tips.len();
                 if opts.ignore_missing
                     && let Some(id) = Id::<H>::from_hex(arg)
@@ -1361,11 +1365,24 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 {
                     continue;
                 }
+                // A tree or blob selected by a revision path is not a walk tip.
+                if !arg.starts_with(b":/")
+                    && !arg.starts_with(b"^")
+                    && !arg.starts_with(b"-")
+                    && (revision::split_path(arg).1.is_some() || arg.ends_with(b"^{tree}") || arg.ends_with(b"^{blob}"))
+                    && ranges::dots(arg).is_none()
+                {
+                    let id =
+                        revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
+                    if matches!(history.tip_kind(id)?, fori_core::ObjectKind::Tree | fori_core::ObjectKind::Blob) {
+                        continue;
+                    }
+                }
                 if let Err(err) = range.add(ctx, &store, history, arg) {
                     if opts.ignore_missing && matches!(err.reason(), fori_core::Reason::Missing(_)) {
                         continue;
                     }
-                    return Err(err);
+                    return Err(list.range_error(index, arg, err));
                 }
                 if !opts.fmt.source.is_empty() {
                     let mut labels = arg.windows(3).position(|s| s == b"...").map(|i| {
