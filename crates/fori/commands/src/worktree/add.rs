@@ -381,6 +381,22 @@ fn usage() -> Result<ExitStatus> {
     Ok(ExitStatus::Usage)
 }
 
+// A ref ahead of refs/heads in revision order will still win after branch creation.
+fn shadow<H: HashKind>(store: &dyn RefStore<H>, name: &[u8]) -> Result<Option<fori_core::Id<H>>> {
+    for &(prefix, suffix) in revision::REF_RULES {
+        if prefix == b"refs/heads/" {
+            break;
+        }
+        let candidate = [prefix, name, suffix].concat();
+        if let Some(reference) = revision::ref_candidate(&candidate)
+            && let Some(id) = store.resolve(reference)?.id
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 fn checked_commit<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
@@ -562,18 +578,27 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         return Err(Error::unsupported("worktree environment overrides"));
     }
     let store = refs::store::<H>(ctx)?;
-    let previous;
     if rev == Some(OsStr::new("-")) {
-        previous = crate::switch::previous(&*store)?;
-        rev = Some(OsStr::from_bytes(&previous));
+        rev = Some(OsStr::new("@{-1}"));
     }
     let mut start = rev.unwrap_or(OsStr::new("HEAD"));
     let mut branch_name = None;
     let mut branch_target = None;
     let explicit_branch = create;
     let remote;
+    let previous;
     if !detach && create.is_none() && !orphan {
-        let short = rev.unwrap_or(basename);
+        let mut short = rev.unwrap_or(basename);
+        // Only a complete previous-checkout selector can name an attached branch.
+        if rev.is_some()
+            && let Some(digits) = short.as_bytes().strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}"))
+            && let Some(n) = revision::number(digits).ok().and_then(|n| n.checked_sub(1))
+        {
+            previous = crate::refs::previous_in(&*store, n)?
+                .ok_or_else(|| Error::invalid(format!("invalid reference: {}", short.to_string_lossy())))?;
+            short = OsStr::from_bytes(&previous);
+            start = short;
+        }
         let full = [b"refs/heads/".as_slice(), short.as_bytes()].concat();
         let local = RefName::new(&full).ok().map(|name| store.resolve(name)).transpose()?;
         if let Some(target) = local.filter(|target| target.id.is_some()) {
@@ -581,7 +606,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             branch_target = Some(target);
             branch_name = Some(full);
         } else if (rev.is_some() || guess)
-            && let Some(found) = crate::switch::remote_for(ctx, &*store, short.as_bytes())?
+            && rev.is_none_or(|arg| arg == short)
+            && let Some(found) = crate::switch::remote_for(
+                ctx,
+                &*store,
+                short.as_bytes(),
+                rev.is_none(),
+                (!quiet).then_some(input.as_os_str()),
+            )?
         {
             remote = found;
             start = OsStr::from_bytes(&remote);
@@ -638,33 +670,49 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     let mut objects = ctx.objects::<H>()?;
+    let label = rev.unwrap_or(start);
+    let warn = || {
+        let base = label.as_bytes().split(|b| matches!(b, b'^' | b'~')).next().unwrap_or_default();
+        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(base));
+    };
     let mut ambiguous_start = false;
+    let mut ambiguous_checkout = false;
+    let mut hook_id = None;
     let mut id = if orphan {
         create.get_or_insert(basename);
         crate::effects::index::check_write_config(ctx)?;
         fori_core::Id::null()
     } else {
-        let resolved = if create.is_some() {
-            revision::parse_named::<H>(ctx, start.as_bytes(), revision::ambiguity::Hint::Any, true, &mut false).map(
-                |(rev, ambiguous)| {
-                    // A suffix such as ^0 selects an object, not a branch name.
-                    ambiguous_start = ambiguous && rev.name.is_some();
-                    rev
-                },
-            )
-        } else {
-            revision::resolve::<H>(ctx, start.as_bytes())
-        };
-        let id = resolved
-            .map_err(|e| match e.reason() {
-                fori_core::Reason::Invalid(reason) if reason == "Needed a single revision" => {
-                    Error::invalid(format!("invalid reference: {}", start.to_string_lossy()))
-                }
-                _ => e,
-            })?
-            .id;
-        checked_commit(ctx, &objects, id, checkout)?
+        let expanded = create.is_none() && label != start;
+        let (resolved, ambiguous) =
+            revision::parse_named::<H>(ctx, start.as_bytes(), revision::ambiguity::Hint::Any, !expanded, &mut false)
+                .map_err(|e| match e.reason() {
+                    fori_core::Reason::Invalid(reason) if reason == "Needed a single revision" => {
+                        Error::invalid(format!("invalid reference: {}", label.to_string_lossy()))
+                    }
+                    _ => e,
+                })?;
+        // A suffix such as ^0 selects an object, not a branch name.
+        ambiguous_start = create.is_some() && ambiguous && resolved.name.is_some();
+        ambiguous_checkout = create.is_none() && ambiguous;
+        if ambiguous_checkout && expanded {
+            warn();
+        }
+        if ambiguous_checkout && rev.is_some() && !detach {
+            warn();
+        }
+        // The hook observes the revision lookup, but reset reads the attached HEAD.
+        let tip = branch_target.as_ref().and_then(|target| target.id).unwrap_or(resolved.id);
+        if tip != resolved.id {
+            hook_id = Some(checked_commit(ctx, &objects, resolved.id, false)?);
+        }
+        checked_commit(ctx, &objects, tip, checkout)?
     };
+    let shadowed = if let Some(name) = create.filter(|_| !orphan) { shadow(&*store, name.as_bytes())? } else { None };
+    let warn_shadowed = shadowed.is_some() && config.boolean("core.warnambiguousrefs", true)?;
+    if let Some(other) = shadowed {
+        hook_id = Some(checked_commit(ctx, &objects, other, false)?);
+    }
     let committer = ctx.repo.config.reflog_ident()?;
     let policy = ctx.repo.policies()?;
     let (loose, packed, table, factor, sync) = (
@@ -682,17 +730,22 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         };
         if let Some(name) = create {
             let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
-            if replace
-                && let Ok(reference) = RefName::new(&full)
-                && let Some(old) = store.resolve(reference)?.id
-            {
+            let old =
+                if replace && let Ok(reference) = RefName::new(&full) { store.resolve(reference)?.id } else { None };
+            if old.is_some() && warn_shadowed {
+                eprintln!("warning: refname '{}' is ambiguous.", name.to_string_lossy());
+            }
+            if replace && let Some(old) = hook_id.or(old) {
                 eprintln!("Preparing worktree (resetting branch '{}'; was at {})", name.to_string_lossy(), short(old)?);
             } else {
                 eprintln!("Preparing worktree (new branch '{}')", name.to_string_lossy());
             }
-        } else if let Some(name) = branch_name.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")) {
-            eprintln!("Preparing worktree (checking out '{}')", String::from_utf8_lossy(name));
+        } else if branch_name.is_some() {
+            eprintln!("Preparing worktree (checking out '{}')", label.to_string_lossy());
         } else {
+            if ambiguous_checkout {
+                warn();
+            }
             eprintln!("Preparing worktree (detached HEAD {})", short(id)?);
         }
     }
@@ -704,6 +757,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         && let Some(full) = &branch_name
     {
         super::check_branch_in(&*store, full, &trees, None)?;
+    }
+    if ambiguous_checkout {
+        warn();
     }
     if let Some(name) = create
         && !orphan
@@ -780,6 +836,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 .map_err(|e| Error::invalid(format!("cannot check out changed worktree branch: {e}")))?;
         }
         branch_target = Some(target);
+        if shadow(&*fresh, name.as_bytes())? != shadowed {
+            return Err(Error::invalid("worktree revision changed during branch creation"));
+        }
+        if warn_shadowed {
+            eprintln!("warning: refname '{}' is ambiguous.", name.to_string_lossy());
+        }
         // Tracking configuration can legitimately change the common file.
         format = link_format(ctx, relative)?;
     }
@@ -1036,7 +1098,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             // Post-checkout failure must retain the finished registration.
             pending.finish(locked)?;
             let old = fori_core::Id::<H>::null().hex();
-            let (_, code) = child.hook_status(Hook::WorktreeCheckout(old.as_str(), id.hex().as_str()))?;
+            let (_, code) =
+                child.hook_status(Hook::WorktreeCheckout(old.as_str(), hook_id.unwrap_or(id).hex().as_str()))?;
             return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
         }
     }

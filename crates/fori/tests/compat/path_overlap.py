@@ -2454,6 +2454,58 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def worktree_branch_preflight(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    attrs = r.git('hash-object -w --stdin', b'one working-tree-encoding\n')
+    entries = b'100644 blob ' + attrs + b'\t.gitattributes\n' + r.git('ls-tree HEAD') + b'\n'
+    tree = r.git('mktree', entries).decode()
+    bad = r.git('commit-tree ' + tree + ' -p HEAD -m attributes').decode()
+    r.git('branch blocked ' + bad)
+    r.git('tag blocked')
+    r.git('branch clean')
+    r.git('tag clean ' + bad)
+    config = r.dot/'config'
+    before = config.stat().st_ino, config.read_bytes(), r.git('for-each-ref')
+    for args in ('../linked blocked', '--detach ../linked clean'):
+        result = r.run('worktree add --relative-paths ' + args, exe=FORI)
+        check(result.returncode == 128 and b'missing working-tree-encoding value' in result.stderr,
+              (args, result.returncode, result.stderr))
+        check(not (base/'linked').exists() and not (r.dot/'worktrees').exists(), 'published invalid checkout')
+        check((config.stat().st_ino, config.read_bytes(), r.git('for-each-ref')) == before, 'published config or ref')
+    r.git('branch existing')
+    r.git('tag existing HEAD:one')
+    result = r.run('worktree add -B existing ../linked HEAD~', exe=FORI)
+    check(result.returncode == 128 and r.oid('refs/heads/existing') == r.b, 'reset before validating revision')
+    check(not (base/'linked').exists() and not (r.dot/'worktrees').exists(), 'published non-commit checkout')
+    result = r.run('worktree add ../linked clean', exe=FORI)
+    check(result.returncode == 0 and (base/'linked/one').read_bytes() == b'one\n', result.stderr)
+    check(r.git('-C ../linked symbolic-ref HEAD') == b'refs/heads/clean', 'detached local branch')
+    r.git('fsck --full --strict')
+
+
+def worktree_shadow_peer(base, trace, table):
+    for name in ('topic', 'unrelated'):
+        r = Repo(base/name, FORI, trace, table)
+        r.git('tag topic HEAD~')
+        receipt = r.base/'receipt'
+        r.env.update(PEER_GIT=str(GIT), RECEIPT=str(receipt), TAG=name)
+        hook = r.dot/'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('''#!/bin/sh
+test "$1" = committed || exit 0
+grep -q ' refs/heads/topic$' || exit 0
+"$PEER_GIT" -c core.hooksPath=/dev/null update-ref "refs/tags/$TAG" HEAD && echo ok >"$RECEIPT"
+''')
+        hook.chmod(0o755)
+        result = r.run('worktree add -q -b topic ../linked', exe=FORI)
+        check(receipt.read_bytes() == b'ok\n' and r.oid('refs/tags/' + name) == r.b, 'lost peer tag')
+        ok = name == 'unrelated'
+        check(result.returncode == (0 if ok else 128), (name, result.returncode, result.stderr))
+        check((r.base/'linked').exists() == ok and (r.dot/'worktrees/linked').exists() == ok, name)
+        check(r.oid('refs/heads/topic') == r.b and not list(r.dot.rglob('*.lock')), name)
+        r.git('fsck --full --strict')
+
+
 def pending_branch_peer(base, trace, table, phase, change):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -3987,6 +4039,8 @@ def main():
             registered_pin(base/'registered-pin', trace)
             fetched_sibling(base/'fetched-sibling', trace)
             for backend in ('files', 'reftable'):
+                worktree_branch_preflight(base/('branch-preflight-' + backend), trace, backend == 'reftable')
+                worktree_shadow_peer(base/('shadow-' + backend), trace, backend == 'reftable')
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')

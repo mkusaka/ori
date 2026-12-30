@@ -5605,6 +5605,98 @@ exit 7
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_previous(r):
+    seed(r)
+    add = ('worktree', 'add')
+    for selector in ('-', '@{-1}', '@{-0}'):
+        yield step(*add, '../missing', selector)
+        assert not (r.base/'missing').exists()
+    r.setup('branch', 'older')
+    r.write('a', b'new')
+    r.setup('commit', '-qam', 'second')
+    r.setup('branch', 'newer')
+    for branch in ('older', 'newer', 'main'):
+        r.setup('checkout', '-q', branch)
+    yield step(*add, '../old', '@{-2}')
+    assert r.setup('-C', '../old', 'symbolic-ref', 'HEAD') == b'refs/heads/older\n'
+    assert (r.base/'old/a').read_bytes() == r.setup('show', 'older:a')
+    yield step(*add, '../occupied', '@{-2}')
+    assert not (r.base/'occupied').exists()
+    yield step(*add, '../new', '-')
+    assert r.setup('-C', '../new', 'symbolic-ref', 'HEAD') == b'refs/heads/newer\n'
+    yield step(*add, '../peeled', '@{-2}^0')
+    yield step(*add, '--detach', '../detached', '@{-1}')
+    for name in ('peeled', 'detached'):
+        assert r.setup('-C', '../' + name, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_add_shadow(r):
+    seed(r)
+    r.setup('tag', 'topic')
+    r.setup('tag', 'fresh')
+    r.write('a', b'branch')
+    r.setup('commit', '-qam', 'branch')
+    r.setup('branch', 'topic')
+    r.setup('checkout', '-q', 'topic')
+    r.setup('checkout', '-q', 'main')
+    yield step('worktree', 'add', '../attached', '@{-1}')
+    assert (r.base/'attached/a').read_bytes() == b'branch'
+    assert r.setup('-C', '../attached', 'symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    yield step('worktree', 'add', '--detach', '../detached', 'topic')
+    assert r.setup('-C', '../detached', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'refs/tags/topic')
+    yield step('worktree', 'add', '-B', 'fresh', '../new', 'HEAD')
+    assert r.setup('-C', '../new', 'symbolic-ref', 'HEAD') == b'refs/heads/fresh\n'
+    assert (r.base/'new/a').read_bytes() == b'branch'
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_remote_collision(r):
+    seed(r)
+    r.setup('remote', 'add', 'first', '../first')
+    r.setup('remote', 'add', 'second', '../second')
+    r.write('a', b'remote')
+    r.setup('commit', '-qam', 'remote')
+    for name in ('topic', 'defaulted', 'disabled', 'mapped', 'local'):
+        r.setup('tag', name, 'HEAD~')
+        r.setup('update-ref', 'refs/remotes/first/' + name, 'HEAD')
+    r.setup('config', '--replace-all', 'remote.second.fetch', '+refs/heads/defaulted:refs/remotes/second/other')
+    r.setup('update-ref', 'refs/remotes/second/other', 'HEAD~')
+    r.setup('branch', 'local', 'HEAD~')
+    r.write('a', b'current')
+    r.setup('commit', '-qam', 'current')
+    yield step('worktree', 'add', '--guess-remote', '../explicit', 'topic')
+    assert r.setup('-C', '../explicit', 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+    assert r.setup('-C', '../explicit', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'refs/tags/topic')
+    yield step('worktree', 'add', '--guess-remote', '../topic')
+    assert (r.base/'topic/a').read_bytes() == b'remote'
+    assert r.setup('-C', '../topic', 'rev-parse', '--symbolic-full-name', '@{u}') == b'refs/remotes/first/topic\n'
+    r.setup('config', 'worktree.guessRemote', 'true')
+    yield step('worktree', 'add', '../mapped')
+    assert (r.base/'mapped/a').read_bytes() == b'remote'
+    yield step('worktree', 'add', '--no-guess-remote', '../disabled')
+    assert (r.base/'disabled/a').read_bytes() == b'current'
+    yield step('worktree', 'add', '../local')
+    assert r.setup('-C', '../local', 'symbolic-ref', 'HEAD') == b'refs/heads/local\n'
+    yield step('-c', 'checkout.defaultRemote=second', 'worktree', 'add', '../defaulted')
+    assert r.setup('-C', '../defaulted', 'rev-parse', '--symbolic-full-name', '@{u}') == b'refs/remotes/second/other\n'
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_remote_ambiguous(r):
+    seed(r)
+    for remote in ('one', 'two'):
+        r.setup('remote', 'add', remote, '../' + remote)
+        r.setup('update-ref', 'refs/remotes/' + remote + '/topic', 'HEAD')
+    yield step('worktree', 'add', '../spaced path', 'topic')
+    assert not (r.base/'spaced path').exists()
+    r.setup('tag', 'topic')
+    for config, flags in [((), ()), ((), ('-q',)), (('-c', 'advice.checkoutAmbiguousRemoteBranchName=false'), ())]:
+        yield step(*config, 'worktree', 'add', '--guess-remote', *flags, '../topic')
+        assert not (r.base/'topic').exists()
+        assert not r.setup('for-each-ref', 'refs/heads/topic')
+
+
 def worktree_remote(r):
     seed(r)
     r.setup('remote', 'add', 'origin', 'nowhere')
@@ -8261,6 +8353,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.recreated-directory': stash_recreated_directory,
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
+         'worktree.previous': worktree_previous, 'worktree.add-shadow': worktree_add_shadow,
+         'worktree.remote-collision': worktree_remote_collision,
+         'worktree.remote-ambiguous': worktree_remote_ambiguous,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'worktree.repair-main': worktree_repair_main,
          'worktree.repair-batch': worktree_repair_batch,

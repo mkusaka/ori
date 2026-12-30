@@ -711,7 +711,8 @@ fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options
     {
         return Ok(None);
     }
-    let remote = remote_candidate(ctx, store, short, Some(if opts.checkout { "checkout" } else { "switch" }))?;
+    let command = if opts.checkout { "checkout" } else { "switch" };
+    let remote = remote_candidate(ctx, store, short, Guess::Command(command))?;
     if remote.is_some() {
         // A trailing separator selects a branch even when a local path has the same name.
         if opts.checkout && !opts.branch_only && filename(ctx, short)? {
@@ -727,19 +728,26 @@ fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options
     Ok(remote)
 }
 
+enum Guess<'a> {
+    Command(&'static str),
+    Worktree { implicit: bool, advice_path: Option<&'a OsStr> },
+}
+
 pub(super) fn remote_for<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     short: &[u8],
+    implicit: bool,
+    advice_path: Option<&OsStr>,
 ) -> Result<Option<Vec<u8>>> {
-    remote_candidate(ctx, store, short, None)
+    remote_candidate(ctx, store, short, Guess::Worktree { implicit, advice_path })
 }
 
 fn remote_candidate<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     short: &[u8],
-    command: Option<&str>,
+    guess: Guess<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let full = [b"refs/heads/".as_slice(), short].concat();
     let Ok(name) = RefName::new(&full) else { return Ok(None) };
@@ -765,7 +773,8 @@ fn remote_candidate<H: HashKind>(
         if store.resolve(RefName::new(&dest)?)?.id.is_none() {
             continue;
         }
-        if found.is_none() {
+        // A basename proposes a branch name, not a revision to resolve first.
+        if found.is_none() && !matches!(guess, Guess::Worktree { implicit: true, .. }) {
             match revision::resolve::<H>(ctx, short) {
                 Ok(_) => return Ok(None),
                 Err(e) if revision::is_missing(&e) => (),
@@ -780,19 +789,28 @@ fn remote_candidate<H: HashKind>(
     }
     if matches.len() > 1 {
         let branch = String::from_utf8_lossy(short);
-        if let Some(cmd) = command
+        if !matches!(guess, Guess::Worktree { advice_path: None, .. })
             && crate::advice(&ctx.repo.config, "advice.checkoutambiguousremotebranchname")?
         {
             eprintln!("hint: Branch name '{branch}' appears in multiple remotes:");
             for name in &matches {
                 eprintln!("hint:   {}", String::from_utf8_lossy(name));
             }
-            eprintln!("hint: If you meant to check out a remote tracking branch on <remote>,");
-            eprintln!("hint: you can do so by fully qualifying the name with the --track option:");
-            eprintln!("hint:\nhint:     git {cmd} --track <remote>/{branch}\nhint:");
-            eprintln!("hint: If you'd like to always have checkouts of an ambiguous name prefer");
-            eprintln!("hint: one remote, e.g. the 'origin' remote, consider setting");
-            eprintln!("hint: checkout.defaultRemote=origin in your config.");
+            if let Guess::Command(cmd) = guess {
+                eprintln!("hint: If you meant to check out a remote tracking branch on <remote>,");
+                eprintln!("hint: you can do so by fully qualifying the name with the --track option:");
+                eprintln!("hint:\nhint:     git {cmd} --track <remote>/{branch}\nhint:");
+                eprintln!("hint: If you'd like to always have checkouts of an ambiguous name prefer");
+                eprintln!("hint: one remote, e.g. the 'origin' remote, consider setting");
+                eprintln!("hint: checkout.defaultRemote=origin in your config.");
+            } else if let Guess::Worktree { advice_path: Some(path), .. } = guess {
+                let path = path.to_string_lossy();
+                eprintln!("hint: If you meant to create a worktree from a remote tracking branch on");
+                eprintln!("hint: <remote>, you can do so by:");
+                eprintln!("hint:\nhint:     git worktree add -b {branch} {path} <remote>/{branch}\nhint:");
+                eprintln!("hint: If you'd like to always prefer some remote, e.g. 'origin',");
+                eprintln!("hint: consider setting checkout.defaultRemote=origin in your config.");
+            }
         }
         return Err(Error::invalid(format!(
             "'{branch}' matched multiple ({}) remote tracking branches",
