@@ -189,7 +189,9 @@ pub(super) fn commit<H: HashKind>(
         editor::strip(&text, comments, &mut cleaned);
         text = cleaned;
     }
-    if edited && text.is_empty() && !machine.opts.empty_message {
+    // Only unedited replay accepts an empty message, regardless of the saved compatibility flag.
+    if edited && crate::commit::message_is_empty(&text) {
+        eprintln!("Aborting commit due to empty commit message.");
         return Ok(Progress::Stopped);
     }
     let committer = ctx.repo.config.committer()?;

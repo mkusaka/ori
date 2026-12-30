@@ -401,7 +401,7 @@ pub(super) fn finish<H: HashKind>(
     }
     let comment = if scissors { None } else { Some(editor::comment(ctx)?) };
     editor::strip(&edited, comment, &mut text);
-    if text.is_empty() {
+    if commit::message_is_empty(&text) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);
     }

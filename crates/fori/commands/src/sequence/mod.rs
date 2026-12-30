@@ -58,7 +58,8 @@ enum Redundant {
 #[derive(Default)]
 struct Options {
     strategy: strategy::Strategy,
-    redundant: Redundant,
+    drop_redundant: bool,
+    keep_redundant: bool,
     empty_message: bool,
     scissors: bool,
     signoff: bool,
@@ -89,6 +90,13 @@ impl Options {
             b"rerere-autoupdate" | b"no-rerere-autoupdate" => self.rerere_auto = Some(name == b"rerere-autoupdate"),
             b"reference" | b"no-reference" if action == Action::Revert => self.reference = name == b"reference",
             b"ff" | b"no-ff" if action == Action::Pick => self.forward = name == b"ff",
+            b"allow-empty" | b"no-allow-empty" if action == Action::Pick => self.allow_empty = name == b"allow-empty",
+            b"allow-empty-message" | b"no-allow-empty-message" if action == Action::Pick => {
+                self.empty_message = name == b"allow-empty-message";
+            }
+            b"keep-redundant-commits" | b"no-keep-redundant-commits" if action == Action::Pick => {
+                self.keep_redundant = name == b"keep-redundant-commits";
+            }
             _ => return false,
         }
         true
@@ -278,6 +286,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     let mut stdin_at = None;
     let mut walk = fori_history::Options::default();
     let mut reverse = false;
+    let mut empty = Redundant::Stop;
     while let Some(arg) = args.next() {
         match arg {
             b"--" => {
@@ -332,11 +341,11 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
                 }
                 opts.scissors = true;
             }
-            b"--allow-empty" if action == Action::Pick => opts.allow_empty = true,
-            b"--allow-empty-message" if action == Action::Pick => opts.empty_message = true,
-            b"--keep-redundant-commits" if action == Action::Pick => opts.redundant = Redundant::Keep,
+            _ if action == Action::Pick && (arg == b"--no-empty" || arg.starts_with(b"--no-empty=")) => {
+                return crate::help::usage_error(b"cherry-pick");
+            }
             _ if action == Action::Pick && (arg == b"--empty" || arg.starts_with(b"--empty=")) => {
-                opts.redundant = match arg.strip_prefix(b"--empty=").or_else(|| args.next()) {
+                empty = match arg.strip_prefix(b"--empty=").or_else(|| args.next()) {
                     Some(b"keep") => Redundant::Keep,
                     Some(b"drop") => Redundant::Drop,
                     Some(b"stop") => Redundant::Stop,
@@ -417,7 +426,10 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }
-    opts.allow_empty |= opts.redundant == Redundant::Keep;
+    // Git saves both flags when the legacy keep switch accompanies --empty=drop.
+    opts.drop_redundant = empty == Redundant::Drop;
+    opts.keep_redundant |= empty == Redundant::Keep;
+    opts.allow_empty |= opts.keep_redundant;
     opts.check_forward(action)?;
     let mut input = Vec::new();
     if let Some(at) = stdin_at {
@@ -460,7 +472,8 @@ impl<H: HashKind> Ready<H> {
         let plan::Prepared { merged, ancestor, label, text, output, .. } = plan;
         let clean = merged.plan.clean();
         let commit = clean && !machine.opts.no_commit;
-        let drop = commit && self.tree == merged.root && !initial && machine.opts.redundant == Redundant::Drop;
+        let keep = if initial { machine.opts.allow_empty } else { machine.opts.keep_redundant };
+        let drop = commit && self.tree == merged.root && !initial && !keep && machine.opts.drop_redundant;
         let markers = record::Pending::<H>::markers(ctx, commit && machine.opts.edit == Some(true), drop)?;
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {
             // A refused checkout is a failed strategy, not a published conflict.
@@ -496,7 +509,7 @@ impl<H: HashKind> Ready<H> {
                 eprintln!("dropping {id} {} -- patch contents already upstream", String::from_utf8_lossy(&title));
                 return Ok(Progress::Advanced(self));
             }
-            if !(if initial { machine.opts.allow_empty } else { machine.opts.redundant == Redundant::Keep }) {
+            if !keep {
                 record::empty(ctx, machine, id, &pending.text)?;
                 return Ok(Progress::Stopped);
             }

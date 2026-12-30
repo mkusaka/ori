@@ -2,7 +2,7 @@
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
-pub(crate) use editor::{read_template, untouched};
+pub(crate) use editor::{message_is_empty, read_template, untouched};
 mod maintenance;
 pub(crate) use maintenance::Auto;
 mod message;
@@ -723,12 +723,9 @@ fn record<H: HashKind>(
         let raw = std::mem::take(&mut message);
         crate::config::editor::strip(&raw, strip_prefix.as_deref(), &mut message);
     }
-    // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
     if !opts.allow_empty_message
         && (message.is_empty() || opts.cleanup != message::Cleanup::Verbatim)
-        && message
-            .split(|b| *b == b'\n')
-            .all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
+        && message_is_empty(&message)
     {
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message.");
         return Ok(ExitStatus::Failure);

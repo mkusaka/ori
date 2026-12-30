@@ -78,8 +78,8 @@ fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
             b"no-commit" => opts.no_commit = value,
             b"allow-empty" => opts.allow_empty = value,
             b"allow-empty-message" => opts.empty_message = value,
-            b"drop-redundant-commits" if value => opts.redundant = super::Redundant::Drop,
-            b"keep-redundant-commits" if value => opts.redundant = super::Redundant::Keep,
+            b"drop-redundant-commits" => opts.drop_redundant = value,
+            b"keep-redundant-commits" => opts.keep_redundant = value,
             _ => return Err(Error::unsupported("sequencer option")),
         }
     }

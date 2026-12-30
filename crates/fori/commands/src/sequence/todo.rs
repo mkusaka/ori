@@ -199,8 +199,8 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         ("edit", opts.edit),
         ("allow-empty", opts.allow_empty.then_some(true)),
         ("allow-empty-message", opts.empty_message.then_some(true)),
-        ("drop-redundant-commits", (opts.redundant == super::Redundant::Drop).then_some(true)),
-        ("keep-redundant-commits", (opts.redundant == super::Redundant::Keep).then_some(true)),
+        ("drop-redundant-commits", opts.drop_redundant.then_some(true)),
+        ("keep-redundant-commits", opts.keep_redundant.then_some(true)),
         ("signoff", opts.signoff.then_some(true)),
         ("record-origin", opts.origin.then_some(true)),
         ("allow-ff", opts.forward.then_some(true)),
@@ -605,7 +605,7 @@ fn completed<H: HashKind>(
     }
     let mut pending = fori_diff::merge::Plan::default();
     let base = replay_base(parent, &mut pending)?;
-    if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
+    if previous == head.tree && base != source.tree && !machine.opts.keep_redundant {
         return Ok(false);
     }
     let attrs = fori_index::Image::empty();

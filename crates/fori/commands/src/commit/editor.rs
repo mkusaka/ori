@@ -94,12 +94,15 @@ pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<
     }
 }
 
+// Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
+pub(crate) fn message_is_empty(message: &[u8]) -> bool {
+    message.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
+}
+
 pub(crate) fn untouched(message: &[u8], template: &[u8], comment: Option<&[u8]>) -> bool {
     let mut initial = Vec::new();
     strip(template, comment, &mut initial);
-    message.strip_prefix(initial.as_slice()).is_some_and(|rest| {
-        rest.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
-    })
+    message.strip_prefix(initial.as_slice()).is_some_and(message_is_empty)
 }
 
 pub(super) struct Editor {

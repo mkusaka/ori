@@ -4435,6 +4435,151 @@ def pick_empty_option(r):
     assert r.setup('rev-parse', 'HEAD^') == original
 
 
+def pick_legacy_empty(r):
+    divergence(r, False)
+    r.setup('tag', 'original')
+    original = r.setup('rev-parse', 'HEAD')
+    legacy = '--keep-redundant-commits'
+    cancel = '--no-keep-redundant-commits'
+    for depth, args in enumerate([(legacy, '--empty=drop'), ('--empty=drop', legacy),
+                                  (legacy, '--empty', 'stop'), ('--empty=keep', cancel),
+                                  (legacy, '--no-allow-empty')], 1):
+        yield step('cherry-pick', *args, 'original')
+        assert r.setup('rev-parse', f'HEAD~{depth}') == original
+        assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'original^{tree}')
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('cherry-pick', '--empty=drop', legacy, cancel, 'original')
+    assert r.setup('rev-parse', 'HEAD') == before
+    yield step('cherry-pick', legacy, cancel, 'original')
+    assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == original
+    yield step('cherry-pick', '--skip')
+
+
+def pick_initial_empty(r):
+    divergence(r, False)
+    r.setup('commit', '--allow-empty', '-qm', 'initially empty')
+    original = r.setup('rev-parse', 'HEAD')
+    yield step('cherry-pick', '--allow-empty', '--no-allow-empty', '--empty=drop', 'HEAD')
+    assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == original
+    yield step('cherry-pick', '--skip')
+    yield step('cherry-pick', '--empty=keep', '--no-allow-empty', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD^') == original
+    yield step('cherry-pick', '--no-allow-empty', '--allow-empty', '--empty=drop', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD~2') == original
+
+
+def pick_saved_empty(mode):
+    def run(r):
+        divergence(r, True)
+        original = r.setup('rev-parse', 'HEAD')
+        tree = r.setup('rev-parse', 'HEAD^{tree}')
+        args = ['--keep-redundant-commits', '--empty=drop']
+        if mode == 'reverse':
+            args.reverse()
+        if mode == 'cancel':
+            args.append('--no-keep-redundant-commits')
+        if mode == 'message':
+            args.append('--allow-empty-message')
+        if mode == 'git':
+            interrupted(r, 'cherry-pick', *args, 'topic', 'main')
+        else:
+            yield step('cherry-pick', *args, 'topic', 'main')
+        seq = r.root/'.git/sequencer'
+        keys = (seq/'opts').read_bytes().splitlines()
+        assert b'\tdrop-redundant-commits = true' in keys
+        for key in (b'allow-empty', b'keep-redundant-commits'):
+            assert (b'\t'+key+b' = true' in keys) == (mode != 'cancel')
+        assert (b'\tallow-empty-message = true' in keys) == (mode == 'message')
+        yield step('cherry-pick', '--skip')
+        assert not seq.exists()
+        assert r.setup('rev-parse', 'HEAD' if mode == 'cancel' else 'HEAD^') == original
+        assert r.setup('rev-parse', 'HEAD^{tree}') == tree
+    return run
+
+
+def pick_empty_errors(r):
+    divergence(r, False)
+    before = r.setup('rev-parse', 'HEAD')
+    for flag in ('allow-empty', 'allow-empty-message', 'keep-redundant-commits'):
+        for prefix in ('--', '--no-'):
+            yield step('cherry-pick', prefix+flag+'=false', 'topic')
+    for invalid in ('--no-empty', '--no-empty=drop'):
+        yield step('cherry-pick', invalid, 'topic')
+    assert r.setup('rev-parse', 'HEAD') == before and not r.setup('status', '--porcelain')
+    yield step('cherry-pick', '--allow-empty-message', '--no-allow-empty-message', 'topic')
+    assert r.setup('rev-parse', 'HEAD^') == before
+
+
+SIGNOFF_ONLY = b'Signed-off-by: A <a@example.org>\n\nSigned-off-by: B <b@example.org>\n'
+
+
+def pick_unedited_message(mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('switch', '-q', 'topic')
+        text = SIGNOFF_ONLY.decode() if mode == 'signoff' else ''
+        r.setup('commit', '--amend', '--allow-empty-message', '-m', text)
+        r.setup('switch', '-q', 'main')
+        original = r.setup('rev-parse', 'HEAD')
+        flag = '--allow-empty-message' if mode == 'allow' else '--no-allow-empty-message'
+        yield step('cherry-pick', '--no-edit', flag, 'topic')
+        assert r.setup('rev-parse', 'HEAD^') == original
+        assert r.setup('log', '-1', '--format=%B').strip() == text.encode().strip()
+    return run
+
+
+def replay_blank_editor(command, mode):
+    def run(r):
+        divergence(r, False)
+        original = r.setup('rev-parse', 'HEAD')
+        args = ['--edit']
+        if mode == 'allow':
+            args.append('--allow-empty-message')
+        elif mode == 'negate':
+            args.extend(['--allow-empty-message', '--no-allow-empty-message'])
+        text = SIGNOFF_ONLY if mode == 'signoff' else b'  \n# discarded\n'
+        if mode == 'subject':
+            text = b'subject\n\n'+SIGNOFF_ONLY
+        r.env['GIT_EDITOR'] = "printf '"+text.decode()+"' >"
+        yield step(command, *args, 'topic' if command == 'cherry-pick' else 'HEAD')
+        if mode == 'subject':
+            assert r.setup('rev-parse', 'HEAD^') == original
+            assert r.setup('log', '-1', '--format=%B').strip() == text.strip()
+        else:
+            assert r.setup('rev-parse', 'HEAD') == original
+            assert r.setup('diff', '--cached', '--name-only') == (b'topic\n' if command == 'cherry-pick' else b'file\n')
+    return run
+
+
+def resolution_signoff_only(command):
+    def run(r):
+        divergence(r, True)
+        original = r.setup('rev-parse', 'HEAD')
+        interrupted(r, command, 'topic')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        r.write('.git/MERGE_MSG', SIGNOFF_ONLY)
+        r.env['GIT_EDITOR'] = ':'
+        yield step(command, '--continue')
+        assert r.setup('rev-parse', 'HEAD') == original and r.setup('show', ':file') == b'resolved\n'
+        r.write('.git/MERGE_MSG', b'resolution\n\n'+SIGNOFF_ONLY)
+        yield step(command, '--continue')
+        assert r.setup('rev-parse', 'HEAD^1') == original
+        assert r.setup('log', '-1', '--format=%s') == b'resolution\n'
+    return run
+
+
+def commit_signoff_only(r):
+    divergence(r, False)
+    original = r.setup('rev-parse', 'HEAD')
+    text = SIGNOFF_ONLY.decode()
+    yield step('commit', '--allow-empty', '-m', text)
+    assert r.setup('rev-parse', 'HEAD') == original
+    yield step('commit', '--allow-empty', '--allow-empty-message', '-m', text)
+    yield step('commit', '--allow-empty', '--cleanup=verbatim', '-m', text)
+    assert r.setup('rev-parse', 'HEAD~2') == original
+
+
 def replay_abort(r):
     divergence(r, True)
     interrupted(r, 'cherry-pick', 'topic')
@@ -4909,6 +5054,27 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rerere': rerere, 'sequence.rerere-continue': rerere_continue,
          'sequence.rerere-auto': rerere_auto, 'sequence.rerere-stash': rerere_stash,
          'sequence.pick-empty-option': pick_empty_option,
+         'sequence.pick-empty-legacy': pick_legacy_empty,
+         'sequence.pick-empty-initial': pick_initial_empty,
+         'sequence.pick-empty-errors': pick_empty_errors,
+         'sequence.pick-empty-saved-keep': pick_saved_empty('keep'),
+         'sequence.pick-empty-saved-reverse': pick_saved_empty('reverse'),
+         'sequence.pick-empty-saved-cancel': pick_saved_empty('cancel'),
+         'sequence.pick-empty-saved-message': pick_saved_empty('message'),
+         'sequence.pick-empty-saved-git': pick_saved_empty('git'),
+         'sequence.pick-unedited-allow': pick_unedited_message('allow'),
+         'sequence.pick-unedited-negate': pick_unedited_message('negate'),
+         'sequence.pick-unedited-signoff': pick_unedited_message('signoff'),
+         'sequence.pick-blank-allow': replay_blank_editor('cherry-pick', 'allow'),
+         'sequence.pick-blank-negate': replay_blank_editor('cherry-pick', 'negate'),
+         'sequence.pick-blank-signoff': replay_blank_editor('cherry-pick', 'signoff'),
+         'sequence.pick-blank-subject': replay_blank_editor('cherry-pick', 'subject'),
+         'sequence.revert-blank-signoff': replay_blank_editor('revert', 'signoff'),
+         'sequence.revert-blank-subject': replay_blank_editor('revert', 'subject'),
+         'sequence.pick-signoff-only': resolution_signoff_only('cherry-pick'),
+         'sequence.revert-signoff-only': resolution_signoff_only('revert'),
+         'sequence.merge-signoff-only': resolution_signoff_only('merge'),
+         'sequence.commit-signoff-only': commit_signoff_only,
          'sequence.empty': replay_empty, 'merge.squash-ff': squash('forward'), 'merge.squash': squash('clean'),
          'merge.squash-conflict': squash('conflict'), 'merge.rename': rename_merge, 'merge.editor': edit_merge,
          'sequence.continue': resolved('cherry-pick'), 'sequence.range-continue': range_continue,
