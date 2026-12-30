@@ -641,8 +641,10 @@ def patch_outputs(repo, client):
         repo.write(token, b'peer data\n')
         before = repo.state(raw=True)
         code, out, err = repo.call(client, ['format-patch', '-1', '--output', token])
-        expected = 129 if token in ('--no-signature', '--stdout') else 128
+        expected = 128 if token == '--no-signat' else 129
         assert code == expected and not out and err and repo.state(raw=True) == before, (token, code, out, err)
+        if expected == 129:
+            assert err == b"error: option `output' requires a value\n", (token, err)
     for option in ('signature-file', 'description-file'):
         repo.write('input', b'not for publication\n')
         before = repo.state(raw=True)

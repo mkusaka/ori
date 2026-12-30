@@ -1858,6 +1858,73 @@ def mail_stat_switches(r):
         yield step('format-patch', '--stdout', '-1', *options)
 
 
+def mail_clusters(r):
+    output_series(r)
+    for args in (('-sn',), ('-spn',), ('-nN',), ('-Nn',), ('-sNk',), ('-nsk',), ('-nsqv2',), ('-snv', '2'),
+                 ('-snv=two',), ('-sp', '--stat'), ('-ns', '--no-signoff'), ('-snv',), ('-sno',)):
+        yield step('format-patch', '--stdout', '-2', *args)
+    yield step('format-patch', '--stdout', '-1', '--signature', '-sn')
+    yield step('format-patch', '--stdout', '-1', '--', '-sn')
+
+
+def mail_cluster_output(r):
+    output_series(r)
+    r.write('-sn', b'keep\n')
+    yield step('format-patch', '-2', '--output', '-sn')
+    yield step('format-patch', '-2', '--output', '-sn', 'letters')
+    yield step('format-patch', '-2', '--output', '-nqv3', 'version')
+    yield step('format-patch', '-2', '-sqoout', '--cover-letter')
+    yield step('format-patch', '-2', '-qno', 'numbered', '--no-quiet', '--numbered-files')
+    yield step('format-patch', '-1', '-Nsoother', '-oextra')
+    yield step('format-patch', '-1', '-noout')
+
+
+def mail_cluster_tail(r):
+    output_series(r)
+    for args in (('-ns1',), ('-spU0',), ('-pM',), ('-sC',), ('-nsOsignature',), ('-nsO', 'signature'),
+                 ('-O', '-sn', 'signature'), ('--grep', '-sn', 'change'), ('--max-count', '-ns', '1')):
+        yield step('format-patch', '--stdout', '-2', *args)
+
+
+def mail_end_options(r):
+    output_series(r)
+    for args in (('HEAD',), ('HEAD~2..HEAD',), ('HEAD', '--', 'f'), ('HEAD', '--', '-sn'), ('-sn',),
+                 ('--no-signature',), ('HEAD', '--no-signature')):
+        yield step('format-patch', '-2', '--stdout', '--end-of-options', *args)
+    yield step('format-patch', '--stdout', '-1', '--signature', '--end-of-options', '-sn')
+
+
+def mail_flag_values(r):
+    output_series(r)
+    for arg in ('--stdout=1', '--no-stdout=', '--numbered=yes', '--no-numbered=x', '--no-stat=x', '--quiet=x',
+                '--cover-letter=auto', '--no-signoff=x', '--no-base=x', '--no-signature=x', '--no-thread=deep',
+                '--no-rfc=x', '--no-attach=x', '--no-cc=x', '--no-inline=x', '--no-keep-subject'):
+        yield step('format-patch', '-1', '--stdout', arg)
+
+
+def mail_option_typos(r):
+    output_series(r)
+    for arg in ('-no-stat', '-no-signature', '-signoff', '-numbered', '-quiet', '-keep-subject', '-subject', '-cover'):
+        yield step('format-patch', '-1', arg)
+    yield step('format-patch', '-1', '--output', '-no-stat')
+
+
+def mail_completion(r):
+    yield step('format-patch', '--git-completion-helper')
+    yield step('format-patch', '--git-completion-helper-all')
+
+
+def mail_progress(r):
+    output_series(r)
+    r.env.update(GIT_PROGRESS_DELAY='0', COLUMNS='80')
+    for args in (('-1',), ('-2', '--quiet'), ('-2', '--cover-letter', '--start-number=9'), ('-2', '--no-progress'),
+                 ('HEAD..HEAD',)):
+        yield step('format-patch', '--stdout', '--progress', *args)
+    r.env['COLUMNS'] = '26'
+    yield step('format-patch', '-2', '--progress', '-sqoout')
+    yield step('format-patch', '--output', '--progress', 'series', '-1', '--cover-letter')
+
+
 def mail_output_nested(r):
     output_series(r)
     yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
@@ -3837,6 +3904,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-undo-options': mail_undo_options,
          'patches.mail-creation-factor': mail_creation_factor,
          'patches.mail-stat-switches': mail_stat_switches,
+         'patches.mail-clusters': mail_clusters,
+         'patches.mail-cluster-output': mail_cluster_output,
+         'patches.mail-cluster-tail': mail_cluster_tail,
+         'patches.mail-end-options': mail_end_options,
+         'patches.mail-flag-values': mail_flag_values,
+         'patches.mail-option-typos': mail_option_typos,
+         'patches.mail-completion': mail_completion,
+         'patches.mail-progress': mail_progress,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,

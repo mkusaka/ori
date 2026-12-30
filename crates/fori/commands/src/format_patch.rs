@@ -8,12 +8,19 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
-use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+use std::{
+    borrow::Cow,
+    ffi::OsString,
+    io::Write,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+};
 
 mod comparison;
 mod cover;
 mod headers;
 mod mime;
+mod options;
+mod progress;
 mod text;
 use mime::{Disposition, Multipart};
 struct Mail<'a> {
@@ -34,6 +41,7 @@ struct Mail<'a> {
     stdout: bool,
     output: Option<&'a [u8]>,
     quiet: bool,
+    progress: bool,
     root: bool,
     number: Option<bool>,
     start: usize,
@@ -146,6 +154,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         stdout: false,
         output: None,
         quiet: false,
+        progress: false,
         root: false,
         number: None,
         start: 1,
@@ -184,15 +193,51 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     opts.diff.push(prefix_mode.into());
     // Mail options come out before revision and diff options bind operands.
     // In particular, `--output --no-signature` must not write a file named --no-signature.
-    let mut remaining = Vec::new();
+    let mut remaining: Vec<Cow<'_, OsString>> = Vec::new();
     let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    'mail: while let Some(arg) = iter.next() {
         let raw = arg.as_bytes();
         let (key, attached) = match raw {
-            [b'-', b'o' | b'v', tail @ ..] if !tail.is_empty() => (&raw[..2], Some(tail)),
+            [b'-', first, ..] if *first != b'-' => {
+                let mut short = &raw[1..];
+                if options::typo(short) {
+                    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(short));
+                    return Ok(ExitStatus::Usage);
+                }
+                loop {
+                    let Some((&flag, tail)) = short.split_first() else { continue 'mail };
+                    match flag {
+                        b'n' | b'N' => opts.number = Some(flag == b'n'),
+                        b'k' => opts.keep = true,
+                        b's' => opts.signoff = true,
+                        b'q' => opts.quiet = true,
+                        b'p' => opts.stat = false,
+                        b'o' | b'v' => {
+                            let key = if flag == b'o' { b"-o" } else { b"-v" };
+                            break (key.as_slice(), (!tail.is_empty()).then_some(tail));
+                        }
+                        // Forward the entire unparsed suffix as one revision or diff switch.
+                        _ => {
+                            remaining.push(if short.len() == raw.len() - 1 {
+                                Cow::Borrowed(arg)
+                            } else {
+                                Cow::Owned(OsString::from_vec([b"-".as_slice(), short].concat()))
+                            });
+                            continue 'mail;
+                        }
+                    }
+                    short = tail;
+                }
+            }
             [b'-', b'-', ..] if let Some(i) = raw.iter().position(|&b| b == b'=') => (&raw[..i], Some(&raw[i + 1..])),
             _ => (raw, None),
         };
+        if attached.is_some()
+            && let Some(name) = options::flag_with_value(key)
+        {
+            eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(name));
+            return Ok(ExitStatus::Usage);
+        }
         macro_rules! required {
             () => {{
                 let Some(value) = attached.or_else(|| iter.next().map(|v| v.as_bytes())) else {
@@ -280,8 +325,22 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     paths = iter.as_slice();
                     break;
                 }
+                b"--git-completion-helper" | b"--git-completion-helper-all" if args.len() == 1 => {
+                    return options::complete(ctx.out);
+                }
+                b"--end-of-options" => {
+                    remaining.push(Cow::Borrowed(arg));
+                    while let Some(word) = iter.next() {
+                        if word == "--" {
+                            paths = iter.as_slice();
+                            break;
+                        }
+                        remaining.push(Cow::Borrowed(word));
+                    }
+                    break;
+                }
                 b"--stdout" | b"--no-stdout" => opts.stdout = arg == "--stdout",
-                b"--no-progress" => (),
+                b"--progress" | b"--no-progress" => opts.progress = arg == "--progress",
                 b"--no-base" => opts.base = None,
                 b"--no-creation-factor" => opts.comparison.factor = Some(0),
                 b"--no-in-reply-to" => opts.comparison.reply = None,
@@ -293,7 +352,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 b"--no-cover-from-description" => description = None,
                 b"--no-range-diff" => opts.comparison.previous = None,
                 b"--no-interdiff" => interdiff = None,
-                b"--no-stat" | b"-p" => opts.stat = false,
+                b"--no-stat" => opts.stat = false,
                 b"--rfc" => rfc = b"RFC",
                 b"--no-rfc" => rfc = b"",
                 v if let Some(value) = v.strip_prefix(b"--rfc=") => rfc = value,
@@ -325,20 +384,20 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 b"--no-suffix" => opts.suffix = &suffix,
                 b"--no-filename-max-length" => opts.filename_max = 0,
                 v if opts.comparison.option(v)? => (),
-                b"-q" | b"--quiet" | b"--no-quiet" => opts.quiet = arg != "--no-quiet",
+                b"--quiet" | b"--no-quiet" => opts.quiet = arg != "--no-quiet",
                 b"--zero-commit" | b"--no-zero-commit" => opts.zero = arg == "--zero-commit",
-                b"--numbered" | b"-n" => opts.number = Some(true),
+                b"--numbered" => opts.number = Some(true),
                 b"--no-start-number" => opts.start = 0,
-                b"--no-numbered" | b"-N" => opts.number = Some(false),
-                b"-k" | b"--keep-subject" => opts.keep = true,
+                b"--no-numbered" => opts.number = Some(false),
+                b"--keep-subject" => opts.keep = true,
                 b"--no-signature" => {
                     explicit_signature = true;
                     opts.signature = b"";
                 }
-                b"--signoff" | b"-s" => opts.signoff = true,
+                b"--signoff" => opts.signoff = true,
                 b"--no-signoff" => opts.signoff = false,
-                b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
-                _ => remaining.push(arg),
+                b"--no-binary" | b"--binary" | b"--no-no-binary" => opts.no_binary = arg == "--no-binary",
+                _ => remaining.push(Cow::Borrowed(arg)),
             },
         }
     }
@@ -346,9 +405,21 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     if let Some(mode) = description {
         opts.comparison.description = cover::Mode::parse(mode)?;
     }
-    let mut iter = remaining.into_iter();
+    let mut iter = remaining.iter().map(Cow::as_ref);
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
+            b"--end-of-options" => {
+                for rev in iter {
+                    if rev.as_bytes().starts_with(b"-") {
+                        return Err(Error::invalid(format!(
+                            "option '{}' must come before non-option arguments",
+                            rev.to_string_lossy()
+                        )));
+                    }
+                    opts.revs.push(rev.as_bytes());
+                }
+                break;
+            }
             b"--output" => {
                 let Some(path) = iter.next() else {
                     eprintln!("error: option `output' requires a value");
@@ -394,7 +465,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--no-notes" => opts.comparison.notes = Default::default(),
             v if let Some(name) = v.strip_prefix(b"--notes=") => opts.comparison.notes.add(name),
             b"-m" => opts.per_parent = true,
-            b"--no-always" | b"--no-inline" | b"--no-subject-prefix" => {
+            b"--no-always" => return Err(Error::invalid("unrecognized argument: --no-always")),
+            word if options::invalid_negation(word) => {
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
             // The diff switch does not suppress format-patch's default stat like -p does.
@@ -930,8 +1002,12 @@ fn series<H: HashKind>(
     let mut files = Vec::new();
     let mut rendered = crate::bounded::Budget::new(SERIES_BYTES);
     let mut stream = Vec::new();
+    let mut progress = opts.progress.then(|| progress::Progress::new(series.len()));
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
         let is_cover = cover && index == 0;
+        if !is_cover && let Some(progress) = &mut progress {
+            progress.update(index + 1)?;
+        }
         let n = serial(index);
         header.extend_from_slice(b"\nSubject: ");
         if !opts.keep && (numbered || !opts.prefix.is_empty() || opts.comparison.version.is_some()) {
@@ -1041,6 +1117,9 @@ fn series<H: HashKind>(
     }
     if let Some(dest) = output {
         dest.publish(&stream)?;
+    }
+    if let Some(progress) = progress {
+        progress.finish()?;
     }
     Ok(ExitStatus::Success)
 }
