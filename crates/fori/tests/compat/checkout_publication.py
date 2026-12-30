@@ -144,6 +144,42 @@ def merge_preimage(base, trace):
         check(r.git('cat-file --batch-all-objects --batch-check') == expected, site)
         r.git('fsck --strict')
 
+    # A failed publication can itself be followed by a failed restore. Keep
+    # the first error, report the second and never claim the output survived.
+    # A pre-existing lock aborts at preflight, before there is anything to restore.
+    recovery = None
+    for error in (None, errno.ENOSPC, errno.EIO):
+        r, _, _ = prepare('recovery-' + str(error))
+        blocker = r.dot/'AUTO_MERGE.lock'
+        log, hit = r.base/'events', r.base/'injected'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log))
+        if error:
+            r.trace.update(OV_IO_OP='rename', OV_IO_NTH=str(recovery[1]), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
+        def block():
+            check((r.root/'two').read_bytes() == b'resolved\n', 'not yet installed')
+            blocker.write_bytes(b'held')
+        status = r.overlap(cmd, 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+                           held=['index.lock'], receipt=block, success=(False, True))
+        stderr = r.gated_stderr
+        check(not r.errors and status == (128, 0) and blocker.read_bytes() == b'held' and b'AUTO_MERGE.lock' in stderr, stderr)
+        move, = [s for s in io_errors.sites(log, r.root) if s[0] == 'rename' and s[2] == 'two']
+        if error:
+            check(hit.is_dir() and move == recovery, (move, recovery))
+        else:
+            recovery = move
+        check(b"checkout left 'two'" not in stderr and r.oid(':two') == r.oid('HEAD:two'), stderr)
+        if error != errno.EIO:
+            check((r.root/'two').read_bytes() == b'main\n' and not list(r.dot.glob('.fori-stage-*')), stderr)
+        else:
+            saved, = r.dot.glob('.fori-stage-*/*')
+            check(not (r.root/'two').exists() and saved.read_bytes() == b'main\n', stderr)
+            check(os.fsencode(saved) in stderr and b'cannot restore saved merge input' in stderr and
+                  f'os error {error}'.encode() in stderr, stderr)
+        blocker.unlink()
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
     r, _, _ = prepare('peer')
     blocker = r.dot/'AUTO_MERGE.lock'
     def edit():
@@ -198,6 +234,86 @@ def merge_retirement(base, trace):
     check(r.git('cat-file --batch-all-objects --batch-check') ==
           control.git('cat-file --batch-all-objects --batch-check'), 'extra objects after retirement retry')
     r.git('fsck --strict')
+
+
+def merge_compensation(base, trace, table, delete_first):
+    algorithm = 'sha256' if table else 'sha1'
+    seed = Repo(base/'seed', FORI, trace, table, algorithm=algorithm)
+    removed, changed = ('one', 'two') if delete_first else ('two', 'one')
+    seed.git('switch -qc side')
+    seed.git('rm -q ' + removed)
+    (seed.root/changed).write_bytes(b'incoming\n')
+    seed.git('commit -qam incoming')
+    seed.git('switch -q main')
+    seed.commit('third')
+    cmd = 'merge --no-commit --no-ff side'
+    args = argv(FORI, cmd)
+
+    def prepare(name):
+        r = Repo(base/name, FORI, trace, table, seed=seed)
+        for path in ('one', 'two', 'third'):
+            os.utime(r.root/path, (1700000000,) * 2)
+        r.git('update-index --refresh')
+        return r
+
+    control = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'merge-driver')
+    check(not p.returncode, p.stderr)
+    first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check((first[2], second[2]) == (('1', '0') if delete_first else ('0', '1')), sites)
+    moves = [first, second, ('rename', second[1] + 1, 'one')]
+
+    # Keep failing renames after the second retirement, including compensation.
+    r = prepare('full')
+    original = (r.root/'one').stat()
+    env = dict(r.env, OV_IO_FULL='1')
+    p, events = io_errors.run(trace, r.base, r.root, args, env, b'', (*second, errno.ENOSPC), 'merge-driver')
+    check(p.returncode == 128 and events[-3:] == moves, (events, p.stderr))
+    restored = (r.root/'one').stat()
+    check(os.path.samestat(original, restored) and restored.st_nlink == 1, restored)
+    check(not list(r.dot.glob('.fori-stage-*')) and r.oid() == seed.oid(), p.stderr)
+    check(r.git('ls-files -s') == seed.git('ls-files -s'), 'index changed')
+    for name in ('one', 'two'):
+        check((r.root/name).read_bytes() == (seed.root/name).read_bytes(), name)
+    writers.check_locks(r)
+    r.run(cmd, exe=FORI).check_returncode()
+    check(writers.retry_state(r, algorithm) == writers.retry_state(control, algorithm), 'retry mismatch')
+    r.git('fsck --strict')
+
+    if table or not delete_first:
+        return
+    # A failed I/O operation need not have left the source and target untouched.
+    r = prepare('ambiguous')
+    p, events = io_errors.run(trace, r.base, r.root, args, dict(r.env, OV_IO_FULL='1'), b'',
+                              (*second, errno.EIO), 'merge-driver')
+    check(p.returncode == 128 and events[-3:] == moves, (events, p.stderr))
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(saved.name == first[2] and saved.read_bytes() == b'one\n' and os.fsencode(saved) in p.stderr, p.stderr)
+    check(not (r.root/'one').exists(), 'retried ambiguous rename')
+    r.git('fsck --strict')
+
+    for phase in ('link', 'after-link'):
+        r = prepare(phase)
+        log, hit = r.base/'events', r.base/'injected'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                       OV_IO_NTH=str(second[1]), OV_IO_FULL='1', OV_IO_ERR=str(errno.ENOSPC))
+        def replace():
+            target = r.root/'one'
+            if phase == 'after-link':
+                check(target.stat().st_nlink == 2, 'missing compensation link')
+                target.unlink()
+            else:
+                check(not target.exists(), 'unexpected destination')
+            target.write_bytes(b'peer\n')
+        r.overlap(cmd, phase + ' one', 'rev-parse HEAD', pause_candidate=True,
+                  held=['index.lock'], receipt=replace, success=(False, True))
+        check(not r.errors and hit.is_dir() and list(io_errors.sites(log, r.root))[-3:] == moves, r.errors)
+        saved, = r.dot.glob('.fori-stage-*/*')
+        check(saved.name == first[2] and saved.read_bytes() == b'one\n', 'lost original')
+        check((r.root/'one').read_bytes() == b'peer\n', 'lost replacement')
+        writers.check_locks(r)
+        r.git('fsck --strict')
 
 
 def merge_deletions(base, trace, mixed):
@@ -526,6 +642,10 @@ if __name__ == '__main__':
         print('Failed merge stage and index publication restored clean files and kept peer edits')
         merge_retirement(root/'retirement', trace)
         print('Merge output write, close, retirement and persistent disk failures kept tracked preimages')
+        for table in (False, True):
+            for delete_first in (False, True):
+                merge_compensation(root/f'compensation-{table}-{delete_first}', trace, table, delete_first)
+        print('Persistent merge rename failures restored original inodes and kept competing replacements')
         for mixed in (False, True):
             merge_deletions(root/f'deletions-{mixed}', trace, mixed)
         print('Failed merge deletions restored pruned siblings without filling peer directories')

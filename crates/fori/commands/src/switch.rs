@@ -930,6 +930,7 @@ pub(super) enum Operation {
     ApplyPatch,
     ReadTree,
     Reapply,
+    RestoreSaved,
     Discard,
     HardReset,
     DiscardTracked,
@@ -986,6 +987,35 @@ pub(super) fn restore_saved<H: HashKind>(
     operation: Operation,
 ) -> Result<bool> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if operation == Operation::Merge && image.index.extension(b"sdir").is_some() {
+        let head = revision::head::<H>(&ctx.repo.layout)?;
+        let commit = head.id.ok_or_else(|| Error::unsupported("unborn sparse am restore"))?;
+        let from = revision::tree(objects, commit, &mut Vec::new())?;
+        if from != to {
+            if image.index.extension(b"REUC").is_some() || image.index.conflicts().next().is_some() {
+                return Err(Error::unsupported("sparse am restore with conflict records"));
+            }
+            let verify = || {
+                if !image.unchanged(&ctx.repo.layout.index_file) {
+                    return Err(Error::invalid("index changed during am restore"));
+                }
+                let current = revision::head::<H>(&ctx.repo.layout)?;
+                if current.id != head.id || current.name != head.name {
+                    return Err(Error::invalid("HEAD changed during am restore"));
+                }
+                Ok(())
+            };
+            return install(
+                ctx,
+                objects,
+                Some(from),
+                to,
+                Operation::RestoreSaved,
+                true,
+                Extras { verify: Some(&verify), preserve_ignored: true, ..Extras::EMPTY },
+            );
+        }
+    }
     if transition(ctx, objects, None, to, (operation, Ignored::Overwrite), true)? {
         return Ok(true);
     }
@@ -1231,12 +1261,13 @@ fn install_checked<H: HashKind>(
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
     let hard_reset = operation == Operation::HardReset;
-    let read_patterns = operation == Operation::Reapply;
+    let restore_saved = operation == Operation::RestoreSaved;
+    let read_patterns = operation == Operation::Reapply || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
         Operation::HardReset => Operation::Discard,
-        Operation::Reapply => Operation::Merge,
+        Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
         other => other,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -1363,7 +1394,36 @@ fn install_checked<H: HashKind>(
     // unmerged transitions before emitting that diagnostic.
     let (sparse_rules, patterns) = if read_patterns {
         let (rules, patterns) = crate::sparse_checkout::Rules::load(&ctx.repo)?;
-        if base.index.extension(b"sdir").is_some() {
+        if restore_saved {
+            // am's two-way rewind is equivalent to a one-tree checkout only
+            // when HEAD still describes the index and excluded trees agree.
+            if !collapsed
+                || !trees.can_skip_subtrees()
+                || ctx.repo.config.raw("core.fsmonitor").is_some()
+                || !ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+            {
+                return Err(Error::unsupported("sparse am restore with incompatible index"));
+            }
+            crate::merge::preflight::sparse_merge(ctx, &base.index)?;
+            fori_diff::staged(&trees, from, &base.index, fori_diff::Intent::Show, |_| {
+                Err(Error::unsupported("sparse am restore with staged changes"))
+            })?;
+            fori_diff::staged(&trees, destination, &base.index, fori_diff::Intent::Show, |change| {
+                if !rules.includes(change.path)
+                    || change
+                        .before
+                        .into_iter()
+                        .chain(change.after)
+                        .any(|item| !matches!(item.mode, 0o100644 | 0o100755))
+                {
+                    return Err(Error::unsupported("sparse am restore outside the cone or with special files"));
+                }
+                Ok(())
+            })?;
+            if had_sparse_dirs && crate::sparse_checkout::advise_expansion(ctx)? {
+                crate::sparse_checkout::expansion_advice(ctx);
+            }
+        } else if base.index.extension(b"sdir").is_some() {
             if !trees.can_skip_subtrees() {
                 return Err(Error::unsupported("sparse read-tree with replacements"));
             }
@@ -2062,6 +2122,7 @@ fn install_checked<H: HashKind>(
                     Comparison::Clean if !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) => Disk::Clean,
                     Comparison::Clean | Comparison::CheckContent
                         if comparison == Comparison::Clean
+                            || restore_saved
                             || (!discard && !unrefreshed)
                             || (force
                                 && index == next
@@ -2302,7 +2363,11 @@ fn install_checked<H: HashKind>(
     }
     let mut work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     let before_checkout = || -> Result<()> {
-        crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "read-tree")?;
+        crate::sparse_checkout::verify_patterns(
+            ctx,
+            patterns.as_deref(),
+            if restore_saved { "am restore" } else { "read-tree" },
+        )?;
         if let Some(verify) = verify {
             verify()?;
         }
