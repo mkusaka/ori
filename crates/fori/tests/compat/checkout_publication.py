@@ -399,6 +399,36 @@ def sparse_inputs(base, trace, kind):
             r.git('fsck --strict')
 
     if kind == 'set':
+        for target in ('sparse-checkout', 'exclude', 'same'):
+            r, paths = prepare(target)
+            patterns = r.dot/'info/sparse-checkout'
+            rules = patterns.read_bytes()
+            original = [path.lstat().st_ino for path in paths]
+            before = (r.dot/'index').read_bytes()
+            hook = r.dot/'hooks/post-index-change'
+            hook.parent.mkdir(exist_ok=True)
+            action = 'echo out/ >.git/info/exclude' if target == 'same' else f'echo peer >.git/info/{target}'
+            hook.write_text('#!/bin/sh\nset -e\ntest -f .git/info/sparse-checkout.lock\n'
+                            'echo installed >>.git/calls\n' + action + '\n')
+            hook.chmod(0o755)
+            p = r.run(cmd, exe=FORI)
+            check((r.dot/'calls').read_bytes() == b'installed\n', target)
+            check((r.dot/'index').read_bytes() != before and not (r.root/'in').exists(), target)
+            check((r.root/'incoming/tracked').read_bytes() == b'incoming\n', target)
+            if target == 'same':
+                check(p.returncode == 0 and patterns.read_bytes() != rules, p.stderr)
+                verify(r)
+                continue
+            check(p.returncode == 128 and b'sparse index update was installed' in p.stderr, p.stderr)
+            check((r.dot/'info'/target).read_bytes() == b'peer\n', target)
+            if target == 'exclude':
+                check(patterns.read_bytes() == rules, target)
+            saved = list(r.dot.glob('.fori-stage-*/*'))
+            check(sorted(f.lstat().st_ino for f in saved) == sorted(original), target)
+            check(all(os.fsencode(f) in p.stderr for f in saved), target)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
         # Without ignored inputs the installed index backs every eviction.
         tracked = Repo(base/'tracked', FORI, trace, table, seed=seed)
         p, sites = io_errors.run(trace, tracked.base, tracked.root, args, tracked.env, b'', None, 'sparse')
@@ -1541,6 +1571,7 @@ if __name__ == '__main__':
         for kind in ('clean', 'reapply', 'set'):
             sparse_inputs(root/f'sparse-{kind}', trace, kind)
         print('Sparse cleanup retained tracked and private files through unlock, index and pattern failures')
+        print('Sparse publication preserved hook edits after index installation')
         for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')

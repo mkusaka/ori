@@ -381,6 +381,17 @@ impl Worktree {
     /// Consult ignore files only for an actual obstruction. A directory
     /// excluded by its parent cannot re-include children from below.
     pub fn ignored(&self, global: &fori_repo::Ignore, name: RepoPath<'_>, directory: bool) -> Result<bool> {
+        self.ignored_with(global, name, directory, |_, _| Ok(()))
+    }
+
+    /// Include absent layers: a newly created .gitignore can undo an inherited match.
+    pub fn ignored_with(
+        &self,
+        global: &fori_repo::Ignore,
+        name: RepoPath<'_>,
+        directory: bool,
+        mut observe: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<bool> {
         let bytes = name.as_bytes();
         let mut rules = global.clone();
         let mut parent = None::<OwnedFd>;
@@ -388,7 +399,9 @@ impl Worktree {
         let mut components = bytes.split(|&b| b == b'/').peekable();
         while let Some(part) = components.next() {
             let fd = parent.as_ref().unwrap_or(&self.root);
-            if let Some(contents) = crate::scan::read_ignore(fd.as_fd())? {
+            let contents = crate::scan::read_ignore(fd.as_fd())?;
+            observe(base, contents.as_deref())?;
+            if let Some(contents) = contents {
                 rules.push(base, path(base).join(".gitignore"), &contents);
             }
             let last = components.peek().is_none();
@@ -407,6 +420,19 @@ impl Worktree {
             }
         }
         Ok(false)
+    }
+
+    /// Reopen a previously observed layer without following a replaced parent.
+    pub fn ignore_file(&self, base: &[u8]) -> Result<Option<Vec<u8>>> {
+        if base.is_empty() {
+            return crate::scan::read_ignore(self.root.as_fd());
+        }
+        let dir = match self.open_parent(RepoPath::new(base)?.as_bytes()) {
+            Ok(dir) => dir,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(Error::io("open ignore directory", path(base), e.into())),
+        };
+        crate::scan::read_ignore(dir.as_fd())
     }
 
     /// A directory can give way to a file only after accounting for all
