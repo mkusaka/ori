@@ -4389,7 +4389,7 @@ def replay_middle(control, touch=False):
     return run
 
 
-def range_skip(r):
+def range_stop(r):
     divergence(r, True)
     r.setup('switch', '-q', 'topic')
     r.write('extra', b'next\n')
@@ -4397,7 +4397,20 @@ def range_skip(r):
     r.setup('commit', '-qm', 'second')
     r.setup('switch', '-q', 'main')
     interrupted(r, 'cherry-pick', '-x', 'main..topic')
+
+
+def range_skip(r):
+    range_stop(r)
     yield step('cherry-pick', '--skip')
+
+
+def range_nil_reset(r):
+    range_stop(r)
+    r.setup('checkout', 'HEAD', '--', 'file')
+    interrupted(r, 'cherry-pick', '--continue')
+    r.setup('reset')
+    yield step('cherry-pick', '--continue')
+    assert (r.root/'extra').read_bytes() == b'next\n' and not (r.root/'.git/sequencer').exists()
 
 
 cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
@@ -4618,6 +4631,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.described': described_merge, 'merge.ours': ours_merge,
          'merge.conflict-cache': conflict_cache,
          'merge.unrelated': unrelated_merge, 'merge.favor': merge_favor, 'sequence.mainline': replay_mainline, 'sequence.editor': replay_editor,
+         'sequence.range-nil-reset': range_nil_reset,
          'sequence.middle-skip': replay_middle('--skip'),
          'sequence.middle-abort': replay_middle('--abort'),
          'sequence.middle-touched': replay_middle('--abort', True),

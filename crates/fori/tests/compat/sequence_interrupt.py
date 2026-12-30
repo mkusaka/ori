@@ -7,6 +7,7 @@ false completion, timeouts, untested phases and shifted writes.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ import overlap
 from run import Repo, difference
 from scenarios.sequence import divergence, promised_replay, promised_series, rebase_updates, replay_gitlink
 from sequence_results import KEEPS_TOTAL, check_total, first_done, require
-from state import snapshot, verified_subtree
+from state import index as parse_index, snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
 CASES = (
@@ -1680,8 +1681,164 @@ def check_pick_resolution(base, trace, kind, producer):
                    capture_output=True, timeout=15)
 
 
+def check_stale_reset(base, trace, kind, producer, command, mode):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, _ = series(r, command)
+    pick = command == 'cherry-pick'
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    # Leave exactly the same reset subject and ORIG_HEAD as a skip, but
+    # before this sequencer exists. A stale matching draft is independent.
+    if mode == 'draft':
+        r.setup('reset', '--hard', 'HEAD')
+        r.write('.git/COMMIT_EDITMSG', b'first\n')
+    else:
+        r.setup('reset', '--hard', tip.decode())
+    if mode in ('conflict', 'skip'):
+        args = [command, 'topic~1', 'topic' if pick else 'topic~2']
+    if mode == 'skip':
+        assert r.call(producer, args)[0] == 1 and r.setup('ls-files', '-u', 'file')
+        args = [command, '--skip']
+    probe = base/'probe'
+    root = shutil.copytree(r.root, probe/'repo')
+    p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, command)
+    assert p.returncode == (0 if mode == 'skip' else 1), (command, mode, p)
+    events = writes(probe/'io.log', root)
+    todo = next(e for e in events if e[1] == '.git/sequencer/todo.lock')
+    site = todo if mode == 'skip' else events[todo[0]]
+    if mode != 'skip':
+        assert site[1].startswith('.git/objects/'), events
+    trial = base/'cut'
+    root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+    assert code == 128, (site, code)
+    before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+    p = subprocess.run([TOOLS[1], command, '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
+    if mode == 'skip':
+        p.check_returncode()
+        assert not (root/'.git/sequencer').exists() and (root/'file').read_bytes() == b'opposing edit\n'
+        assert (root/('three' if pick else 'one')).exists() == pick
+    else:
+        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, (site, p)
+        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+        subprocess.run([TOOLS[1], command, '--abort'], cwd=root, env=r.env, check=True,
+                       capture_output=True, timeout=15)
+        assert subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15).strip() == tip
+    subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+
+
+def check_empty_reset(base, trace, kind, producer):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    r.write('base', b'base\n')
+    r.setup('add', 'base')
+    r.setup('commit', '-qm', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'first')
+    r.write('second', b'second\n')
+    r.setup('add', 'second')
+    r.setup('commit', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('reset', '--hard', 'topic~2')
+    r.setup('reset', '--hard', r.setup('rev-parse', 'HEAD').strip().decode())
+    for option in ('--ff', '--allow-empty'):
+        args = ['cherry-pick', option, 'topic~2..topic']
+        probe = base/option/'probe'
+        root = shutil.copytree(r.root, probe/'repo')
+        p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, args[0])
+        p.check_returncode()
+        events = writes(probe/'io.log', root)
+        site = events[next(n for n, path in events if path == '.git/sequencer/todo.lock')]
+        if option == '--ff':
+            assert site[1] == '.git/index.lock', events
+        elif kind.endswith('-files'):
+            assert site[1] == '.git/AUTO_MERGE.lock', events
+        elif producer == TOOLS[0]:
+            assert site[1].startswith('.git/reftable/') and site[1].endswith('-#.temp'), events
+        else:
+            assert site[1] == '.git/reftable/tmp', events
+        trial = base/option/'cut'
+        root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+        assert code == 128 and not (root/'second').exists(), site
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'cherry-pick', '--continue'], cwd=root, env=r.env,
+                           capture_output=True, timeout=15)
+        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+        subprocess.run([TOOLS[1], 'cherry-pick', '--abort'], cwd=root, env=r.env,
+                       check=True, capture_output=True, timeout=15)
+        subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+
+
+def check_resolution_row(base, trace, kind, producer):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    for line in (b'base', b'first', b'second'):
+        r.write('file', line+b'\nx\ny\nz\nlast\n')
+        r.setup('add', 'file')
+        r.setup('commit', '-qm', 'same')
+    r.write('three', b'third\n')
+    r.setup('add', 'three')
+    r.setup('commit', '-qm', 'third')
+    r.setup('branch', 'topic')
+    r.setup('reset', '--hard', 'topic~3')
+    r.write('file', b'local\nx\ny\nz\nlast\n')
+    r.setup('commit', '-qam', 'local')
+    assert r.call(producer, ['cherry-pick', 'topic~3..topic'])[0] == 1
+    r.write('file', b'first\nx\ny\nz\nmanual\n')
+    r.setup('add', 'file')
+    undo = r.setup('ls-files', '--resolve-undo')
+    assert len(undo.splitlines()) == 3
+    args = ['cherry-pick', '--continue']
+    _, _, events = run(base/'probe', trace, r, producer, args, b'')
+    todo = next(e for e in events if e[1] == '.git/sequencer/todo.lock')
+    pending = events[todo[0]]
+    assert pending[1].startswith('.git/objects/'), events
+    # Same resolved HEAD and same path on either side of publishing row two.
+    # Only row one matches the saved conflict stages.
+    for site in (todo, pending):
+        trial = base/str(site[0])
+        root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+        assert code == 128 and not (root/'three').exists(), site
+        assert subprocess.check_output([r.git, 'ls-files', '--resolve-undo'], cwd=root, env=r.env, timeout=15) == undo
+        for damage in (('missing', 'duplicate') if site == todo else ()):
+            damaged = base/damage
+            copy = shutil.copytree(root, damaged/'repo')
+            if damage == 'missing':
+                subprocess.run([r.git, 'update-index', '--clear-resolve-undo'], cwd=copy, env=r.env,
+                               check=True, capture_output=True, timeout=15)
+            else:
+                # A second record for the same path must not be ignored after a match.
+                index = copy/'.git/index'
+                data = index.read_bytes()
+                image = parse_index(data, copy, r.algo)
+                key, = (k for k in image if isinstance(k, tuple) and k[2] == b'REUC')
+                record = image[key]
+                assert record.startswith(b'file\0')
+                body = data[:-hashlib.new(r.algo).digest_size]
+                offset = key[1]
+                body = body[:offset+4]+(2*len(record)).to_bytes(4, 'big')+record+body[offset+8:]
+                index.write_bytes(body+hashlib.new(r.algo, body).digest())
+            before = snapshot(r.git, damaged, r.env, r.algo, raw=True)
+            p = subprocess.run([TOOLS[1], *args], cwd=copy, env=r.env, capture_output=True, timeout=15)
+            assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+            assert snapshot(r.git, damaged, r.env, r.algo, raw=True) == before
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], *args], cwd=root, env=r.env, capture_output=True, timeout=15)
+        if site == pending:
+            assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+            assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+            subprocess.run([TOOLS[1], 'cherry-pick', '--abort'], cwd=root, env=r.env,
+                           check=True, capture_output=True, timeout=15)
+        else:
+            p.check_returncode()
+            assert (root/'file').read_bytes() == b'second\nx\ny\nz\nmanual\n' and (root/'three').exists()
+        subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+
+
 def check_replay_progress(base, trace, kind):
     for i, producer in enumerate(TOOLS):
+        check_resolution_row(base/'manual-row'/str(i), trace, kind, producer)
+        check_empty_reset(base/'empty-reset'/str(i), trace, kind, producer)
+        check_stale_reset(base/'draft'/str(i), trace, kind, producer, 'cherry-pick', 'draft')
+        for command in ('cherry-pick', 'revert'):
+            for mode in ('clean', 'conflict', 'skip'):
+                check_stale_reset(base/'reset'/str(i)/command/mode, trace, kind, producer, command, mode)
         for mode in ('same', 'independent', 'rename', 'empty'):
             check_pick_tree(base/'tree'/mode/str(i), trace, kind, producer, mode)
         check_pick_resolution(base/'resolution'/str(i), trace, kind, producer)

@@ -565,6 +565,53 @@ fn reverted<H: HashKind>(machine: &Replay<'_, H>, id: Id<H>, message: &[u8]) -> 
     Ok(rest.strip_prefix(short).is_some_and(|tail| tail.starts_with(b" (")))
 }
 
+fn replay_base<H: HashKind>(parent: Option<Id<H>>, pending: &mut fori_diff::merge::Plan<H>) -> Result<Id<H>> {
+    if let Some(tree) = parent {
+        return Ok(tree);
+    }
+    let empty = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
+    pending.trees.insert(empty, Vec::new());
+    Ok(empty)
+}
+
+// A same-tip reset and COMMIT_EDITMSG can both predate the sequence. A
+// skipped conflict leaves its marker tree in the object store after reset.
+fn reset_attempt<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    id: Id<H>,
+    source: &Commit<'_, H>,
+    tip: Id<H>,
+    ours: Id<H>,
+) -> Result<bool> {
+    let parent = super::plan::parent(machine.opts.mainline, source)?;
+    // Even an empty fast-forward must publish the source commit.
+    if machine.opts.forward && parent == Some(tip) {
+        return Ok(false);
+    }
+    let parent = parent.map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new())).transpose()?;
+    let hex = id.hex();
+    let short = crate::revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
+    let mut pending = fori_diff::merge::Plan::default();
+    let base = replay_base(parent, &mut pending)?;
+    let (trees, ancestor, incoming) = super::plan::inputs(machine, source, short, base, ours);
+    let labels: [&[u8]; 3] = [&ancestor, b"HEAD", &incoming];
+    let attrs = fori_index::Image::empty();
+    let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, ours)?;
+    let merged = replay(trees, &fori_diff::merge::Options { labels, ..machine.strategy }, &pending)?;
+    if merged.plan.clean() {
+        let commits_empty =
+            machine.opts.redundant == super::Redundant::Keep || (base == source.tree && machine.opts.allow_empty);
+        return Ok(merged.root == ours && !commits_empty);
+    }
+    // A modify/delete conflict can reuse HEAD's tree. That leaves no
+    // independent evidence of an attempt; require an explicit --skip.
+    if trees.contains(&merged.root) || !machine.objects.stored(&merged.root)? {
+        return Ok(false);
+    }
+    Ok(machine.objects.stream(&merged.root, &mut std::io::sink())? == fori_core::ObjectKind::Tree)
+}
+
 // Adjacent picks can have identical authors and titles and change the same
 // file. Reconstruct an automatic pick from HEAD's parent, not from HEAD.
 fn completed<H: HashKind>(
@@ -573,6 +620,7 @@ fn completed<H: HashKind>(
     (id, source): (Id<H>, &Commit<'_, H>),
     tip: Id<H>,
     head: &Commit<'_, H>,
+    index: &fori_index::Image<H>,
 ) -> Result<bool> {
     // A fast-forward onto an unborn branch has no parent to replay against.
     if machine.opts.forward && id == tip {
@@ -597,23 +645,38 @@ fn completed<H: HashKind>(
         let resolved = machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
             entry.old == before && entry.new == tip && entry.message.starts_with(b"commit (cherry-pick): ")
         });
-        if !resolved {
-            let mut pending = fori_diff::merge::Plan::default();
-            let base = match parent {
-                Some(tree) => tree,
-                None => {
-                    let empty = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
-                    pending.trees.insert(empty, Vec::new());
-                    empty
-                }
-            };
-            if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
+        let mut pending = fori_diff::merge::Plan::default();
+        let base = replay_base(parent, &mut pending)?;
+        if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
+            return Ok(false);
+        }
+        let attrs = fori_index::Image::empty();
+        let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, head.tree)?;
+        let merged = replay([base, previous, source.tree], &machine.strategy, &pending)?;
+        if merged.plan.clean() {
+            return Ok(merged.root == head.tree);
+        }
+        // A previous manual resolution may have the same author, subject
+        // and path. Bind the saved stages to this particular conflict.
+        if !resolved || merged.plan.conflicts.is_empty() {
+            return Ok(false);
+        }
+        let mut conflicts = merged.plan.conflicts.iter().peekable();
+        let mut last = None;
+        for record in index.resolve_undo() {
+            let record = record?;
+            if last.is_some_and(|path| path >= record.path) {
                 return Ok(false);
             }
-            let attrs = fori_index::Image::empty();
-            let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, head.tree)?;
-            let merged = replay([base, previous, source.tree], &machine.strategy, &pending)?;
-            return Ok(merged.plan.clean() && merged.root == head.tree);
+            last = Some(record.path);
+            if let Some((_, stages)) = conflicts.next_if(|(path, _)| path.as_slice() == record.path)
+                && record.stages != stages.map(|item| item.map(|entry| (entry.mode, entry.id)))
+            {
+                return Ok(false);
+            }
+        }
+        if conflicts.next().is_some() {
+            return Ok(false);
         }
     }
     // Manual resolutions need not equal the automatic merge. Reverts have
@@ -643,7 +706,7 @@ pub(super) fn remaining<H: HashKind>(
     machine: &Replay<'_, H>,
     text: Vec<u8>,
     operation: Option<Id<H>>,
-    committed: Option<(Id<H>, Id<H>)>,
+    committed: Option<(Id<H>, Id<H>, &fori_index::Image<H>)>,
 ) -> Result<Todo<H>> {
     let mut steps = Vec::new();
     let mut offset = 0usize;
@@ -667,7 +730,7 @@ pub(super) fn remaining<H: HashKind>(
             "sequencer todo does not match the pending operation; inspect the journal before restarting",
         ));
     }
-    if let Some((start, tip)) = committed {
+    if let Some((start, tip, index)) = committed {
         let mut source = Vec::new();
         let mut head = Vec::new();
         machine.objects.read(&first, &mut source)?;
@@ -692,7 +755,12 @@ pub(super) fn remaining<H: HashKind>(
                     || machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
                         entry.old == tip && entry.new == tip && entry.message == format!("reset: moving to {tip}").as_bytes()
                     }));
-        if !reset && (tip == start || !picked || !completed(ctx, machine, (first, &source), tip, &head)?) {
+        let verified = if reset {
+            reset_attempt(ctx, machine, first, &source, tip, head.tree)?
+        } else {
+            tip != start && picked && completed(ctx, machine, (first, &source), tip, &head, index)?
+        };
+        if !verified {
             return Err(Error::invalid(
                 "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
             ));

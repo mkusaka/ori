@@ -149,6 +149,30 @@ pub(super) fn parent<H: HashKind>(mainline: Option<usize>, commit: &Commit<'_, H
     }
 }
 
+pub(super) fn inputs<H: HashKind>(
+    machine: &Replay<'_, H>,
+    commit: &Commit<'_, H>,
+    short: &[u8],
+    base: Id<H>,
+    ours: Id<H>,
+) -> ([Id<H>; 3], Vec<u8>, Vec<u8>) {
+    let (label, ancestor) = if machine.opts.mail {
+        (message::subject(commit.message()).to_vec(), b"constructed fake ancestor".to_vec())
+    } else {
+        let label = [short, b" (", message::subject(commit.message()), b")"].concat();
+        let ancestor = if commit.parents().next().is_none() {
+            b"(empty tree)".to_vec()
+        } else {
+            [b"parent of ".as_slice(), &label].concat()
+        };
+        (label, ancestor)
+    };
+    match machine.action {
+        Action::Pick => ([base, ours, commit.tree], ancestor, label),
+        Action::Revert => ([commit.tree, ours, base], label, ancestor),
+    }
+}
+
 pub(super) fn for_commit<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -170,20 +194,8 @@ pub(super) fn for_commit<H: HashKind>(
         }
         empty
     };
-    let (label, ancestor) = if machine.opts.mail {
-        (message::subject(commit.message()).to_vec(), b"constructed fake ancestor".to_vec())
-    } else {
-        let label = [short, b" (", message::subject(commit.message()), b")"].concat();
-        let ancestor =
-            if parent.is_none() { b"(empty tree)".to_vec() } else { [b"parent of ".as_slice(), &label].concat() };
-        (label, ancestor)
-    };
-    let (base_tree, target, base_label, next_label) = match machine.action {
-        Action::Pick => (base, commit.tree, ancestor, label),
-        Action::Revert => (commit.tree, base, label, ancestor),
-    };
+    let (trees, base_label, next_label) = inputs(machine, commit, short, base, ours);
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
-    let trees = [base_tree, ours, target];
     let mut merged = if !machine.opts.patch.is_empty()
         && let Some(applied) = crate::apply::replay(ctx, store, &machine.opts.patch, trees, pending, machine.minimum)?
     {
