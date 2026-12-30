@@ -22,6 +22,8 @@ pub(super) struct Render {
     pub(super) suppressed: bool,
     pub(super) selected: bool,
     pub(super) patch_start: Option<usize>,
+    // Only an emitted heading advances format: separators across batch requests.
+    pub(super) previous_heading: Option<bool>,
     status_hit: bool,
     pub omitted: std::collections::HashSet<usize>,
     pub moves: super::colour::moved::Buffer,

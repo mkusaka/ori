@@ -1,7 +1,7 @@
 //! `diff-tree --stdin` multiplexes object requests and literal lines. Use one
 //! store and renderer for the stream, flushing each record independently.
 use super::{AttrWalk, Command, DisplayTrees, Header, Options, Output, gitlinks, top_level};
-use crate::{Context, ExitStatus, output_error, ranges, revision};
+use crate::{Context, ExitStatus, log::Encoding, output_error, pretty, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Peel, peel};
 use fori_odb::ObjectStore;
@@ -14,7 +14,16 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut always = false;
     let mut flags = Vec::new();
     let mut paths = false;
-    let mut subject = false;
+    let mut fmt = pretty::Format::default();
+    let mut notes = crate::log::notes::Selection::default();
+    let select = |fmt: &mut pretty::Format, value: &[u8]| {
+        fmt.select(&ctx.repo.config, value).map_err(|e| match e.reason() {
+            fori_core::Reason::Unsupported(reason) if reason == "pretty format" => {
+                Error::invalid(format!("invalid --pretty format: {}", String::from_utf8_lossy(value)))
+            }
+            _ => e,
+        })
+    };
     let mut quick = false;
     let mut all_paths = false;
     let explicit = args.iter().any(|arg| arg == "--");
@@ -24,7 +33,22 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             continue;
         }
         match arg.as_bytes() {
-            b"--format=%s" | b"--format=tformat:%s" => subject = true,
+            b"--pretty" => select(&mut fmt, b"medium")?,
+            b"--oneline" => {
+                select(&mut fmt, b"oneline")?;
+                fmt.abbrev = true;
+            }
+            b"--abbrev-commit" => fmt.abbrev = true,
+            b"--no-abbrev-commit" => fmt.abbrev = false,
+            arg if let Some(value) = arg.strip_prefix(b"--format=").or_else(|| arg.strip_prefix(b"--pretty=")) => {
+                select(&mut fmt, value)?;
+            }
+            b"--notes" => {
+                notes.enabled = Some(true);
+                notes.defaults = true;
+            }
+            b"--no-notes" => notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
+            arg if let Some(name) = arg.strip_prefix(b"--notes=") => notes.add(name),
             b"--quiet" => {
                 quick = true;
                 flags.push(arg.clone());
@@ -85,9 +109,26 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
     }
+    if !fmt.style.is_empty() {
+        fmt.notes_disabled = notes.enabled == Some(false);
+        if fmt.custom().is_some_and(|p| {
+            p.windows(2).any(|s| s == b"%N") || p.windows(3).any(|s| matches!(s, [b'%', b'+' | b'-' | b' ', b'N']))
+        }) {
+            notes.enabled.get_or_insert(true);
+        }
+        if fmt.decorations()
+            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd")
+            || fmt.custom().is_some_and(|s| s.windows(9).any(|w| w == b"(describe"))
+        {
+            return Err(Error::unsupported("diff-tree stream decorations, describe or mail"));
+        }
+        if fmt.mapped_identities() {
+            fmt.map.load(ctx)?;
+        }
+    }
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, quick, all_paths),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, quick, all_paths),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, fmt, notes, quick, all_paths),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, fmt, notes, quick, all_paths),
     }
 }
 
@@ -95,7 +136,8 @@ fn render<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     always: bool,
-    subject: bool,
+    mut fmt: pretty::Format,
+    notes: crate::log::notes::Selection,
     quick: bool,
     all_paths: bool,
 ) -> Result<ExitStatus> {
@@ -130,6 +172,7 @@ fn render<H: HashKind>(
     } else {
         None
     };
+    let mut sources = notes.resolve(ctx, &store)?;
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
@@ -153,6 +196,17 @@ fn render<H: HashKind>(
     let mut grafts = HashMap::new();
     let mut parent_data = Vec::new();
     let mut combined = Vec::new();
+    let mut converted = Vec::new();
+    let encoding = (!fmt.style.is_empty()).then(|| Encoding::configured(&ctx.repo.config)).transpose()?;
+    let mut note = Vec::new();
+    let mut note_buf = Vec::new();
+    let minimum = if opts.full_raw {
+        2 * H::LEN
+    } else if opts.width() == 0 {
+        revision::auto_minimum(&store)?
+    } else {
+        opts.width()
+    };
     // Command-line pairs have no input-line banner and precede stream advice collection.
     let mut initial_commit = match pending.as_slice() {
         [id] => {
@@ -211,16 +265,44 @@ fn render<H: HashKind>(
         match kind {
             ObjectKind::Commit => {
                 let commit = Commit::<H>::parse(&raw)?;
-                let header = || {
-                    if subject {
+                let supplied = graft(&mut grafts, id, rest)?;
+                let marked = excluded.contains(&id);
+                let entry = if let Some(encoding) = &encoding {
+                    fmt.mark = marked.then_some(b'^');
+                    note.clear();
+                    for source in &mut sources {
+                        source.append(&store, id, fmt.custom().is_some(), &mut note_buf, &mut note)?;
+                    }
+                    let source = commit.encoding();
+                    let data = encoding.convert(source, &raw, &mut converted)?;
+                    Some(pretty::Entry {
+                        id,
+                        commit: Commit::parse(data)?,
+                        raw: data,
+                        encoding: source,
+                        store: &store,
+                        minimum,
+                        width: None,
+                        refs: &[],
+                        notes: &note,
+                    })
+                } else {
+                    None
+                };
+                let header = |parent| {
+                    if let Some(entry) = &entry {
+                        heading(&fmt, entry, parent, supplied, opts.term())
+                    } else if fmt.abbrev {
                         let mut bytes = Vec::new();
-                        crate::pretty::commit_subject(commit.message(), &mut bytes);
-                        Header::Subject(bytes)
+                        if marked {
+                            bytes.extend_from_slice(b"^ ");
+                        }
+                        bytes.extend_from_slice(revision::abbreviated(&store, id, &id.hex(), minimum)?);
+                        Ok(Header::Pretty { bytes, separator: false, gap: false, term: Some(opts.term()) })
                     } else {
-                        Header::Id(id, excluded.contains(&id))
+                        Ok(Header::Id(id, marked))
                     }
                 };
-                let supplied = graft(&mut grafts, id, rest)?;
                 let parents = || {
                     let actual = supplied.is_none().then(|| commit.parents());
                     actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
@@ -236,9 +318,9 @@ fn render<H: HashKind>(
                     }
                     // Combined headings precede even an empty path intersection.
                     if !opts.no_id {
-                        output.header = Some(header());
+                        output.header = Some(header(None)?);
                         output.heading(false)?;
-                        if subject && !opts.quiet {
+                        if !fmt.style.is_empty() && fmt.custom() != Some(b"") && !opts.quiet {
                             output
                                 .out
                                 .write_all(&opts.line_prefix)
@@ -252,13 +334,13 @@ fn render<H: HashKind>(
                     // A root has one comparison against an empty tree.
                     for parent in std::iter::once(first).chain(list.map(Some)) {
                         let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
-                        output.header = (!opts.no_id).then(header);
+                        output.header = if opts.no_id { None } else { Some(header(parent.filter(|_| merge))?) };
                         compare(&mut output, base, commit.tree)?;
                         shown |= !opts.no_id && output.header.is_none();
                     }
                 }
                 if always && !shown {
-                    output.header = Some(header());
+                    output.header = Some(header(None)?);
                     output.heading(false)?;
                 }
             }
@@ -300,6 +382,40 @@ fn render<H: HashKind>(
     }
     super::warn_limit("diff.renameLimit", advice);
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+fn heading<H: HashKind>(
+    fmt: &pretty::Format,
+    entry: &pretty::Entry<'_, H>,
+    parent: Option<Id<H>>,
+    supplied: Option<&[Id<H>]>,
+    term: u8,
+) -> Result<Header<H>> {
+    let mut bytes = Vec::new();
+    entry.render_with_parents(fmt, &mut bytes, supplied)?;
+    if matches!(fmt.style.as_slice(), b"raw" | b"oneline") {
+        bytes.extend_from_slice(entry.notes);
+    }
+    let empty = fmt.custom() == Some(b"");
+    let separator = fmt.separator || fmt.multiline();
+    let term = (!separator && !empty).then_some(term);
+    if let Some(parent) = parent
+        && (fmt.multiline() || fmt.style == b"oneline")
+    {
+        let hex = parent.hex();
+        let from =
+            if fmt.abbrev { revision::abbreviated(entry.store, parent, &hex, entry.minimum)? } else { hex.as_bytes() };
+        // Built-in headings put the parent after the commit ID, before the subject.
+        let offset = if fmt.multiline() {
+            memchr::memchr(b'\n', &bytes)
+        } else {
+            let start = if fmt.mark.is_some() { 2 } else { 0 };
+            bytes.get(start..).and_then(|s| memchr::memchr(b' ', s)).map(|n| n + start)
+        }
+        .ok_or_else(|| Error::invalid("missing commit heading"))?;
+        bytes.splice(offset..offset, [b" (from ".as_slice(), from, b")"].concat());
+    }
+    Ok(Header::Pretty { bytes, separator, gap: !empty && fmt.style != b"oneline", term })
 }
 
 fn parent_tree<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, data: &mut Vec<u8>) -> Result<Id<H>> {

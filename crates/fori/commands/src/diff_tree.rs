@@ -474,7 +474,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
 
 enum Header<H: HashKind> {
     Id(Id<H>, bool),
-    Subject(Vec<u8>),
+    Pretty { bytes: Vec<u8>, separator: bool, gap: bool, term: Option<u8> },
 }
 
 struct Output<'a, H: HashKind> {
@@ -616,20 +616,44 @@ impl<H: HashKind> Output<'_, H> {
     fn heading(&mut self, with_diff: bool) -> Result<()> {
         let Some(header) = self.header.take() else { return Ok(()) };
         let opts = self.opts;
-        self.out.write_all(&opts.line_prefix).map_err(output_error)?;
-        match &header {
+        match header {
             Header::Id(id, excluded) => {
-                if *excluded {
+                self.out.write_all(&opts.line_prefix).map_err(output_error)?;
+                if excluded {
                     self.out.write_all(b"^ ").map_err(output_error)?;
                 }
-                self.out.write_all(id.hex().as_bytes())
+                self.out
+                    .write_all(id.hex().as_bytes())
+                    .and_then(|()| self.out.write_all(&[opts.term()]))
+                    .map_err(output_error)?;
             }
-            Header::Subject(bytes) => self.out.write_all(bytes),
-        }
-        .and_then(|()| self.out.write_all(&[opts.term()]))
-        .map_err(output_error)?;
-        if matches!(header, Header::Subject(_)) && with_diff && !opts.quiet {
-            opts.write_output(self.out, if opts.patch && opts.stat { b"---\n" } else { b"\n" })?;
+            Header::Pretty { bytes, separator, gap, term } => {
+                if separator && let Some(newline) = self.render.previous_heading {
+                    if newline && !opts.z {
+                        self.out.write_all(&opts.line_prefix).map_err(output_error)?;
+                    }
+                    self.out.write_all(&[opts.term()]).map_err(output_error)?;
+                }
+                self.render.previous_heading = Some(bytes.ends_with(b"\n"));
+                // graph_show_strbuf scans for line breaks up to the first NUL,
+                // then writes the remaining bytes as one field.
+                let (lines, tail) = bytes.split_at(memchr::memchr(0, &bytes).unwrap_or(bytes.len()));
+                if lines.is_empty() {
+                    self.out.write_all(&opts.line_prefix).map_err(output_error)?;
+                } else {
+                    opts.write_output(self.out, lines)?;
+                }
+                self.out.write_all(tail).map_err(output_error)?;
+                if let Some(term) = term {
+                    if bytes.ends_with(b"\n") {
+                        self.out.write_all(&opts.line_prefix).map_err(output_error)?;
+                    }
+                    self.out.write_all(&[term]).map_err(output_error)?;
+                }
+                if gap && with_diff && !opts.quiet {
+                    opts.write_output(self.out, if opts.patch && opts.stat { b"---\n" } else { b"\n" })?;
+                }
+            }
         }
         Ok(())
     }
