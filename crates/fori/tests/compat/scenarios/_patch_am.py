@@ -668,6 +668,15 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '-1', f'--{field}=['])
         assert code == 128 and not out and err.startswith(b'fatal: ') and b'not supported' not in err, (field, err)
         assert repo.state(raw=True) == before, field
+    # A later conversion failure must not publish the already rendered tip.
+    tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    wide = repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', '\u96ea').strip().decode()
+    tip = repo.setup('commit-tree', tree, '-p', wide, '-m', 'plain').strip().decode()
+    for args in (['--output=saved-series'], ['-o', 'unsent-latin']):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--encoding=ISO-8859-1', '--always', '-2', tip, *args])
+        assert code == 128 and not out and b'unconvertible patch encoding' in err, (args, code, err)
+        assert repo.state(raw=True) == before, args
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

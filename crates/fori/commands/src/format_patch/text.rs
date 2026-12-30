@@ -3,6 +3,10 @@
 use fori_core::{Error, Result};
 use std::io::Write;
 
+pub(super) fn utf8(charset: &[u8]) -> bool {
+    charset.eq_ignore_ascii_case(b"utf8") || charset.eq_ignore_ascii_case(b"utf-8")
+}
+
 #[test]
 fn malformed_bytes_do_not_hide_header_controls() -> Result<()> {
     let mut header = b"Subject: ".to_vec();
@@ -36,7 +40,7 @@ pub(super) fn field(header: &mut Vec<u8>, raw: &[u8], address: bool, encode: boo
         return Ok(());
     }
     let open = [b"=?".as_slice(), charset, b"?q?"].concat();
-    let utf8 = charset == b"UTF-8";
+    let utf8 = utf8(charset);
     let mut rest = raw;
     header.extend_from_slice(&open);
     let mut width = header.rsplit(|&b| b == b'\n').next().map_or(0, <[u8]>::len);

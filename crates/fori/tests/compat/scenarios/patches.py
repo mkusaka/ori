@@ -2176,6 +2176,79 @@ def mail_note_sources(r):
         yield step('format-patch', '--stdout', '--root', *args)
 
 
+def note_series(r):
+    for i, message in enumerate(('plain', 'café topic\n\nRésumé', 'plain again')):
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', message, '--author=René <a@example.org>')
+        r.setup('notes', 'add', '-m', 'crème\n\nété')
+    r.setup('notes', '--ref=alt', 'add', '-m', 'mémo')
+
+
+def mail_note_encoding(r):
+    note_series(r)
+    for label in ('ISO-8859-1', 'iso8859-1', 'latin1', 'UTF-8'):
+        yield step('format-patch', '--stdout', '--encoding=' + label, '--notes', '--notes=alt', '-2')
+    yield step('-c', 'i18n.logOutputEncoding=ISO-8859-1', 'format-patch', '--stdout', '--notes', '-1')
+    yield step('-c', 'i18n.commitEncoding=ISO8859-1', 'format-patch', '--stdout', '--notes', '-1')
+
+
+def mail_note_filter(r):
+    note_series(r)
+    for args in (('--grep=crème',), ('--grep=crème', '--invert-grep'), ('--grep=cr', '--max-count-oldest=1'),
+                 ('--grep=crème', '--max-count-oldest=1'), ('--grep=cr', '--grep=topic', '--all-match'),
+                 ('--notes=alt', '--grep=mémo'), ('--notes=alt', '--grep=mo', '--skip=1')):
+        yield step('format-patch', '--stdout', '--encoding=ISO-8859-1', '--root', '--notes', *args)
+
+
+def mail_note_fallback(r):
+    note_series(r)
+    r.setup('notes', '--ref=wide', 'add', '-m', '\u96ea')
+    for args in (('--notes', '--notes=wide'), ('--notes=wide', '--notes=alt'),
+                 ('--notes=alt', '--notes=wide', '--grep=\u96ea'), ('--notes=wide', '--notes=alt', '--grep=mémo')):
+        yield step('format-patch', '--stdout', '--encoding=ISO-8859-1', '-1', *args)
+
+
+def mail_encoding_files(r):
+    note_series(r)
+    yield step('format-patch', '--encoding=ISO-8859-1', '--notes', '-2', '-o', 'series')
+    yield step('format-patch', '--encoding=latin1', '-s', '--numbered-files', '-2', '-o', 'numbered')
+    yield step('format-patch', '--encoding=iso8859-1', '--notes', '-s', '--stdout', '-2')
+    yield step('format-patch', '--encoding=latin1', '--notes', '--output=letters', '-2')
+
+
+def mail_encoding_labels(r):
+    note_series(r)
+    for label in ('utf8', 'UTF8', 'utf-8', 'Utf-8'):
+        yield step('format-patch', '--stdout', '--encoding=' + label, '--cover-letter', '-2')
+    r.setup('commit', '--allow-empty', '-qm', 'é' * 60)
+    yield step('format-patch', '--stdout', '--encoding=utf8', '--always', '-1')
+
+
+def mail_note_separator(r):
+    note_series(r)
+    for args in ((), ('--no-stat',), ('-p', '--from'), ('--no-stat', '--no-signature'),
+                 ('--inline=part', '-p'), ('--attach=part', '--no-stat', '--from')):
+        yield step('format-patch', '--stdout', '--notes', '-2', *args)
+    r.setup('notes', 'remove', 'HEAD')
+    yield step('format-patch', '--stdout', '--notes', '-p', '-2')
+
+
+def mail_note_empty(r):
+    note_series(r)
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    r.setup('notes', 'add', '-m', 'detail')
+    for args in ((), ('--no-stat',), ('--no-signature',), ('--inline=part',), ('--attach=part', '-p'),
+                 ('--no-notes', '--inline=part'), ('--no-notes', '--inline=part', '--no-stat')):
+        yield step('format-patch', '--stdout', '--always', '--notes', '-1', *args)
+
+
+def mail_part_signoff(r):
+    note_series(r)
+    for args in ((), ('-p',), ('--from',), ('--notes',), ('--notes', '--no-stat'), ('--notes', '--from')):
+        yield step('format-patch', '--stdout', '--inline=part', '-s', '-2', *args)
+
+
 def mail_limit_errors(r):
     output_series(r)
     for flag in ('--skip', '--skip=bad', '--skip=2147483648', '--max-count=2147483648', '-2147483648',
@@ -4258,6 +4331,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-search-operands': mail_search_operands,
          'patches.mail-search-notes': mail_search_notes,
          'patches.mail-note-sources': mail_note_sources,
+         'patches.mail-note-encoding': mail_note_encoding,
+         'patches.mail-note-filter': mail_note_filter,
+         'patches.mail-note-fallback': mail_note_fallback,
+         'patches.mail-encoding-files': mail_encoding_files,
+         'patches.mail-encoding-labels': mail_encoding_labels,
+         'patches.mail-note-separator': mail_note_separator,
+         'patches.mail-note-empty': mail_note_empty,
+         'patches.mail-part-signoff': mail_part_signoff,
          'patches.mail-limit-errors': mail_limit_errors,
          'patches.mail-skip-matches': mail_skip_matches,
          'patches.mail-cover-boundaries': mail_cover_boundaries,

@@ -30,7 +30,8 @@ pub(super) fn compile(ctx: &Context<'_>, args: &[Cow<'_, [u8]>]) -> Result<Optio
 
 pub(super) struct Search<'a, H: HashKind> {
     pub(super) filter: Option<&'a MessageFilter>,
-    pub(super) notes: Vec<Source<H>>,
+    notes: Vec<Source<H>>,
+    recode: Option<&'a crate::log::Encoding>,
     store: &'a ObjectStore<H>,
     plain: crate::pretty::Format,
     message: Vec<u8>,
@@ -38,10 +39,16 @@ pub(super) struct Search<'a, H: HashKind> {
 }
 
 impl<'a, H: HashKind> Search<'a, H> {
-    pub(super) fn new(ctx: &Context<'_>, opts: &'a super::Mail<'_>, store: &'a ObjectStore<H>) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &Context<'_>,
+        opts: &'a super::Mail<'_>,
+        store: &'a ObjectStore<H>,
+        recode: Option<&'a crate::log::Encoding>,
+    ) -> Result<Self> {
         Ok(Self {
             filter: opts.filter.as_ref(),
             notes: opts.comparison.notes.resolve(ctx, store)?,
+            recode,
             store,
             plain: Default::default(),
             message: Vec::new(),
@@ -49,21 +56,47 @@ impl<'a, H: HashKind> Search<'a, H> {
         })
     }
 
+    // Convert each note independently. A failed conversion keeps just that note's original bytes.
+    fn collect(&mut self, id: Id<H>, message: Option<&[u8]>) -> Result<()> {
+        let mut budget = crate::bounded::Budget::new(super::SERIES_BYTES);
+        self.message.clear();
+        if let Some(body) = message {
+            budget.charge(body.len())?;
+            self.message.extend_from_slice(body);
+        }
+        for source in &mut self.notes {
+            let start = self.message.len();
+            source.append(self.store, id, message.is_some(), &mut self.scratch, &mut self.message)?;
+            if let Some(encoding) = self.recode {
+                let note = &self.message[start..];
+                // The display heading contains a ref name, not UTF-8 note content.
+                let heading =
+                    if message.is_some() { 0 } else { note.windows(2).position(|w| w == b":\n").map_or(0, |i| i + 2) };
+                let text = &note[heading..];
+                if !text.is_ascii() && !std::ptr::eq(encoding.convert(None, text, &mut self.scratch)?, text) {
+                    self.message.truncate(start + heading);
+                    self.message.extend_from_slice(&self.scratch);
+                }
+            }
+            budget.charge(self.message.len().saturating_sub(start))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn display(&mut self, id: Id<H>) -> Result<&[u8]> {
+        if self.notes.is_empty() {
+            return Ok(&[]);
+        }
+        self.collect(id, None)?;
+        Ok(&self.message)
+    }
+
     pub(super) fn matches(&mut self, id: Id<H>, raw: &[u8], message: &[u8]) -> Result<bool> {
         let Some(filter) = self.filter else { return Ok(true) };
-        // Search raw note lines, never the labels or indentation added to the patch.
         let body = if self.notes.is_empty() {
             message
         } else {
-            let mut budget = crate::bounded::Budget::new(super::SERIES_BYTES);
-            budget.charge(message.len())?;
-            self.message.clear();
-            self.message.extend_from_slice(message);
-            for source in &mut self.notes {
-                let start = self.message.len();
-                source.append(self.store, id, true, &mut self.scratch, &mut self.message)?;
-                budget.charge(self.message.len().saturating_sub(start))?;
-            }
+            self.collect(id, Some(message))?;
             &self.message
         };
         filter.matches(raw, body, &self.plain, &mut self.scratch)

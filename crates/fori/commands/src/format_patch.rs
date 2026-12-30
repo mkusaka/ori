@@ -691,10 +691,7 @@ fn decoded<'a, H: HashKind>(
 ) -> Result<&'a [u8]> {
     let source = Commit::<H>::parse(raw)?.encoding();
     let bytes = encoding.convert(source, raw, converted)?;
-    if std::ptr::eq(bytes, raw)
-        && (charset != b"UTF-8"
-            || source.is_some_and(|s| !s.eq_ignore_ascii_case(b"UTF-8") && !s.eq_ignore_ascii_case(b"utf8")))
-    {
+    if std::ptr::eq(bytes, raw) && (!text::utf8(charset) || source.is_some_and(|s| !text::utf8(s))) {
         return Err(Error::unsupported("unconvertible patch encoding"));
     }
     Ok(bytes)
@@ -805,7 +802,6 @@ fn series<H: HashKind>(
     } else {
         None
     };
-    let mut search = search::Search::new(ctx, opts, &store)?;
     let mut walk_opts = opts.walk.clone();
     if no_walk {
         walk_opts.order = fori_history::Order::Default;
@@ -813,7 +809,7 @@ fn series<H: HashKind>(
     let tail_count = if opts.oldest { walk_opts.max_count.take() } else { None };
     // Select matches before reversing. The mail buffers already hold the selected series.
     let reverse = std::mem::take(&mut walk_opts.reverse);
-    let (mut skip, mut remaining) = if search.filter.is_some() {
+    let (mut skip, mut remaining) = if opts.filter.is_some() {
         (std::mem::take(&mut walk_opts.skip), walk_opts.max_count.take().unwrap_or(usize::MAX))
     } else {
         (0, usize::MAX)
@@ -826,21 +822,19 @@ fn series<H: HashKind>(
             crate::rev_list::filter_paths(&mut history, &store, spec.into());
         }
     }
-    let charset = if opts.encoding.eq_ignore_ascii_case(b"utf8") || opts.encoding.eq_ignore_ascii_case(b"utf-8") {
-        b"UTF-8".as_slice()
-    } else if (opts.encoding.eq_ignore_ascii_case(b"iso8859-1") || opts.encoding.eq_ignore_ascii_case(b"iso-8859-1"))
-        && opts.multipart.is_none()
-        && opts.stdout
-        && !opts.signoff
-        && opts.comparison.list.as_deref().is_none_or(|list| list == b"shortlog")
-        && opts.comparison.previous.is_none()
-        && opts.comparison.interdiff.is_none()
+    let charset = opts.encoding;
+    let latin1 = [b"iso8859-1".as_slice(), b"iso-8859-1", b"latin1"].iter().any(|s| charset.eq_ignore_ascii_case(s));
+    if !text::utf8(charset)
+        && (!latin1
+            || opts.multipart.is_some()
+            || opts.comparison.list.as_deref().is_some_and(|list| list != b"shortlog")
+            || opts.comparison.previous.is_some()
+            || opts.comparison.interdiff.is_some())
     {
-        opts.encoding
-    } else {
         return Err(Error::unsupported("patch output encoding"));
-    };
+    }
     let encoding = crate::log::Encoding::parse(charset)?;
+    let mut search = search::Search::new(ctx, opts, &store, latin1.then_some(&encoding))?;
     let mut converted = Vec::new();
     if opts.per_parent {
         walk_opts.parents.max = None;
@@ -869,6 +863,9 @@ fn series<H: HashKind>(
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer()?;
         let person = Person::parse(&actor, b"");
+        if latin1 && (!person.name.is_ascii() || !person.email.is_ascii()) {
+            return Err(Error::unsupported("non-ASCII patch signoff with Latin-1 output"));
+        }
         Some([b"Signed-off-by: ".as_slice(), person.name, b" <", person.email, b">\n"].concat())
     } else {
         None
@@ -924,6 +921,7 @@ fn series<H: HashKind>(
             header.extend_from_slice(b"\nDate: ");
             date_value(person.date, b"rfc", &mut header)?;
             let mut msg = commit.message().trim_ascii_start();
+            let original_message = msg;
             if let Some(line) = &signoff {
                 signed.clear();
                 signed.extend_from_slice(msg);
@@ -968,8 +966,14 @@ fn series<H: HashKind>(
             budget.charge(title.len())?;
             budget.charge(body.len())?;
             let mut content = Vec::new();
-            if opts.multipart.is_some() && (in_body || !body.is_empty() || !opts.stat) {
-                content.push(b'\n');
+            let notes = search.display(id)?;
+            if opts.multipart.is_some() {
+                // Only the original body opens the text part; a generated signoff comes later.
+                let has_body = !body.is_empty()
+                    && (signoff.is_none() || original_message.trim_ascii_end().windows(2).any(|w| w == b"\n\n"));
+                if in_body || has_body || body.is_empty() && !opts.stat && notes.is_empty() && !patch.is_empty() {
+                    content.push(b'\n');
+                }
             }
             if in_body {
                 content
@@ -983,23 +987,20 @@ fn series<H: HashKind>(
             if !content.is_empty() && !content.ends_with(b"\n") {
                 content.push(b'\n');
             }
-            if opts.stat && !patch.is_empty() {
+            if !notes.is_empty() || opts.stat && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
+                content.extend_from_slice(notes);
             } else if !patch.is_empty() && (in_body || !body.is_empty() || opts.multipart.is_none()) {
                 content.push(b'\n');
             }
-            let before_notes = content.len();
-            for source in &mut search.notes {
-                source.append(&store, id, false, &mut scratch, &mut content)?;
-            }
-            if content.len() != before_notes {
+            if !notes.is_empty() && !patch.is_empty() {
                 content.push(b'\n');
             }
             budget.charge(content.len().saturating_sub(body.len()))?;
             content.try_reserve_exact(patch.len()).map_err(|_| Error::invalid("patch allocation"))?;
             if opts.multipart.is_some() {
                 // Search only the rendered diff, never the user's message or notes.
-                let offset = if patch.starts_with(b"diff --git ") {
+                let offset = if patch.is_empty() || patch.starts_with(b"diff --git ") {
                     0
                 } else {
                     patch
@@ -1206,7 +1207,7 @@ fn series<H: HashKind>(
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if eight_bit && mime.is_none() {
             header.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: text/plain; charset=");
-            header.extend_from_slice(charset);
+            header.extend_from_slice(if is_cover && text::utf8(charset) { b"UTF-8" } else { charset });
             header.extend_from_slice(b"\nContent-Transfer-Encoding: 8bit\n");
         }
         if mime.is_none() {
@@ -1245,7 +1246,7 @@ fn series<H: HashKind>(
                     .pop()
                     .and_then(|offset| content.split_at_checked(offset))
                     .ok_or_else(|| Error::invalid("missing MIME part"))?;
-                mime.write(&mut header, if opts.stat { name } else { &[] }, text, patch)?;
+                mime.write(&mut header, if opts.stat && !patch.is_empty() { name } else { &[] }, text, patch)?;
             } else {
                 header.extend_from_slice(&content);
             }
