@@ -4,6 +4,7 @@ use fori_core::{Error, Result};
 
 mod dirty;
 pub(super) mod evidence;
+mod frame;
 pub(super) mod marker;
 pub(super) mod slot;
 pub(super) use slot::set;
@@ -13,13 +14,8 @@ fn long(data: &mut &[u8]) -> Result<u64> {
 }
 
 pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
-    let bits = word(data)? as usize;
-    let words = word(data)? as usize;
-    if bits > limit || words == 0 {
-        return Err(bad());
-    }
-    let mut encoded = take(data, words.checked_mul(8).ok_or_else(bad)?)?;
-    let last = word(data)? as usize;
+    let frame::Frame { bits, words, mut encoded, last } = frame::read(data, limit).ok_or_else(bad)?;
+    let last = u32::from_be_bytes(last) as usize;
     let capacity = marker::capacity(bits);
     let mut result = Vec::new();
     let mut position = 0;
@@ -154,6 +150,35 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_frame_consumes_only_complete_fields() -> Result<()> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x01020304u32.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend(0..16);
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        for n in 0..bytes.len() {
+            let mut data = &bytes[..n];
+            assert!(frame::read(&mut data, 0x01020304).is_none());
+            let consumed = match n {
+                0..4 => 0,
+                4..8 => 4,
+                8..24 => 8,
+                _ => 24,
+            };
+            assert_eq!(data, &bytes[consumed..n]);
+        }
+        bytes.push(99);
+        let mut data = bytes.as_slice();
+        assert!(frame::read(&mut data, 0x01020303).is_none());
+        assert_eq!(data, &bytes[8..]);
+        let mut data = bytes.as_slice();
+        let f = frame::read(&mut data, 0x01020304).ok_or_else(bad)?;
+        assert_eq!((f.bits, f.words, f.encoded, u32::from_be_bytes(f.last)), (0x01020304, 2, &bytes[8..24], 1));
+        assert_eq!(data, &[99]);
+        Ok(())
+    }
 
     #[test]
     fn a_marker_needs_room_for_both_run_and_literals_before_expansion() {
