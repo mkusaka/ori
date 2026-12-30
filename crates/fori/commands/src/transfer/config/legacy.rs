@@ -30,7 +30,7 @@ pub(super) fn read(layout: &Layout, config: &Config, name: &[u8]) -> Result<Opti
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(Error::io("open", &path, e)),
         };
-        if let Some(remote) = parse(&file, &path, dir, config, name)? {
+        if let Some((remote, _)) = parse(&file, &path, dir, config, name)? {
             return Ok(Some(remote));
         }
     }
@@ -43,7 +43,7 @@ pub(crate) fn parse(
     dir: &str,
     config: &Config,
     name: &[u8],
-) -> Result<Option<Legacy>> {
+) -> Result<Option<(Legacy, Vec<u8>)>> {
     const LIMIT: u64 = 16 << 20;
     let mut data = Vec::new();
     let size = file.take(LIMIT + 1).read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
@@ -92,5 +92,5 @@ pub(crate) fn parse(
     for raw in &remote.push {
         crate::transfer::refspec::check_push(raw)?;
     }
-    Ok((!remote.urls.is_empty()).then_some(remote))
+    Ok((!remote.urls.is_empty()).then_some((remote, data)))
 }

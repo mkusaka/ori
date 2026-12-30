@@ -109,6 +109,7 @@ def sites(log, root):
         path = re.sub(r'^\.git/ref_migration\.[A-Za-z0-9]{6}/', '.git/ref_migration.XXXXXX/', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
         path = re.sub(r'(^|/)(\.fori-(?:apply|resolution|old|new)-)[0-9a-f]+(?:-\d+)?$', r'\1\2#', path)
+        path = re.sub(r'^((?:\.git/(?:remotes|branches)/)?\.migrated-)\d+-\d+$', r'\1#', path)
         path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
         path = re.sub(r'(^|/)\.merge_file_[0-9a-z]{6}$', r'\1.merge_file_#', path)
         counts[op] += 1
@@ -148,7 +149,7 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         op, nth, path, error = site
         if full:
             assert ((op == 'write' and error == errno.ENOSPC)
-                    or (writer == 'linked-update' and op == 'rename' and error == errno.ENOSPC)
+                    or (writer in ('linked-update', 'merge-relink') and op == 'rename' and error == errno.ENOSPC)
                     or (writer == 'linked-remove' and retired_unlink(op, path)))
             env['OV_IO_FULL'] = '1'
         if unordered_leaf(op, path):
@@ -192,6 +193,19 @@ def paired_rename(trace, root, args, env, first, second):
         restore = ('rename', second[1] + 1, first[2])
         if not again.is_dir() or events != [first, second, restore]:
             raise RuntimeError(('missed or shifted paired rename', events))
+        return result, events
+
+
+def fallback_fault(trace, root, args, env, second, restore, op, leaf, error):
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        again, hit = base/'restore-failed', base/'fallback-failed'
+        env = dict(env, OV_IO_AGAIN=str(again), OV_IO_FOLLOW=op, OV_IO_FOLLOW_LEAF=str(leaf),
+                   OV_IO_FOLLOW_ERR=str(error), OV_IO_FOLLOW_HIT=str(hit), OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+        result, events = run(trace, base, root, args, env, b'', (*second, errno.ENOSPC), 'merge-relink', full=True)
+        if (not again.is_dir() or not hit.is_dir() or events[-3:-1] != [second, ('rename', second[1]+1, restore)]
+                or events[-1][:2] != (op, 1)):
+            raise RuntimeError(('missed compensation or fallback', events))
         return result, events
 
 
@@ -262,7 +276,15 @@ int main(int argc, char **argv) {
     if (getenv("OV_IO_AGAIN")) {
         if (close(fd) || rename("data","first")) return 7;
         if (rename("first","second") != -1 || errno != ENOSPC) return 8;
-        return rename("backup","first") != -1 || errno != ENOSPC;
+        if (rename("backup","first") != -1 || errno != ENOSPC) return 9;
+        const char *next = getenv("OV_IO_FOLLOW");
+        if (!next) return 0;
+        int result = linkat(AT_FDCWD,"backup",AT_FDCWD,"work",0);
+        if (!strcmp(next,"unlink")) {
+            if (result) return 10;
+            result = unlinkat(AT_FDCWD,"backup",0);
+        }
+        return result != -1 || errno != atoi(argv[2]);
     }
     if (getenv("OV_IO_FULL")) {
         if (write(fd,"a",1) != 1) return 5;
@@ -514,6 +536,18 @@ def controls(trace, base):
                 or (root/'backup').read_bytes() != b'old'):
             raise RuntimeError('paired rename did not block publication and restore')
     print('PASS paired rename control: first moved, second and restore returned ENOSPC')
+    for op, leaf in (('link', 'work'), ('unlink', 'backup')):
+        for error in ERRORS:
+            with tempfile.TemporaryDirectory(dir=base) as td:
+                root = Path(td)
+                saved, work = root/'backup', root/'work'
+                saved.write_bytes(b'old')
+                p, events = fallback_fault(trace, root, [exe, 'rename', str(error)], os.environ,
+                                           ('rename', 2, 'second'), 'first', op, leaf, error)
+                if (p.returncode or events[-1][2] != leaf or saved.read_bytes() != b'old'
+                        or (work.exists() if op == 'link' else not work.samefile(saved))):
+                    raise RuntimeError(('invalid link fallback control', op, error, events))
+    print('PASS failed rename compensation followed by link/unlink ENOSPC and EIO')
     # A crash or a nonzero exit at a different site is not proof of injection.
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)
@@ -1340,6 +1374,25 @@ def effects(opts, trial):
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
+        from retirement import LEGACY, legacy_trials, relink_trials
+        for writer, cases, trials in (('refs-migrate', LEGACY, legacy_trials),
+                                      ('merge-driver', (True, False), relink_trials)):
+            if writer not in opts.effects or (writer == 'merge-driver' and opts.fori == opts.upstream):
+                continue
+            for case in cases:
+                try:
+                    for label, check in trials(opts, case):
+                        planned += 1
+                        try:
+                            check()
+                            passed += 1
+                            print('verified retirement', writer, case, label, flush=True)
+                        except Exception as exc:
+                            failures += 1
+                            print('FAIL retirement', writer, case, label, repr(exc), flush=True)
+                except Exception as exc:
+                    failures += 1
+                    print('FAIL retirement baseline', writer, case, repr(exc), flush=True)
         if 'refs-migrate' in opts.effects and opts.fori != opts.upstream:
             for change in ('config', 'replace', 'draft', 'member', 'foreign', 'adopt', 'cleanup'):
                 planned += 1

@@ -104,7 +104,7 @@ WRITER = re.compile(
     r'\b(?:File|TempFile|DirBuilder)\s*::\s*(?:create(?:_new)?|new)\b|'
     r'\b(?:OpenOptions|TempFile|File|DirBuilder|Lock|OFlags)\s+as\s+\w+|'
     r'\bLock\s*::\s*take(?:_index)?\b|\bOFlags\s*::\s*(?:CREATE|WRONLY|RDWR|TRUNC|APPEND|TMPFILE)\b|'
-    r'\.\s*(?:move_parent|commit_or_restore|commit_or_rollback|create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
+    r'\.\s*(?:move_parent|commit_or_restore|commit_or_rollback|unlock|create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
     r'\.\s*(?:create|truncate|append|write)\s*\(\s*true\b|'
     r'\b(?:file|tmp|temp|lock|gitfile|\w+_lock)\s*\.\s*(?:file_mut\(\)\.)?write(?:_all|_vectored)?\s*\(|'
     r'\bwrite(?:ln)?!\(\s*(?:file|tmp|temp|lock|gitfile|\w+_lock)\b|'
@@ -136,6 +136,8 @@ def file_writers(source):
 
 
 # A second call in a reviewed file must not inherit the first one's approval.
+if file_writers('lock.close()?.unlock()?;') != '.unlock':
+    errors.append('direct writer check missed a checked unlock')
 if file_writers('list.commit_or_rollback(undo)?;') != '.commit_or_rollback':
     errors.append('direct writer check missed publication with rollback')
 if file_writers('TempFile::with_suffix(dir, mode, ".diff")?;') != 'TempFile::with_suffix':
