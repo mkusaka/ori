@@ -1346,6 +1346,124 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def pending_reset_rejected(base, trace, table, change):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    receipt = base/'receipt'
+    r.env.update(DEST=str(root), RECEIPT=str(receipt), PEER_GIT=str(GIT))
+    actions = {'nothing': ':', 'index': 'echo saved >pending; peer add pending; rm pending',
+               'ref': 'peer update-ref refs/worktree/peer HEAD^'}
+    # Leave the destination empty: only the peer's private metadata proves ownership.
+    (hooks/'post-index-change').write_text('''#!/bin/sh
+set -e
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+''' + actions[change] + '\necho done >"$RECEIPT"\n')
+    (hooks/'reference-transaction').write_text('''#!/bin/sh
+cat >/dev/null
+if test "$1" = prepared && test -f "$RECEIPT"; then exit 1; fi
+''')
+    for name in ('post-index-change', 'reference-transaction'):
+        (hooks/name).chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    check(receipt.read_bytes() == b'done\n' and result.returncode == 128, ('missed reset veto', result.stderr))
+    if change == 'nothing':
+        check(not root.exists() and not admin.exists(), 'ordinary veto left registration')
+    else:
+        check(os.fsencode(admin) in result.stderr and (admin/'locked').is_file(), ('lost peer', result.stderr))
+        check(list(root.iterdir()) == [root/'.git'], 'published vetoed checkout')
+        if change == 'index':
+            check(r.git('show :pending', cwd=root) == b'saved', 'lost staged peer bytes')
+        else:
+            check(r.git('rev-parse refs/worktree/peer', cwd=root).decode() == r.a, 'lost private peer tip')
+        r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
+def pending_rejected(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    admin = r.dot/'worktrees/linked'
+    hook = r.dot/'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    r.env['ADMIN'] = str(admin)
+    hook.write_text('''#!/bin/sh
+cat >/dev/null
+test "$1" = prepared || exit 0
+if test "$DRAFT" = yes; then echo peer >"$ADMIN/index.lock"; fi
+exit 1
+''')
+    hook.chmod(0o755)
+    command = 'worktree add -q --detach ../linked HEAD'
+    root = base/'linked'
+    r.env['DRAFT'] = 'no'
+    rejected = r.run(command, exe=FORI)
+    check(rejected.returncode != 0 and not root.exists() and not admin.exists(), 'leaked rejected checkout')
+    r.git('fsck --full --strict')
+    r.env['DRAFT'] = 'yes'
+    blocked = r.run(command, exe=FORI)
+    check(blocked.returncode == 128 and os.fsencode(admin) in blocked.stderr, ('missing recovery path', blocked.stderr))
+    check((admin/'index.lock').read_bytes() == b'peer\n' and (admin/'locked').is_file(), 'lost rejected draft')
+    check((root/'.git').is_file() and not (root/'one').exists(), 'incorrect rejected checkout state')
+
+
+def pending_checkout_peer(base, trace, table, event, change, reuse=False):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    if reuse:
+        root.mkdir()
+    receipt = base/'receipt'
+    r.env.update(PEER_GIT=str(GIT), DEST=str(root), ADMIN=str(admin), RECEIPT=str(receipt))
+    hook = r.dot/'hooks'/event
+    hook.parent.mkdir(exist_ok=True)
+    actions = {
+        'staged': 'echo saved >pending; peer add pending; echo local >pending',
+        'index': 'echo saved >pending; peer add pending; rm pending',
+        'busy': 'echo draft >"$ADMIN/index.lock"',
+        'marker': 'echo travel >"$ADMIN/locked"',
+        'backlink': 'echo moved >"$ADMIN/gitdir"',
+        'gitfile': 'echo moved >.git',
+        'common': 'echo moved >"$ADMIN/commondir"',
+        'head': 'peer update-ref HEAD HEAD^',
+        'private': 'peer update-ref refs/worktree/peer HEAD^; echo local >pending',
+    }
+    guard = 'cat >/dev/null\ntest "$1" = committed || exit 0\n' if event == 'reference-transaction' else ''
+    hook.write_text('#!/bin/sh\nset -e\n' + guard + '''test ! -e "$RECEIPT" || exit 0
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+''' + actions[change] + '\necho done >"$RECEIPT"\n')
+    hook.chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    check(receipt.read_bytes() == b'done\n', ('missed checkout peer', event, change))
+    check(result.returncode == 128 and b'retained' in result.stderr, (event, change, result.returncode, result.stderr))
+    check(not (root/'one').exists() and not (root/'two').exists(), 'published disputed checkout')
+    check(not list(base.glob('.fori-stage-*')), 'leaked private checkout')
+    reason = b'travel\n' if change == 'marker' else b'initializing\n'
+    check((admin/'locked').read_bytes() == reason, 'lost worktree protection')
+    if change in ('staged', 'private'):
+        check((root/'pending').read_bytes() == b'local\n', 'lost local edit')
+    if change in ('staged', 'index'):
+        check(r.git('show :pending', cwd=root) == b'saved', 'lost peer index')
+    if change == 'private':
+        check(r.git('rev-parse refs/worktree/peer', cwd=root).decode() == r.a, 'lost peer ref')
+    if change == 'busy':
+        check((admin/'index.lock').read_bytes() == b'draft\n', 'lost peer lock')
+        (admin/'index.lock').unlink()
+    # Restore only the deliberately changed pointer in this disposable repository.
+    pointers = {'gitfile': (root/'.git', b'gitdir: ' + os.fsencode(admin)),
+                'backlink': (admin/'gitdir', os.fsencode(root/'.git')), 'common': (admin/'commondir', b'../..')}
+    if change in pointers:
+        path, original = pointers[change]
+        check(path.read_bytes() == b'moved\n', 'overwrote changed worktree pointer')
+        path.write_bytes(original + b'\n')
+    check(r.git('rev-parse HEAD', cwd=root).decode() == (r.a if change == 'head' else r.b), 'wrong recovered HEAD')
+    r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
 def add_branch_retirement(base, trace, table, change):
     r = Repo(base, FORI, trace, table)
     root, offline = base/'held', base/'offline'
@@ -1788,6 +1906,14 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    for change in ('nothing', 'index', 'ref'):
+        pending_reset_rejected(base/'reset-veto'/change, trace, table, change)
+    pending_rejected(base/'pending'/'rejected', trace, table)
+    for event in ('reference-transaction', 'post-index-change'):
+        for change in ('staged', 'busy', 'marker', 'backlink', 'gitfile', 'common', 'head', 'private'):
+            pending_checkout_peer(base/'pending'/event/change, trace, table, event, change)
+        pending_checkout_peer(base/'pending'/event/'reuse', trace, table, event, 'staged', reuse=True)
+    pending_checkout_peer(base/'pending'/'index', trace, table, 'reference-transaction', 'index')
     for change in ('orphan', 'delete', 'move', 'alias', 'late'):
         add_branch_retirement(base/'branch'/change, trace, table, change)
     for force in (False, True):

@@ -19,6 +19,7 @@ pub(crate) struct Pending {
     lock: Option<fs::File>,
     link: Option<(PathBuf, fs::File)>,
     root: Option<(PathBuf, fs::File, bool)>,
+    fixed: Vec<(PathBuf, fs::Metadata, Vec<u8>)>,
     active: bool,
 }
 
@@ -37,7 +38,45 @@ impl Pending {
             || self.root.as_ref().is_none_or(|(path, file, _)| unchanged(path, file)),
             || self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file)),
             || self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file)),
-        )
+        ) && self.fixed.iter().all(|(path, meta, bytes)| fori_core::verify_file(path, meta, bytes).is_ok())
+    }
+
+    // A peer may edit a marker or pointer in place without replacing the pinned inode.
+    fn put_fixed(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        put(&path, &bytes)?;
+        let meta = path.symlink_metadata().map_err(|e| Error::io("inspect worktree metadata", &path, e))?;
+        self.fixed.push((path, meta, bytes));
+        Ok(())
+    }
+
+    fn vacant(&self) -> Result<()> {
+        let (root, _, _) = self.root.as_ref().ok_or_else(|| Error::invalid("missing worktree root"))?;
+        let inspect = |e| Error::io("inspect worktree", root, e);
+        for entry in fs::read_dir(root).map_err(inspect)? {
+            if entry.map_err(inspect)?.file_name() != ".git" {
+                return Err(Error::invalid("worktree destination no longer empty"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_checkout(&mut self, initial: bool, check_head: impl FnOnce() -> Result<()>) -> Result<()> {
+        let check = || {
+            if !self.owned() {
+                return Err(Error::invalid("worktree registration changed"));
+            }
+            self.vacant()?;
+            if Stamp::get(&self.dir.join("index.lock"))?.is_some()
+                || initial && Stamp::get(&self.dir.join("index"))?.is_some()
+            {
+                return Err(Error::invalid("worktree index already in use"));
+            }
+            check_head()
+        };
+        check().map_err(|e| {
+            self.active = false;
+            Error::invalid(format!("{e}; incomplete worktree registration retained at {}", self.dir.display()))
+        })
     }
 
     pub(crate) fn finish(mut self, locked: bool) -> Result<()> {
@@ -59,7 +98,9 @@ impl Drop for Pending {
             return;
         }
         if let Some((path, _)) = &self.link
-            && fs::remove_file(path).is_err()
+            && (self.vacant().is_err()
+                || !matches!(Stamp::get(&self.dir.join("index.lock")), Ok(None))
+                || fs::remove_file(path).is_err())
         {
             return;
         }
@@ -117,13 +158,14 @@ impl Pending {
     pub(crate) fn begin(common: &Path, basename: &OsStr, reason: &[u8]) -> Result<Self> {
         let dir = allocate(common, basename)?;
         let registration = pin(&dir)?;
-        let mut pending = Self { dir, registration, lock: None, link: None, root: None, active: true };
+        let mut pending =
+            Self { dir, registration, lock: None, link: None, root: None, fixed: Vec::new(), active: true };
         let lock = pending.dir.join("locked");
+        let mut bytes = reason.to_vec();
         if needs_lf(reason) {
-            put(&lock, &[reason, b"\n"].concat())?;
-        } else {
-            put(&lock, reason)?;
+            bytes.push(b'\n');
         }
+        pending.put_fixed(lock.clone(), bytes)?;
         pending.lock = Some(pin(&lock)?);
         Ok(pending)
     }
@@ -142,7 +184,7 @@ impl Pending {
         let root = path.canonicalize().map_err(|e| Error::io("resolve worktree", path, e))?;
         self.root = Some((root.clone(), pin(&root)?, existing.is_none()));
         mkdir(&self.dir.join("refs"))?;
-        put(&self.dir.join("commondir"), b"../..\n")?;
+        self.put_fixed(self.dir.join("commondir"), b"../..\n".to_vec())?;
         Ok(root)
     }
     // Finish the index and HEAD writes before any checked-out name becomes visible.
@@ -152,11 +194,7 @@ impl Pending {
         if !self.owned() || linked_dir(root)? != self.dir {
             return Err(Error::invalid("worktree changed during checkout"));
         }
-        for entry in fs::read_dir(root).map_err(inspect)? {
-            if entry.map_err(inspect)?.file_name() != ".git" {
-                return Err(Error::invalid("worktree destination no longer empty"));
-            }
-        }
+        self.vacant()?;
         let source = staged.directory_handle()?;
         if *created {
             // Publish the whole tree so renames don't invalidate the index's file ctimes.
@@ -189,8 +227,8 @@ impl Pending {
         Ok(())
     }
     pub(crate) fn connect(&mut self, link: PathBuf, backlink: &[u8], target: &[u8]) -> Result<()> {
-        put(&self.dir.join("gitdir"), &[backlink, b"\n"].concat())?;
-        put(&link, &[b"gitdir: ".as_slice(), target, b"\n"].concat())?;
+        self.put_fixed(self.dir.join("gitdir"), [backlink, b"\n"].concat())?;
+        self.put_fixed(link.clone(), [b"gitdir: ".as_slice(), target, b"\n"].concat())?;
         let handle = pin(&link)?;
         self.link = Some((link, handle));
         Ok(())

@@ -111,6 +111,35 @@ fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool>
     Ok(page.rows().next().is_some())
 }
 
+// A failed reset may leave only private metadata as evidence of another writer.
+fn check_failed_reset<H: HashKind>(
+    store: &dyn RefStore<H>,
+    objects: &fori_odb::ObjectStore<H>,
+    id: fori_core::Id<H>,
+    path: &Path,
+) -> Result<()> {
+    for prefix in [b"refs/worktree/".as_slice(), b"refs/bisect/", b"refs/rewritten/"] {
+        if has_refs(store, prefix)? {
+            return Err(Error::invalid("new worktree has private references"));
+        }
+    }
+    let snapshot = crate::stage::Snapshot::<H>::read(path)?;
+    if snapshot.metadata.is_some() {
+        let tree = revision::tree(objects, id, &mut Vec::new())?;
+        fori_diff::staged(
+            &crate::show::Trees::new(objects),
+            Some(tree),
+            &snapshot.index,
+            fori_diff::Intent::Show,
+            |_| Err(Error::invalid("new worktree has staged changes")),
+        )?;
+    }
+    if !snapshot.unchanged(path) {
+        return Err(Error::invalid("new worktree index changed"));
+    }
+    Ok(())
+}
+
 fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path) -> Result<()> {
     if !ctx.repo.config.boolean("advice.worktreeaddorphan", true)? {
         return Ok(());
@@ -652,7 +681,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         follow: Follow::NoDeref,
         message: b"",
     };
-    refs::publish_as(ctx, &*child_store, &[edit], &committer)?;
+    let check_head = || match (change, child_store.read(edit.name)?) {
+        (Change::Set(expected), Some(fori_refs::Target::Direct(actual, _))) if actual == expected => Ok(()),
+        (Change::Symbolic(expected), Some(fori_refs::Target::Symbolic(actual))) if actual == expected.as_bytes() => {
+            Ok(())
+        }
+        _ => Err(Error::invalid("worktree HEAD changed during checkout")),
+    };
+    if let Err(error) = refs::publish_as(ctx, &*child_store, &[edit], &committer) {
+        // A rejected transaction can still have run a hook in the visible registration.
+        pending.check_checkout(true, || {
+            if error.is_ref_published() || child_store.read(edit.name)?.is_some() {
+                return Err(Error::invalid(format!("worktree HEAD published despite failure: {error}")));
+            }
+            Ok(())
+        })?;
+        return Err(error);
+    }
+    pending.check_checkout(true, check_head)?;
     if orphan {
         let before =
             fori_refs::Target::Symbolic(branch_name.clone().ok_or_else(|| Error::invalid("missing orphan branch"))?);
@@ -668,6 +714,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             eprintln!("error: incomplete worktree retained and locked at {}", root.display());
             return Err(error);
         }
+        pending.check_checkout(true, check_head)?;
     }
     if let Some(bytes) = patterns {
         pending.sparse_patterns(&bytes)?;
@@ -676,7 +723,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         pending.config(&bytes)?;
     }
     if checkout {
-        let repo = if private.is_some() {
+        let repo = if let Some(refs_dir) = private.as_deref() {
             let repo = Repository::discover_with_ref_dirs(
                 &root,
                 &fori_repo::DiscoverOptions { overrides: &ctx.overrides, ..Default::default() },
@@ -688,7 +735,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         } else {
             Repository::discover(&root, &ctx.overrides)?
         };
-        if repo.layout.git_dir != dir || repo.layout.worktree.as_ref() != Some(&root) {
+        if repo.layout.git_dir != pending.dir() || repo.layout.worktree.as_ref() != Some(&root) {
             return Err(Error::invalid("new worktree registration changed"));
         }
         let mut child = Context {
@@ -722,8 +769,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             let status: Result<_> = (|| {
                 let staged = private.checkout()?;
                 child.repo.layout.worktree = Some(staged.path().to_owned());
-                let status = reset::run(&mut child, &options)?;
+                let status = reset::run(&mut child, &options);
                 child.repo.layout.worktree = Some(child.cwd.clone());
+                // Even a failed reset may have published its index and run post-index-change.
+                pending.check_checkout(false, || {
+                    check_head()?;
+                    if !matches!(status, Ok(ExitStatus::Success)) {
+                        check_failed_reset(&*child_store, &objects, id, &child.repo.layout.index_file)?;
+                    }
+                    Ok(())
+                })?;
+                let status = status?;
                 if status == ExitStatus::Success {
                     // Moving individual entries into an existing directory changes their ctimes.
                     let index =

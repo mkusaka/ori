@@ -3819,6 +3819,29 @@ def worktree_reuse(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_post_checkout(r):
+    seed(r)
+    r.env['PEER_GIT'] = r.git
+    r.write('.git/hooks/post-checkout', b'''#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+echo saved >pending
+"$PEER_GIT" -c core.hooksPath=/dev/null add pending
+echo local >pending
+''').chmod(0o755)
+    for name in ('new', 'existing'):
+        root = r.base / name
+        options = []
+        if name == 'existing':
+            root.mkdir()
+            options = ['--lock', '--reason', 'keep this checkout']
+        yield step('worktree', 'add', '-q', '--detach', '--relative-paths', *options, '../' + name)
+        assert (root / 'pending').read_bytes() == b'local\n'
+        assert r.setup('-C', '../' + name, 'show', ':pending') == b'saved\n'
+        assert (r.root / '.git/worktrees' / name / 'locked').exists() == bool(options)
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_failure(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntest "$1" != prepared\n')
@@ -6004,6 +6027,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-literal-registration': worktree_add_literal_registration,
          'worktree.add-invalid-names': worktree_add_invalid_names,
          'worktree.add-branch-errors': worktree_add_branch_errors,
+         'worktree.add-post-checkout': worktree_add_post_checkout,
          **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
             for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,
