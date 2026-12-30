@@ -203,7 +203,7 @@ impl Fixture {
                 "{usage:?}"
             );
         }
-        for name in ["update-ref", "symbolic-ref"] {
+        for name in ["update-ref", "symbolic-ref", "pack-refs", "tag"] {
             for flag in ["-h", "--help-all"] {
                 let help = |driver| -> Test<Output> {
                     Ok(self

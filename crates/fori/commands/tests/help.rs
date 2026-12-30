@@ -33,12 +33,12 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --find-object --merge-base --cached --staged -t",
         ),
         ("branch", "branch branch/change", "--html --man --info --no-all --no-remotes --set-upstream"),
-        ("tag", "tag", "--no-with --no-without"),
+        ("tag", "tag tag/options", ""),
         ("clone", "clone", ""),
     ];
     let literal = Regex::new(r#"(?:b|== )"(--[a-zA-Z0-9-]*[a-zA-Z0-9]|-[a-zA-Z0-9])(?:=|")"#)?;
     let short = Regex::new(r"b'([A-Za-z])'")?;
-    let add_flag = Regex::new(r#"b"([A-Za-z][a-z-]*)""#)?;
+    let bare_flag = Regex::new(r#"b"([A-Za-z][a-z-]*)""#)?;
     let spelling = Regex::new(r"^--?[a-zA-Z0-9-]+")?;
     let mut missing = BTreeSet::new();
     for (name, sources, excluded) in parsers {
@@ -86,23 +86,34 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         };
         for path in sources.split_ascii_whitespace() {
             let source = std::fs::read_to_string(format!("src/{path}.rs"))?;
-            if path == "add" {
-                // Flags returns bare letters and long_option consumes unprefixed names.
-                let (_, parser) = source.split_once("const NAMES:").ok_or("missing add option table")?;
-                let (table, parser) = parser.split_once("];").ok_or("incomplete add option table")?;
-                for flag in add_flag.captures_iter(table) {
+            if matches!(path, "add" | "tag/options") {
+                let tag = path == "tag/options";
+                let start = if tag { "const FLAGS:" } else { "const NAMES:" };
+                let (_, parser) = source.split_once(start).ok_or("missing option table")?;
+                let (table, parser) = parser.split_once("];").ok_or("incomplete option table")?;
+                for flag in bare_flag.captures_iter(table) {
                     let key = &flag[1];
                     check(&format!("--{key}"));
-                    if !matches!(key, "unified" | "inter-hunk-context") {
+                    let positive_only = if tag {
+                        matches!(key, "list" | "delete" | "verify" | "message" | "with" | "without")
+                    } else {
+                        matches!(key, "unified" | "inter-hunk-context")
+                    };
+                    if !positive_only {
                         check(&format!("--no-{key}"));
                     }
                 }
-                let (_, flags) = parser.split_once("match flag {").ok_or("missing add flag dispatch")?;
-                for flag in add_flag.captures_iter(flags.split("_ => {").next().unwrap_or_default()) {
-                    if flag[1].len() == 1 {
+                let (_, flags) = parser.split_once("match flag {").ok_or("missing flag dispatch")?;
+                let letters = if tag { &short } else { &bare_flag };
+                for flag in letters.captures_iter(flags.split("_ => {").next().unwrap_or_default()) {
+                    if flag[1].len() == 1 && !(tag && &flag[1] == "h") {
                         check(&format!("-{}", &flag[1]));
                     }
                 }
+            }
+            // The tag parser uses the table above; its dashed strings are parser controls and generated argv.
+            if path == "tag/options" {
+                continue;
             }
             // Stop before internal argv construction, unrelated commands and test fixtures.
             let end = match path {

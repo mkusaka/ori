@@ -365,6 +365,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             {
                 return crate::update_ref::usage(out, name == b"symbolic-ref");
             }
+            b"pack-refs" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
+                return crate::refs::pack_usage(out, "pack-refs");
+            }
+            b"tag" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
+                return crate::tag::usage(out, args.as_slice().first().is_some_and(|arg| arg == "--help-all"));
+            }
             b"show-ref" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
                 return crate::show_ref::usage(out, args.as_slice().first().is_some_and(|arg| arg == "--help-all"));
             }

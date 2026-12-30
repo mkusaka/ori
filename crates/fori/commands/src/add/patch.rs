@@ -359,9 +359,7 @@ pub(crate) fn plan<H: HashKind>(
         selected = manual::choose(ctx, pending, &mut input)?;
     }
     if !shown {
-        ctx.out
-            .write_all(if binary { b"Only binary files changed.\n" } else { b"No changes.\n" })
-            .map_err(output_error)?;
+        paint.error(ctx.out, &[if binary { b"Only binary files changed." } else { b"No changes." }])?;
     }
     if selected.is_empty() {
         return Ok(None);

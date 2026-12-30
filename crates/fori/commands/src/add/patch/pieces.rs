@@ -346,27 +346,60 @@ impl Pieces {
         self.current = if back { order.rev().find(pending) } else { order.find(pending) }
             .unwrap_or(if self.manual_files != 0 { 0 } else { self.hunks.len() });
     }
-    fn list(&self, out: &mut dyn Write) -> Result<()> {
-        for (index, p) in self.hunks.iter().enumerate() {
+    fn list(&self, out: &mut dyn Write, start: usize) -> Result<usize> {
+        let end = start.saturating_add(20).min(self.hunks.len());
+        for (index, p) in self.hunks.iter().enumerate().take(end).skip(start) {
             let marker = match p.answer {
                 Some(true) => '+',
                 Some(false) => '-',
                 None => ' ',
             };
             let mut lines = p.text.split(|&b| b == b'\n');
-            let range = lines.next().unwrap_or_default();
-            let range = range.strip_prefix(b"@@ ").and_then(|s| s.strip_suffix(b" @@")).unwrap_or(range);
+            let header = lines.next().unwrap_or_default();
+            let mut row = Vec::with_capacity(80);
+            for range in header.split(|&b| b == b' ').skip(1).take(2) {
+                row.push(b' ');
+                row.extend_from_slice(range);
+                if !range.contains(&b',') {
+                    row.extend_from_slice(b",1");
+                }
+            }
+            row.push(b' ');
+            row.resize(row.len().max(20), b' ');
             let summary = lines.find(|s| matches!(s.first(), Some(b'+' | b'-'))).unwrap_or_default();
-            writeln!(
-                out,
-                "{marker} {}:  {:19}{}",
-                index.saturating_add(1),
-                String::from_utf8_lossy(range),
-                String::from_utf8_lossy(summary)
-            )
-            .map_err(output_error)?;
+            row.extend_from_slice(summary.get(..80usize.saturating_sub(row.len())).unwrap_or(summary));
+            write!(out, "{marker}{:2}: ", index.saturating_add(1)).map_err(output_error)?;
+            out.write_all(&row).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
         }
-        Ok(())
+        Ok(end)
+    }
+    fn search(&self, out: &mut dyn Write, arg: &[u8]) -> Result<usize> {
+        let pattern = std::str::from_utf8(arg)
+            .map_err(|_| Error::invalid("invalid expression encoding"))
+            .and_then(crate::grep::pattern::message_expression)
+            .and_then(|pattern| {
+                regex::bytes::RegexBuilder::new(&pattern)
+                    .unicode(false)
+                    .build()
+                    .map_err(|_| Error::invalid("invalid regular expression"))
+            });
+        match pattern {
+            Ok(re) => {
+                // Search the current hunk first, then wrap, with line-local anchors.
+                for i in (self.current..self.hunks.len()).chain(0..self.current) {
+                    let text = &self.hunks.get(i).ok_or_else(invalid)?.text;
+                    if text
+                        .split_inclusive(|&b| b == b'\n')
+                        .any(|line| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)))
+                    {
+                        return Ok(i);
+                    }
+                }
+                self.paint.error(out, &[b"No hunk matches the given pattern"])?;
+            }
+            Err(e) => self.paint.error(out, &[b"Malformed search regexp ", arg, b": ", e.to_string().as_bytes()])?,
+        }
+        Ok(self.current)
     }
     pub(crate) fn ask(&mut self, out: &mut dyn Write, input: &mut impl BufRead) -> Result<Step> {
         let mut print = true;
@@ -420,77 +453,72 @@ impl Pieces {
             out.write_all(colours.reset()).map_err(output_error)?;
             let Some(line) = read(out, input)? else { return Ok(Step::Quit) };
             print = true;
-            let Some((&key, arg)) = line.trim_ascii().split_first() else {
+            let Some((&key, arg)) = line.split_first() else {
                 print = false;
                 continue;
             };
-            let arg = arg.trim_ascii();
+            // Whitespace is input, not permission to accept a padded decision.
+            if !arg.is_empty() && !matches!(key, b'g' | b'G' | b'/') {
+                self.paint.error(out, &[b"Only one letter is expected, got '", &line, b"'"])?;
+                print = false;
+                continue;
+            }
             let key = match key {
-                b'Y' | b'N' | b'A' | b'D' | b'Q' if self.manual_files != 0 => key.to_ascii_lowercase(),
+                b'Y' | b'N' | b'A' | b'D' | b'Q' => key.to_ascii_lowercase(),
                 _ => key,
             };
             match key {
-                b'g' | b'/' if n > 1 => {
-                    let reply;
-                    let arg = if arg.is_empty() {
-                        if key == b'g' {
-                            self.list(out)?;
-                            out.write_all(b"go to which hunk? ").map_err(output_error)?;
-                        } else {
-                            out.write_all(b"search for regex? ").map_err(output_error)?;
+                b'g' if n > 1 => {
+                    let mut number = arg.trim_ascii().to_vec();
+                    let mut start = self.current.saturating_sub(10).max(usize::from(self.mode));
+                    while number.is_empty() {
+                        start = self.list(out, start)?;
+                        let more = if start < n { " (<ret> to see more)" } else { "" };
+                        write!(out, "go to which hunk{more}? ").map_err(output_error)?;
+                        let Some(raw) = read(out, input)? else { return Ok(Step::Quit) };
+                        number = raw;
+                    }
+                    let number = number.trim_ascii();
+                    print = false;
+                    match std::str::from_utf8(number).ok().and_then(|s| s.parse::<i128>().ok()) {
+                        Some(i) if i > 0 && i <= n as i128 => {
+                            let target = usize::try_from(i).map_err(|_| invalid())?.saturating_sub(1);
+                            print = target != self.current;
+                            self.current = target;
                         }
+                        Some(_) => self.paint.error(out, &[format!("Sorry, only {n} hunks available.").as_bytes()])?,
+                        None => self.paint.error(out, &[b"Invalid number: '", number, b"'"])?,
+                    }
+                }
+                b'/' if n > 1 => {
+                    let reply;
+                    let pattern = if arg.is_empty() {
+                        out.write_all(b"search for regex? ").map_err(output_error)?;
                         let Some(raw) = read(out, input)? else { return Ok(Step::Quit) };
                         reply = raw;
-                        reply.trim_ascii()
+                        &reply[..]
                     } else {
                         arg
                     };
-                    let target = if key == b'g' {
-                        std::str::from_utf8(arg)
-                            .ok()
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .and_then(|i| i.checked_sub(1))
-                            .filter(|&i| i < n)
-                    } else {
-                        std::str::from_utf8(arg).ok().and_then(|s| regex::bytes::Regex::new(s).ok()).and_then(|re| {
-                            (ordinal..n)
-                                .chain(0..ordinal)
-                                .find(|&i| self.hunks.get(i).is_some_and(|p| re.is_match(&p.text)))
-                        })
-                    };
-                    if let Some(i) = target {
-                        self.current = i;
-                    } else {
-                        out.write_all(b"No hunk matches.\n").map_err(output_error)?;
-                        print = false;
-                    }
-                }
-                _ if !arg.is_empty() => {
-                    writeln!(out, "Only one letter is expected, got '{}'", String::from_utf8_lossy(line.trim_ascii()))
-                        .map_err(output_error)?;
-                    print = false;
+                    let target = if pattern.is_empty() { self.current } else { self.search(out, pattern)? };
+                    print = target != self.current;
+                    self.current = target;
                 }
                 b'y' | b'n' | b'a' | b'd' => {
                     let accept = matches!(key, b'y' | b'a');
                     let previous = self.current;
                     let rest = matches!(key, b'a' | b'd');
-                    if !rest || self.manual_files == 0 {
-                        self.hunks.get_mut(self.current).ok_or_else(invalid)?.answer = Some(accept);
-                    }
                     if rest {
                         for p in self.hunks.iter_mut().skip(self.current) {
                             p.answer.get_or_insert(accept);
                         }
+                    } else {
+                        self.hunks.get_mut(self.current).ok_or_else(invalid)?.answer = Some(accept);
                     }
                     self.advance(false);
                     print = self.current != previous;
                 }
-                b'>' | b'<' if self.manual_files == 1 => {
-                    let direction = if key == b'>' { "next" } else { "previous" };
-                    writeln!(out, "No {direction} file").map_err(output_error)?;
-                    print = false;
-                }
-                b'>' | b'<' if self.manual_files > 1 => {
+                b'>' | b'<' if options.contains(char::from(key)) => {
                     self.backwards = key == b'<';
                     return Ok(Step::Done);
                 }
@@ -506,10 +534,6 @@ impl Pieces {
                     out.write_all(colours.reset()).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
                     self.hunks.splice(self.current..ordinal, parts);
                 }
-                b's' => {
-                    out.write_all(b"Sorry, cannot split this hunk\n").map_err(output_error)?;
-                    print = false;
-                }
                 b'p' | b'P' => (),
                 b'?' => {
                     let action = self.prompt.split_whitespace().next().unwrap_or("accept").to_ascii_lowercase();
@@ -520,7 +544,11 @@ impl Pieces {
                     }
                     .and_then(|start| self.prompt.get(start..))
                     .unwrap_or_default();
+                    let help = colours.slot("help", b"\x1b[1;31m");
+                    let reset = if help.is_empty() { b"" } else { colours.reset() };
+                    out.write_all(help).map_err(output_error)?;
                     write!(out, "y - {action} this hunk{destination}\nn - do not {action} this hunk{destination}\nq - quit; do not {action} this hunk or any of the remaining ones\na - {action} this hunk and all later hunks in the file\nd - do not {action} this hunk or any of the later hunks in the file\n").map_err(output_error)?;
+                    out.write_all(reset).map_err(output_error)?;
                     for (option, text) in [
                         ('j', "go to the next undecided hunk, roll over at the bottom"),
                         ('J', "go to the next hunk, roll over at the bottom"),
@@ -530,26 +558,44 @@ impl Pieces {
                         ('/', "search for a hunk matching the given regex"),
                         ('s', "split the current hunk into smaller hunks"),
                         ('e', "manually edit the current hunk"),
+                        ('p', "print the current hunk"),
+                        ('P', "print the current hunk using the pager"),
+                        ('>', "go to the next file, roll over at the bottom"),
+                        ('<', "go to the previous file, roll over at the top"),
+                        ('?', "print help"),
                     ] {
-                        if options.contains(option) {
-                            writeln!(out, "{option} - {text}").map_err(output_error)?;
+                        if option == '?' || options.contains(option) {
+                            out.write_all(help).map_err(output_error)?;
+                            write!(out, "{option} - {text}").map_err(output_error)?;
+                            out.write_all(reset).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
                         }
                     }
-                    out.write_all(b"p - print the current hunk\nP - print the current hunk using the pager\n")
-                        .map_err(output_error)?;
-                    if self.manual_files > 1 {
-                        out.write_all(b"> - go to the next file, roll over at the bottom\n< - go to the previous file, roll over at the top\n").map_err(output_error)?;
-                    }
-                    out.write_all(b"? - print help\n").map_err(output_error)?;
                     if self.manual_files != 0 && self.hunks.iter().all(|p| p.answer.is_some()) {
                         let yes = self.hunks.iter().filter(|p| p.answer == Some(true)).count();
-                        writeln!(out, "HUNKS SUMMARY - Hunks: {n}, USE: {yes}, SKIP: {}\n", n.saturating_sub(yes))
+                        out.write_all(help).map_err(output_error)?;
+                        writeln!(out, "HUNKS SUMMARY - Hunks: {n}, USE: {yes}, SKIP: {}", n.saturating_sub(yes))
                             .map_err(output_error)?;
+                        out.write_all(reset).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
                     }
                     print = false;
                 }
                 _ => {
-                    writeln!(out, "Unknown command '{}' (use '?' for help)", char::from(key)).map_err(output_error)?;
+                    let message: &[u8] = match key {
+                        b'>' if self.manual_files != 0 => b"No next file",
+                        b'<' if self.manual_files != 0 => b"No previous file",
+                        b'K' | b'J' => b"No other hunk",
+                        b'k' | b'j' => b"No other undecided hunk",
+                        b'g' => b"No other hunks to goto",
+                        b'/' => b"No other hunks to search",
+                        b's' => b"Sorry, cannot split this hunk",
+                        b'e' => b"Sorry, cannot edit this hunk",
+                        _ => {
+                            self.paint.error(out, &[b"Unknown command '", &line, b"' (use '?' for help)"])?;
+                            print = false;
+                            continue;
+                        }
+                    };
+                    self.paint.error(out, &[message])?;
                     print = false;
                 }
             }
@@ -563,6 +609,12 @@ fn read(out: &mut dyn Write, input: &mut impl BufRead) -> Result<Option<Vec<u8>>
     let n = input.take(4097).read_until(b'\n', &mut line).map_err(|e| Error::io("read answer", "stdin", e))?;
     if n > 4096 {
         return Err(Error::invalid("answer too long"));
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
     }
     Ok((n > 0).then_some(line))
 }

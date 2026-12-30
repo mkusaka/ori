@@ -65,6 +65,13 @@ impl Paint {
         }
         Some(out)
     }
+    pub(super) fn error(&self, out: &mut dyn Write, parts: &[&[u8]]) -> Result<()> {
+        out.write_all(self.interactive.slot("error", b"\x1b[1;31m")).map_err(output_error)?;
+        for part in parts {
+            out.write_all(part).map_err(output_error)?;
+        }
+        out.write_all(self.interactive.reset()).and_then(|()| out.write_all(b"\n")).map_err(output_error)
+    }
     pub(super) fn enabled(&self) -> bool {
         self.diff.enabled()
     }
