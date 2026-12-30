@@ -152,11 +152,9 @@ fn visit<H: HashKind>(
     let manifest = mapping::load(ctx, &snapshot)?;
     let modules = mapping::by_path(&manifest)?;
     let mut selection = Selection::new(ctx, paths)?;
-    for slot in snapshot.index.slots() {
+    let Some(slots) = selection.gitlinks(&snapshot.index, paths)? else { return Ok(false) };
+    for slot in slots {
         let entry = snapshot.index.entry(slot)?;
-        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
-            continue;
-        }
         if entry.stage != 0 {
             return Err(Error::unsupported("absorb unmerged submodule"));
         }
@@ -257,7 +255,7 @@ fn visit<H: HashKind>(
         }
         plan.push(Migration { source, target, config, replacement, display: rev_parse::relative(top, &dir), nested });
     }
-    selection.matched(paths)
+    Ok(true)
 }
 
 impl Migration {

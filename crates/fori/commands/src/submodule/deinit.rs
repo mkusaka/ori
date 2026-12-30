@@ -21,29 +21,39 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
     let mut force = false;
     let mut all = false;
     let mut paths = Vec::new();
     let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    for arg in iter.by_ref() {
         match arg.as_bytes() {
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
             b"--all" => all = true,
-            b"--" => {
-                paths.extend(iter.cloned());
-                break;
+            b"--" => break,
+            a if a.starts_with(b"-") => return super::options::usage(),
+            _ => {
+                paths.push(arg.clone());
+                if !helper {
+                    break;
+                }
             }
-            a if a.starts_with(b"-") => return Err(Error::unsupported("submodule deinit option")),
-            _ => paths.push(arg.clone()),
         }
     }
+    paths.extend(iter.cloned());
     if !all && paths.is_empty() {
         return Err(Error::invalid("Use '--all' if you really want to deinitialize all submodules"));
     }
     if all && !paths.is_empty() {
-        eprintln!("error: pathspec and --all are incompatible");
+        eprintln!(
+            "error: pathspec and --all are incompatible
+usage: git submodule deinit [--quiet] [-f | --force] [--all | [--] [<path>...]]
+
+    -q, --[no-]quiet      suppress submodule status output
+    -f, --[no-]force      remove submodule working trees even if they contain local changes
+    --[no-]all            unregister all submodules\n"
+        );
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
@@ -58,6 +68,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let manifest = mapping::load(ctx, &snapshot)?;
     let modules = mapping::by_path(&manifest)?;
     let mut selection = Selection::new(ctx, paths)?;
+    let Some(links) = selection.gitlinks(&snapshot.index, paths)? else { return Ok(ExitStatus::Failure) };
     let mut staged = std::collections::HashSet::new();
     if !force {
         let head = revision::head::<H>(&ctx.repo.layout)?;
@@ -77,11 +88,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let (original, _) = sync::read(&config_path)?;
     let mut config = original.clone();
     let mut new = Vec::new();
-    for slot in snapshot.index.slots() {
+    for slot in links {
         let entry = snapshot.index.entry(slot)?;
-        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
-            continue;
-        }
         if entry.stage != 0 {
             return Err(Error::unsupported("deinit unmerged submodule"));
         }
@@ -193,9 +201,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 }
             }
         }
-    }
-    if !selection.matched(paths)? {
-        return Ok(ExitStatus::Failure);
     }
     // Even creating and dropping a lock changes directory timestamps. All
     // unsupported cases must be resolved before acquiring the first one.

@@ -2937,6 +2937,68 @@ def module_deinit_empty(r):
     assert b'worktree =' not in (r.root / '.git/modules/sub/config').read_bytes()
 
 
+def module_deinit_operands(r):
+    registered_child(r)
+    r.write('sub/a', b'staged')
+    r.setup('-C', 'sub', 'add', 'a')
+    r.write('sub/a', b'local')
+    r.write('sub/untracked', b'keep')
+    files = [r.root / name for name in ('.git/config', '.git/modules/sub/config', '.git/modules/sub/index',
+                                        'sub/.git', 'sub/a', 'sub/untracked')]
+    original = [(p.stat().st_ino, p.read_bytes()) for p in files]
+    for args in [('sub', '--force'), ('sub', '-f'), ('sub', '--'), ('--force', 'sub', '-q'),
+                 ('-f', '--', 'sub', '--force'), ('--all', 'sub'), ('--invalid',), ('--force', 'sub', 'missing')]:
+        yield step('submodule', 'deinit', *args)
+        assert [(p.stat().st_ino, p.read_bytes()) for p in files] == original
+    assert r.setup('-C', 'sub', 'show', ':a') == b'staged'
+    yield step('submodule', '-q', '--quiet', 'deinit', '--force', '--', 'sub')
+    assert not list((r.root / 'sub').iterdir())
+
+
+def module_deinit_helper(r):
+    registered_child(r)
+    r.write('sub/loose', b'keep')
+    yield step('submodule', 'deinit', 'sub', '--force')
+    assert (r.root / 'sub/loose').read_bytes() == b'keep'
+    # Direct parse-options callers can intermix options and paths until an explicit separator.
+    yield step('submodule--helper', 'deinit', '--', 'sub', '--force')
+    assert (r.root / 'sub/loose').read_bytes() == b'keep'
+    yield step('submodule--helper', 'deinit', 'sub', '--force')
+    assert not list((r.root / 'sub').iterdir())
+
+
+def module_path_operands(r):
+    registered_child(r)
+    r.setup('config', 'submodule.sub.url', '../keep')
+    r.setup('-C', 'sub', 'config', 'remote.origin.url', '../also-keep')
+    for args in [('sync', 'sub', '--recursive'), ('sync', 'sub', '--quiet'), ('status', 'sub', '-q'),
+                 ('status', 'sub', '--cached'), ('status', '--', 'sub', '--'), ('--cached', 'sync', 'sub'),
+                 ('--quiet', '--cached', 'status', 'sub'), ('--cached', 'summary', '--files')]:
+        yield step('submodule', *args)
+        assert r.setup('config', 'submodule.sub.url') == b'../keep\n'
+        assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == b'../also-keep\n'
+    r.setup('config', '--remove-section', 'submodule.sub')
+    for args in [('sub', '--quiet'), ('--recursive', 'sub'), ('sub', '--')]:
+        yield step('submodule', 'init', *args)
+        assert r.call(r.git, ['config', 'submodule.sub.url'])[0] == 1
+    yield step('submodule', '--quiet', '-q', 'init', '--', 'sub')
+    assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/child')
+
+
+def module_edit_operands(r):
+    registered_child(r)
+    manifest = r.root / '.gitmodules'
+    original = manifest.read_bytes()
+    for args in [('set-branch', 'sub', '-b', 'other'), ('set-branch', '-d', '-btopic', 'sub'),
+                 ('set-branch', '-b'), ('set-branch', '-b', 'topic', 'sub', '-q'),
+                 ('set-url', 'sub', '../other', '--quiet'), ('set-url', 'sub')]:
+        yield step('submodule', *args)
+        assert manifest.read_bytes() == original
+    yield step('submodule', '-q', '-q', 'set-branch', '-bother', '-btopic', '--', 'sub')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch') == b'topic\n'
+    assert r.setup('show', ':.gitmodules') == original
+
+
 def module_deinit_dirty(r):
     registered_child(r)
     # Isolate mtime precision from the wall-clock second of the rewrite.
@@ -3928,6 +3990,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.deinit-embedded': module_deinit_embedded,
          'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
+         'submodule.deinit-operands': module_deinit_operands,
+         'submodule.deinit-helper': module_deinit_helper,
+         'submodule.path-operands': module_path_operands,
+         'submodule.edit-operands': module_edit_operands,
          'submodule.deinit-dirty': module_deinit_dirty,
          'submodule.absorb-linked': module_absorb_linked,
          'submodule.new-layout': module_new_layout,

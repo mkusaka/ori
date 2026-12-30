@@ -25,8 +25,8 @@ struct Summary {
     limit: usize,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Summary { for_status: false, cached: false, files: false, limit: usize::MAX };
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], cached: bool) -> Result<ExitStatus> {
+    let mut opts = Summary { for_status: false, cached, files: false, limit: usize::MAX };
     let mut iter = args.iter();
     let mut paths = Vec::new();
     let mut literal = false;
