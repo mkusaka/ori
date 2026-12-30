@@ -406,6 +406,37 @@ fi
     print('reftable' if table else 'files', 'protected branch prune PASS', flush=True)
 
 
+def competing_pack_depth(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('clone -q . ../source')
+    r.git('-C ../source branch old')
+    r.git('-C ../source commit --allow-empty -qm next')
+    next_tip = r.git('-C ../source rev-parse HEAD')
+    gate = r.base/'gate'
+    gate.write_bytes(b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git fetch -q --depth=1 --no-write-fetch-head ../source old
+cp .git/shallow ../accepted
+exec git upload-pack --stateless-rpc "$@"
+''')
+    gate.chmod(0o755)
+    result = r.run('fetch-pack --upload-pack=../gate --shallow-exclude=old ../source HEAD', exe=cli)
+    assert result.returncode == 128 and b'shallow file changed' in result.stderr, result
+    shallow = r.dot/'shallow'
+    assert shallow.read_bytes() == (base/'accepted').read_bytes() == r.b.encode()+b'\n'
+    assert not (r.dot/'FETCH_HEAD').exists() and not (r.dot/'shallow.lock').exists()
+    assert not list(r.packs.glob('*.keep'))
+    r.git('fsck --full --strict')
+    retry = r.run('fetch-pack --shallow-exclude=old ../source HEAD', exe=cli)
+    assert retry.returncode == 0 and retry.stdout == next_tip+b' HEAD\n', retry
+    assert next_tip in shallow.read_bytes().splitlines()
+    assert r.git('rev-list --count '+next_tip.decode()) == b'1'
+    r.git('fsck --full --strict')
+    print('reftable' if table else 'files', 'fetch-pack retained peer boundary; clean retry PASS', flush=True)
+
+
 def shallow_retry(base, cli):
     base.mkdir()
     trace = overlap.build_trace(base, io_errors=True)
@@ -480,6 +511,7 @@ def check(base, cli):
     locked_submodule_head(base/'locked-child', cli, trace)
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
+        competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)

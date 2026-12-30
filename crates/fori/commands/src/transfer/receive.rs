@@ -539,6 +539,10 @@ fn receive<H: HashKind>(
             }
         }
         wants.retain(|id| literal.remove(id));
+    } else if !advertised.is_empty() && wants.len() < advertised.len() {
+        // Probe closure once per ID, but send one wire want per selected name.
+        let missing: std::collections::HashSet<_> = wants.drain(..).collect();
+        wants.extend(advertised.iter().map(|(_, id)| *id).filter(|id| missing.contains(id)));
     }
     if options.receive.fix_thin {
         session.request_thin();
@@ -637,7 +641,7 @@ fn receive<H: HashKind>(
             }
         }
     }
-    if named || options.refetch {
+    if named || options.refetch || !advertised.is_empty() {
         wants.sort_unstable();
         wants.dedup();
     }
