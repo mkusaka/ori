@@ -1019,6 +1019,48 @@ def destination_peer(base, trace, table, command, change):
     print('Verified destination peer', 'reftable' if table else 'files', command, change, flush=True)
 
 
+def registration_access_peer(r, command, args):
+    admin = r.dot/'worktrees'
+    files = [r.dot/'config', admin/'held/index', admin/'held/gitdir']
+    if command == 'move':
+        files.append(r.base/'source/.git')
+
+    def snapshot():
+        return [(p.stat().st_ino, p.read_bytes()) for p in files]
+
+    original = snapshot()
+    tables = admin/'held/reftable'
+    if command == 'add' and tables.is_dir():
+        mode = tables.stat().st_mode
+        try:
+            tables.chmod(0o555)
+            if not os.access(tables, os.W_OK):
+                result = r.run('worktree add -f --relative-paths -b trial ../held HEAD', exe=FORI)
+                check(result.returncode == 128 and snapshot() == original, result.stderr)
+                check(not r.git('branch --list trial'), 'created branch before reserving private refs')
+        finally:
+            tables.chmod(mode)
+    mode = admin.stat().st_mode
+    try:
+        admin.chmod(0o555)
+        if os.access(admin, os.W_OK):
+            return  # Privileged users can still rename entries.
+        admin.chmod(mode)
+        gate = r.base/'access'
+        gate.mkdir()
+        result = r.overlap(args, 'after-create worktrees/held/index.lock', 'rev-parse HEAD',
+                           pause_candidate=True, held=['worktrees/held/gitdir.lock', 'worktrees/held/index.lock'],
+                           receipt=lambda: admin.chmod(0o555), success=(False, True), gate_dir=gate)
+        check(result == (128, 0) and not r.errors, (command, result, r.errors))
+        check(snapshot() == original, 'changed config or registration after losing parent access')
+        check(not (r.base/'held').exists(), 'published checkout after losing parent access')
+    finally:
+        admin.chmod(mode)
+    check(not list(r.dot.rglob('*.lock')), 'leaked registration lock')
+    check(r.git('-C ../offline show :pending') == b'private staging', 'lost private staging')
+    r.git('fsck --full --strict')
+
+
 def relative_format_peer(base, trace, table, command, enabled=False):
     r = Repo(base, FORI, trace, table)
     if enabled:
@@ -1041,6 +1083,8 @@ def relative_format_peer(base, trace, table, command, enabled=False):
         argv = 'worktree move -f --relative-paths ../source ../held'
     else:
         argv = 'worktree add -f --relative-paths --detach ../held HEAD'
+    if not enabled:
+        registration_access_peer(r, command, argv)
     peer = 'config extensions.relativeWorktrees false' if enabled else 'config worktree.useRelativePaths false'
     result = r.overlap(argv, 'after-create worktrees/held/index.lock', peer,
                        pause_candidate=True, held=['worktrees/held/gitdir.lock', 'worktrees/held/index.lock'],

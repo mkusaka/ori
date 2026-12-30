@@ -32,6 +32,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_move_preflight()?;
         Fixture::new(hash)?.worktree_search_parent()?;
         Fixture::new(hash)?.worktree_blocked_destination()?;
+        Fixture::new(hash)?.worktree_cross_device()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -824,8 +825,21 @@ echo post >>.git/seen"#,
         refuse(&moved)?;
         assert_eq!(fs::read(self.dir.join(".git/config.lock"))?, b"peer\n");
         fs::remove_file(self.dir.join(".git/config.lock"))?;
+        let admin = self.dir.join(".git/worktrees");
+        let fresh = ["add", "--relative-paths", "-B", "saved", "parent/fresh", "HEAD"];
+        fs::rename(&admin, self.dir.join(".git/saved-trees"))?;
+        symlink("saved-trees", &admin)?;
+        refuse(&fresh)?;
+        assert!(!parent.join("fresh").exists());
+        assert!(admin.is_symlink());
+        fs::remove_file(&admin)?;
+        fs::rename(self.dir.join(".git/saved-trees"), &admin)?;
         for (name, args) in [
-            ("parent", reset.as_slice()),
+            (".git/worktrees", reset.as_slice()),
+            (".git/worktrees", &moved),
+            (".git/worktrees", &fresh),
+            (".git/worktrees/held", &reset),
+            ("parent", &reset),
             ("parent", &moved),
             ("from", &moved),
             ("from/source", &moved),
@@ -846,6 +860,65 @@ echo post >>.git/seen"#,
         fs::remove_dir(target)?;
         self.driver(&["worktree", "repair", "offline"])?;
         assert_eq!(self.setup(&["-C", "offline", "show", ":pending"])?.stdout, b"private staging\n");
+        Ok(())
+    }
+
+    fn worktree_cross_device(&self) -> Test {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let other = std::path::Path::new("/dev/shm");
+        if !other.is_dir() || other.metadata()?.dev() == self.dir.metadata()?.dev() {
+            return Ok(());
+        }
+        let dir = other.join(self.dir.file_name().ok_or("missing fixture name")?);
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        let temp = Self { dir, git: self.git.clone() };
+        let target = temp.dir.join("held");
+        let name = target.to_str().ok_or("invalid fixture path")?;
+        self.setup(&["worktree", "add", "-q", "--detach", name])?;
+        self.setup(&["worktree", "add", "-q", "--detach", "source"])?;
+        temp.write("held/pending", b"staged\n")?;
+        self.setup(&["-C", name, "add", "pending"])?;
+        let offline = temp.dir.join("offline");
+        fs::rename(&target, &offline)?;
+        let snapshot = || -> Test<Vec<_>> {
+            [".git/config", ".git/worktrees/held/index", ".git/worktrees/held/gitdir", "source/.git"]
+                .map(|p| {
+                    let file = self.dir.join(p);
+                    Ok((file.metadata()?.ino(), fs::read(file)?))
+                })
+                .into_iter()
+                .collect()
+        };
+        let before = snapshot()?;
+        let out = self.command(true)?.args(["worktree", "move", "-f", "--relative-paths", "source", name]).output()?;
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert_eq!(snapshot()?, before);
+        assert!(!target.exists());
+        // A writable empty root is insufficient if neither staging location works.
+        fs::create_dir(&target)?;
+        fs::set_permissions(&temp.dir, fs::Permissions::from_mode(0o500))?;
+        let blocked = rustix::fs::access(&temp.dir, rustix::fs::Access::WRITE_OK).is_err();
+        let mut cmd = self.command(true)?;
+        let result =
+            blocked.then(|| cmd.args(["worktree", "add", "-f", "--relative-paths", "--detach", name]).output());
+        fs::set_permissions(&temp.dir, fs::Permissions::from_mode(0o700))?;
+        if let Some(result) = result {
+            let out = result?;
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            assert_eq!(snapshot()?, before);
+        }
+        fs::remove_dir(&target)?;
+        fs::rename(offline, &target)?;
+        assert_eq!(self.setup(&["-C", name, "show", ":pending"])?.stdout, b"staged\n");
+        // Moving between siblings does not require the metadata to be on their device.
+        let next = temp.dir.join("next");
+        self.driver(&["worktree", "move", name, next.to_str().ok_or("invalid fixture path")?])?;
+        assert_eq!(temp.setup(&["-C", "next", "show", ":pending"])?.stdout, b"staged\n");
         Ok(())
     }
 

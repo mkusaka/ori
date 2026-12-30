@@ -545,7 +545,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             // Check lock availability before creating or resetting a branch.
             crate::config::set_local_checked(ctx, &[crate::config::LocalPair::Check(b"core.repositoryformatversion")])?;
         }
-        candidate.verify_add(stage)?;
+        candidate.verify_add(&ctx.repo.layout, stage, parent)?;
         let status = branch::run(ctx, &branch_args)?;
         if status != ExitStatus::Success {
             return Ok(status);
@@ -555,16 +555,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let common = &ctx.repo.layout.common_dir;
     let stale = candidate.reserve()?;
-    candidate.verify_add(stage)?;
+    let verify = || candidate.verify_add(&ctx.repo.layout, stage, parent);
+    verify()?;
     if let Some(format) = format {
         format.enable(ctx)?;
     }
     if let Some(stale) = stale {
-        stale.erase_if(|| candidate.verify_add(stage).map(drop))?;
+        stale.erase_if(|| verify().map(drop))?;
     }
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;
-    let existing = candidate.verify_add(stage)?;
+    let (existing, staging_parent) = verify()?;
     let reuse_root = existing.is_some();
     let root = pending.prepare(parent, &path, existing)?;
     drop(candidate);
@@ -666,7 +667,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             if quiet {
                 options.push(OsString::from("-q"));
             }
-            let private = crate::effects::claim::Claimed::create(parent)?;
+            let private = crate::effects::claim::Claimed::create(staging_parent)?;
             let status: Result<_> = (|| {
                 let staged = private.checkout()?;
                 child.repo.layout.worktree = Some(staged.path().to_owned());

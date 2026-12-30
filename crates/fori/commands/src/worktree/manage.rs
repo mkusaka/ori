@@ -7,7 +7,7 @@ use crate::stage::Snapshot;
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -162,6 +162,12 @@ impl<'a> Candidate<'a> {
             if wt.dir == ctx.repo.layout.git_dir || canonical(&wt.dir)? != wt.dir {
                 return Err(Error::invalid("unsafe worktree registration"));
             }
+            // Retirement needs pointer/index locks and a rename into private common storage.
+            writable(&wt.dir)?;
+            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+                writable(&wt.dir.join("reftable"))?;
+            }
+            retirement_parent(&ctx.repo.layout.common_dir)?;
             Some(Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?)
         } else {
             None
@@ -173,12 +179,31 @@ impl<'a> Candidate<'a> {
         self.stale.take().map(|plan| plan.reserve(self.force)).transpose()
     }
 
-    pub(super) fn verify_add(&self, stage: bool) -> Result<Option<fs::Metadata>> {
-        if self.existing.is_some() {
-            writable(&self.root)?;
+    pub(super) fn verify_add<'p>(
+        &self,
+        layout: &'p fori_repo::Layout,
+        stage: bool,
+        parent: &'p Path,
+    ) -> Result<(Option<fs::Metadata>, &'p Path)> {
+        let common = &layout.common_dir;
+        registration_parent(common)?;
+        if layout.ref_payload.is_some() {
+            registration_parent(layout.ref_dirs().1)?;
         }
-        // A full checkout stages beside the root, even when reusing it.
-        self.verify(stage || self.existing.is_none())
+        let existing = self.verify(self.existing.is_none())?;
+        if let Some(root) = &existing {
+            writable(&self.root)?;
+            // Existing roots receive individual entries. The private checkout can
+            // live elsewhere, provided the final renames stay on one device.
+            if stage && (device(parent)? != root.dev() || writable(parent).is_err()) {
+                writable(common)?;
+                if device(common)? != root.dev() {
+                    return Err(Error::invalid("no same-device worktree staging directory"));
+                }
+                return Ok((existing, common));
+            }
+        }
+        Ok((existing, parent))
     }
 
     fn verify(&self, write_parent: bool) -> Result<Option<fs::Metadata>> {
@@ -205,6 +230,29 @@ impl<'a> Candidate<'a> {
             _ => Err(changed()),
         }
     }
+}
+
+fn device(dir: &Path) -> Result<u64> {
+    dir.metadata().map(|m| m.dev()).map_err(|e| Error::io("inspect worktree directory", dir, e))
+}
+
+fn registration_parent(common: &Path) -> Result<()> {
+    let parent = common.join("worktrees");
+    match parent.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => writable(&parent),
+        Ok(_) => Err(Error::invalid("unsafe worktrees directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => writable(common),
+        Err(e) => Err(Error::io("inspect worktrees directory", parent, e)),
+    }
+}
+
+fn retirement_parent(common: &Path) -> Result<()> {
+    registration_parent(common)?;
+    writable(common)?;
+    if device(common)? != device(&common.join("worktrees"))? {
+        return Err(Error::invalid("cannot retire a worktree across devices"));
+    }
+    Ok(())
 }
 
 fn writable(dir: &Path) -> Result<()> {
@@ -541,16 +589,30 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         let mut candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
         let source = OwnedRegistration::take(wt, registration, force)?;
         let stale = candidate.reserve()?;
+        let retiring = stale.is_some();
         let target = &candidate.root;
         let (backlink, link) = super::add::links(relative, target, &wt.dir);
         let expected = [b"gitdir: ".as_slice(), &link].concat();
         let verify = || {
-            writable(wt.root.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?)?;
+            let from = wt.root.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
+            let to = target.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
+            writable(from)?;
+            if retiring {
+                retirement_parent(&ctx.repo.layout.common_dir)?;
+            }
             // A different parent changes `..`; a changed gitfile needs .git.lock.
             if wt.root.parent() != target.parent() || link_data(&wt.root.join(".git"))?.as_deref() != Some(&expected) {
                 writable(&wt.root)?;
             }
-            candidate.verify(true)
+            let destination = device(to)?;
+            if device(from)? != destination || device(&wt.root)? != destination {
+                return Err(Error::invalid("cannot move a worktree across devices"));
+            }
+            let existing = candidate.verify(true)?;
+            if existing.as_ref().is_some_and(|m| m.dev() != destination) {
+                return Err(Error::invalid("cannot replace a mounted worktree directory"));
+            }
+            Ok(existing)
         };
         pins.check(wt)?;
         verify()?;

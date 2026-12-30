@@ -2588,6 +2588,31 @@ def worktree_relative_parents(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_readonly_parent(r):
+    seed(r)
+    r.write('folder/nested', b'nested checkout\n')
+    r.setup('add', 'folder/nested')
+    r.setup('commit', '-qm', 'nested')
+    parent = r.base / 'readonly'
+    target = parent / 'linked'
+    target.mkdir(parents=True)
+    target.chmod(0o750)
+    before = target.stat()
+    parent.chmod(0o555)
+    try:
+        yield step('worktree', 'add', '-q', '--relative-paths', '-b', 'reuse', '../readonly/linked')
+        after = target.stat()
+        assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+        assert (target / 'folder/nested').read_bytes() == b'nested checkout\n'
+        assert (target / '.git').read_bytes().startswith(b'gitdir: ../')
+        assert sorted(p.name for p in parent.iterdir()) == ['linked']
+        assert not list((r.root / '.git').glob('.fori-stage-*'))
+        yield step('-C', '../readonly/linked', 'status', '--porcelain')
+        yield step('-C', '../readonly/linked', 'show', ':folder/nested')
+    finally:
+        parent.chmod(0o755)
+
+
 def worktree_destination_reuse(r):
     seed(r)
     folder = r.base / 'folder'
@@ -5225,6 +5250,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.selection-negate': worktree_selection_negate,
          'worktree.relative-tracking': worktree_relative_tracking,
          'worktree.relative-parents': worktree_relative_parents,
+         'worktree.readonly-parent': worktree_readonly_parent,
          'worktree.destination-reuse': worktree_destination_reuse,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.literal-suffix': worktree_literal_suffix,
