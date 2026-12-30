@@ -66,13 +66,41 @@ class Measurement(unittest.TestCase):
             raw = (entry(b'100644', b'a\n\tb', 8, width) + entry(b'100755', b'x', 10, width)
                    + entry(b'120000', b'link', 11, width) + entry(b'160000', b'sub', 12, width))
             files = status_age.entries(lambda *args: raw)
-            self.assertEqual(files, {'a\n\tb': (8, 7), 'x': (10, 7)})
+            self.assertEqual(files, {'a\n\tb': (8, 7, b'100644 ' + b'a' * width),
+                                     'x': (10, 7, b'100755 ' + b'a' * width)})
+            with self.assertRaisesRegex(ValueError, 'duplicate regular'):
+                status_age.entries(lambda *args: raw + raw)
             with self.assertRaisesRegex(ValueError, 'unexpected index'):
                 status_age.entries(lambda *args: raw[:-1])
             with tempfile.TemporaryDirectory() as tmp, patch.object(status_age, 'INDEX', Path(tmp) / 'index'):
                 status_age.INDEX.touch()
                 os.utime(status_age.INDEX, (10, 10.5))
-                self.assertEqual(status_age.observe(files), dict(files=2, racy=1, racy_bytes=7))
+                import hashlib
+                first = b'100644 ' + b'a' * width + b' 7\ta\n\tb\0'
+                last = b'100755 ' + b'a' * width + b' 7\tx\0'
+                self.assertEqual(status_age.observe(files), dict(files=2, racy=1, racy_bytes=7,
+                                 tracked_sha256=hashlib.sha256(first + last).hexdigest(),
+                                 eligible_sha256=hashlib.sha256(last).hexdigest()))
+
+    def test_status_eligibility_identity(self):
+        import status_age
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(status_age, 'INDEX', Path(tmp) / 'index'):
+            status_age.INDEX.touch()
+            os.utime(status_age.INDEX, (10, 10.999))
+            path = os.fsdecode(b'a\xff\t\n')
+            identity = b'100644 ' + b'a' * 40
+            files = {path: (9, 7, identity), 'b': (10, 7, identity)}
+            original = status_age.observe(files)
+            # Same totals and same tree, different path crosses the boundary.
+            swapped = status_age.observe({path: (10, 7, identity), 'b': (9, 7, identity)})
+            self.assertEqual(original['tracked_sha256'], swapped['tracked_sha256'])
+            self.assertNotEqual(original['eligible_sha256'], swapped['eligible_sha256'])
+            self.assertEqual(original, status_age.observe({path: (8, 7, identity), 'b': (11, 7, identity)}))
+            for changed in [(10, 8, identity), (10, 7, b'100755 ' + b'a' * 40), (10, 7, b'100644 ' + b'b' * 40)]:
+                other = status_age.observe(dict(files, b=changed))
+                for key in ('eligible_sha256', 'tracked_sha256'):
+                    self.assertNotEqual(original[key], other[key])
 
     def test_status_age_controls(self):
         import join
@@ -104,6 +132,9 @@ class Measurement(unittest.TestCase):
             self.assertGreater(min(t for t, _ in observations[:4]), max(t for t, _ in observations[4:8]))
             self.assertEqual(rows[0]['index_age']['racy'], 0)
             self.assertEqual(rows[1]['tracked_opens'], dict(a=110, b=110))
+            self.assertEqual(len({r['index_age']['tracked_sha256'] for r in rows}), 1)
+            self.assertEqual(rows[1]['index_age']['eligible_sha256'], rows[1]['index_age']['tracked_sha256'])
+            self.assertNotEqual(rows[0]['index_age']['eligible_sha256'], rows[1]['index_age']['eligible_sha256'])
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 join.age_report([{r['name']: r for r in rows}])
             self.assertIn('|110/110|330|110/110|', out.getvalue())
@@ -134,6 +165,8 @@ class Measurement(unittest.TestCase):
             self.assertEqual(api.call_count, 1)
 
     def test_status_cache_does_not_replace_fixture_cache(self):
+        import hour_compare
+
         git = shutil.which(os.getenv('FORI_GIT', 'git'))
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
                 patch.object(bench, 'A', Path(git), create=True), patch.object(bench, 'TINY', True), \
@@ -147,6 +180,10 @@ class Measurement(unittest.TestCase):
             self.assertEqual([call.args[2] for call in fixture.call_args_list], [Path.cwd() / 'packs'] * 2)
             rows = json.loads(Path('samples.json').read_bytes())
             self.assertEqual([row.get('index_age', {}).get('files') for row in rows], [110, None, 110, None])
+            for row in rows[::2]:
+                self.assertIn('eligible_sha256', row['index_age'])
+                self.assertIn('tracked_sha256', row['index_age'])
+            hour_compare.check_status_age([{row['name']: row for row in rows}])
 
     def test_linked_indexes(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
@@ -248,6 +285,71 @@ class Measurement(unittest.TestCase):
                 legacy = [dict(s, name=s['name'].replace('sample-macos', 'sample'), steps=s['steps'][::2])
                           for s in samples[1:]]
                 self.assertIn(f'10 hosted {system} jobs', check(legacy, system))
+
+    def test_status_age_panel_validation(self):
+        import hashlib
+        import hour_compare as hc
+
+        key = 'go/status-clean/plain'
+        empty = hashlib.sha256(b'').hexdigest()
+        counts = dict(files=2, racy=1, racy_bytes=0)
+        age = dict(counts, tracked_sha256='a' * 64, eligible_sha256='b' * 64)
+
+        def job(value):
+            return {key: dict(index_age=value)}
+
+        hc.check_status_age([{key: {}}])
+        hc.check_status_age([job(counts)])
+        hc.check_status_age([job(age), job(dict(age, racy=0, eligible_sha256=empty)),
+                             job(dict(age, racy=2, eligible_sha256='a' * 64))])
+        for change in [dict(files=0), dict(racy=3), dict(files=True), dict(racy_bytes=-1),
+                       dict(racy_bytes=2**32), dict(racy=0, racy_bytes=1, eligible_sha256=empty),
+                       dict(tracked_sha256=empty), dict(eligible_sha256=empty), dict(eligible_sha256=None),
+                       dict(eligible_sha256='a' * 64), dict(tracked_sha256='g' * 64), dict(eligible_sha256='ab')]:
+            with self.assertRaisesRegex(ValueError, 'index age', msg=change):
+                hc.check_status_age([job(dict(age, **change))])
+        for other in [{key: {}}, job(None), job(counts), job(dict(counts, tracked_sha256='a' * 64)),
+                      job(dict(age, racy_bytes=7)), job(dict(age, files=3)), {'go/show/plain': dict(index_age=age)}]:
+            with self.assertRaisesRegex(ValueError, 'index age'):
+                hc.check_status_age([job(age), other])
+
+    def test_hour_status_age_comparison(self):
+        import hour_compare as hc
+
+        name = 'go/status-clean/plain'
+        counts = dict(files=2, racy=1, racy_bytes=7)
+        age = dict(counts, tracked_sha256='a' * 64, eligible_sha256='b' * 64)
+
+        def job(cpu, value):
+            arm = dict(wall_ns=1000000, cpu_s=.001, rss_bytes=1024)
+            row = dict(host=dict(cpu=cpu), pairs=[dict(a=dict(arm, wall_ns=2000000), b=arm)])
+            if value is not None:
+                row['index_age'] = value
+            return {name: row}
+
+        def report(before, after):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hc.status_report(before, after)
+            return out.getvalue()
+
+        first = job('A', age)
+        swapped = job('A', dict(age, eligible_sha256='c' * 64))
+        for other in [swapped, job('B', age), job('A', dict(age, tracked_sha256='c' * 64)),
+                      job('A', counts), job('A', None), job(None, age)]:
+            output = report([first], [other])
+            self.assertIn('No confirmed common eligibility set', output)
+            self.assertIn('|old|1|go/status-clean/plain|A|1/2|7|1|2.000|1.000|', output)
+        output = report([first, first], [swapped, first])
+        self.assertIn('1 (2/1)', output)
+        self.assertIn('|new|1|go/status-clean/plain|A|1/2|7|2|', output)
+        self.assertNotIn('a' * 64, output)
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.by_cpu([first], [job('B', age)], False)
+        self.assertIn('|old|1|go/status-clean/plain|A|1/2|7|', out.getvalue())
+        self.assertIn('|new|1|go/status-clean/plain|B|1/2|7|', out.getvalue())
+        self.assertNotIn('Git ms', out.getvalue())
+        self.assertNotIn('2.000', out.getvalue())
 
     def test_hour_comparison_inputs(self):
         import hashlib

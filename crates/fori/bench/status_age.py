@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import tempfile
 INDEX = Path('.git/index')
 # Git 2.98.0 ls-files --stage --debug -z terminates only the name with NUL.
 ENTRY = re.compile(
-    rb'([0-7]{6}) (?:[0-9a-f]{40}|[0-9a-f]{64}) 0\t([^\0]+)\0'
+    rb'([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) 0\t([^\0]+)\0'
     rb'  ctime: \d+:\d+\n  mtime: (\d+):\d+\n  dev: \d+\tino: \d+\n'
     rb'  uid: \d+\tgid: \d+\n  size: (\d+)\tflags: [0-9a-f]+\n'
 )
@@ -28,9 +29,12 @@ def entries(git):
         if not match:
             raise ValueError(f'unexpected index debug record at byte {pos}')
         pos = match.end()
-        mode, path, second, size = match.groups()
+        mode, oid, path, second, size = match.groups()
         if mode in (b'100644', b'100755'):
-            files[os.fsdecode(path)] = int(second), int(size)
+            name = os.fsdecode(path)
+            if name in files:
+                raise ValueError('duplicate regular index entry')
+            files[name] = int(second), int(size), mode + b' ' + oid
     if not files:
         raise ValueError('no regular tracked files')
     return files
@@ -41,8 +45,20 @@ def observe(files):
     second = INDEX.stat().st_mtime_ns // 1_000_000_000
     if not second:
         raise ValueError('zero index timestamp disables racy checks')
-    sizes = [size for mtime, size in files.values() if mtime >= second]
-    return dict(files=len(files), racy=len(sizes), racy_bytes=sum(sizes))
+    # Use Git's index order and raw path bytes. Equal count and size do not
+    # imply the same files, even when both checkouts have the same tree.
+    tracked = hashlib.sha256()
+    eligible = hashlib.sha256()
+    count = total = 0
+    for path, (mtime, size, identity) in files.items():
+        record = identity + b' ' + str(size).encode() + b'\t' + os.fsencode(path) + b'\0'
+        tracked.update(record)
+        if mtime >= second:
+            eligible.update(record)
+            count += 1
+            total += size
+    return dict(files=len(files), racy=count, racy_bytes=total,
+                tracked_sha256=tracked.hexdigest(), eligible_sha256=eligible.hexdigest())
 
 
 def tracked_opens(command, trace, files):
@@ -68,7 +84,7 @@ def collect(args, root):
     for _, _, _, data, command, save in bench.workloads(repo, root, ['status-clean']):
         commands = [command(exe) for exe in (bench.A, args.b)]
         files = entries(bench.git)
-        seconds = [mtime for mtime, _ in files.values()]
+        seconds = [mtime for mtime, _, _ in files.values()]
         stamps = {'original': INDEX.stat().st_mtime_ns, 'settled': (max(seconds) + 1) * 10**9,
                   'racy': min(seconds) * 10**9}
         plain = save('plain')
