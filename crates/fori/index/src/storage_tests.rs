@@ -940,6 +940,39 @@ fn raw_offsets_follow_reencoded_prefixes_relative_to_the_appended_index() -> Res
 }
 
 #[test]
+fn eoie_uses_only_headers_and_an_image_relative_offset() -> Result<()> {
+    use fori_core::FileDigest;
+
+    fn check<H: HashKind>() -> Result<()> {
+        let mut out = b"prefix:DIRC\0\0\0\x04\0\0\0\0".to_vec();
+        let end = out.len();
+        out.extend_from_slice(b"TEST\0\0\0\x08EOIE\0\0\0\0TEST\0\0\0\0");
+        let before = out.clone();
+        Index::<H>::eoie(&mut out, 7, end)?;
+        let mut digest = H::File::default();
+        digest.update(b"TEST\0\0\0\x08TEST\0\0\0\0");
+        let mut expected = before.clone();
+        expected.extend_from_slice(b"EOIE");
+        expected.extend_from_slice(&((H::LEN + 4) as u32).to_be_bytes());
+        expected.extend_from_slice(&12u32.to_be_bytes());
+        expected.extend_from_slice(digest.finish().as_bytes());
+        assert_eq!(out, expected);
+
+        for cut in (1..16).chain(17..24) {
+            let mut partial = before[..end + cut].to_vec();
+            assert!(Index::<H>::eoie(&mut partial, 7, end).is_err());
+            assert_eq!(partial, &before[..end + cut]);
+        }
+        let mut invalid = before.clone();
+        assert!(Index::<H>::eoie(&mut invalid, end + 1, end).is_err());
+        assert_eq!(invalid, before);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
+#[test]
 fn offset_records_count_across_pieces_and_reject_partial_pairs() -> Result<()> {
     use super::offsets::Blocks;
 
