@@ -1,9 +1,9 @@
 //! Housekeeping. Resolve settings and prepare replacements before
 //! advertising a PID; a competing collector must not inherit our cleanup.
 use crate::effects::hooks::{Hook, Outcome};
-use crate::maintenance::{GcGraph, background};
+use crate::maintenance::{GcTask, background};
 use crate::prune_packed::{Stamp, catalogs};
-use crate::{Context, ExitStatus, commit_graph, prune, reflog, refs, repack};
+use crate::{Context, ExitStatus, commit_graph, maintenance, prune, reflog, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
@@ -206,8 +206,10 @@ fn collect<H: HashKind>(
     let cfg = &ctx.repo.config;
     let full = if opts.auto {
         let Some(full) = automatic::<H>(ctx)? else {
-            return match invocation.and_then(|run| run.graph) {
-                Some(graph) => write_graph(ctx, graph.threshold, invocation),
+            let Some(run) = invocation else { return Ok(ExitStatus::Success) };
+            return match run.companion {
+                Some(GcTask::Graph { threshold, .. }) => write_graph(ctx, threshold, invocation),
+                Some(GcTask::PackRefs { .. }) => run.pack_only::<H>(ctx),
                 None => Ok(ExitStatus::Success),
             };
         };
@@ -483,11 +485,12 @@ fn finish_collection<H: HashKind>(
             .iter()
             .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
     let graph = cfg.boolean("gc.writecommitgraph", true)? && !incomplete && !external;
-    let graph_task = invocation.and_then(|run| run.graph);
-    if (incomplete && graph_task.is_some()) || (retain && cfg.raw("gc.recentobjectshook").is_some()) {
+    let companion = invocation.and_then(|run| run.companion);
+    let graph_task = matches!(companion, Some(GcTask::Graph { .. }));
+    if (incomplete && graph_task) || (retain && cfg.raw("gc.recentobjectshook").is_some()) {
         return Err(Error::unsupported("additional tasks with incomplete gc roots"));
     }
-    if graph || graph_task.is_some() {
+    if graph || graph_task {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
     if !precious && !retain {
@@ -553,16 +556,16 @@ fn finish_collection<H: HashKind>(
     if opts.auto && !opts.quiet && !auto_task {
         announce(opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?));
     }
+    if let Some(task) = invocation
+        && task.pack_with_gc::<H>(ctx, false)? != ExitStatus::Success
+    {
+        return Ok(ExitStatus::Failure);
+    }
     let foreground = invocation.map(|_| fori_core::trace::region("maintenance foreground", "gc"));
     // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
     let failed = if invocation.is_some() { ExitStatus::Failure } else { ExitStatus::Fatal };
     if pack_refs {
-        let mut args = vec!["--all".into(), "--prune".into()];
-        if opts.auto {
-            args.push("--auto".into());
-        }
-        fori_core::trace::builtin("pack-refs", &args);
-        let status = refs::pack(ctx, &args);
+        let status = maintenance::pack_refs(ctx, opts.auto);
         if !matches!(status, Ok(ExitStatus::Success)) {
             eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
             return status.map(|_| failed);
@@ -579,6 +582,11 @@ fn finish_collection<H: HashKind>(
         }
     }
     drop(foreground);
+    if let Some(task) = invocation
+        && task.pack_with_gc::<H>(ctx, true)? != ExitStatus::Success
+    {
+        return Ok(ExitStatus::Failure);
+    }
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
     } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
@@ -587,7 +595,7 @@ fn finish_collection<H: HashKind>(
         None
     };
     let start = std::time::Instant::now();
-    if let Some(GcGraph { threshold, after: false }) = graph_task {
+    if let Some(GcTask::Graph { threshold, after: false }) = companion {
         let status = write_graph(ctx, threshold, None)?;
         if status != ExitStatus::Success {
             return Ok(status);
@@ -595,8 +603,8 @@ fn finish_collection<H: HashKind>(
     }
     // Replan after GC: its monolithic graph may already cover every tip,
     // or a hook may have introduced a new tip since preflight.
-    let after_gc = |ctx: &Context<'_>| match graph_task {
-        Some(GcGraph { threshold, after: true }) => write_graph(ctx, threshold, None),
+    let after_gc = |ctx: &Context<'_>| match companion {
+        Some(GcTask::Graph { threshold, after: true }) => write_graph(ctx, threshold, None),
         _ => Ok(ExitStatus::Success),
     };
     // A skipped background GC must keep gc.log and still allow the next task.
