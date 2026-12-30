@@ -253,17 +253,33 @@ pub(super) fn empty<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>,
     let _candidate = crate::commit::prepare(ctx, machine.objects, false)?;
     crate::effects::message::Message::replay(ctx, text)?;
     let branch = machine.refs.resolve(RefName::new(b"HEAD")?)?.name;
+    // A clean, redundant revert has no REVERT_HEAD, unlike a resolved conflict.
+    let active = (machine.action == Action::Pick).then_some(machine.action);
+    empty_status(ctx, machine.objects, &branch, active, id, machine.minimum)
+}
+
+pub(super) fn empty_status<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    branch: &[u8],
+    active: Option<Action>,
+    id: Id<H>,
+    minimum: usize,
+) -> Result<()> {
     if let Some(name) = branch.strip_prefix(b"refs/heads/") {
         ctx.line(&[b"On branch ".as_slice(), name].concat())?;
     } else {
         ctx.line(b"HEAD detached")?;
     }
-    if machine.action == Action::Pick {
+    if let Some(action) = active {
         let hex = id.hex();
-        let short = revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
-        // Advice and operation status from Git builtin/commit.c and wt-status.c.
-        ctx.line(&[b"You are currently cherry-picking commit ".as_slice(), short, b"."].concat())?;
-        ctx.line(b"  (all conflicts fixed: run \"git cherry-pick --continue\")\n  (use \"git cherry-pick --skip\" to skip this patch)\n  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n")?;
+        let short = revision::abbreviated(objects, id, &hex, minimum)?;
+        let verb = if action == Action::Pick { "cherry-picking" } else { "reverting" };
+        let cmd = action.command();
+        ctx.line(&[format!("You are currently {verb} commit ").as_bytes(), short, b"."].concat())?;
+        ctx.line(format!("  (all conflicts fixed: run \"git {cmd} --continue\")\n  (use \"git {cmd} --skip\" to skip this patch)\n  (use \"git {cmd} --abort\" to cancel the {cmd} operation)\n").as_bytes())?;
+    }
+    if active == Some(Action::Pick) {
         eprintln!(
             "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'"
         );
@@ -274,7 +290,7 @@ pub(super) fn empty<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>,
     crate::status::refresh_after(
         ctx,
         &base,
-        machine.objects,
+        objects,
         &scan,
         None,
         |slot, status, _, _| changed.push((slot, status)),

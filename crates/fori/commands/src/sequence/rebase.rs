@@ -64,7 +64,8 @@ fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     Ok(hooks.configured(name)?.next().is_some() || hooks.find(name).is_some())
 }
-fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: bool) -> Result<Option<Request<'a>>> {
+fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Option<Request<'a>>> {
+    let mut apply = false;
     let mut autostash = ctx.repo.config.boolean("rebase.autostash", false)?;
     let mut update_refs = None;
     let mut autosquash = None;
@@ -78,9 +79,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
         || ctx.repo.config.get("rebase.rebasemerges") == Some(b"no-rebase-cousins")
         || ctx.repo.config.boolean("rebase.rebasemerges", false)?;
     let mut merges = None;
-    if ctx.repo.config.get("i18n.commitencoding").is_some()
-        || !apply && ctx.repo.config.get("rebase.backend").is_some_and(|s| s != b"merge")
-    {
+    if ctx.repo.config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("rebase configuration"));
     }
     let mut args = args.iter().map(|s| s.as_bytes());
@@ -261,19 +260,30 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     }
     // Validate backend combinations before handing off unsupported patch policies.
     let configured_updates = ctx.repo.config.boolean("rebase.updaterefs", false)?;
+    let has_strategy = strategy_name.is_some() || strategy.specified();
+    let requires_merge = merge_only
+        || interactive
+        || !exec.is_empty()
+        || empty.is_some()
+        || (reapply.is_some() && !keep_base)
+        || has_strategy
+        || (root && onto.is_none())
+        || merges == Some(true)
+        || update_refs == Some(true)
+        || autosquash == Some(true);
+    // A configured backend is only a fallback. In particular -X implies a merge strategy.
+    if !apply && patch.is_empty() && !requires_merge && trailers.is_empty() && !ignore_whitespace {
+        apply = match ctx.repo.config.get("rebase.backend") {
+            None | Some(b"merge") => false,
+            Some(b"apply") => true,
+            Some(_) => return Err(Error::invalid("unknown rebase backend")),
+        };
+    }
     if apply || !patch.is_empty() {
-        if merge_only
-            || interactive
-            || !exec.is_empty()
-            || empty.is_some()
-            || (reapply.is_some() && !keep_base)
-            || strategy_name.is_some()
-            || strategy.specified()
-            || (root && onto.is_none())
-            || merges == Some(true)
-            || update_refs == Some(true)
-            || autosquash == Some(true)
-        {
+        if apply && has_strategy {
+            return Err(Error::invalid("--strategy requires the merge backend"));
+        }
+        if requires_merge {
             return Err(Error::invalid("apply options and merge options cannot be used together"));
         }
         if merges.is_none() && configured_merges {
@@ -660,8 +670,7 @@ fn prepare<H: HashKind>(
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<bool> {
-    let apply = ctx.repo.config.get("rebase.backend") == Some(b"apply");
-    let request = parse(ctx, args, false, apply)?.ok_or_else(|| Error::invalid("missing exec command"))?;
+    let request = parse(ctx, args, false)?.ok_or_else(|| Error::invalid("missing exec command"))?;
     check_operation(ctx, false)?;
     check_observers(ctx)?;
     crate::rerere::enabled(ctx)?;
@@ -877,7 +886,10 @@ pub(crate) fn execute<H: HashKind>(
             || super::resume::read(&dir.join("rebase-apply"), "quiet")?.is_some_and(|s| s.trim_ascii() == b"t");
         (control::run::<H>(ctx, arg.as_bytes())?, quiet)
     } else {
-        let Some(mut request) = parse(ctx, args, true, deferred.is_some())? else { return Ok(ExitStatus::Usage) };
+        let Some(mut request) = parse(ctx, args, true)? else { return Ok(ExitStatus::Usage) };
+        if !action.is_empty() && request.apply != deferred.is_some() {
+            return Err(Error::invalid("rebase backend changed after pull preflight"));
+        }
         let quiet = request.quiet;
         let env = reflog_action();
         request.action = if action.is_empty() { &env } else { action };

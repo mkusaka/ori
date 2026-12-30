@@ -1939,6 +1939,28 @@ def apply_second_conflict(control):
     return run
 
 
+def configured_backend(backend, *options):
+    def run(r):
+        divergence(r, True)
+        r.setup('config', 'rebase.backend', 'apply')
+        original = r.setup('rev-parse', 'HEAD')
+        yield step('rebase', *options, 'topic')
+        git = r.root/'.git'
+        assert (git/'rebase-apply').is_dir() == (backend == 'apply')
+        assert (git/'rebase-merge').is_dir() == (backend == 'merge')
+        if backend in ('apply', 'merge'):
+            assert r.setup('rev-parse', 'REBASE_HEAD') == original
+            yield step('rebase', '--abort')
+        if backend == 'theirs':
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+        elif backend == 'ours':
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic')
+        else:
+            assert r.setup('rev-parse', 'HEAD') == original
+        assert not r.setup('status', '--porcelain')
+    return run
+
+
 def rebase_apply_companion(r):
     r.write('base', b'base\n')
     r.setup('add', 'base')
@@ -3924,6 +3946,69 @@ def replay_empty_message(r):
     yield step('cherry-pick', 'topic')
 
 
+def resolution_draft(command, mode):
+    def run(r):
+        divergence(r, True)
+        interrupted(r, command, 'topic')
+        git = r.root/'.git'
+        head = r.setup('rev-parse', 'HEAD')
+        marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+        pending = r.setup('rev-parse', marker)
+        empty = mode in ('empty', 'empty-veto', 'empty-squash')
+        r.write('file', b'main\n' if empty else b'resolution\n')
+        r.setup('add', 'file')
+        if mode in ('both', 'whitespace'):
+            r.write('.git/MERGE_MSG', b'\nresolution   \n\n\n# note   \n\nbody  ')
+        else:
+            (git/'MERGE_MSG').unlink()
+        if mode in ('both', 'squash', 'empty-squash'):
+            r.write('.git/SQUASH_MSG', b'squash title  \n\n')
+        if mode == 'whitespace':
+            r.setup('config', 'commit.cleanup', 'verbatim')
+        if mode in ('template', 'template-edit'):
+            r.write('.git/template', b'template title\n# instructions\n')
+            r.setup('config', 'commit.template', '.git/template')
+        previous = (git/'COMMIT_EDITMSG').read_bytes()
+        for hook in ('pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'):
+            script = b'#!/bin/sh\necho "${0##*/} $*" >>.git/events\n'
+            if hook == 'pre-commit' and mode == 'empty-veto':
+                script += b'exit 1\n'
+            if hook == 'prepare-commit-msg':
+                script += b'cp "$1" .git/before\n'
+                if mode in ('fill', 'template-edit'):
+                    script += b'echo supplied >>"$1"\n'
+            r.write('.git/hooks/'+hook, script).chmod(0o755)
+        yield step(command, '--continue')
+        events = (git/'events').read_bytes().splitlines()
+        expected = [b'pre-commit ']
+        if not empty:
+            origin = b' commit CHERRY_PICK_HEAD' if command == 'cherry-pick' else b''
+            if mode in ('both', 'squash'):
+                origin = b' squash'
+            elif mode.startswith('template'):
+                origin = b' template'
+            elif mode == 'whitespace':
+                origin = b' merge'
+            expected += [b'prepare-commit-msg .git/COMMIT_EDITMSG'+origin, b'commit-msg .git/COMMIT_EDITMSG']
+            if mode in ('missing', 'fill'):
+                assert (git/'before').read_bytes() == b''
+            if mode in ('both', 'whitespace'):
+                prefix = b'squash title\n\n' if mode == 'both' else b''
+                assert (git/'before').read_bytes() == prefix + b'resolution\n\n# note\n\nbody\n'
+        if empty or mode in ('missing', 'template'):
+            assert r.setup('rev-parse', 'HEAD') == head and r.setup('rev-parse', marker) == pending
+            if empty:
+                draft = {'empty': b'', 'empty-veto': previous, 'empty-squash': b'squash title\n'}[mode]
+                assert (git/'COMMIT_EDITMSG').read_bytes() == draft
+        else:
+            expected.append(b'post-commit ')
+            assert r.setup('rev-parse', 'HEAD^') == head and not r.setup('status', '--porcelain')
+            assert not (git/'MERGE_MSG').exists() and not (git/'SQUASH_MSG').exists()
+            assert r.call(r.git, ('rev-parse', '-q', '--verify', marker))[0] == 1
+        assert events == expected, events
+    return run
+
+
 def replay_hook_state(command, edit):
     def run(r):
         divergence(r, False)
@@ -4291,6 +4376,21 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.apply-next-' + c: apply_second_conflict('--' + c) for c in ('skip', 'continue')},
          **{'sequence.apply-stop-' + c: rebase_apply_recover('--' + c, True)
             for c in ('abort', 'quit', 'skip', 'continue')},
+         'sequence.backend-default': configured_backend('apply'),
+         'sequence.backend-negative': configured_backend('apply', '--no-update-refs'),
+         'sequence.backend-explicit': configured_backend('apply', '--apply'),
+         'sequence.backend-merge': configured_backend('merge', '--merge'),
+         'sequence.backend-strategy': configured_backend('merge', '--strategy=ort'),
+         'sequence.backend-strategy-short': configured_backend('merge', '-s', 'ort'),
+         'sequence.backend-theirs': configured_backend('theirs', '-Xtheirs'),
+         'sequence.backend-ours': configured_backend('ours', '-X', 'ours'),
+         'sequence.backend-option': configured_backend('theirs', '--strategy-option=theirs'),
+         'sequence.backend-invalid': configured_backend('invalid', '--apply', '-Xtheirs'),
+         'sequence.backend-invalid-reverse': configured_backend('invalid', '--strategy=ort', '--apply'),
+         'sequence.backend-ignore': configured_backend('merge', '--ignore-whitespace'),
+         'sequence.backend-update': configured_backend('merge', '--update-refs'),
+         'sequence.backend-graph': configured_backend('merge', '--rebase-merges'),
+         'sequence.backend-empty': configured_backend('merge', '--empty=keep'),
          'sequence.rebase-apply-companion': rebase_apply_companion,
          'sequence.rebase-apply-obstructed-skip': rebase_apply_obstructed('--skip'),
          'sequence.rebase-apply-obstructed-continue': rebase_apply_obstructed('--continue'),
@@ -4575,6 +4675,26 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-trailer-start': rebase_trailer_start, 'sequence.rebase-retry-dirty': rebase_retry_dirty,
          'sequence.replay-signoff': replay_signoff, 'sequence.replay-empty-message': replay_empty_message,
          'sequence.revert-draft': revert_draft,
+         'sequence.draft-pick-missing': resolution_draft('cherry-pick', 'missing'),
+         'sequence.draft-revert-missing': resolution_draft('revert', 'missing'),
+         'sequence.draft-pick-empty': resolution_draft('cherry-pick', 'empty'),
+         'sequence.draft-revert-empty': resolution_draft('revert', 'empty'),
+         'sequence.draft-pick-empty-veto': resolution_draft('cherry-pick', 'empty-veto'),
+         'sequence.draft-revert-empty-veto': resolution_draft('revert', 'empty-veto'),
+         'sequence.draft-pick-empty-squash': resolution_draft('cherry-pick', 'empty-squash'),
+         'sequence.draft-revert-empty-squash': resolution_draft('revert', 'empty-squash'),
+         'sequence.draft-pick-fill': resolution_draft('cherry-pick', 'fill'),
+         'sequence.draft-revert-fill': resolution_draft('revert', 'fill'),
+         'sequence.draft-pick-squash': resolution_draft('cherry-pick', 'squash'),
+         'sequence.draft-revert-squash': resolution_draft('revert', 'squash'),
+         'sequence.draft-pick-both': resolution_draft('cherry-pick', 'both'),
+         'sequence.draft-revert-both': resolution_draft('revert', 'both'),
+         'sequence.draft-pick-template': resolution_draft('cherry-pick', 'template'),
+         'sequence.draft-revert-template': resolution_draft('revert', 'template'),
+         'sequence.draft-pick-template-edit': resolution_draft('cherry-pick', 'template-edit'),
+         'sequence.draft-revert-template-edit': resolution_draft('revert', 'template-edit'),
+         'sequence.draft-pick-whitespace': resolution_draft('cherry-pick', 'whitespace'),
+         'sequence.draft-revert-whitespace': resolution_draft('revert', 'whitespace'),
          'sequence.replay-hooks-pick': replay_hook_state('cherry-pick', False),
          'sequence.replay-hooks-pick-edit': replay_hook_state('cherry-pick', True),
          'sequence.replay-hooks-revert': replay_hook_state('revert', False),

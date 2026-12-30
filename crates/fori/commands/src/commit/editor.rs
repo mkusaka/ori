@@ -78,6 +78,30 @@ pub(super) fn warn_auto(ctx: &Context<'_>) {
     );
 }
 
+pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let optional = raw.strip_prefix(b":(optional)");
+    let name = optional.unwrap_or(raw);
+    let path = if let Some(rest) = name.strip_prefix(b"~/") {
+        std::path::PathBuf::from(std::env::var_os("HOME").ok_or_else(|| Error::invalid("missing home directory"))?)
+            .join(OsStr::from_bytes(rest))
+    } else {
+        ctx.cwd.join(OsStr::from_bytes(name))
+    };
+    match crate::effects::message::Message::budget().file(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if optional.is_some() && e.is_not_found() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn untouched(message: &[u8], template: &[u8], comment: Option<&[u8]>) -> bool {
+    let mut initial = Vec::new();
+    strip(template, comment, &mut initial);
+    message.strip_prefix(initial.as_slice()).is_some_and(|rest| {
+        rest.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
+    })
+}
+
 pub(super) struct Editor {
     program: OsString,
     prefix: Vec<u8>,
@@ -96,21 +120,7 @@ impl Editor {
             && let Some(raw) =
                 opts.template.as_deref().map(OsStr::as_bytes).or_else(|| ctx.repo.config.get("commit.template"))
         {
-            let optional = raw.strip_prefix(b":(optional)");
-            let name = optional.unwrap_or(raw);
-            let path = if let Some(rest) = name.strip_prefix(b"~/") {
-                std::path::PathBuf::from(
-                    std::env::var_os("HOME").ok_or_else(|| Error::invalid("missing home directory"))?,
-                )
-                .join(OsStr::from_bytes(rest))
-            } else {
-                ctx.cwd.join(OsStr::from_bytes(name))
-            };
-            match crate::effects::message::Message::budget().file(&path) {
-                Ok(bytes) => template = Some(bytes),
-                Err(e) if optional.is_some() && e.is_not_found() => (),
-                Err(e) => return Err(e),
-            }
+            template = read_template(ctx, raw)?;
         }
         Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec(), template }))
     }
@@ -305,11 +315,6 @@ impl Editor {
         let comment = (mode == Cleanup::Strip).then_some(self.prefix.as_slice());
         let draft = std::mem::take(message);
         strip(&draft, comment, message);
-        let Some(template) = &self.template else { return false };
-        let mut initial = Vec::new();
-        strip(template, comment, &mut initial);
-        message.strip_prefix(initial.as_slice()).is_some_and(|rest| {
-            rest.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
-        })
+        self.template.as_ref().is_some_and(|template| untouched(message, template, comment))
     }
 }

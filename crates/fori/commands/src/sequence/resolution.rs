@@ -8,6 +8,7 @@ use crate::{
         hooks::{Hook, Outcome},
         state::{self, CommitState, Replay},
     },
+    prune_packed::Stamp,
     revision, stage,
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
@@ -241,6 +242,53 @@ pub(super) fn append_changes<H: HashKind>(
     Ok(())
 }
 
+fn receipts(ctx: &Context<'_>) -> Result<[Option<Stamp>; 3]> {
+    let dir = &ctx.repo.layout.git_dir;
+    Ok([
+        Stamp::get(&dir.join("MERGE_MSG"))?,
+        Stamp::get(&dir.join("SQUASH_MSG"))?,
+        Stamp::get(&dir.join("COMMIT_EDITMSG"))?,
+    ])
+}
+
+enum Source {
+    Merge,
+    Squash,
+    Template,
+    Pick,
+    Blank,
+}
+
+// A failed reset can retire MERGE_MSG before it clears the operation ref.
+// As in commit, absence selects another draft source; an unreadable file is an error.
+fn replay_draft(ctx: &Context<'_>, action: Action) -> Result<(Source, Vec<u8>)> {
+    let mut budget = crate::effects::message::Message::budget();
+    let mut read = |name: &str| match budget.regular_file(&ctx.repo.layout.git_dir.join(name)) {
+        Ok((data, _)) => Ok(Some(data)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error),
+    };
+    let squash = read("SQUASH_MSG")?;
+    let merge = read("MERGE_MSG")?;
+    let (source, raw) = if let Some(mut text) = squash {
+        if let Some(extra) = merge {
+            text.extend_from_slice(&extra);
+        }
+        (Source::Squash, text)
+    } else if let Some(text) = merge {
+        (Source::Merge, text)
+    } else if let Some(path) = ctx.repo.config.get("commit.template")
+        && let Some(text) = commit::read_template(ctx, path)?
+    {
+        return Ok((Source::Template, text));
+    } else {
+        return Ok((if action == Action::Pick { Source::Pick } else { Source::Blank }, Vec::new()));
+    };
+    let mut text = Vec::new();
+    editor::strip(&raw, None, &mut text);
+    Ok((source, text))
+}
+
 pub(super) fn finish<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
@@ -255,7 +303,8 @@ pub(super) fn finish<H: HashKind>(
         && editor::comment(ctx)? == b"#";
     if config.boolean("commit.gpgsign", false)?
         || config.get("i18n.commitencoding").is_some()
-        || (!scissors && config.get("commit.cleanup").is_some())
+        // Noninteractive continue supplies --cleanup=strip to the commit child.
+        || (matches!(kind, Kind::Merge(..)) && !scissors && config.get("commit.cleanup").is_some())
     {
         return Err(Error::unsupported("resolution configuration"));
     }
@@ -270,8 +319,12 @@ pub(super) fn finish<H: HashKind>(
         Kind::Replay(Action::Pick, source) => (None, Some(Replay::Pick(*source))),
         Kind::Replay(Action::Revert, source) => (None, Some(Replay::Revert(*source))),
     };
+    let observed = replay.is_some().then(|| receipts(ctx)).transpose()?;
     let state = CommitState::capture(ctx, store, &branch, merge, replay)?;
-    let mut text = crate::effects::message::Message::merge_text(ctx)?;
+    let (source, mut text) = match kind {
+        Kind::Merge(..) => (Source::Merge, crate::effects::message::Message::merge_text(ctx)?),
+        Kind::Replay(action, _) => replay_draft(ctx, action)?,
+    };
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
     let committer = config.committer()?;
@@ -297,6 +350,9 @@ pub(super) fn finish<H: HashKind>(
     };
     let author_env = commit::author_environment(&author)?;
     let rerere = crate::rerere::enabled(ctx)?;
+    if !editing && old != tree {
+        let _ = crate::effects::sequence::refresh_replay(ctx, objects)?;
+    }
     let candidate = commit::prepare(ctx, objects, false)?;
     if candidate.tree != tree {
         return Err(Error::invalid("index changed during resolution"));
@@ -306,8 +362,28 @@ pub(super) fn finish<H: HashKind>(
     if ctx.hook(Hook::PreCommit(index))? == Outcome::Veto {
         return Ok(None);
     }
+    if let Some(observed) = observed
+        && (receipts(ctx)? != observed || store.resolve(head)? != branch)
+    {
+        return Err(Error::invalid("checkout or message changed during replay"));
+    }
     let draft = crate::effects::message::Message::replay(ctx, &text)?;
-    if draft.prepare_merge(ctx, editing)? == Outcome::Veto {
+    if let Kind::Replay(operation, id) = kind
+        && tree == old
+    {
+        let minimum = revision::minimum(&ctx.repo.config, objects)?;
+        record::empty_status(ctx, objects, &branch.name, Some(operation), id, minimum)?;
+        return Ok(None);
+    }
+    let path = draft.argument(ctx)?;
+    let prepare = match source {
+        Source::Merge => Hook::PrepareMergeMessage(path, editing),
+        Source::Squash => Hook::SquashMessage(index, path),
+        Source::Template => Hook::Draft(index, path, true),
+        Source::Pick => Hook::ReuseMessage(index, path, std::ffi::OsStr::new("CHERRY_PICK_HEAD")),
+        Source::Blank => Hook::Draft(index, path, false),
+    };
+    if ctx.hook(prepare)? == Outcome::Veto {
         return Ok(None);
     }
     if editing {
@@ -316,14 +392,21 @@ pub(super) fn finish<H: HashKind>(
     if draft.verify_merge(ctx, editing)? == Outcome::Veto {
         return Ok(None);
     }
+    let template = matches!(source, Source::Template).then(|| std::mem::take(&mut text));
     text.clear();
-    let mut edited = draft.read()?;
+    let mut edited =
+        if editing { draft.read()? } else { crate::effects::message::Message::budget().regular_file(draft.path())?.0 };
     if scissors {
         edited.truncate(cut_at(&edited));
     }
-    editor::strip(&edited, if scissors { None } else { Some(editor::comment(ctx)?) }, &mut text);
+    let comment = if scissors { None } else { Some(editor::comment(ctx)?) };
+    editor::strip(&edited, comment, &mut text);
     if text.is_empty() {
         eprintln!("Aborting commit due to empty commit message.");
+        return Ok(None);
+    }
+    if template.is_some_and(|initial| commit::untouched(&text, &initial, comment)) {
+        eprintln!("Aborting commit; you did not edit the message.");
         return Ok(None);
     }
     if let Kind::Merge(_, ref raw) = kind
@@ -354,7 +437,9 @@ pub(super) fn finish<H: HashKind>(
         ctx.line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())?;
     } else {
         let date = if matches!(kind, Kind::Replay(Action::Pick, _)) { author.as_slice() } else { b"" };
-        record::summary(ctx, objects, Some(old), tree, id, date, title)?;
+        let mut subject = Vec::new();
+        crate::pretty::commit_subject(&text, &mut subject);
+        record::summary(ctx, objects, Some(old), tree, id, date, &subject)?;
     }
     Ok(Some(id))
 }
