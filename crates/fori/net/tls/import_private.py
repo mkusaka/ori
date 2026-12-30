@@ -78,6 +78,8 @@ def serve(mode):
                        frozenset([MAIN, SIDE]): 'full'}[frozenset(names)]
                 if mode in ('unmapped', 'extra', 'swapped', 'missing', 'wrong-prefix'):
                     key = mode
+                if mode == 'unknown':
+                    key = 'side'  # A different private ref cannot supply the unknown main tip.
                 stream = (root/key).read_bytes()
                 if mode == 'flat':
                     stream = stream.replace(PRIVATE, b'refs/private/')
@@ -179,7 +181,9 @@ def check(root, client, fmt):
         result, names = invoke(client, mode)
         assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.returncode, result.stderr[:160])
         sent = mode in ('unmapped', 'extra', 'swapped', 'missing', 'wrong-prefix', 'mismatch', 'cut', 'late')
-        assert names == ([MAIN, SIDE] if sent else []), (mode, names)
+        assert names == ([MAIN, SIDE] if sent else [MAIN] if mode == 'unknown' else []), (mode, names)
+        if mode == 'unknown':
+            assert b'imported refs do not match' in result.stderr, result.stderr[:160]
         if mode == 'wide':
             assert b'large private helper mapping' in result.stderr, result.stderr[:160]
     # Valid mapped bare and mirror imports are paired in import_bare.py; incomplete streams still fail.

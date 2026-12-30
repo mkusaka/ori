@@ -60,6 +60,9 @@ def serve(mode):
                 end = read()
                 if end == cmd:
                     end = read()
+                if mode == 'another':
+                    assert end == 'import refs/heads/other'
+                    end = read()
                 assert not end
                 stream = (root/'stream').read_bytes()
                 if mode == 'cut':
@@ -135,8 +138,10 @@ def check(root, client):
             result, calls = invoke(client, mode, ['-v'] if mode == 'decline' else [])
             assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.stderr[:170], calls)
             assert calls.count('capabilities') == 1
-            assert calls.count('import refs/heads/main') == int(mode in ('mismatch', 'cut', 'late', 'extra')), (mode, calls)
-            if mode in ('mismatch', 'extra'):
+            sent = mode in ('mapping', 'another', 'mismatch', 'cut', 'late', 'extra')
+            assert calls.count('import refs/heads/main') == int(sent), (mode, calls)
+            assert calls.count('import refs/heads/other') == int(mode == 'another'), (mode, calls)
+            if mode in ('mapping', 'another', 'mismatch', 'extra'):
                 assert b'imported refs do not match' in result.stderr, result.stderr
         print('twelve failed sessions without publication or replay', flush=True)
         setup('init', '-qb', 'start', 'reader')

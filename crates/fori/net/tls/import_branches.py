@@ -55,7 +55,9 @@ def serve(mode):
                     rows.insert(len(rows) if mode == 'reverse' else 0, head)
                 out.write(b':object-format '+os.environ['FORMAT'].encode()+b'\n'+b'\n'.join(rows)+b'\n\n')
             elif cmd.startswith(b'import '):
-                stream = (root/(mode if mode in ('missing', 'extra', 'swapped') else 'full')).read_bytes()
+                key = mode if mode in ('missing', 'extra', 'swapped') else 'full'
+                # The omitted feature branch is precisely the one advertised with '?'.
+                stream = (root/('missing' if mode == 'unknown' else key)).read_bytes()
                 if mode == 'early':
                     feature, stream = stream.split(b'\n', 1)
                     assert feature == b'feature done'
@@ -161,8 +163,8 @@ def check(root, client, fmt):
                  'mismatch', 'swapped', 'missing', 'extra', 'late'):
         result, imports = invoke(client, mode)
         assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.stderr[:180])
-        assert len(imports) == (len(tips) if mode in ('mismatch', 'swapped', 'missing', 'extra', 'late') else 0), mode
-        if mode in ('mismatch', 'swapped', 'missing', 'extra'):
+        assert len(imports) == (len(tips) if mode in ('unknown', 'mismatch', 'swapped', 'missing', 'extra', 'late') else 0), mode
+        if mode in ('unknown', 'mismatch', 'swapped', 'missing', 'extra'):
             assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
     # A selective request must not accept this helper's unconditional full stream.
     result, imports = invoke(client, 'full', ['--single-branch'])

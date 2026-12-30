@@ -62,6 +62,8 @@ def serve(mode):
             elif cmd.startswith(b'import '):
                 key = {BASE: 'base', TIP: 'tip', SHADOW: 'shadow', ALIAS: 'alias'}[cmd[7:]]
                 assert read() == b''
+                if mode == 'unknown':
+                    key = 'alias'  # Even a same-ID sibling cannot stand in for the requested tag.
                 if mode in ('extra', 'alias', 'public', 'cut', 'head', 'bare-list'):
                     key = mode
                 out.write((root/key).read_bytes())
@@ -163,9 +165,9 @@ def check(root, client, fmt):
                  'public', 'extra', 'late', 'cut'):
         result, names = invoke(client, mode, 'missing' if mode == 'absent' else 'base', ['--no-tags'])
         assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.returncode, result.stderr[:180])
-        sent = mode in ('mismatch', 'alias', 'head', 'public', 'extra', 'late', 'cut')
+        sent = mode in ('unknown', 'mismatch', 'alias', 'head', 'public', 'extra', 'late', 'cut')
         assert names == ([BASE] if sent else []), (mode, names)
-        if mode in ('mismatch', 'alias', 'head', 'public', 'extra'):
+        if mode in ('unknown', 'mismatch', 'alias', 'head', 'public', 'extra'):
             assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
     print(fmt, 'fifteen invalid selections refused without publication or replay', flush=True)
     pair('fallback', BASE)

@@ -53,7 +53,8 @@ def serve(mode):
                 if mode == 'orphan':
                     rows.pop(-2)
                 if mode == 'unknown':
-                    rows.append(b'? refs/tags/unresolved')
+                    # An unknown tag cannot override an existing listing for the same name.
+                    rows.append(b'? refs/tags/light')
                 if mode == 'foreign':
                     rows.append(rows[0].split()[0]+b' refs/notes/example')
                 if mode == 'tag-head':

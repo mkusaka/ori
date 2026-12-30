@@ -56,6 +56,8 @@ def serve(mode):
                 key = {frozenset([MAIN]): 'main', frozenset([SIDE]): 'side', frozenset([BASE]): 'base',
                        frozenset([MAIN, SIDE]): 'heads',
                        frozenset([MAIN, SIDE, BASE, TIP]): 'full'}[frozenset(names)]
+                if mode == 'unknown':
+                    key = 'without-side'
                 if mode == 'missing':
                     key = 'heads'
                 if mode == 'extra':
@@ -99,7 +101,7 @@ def check(root, client, fmt):
     assert list(tips) == [MAIN, SIDE, BASE, TIP]
     export = ['-C', 'source', 'fast-export', '--use-done-feature']
     for key, refs in [('main', [MAIN]), ('side', [SIDE]), ('base', [BASE]), ('heads', [MAIN, SIDE]),
-                      ('full', list(tips))]:
+                      ('full', list(tips)), ('without-side', [MAIN, BASE, TIP])]:
         (root/key).write_bytes(setup(*export, b'--refspec='+BRANCHES, b'--refspec='+LABELS, *refs))
 
     def invoke(tool, mode, flags):
@@ -166,8 +168,8 @@ def check(root, client, fmt):
             flags = [flag, '--single-branch'] if mode == 'extra' else [flag]
             result, names = invoke(client, mode, flags)
             assert result.returncode == 128 and not (root/'copy').exists(), (mode, flag, result.stderr[:180])
-            assert names == ([] if mode == 'unknown' else [MAIN] if mode == 'extra' else list(tips)), (mode, names)
-            if mode in ('mismatch', 'missing', 'extra'):
+            assert names == ([MAIN] if mode == 'extra' else list(tips)), (mode, names)
+            if mode in ('unknown', 'mismatch', 'missing', 'extra'):
                 assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
         print(fmt, flag, 'six invalid snapshots refused without publication or replay', flush=True)
         pair('plain', flag)

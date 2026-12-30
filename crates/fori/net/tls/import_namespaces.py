@@ -88,6 +88,8 @@ def serve(mode):
                        frozenset([MAIN, SIDE, BASE, TIP]): 'full'}[frozenset(names)]
                 if mode in ('missing', 'extra', 'wrong', 'swapped'):
                     key = mode
+                if mode == 'unknown':
+                    key = 'missing'  # The unknown tag must still appear at its exact destination.
                 if mode == 'unsolicited':
                     key = 'full'
                 out.write((root/key).read_bytes())
@@ -192,9 +194,9 @@ def check(root, client, fmt):
                  'mismatch', 'missing', 'extra', 'wrong', 'swapped', 'unsolicited', 'late'):
         result, names = invoke(client, mode, ['--no-tags'] if mode == 'unsolicited' else [])
         assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.returncode, result.stderr[:180])
-        sent = mode in ('mismatch', 'missing', 'extra', 'wrong', 'swapped', 'late')
+        sent = mode in ('unknown', 'mismatch', 'missing', 'extra', 'wrong', 'swapped', 'late')
         assert names == (list(tips) if sent else [MAIN, SIDE] if mode == 'unsolicited' else []), (mode, names)
-        if mode in ('mismatch', 'missing', 'extra', 'wrong', 'swapped', 'unsolicited'):
+        if mode in ('unknown', 'mismatch', 'missing', 'extra', 'wrong', 'swapped', 'unsolicited'):
             assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
     print(fmt, 'seventeen invalid imports refused without publication or replay', flush=True)
 

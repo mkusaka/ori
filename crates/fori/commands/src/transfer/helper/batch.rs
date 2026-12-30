@@ -277,9 +277,6 @@ impl Batch {
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
             let spec = if branch.name.starts_with(b"refs/tags/") {
-                if follow && branch.hex.is_empty() {
-                    return Err(Error::unsupported("unknown helper tag tip"));
-                }
                 if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true, .. }))
                 {
                     continue;
@@ -318,9 +315,6 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
-        if (mapping.is_some() || expected.len() > 1) && expected.values().any(|branch| branch.hex.is_empty()) {
-            return Err(Error::unsupported("unknown mapped or multi-branch helper tip"));
-        }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
             self.helper.option("followtags true", false)?;
@@ -346,6 +340,7 @@ impl Batch {
                 continue;
             }
             let branch = expected.remove(name.as_slice()).ok_or_else(mismatch)?;
+            // A '?' offer takes its ID only from this exact ref in the isolated import.
             if !branch.hex.is_empty() && !id.eq_ignore_ascii_case(&branch.hex) {
                 return Err(mismatch());
             }
@@ -372,10 +367,12 @@ impl Batch {
             source.header.refs.retain(|(name, _)| name != b"HEAD");
         }
         if follow {
-            // Advertisement only: clone probes the received tag IDs, never their peeled targets.
+            // Only known extra tags can be probed. Never infer a '?' sibling from a shared tip.
             source.header.refs.extend(
                 refs.into_iter()
-                    .filter(|r| r.name.starts_with(b"refs/tags/") && Some(&r.name) != selected.as_ref())
+                    .filter(|r| {
+                        !r.hex.is_empty() && r.name.starts_with(b"refs/tags/") && Some(&r.name) != selected.as_ref()
+                    })
                     .map(|r| (r.name, r.hex)),
             );
         }

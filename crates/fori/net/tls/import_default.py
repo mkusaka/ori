@@ -56,6 +56,8 @@ def serve(mode):
                     rows.append(base+b' refs/tags/'+(b'new' if mode == 'bad-peel' else b'base')+b'^{}')
                 if mode == 'unknown-tag':
                     rows.append(b'? refs/tags/unresolved')
+                    # An unknown tag cannot carry a peel even when not selected.
+                    rows.append(base+b' refs/tags/unresolved^{}')
                 if mode == 'tag-head':
                     head = b'@refs/tags/base HEAD'
                 if mode == 'last':
