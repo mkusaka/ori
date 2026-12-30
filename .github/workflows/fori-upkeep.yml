@@ -240,6 +240,9 @@ jobs:
       - name: Compare automatic reflog thresholds and actual expiry
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_expire_auto.py" --kind '${{ matrix.kind }}'
+      - name: Check reflog cutoff validation before publication
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_cutoffs.py" --kind '${{ matrix.kind }}'
       - name: Check worktree pruning thresholds and late locks
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_worktrees.py" --kind '${{ matrix.kind }}' --native
@@ -261,23 +264,40 @@ jobs:
       - name: gc
         if: &run-recovery ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command gc
+        shell: bash
+        run: python3 -u "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command gc 2>&1 | tee gc.log
       - name: repack
         if: *run-recovery
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command repack
+        shell: bash
+        run: python3 -u "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command repack 2>&1 | tee repack.log
       - name: prune
         if: *run-recovery
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command prune
+        shell: bash
+        run: python3 -u "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command prune 2>&1 | tee prune.log
       - name: maintenance
         if: *run-recovery
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command maintenance
+        shell: bash
+        run: python3 -u "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command maintenance 2>&1 | tee maintenance.log
       - name: pack-refs
         if: *run-recovery
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command pack-refs
+        shell: bash
+        run: python3 -u "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command pack-refs 2>&1 | tee pack-refs.log
+      - name: Save recovery command logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recovery-${{ matrix.kind }}
+          path: |
+            gc.log
+            repack.log
+            prune.log
+            maintenance.log
+            pack-refs.log
+          if-no-files-found: error
       - name: Compare GC expiry retries with Git on the interrupted stack
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}
         timeout-minutes: 10
