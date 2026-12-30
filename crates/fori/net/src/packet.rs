@@ -109,7 +109,7 @@ pub struct Reader<R> {
 }
 impl<R: Read> Reader<R> {
     pub fn new(input: R) -> Self {
-        Self { input, storage: vec![0; MAX_DATA] }
+        Self { input, storage: Vec::new() }
     }
     pub fn into_inner(self) -> R {
         self.input
@@ -132,7 +132,12 @@ impl<R: Read> Reader<R> {
             let mut prefix = [0; 4];
             read_part(&mut self.input, &mut prefix, true)?;
             let n = header(&prefix)?;
-            let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
+            let len = n.saturating_sub(4);
+            // Header validation caps this at MAX_DATA. Most readers see only short metadata.
+            if self.storage.len() < len {
+                self.storage.resize(len, 0);
+            }
+            let body = &mut self.storage[..len];
             read_part(&mut self.input, body, false)?;
             if let Some(report) = &mut progress
                 && n >= 4
@@ -192,6 +197,23 @@ pub fn sideband(data: &[u8]) -> io::Result<Band<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_follows_largest_valid_packet() -> io::Result<()> {
+        let mut wire = b"00000005x".to_vec();
+        Packet::Data(&vec![42; MAX_DATA]).encode(&mut wire)?;
+        wire.extend_from_slice(b"0005yfff1");
+        let mut reader = Reader::new(wire.as_slice());
+        assert_eq!(reader.read()?, Packet::Flush);
+        assert_eq!(reader.storage.capacity(), 0);
+        assert_eq!(reader.read()?, Packet::Data(b"x"));
+        assert_eq!(reader.storage.len(), 1);
+        assert_eq!(reader.read()?, Packet::Data(&vec![42; MAX_DATA]));
+        assert_eq!(reader.read()?, Packet::Data(b"y"));
+        assert!(reader.read().is_err());
+        assert_eq!(reader.storage.len(), MAX_DATA);
+        Ok(())
+    }
+
     #[test]
     fn boundaries() -> io::Result<()> {
         let data = vec![42; MAX_DATA + 1];

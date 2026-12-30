@@ -130,6 +130,10 @@ impl Upload {
     }
     /// Only the client-selected service is shell text; the repository stays a separate argument.
     pub fn custom_service(program: &OsStr) -> Command {
+        // Git run-command.c:prepare_shell_cmd launches a single plain executable directly.
+        if !program.as_bytes().iter().any(|b| b"|&;<>()$`\\\"' \t\n*?[#~=%".contains(b)) {
+            return Command::new(program);
+        }
         let mut script = program.to_owned();
         script.push(" \"$@\"");
         let mut shell = Command::new("/bin/sh");
@@ -142,6 +146,92 @@ impl Upload {
         Self::spawn(command)
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{packet::Packet, session::Negotiated};
+    use fori_core::{Id, Sha1};
+    use std::{
+        io::Read,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    struct Responses {
+        replies: std::vec::IntoIter<Vec<u8>>,
+        current: io::Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Read for Responses {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.current.position() == self.current.get_ref().len() as u64 {
+                let Some(next) = self.replies.next() else { return Ok(0) };
+                self.current = io::Cursor::new(next);
+            }
+            self.current.read(out)
+        }
+    }
+
+    #[test]
+    fn direct_and_shell_service_commands() {
+        for program in [b"ssh".as_slice(), b"bin/git-upload-pack", b"dir/ssh-\xff"] {
+            let program = OsStr::from_bytes(program);
+            let command = Upload::custom_service(program);
+            assert_eq!(command.get_program(), program);
+            assert_eq!(command.get_args().count(), 0);
+        }
+        for program in ["ssh -v", "'ssh'", "cmd=1 ssh", "~/bin/ssh", "$SSH", "echo;ssh", "ssh%foo", "ssh#1"] {
+            let command = Upload::custom_service(OsStr::new(program));
+            assert_eq!(command.get_program(), "/bin/sh");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, ["-c", &format!("{program} \"$@\""), program]);
+        }
+    }
+
+    #[test]
+    fn stream_reads_each_small_response_once() -> io::Result<()> {
+        let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let mut discovery = Vec::new();
+        for line in ["version 2\n", "agent=test\n", "ls-refs\n", "fetch=shallow\n", "object-format=sha1\n"] {
+            Packet::Data(line.as_bytes()).encode(&mut discovery)?;
+        }
+        Packet::Flush.encode(&mut discovery)?;
+        let mut refs = Vec::new();
+        Packet::Data(format!("{tip} refs/heads/main\n").as_bytes()).encode(&mut refs)?;
+        Packet::Flush.encode(&mut refs)?;
+        let mut pack = Vec::new();
+        for line in [b"packfile\n".as_slice(), b"\x01P", b"\x02", b"\x01ACK", b"\x01rest"] {
+            Packet::Data(line).encode(&mut pack)?;
+        }
+        Packet::Flush.encode(&mut pack)?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stream = Responses {
+            replies: vec![discovery, refs, pack].into_iter(),
+            current: io::Cursor::default(),
+            reads: reads.clone(),
+        };
+        let upload = Upload { input: Box::new(io::sink()), output: Box::new(stream), child: None };
+        let peer = Negotiated::start(upload)?;
+        let mut listed = Vec::new();
+        let session = peer.list::<Sha1>(|item| {
+            listed.push(item.id);
+            Ok(())
+        })?;
+        assert_eq!(listed, [Some(tip)]);
+        let mut incoming = session.fetch_with(&[tip], &[], &[], None, None, |_, _| Ok(()))?;
+        let mut data = Vec::new();
+        incoming.read_to_end(&mut data)?;
+        incoming.finish()?;
+        assert_eq!(data, b"PACKrest");
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+}
+
 fn clean(c: &mut Command) {
     // Repository-local environment names from Git environment.c:local_repo_env.
     for name in [
@@ -269,15 +359,7 @@ impl Ssh {
             _ => Variant::Open,
         };
         let make = |kind, probe| {
-            let mut c = if shell.is_some() {
-                let mut c = Command::new("/bin/sh");
-                let mut script = program.clone();
-                script.push(" \"$@\"");
-                c.arg("-c").arg(script).arg(&program);
-                c
-            } else {
-                Command::new(&program)
-            };
+            let mut c = if shell.is_some() { Upload::custom_service(&program) } else { Command::new(&program) };
             if probe {
                 c.arg("-G");
             }

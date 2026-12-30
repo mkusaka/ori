@@ -324,7 +324,9 @@ impl Negotiated {
         }
     }
 
-    pub fn start(upload: Upload) -> io::Result<Self> {
+    pub fn start(mut upload: Upload) -> io::Result<Self> {
+        // Keep read-ahead with the stream when switching packet readers or entering the pack.
+        upload.output = Box::new(BufReader::new(upload.output));
         Self::begin(Channel::Stream(upload))
     }
 
@@ -463,7 +465,11 @@ impl Negotiated {
             let header = self.caps.header(Command::List)?;
             self.upload.request(&protocol::ls_refs_with(header, self.caps.unborn, prefixes)?)?;
         }
-        let mut reader = Reader::new(BufReader::new(&mut self.upload));
+        let input = match &mut self.upload {
+            Channel::Stream(_) => BufReader::with_capacity(0, &mut self.upload),
+            _ => BufReader::new(&mut self.upload),
+        };
+        let mut reader = Reader::new(input);
         let mut shallow = Vec::new();
         let mut advertised = std::collections::HashSet::new();
         match self.greeting {
