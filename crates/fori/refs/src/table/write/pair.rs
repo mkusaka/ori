@@ -1,10 +1,10 @@
 //! Publish the first stack without releasing its conventional list lock.
-use super::{Installed, Settings, adjust, check_draft};
-use crate::table::read_list;
-use fori_core::{Error, FileMode, Result, TempFile};
+use super::{Addition, Installed, Settings, adjust, check_draft};
+use fori_core::{Error, FileDigest, FileMode, HashKind, Result, Sha256, TempFile, verify_file};
 use std::{
     fs,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -14,25 +14,15 @@ pub(super) struct Previous {
 }
 
 impl Previous {
-    fn save(list: &Path, original: &[u8]) -> Result<Self> {
+    fn save(list: &Path, stamp: fs::Metadata, original: &[u8]) -> Result<Self> {
         let path = list.with_file_name("tables.list.prev");
-        let stamp = list.symlink_metadata().map_err(|e| Error::io("inspect tables.list", list, e))?;
-        if !stamp.is_file() {
-            return Err(Error::invalid("expected a regular tables.list"));
-        }
-        if read_list(list)? != original {
-            return Err(Error::invalid("tables.list changed before paired publication"));
-        }
+        verify_file(list, &stamp, original)?;
         fs::hard_link(list, &path).map_err(|e| Error::io("save tables.list", &path, e))?;
         Ok(Self { path, stamp })
     }
 
     fn check(&self, original: &[u8]) -> Result<()> {
-        check_draft(&self.path, &self.stamp)?;
-        if read_list(&self.path)? != original {
-            return Err(Error::invalid("saved tables.list changed during publication"));
-        }
-        Ok(())
+        verify_file(&self.path, &self.stamp, original)
     }
 
     pub(super) fn discard(self, original: &[u8]) -> Result<()> {
@@ -41,18 +31,50 @@ impl Previous {
     }
 }
 
-pub(super) fn commit(
-    first: &Installed,
-    original: &[u8],
-    second: &mut Installed,
-    other: &[u8],
-    settings: Settings,
-) -> Result<Previous> {
-    let list = first.lock_path.with_file_name("tables.list");
+impl Addition {
+    fn manifest(&self) -> Result<Vec<u8>> {
+        let (member, _) = self.stack.member()?;
+        let name = member.file_name().ok_or_else(|| Error::invalid("missing linked table name"))?;
+        Ok([&self.original[..], name.as_encoded_bytes(), b"\n"].concat())
+    }
+}
+
+impl Installed {
+    fn member(&self) -> Result<&(PathBuf, fs::Metadata)> {
+        let [member] = self.tables.as_slice() else { return Err(Error::invalid("expected one linked addition")) };
+        Ok(member)
+    }
+
+    fn verify(&self, data: &[u8], manifest: &[u8]) -> Result<()> {
+        let (path, stamp) = self.member()?;
+        verify_file(path, stamp, data)?;
+        verify_file(&self.lock_path, &self.owner, manifest)
+    }
+}
+
+fn receipt(path: &Path, stamp: &fs::Metadata, bytes: &[u8]) {
+    let mut digest = <Sha256 as HashKind>::File::default();
+    digest.update(bytes);
+    eprintln!(
+        "warning: expected {} dev={} ino={} sha256={}",
+        path.display(),
+        stamp.dev(),
+        stamp.ino(),
+        digest.finish()
+    );
+}
+
+pub(super) fn commit(first: &Addition, second: &mut Addition, settings: Settings) -> Result<Previous> {
+    let list = first.dir.join("tables.list");
+    let other_list = second.dir.join("tables.list");
+    let original = &first.original;
+    let other = &second.original;
+    let inspect = |p: &Path| p.symlink_metadata().map_err(|e| Error::io("inspect tables.list", p, e));
+    let prior = inspect(&list)?;
+    let other_stamp = inspect(&other_list)?;
     // Do not hard-link a live list to a lock file that a user might edit or remove.
-    let [(member, _)] = first.tables.as_slice() else { return Err(Error::invalid("expected one linked addition")) };
-    let name = member.file_name().ok_or_else(|| Error::invalid("missing linked table name"))?;
-    let bytes = [original, name.as_encoded_bytes(), b"\n"].concat();
+    let bytes = first.manifest()?;
+    let other_bytes = second.manifest()?;
     let mut next = TempFile::create(list.with_file_name("tables.list.new"), FileMode::Normal)?;
     adjust(next.file(), next.path(), settings.shared)?;
     next.write_all(&bytes).map_err(|e| Error::io("write paired tables.list", next.path(), e))?;
@@ -62,17 +84,17 @@ pub(super) fn commit(
     let stamp = next.file().metadata().map_err(|e| Error::io("inspect paired tables.list", next.path(), e))?;
     // Finish the fallible close before validating either stack for the rename.
     let next = next.close()?;
-    let previous = Previous::save(&list, original)?;
+    let previous = Previous::save(&list, prior, original)?;
+    let verify = |stack: &Installed| {
+        first.stack.verify(&first.bytes, &bytes)?;
+        stack.verify(&second.bytes, &other_bytes)?;
+        verify_file(&other_list, &other_stamp, other)?;
+        previous.check(original)
+    };
     let publish = || {
-        previous.check(original)?;
-        second.check(other)?;
-        first.check(original)?;
-        check_draft(&list, &previous.stamp)?;
-        check_draft(next.path(), &stamp)?;
-        if read_list(next.path())? != bytes {
-            return Err(Error::invalid("paired list draft changed during publication"));
-        }
-        check_draft(next.path(), &stamp)?;
+        verify(&second.stack)?;
+        verify_file(&list, &previous.stamp, original)?;
+        verify_file(next.path(), &stamp, &bytes)?;
         fs::rename(next.path(), &list).map_err(|e| Error::io("rename to", &list, e))?;
         next.keep();
         Ok(())
@@ -80,7 +102,7 @@ pub(super) fn commit(
     if let Err(error) = publish() {
         // A failed rename can have an ambiguous outcome. Keep the recovery
         // link unless the old inode is still at the live list path.
-        if let Err(cleanup) = check_draft(&list, &previous.stamp).and_then(|()| previous.discard(original)) {
+        if let Err(cleanup) = verify_file(&list, &previous.stamp, original).and_then(|()| previous.discard(original)) {
             eprintln!("warning: check {}: {cleanup}", list.with_file_name("tables.list.prev").display());
         }
         return Err(error);
@@ -89,19 +111,37 @@ pub(super) fn commit(
 
     // Both locks must still exclude writers. Never undo an adopted second list
     // or overwrite an intervening first list, even one with identical contents.
-    let check_first = || {
+    let validate = |stack: &Installed| {
+        verify(stack)?;
+        verify_file(&list, &stamp, &bytes)
+    };
+    let restored = std::cell::Cell::new(false);
+    let restore = |stack: &Installed| {
+        // Damaged private bytes veto publication, not restoration. Replacements veto both.
+        for installed in [&first.stack, stack] {
+            let (path, owner) = installed.member()?;
+            check_draft(path, owner)?;
+            check_draft(&installed.lock_path, &installed.owner)?;
+        }
+        verify_file(&other_list, &other_stamp, other)?;
         previous.check(original)?;
-        first.check(&bytes)?;
-        check_draft(&list, &stamp)
+        verify_file(&list, &stamp, &bytes)?;
+        fs::rename(&previous.path, &list).map_err(|e| Error::io("restore tables.list", &list, e))?;
+        restored.set(true);
+        Ok(())
     };
-    let restore = |second: &Installed| {
-        second.check(other)?;
-        check_first()?;
-        fs::rename(&previous.path, &list).map_err(|e| Error::io("restore tables.list", &list, e))
-    };
-    check_first().and_then(|()| second.commit_with(other, restore)).inspect_err(|_| {
-        if !matches!(previous.path.try_exists(), Ok(false)) {
-            eprintln!("warning: check linked stack recovery at {}", previous.path.display());
+    second.stack.commit_with(validate, restore).inspect_err(|_| {
+        if !restored.get() {
+            eprintln!(
+                "warning: linked update may be split; do not retry; check linked stack recovery at {}",
+                previous.path.display()
+            );
+            receipt(&previous.path, &previous.stamp, original);
+            receipt(&list, &stamp, &bytes);
+            receipt(&other_list, &other_stamp, other);
+            if let Ok((path, owner)) = first.stack.member() {
+                receipt(path, owner, &first.bytes);
+            }
         }
     })?;
     Ok(previous)

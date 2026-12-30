@@ -6,6 +6,34 @@ use std::{fs, io::Write, os::unix::process::ExitStatusExt, process::Command};
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn verify_closed_generation_and_contents() -> Test {
+    use fori_core::verify_file;
+    use std::fs::FileTimes;
+    let dir = std::env::temp_dir().join(format!("fori-verify-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let path = dir.join("draft");
+    let bytes = vec![42; 16385];
+    fs::write(&path, &bytes)?;
+    let stamp = path.metadata()?;
+    let times = FileTimes::new().set_modified(stamp.modified()?);
+    verify_file(&path, &stamp, &bytes)?;
+    let mut changed = bytes.clone();
+    changed[16384] ^= 1;
+    fs::write(&path, changed)?;
+    fs::File::options().write(true).open(&path)?.set_times(times)?;
+    assert!(verify_file(&path, &stamp, &bytes).is_err());
+    fs::rename(&path, dir.join("saved"))?;
+    fs::write(&path, &bytes)?;
+    fs::File::options().write(true).open(&path)?.set_times(times)?;
+    assert!(verify_file(&path, &stamp, &bytes).is_err());
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&path, &alias)?;
+    assert!(verify_file(&alias, &path.metadata()?, &bytes).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn publication() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-lock-{}", std::process::id()));
     fs::create_dir(&dir)?;
@@ -210,6 +238,15 @@ fn an_editable_lock_cannot_claim_a_replacement_after_the_parent_moves() -> Test 
 
 #[test]
 fn moved_locks_follow_the_open_directory_and_inode() -> Test {
+    // Parallel tests can exhaust the process-wide parent pin budget before the first lock.
+    if std::env::var_os("FORI_TEST_PIN_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", "moved_locks_follow_the_open_directory_and_inode"])
+            .env("FORI_TEST_PIN_CHILD", "1")
+            .status()?;
+        assert!(status.success(), "{status}");
+        return Ok(());
+    }
     let root = std::env::temp_dir().join(format!("fori-moved-locks-{}", std::process::id()));
     let old = root.join("old");
     let new = root.join("new");
