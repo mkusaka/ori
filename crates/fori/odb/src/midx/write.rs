@@ -21,11 +21,21 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_multi_pack_base(object_dir, None, None, visit, |_, _| {})
     }
 
-    /// Sidecars belong to the selected pack name, not its checksum. Discard
-    /// all partial results on error, as for visit_multi_pack_index.
-    pub fn visit_multi_pack_paths(&self, object_dir: &Path, mut visit: impl FnMut(Id<H>, &Path)) -> Result<()> {
-        self.visit_layers(object_dir, None, None, |id, index| visit(id, &index.path), |_, _| {})?;
-        Ok(())
+    /// Return every pack path in MIDX order, including packs with no selected
+    /// rows. Sidecars belong to names, not checksums. Discard partial results on error.
+    pub fn visit_multi_pack_paths(
+        &self,
+        object_dir: &Path,
+        mut visit: impl FnMut(Id<H>, &Path),
+    ) -> Result<Vec<std::path::PathBuf>> {
+        self.visit_layers(
+            object_dir,
+            None,
+            None,
+            |id, index| visit(id, &index.path),
+            |_, _| {},
+            |index| index.path.clone(),
+        )
     }
 
     /// Verify a prefix and optionally recover its global pseudo-pack order.
@@ -37,17 +47,25 @@ impl<H: HashKind> ObjectStore<H> {
         mut visit: impl FnMut(Id<H>, Id<H>),
         layer_end: impl FnMut(Id<H>, usize),
     ) -> Result<Vec<Id<H>>> {
-        self.visit_layers(object_dir, through, order, |id, index| visit(id, index.checksum()), layer_end)
+        self.visit_layers(
+            object_dir,
+            through,
+            order,
+            |id, index| visit(id, index.checksum()),
+            layer_end,
+            PackIndex::checksum,
+        )
     }
 
-    fn visit_layers(
+    fn visit_layers<T>(
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
         mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, &PackIndex<H>),
         mut layer_end: impl FnMut(Id<H>, usize),
-    ) -> Result<Vec<Id<H>>> {
+        member: impl Fn(&PackIndex<H>) -> T,
+    ) -> Result<Vec<T>> {
         // Catalog paths are canonical even if the caller opened the repository
         // via a symlink (for example a system temporary directory).
         let root = object_dir.canonicalize().map_err(|e| Error::io("open object directory", object_dir, e))?;
@@ -65,7 +83,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
         let mut packs = Vec::new();
         for layer in &midx.layers {
-            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?);
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?.into_iter().map(&member));
             let data = layer.data.all()?;
             if let Some(order) = order.as_deref_mut() {
                 let base = order.len();
@@ -174,12 +192,12 @@ impl<H: HashKind> ObjectStore<H> {
         Ok((layer.packs.len(), unused))
     }
 
-    fn verify_layer(
+    fn verify_layer<'a>(
         midx: &Layer,
-        indexes: &[super::Slot<H>],
+        indexes: &'a [super::Slot<H>],
         dir: &Path,
         visit: &mut impl FnMut(Id<H>, &PackIndex<H>),
-    ) -> Result<Vec<Id<H>>> {
+    ) -> Result<Vec<&'a PackIndex<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let (body, checksum) = midx.data.all()?.split_at(end);
         let mut digest = H::File::default();
@@ -249,7 +267,7 @@ impl<H: HashKind> ObjectStore<H> {
             .map(|slot| {
                 let index = indexes.get(slot.ok_or_else(invalid)?).and_then(super::Slot::loaded).ok_or_else(invalid)?;
                 index.verify_checksum()?;
-                Ok(index.checksum())
+                Ok(index)
             })
             .collect()
     }
@@ -287,7 +305,7 @@ impl<H: HashKind> PackIndex<H> {
         indexes: impl Iterator<Item = &'a Self>,
         version: u8,
         preferred: Option<&[u8]>,
-        inherited: impl Fn(Id<H>) -> bool,
+        inherited: impl Fn(&Path) -> bool,
     ) -> Result<Vec<u8>> {
         Self::encode_index(indexes, version, preferred, None, inherited, |_| false)
     }
@@ -325,7 +343,7 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
         inverse: Option<(usize, &mut Vec<usize>)>,
-        inherited: impl Fn(Id<H>) -> bool,
+        inherited: impl Fn(&Path) -> bool,
         in_base: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
@@ -355,7 +373,7 @@ impl<H: HashKind> PackIndex<H> {
             found |= chosen;
             if pack.count() != 0 {
                 let mtime = path.metadata().map_err(|e| Error::io("stat", path, e))?.mtime();
-                let priority = (!chosen, inherited(pack.checksum()));
+                let priority = (!chosen, inherited(path));
                 queue.push(Reverse((pack.id(0)?, priority, Reverse(mtime), slot, 0usize)));
             } else if chosen {
                 return Err(Error::invalid("preferred pack is empty"));

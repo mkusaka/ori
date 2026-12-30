@@ -563,15 +563,21 @@ fn select_packs<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
     Ok(())
 }
 
+// One MIDX covers a single pack directory. Compare basenames even when
+// the repository was opened through a symlink, never pack checksums.
+fn pack_name(path: &Path) -> &OsStr {
+    path.file_name().unwrap_or(path.as_os_str())
+}
+
 // When not writing a new MIDX, invalidate the previous one only if a
 // verified replacement actually supersedes one of its indexed packs.
-pub(super) struct Existing<H: HashKind> {
+pub(super) struct Existing {
     stamp: Stamp,
-    members: HashSet<fori_core::Id<H>>,
+    members: HashSet<OsString>,
     sidecars: Vec<(std::path::PathBuf, Stamp)>,
 }
-impl<H: HashKind> Existing<H> {
-    pub(super) fn inspect(store: &ObjectStore<H>, root: &Path) -> Result<Option<Self>> {
+impl Existing {
+    pub(super) fn inspect<H: HashKind>(store: &ObjectStore<H>, root: &Path) -> Result<Option<Self>> {
         use std::io::{Seek, SeekFrom};
         let dir = root.join("pack");
         if Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some() {
@@ -579,7 +585,8 @@ impl<H: HashKind> Existing<H> {
         }
         let path = dir.join("multi-pack-index");
         let Some(stamp) = Stamp::get(&path)? else { return Ok(None) };
-        let members = store.visit_multi_pack_index(root, |_, _| ())?.into_iter().collect();
+        let members =
+            store.visit_multi_pack_paths(root, |_, _| ())?.into_iter().map(|p| pack_name(&p).to_owned()).collect();
         let mut sum = [0u8; 32];
         let bytes = sum.get_mut(..H::LEN).ok_or_else(|| Error::invalid("hash size"))?;
         let mut file = fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
@@ -599,8 +606,8 @@ impl<H: HashKind> Existing<H> {
         }
         Ok(Some(Self { stamp, members, sidecars }))
     }
-    pub(super) fn invalidate(self, dir: &Path, old: &[repack::Old<H>]) -> Result<Option<Stamp>> {
-        if !old.iter().any(|p| self.members.contains(&p.pack.catalog.checksum())) {
+    pub(super) fn invalidate<H: HashKind>(self, dir: &Path, old: &[repack::Old<H>]) -> Result<Option<Stamp>> {
+        if !old.iter().any(|p| self.members.contains(pack_name(&p.pack.path))) {
             return Ok(Some(self.stamp));
         }
         let path = dir.join("multi-pack-index");
@@ -679,7 +686,7 @@ impl Writer {
                 && previous.members.len() == packs.len()
                 && packs.iter().all(|pack| {
                     pack.path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"pack-"))
-                        && previous.members.contains(&pack.catalog.checksum())
+                        && previous.members.contains(pack_name(&pack.path))
                         && pack.unchanged()
                 })
             {
@@ -753,7 +760,7 @@ impl Writer {
         self,
         packs: &[Pack<H>],
         preferred: Option<&[u8]>,
-        batch: Option<&HashSet<fori_core::Id<H>>>,
+        batch: Option<&HashSet<OsString>>,
     ) -> Result<Stamp> {
         let Self { path, chain, chain_stamp, prior, version, sync, bitmap, mut old_bitmap } = self;
         let indexes = packs.iter().map(|p| &p.catalog);
@@ -794,7 +801,12 @@ impl Writer {
             let data = bitmaps.encode(checksum, order.into_iter())?;
             (bytes, Some((file, data, reverse)))
         } else if let Some(batch) = batch {
-            (PackIndex::encode_updated_multi_pack_index(indexes, version, preferred, |id| batch.contains(&id))?, None)
+            (
+                PackIndex::encode_updated_multi_pack_index(indexes, version, preferred, |path| {
+                    batch.contains(pack_name(path))
+                })?,
+                None,
+            )
         } else {
             (PackIndex::encode_multi_pack_index(indexes, version, preferred)?, None)
         };
@@ -965,48 +977,52 @@ fn maintain<H: HashKind>(
             && (pack_kept || Stamp::get(&pack.path.with_extension("keep"))?.is_none())
             && Stamp::get(&pack.path.with_extension("promisor"))?.is_none();
         if eligible && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none() {
-            selected.insert(pack.catalog.checksum());
+            selected.insert(pack_name(&pack.path).to_owned());
         }
     }
     let mut ids = Vec::new();
     let mut counts = HashMap::new();
-    let included = store.visit_multi_pack_index(dir, |id, pack| {
-        if limit != 0 {
-            *counts.entry(pack).or_insert(0u64) += 1;
-        } else if selected.contains(&pack) {
+    if limit != 0 {
+        counts.extend(selected.iter().cloned().map(|name| (name, 0u64)));
+    }
+    let included = store.visit_multi_pack_paths(dir, |id, path| {
+        let name = pack_name(path);
+        if limit == 0 && selected.contains(name) {
             ids.push(id);
+        } else if let Some(count) = counts.get_mut(name) {
+            *count += 1;
         }
     })?;
-    let slots = included.into_iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
-    selected.retain(|id| slots.contains_key(id));
+    let slots = included.iter().enumerate().map(|(i, path)| (pack_name(path), i)).collect::<HashMap<_, _>>();
+    selected.retain(|name| slots.contains_key(name.as_os_str()));
     if limit != 0 {
         // Match midx-write.c's stable oldest-first order and fixed-point
         // estimate of the part of each pack actually referenced by the MIDX.
-        packs.sort_by_key(|p| (p.seconds(), slots.get(&p.catalog.checksum()).copied()));
+        packs.sort_by_key(|p| (p.seconds(), slots.get(pack_name(&p.path)).copied()));
         let mut total = 0u64;
         for pack in &packs {
-            let id = pack.catalog.checksum();
-            if !selected.contains(&id) {
+            let name = pack_name(&pack.path);
+            if !selected.contains(name) {
                 continue;
             }
             let count = pack.catalog.count() as u64;
             if count == 0 || total >= limit {
-                selected.remove(&id);
+                selected.remove(name);
                 continue;
             }
-            let used = counts.get(&id).copied().unwrap_or(0);
+            let used = counts.get(name).copied().unwrap_or(0);
             let size = Stamp::get(&pack.path)?.ok_or_else(|| Error::invalid("missing MIDX pack"))?.len;
             let fraction = (u128::from(used) << 14) / u128::from(count);
             let expected = (fraction * u128::from(size) + (1 << 13)) >> 14;
             if expected >= u128::from(limit) {
-                selected.remove(&id);
+                selected.remove(name);
             } else {
                 total = total.saturating_add(expected as u64);
             }
         }
         if selected.len() > 1 {
-            store.visit_multi_pack_index(dir, |id, pack| {
-                if selected.contains(&pack) {
+            store.visit_multi_pack_paths(dir, |id, path| {
+                if selected.contains(pack_name(path)) {
                     ids.push(id);
                 }
             })?;

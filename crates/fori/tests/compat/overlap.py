@@ -1895,6 +1895,33 @@ def repack(r):
         r.expect(names == live, 'installed pack not advertised')
 
 
+@case('midx-alias-peer')
+def midx_alias_peer(r):
+    r.git('repack -adn')
+    original, = r.packs.glob('*.pack')
+    original.with_suffix('.keep').write_bytes(b'peer\n')
+    r.git('multi-pack-index write')
+    alias = original.with_name(original.name.replace('pack-', 'loose-', 1))
+    for ext in ('.pack', '.idx'):
+        shutil.copyfile(original.with_suffix(ext), alias.with_suffix(ext))
+    r.commit('three')
+    midx = r.packs / 'multi-pack-index'
+    saved = []
+
+    def capture():
+        r.git('multi-pack-index verify')
+        saved.append((midx.stat().st_ino, midx.read_bytes()))
+
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack -adn', point, 'multi-pack-index write --preferred-pack=' + alias.name,
+              pause_candidate=True, receipt=capture)
+    check(original.with_suffix('.keep').read_bytes() == b'peer\n', 'lost original keep')
+    if r.exe != GIT:
+        check(alias.exists() and alias.with_suffix('.idx').exists(), 'retired newly indexed alias')
+        check(saved == [(midx.stat().st_ino, midx.read_bytes())], 'lost peer MIDX')
+        r.git('multi-pack-index verify')
+
+
 @case('info-packs')
 def info_packs(r):
     r.git('repack -adn')
