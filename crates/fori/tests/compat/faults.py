@@ -486,7 +486,7 @@ def trace_failed_removal(opts, writer, env):
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
-                 late=None, counterpart=False):
+                 late=None, counterpart=False, gc_pack=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -985,6 +985,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if gc_inputs and not retry.returncode:
+                        gc_faults.check_retried(r, expiry[0], gc_pack)
                     if push_phase:
                         if retry.returncode:
                             raise RuntimeError(('failed push tracking retry', retry.returncode, retry.stderr[:240]))
@@ -1054,6 +1056,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         diagnostic_zip.check(r, image, (retry or p).stdout, archive_start, end)
                     if not interrupted_io:
                         baseline.update(image)
+                        if gc_pack is not None:
+                            gc_pack.update(gc_faults.pack_image(r))
                     elif receiver_close:
                         push_faults.received_retry(r, baseline, rejected, log_pin, retry, image)
                         if not oracle:

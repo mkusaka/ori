@@ -1,7 +1,9 @@
 """Full GC storage comparisons across independently encoded packs."""
 import hashlib
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +11,102 @@ import gc_faults
 import late_retry
 import overlap
 import writers
+
+
+class Publication(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dot = Path(tmp.name).resolve()/'.git'
+        self.repo = SimpleNamespace(dot=dot, packs=dot/'objects/pack')
+        self.repo.packs.mkdir(parents=True)
+        self.clean = {'repo/.git/'+name: (0o100644, name.encode()) for name in gc_faults.ADS}
+        self.clean['repo/.git/objects/info/packs'] = 0o100644, b'P pack-one.pack\n\n'
+        self.pack = {'pack-one.'+ext: (0o100444, ext.encode()) for ext in ('pack', 'rev', 'idx')}
+        self.events = [('link', n, '.git/objects/pack/pack-one.'+ext)
+                       for n, ext in enumerate(('pack', 'keep', 'rev', 'idx'), 6)]
+        self.events.extend(('rename', n, '.git/'+name) for n, name in enumerate(gc_faults.ADS, 7))
+        self.plan = gc_faults.storage_plan(self.events, self.clean, self.pack)
+
+    def install(self, files):
+        for name, (mode, data) in files.items():
+            path = self.repo.packs/name
+            path.write_bytes(data)
+            path.chmod(mode & 0o777)
+
+    def test_only_earlier_publications_survive_each_cut(self):
+        stages = [((), 0), (('pack',), 0), (('pack',), 0), (('pack', 'rev'), 0),
+                  (('pack', 'rev', 'idx'), 0), (('pack', 'rev', 'idx'), 1), (('pack', 'rev', 'idx'), 2)]
+        for event, (suffixes, count) in zip(self.events, stages, strict=True):
+            files, published = self.plan[event]
+            self.assertEqual(tuple(files), tuple('pack-one.'+ext for ext in suffixes))
+            self.assertEqual(published, count)
+        for i, event in enumerate(self.events):
+            for replacement in ([], [event, event], [(event[0], event[1], event[2]+'.wrong')]):
+                with self.subTest(event=event, replacement=replacement), self.assertRaises(RuntimeError):
+                    gc_faults.storage_plan(self.events[:i]+replacement+self.events[i+1:], self.clean, self.pack)
+        with self.assertRaisesRegex(RuntimeError, 'pack baseline'):
+            gc_faults.storage_plan(self.events, self.clean | {'repo/.git/objects/info/packs': (420, b'')}, self.pack)
+
+    def test_unindexed_pack_and_loose_generation_before_index_link(self):
+        from upkeep_late_gc import loose_inputs
+        obj = self.repo.dot/'objects/ab/cd'
+        obj.parent.mkdir()
+        obj.write_bytes(b'loose')
+        loose = loose_inputs(self.repo)
+        event = self.events[3]
+        installed, _ = self.plan[event]
+        self.install(installed)
+
+        def validate():
+            gc_faults.check_storage(self.repo, self.clean, {}, loose, self.plan[event], event)
+
+        validate()
+        path = self.repo.packs/'pack-one.rev'
+        path.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, 'pack inventory'):
+            validate()
+        path.write_bytes(b'bad')
+        path.chmod(0o444)
+        with self.assertRaisesRegex(RuntimeError, 'pack inventory'):
+            validate()
+        path.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'pack inventory'):
+            validate()
+        self.install({path.name: self.pack[path.name]})
+        copy = obj.with_name('peer')
+        copy.write_bytes(obj.read_bytes())
+        copy.replace(obj)
+        with self.assertRaisesRegex(RuntimeError, 'loose object generations'):
+            validate()
+
+    def test_early_and_lost_advertisements_and_damaged_retry(self):
+        self.install(self.pack)
+        event = self.events[-1]
+        image = self.clean.copy()
+        del image['repo/.git/objects/info/commit-graph']
+
+        def validate(actual):
+            gc_faults.check_storage(self.repo, self.clean, actual, {'previous': b'input'}, self.plan[event], event)
+
+        validate(image)
+        for wrong in (self.clean, {}, image | {'repo/.git/reftable/draft': (0o100600, b'')},
+                      image | {'repo/.git/info/refs': (0o100644, b'wrong')}):
+            with self.assertRaisesRegex(RuntimeError, 'publication prefix'):
+                validate(wrong)
+        for name in gc_faults.ADS:
+            path = self.repo.dot/name
+            path.parent.mkdir(exist_ok=True)
+            mode, data = self.clean['repo/.git/'+name]
+            path.write_bytes(data)
+            path.chmod(mode & 0o777)
+        gc_faults.check_retried(self.repo, self.clean, self.pack)
+        os.link(path, self.repo.dot/'alias')
+        with self.assertRaisesRegex(RuntimeError, 'wrong GC output after retry'):
+            gc_faults.check_retried(self.repo, self.clean, self.pack)
+        path.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'missing GC output after retry'):
+            gc_faults.check_retried(self.repo, self.clean, self.pack)
 
 
 @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')

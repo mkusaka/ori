@@ -314,13 +314,18 @@ class Expiry(unittest.TestCase):
 
     def test_equal_bytes_do_not_prove_ownership(self):
         with TemporaryDirectory() as td, ExitStack() as stack:
-            r = SimpleNamespace(dot=Path(td))
+            r = SimpleNamespace(dot=Path(td).resolve(), packs=Path(td).resolve()/'objects/pack')
+            r.packs.mkdir(parents=True)
+            loose = r.dot/'objects/ab/cd'
+            loose.parent.mkdir()
+            loose.write_bytes(b'input')
             folder = r.dot/'reftable'
             folder.mkdir()
             name = self.initial[tables.LIST][1].decode().strip().replace('SALT', '01234567')
             (folder/'tables.list').write_text(name+'\n')
             (folder/name).write_bytes(b'original')
-            args = (r, 'sha1', (self.clean, ('start', gc.BASE)), SimpleNamespace(stderr=b''),
+            clean = self.clean | {'repo/.git/'+path: (420, b'published') for path in gc.ADS}
+            args = (r, 'sha1', (clean, ('start', gc.BASE), ({}, 0)), SimpleNamespace(stderr=b''),
                     ('write', 1, '.git/gc.pid.lock', errno.EIO))
             for path in (folder/name, folder/'tables.list'):
                 state = gc.Expiry(r, stack)

@@ -116,8 +116,93 @@ def outputs(repo, root, algorithm, image):
     return fields
 
 
+def pack_image(repo):
+    # Same native fixture and deterministic pack names, including before the
+    # index is linked. An unindexed pack is invisible to cat-file and fsck.
+    result = {}
+    for path in repo.packs.iterdir():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(('unexpected GC pack entry', path.name))
+        result[path.name] = info.st_mode, path.read_bytes()
+    return result
+
+
+ADS = ('info/refs', 'objects/info/packs', 'objects/info/commit-graph')
+
+
+def storage_plan(events, clean, pack):
+    name, = [key for key in pack if key.endswith('.pack')]
+    stem = name.removesuffix('.pack')
+    if (set(pack) != {name, stem+'.rev', stem+'.idx'}
+            or clean['repo/.git/objects/info/packs'][1] != f'P {name}\n\n'.encode()):
+        raise RuntimeError('incomplete GC pack baseline')
+    # Bind later stages to the successful publications *before* each cut.
+    # The transient keep is released on failure, even after its link.
+    expected = [('link', '.git/objects/pack/'+stem+ext) for ext in ('.pack', '.keep', '.rev', '.idx')]
+    expected += [('rename', '.git/'+p) for p in ADS]
+    plan = {}
+    installed = {}
+    published = 0
+    for event in events:
+        plan[event] = installed, published
+        op, _, path = event
+        if op not in ('link', 'rename') or path.startswith(ROOT) or path == '.git/gc.pid':
+            continue
+        if not expected or (op, path) != expected.pop(0):
+            raise RuntimeError(('out of order GC publication', event))
+        if op == 'rename':
+            published += 1
+        elif not path.endswith('.keep'):
+            leaf = path.removeprefix('.git/objects/pack/')
+            installed = installed | {leaf: pack[leaf]}
+    if expected:
+        raise RuntimeError(('incomplete GC publication trace', expected))
+    return plan
+
+
+def check_storage(repo, clean, image, loose, expected, site):
+    from upkeep_late_gc import loose_inputs
+    installed, published = expected
+    if pack_image(repo) != installed:
+        raise RuntimeError(('wrong interrupted pack inventory', site))
+    indexed = any(name.endswith('.idx') for name in installed)
+    if not loose or loose_inputs(repo) != ({} if indexed else loose):
+        raise RuntimeError(('wrong loose object generations', site))
+    # Pack components are checked above even when the snapshot groups them
+    # as object storage. Only the published server files may be present.
+    def unrelated(state):
+        layers = tables.members(state)
+        return {k: v for k, v in state.items() if k not in layers and not k.startswith(mixed_packs.PREFIX)}
+
+    fields = unrelated(clean)
+    for path in ADS[published:]:
+        del fields['repo/.git/'+path]
+    actual = unrelated(image)
+    if fields != actual:
+        changed = sorted(k for k in fields.keys() | actual.keys() if fields.get(k) != actual.get(k))
+        raise RuntimeError(('wrong GC publication prefix', site, changed))
+
+
+def check_retried(repo, clean, pack):
+    from upkeep_late_gc import loose_inputs
+    if pack_image(repo) != pack or loose_inputs(repo):
+        raise RuntimeError('incomplete GC storage after retry')
+    for name in ADS:
+        path = repo.dot/name
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise RuntimeError(('missing GC output after retry', name)) from exc
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (info.st_mode, path.read_bytes()) != clean['repo/.git/'+name]):
+            raise RuntimeError(('wrong GC output after retry', name))
+
+
 class Expiry:
     def __init__(self, r, stack):
+        from upkeep_late_gc import loose_inputs
+        self.loose = loose_inputs(r)
         writers.check_listed_tables(r)
         self.manifest = r.dot/'reftable/tables.list'
         name, = self.manifest.read_text().splitlines()
@@ -128,7 +213,7 @@ class Expiry:
             self.pins.append((path, held, held.read()))
 
     def check(self, r, algorithm, expectation, result, site):
-        clean, (phase, ranges) = expectation
+        clean, (phase, ranges), storage = expectation
         writers.check_listed_tables(r)
         for path, held, data in self.pins:
             replaced = path == self.manifest and ranges != BASE
@@ -136,7 +221,9 @@ class Expiry:
             held.seek(0)
             if same == replaced or held.read() != data:
                 raise RuntimeError(('changed GC input or wrong manifest generation', site, path.name))
-        check_image(clean, writers.retry_state(r, algorithm), ranges)
+        image = writers.retry_state(r, algorithm)
+        check_image(clean, image, ranges)
+        check_storage(r, clean, image, self.loose, storage, site)
         if phase in ('compact', 'idle'):
             tables.compaction_diagnostic(result, 'gc-full', site)
         elif b'automatic reftable compaction failed' in result.stderr:

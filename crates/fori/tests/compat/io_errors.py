@@ -1773,7 +1773,8 @@ def effects(opts, trial):
                 if writer in mail_faults.OUTPUTS and opts.fori == opts.upstream:
                     mail_faults.controls(opts, base/writer, writer)
                 baseline = {}
-                candidate = trial(opts, writer, baseline=baseline)
+                gc_pack = {} if writer == 'gc-full' and refs == 'reftable' and opts.fori != opts.upstream else None
+                candidate = trial(opts, writer, baseline=baseline, gc_pack=gc_pack)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 if writer in module_retirement.WRITERS and opts.fori != opts.upstream:
@@ -1785,8 +1786,9 @@ def effects(opts, trial):
                 if writer == 'reset-hard' and opts.fori != opts.upstream:
                     resets = reset_faults.phases(candidate, refs == 'reftable')
                 expiry = None
-                if writer == 'gc-full' and refs == 'reftable' and opts.fori != opts.upstream:
+                if gc_pack is not None:
                     expiry = gc_faults.phases(candidate)
+                    storage = gc_faults.storage_plan(candidate, baseline, gc_pack)
                 filters = {}
                 if writer == 'filter-branch' and refs == 'reftable' and opts.fori != opts.upstream:
                     filters = retry_tables.filter_phases(candidate)
@@ -1922,7 +1924,8 @@ def effects(opts, trial):
                                                   am_phase=purpose if am_index else None, compacting=compacting,
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
                                                   reset_phase=resets.get((op, nth, path)),
-                                                  expiry=(baseline, expiry[op, nth, path]) if expiry else None,
+                                                  gc_pack=gc_pack,
+                                                  expiry=(baseline, expiry[site[:3]], storage[site[:3]]) if expiry else None,
                                                   clone_tracking=clone_tracking, push_phase=push_phase,
                                                   late=paired)
                         if resets and (not code or retry_error):
