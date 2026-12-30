@@ -109,22 +109,84 @@ class DriverRecovery(unittest.TestCase):
                 new.parent.mkdir(exist_ok=True)
                 new.write_bytes(zlib.compress(raw))
                 args = root, algorithm, inputs, start, {oid.encode(): (b'blob', b'new')}
-                driver.retry_files(*args)
+                driver.driver_files(*args)
                 for path in (old, config, manifest):
                     with TemporaryDirectory() as outside:
                         saved = Path(outside)/'saved'
                         path.rename(saved)
                         path.write_bytes(saved.read_bytes())
                         with self.assertRaisesRegex(RuntimeError, 'changed retained'):
-                            driver.retry_files(*args)
+                            driver.driver_files(*args)
                         saved.replace(path)
                 os.link(new, root/'alias')
                 with self.assertRaisesRegex(AssertionError, 'shared'):
-                    driver.retry_files(*args)
+                    driver.driver_files(*args)
                 (root/'alias').unlink()
                 new.write_bytes(new.read_bytes()+b'extra')
                 with self.assertRaisesRegex(AssertionError, 'wrong saved'):
-                    driver.retry_files(*args)
+                    driver.driver_files(*args)
+
+    @unittest.skipUnless(driver.GIT.is_file(), 'requires the comparison Git')
+    def test_driver_prediction_matches_git_and_excludes_unrelated_objects(self):
+        for algo in ('sha1', 'sha256'):
+            with TemporaryDirectory() as td:
+                r = driver.Repo(Path(td).resolve(), driver.GIT, {}, True, algorithm=algo)
+                cmd, data = writers.prepare(r, driver.WRITER)
+                r.git('branch keep-tip')
+                initial = writers.retry_state(r, algo)
+                objects, tree = driver.resolution(initial, algo)
+                r.run(cmd, data).check_returncode()
+                self.assertEqual(r.oid('AUTO_MERGE'), tree)
+                self.assertEqual(writers.retry_state(r, algo)['objects'], objects)
+                self.assertEqual(len(objects) - len(initial['objects']), 2)
+                r.git('hash-object -w --stdin', b'unrelated')
+                damaged = writers.retry_state(r, algo)
+                with self.assertRaisesRegex(RuntimeError, 'wrong clean driver objects'):
+                    driver.interrupted(r, algo, initial, damaged, r.oid(), None, {})
+
+    def test_interrupted_driver_only_appends_to_the_original_stack(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)/'repo'
+            stack = root/'.git/reftable'
+            stack.mkdir(parents=True)
+            manifest = stack/'tables.list'
+            names = [f'0x{low:012x}-0x{high:012x}-1234abcd.ref' for low, high in ((1, 8), (9, 9), (10, 10), (11, 11))]
+            for name in names[:2]:
+                (stack/name).write_bytes(b'input')
+            manifest.write_text(''.join(n+'\n' for n in names[:2]))
+            for name in ('.git/config', '.git/index', 'one', 'two'):
+                (root/name).write_bytes(b'input')
+            original = io_errors.physical_tree(root)
+            for name in names[2:]:
+                (stack/name).write_bytes(b'new')
+            text = ''.join(n+'\n' for n in names)
+            manifest.write_text(text)
+            (root/'two').write_bytes(b'resolved\n')
+            args = root, 'sha1', original, {'objects': {}}, {}
+
+            def verify():
+                return driver.driver_files(*args, stopped=True)
+
+            self.assertEqual(verify(), io_errors.physical_tree(root))
+            for path in (stack/names[0], stack/names[1], root/'.git/config', root/'one'):
+                saved = Path(td)/'saved'
+                path.rename(saved)
+                path.write_bytes(saved.read_bytes())
+                with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'changed retained'):
+                    verify()
+                saved.replace(path)
+            for bad in (text.replace('1234abcd', '9876abcd', 1), text.rstrip(), text.replace('\n', '\r\n'),
+                        text+names[0]+'\n', text.replace(names[-1], '../one')):
+                manifest.write_text(bad)
+                with self.subTest(text=bad), self.assertRaises((RuntimeError, AssertionError)):
+                    verify()
+            manifest.write_text(text)
+            for path in (stack/names[-1], manifest, root/'.git/index', root/'two'):
+                alias = Path(td)/'alias'
+                os.link(path, alias)
+                with self.subTest(path=path), self.assertRaisesRegex(AssertionError, 'shared driver'):
+                    verify()
+                alias.unlink()
 
     def test_peer_must_remain_the_same_file(self):
         with TemporaryDirectory() as td:
@@ -196,6 +258,43 @@ class DriverRecovery(unittest.TestCase):
             with patch.object(driver.tables, 'compact_copy', side_effect=replace_source):
                 with self.assertRaisesRegex(RuntimeError, 'maintenance changed driver source'):
                     driver.tables.maintenance_copy(*args, source=source)
+
+    @unittest.skipUnless(driver.GIT.is_file(), 'requires the comparison Git')
+    def test_maintenance_preserves_generations_through_final_reads(self):
+        with TemporaryDirectory() as td:
+            r = driver.Repo(Path(td).resolve(), driver.GIT, {}, True, algorithm='sha1')
+            before = writers.retry_state(r, 'sha1')
+            layers = driver.tables.members(before)
+            source = io_errors.physical_tree(r.root)
+            args = r, 'sha1', before, layers, layers, driver.GIT
+            compact = driver.tables.compact_copy
+            git = r.git
+
+            def replace_file(root, name):
+                path = root/name
+                other = root/'other'
+                other.write_bytes(path.read_bytes())
+                other.chmod(path.stat().st_mode)
+                other.replace(path)
+
+            def replace_after_compaction(repo, root, exe):
+                compact(repo, root, exe)
+                replace_file(root, name)
+
+            for name in ('.git/config', 'two', '.git/index', '.git/reftable/tables.list'):
+                with self.subTest(name=name), patch.object(driver.tables, 'compact_copy', replace_after_compaction), \
+                        self.assertRaisesRegex(RuntimeError, 'maintenance replaced retained'):
+                    driver.tables.maintenance_copy(*args, source=source)
+
+            def replace_after_fsck(cmd, **kwargs):
+                result = git(cmd, **kwargs)
+                if cmd == 'fsck --full --strict':
+                    replace_file(kwargs['cwd'], '.git/config')
+                return result
+
+            with patch.object(r, 'git', replace_after_fsck), self.assertRaisesRegex(RuntimeError, 'during inspection'):
+                driver.tables.maintenance_copy(*args, source=source)
+            self.assertEqual(io_errors.physical_tree(r.root), source)
 
     def test_retry_cannot_hide_damage(self):
         refs = {b'HEAD': b'tip', b'AUTO_MERGE': (b'', b'tree', b'')}

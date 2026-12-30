@@ -327,6 +327,19 @@ def filter_prefix(site, phase, events):
         raise RuntimeError(('shifted filter fault', site, phase, events))
 
 
+def table_changes(original, actual):
+    # Only members entering or leaving the manifest can change identity.
+    manifest = Path('.git/reftable/tables.list')
+    old, new = original[manifest][-1], actual[manifest][-1]
+    for data in (old, new):
+        if not data.endswith(b'\n') or b'\r' in data or b'/' in data:
+            raise RuntimeError('invalid physical table list')
+    if old == new:
+        return set()
+    names = set(old.splitlines()) ^ set(new.splitlines())
+    return {manifest} | {manifest.parent/os.fsdecode(name) for name in names}
+
+
 def filter_preserved(original, actual, phase):
     # Compaction consumes the old inputs, never the separate generation 7.
     manifest = Path('.git/reftable/tables.list')
@@ -342,9 +355,9 @@ def filter_preserved(original, actual, phase):
         raise RuntimeError('maintenance replaced the filter backup or a completed stack')
     if any(entry[3] != 1 for path, entry in actual.items() if path.parent == manifest.parent):
         raise RuntimeError('shared filter manifest or member')
-    changed = {manifest.parent/name for name in set(old) ^ set(new)}
+    changed = table_changes(original, actual)
     for path in original.keys() | actual.keys():
-        if path != manifest and path not in changed and original.get(path) != actual.get(path):
+        if path not in changed and original.get(path) != actual.get(path):
             raise RuntimeError(('changed retained filter file', path))
 
 
@@ -633,13 +646,22 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=N
         compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
+        if source is not None:
+            published = io_errors.physical_tree(copy)
+            if label == 'filter':
+                filter_preserved(copied, published, 'maintenance')
+            else:
+                changed = table_changes(copied, published)
+                if any(entry[3] not in (None, 1) for entry in published.values()) or any(
+                        copied.get(path) != published.get(path) for path in (copied.keys() | published.keys()) - changed):
+                    raise RuntimeError('driver maintenance replaced retained files')
         r.git('fsck --full --strict', cwd=copy)
         after = writers.retry_state(r, algorithm, base)
         if after != {k: v for k, v in initial.items() if k not in expected} | compacted:
             raise RuntimeError('maintenance did not restore just the compacted stack')
         if source is not None:
-            if label == 'filter':
-                filter_preserved(copied, io_errors.physical_tree(copy), 'maintenance')
+            if io_errors.physical_tree(copy) != published:
+                raise RuntimeError(f'changed {label} maintenance result during inspection')
             if io_errors.physical_tree(r.root) != source:
                 raise RuntimeError(f'maintenance changed {label} source')
 

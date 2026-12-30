@@ -1,6 +1,7 @@
 """Check recovery from each full-disk driver interruption, separately from equality."""
 import argparse
 import errno
+import hashlib
 import os
 import re
 import shlex
@@ -118,12 +119,37 @@ def exact(actual, expected, label):
                                           if k not in actual or k not in expected or actual[k] != expected[k])))
 
 
-def interrupted(r, algo, initial, clean, tip, original):
+def loose_bytes(kind, data):
+    return kind+b' '+str(len(data)).encode()+b'\0'+data
+
+
+def resolution(initial, algo):
+    # The two-file fixture keeps one and resolves only two. Do not learn
+    # unexpected objects or a changed sibling from a successful merge.
+    objects = initial['objects'].copy()
+
+    def add(kind, data):
+        oid = hashlib.new(algo, loose_bytes(kind, data)).hexdigest()
+        objects[oid.encode()] = kind, data
+        return oid
+
+    index = initial[INDEX][1]
+    check([index[i]['path'] for i in (0, 1)] == [b'one', b'two'], 'wrong driver seed paths')
+    blob = add(b'blob', b'resolved\n')
+    tree = add(b'tree', b'100644 one\0'+bytes.fromhex(index[0]['oid'])+b'100644 two\0'+bytes.fromhex(blob))
+    return objects, tree
+
+
+def interrupted(r, algo, initial, clean, tip, original, inputs):
+    objects, tree = resolution(initial, algo)
+    exact(clean['objects'], objects, 'wrong clean driver objects')
+    source = driver_files(r.root, algo, inputs, initial, objects, stopped=True)
     check(index(r, r.root) == original and r.oid() == tip and r.oid('ORIG_HEAD') == tip
           and r.oid('keep-tip') == tip and r.git('symbolic-ref HEAD') == b'refs/heads/main', 'driver input changed')
     check(blob(r, ':two') == blob(r, 'HEAD:two') == b'main\n' and blob(r, 'AUTO_MERGE:two') == b'resolved\n'
           and r.git('diff-files --name-only') == b'two', 'unexpected driver resolution')
-    split = tables.merge_stack(r, initial, clean, tip, r.oid('AUTO_MERGE'), True)
+    check(r.oid('AUTO_MERGE') == tree, 'wrong interrupted driver tree')
+    split = tables.merge_stack(r, initial, clean, tip, tree, True)
     required = tables.failed_merge_files(initial, clean)
     required[INDEX] = initial[INDEX][0], state.index(original[0], r.root, algo)
     if r.exe == GIT:
@@ -134,7 +160,7 @@ def interrupted(r, algo, initial, clean, tip, original):
         check(before[OUTPUT][1] == b'resolved\n', 'driver output not preserved')
     compacted = tables.members(required)
     exact(before, {k: v for k, v in required.items() if k not in compacted} | split, 'driver interruption')
-    source = io_errors.physical_tree(r.root)
+    exact(io_errors.physical_tree(r.root), source, 'changed driver interruption during inspection')
     for exe in (GIT, FORI):
         tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source)
     return first, before, source
@@ -201,23 +227,24 @@ def refused(p, start, after, first, end, compacted, saved):
     exact(after, expected, 'unrelated retry change')
 
 
-def retry_files(root, algo, original, start, objects):
-    # The logical snapshot deliberately ignores loose encodings and fanout
-    # directories. Within one refusal, old objects must stay where they were.
+def driver_files(root, algo, original, start, objects, *, stopped=False):
+    # Index refresh and restoration can replace these two files. Their
+    # contents are checked separately against the input and the resolution.
     current = io_errors.physical_tree(root)
-    check(all(entry[3] in (None, 1) for entry in current.values()), 'shared driver retry file')
+    check(all(entry[3] in (None, 1) for entry in current.values()), 'shared driver file')
     changed = {Path('.git/index'), Path('two')}
-    if start[OUTPUT][1] == b'':
-        # Only the empty input requires a new AUTO_MERGE generation.
-        for image in (original, current):
-            manifest = Path('.git/reftable/tables.list')
-            changed.add(manifest)
-            changed.update(manifest.parent/os.fsdecode(name) for name in image[manifest][-1].splitlines())
+    if stopped:
+        manifest = Path('.git/reftable/tables.list')
+        old, new = original[manifest][-1], current[manifest][-1]
+        check(new.startswith(old) and len(new.splitlines()) == len(old.splitlines()) + 2,
+              'driver interruption replaced original stack')
+    if stopped or start[OUTPUT][1] == b'':
+        # Only the empty input requires a new AUTO_MERGE generation on retry.
+        changed.update(tables.table_changes(original, current))
     for oid in objects.keys() - start['objects'].keys():
         name = oid.decode()
         path = Path('.git/objects')/name[:2]/name[2:]
-        kind, data = objects[oid]
-        raw = kind+b' '+str(len(data)).encode()+b'\0'+data
+        raw = loose_bytes(*objects[oid])
         check(path not in original and path in current and state.loose_object(current[path][-1], name, algo) == ('loose', raw),
               ('wrong saved driver object', name))
         changed.add(path)
@@ -225,6 +252,7 @@ def retry_files(root, algo, original, start, objects):
             changed.add(path.parent)
     exact({k: v for k, v in current.items() if k not in changed},
           {k: v for k, v in original.items() if k not in changed}, 'changed retained driver files')
+    return current
 
 
 def recover(r, algo, command, data, original, before, first, compacted, source):
@@ -243,14 +271,15 @@ def recover(r, algo, command, data, original, before, first, compacted, source):
         exact(io_errors.physical_tree(r.root), source, 'changed driver source')
         with peer_lock(root):
             p = r.run(command, data, exe=exe, cwd=root)
+        published = driver_files(root, algo, inputs, start, saved[0])
         check_output(root)
         end, after = late_retry.snapshot(r, algo, root.parent)
         refused(p, start, after, first, end, compacted, saved)
-        retry_files(root, algo, inputs, start, saved[0])
         tree = r.run('cat-file blob AUTO_MERGE:two', cwd=root)
         check(not tree.returncode and tree.stdout == start[OUTPUT][1]
               and r.git('diff-tree --name-only -r HEAD AUTO_MERGE', cwd=root) == b'two'
               and r.git('ls-files --stage', cwd=root) == stages, 'retry tree or stage mismatch')
+        exact(io_errors.physical_tree(root), published, 'changed driver retry during inspection')
         return end, after
 
     outcomes = []
@@ -289,16 +318,22 @@ def run(base, algo):
             check(initial[OUTPUT][1] == blob(r, 'HEAD:two') == blob(r, ':two') == b'main\n'
                   and not r.git('diff-index --name-only HEAD') and not r.git('ls-files --others --exclude-standard'),
                   'dirty driver seed')
+            if site:
+                inputs = io_errors.physical_tree(r.root)
             with peer_lock(r.root):
                 p, events = io_errors.run(trace, r.base, r.root, argv(exe, command), r.env, data, site, WRITER,
                                          full=bool(site))
             if not site:
                 p.check_returncode()
                 writers.check_publication(r, WRITER)
-                return events, writers.retry_state(r, algo)
+                baseline = writers.retry_state(r, algo)
+                objects, tree = resolution(initial, algo)
+                exact(baseline['objects'], objects, 'wrong clean driver objects')
+                check(r.oid('AUTO_MERGE') == tree, 'wrong clean driver tree')
+                return events, baseline
             check_writes(git if exe == GIT else native, events, site, exe == GIT)
             check_failure(p, r.root, site, exe == GIT)
-            first, before, source = interrupted(r, algo, initial, clean, tip, original)
+            first, before, source = interrupted(r, algo, initial, clean, tip, original, inputs)
             recover(r, algo, command, data, original, before, first, tables.members(clean), source)
             return first
 
