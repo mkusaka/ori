@@ -10,7 +10,9 @@ use state::Apply;
 use std::path::Path;
 
 mod conflict;
+mod journal;
 mod start;
+pub(super) use journal::Journal;
 pub(super) use start::Series;
 
 pub(super) struct Session<'a, H: HashKind> {
@@ -30,8 +32,17 @@ pub(super) fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
     Id::parse(name)
 }
 
+fn active_mail<H: HashKind>(refs: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
+    match refs.read(RefName::new(b"REBASE_HEAD")?)? {
+        Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
+        None => Ok(None),
+        _ => Err(Error::invalid("apply rebase head changed")),
+    }
+}
+
 // Like am_next, retire the old draft and publish the safety tip before advancing the counter.
 fn advance<H: HashKind>(
+    journal: &mut Journal<'_>,
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     number: usize,
@@ -39,17 +50,27 @@ fn advance<H: HashKind>(
     active: Option<Id<H>>,
     mapping: Option<(Id<H>, &mut Vec<u8>)>,
 ) -> Result<()> {
+    super::check_checkout(machine.refs, b"HEAD", tip)?;
+    journal.current(number)?;
+    if active_mail(machine.refs)? != active {
+        return Err(Error::invalid("apply rebase head changed"));
+    }
     if let Some((source, rewritten)) = mapping {
         rewrite(rewritten, source, tip);
-        Apply::save(ctx, "rewritten", rewritten)?;
+        journal.save(ctx, "rewritten", rewritten)?;
     }
     for name in ["author-script", "final-commit", "original-commit"] {
-        state::discard(ctx, &format!("rebase-apply/{name}"))?;
+        journal.discard(ctx, name)?;
     }
     let expected = active.map_or(Expected::Missing, Expected::Direct);
     update(ctx, machine.refs, b"REBASE_HEAD", expected, Change::Delete, b"")?;
-    Apply::save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
-    Apply::save(ctx, "next", format!("{}\n", number.saturating_add(1)).as_bytes())
+    super::check_checkout(machine.refs, b"HEAD", tip)?;
+    journal.current(number)?;
+    if active_mail(machine.refs)?.is_some() {
+        return Err(Error::invalid("REBASE_HEAD appeared during rebase"));
+    }
+    journal.save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
+    journal.save(ctx, "next", format!("{}\n", number.saturating_add(1)).as_bytes())
 }
 
 fn unmapped<H: HashKind>(rewritten: &[u8], source: Id<H>) -> bool {
@@ -101,21 +122,48 @@ impl<H: HashKind> Session<'_, H> {
         objects: &ObjectStore<H>,
         refs: &dyn RefStore<H>,
         snapshot: crate::stage::Snapshot<H>,
+        mut journal: Journal<'_>,
         skip: bool,
     ) -> Result<ExitStatus> {
         let Self { dir, branch, original, onto, ref before, saved } = self;
         let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
-        let receipts = || {
-            ["next", "last", "abort-safety", "original-commit", "author-script", "final-commit", "rewritten"]
-                .into_iter()
-                .map(|key| crate::prune_packed::Stamp::get(&dir.join(key)))
-                .collect::<Result<Vec<_>>>()
-        };
-        let observed = skip.then(receipts).transpose()?;
         let (Some(next), Some(last)) = (read(dir, "next")?, read(dir, "last")?) else {
             eprintln!("error: incomplete rebase-apply counters; check 'git status' before restarting");
             return Ok(ExitStatus::Failure);
         };
+        let initial_refs = || -> Result<bool> {
+            Ok(matches!(refs.read(RefName::new(branch)?)?, Some(fori_refs::Target::Direct(id, _)) if id == original)
+                && matches!(refs.read(RefName::new(b"ORIG_HEAD")?)?, Some(fori_refs::Target::Direct(id, _)) if id == original)
+                && refs.read(RefName::new(b"REBASE_HEAD")?)?.is_none()
+                && refs.read(RefName::new(b"AUTO_MERGE")?)?.is_none())
+        };
+        // Before the first mail there is nothing to discard. Match the clean index
+        // refresh on refusal without treating a partial draft as a completed pick.
+        if skip
+            && next == b"1\n"
+            && before.tip == onto
+            && saved.is_none()
+            && journal.initial(&last)
+            && branch.starts_with(b"refs/heads/")
+            && initial_refs()?
+            && required("apply-opt")?.is_empty()
+            && required("abort-safety")? == format!("{onto}\n").as_bytes()
+            && let Some(first) = read(dir, "0001")?
+            && envelope::<H>(&first).is_ok()
+        {
+            journal.verify()?;
+            if super::control::refresh_clean(ctx, refs, b"HEAD", onto, objects, snapshot)? {
+                state::fresh_apply_mapping(ctx, || {
+                    super::check_checkout(refs, b"HEAD", onto)?;
+                    if !initial_refs()? {
+                        return Err(Error::invalid("apply rebase state changed"));
+                    }
+                    journal.verify_mapping_lock()
+                })?;
+            }
+            eprintln!("error: no current patch in rebase-apply; verify HEAD and the original branch");
+            return Ok(ExitStatus::Failure);
+        }
         let next = revision::number(next.trim_ascii()).unwrap_or_default();
         let last = revision::number(last.trim_ascii()).unwrap_or_default();
         if next == 0 || next > last || last > 9999 {
@@ -138,11 +186,7 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: cannot identify the current rebase-apply patch");
             return Ok(ExitStatus::Failure);
         };
-        let active = match refs.read(RefName::new(b"REBASE_HEAD")?)? {
-            Some(fori_refs::Target::Direct(id, _)) => Some(id),
-            None => None,
-            _ => return Err(Error::invalid("apply rebase head changed")),
-        };
+        let active = active_mail(refs)?;
         let safety = Id::<H>::parse(required("abort-safety")?.trim_ascii())?;
         let moved = safety != before.tip;
         // am records original-commit before setting REBASE_HEAD. Only skip can use that partial draft.
@@ -230,13 +274,12 @@ impl<H: HashKind> Session<'_, H> {
         }
         drop(integrate);
         let mut tip = before.tip;
+        journal.current(next)?;
         if skip {
             let check_published = || {
                 super::check_checkout(refs, b"HEAD", tip)?;
-                if Some(receipts()?) != observed
-                    || !matches!(refs.read(RefName::new(b"REBASE_HEAD")?)?, Some(fori_refs::Target::Direct(id, _)) if id == source)
-                    || envelope(&required(&format!("{next:04}"))?)? != source
-                {
+                journal.current(next)?;
+                if active_mail(refs)? != Some(source) || envelope(&required(&format!("{next:04}"))?)? != source {
                     return Err(Error::invalid("apply rebase state changed"));
                 }
                 Ok(())
@@ -297,22 +340,23 @@ impl<H: HashKind> Session<'_, H> {
             if machine.rerere {
                 crate::rerere::record::<H>(ctx)?;
             }
+            journal.current(next)?;
             tip = publish(ctx, &machine, &action, tip, base, author, &text)?;
         }
-        advance(ctx, &machine, next, tip, active, Some((source, &mut rewritten)))?;
+        advance(&mut journal, ctx, &machine, next, tip, active, Some((source, &mut rewritten)))?;
         let mut visible = base;
         for (number, id, step, active) in tail {
-            active.stage(ctx, &machine, id, &step.text)?;
+            active.stage(&mut journal, ctx, &machine, id, &step.text, number)?;
             if !quiet {
                 ctx.line(&[b"Applying: ".as_slice(), message::subject(&step.text)].concat())?;
             }
             step.install(objects, &pending)?;
             if !step.merged.plan.clean() {
-                return conflict::stop(ctx, &machine, visible, &step, id, number);
+                return conflict::stop(&mut journal, ctx, &machine, visible, &step, id, number);
             }
             if step.merged.root == visible {
-                conflict::already_applied(ctx, &machine, &step, id, quiet)?;
-                advance(ctx, &machine, number, tip, Some(id), None)?;
+                conflict::already_applied(&mut journal, ctx, &machine, &step, id, quiet)?;
+                advance(&mut journal, ctx, &machine, number, tip, Some(id), None)?;
                 continue;
             }
             if !switch::transition(
@@ -323,19 +367,22 @@ impl<H: HashKind> Session<'_, H> {
                 (switch::Operation::ApplyPatch, switch::Ignored::Preserve),
                 true,
             )? {
-                return conflict::obstructed(ctx, &machine, &step, id, number, quiet);
+                return conflict::obstructed(&mut journal, ctx, &machine, &step, id, number, quiet);
             }
             conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
+            journal.current(number)?;
             tip = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)?;
-            advance(ctx, &machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
+            advance(&mut journal, ctx, &machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
+        journal.verify()?;
         let _ = ctx.hook(Hook::Rebased(&rewritten));
+        journal.verify()?;
         super::finish_branch(ctx, refs, &action, branch, original, onto, tip)?;
         update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
-        self.finish(ctx, refs, tip, restore)
+        self.finish(ctx, refs, tip, restore, journal)
     }
 
     fn finish(
@@ -344,6 +391,7 @@ impl<H: HashKind> Session<'_, H> {
         refs: &dyn RefStore<H>,
         tip: Id<H>,
         restore: Option<crate::pull::autostash::Saved<H>>,
+        journal: Journal<'_>,
     ) -> Result<ExitStatus> {
         if let Some(stash) = restore {
             // Applying progress on stdout precedes the autostash result on stderr.
@@ -353,7 +401,7 @@ impl<H: HashKind> Session<'_, H> {
             stash.apply_detached(ctx)?;
         }
         super::check_saved(ctx, true, self.saved)?;
-        state::retire_rebase_checked(self.dir, self.saved)?;
+        state::retire_rebase_with(self.dir, self.saved, || journal.verify())?;
         Ok(ExitStatus::Success)
     }
 }

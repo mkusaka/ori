@@ -832,7 +832,8 @@ fn finish_saved<H: HashKind>(
         if let Some(id) = saved {
             state::RebaseDir::finish_saved(ctx, id, apply)?;
         } else {
-            state::retire_rebase_checked::<H>(&ctx.repo.layout.git_dir.join("rebase-apply"), None)?;
+            let dir = ctx.repo.layout.git_dir.join("rebase-apply");
+            state::retire_rebase_with::<H>(&dir, None, || apply::Journal::opening(&dir, false).map(drop))?;
         }
     }
     Ok(())
@@ -1422,6 +1423,10 @@ fn start<H: HashKind>(
         journal.open(ctx, branch, before, onto, &request)?;
     }
     if request.apply {
+        let dir = ctx.repo.layout.git_dir.join("rebase-apply");
+        let mails = mails
+            .map(|series| apply::Journal::opening(&dir, captured.is_some()).map(|journal| (series, journal)))
+            .transpose()?;
         if !request.quiet {
             ctx.line(b"First, rewinding head to replay your work on top of it...")?;
         }
@@ -1437,9 +1442,14 @@ fn start<H: HashKind>(
             finish_saved(ctx, &*refs, checkout, captured, mails.is_some())?;
             return Ok(ExitStatus::Failure);
         }
+        if let Some((_, journal)) = &mails {
+            journal.verify()?;
+            if refs.read(RefName::new(b"REBASE_HEAD")?)?.is_some() {
+                return Err(Error::invalid("REBASE_HEAD appeared during rebase"));
+            }
+        }
         detach(ctx, &*refs, &request, (previous_orig, before), checkout, onto, onto)?;
         if let Some(mails) = mails {
-            let dir = ctx.repo.layout.git_dir.join("rebase-apply");
             let session = apply::Session {
                 dir: &dir,
                 branch,

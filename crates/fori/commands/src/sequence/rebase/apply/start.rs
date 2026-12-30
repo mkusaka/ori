@@ -1,12 +1,9 @@
 //! Preflight every mail before detaching. Only clean patches with no
 //! three-way output can use the ordinary checkout path.
-use super::{Session, publish};
+use super::{Journal, Session, publish};
 use crate::{
     Context, ExitStatus,
-    effects::{
-        hooks::Hook,
-        sequence::{self as state, Apply},
-    },
+    effects::{hooks::Hook, sequence as state},
     pretty::Person,
     sequence::{
         Ready, Replay, message,
@@ -129,38 +126,48 @@ impl Mail {
 
     pub(super) fn stage<H: HashKind>(
         &self,
+        journal: &mut Journal<'_>,
         ctx: &Context<'_>,
         machine: &Replay<'_, H>,
         id: Id<H>,
         text: &[u8],
+        number: usize,
     ) -> Result<()> {
-        Apply::save(ctx, "author-script", &self.script)?;
-        Apply::save(ctx, "final-commit", text)?;
-        Apply::save(ctx, "original-commit", format!("{id}\n").as_bytes())?;
+        journal.current(number)?;
+        journal.save(ctx, "author-script", &self.script)?;
+        journal.save(ctx, "final-commit", text)?;
+        journal.save(ctx, "original-commit", format!("{id}\n").as_bytes())?;
         state::set_operation(ctx, machine.objects, machine.refs, b"REBASE_HEAD", id)?;
-        Apply::save(ctx, "patch", &self.patch)
+        journal.current(number)?;
+        journal.save(ctx, "patch", &self.patch)
     }
 }
 
 impl Series {
-    fn open<H: HashKind>(&self, ctx: &Context<'_>, onto: Id<H>, signoff: bool) -> Result<()> {
+    fn open<H: HashKind>(
+        &self,
+        journal: &mut Journal<'_>,
+        ctx: &Context<'_>,
+        onto: Id<H>,
+        signoff: bool,
+    ) -> Result<()> {
         for (i, raw) in self.envelopes.iter().enumerate() {
-            Apply::save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
+            journal.save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
         }
         for name in ["quoted-cr", "scissors"] {
-            Apply::save(ctx, name, b"")?;
+            journal.save(ctx, name, b"")?;
         }
-        Apply::save(ctx, "sign", if signoff { b"t\n" } else { b"f\n" })?;
+        journal.save(ctx, "sign", if signoff { b"t\n" } else { b"f\n" })?;
         for name in ["keep", "messageid"] {
-            Apply::save(ctx, name, b"f\n")?;
+            journal.save(ctx, name, b"f\n")?;
         }
         for name in ["threeway", "utf8"] {
-            Apply::save(ctx, name, b"t\n")?;
+            journal.save(ctx, name, b"t\n")?;
         }
-        Apply::save(ctx, "quiet", if self.quiet { b"t\n" } else { b"f\n" })?;
-        Apply::save(ctx, "abort-safety", format!("{onto}\n").as_bytes())?;
-        Apply::save(ctx, "next", b"1\n")?;
-        Apply::save(ctx, "last", format!("{}\n", self.envelopes.len()).as_bytes())
+        journal.save(ctx, "quiet", if self.quiet { b"t\n" } else { b"f\n" })?;
+        journal.save(ctx, "abort-safety", format!("{onto}\n").as_bytes())?;
+        journal.save(ctx, "next", b"1\n")?;
+        journal.save(ctx, "last", format!("{}\n", self.envelopes.len()).as_bytes())
     }
 }
 
@@ -170,46 +177,47 @@ impl<H: HashKind> Session<'_, H> {
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
         action: &[u8],
-        series: Series,
+        (series, mut journal): (Series, Journal<'_>),
         chain: Chain<H>,
         notes: crate::notes::rewrite::Rewrite,
     ) -> Result<ExitStatus> {
         let Self { branch, original, onto, before: Ready { mut tip, mut tree }, saved, .. } = self;
         let mut rewritten = Vec::new();
-        Apply::save(ctx, "rebasing", b"")?;
-        Apply::save(ctx, "apply-opt", &crate::am::encode_options(&machine.opts.patch))?;
-        series.open(ctx, onto, machine.opts.signoff)?;
+        journal.verify()?;
+        journal.save(ctx, "rebasing", b"")?;
+        journal.save(ctx, "apply-opt", &crate::am::encode_options(&machine.opts.patch))?;
+        series.open(&mut journal, ctx, onto, machine.opts.signoff)?;
         if let Some(auto) = machine.opts.rerere_auto {
-            Apply::save(ctx, "rerere-autoupdate", if auto { b"t\n" } else { b"f\n" })?;
+            journal.save(ctx, "rerere-autoupdate", if auto { b"t\n" } else { b"f\n" })?;
         }
         for (i, (pick, mail)) in chain.picks.into_iter().zip(series.mails).enumerate() {
             let id = pick.source;
             let step = pick.plan;
-            mail.stage(ctx, machine, id, &step.text)?;
+            let number = i.saturating_add(1);
+            mail.stage(&mut journal, ctx, machine, id, &step.text, number)?;
             if !series.quiet {
                 ctx.line(&[b"Applying: ".as_slice(), message::subject(&step.text)].concat())?;
             }
             step.install(machine.objects, &chain.pending)?;
             if !step.merged.plan.clean() {
                 if machine.opts.signoff {
-                    Apply::save(ctx, "signoff", b"--signoff\n")?;
+                    journal.save(ctx, "signoff", b"--signoff\n")?;
                 }
                 if let Some(auto) = machine.opts.rerere_auto {
-                    Apply::save(
+                    journal.save(
                         ctx,
                         "allow_rerere_autoupdate",
                         if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
                     )?;
                 }
-                Apply::save(ctx, "head-name", &[branch, b"\n"].concat())?;
-                Apply::save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
-                Apply::save(ctx, "onto", format!("{onto}\n").as_bytes())?;
-                return super::conflict::stop(ctx, machine, tree, &step, id, i.saturating_add(1));
+                journal.save(ctx, "head-name", &[branch, b"\n"].concat())?;
+                journal.save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
+                journal.save(ctx, "onto", format!("{onto}\n").as_bytes())?;
+                return super::conflict::stop(&mut journal, ctx, machine, tree, &step, id, number);
             }
-            let number = i.saturating_add(1);
             if matches!(pick.commit, Outcome::Drop) {
-                super::conflict::already_applied(ctx, machine, &step, id, series.quiet)?;
-                super::advance(ctx, machine, number, tip, Some(id), None)?;
+                super::conflict::already_applied(&mut journal, ctx, machine, &step, id, series.quiet)?;
+                super::advance(&mut journal, ctx, machine, number, tip, Some(id), None)?;
                 continue;
             }
             if !switch::transition(
@@ -224,17 +232,20 @@ impl<H: HashKind> Session<'_, H> {
             }
             super::conflict::clean(ctx, machine, &step, series.quiet)?;
             tree = step.merged.root;
+            journal.current(number)?;
             tip = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)?;
-            super::advance(ctx, machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
+            super::advance(&mut journal, ctx, machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
+        journal.verify()?;
         if !rewritten.is_empty() {
             notes.publish(ctx, machine.refs, machine.objects, &rewritten, "Notes added by 'git notes copy'")?;
             let _ = ctx.hook(Hook::Rebased(&rewritten));
+            journal.verify()?;
         }
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;
         state::finish_merge(ctx, machine.refs)?;
         let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
-        self.finish(ctx, machine.refs, tip, restore)
+        self.finish(ctx, machine.refs, tip, restore, journal)
     }
 }

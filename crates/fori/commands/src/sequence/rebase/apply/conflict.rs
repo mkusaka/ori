@@ -1,8 +1,6 @@
 //! am reconstructs all touched paths, including clean additions beside a conflict.
 use crate::{
-    Context, ExitStatus,
-    effects::sequence::Apply,
-    merge,
+    Context, ExitStatus, merge,
     sequence::{Replay, message, plan},
     stage,
 };
@@ -62,6 +60,7 @@ pub(super) fn clean<H: HashKind>(
 }
 
 fn reconstruct<H: HashKind>(
+    journal: &mut super::Journal<'_>,
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     step: &plan::Prepared<H>,
@@ -95,7 +94,7 @@ fn reconstruct<H: HashKind>(
         let (_, cache) = stage::build_trees(machine.objects, &splice)?;
         let mut encoded = Vec::new();
         splice.write(Some(&cache), &mut encoded)?;
-        Apply::save(ctx, "patch-merge-index", &encoded)?;
+        journal.save(ctx, "patch-merge-index", &encoded)?;
     }
     if !quiet {
         // Git compares HEAD to the fake ancestor: a deletion already applied looks like an addition.
@@ -106,13 +105,14 @@ fn reconstruct<H: HashKind>(
 }
 
 pub(super) fn already_applied<H: HashKind>(
+    journal: &mut super::Journal<'_>,
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     step: &plan::Prepared<H>,
     id: Id<H>,
     quiet: bool,
 ) -> Result<()> {
-    reconstruct(ctx, machine, step, id, quiet)?;
+    reconstruct(journal, ctx, machine, step, id, quiet)?;
     // Even a tree-identical fallback publishes AUTO_MERGE and clears the preceding resolution's REUC.
     if !merge::checkout::installed(
         ctx,
@@ -130,6 +130,7 @@ pub(super) fn already_applied<H: HashKind>(
 }
 
 pub(super) fn obstructed<H: HashKind>(
+    journal: &mut super::Journal<'_>,
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     step: &plan::Prepared<H>,
@@ -137,11 +138,12 @@ pub(super) fn obstructed<H: HashKind>(
     number: usize,
     quiet: bool,
 ) -> Result<ExitStatus> {
-    reconstruct(ctx, machine, step, id, quiet)?;
+    reconstruct(journal, ctx, machine, step, id, quiet)?;
     failed(ctx, step, number)
 }
 
 pub(super) fn stop<H: HashKind>(
+    journal: &mut super::Journal<'_>,
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     tree: Id<H>,
@@ -149,7 +151,7 @@ pub(super) fn stop<H: HashKind>(
     id: Id<H>,
     number: usize,
 ) -> Result<ExitStatus> {
-    reconstruct(ctx, machine, step, id, false)?;
+    reconstruct(journal, ctx, machine, step, id, false)?;
     if !merge::checkout::installed(ctx, machine.objects, tree, &step.merged, [&step.ancestor, b"HEAD", &step.label])? {
         return Ok(ExitStatus::Failure);
     }
