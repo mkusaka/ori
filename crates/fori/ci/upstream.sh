@@ -27,6 +27,8 @@ verify() {
   fi
   if [[ $OSTYPE == darwin* ]]; then
     python3 -B compat/upstream/mac_iconv.py "$FORI_GIT"
+    python3 -B compat/upstream/mac_libraries.py "$helpers/git-remote-http"
+    python3 -B compat/upstream/mac_http.py "$helpers/git-remote-http"
   fi
 }
 if [[ ${1:-} == --verify ]]; then

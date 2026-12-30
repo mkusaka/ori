@@ -133,7 +133,9 @@ def diff_usage(rows):
         print(f'{name}: {len(sizes)} exact steps; paired exit 129 at {refused}')
 
 
-def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False):
+def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False):
+    if require_folded and kind:
+        raise ValueError('folded coverage requires an overlap job')
     if require_usage and not kind:
         raise ValueError('diff usage requires a comparison job')
     if require_hg and (not kind or platform in ('self', 'macos-26')):
@@ -152,7 +154,7 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
             if require_usage:
                 diff_usage(rows)
         else:
-            overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux')
+            overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
     print(f"run={directory.name} head={head} job={job} artifact={artifact['id']} {name}")
 
 
@@ -164,8 +166,10 @@ if __name__ == '__main__':
     parser.add_argument('kind', nargs='?', choices=results.KINDS, help='omit for an overlap job')
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
     parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
+    parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     args = parser.parse_args()
     try:
-        audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage)
+        audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
+              require_folded=args.require_folded)
     except (AssertionError, BadZipFile, KeyError, OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))

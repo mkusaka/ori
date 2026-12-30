@@ -273,5 +273,10 @@ class SavedCheck(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.audit(self.directory, HEAD, ARM)
             review.assert_called_once()
+            self.assertEqual(review.call_args.kwargs, {'require_folded': False})
+            checks.audit(self.directory, HEAD, 'macos-26', require_folded=True)
+            self.assertEqual(review.call_args.kwargs, {'require_folded': True})
+            with self.assertRaisesRegex(ValueError, 'requires an overlap job'):
+                checks.audit(self.directory, HEAD, 'macos-26', 'sha1-files', require_folded=True)
         with self.assertRaisesRegex(AssertionError, 'overlap.txt'):
             checks.audit(self.directory, HEAD, 'macos-26')

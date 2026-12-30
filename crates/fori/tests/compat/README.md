@@ -48,6 +48,14 @@ python3 -B check_results.py "$run" macos-26 --head "$head"
 
 The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Repeat for each tested format. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
 
+For a claim about folded names, add `--require-folded` to the overlap command. The same option works with `overlap_results.py` for a directory or ZIP, without verifying the job. Require all three logs from one job:
+
+- `names-stopped.txt`: `files folding protected` for SHA-1 and SHA-256. The reftable controls must still treat the names as distinct.
+- `switch-stopped.txt`: both interrupted directions and the competing destination preserved the original.
+- `checkout-publication.txt`: recovery and retry passed in both directions.
+
+Without this option the reader accepts complete distinct-name controls and reports the skipped cases. Do not count those as passes on a folding volume.
+
 The reader requires one assigned job with successful checks and upload in order. It verifies the archive size and digest and reads the same open file. It rejects reruns because the artifact manifest identifies the run but not the attempt. Incomplete, failed or filtered jobs need separate investigation with the individual readers above; never treat a missing job as a pass. The final line identifies one job and artifact, not a whole run.
 
 For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.

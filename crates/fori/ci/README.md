@@ -179,6 +179,20 @@ jobs or error arms, and 2 means inconsistent inputs. A complete set does
 not establish which previous counts were available, whether the comparison
 threshold applied, or whether the entire workflow passed.
 
+## Verify the macOS HTTP oracle
+
+A successful `git version` does not exercise `git-remote-http`. In [run 52791604779](https://github.com/mkusaka/ori/actions/runs/52791604779/job/163406001698), the oracle omitted `Accept-Language` when `LANGUAGE` was empty and `LC_ALL` was `de_DE.UTF-8`. A build without gettext disables the locale fallback even if the executable has no non-system dynamic dependencies.
+
+From the repository root, check the helper that belongs to the tested installation:
+
+```sh
+helper="$("$FORI_GIT" --exec-path)/git-remote-http"
+python3 -B compat/upstream/mac_libraries.py "$helper"
+python3 -B compat/upstream/mac_http.py "$helper"
+```
+
+The second check uses a temporary home and an empty repository advertisement on loopback. It requires one request and an empty ref list for each case. The German locale must supply the first header; an explicit Canadian French preference must replace it in the second. Look for `Git HTTP: LC_MESSAGES fallback and LANGUAGE override verified` on both the producer and the restored client. This checks the oracle, not native HTTP conformance.
+
 ## Read a failed compatibility job
 
 The native client restore (or standalone ARM build) must succeed before a

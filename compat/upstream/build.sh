@@ -56,5 +56,7 @@ if test "$(uname -s)" = Darwin
 then
 	python3 -B "$here/mac_libraries.py" "$dst/git"
 	python3 -B "$here/mac_iconv.py" "$dst/git"
+	python3 -B "$here/mac_libraries.py" "$dst/git-remote-http"
+	python3 -B "$here/mac_http.py" "$dst/git-remote-http"
 fi
 "$dst/git" version --build-options | tee "$dst/build-options.txt"

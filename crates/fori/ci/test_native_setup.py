@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -71,9 +72,12 @@ python3() { echo "python3 $*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
                                        ('pcre2', 'gettext', 'libiconv', 'openssl@3')])
             for commands in (mac[4:], self.setup_git(flag, platform='darwin', verify=True)):
                 self.assertTrue(commands[0].startswith('python3 -B compat/upstream/mac_libraries.py '))
-                self.assertTrue(commands[-1].startswith('python3 -B compat/upstream/mac_iconv.py '))
                 self.assertTrue(commands[0].endswith('/upstream-install/bin/git'))
-                self.assertTrue(commands[-1].endswith('/upstream-install/bin/git'))
+                self.assertTrue(commands[-3].startswith('python3 -B compat/upstream/mac_iconv.py '))
+                self.assertTrue(commands[-3].endswith('/upstream-install/bin/git'))
+                self.assertTrue(commands[-2].startswith('python3 -B compat/upstream/mac_libraries.py '))
+                self.assertTrue(commands[-1].startswith('python3 -B compat/upstream/mac_http.py '))
+                self.assertTrue(all(line.endswith('/libexec/git-core/git-remote-http') for line in commands[-2:]))
             out = self.setup_git(flag, verify=True)
             self.assertTrue(out[0].startswith('git version '))
             self.assertFalse(any('apt-get' in line or 'brew' in line for line in out))
@@ -85,6 +89,52 @@ python3() { echo "python3 $*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
         self.assertIn('MSGFMT = $intl/bin/msgfmt', build)
         self.assertIn('-L$dst/portable-libs -framework CoreFoundation', build)
         self.assertNotIn('-L$intl/lib', build)
+        self.assertIn('python3 -B "$here/mac_http.py" "$dst/git-remote-http"', build)
+
+    def test_bad_http_helper_blocks_export_and_restore(self):
+        for verify in (False, True):
+            out = self.setup_git(platform='darwin', verify=verify, failure='compat/upstream/mac_http.py')
+            self.assertTrue(out[-1].endswith('/libexec/git-core/git-remote-http'))
+
+    def test_http_oracle_requires_one_exact_header_and_no_replay(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = root / 'git-remote-http'
+            helper.symlink_to('client')
+            client = root / 'client'
+            for mode in ('ok', 'no-gettext', 'no-override', 'duplicate', 'replay', 'no-list', 'bad-exit'):
+                client.write_text(f'#!{sys.executable}\nmode = {mode!r}\n' + r'''
+import http.client, os, sys
+from urllib.parse import urlparse
+assert sys.argv[0].endswith('/git-remote-http') and sys.argv[1] == 'origin'
+assert sys.stdin.buffer.read() == b'list\n\n'
+assert os.environ['LC_ALL'] == 'de_DE.UTF-8' and 'GIT_CONFIG_GLOBAL' not in os.environ
+url = urlparse(sys.argv[2])
+assert url.hostname == '127.0.0.1'
+for _ in range(2 if mode == 'replay' else 1):
+    c = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+    c.putrequest('GET', url.path + '/info/refs?service=git-upload-pack')
+    override = os.environ['LANGUAGE'] and mode != 'no-override'
+    if override or mode != 'no-gettext':
+        c.putheader('Accept-Language', ('fr-CA' if override else 'de-DE') + ', *;q=0.9')
+    if mode == 'duplicate':
+        c.putheader('Accept-Language', 'de-DE, *;q=0.9')
+    c.endheaders()
+    assert c.getresponse().read() == b'001e# service=git-upload-pack\n00000000'
+    c.close()
+if mode != 'no-list':
+    print()
+sys.exit(1 if mode == 'bad-exit' else 0)
+''')
+                client.chmod(0o755)
+                result = subprocess.run([sys.executable, '-B', ROOT / 'compat/upstream/mac_http.py', helper],
+                                        capture_output=True, timeout=15, text=True,
+                                        env=dict(os.environ, GIT_CONFIG_GLOBAL='forbidden'))
+                with self.subTest(mode=mode):
+                    self.assertEqual(result.returncode == 0, mode == 'ok', result.stderr)
+                    self.assertEqual('override verified' in result.stdout, mode == 'ok')
+                    if mode not in ('ok', 'bad-exit'):
+                        self.assertIn('expected one empty list', result.stderr)
 
     def test_macos_checks_shift_jis_before_export_and_after_restore(self):
         for verify in (False, True):

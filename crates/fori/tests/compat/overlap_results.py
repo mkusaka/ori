@@ -39,7 +39,7 @@ def reference_pairs(lines):
     return f'{len(PAIRS)} reference pairs, {4 * len(PAIRS)} orders'
 
 
-def stopped_branches(lines):
+def stopped_branches(lines, *, require_folded=False):
     expected = [f'linked draft controls {algorithm} damage 16 replacement 8 obstruction 3'
                 for algorithm in ('sha1', 'sha256')]
     check(len(lines) == 7 and lines[:2] == expected, 'missing or unexpected stopped branch controls')
@@ -50,6 +50,8 @@ def stopped_branches(lines):
         check(files in (prefix + 'files folding protected', prefix + 'files distinct names'),
               f'missing {algorithm} files alias control')
         check(tables == prefix + 'reftable distinct names', f'missing {algorithm} reftable alias control')
+        if require_folded:
+            check(files == prefix + 'files folding protected', f'{algorithm} files did not exercise folded aliases')
         aliases.append(files.removeprefix('occupied aliases '))
     check(lines[-1] == 'Stopped branch changes passed in all four formats', 'missing stopped branch verdict')
     return 'linked draft controls for both hashes, stopped branches in four formats; ' + '; '.join(aliases)
@@ -303,7 +305,7 @@ def recursive_clone(lines):
     return '4 paired clones, 22 destination and hook checks with retries'
 
 
-def folded(lines, *, stopped):
+def folded(lines, *, stopped, require_folded=False):
     forward = 'sha1-files directory-to-file'
     reverse = 'sha256-reftable file-to-directory'
     if stopped:
@@ -318,6 +320,7 @@ def folded(lines, *, stopped):
     check(lines[-len(end):] == end, 'missing checkout completion')
     markers = [line for line in lines if line.startswith('folded ')]
     if markers == [case + ' SKIP distinct names' for case in cases]:
+        check(not require_folded, f'{len(cases)} folded checks skipped: distinct names')
         return f'{len(cases)} folded checks skipped: distinct names'
     check(markers == [case + ' ' + success for case in cases], 'missing or inconsistent folded checks')
     return f'{len(cases)} folded checks passed'
@@ -513,13 +516,14 @@ def helper_archive(lines):
     return '21 Git and 21 native pairs, route refusals and output preservation with retry'
 
 
-def audit(path, runner_os='Linux'):
+def audit(path, runner_os='Linux', *, require_folded=False):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
-               'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
+               'names-stopped.txt': lambda lines: stopped_branches(lines, require_folded=require_folded),
+               'names-pairs.txt': reference_pairs,
                'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls,
                'clone-recursive.txt': recursive_clone, 'helper-archive.txt': helper_archive,
-               'switch-stopped.txt': lambda lines: folded(lines, stopped=True),
-               'checkout-publication.txt': lambda lines: folded(lines, stopped=False)}
+               'switch-stopped.txt': lambda lines: folded(lines, stopped=True, require_folded=require_folded),
+               'checkout-publication.txt': lambda lines: folded(lines, stopped=False, require_folded=require_folded)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
     if runner_os == 'Linux':
         reviews.update({'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
@@ -552,5 +556,6 @@ if __name__ == '__main__':
     parser.add_argument('path', type=Path, help='overlap artifact directory or ZIP')
     parser.add_argument('--runner-os', choices=('Linux', 'macOS'), default='Linux',
                         help='tested runner OS; the helper transfer checks run only on Linux')
+    parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
     args = parser.parse_args()
-    audit(args.path, args.runner_os)
+    audit(args.path, args.runner_os, require_folded=args.require_folded)

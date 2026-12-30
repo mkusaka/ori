@@ -744,6 +744,39 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)
             audit(root, 'macOS')
+            with self.assertRaisesRegex(AssertionError, 'sha1 files did not exercise folded aliases'):
+                audit(root, 'macOS', require_folded=True)
+            aliases = root/'names-stopped.txt'
+            original = aliases.read_text()
+            protected = original.replace('files distinct names', 'files folding protected')
+            aliases.write_text(protected.replace('sha256 files folding protected', 'sha256 files distinct names'))
+            with self.assertRaisesRegex(AssertionError, 'sha256 files did not exercise folded aliases'):
+                audit(root, 'macOS', require_folded=True)
+            aliases.write_text(protected)
+            audit(root, 'macOS', require_folded=True)
+            with zipfile.ZipFile(root/'folded.zip', 'w') as archive:
+                for name in data:
+                    if (root/name).exists():
+                        archive.write(root/name, name)
+            with (root/'folded.zip').open('rb') as stream:
+                audit(stream, 'macOS', require_folded=True)
+            with self.assertRaisesRegex(AssertionError, 'sha1 files did not exercise folded aliases'):
+                audit(root/'results.zip', 'macOS', require_folded=True)
+            skipped = {}
+            for name in ('switch-stopped.txt', 'checkout-publication.txt'):
+                skip = [line.partition(' PASS ')[0] + ' SKIP distinct names' if ' PASS ' in line else line
+                        for line in data[name]]
+                skipped[name] = '\n'.join(skip)
+                (root/name).write_text(skipped[name])
+                audit(root, 'macOS')
+                with self.assertRaisesRegex(AssertionError, name + ': .*folded checks skipped'):
+                    audit(root, 'macOS', require_folded=True)
+                (root/name).write_text('\n'.join(data[name]))
+            for name, text in skipped.items():
+                (root/name).write_text(text)
+            aliases.write_text(original)
+            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*switch-stopped.txt: .*checkout-publication.txt:'):
+                audit(root, 'macOS', require_folded=True)
             with self.assertRaisesRegex(AssertionError, 'import-format.txt: .*helper-export.txt:'):
                 audit(root)
             with self.assertRaisesRegex(AssertionError, 'unknown runner'):

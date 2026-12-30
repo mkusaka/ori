@@ -122,7 +122,11 @@ def harness_controls(git):
         template = install/'share/git-core/templates/info/exclude'
         template.parent.mkdir(parents=True)
         template.touch()
-        assert verify().returncode == 0
+        if sys.platform == 'darwin':
+            installed = Path(subprocess.check_output([git, '--exec-path'], text=True).strip())
+            (helpers/'git-remote-http').symlink_to(installed/'git-remote-http')
+        result = verify()
+        assert result.returncode == 0, result.stderr
         # A script is rejected by the Mach-O guard before its version can be checked.
         upstream = Path(td)/'compat/upstream'
         upstream.mkdir(parents=True)
