@@ -519,6 +519,8 @@ pub(super) fn multiple<H: HashKind>(
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
         let mut child = opts.clone();
+        // Like child_args, Git's fetch_multiple does not forward --prefetch.
+        child.prefetch = false;
         child.append = true;
         super::remote_policy(ctx, &remote, &mut child)?;
         let configured = configured_specs(config, &remote, &child)?;

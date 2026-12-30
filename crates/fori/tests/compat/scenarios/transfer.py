@@ -2753,6 +2753,143 @@ def refspec_config(r):
         r.setup('config', '--unset-all', 'remote.frotz.' + key)
 
 
+def prefetch_peer(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'config', 'remote.origin.url', '../repo')
+    r.setup('-C', '../peer', 'tag', 'one')
+    r.setup('remote', 'add', 'up', '../peer')
+    return r.write('.git/FETCH_HEAD', b'previous\n')
+
+
+def prefetch_tags(r, staged=False):
+    receipt = prefetch_peer(r)
+    if staged:
+        (r.root/'.git/modules').mkdir(exist_ok=True)
+    r.setup('tag', 'private')
+    r.setup('update-ref', 'refs/prefetch/remotes/up/stale', 'HEAD')
+    r.setup('update-ref', 'refs/remotes/up/stale', 'HEAD')
+    yield step('fetch', '--prefetch', '--porcelain', '--prune', '--prune-tags', 'up')
+    assert not r.setup('for-each-ref', 'refs/prefetch/remotes/up/stale')
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes') == b'refs/remotes/up/stale\n'
+    for name in ('refs/prefetch/remotes/up/main', 'refs/tags/one', 'refs/tags/private'):
+        assert r.setup('rev-parse', name) == r.setup('rev-parse', 'HEAD')
+    assert len(receipt.read_bytes().splitlines()) == 2
+    r.setup('tag', '-d', 'one')
+    r.setup('config', 'remote.up.tagOpt', '--no-tags')
+    yield step('fetch', '--prefetch', 'up')
+    assert not r.setup('for-each-ref', 'refs/tags/one')
+    yield step('fetch', '--prefetch', '--tags', 'up')
+    assert r.setup('rev-parse', 'refs/tags/one') == r.setup('rev-parse', 'HEAD')
+
+
+def prefetch_backfill(r, staged=False):
+    seed(r)
+    r.setup('commit', '-qm', 'middle', '--allow-empty')
+    r.setup('tag', '-am', 'message', 'interior')
+    r.setup('commit', '-qm', 'tip', '--allow-empty')
+    r.setup('tag', 'existing')
+    fmt = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '-b', 'main', '--ref-format='+fmt, '--object-format='+r.algo, '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'add', 'origin', '../repo')
+    r.setup(*client, 'commit', '--allow-empty', '-qm', 'local')
+    r.setup(*client, 'tag', 'existing')
+    if staged:
+        (r.base/'client/.git/modules').mkdir(exist_ok=True)
+    yield step(*client, 'fetch', '--atomic', '--prefetch', '--porcelain', 'origin')
+    assert r.setup(*client, 'rev-parse', 'refs/prefetch/remotes/origin/main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup(*client, 'rev-parse', 'interior') == r.setup('rev-parse', 'interior')
+    assert r.setup(*client, 'rev-parse', 'existing') == r.setup(*client, 'rev-parse', 'HEAD')
+    assert not r.setup(*client, 'for-each-ref', 'refs/remotes')
+    assert not list((r.base/'client/.git/objects/pack').glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def prefetch_head(r):
+    receipt = prefetch_peer(r)
+    r.setup('update-ref', 'refs/remotes/up/main', 'HEAD')
+    args = ('fetch', '--prefetch', '--no-tags', '--no-write-fetch-head')
+    # Explicit sources suppress following HEAD even when prefetch drops them.
+    yield step(*args, 'up', 'main')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/HEAD')
+    yield step('-c', 'remote.up.followRemoteHEAD=never', *args, 'up')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/HEAD')
+    yield step(*args, 'up')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/main\n'
+    r.setup('symbolic-ref', '--delete', 'refs/remotes/up/HEAD')
+    (r.root/'.git/modules').mkdir(exist_ok=True)
+    yield step(*args, 'up')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/main\n'
+    assert receipt.read_bytes() == b'previous\n'
+
+
+def prefetch_empty(r):
+    receipt = prefetch_peer(r)
+    r.setup('config', '--unset-all', 'remote.up.fetch')
+    for flags in [('--dry-run',), ('--append',), ('--no-write-fetch-head',), ()]:
+        yield step('fetch', '--prefetch', *flags, 'up', 'main')
+        assert receipt.read_bytes() == (b'previous\n' if flags else b'')
+        assert not r.setup('for-each-ref', 'refs/tags', 'refs/remotes', 'refs/prefetch')
+    yield step('fetch', '--prefetch', '--tags', '../peer')
+    assert len(receipt.read_bytes().splitlines()) == 1 and b"tag 'one'" in receipt.read_bytes()
+    yield step('fetch', '--prefetch', '../absent')
+    assert not receipt.read_bytes()
+    yield step('fetch', '--prefetch', '--no-prefetch', 'up')
+    assert receipt.read_bytes() == r.setup('rev-parse', 'HEAD').strip()+b'\t\t../peer\n'
+    yield step('pull', '--no-prefetch', 'up', 'main')
+
+
+def prefetch_override(r):
+    receipt = prefetch_peer(r)
+    yield step('fetch', '--prefetch', '--refmap=', 'up', 'main')
+    assert not receipt.read_bytes()
+    yield step('fetch', '--prefetch', '--porcelain', '--no-tags', '--refmap=refs/heads/*:refs/remotes/mapped/*',
+               'up', 'refs/heads/main:refs/remotes/copy/main')
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/prefetch', 'refs/remotes').splitlines() == [
+        b'refs/prefetch/remotes/copy/main', b'refs/remotes/mapped/main']
+    assert len(receipt.read_bytes().splitlines()) == 1
+
+
+def prefetch_multiple(r):
+    prefetch_peer(r)
+    (r.root/'.git/modules').mkdir(exist_ok=True)
+    r.setup('remote', 'add', 'second', '../peer')
+    yield step('fetch', '--prefetch', '--no-tags', '--multiple', 'up', 'second')
+    assert not r.setup('for-each-ref', 'refs/prefetch', 'refs/tags')
+    for name in ('up/main', 'second/main'):
+        assert r.setup('rev-parse', name) == r.setup('rev-parse', 'HEAD')
+
+
+def prune_tag_input(r, literal=False):
+    receipt = prefetch_peer(r)
+    r.setup('tag', 'private')
+    remote = '../peer' if literal else 'up'
+    args = ('fetch', '--no-tags', '--prune', '--prune-tags', '--porcelain')
+    # A positional source disables implicit tag pruning, unlike a stdin record.
+    yield step(*args, remote, 'refs/tags/one')
+    assert not r.setup('for-each-ref', 'refs/tags/one')
+    assert r.setup('for-each-ref', 'refs/tags/private')
+    yield step(*args, '--stdin', remote, data=b'refs/tags/one\n')
+    assert r.setup('rev-parse', 'refs/tags/one') == r.setup('rev-parse', 'HEAD')
+    assert bool(r.setup('for-each-ref', 'refs/tags/private')) != literal
+    assert len(receipt.read_bytes().splitlines()) == (2 if literal else 1)
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def prune_tag_remote(r):
+    receipt = prefetch_peer(r)
+    r.setup('config', '--unset-all', 'remote.up.fetch')
+    r.setup('config', 'remote.up.pruneTags', 'true')
+    r.setup('tag', 'private')
+    yield step('fetch', '--no-tags', '--prune', '--no-prune-tags', 'up')
+    assert r.setup('for-each-ref', 'refs/tags/private')
+    yield step('fetch', '--no-tags', '--prune', 'up')
+    assert not r.setup('for-each-ref', 'refs/tags/private')
+    assert b"\tnot-for-merge\ttag 'one'" in receipt.read_bytes()
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
 def stdin_prune(r):
     seed(r)
     r.setup('branch', 'old')
@@ -5263,6 +5400,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.lazy-default': lazy_default,
          'fetch.lazy-filter-race': lazy_filter_race,
          'fetch.lazy-filter-lock': lazy_filter_lock,
+         'fetch.prefetch-tags': prefetch_tags,
+         'fetch.prefetch-staged': lambda r: prefetch_tags(r, staged=True),
+         'fetch.prefetch-backfill': prefetch_backfill,
+         'fetch.prefetch-backfill-staged': lambda r: prefetch_backfill(r, staged=True),
+         'fetch.prefetch-head': prefetch_head,
+         'fetch.prefetch-empty': prefetch_empty,
+         'fetch.prefetch-override': prefetch_override,
+         'fetch.prefetch-multiple': prefetch_multiple,
+         'fetch.prune-tag-input': prune_tag_input,
+         'fetch.prune-tag-url': lambda r: prune_tag_input(r, literal=True),
+         'fetch.prune-tag-remote': prune_tag_remote,
          'fetch.stdin-prune': stdin_prune,
          'fetch.stdin-records': stdin_records,
          'fetch.stdin-refmap': stdin_refmap,

@@ -52,7 +52,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(
                 (name, flag),
                 ("fetch" | "pull", "--noshallow")
-                    | ("pull", "--no-porcelain" | "--no-stdin")
+                    | ("pull", "--no-porcelain" | "--no-stdin" | "--no-prefetch")
                     | ("send-pack", "--stateless-rpc")
             ) {
                 assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");
