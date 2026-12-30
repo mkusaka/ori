@@ -24,6 +24,50 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     out.stdout
 }
+// Run inside the isolated child so neither the caller's environment nor a
+// global config can redirect a candidate to a different worktree.
+fn nested_probes(root: &Path) {
+    let outer = root.join("normal");
+    let sub = outer.join("sub");
+    let inner = sub.join("short");
+    let deep = inner.join("parent/child/longer-than-the-repository-name");
+    fs::create_dir_all(&deep).expect("create nested working directory");
+    let check = |worktree: &Path| {
+        let repo = Repository::discover(&deep, &[]).expect("discover nearest valid repository");
+        let layout = &repo.layout;
+        assert_eq!(layout.worktree.as_deref(), Some(worktree));
+        assert_eq!(layout.git_dir, worktree.join(".git"));
+        assert_eq!(layout.common_dir, layout.git_dir);
+        assert_eq!(layout.objects_dir, layout.common_dir.join("objects"));
+        assert_eq!(layout.index_file, layout.git_dir.join("index"));
+        assert_eq!(layout.prefix, git(&deep, &["rev-parse", "--show-prefix"]).trim_ascii_end());
+        assert_eq!(
+            layout.git_dir.as_os_str().as_bytes(),
+            git(&deep, &["rev-parse", "--absolute-git-dir"]).trim_ascii_end()
+        );
+        let head = fs::read(layout.git_dir.join("HEAD")).expect("read selected HEAD");
+        assert_eq!(repo.discovered_head(), Some(head.as_slice()));
+    };
+    // A bare candidate with a syntactically valid HEAD and objects but no
+    // refs must not supply the enclosing repository's HEAD or object store.
+    let partial = deep.parent().expect("nested parent");
+    fs::write(partial.join("HEAD"), b"ref: refs/heads/decoy\n").expect("write decoy HEAD");
+    fs::create_dir(partial.join("objects")).expect("create decoy object store");
+    fs::create_dir(inner.join(".git")).expect("create incomplete repository");
+    fs::write(inner.join(".git/HEAD"), b"invalid\n").expect("write invalid HEAD");
+    check(&outer);
+    fs::remove_dir_all(inner.join(".git")).expect("remove incomplete repository");
+    git(&inner, &["init", "-q", "-b", "nested"]);
+    check(&inner);
+    fs::rename(inner.join(".git"), inner.join("saved")).expect("move nested repository");
+    check(&outer);
+    // A malformed gitfile is an error, not permission to keep ascending.
+    fs::write(inner.join(".git"), b"not a gitfile\n").expect("write invalid gitfile");
+    let err = Repository::discover(&deep, &[]).expect_err("reject invalid gitfile").to_string();
+    assert!(err.contains("invalid gitfile format"));
+    assert!(err.contains(&inner.join(".git").display().to_string()));
+}
+
 #[test]
 fn layouts() {
     if let Some(root) = env::var_os("FORI_LAYOUT_FIXTURE") {
@@ -97,6 +141,7 @@ fn layouts() {
                 String::from_utf8_lossy(&l.prefix)
             );
         }
+        nested_probes(&root);
         return;
     }
     let root = env::temp_dir().join(format!("fori-layout-{}", std::process::id()));

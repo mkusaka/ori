@@ -50,6 +50,25 @@ pub struct Repository {
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
+// Reserve the separator and suffix together instead of growing a copy of
+// the parent. Only fixed, relative components use this scratch buffer.
+fn child<'a>(buf: &'a mut PathBuf, parent: &Path, name: &str) -> &'a Path {
+    buf.clear();
+    buf.reserve(parent.as_os_str().len() + 1 + name.len().max("commondir".len()));
+    buf.push(parent);
+    buf.push(name);
+    buf.as_path()
+}
+
+fn owned_child(parent: &Path, name: &str) -> PathBuf {
+    let mut buf = PathBuf::new();
+    child(&mut buf, parent, name);
+    buf
+}
+
+#[cfg(test)]
+mod paths;
+
 fn real(p: &Path) -> Result<PathBuf> {
     p.canonicalize().map_err(|e| Error::io("resolve", p, e))
 }
@@ -74,8 +93,13 @@ fn optional(p: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(Error::io("read", p, e)),
     }
 }
+// Joining an absolute override replaces the entire base. Keep its original
+// bytes and allocation, including redundant separators and dot components.
+fn anchored(cwd: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() { path } else { cwd.join(path) }
+}
 fn setting(cwd: &Path, name: &str) -> Option<PathBuf> {
-    env::var_os(name).map(|p| cwd.join(p))
+    env::var_os(name).map(|p| anchored(cwd, p.into()))
 }
 pub(crate) fn env_bool(key: &str, default: bool) -> Result<bool> {
     env::var_os(key).map_or(Ok(default), |v| {
@@ -125,6 +149,14 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     probe_from(Some(cwd), dir, root)
 }
 fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
+    probe_with(env_base, dir, root, &mut PathBuf::new())
+}
+fn probe_with(
+    env_base: Option<&Path>,
+    dir: &Path,
+    root: Option<&Path>,
+    scratch: &mut PathBuf,
+) -> Result<Option<Found>> {
     // The ordinary probe is a single .git component under a canonical
     // ancestor. Resolve symlinks as before, but don't rewalk its ancestors.
     let mut direct = env_base.is_some() && root.is_some();
@@ -163,8 +195,9 @@ fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Resul
         return Err(Error::invalid(format!("not a regular file: '{}'", dir.display())));
     };
     let invalid = || if link.is_some() { Err(invalid_destination(dir)) } else { Ok(None) };
-    let head = git.join("HEAD");
-    let data = head_bytes(&head)?;
+    // Reuse storage, not observations. Each candidate gets fresh filesystem
+    // checks, including the common directory of a linked worktree.
+    let data = head_bytes(child(scratch, &git, "HEAD"))?;
     let h = line(&data);
     if !h.strip_prefix(b"ref:").is_some_and(|v| v.trim_ascii_start().starts_with(b"refs/"))
         && !(matches!(h.len(), 40 | 64) && h.iter().all(u8::is_ascii_hexdigit))
@@ -173,15 +206,15 @@ fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Resul
     }
     let (common, common_override) = if let Some(p) = env_base.and_then(|cwd| setting(cwd, "GIT_COMMON_DIR")) {
         (real(&p)?, true)
-    } else if let Some(p) = optional(&git.join("commondir"))? {
+    } else if let Some(p) = optional(child(scratch, &git, "commondir"))? {
         (real(&git.join(path(line(&p))))?, true)
     } else {
         (git.clone(), false)
     };
     let objects_override = env_base.and_then(|_| env::var_os("GIT_OBJECT_DIRECTORY"));
     let objects =
-        env_base.zip(objects_override.as_ref()).map_or_else(|| common.join("objects"), |(cwd, p)| cwd.join(p));
-    if !objects.is_dir() || !common.join("refs").is_dir() {
+        env_base.zip(objects_override.as_ref()).map_or_else(|| owned_child(&common, "objects"), |(cwd, p)| cwd.join(p));
+    if !objects.is_dir() || !child(scratch, &common, "refs").is_dir() {
         return invalid();
     }
     Ok(Some(Found {
@@ -236,6 +269,8 @@ fn find_implicit(cwd: &Path, env_base: Option<&Path>) -> Result<Found> {
         .transpose()?
         .unwrap_or(false);
     let mut device = None;
+    let mut candidate = PathBuf::new();
+    let mut scratch = PathBuf::new();
     for root in cwd.ancestors() {
         if root != cwd && ceilings.iter().any(|p| p == root) {
             break;
@@ -254,11 +289,11 @@ fn find_implicit(cwd: &Path, env_base: Option<&Path>) -> Result<Found> {
             }
             device = Some(current);
         }
-        let candidate = root.join(".git");
-        if let Some(f) = probe_from(env_base, &candidate, Some(root))? {
+        let dir = child(&mut candidate, root, ".git");
+        if let Some(f) = probe_with(env_base, dir, Some(root), &mut scratch)? {
             return Ok(f);
         }
-        if let Some(f) = probe_from(env_base, root, None)? {
+        if let Some(f) = probe_with(env_base, root, None, &mut scratch)? {
             return Ok(f);
         }
     }
@@ -386,9 +421,9 @@ impl Config {
         let selection = Selection::default();
         let (mut config, command) = Self::base(cwd, args, selection)?;
         if let Some(repo) = repo {
-            load(&mut config, Scope::Local, repo.layout.common_dir.join("config"), selection)?;
+            load(&mut config, Scope::Local, owned_child(&repo.layout.common_dir, "config"), selection)?;
             if repo.config.boolean("extensions.worktreeconfig", false)? {
-                load(&mut config, Scope::Worktree, repo.layout.git_dir.join("config.worktree"), selection)?;
+                load(&mut config, Scope::Worktree, owned_child(&repo.layout.git_dir, "config.worktree"), selection)?;
             }
         }
         config.append(command);
@@ -434,25 +469,25 @@ impl Config {
         if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
             let file = Self::system_path();
             if !file.as_os_str().is_empty() {
-                load(&mut c, Scope::System, cwd.join(file), selection)?
+                load(&mut c, Scope::System, anchored(cwd, file), selection)?
             }
         }
         if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL") {
             // An explicitly empty override suppresses both default sources.
             if !p.is_empty() {
-                load(&mut c, Scope::Global, cwd.join(p), selection)?
+                load(&mut c, Scope::Global, anchored(cwd, p.into()), selection)?
             }
         } else {
             let home = setting(cwd, "HOME");
             if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
-                .map(|p| cwd.join(p))
-                .or_else(|| home.as_ref().map(|h| h.join(".config")))
+                .map(|p| anchored(cwd, p.into()))
+                .or_else(|| home.as_ref().map(|h| owned_child(h, ".config")))
             {
-                load(&mut c, Scope::Global, xdg.join("git/config"), selection)?;
+                load(&mut c, Scope::Global, owned_child(&xdg, "git/config"), selection)?;
             }
             if let Some(home) = home {
-                load(&mut c, Scope::Global, home.join(".gitconfig"), selection)?
+                load(&mut c, Scope::Global, owned_child(&home, ".gitconfig"), selection)?
             }
         }
         Ok(c)
@@ -796,7 +831,7 @@ impl Repository {
             }
         }
         let mut local = Config::default();
-        load(&mut local, Scope::Local, f.common.join("config"), selection)?;
+        load(&mut local, Scope::Local, owned_child(&f.common, "config"), selection)?;
         let version = local.integer("core.repositoryformatversion", 0)?;
         if version > 1 {
             return Err(Error::unsupported("repository format version"));
@@ -896,7 +931,7 @@ impl Repository {
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);
         let per_tree = extensions != Extensions::Trace && local.boolean("extensions.worktreeconfig", false)?;
         if per_tree {
-            load(&mut local, Scope::Worktree, f.git.join("config.worktree"), selection)?
+            load(&mut local, Scope::Worktree, owned_child(&f.git, "config.worktree"), selection)?
         }
         // setup.c takes layout only from repository format files, before
         // includes, -c and the rest of the command's configuration.
@@ -917,13 +952,13 @@ impl Repository {
         } else {
             f.root
         };
-        let mut prefix = worktree
-            .as_ref()
-            .and_then(|p| cwd.strip_prefix(p).ok())
-            .map(|p| p.as_os_str().as_bytes().to_vec())
-            .unwrap_or_default();
-        if !prefix.is_empty() {
-            prefix.push(b'/')
+        let mut prefix = Vec::new();
+        if let Some(relative) = worktree.as_ref().and_then(|p| cwd.strip_prefix(p).ok())
+            && !relative.as_os_str().is_empty()
+        {
+            prefix.reserve(relative.as_os_str().len() + 1);
+            prefix.extend_from_slice(relative.as_os_str().as_bytes());
+            prefix.push(b'/');
         }
         c.append(local);
         c.append(command);
@@ -949,9 +984,9 @@ impl Repository {
             crate::config::boolean(value)?;
         }
         let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
-        let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
+        let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| owned_child(&f.git, "index"));
         let objects_dir = if let Some(dir) = f.objects_override {
-            base.join(dir)
+            anchored(base, dir.into())
         } else if let Some(payload) = payload {
             let mut dir = f.common.clone();
             for part in &payload {
