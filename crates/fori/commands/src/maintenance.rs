@@ -5,6 +5,7 @@ use crate::effects::hooks::{Hook, Outcome};
 use crate::{Context, ExitStatus, commit_graph, gc, prune_packed::Stamp, reflog, refs};
 use fori_core::{Error, FileMode, Lock, Reason, Result};
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,12 @@ enum Schedule {
     Weekly,
 }
 
+// A failed warning must not look like a successful task. When already
+// returning a failure, preserve its status even if stderr is unavailable.
+pub(super) fn report(message: std::fmt::Arguments<'_>) -> Result<()> {
+    writeln!(std::io::stderr().lock(), "{message}").map_err(|e| Error::io("write", "stderr", e))
+}
+
 fn schedule(value: &[u8]) -> Option<Schedule> {
     match value {
         s if s.eq_ignore_ascii_case(b"hourly") => Some(Schedule::Hourly),
@@ -45,7 +52,7 @@ pub(super) fn show_progress(start: std::time::Instant) -> bool {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     const USAGE: &str = "usage: git maintenance <subcommand> [<options>]\n";
     let Some((action, rest)) = args.split_first() else {
-        eprintln!("error: need a subcommand\n{USAGE}");
+        let _ = report(format_args!("error: need a subcommand\n{USAGE}"));
         return Ok(ExitStatus::Usage);
     };
     if action == "-h" && rest.is_empty() {
@@ -60,7 +67,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if matches!(action.as_bytes(), b"start" | b"stop") || action.as_bytes().starts_with(b"-") {
             return Err(Error::unsupported("maintenance subcommand"));
         }
-        eprintln!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy());
+        let _ = report(format_args!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy()));
         return Ok(ExitStatus::Usage);
     }
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
@@ -97,7 +104,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-schedule" if !query => return Err(Error::invalid("--no-schedule is not allowed")),
             raw if !query && (raw == b"--schedule" || raw.starts_with(b"--schedule=")) => {
                 let Some(value) = raw.strip_prefix(b"--schedule=").or_else(|| args.next().map(|s| s.as_bytes())) else {
-                    eprintln!("error: option `schedule' requires a value");
+                    let _ = report(format_args!("error: option `schedule' requires a value"));
                     return Ok(ExitStatus::Usage);
                 };
                 scheduled = Some(schedule(value).ok_or_else(|| {
@@ -107,7 +114,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--task" => {
                 let Some(value) = args.next() else {
-                    eprintln!("error: option `task' requires a value");
+                    let _ = report(format_args!("error: option `task' requires a value"));
                     return Ok(ExitStatus::Usage);
                 };
                 Some(value.as_bytes())
@@ -127,12 +134,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             t if t.eq_ignore_ascii_case(b"worktree-prune") => Task::Worktrees,
             t if t.eq_ignore_ascii_case(b"prefetch") => Task::Prefetch,
             _ => {
-                eprintln!("error: '{}' is not a valid task", String::from_utf8_lossy(name));
+                let _ = report(format_args!("error: '{}' is not a valid task", String::from_utf8_lossy(name)));
                 return Ok(ExitStatus::Usage);
             }
         };
         if tasks.contains(&task) {
-            eprintln!("error: task '{}' cannot be selected multiple times", String::from_utf8_lossy(name));
+            let _ = report(format_args!(
+                "error: task '{}' cannot be selected multiple times",
+                String::from_utf8_lossy(name)
+            ));
             return Ok(ExitStatus::Usage);
         }
         tasks.push(task);
@@ -402,7 +412,7 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
                 }
             }
             let Some(name) = child else { return Err(err) };
-            eprintln!("error: task '{name}' failed: {err}");
+            let _ = report(format_args!("error: task '{name}' failed: {err}"));
             return Ok(ExitStatus::Failure);
         }
         remaining.as_slice()
@@ -624,7 +634,7 @@ impl GraphTask {
         }
         match commit_graph::maintain(ctx, self) {
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
-                eprintln!("error: failed to write commit-graph: {err}");
+                let _ = report(format_args!("error: failed to write commit-graph: {err}"));
                 Ok(ExitStatus::Failure)
             }
             result => result,
@@ -650,7 +660,7 @@ pub(super) fn pack_refs(ctx: &mut Context<'_>, auto: bool, task: Option<&str>) -
     // Maintenance reports a failed foreground task, not the child builtin's fatal status.
     match (task, refs::pack(ctx, &args)) {
         (Some(name), Err(err)) if !matches!(err.reason(), Reason::Unsupported(_)) => {
-            eprintln!("error: task '{name}' failed: {err}");
+            let _ = report(format_args!("error: task '{name}' failed: {err}"));
             Ok(ExitStatus::Failure)
         }
         (_, result) => result,
@@ -685,7 +695,7 @@ fn expire_task(ctx: &mut Context<'_>, run: Invocation) -> Result<ExitStatus> {
     let _task = fori_core::trace::region("maintenance foreground", "reflog-expire");
     let status = expire_logs(ctx)?;
     if status != ExitStatus::Success {
-        eprintln!("error: task 'reflog-expire' failed");
+        let _ = report(format_args!("error: task 'reflog-expire' failed"));
     }
     Ok(status)
 }
@@ -1044,15 +1054,16 @@ impl Invocation {
             }
             Err(e) => return Err(Error::io("stat", lock, e)),
         }
-        self.warn_skip(ctx);
+        self.warn_skip(ctx)?;
         Ok(true)
     }
 
-    fn warn_skip(self, ctx: &Context<'_>) {
+    fn warn_skip(self, ctx: &Context<'_>) -> Result<()> {
         if !self.auto && !self.quiet {
             let path = ctx.repo.layout.objects_dir.join("maintenance");
-            eprintln!("warning: lock file '{}' exists, skipping maintenance", path.display());
+            report(format_args!("warning: lock file '{}' exists, skipping maintenance", path.display()))?;
         }
+        Ok(())
     }
 
     pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Permit>> {
@@ -1086,7 +1097,7 @@ impl Invocation {
                 Ok(Some(permit))
             }
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
-                self.warn_skip(ctx);
+                self.warn_skip(ctx)?;
                 Ok(None)
             }
             Err(err) => Err(err),

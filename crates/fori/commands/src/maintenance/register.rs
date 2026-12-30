@@ -23,13 +23,13 @@ impl Registration {
         }
     }
 
-    fn registered(&self) -> bool {
+    fn registered(&self) -> Result<bool> {
         // Git rejects the entire list if even one entry has no value.
         if self.missing_value {
-            eprintln!("error: missing value for 'maintenance.repo'");
-            return false;
+            super::report(format_args!("error: missing value for 'maintenance.repo'"))?;
+            return Ok(false);
         }
-        self.found
+        Ok(self.found)
     }
 }
 
@@ -95,7 +95,7 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
     }
     // Registration checks the loaded list, even for an explicit target.
     // Unregistration with --config-file checks only that file.
-    let mut registry = if remove || !loaded.registered() {
+    let mut registry = if remove || !loaded.registered()? {
         let path = match file {
             Some(name) => root.join(name),
             None => config::global_path(ctx)?,
@@ -110,7 +110,7 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
         }
         if remove {
             let registration = if file.is_some() { target } else { loaded };
-            if !registration.registered() {
+            if !registration.registered()? {
                 return if force {
                     Ok(ExitStatus::Success)
                 } else {

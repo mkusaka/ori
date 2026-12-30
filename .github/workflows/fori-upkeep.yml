@@ -257,6 +257,9 @@ jobs:
       - name: Check maintenance lock ownership across hooks and task boundaries
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_reservation.py" --kind '${{ matrix.kind }}' --native
+      - name: Check previous GC log output and failed maintenance diagnostics
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_report.py" --kind '${{ matrix.kind }}' --native
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker

@@ -1,7 +1,7 @@
 //! Housekeeping. Resolve settings and prepare replacements before
 //! advertising a PID; a competing collector must not inherit our cleanup.
 use crate::effects::hooks::{Hook, Outcome};
-use crate::maintenance::{GcTask, background};
+use crate::maintenance::{GcTask, background, report};
 use crate::prune_packed::{Stamp, catalogs};
 use crate::{Context, ExitStatus, commit_graph, maintenance, prune, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
@@ -185,10 +185,10 @@ fn start(
             | b"--no-skip-foreground-tasks"
             | b"--expire-to" => return Err(Error::unsupported("gc option")),
             raw if raw.starts_with(b"--") => {
-                eprintln!(
+                let _ = report(format_args!(
                     "error: unknown option `{}'\nusage: git gc [<options>]",
                     arg.to_string_lossy().trim_start_matches('-')
-                );
+                ));
                 return Ok(ExitStatus::Usage);
             }
             _ => return Err(Error::unsupported("gc option")),
@@ -319,7 +319,7 @@ fn collect<H: HashKind>(
         if invocation.is_none() {
             return Err(err);
         }
-        eprintln!("error: task 'gc' failed: {err}");
+        let _ = report(format_args!("error: task 'gc' failed: {err}"));
         return Ok(ExitStatus::Failure);
     }
     let common = &ctx.repo.layout.common_dir;
@@ -335,15 +335,8 @@ fn collect<H: HashKind>(
             && stamp.seconds() >= 0
             && stamp.seconds() as u64 >= cutoff
         {
-            let file = open_state(&log, stamp)?;
             let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
-            eprintln!(
-                "warning: The last gc run reported the following. Please correct the root cause\nand remove {}\nAutomatic cleanup will not be performed until the file is removed.\n",
-                log.strip_prefix(base).unwrap_or(&log).display()
-            );
-            std::io::copy(&mut file.take(stamp.len), &mut std::io::stderr())
-                .map_err(|e| Error::io("report gc log", &log, e))?;
-            eprintln!();
+            report_previous(&log, base, stamp)?;
             return Ok(ExitStatus::Success);
         }
     }
@@ -354,6 +347,38 @@ fn collect<H: HashKind>(
         return if opts.auto { Ok(ExitStatus::Success) } else { Err(busy) };
     }
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
+}
+
+fn report_previous(log: &Path, base: &Path, stamp: Stamp) -> Result<()> {
+    let mut file = open_state(log, stamp)?;
+    // Git's warning buffer includes the prefix and the final newline. Only
+    // read the part that can be displayed, even for a very large gc.log.
+    let mut buf = [0; 4096];
+    let header = format!(
+        "warning: The last gc run reported the following. Please correct the root cause\nand remove {}\nAutomatic cleanup will not be performed until the file is removed.\n\n",
+        log.strip_prefix(base).unwrap_or(log).display()
+    );
+    let start = header.len().min(buf.len() - 1);
+    buf[..start].copy_from_slice(&header.as_bytes()[..start]);
+    let end = start + stamp.len.min((buf.len() - 1 - start) as u64) as usize;
+    file.read_exact(&mut buf[start..end]).map_err(|e| Error::io("read gc log", log, e))?;
+    let end = buf[..end].iter().position(|&c| c == 0).unwrap_or(end);
+    for c in &mut buf[..end] {
+        if c.is_ascii_control() && !matches!(*c, b'\n' | b'\t') {
+            *c = b'?';
+        }
+    }
+    buf[end] = b'\n';
+    // Stderr may block while another collector rewrites or retires the log.
+    let check = || {
+        if Stamp::get(log)? != Some(stamp) {
+            return Err(Error::invalid("gc.log changed while reporting previous collection"));
+        }
+        Ok(())
+    };
+    check()?;
+    std::io::stderr().lock().write_all(&buf[..=end]).map_err(|e| Error::io("report gc log", log, e))?;
+    check()
 }
 
 fn write_graph(
@@ -686,12 +711,12 @@ fn finish_collection<H: HashKind>(
     }
     let announce = |detached: bool| {
         let where_ = if detached { " in background" } else { "" };
-        eprintln!(
+        report(format_args!(
             "Auto packing the repository{where_} for optimum performance.\nSee \"git help gc\" for manual housekeeping."
-        );
+        ))
     };
     if opts.auto && !opts.quiet && !auto_task {
-        announce(opts.detach);
+        announce(opts.detach)?;
     }
     if let Some(mut task) = invocation
         && task.foreground_with_gc::<H>(ctx, false, &permit)? != ExitStatus::Success
@@ -705,7 +730,9 @@ fn finish_collection<H: HashKind>(
         check_owner(direct_pid.as_ref())?;
         let status = maintenance::pack_refs(ctx, opts.auto, invocation.map(|_| "gc"));
         if !matches!(status, Ok(ExitStatus::Success)) {
-            eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
+            let _ = report(format_args!(
+                "error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run"
+            ));
             return status.map(|_| failed);
         }
     }
@@ -716,7 +743,9 @@ fn finish_collection<H: HashKind>(
         let status = maintenance::expire_logs(ctx);
         if !matches!(status, Ok(ExitStatus::Success)) {
             let completed = if pack_refs { "preflight and pack-refs" } else { "preflight" };
-            eprintln!("error: gc: {completed} completed; reflog expiry failed; repack and prune not run");
+            let _ = report(format_args!(
+                "error: gc: {completed} completed; reflog expiry failed; repack and prune not run"
+            ));
             return status.map(|_| failed);
         }
     }
@@ -777,7 +806,7 @@ fn finish_collection<H: HashKind>(
             return after_gc(ctx);
         }
         if !opts.quiet {
-            announce(false);
+            announce(false)?;
         }
     }
     let pid = if let Some(guard) = direct_pid {
@@ -790,7 +819,10 @@ fn finish_collection<H: HashKind>(
                 if opts.auto {
                     return after_gc(ctx);
                 }
-                eprintln!("error: task 'gc' failed: {err}");
+                if report(format_args!("error: task 'gc' failed: {err}")).is_err() {
+                    permit.check()?;
+                    return Ok(ExitStatus::Failure);
+                }
                 after_gc(ctx)?;
                 return Ok(ExitStatus::Failure);
             }
@@ -833,18 +865,20 @@ fn finish_collection<H: HashKind>(
             }
         }
         if opts.auto && matches!(automatic::<H>(ctx), Ok(Some(false))) {
-            eprintln!("warning: There are too many unreachable loose objects; run 'git prune' to remove them.");
+            report(format_args!(
+                "warning: There are too many unreachable loose objects; run 'git prune' to remove them."
+            ))?;
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
         owned()?;
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {
             match e.reason() {
                 fori_core::Reason::Locked(_) if invocation.is_some() => {
-                    eprintln!("error: task 'gc' failed writing commit-graph: {e}");
+                    let _ = report(format_args!("error: task 'gc' failed writing commit-graph: {e}"));
                     return Ok(ExitStatus::Failure);
                 }
                 fori_core::Reason::Locked(_) | fori_core::Reason::Io { .. } => return Err(e),
-                _ => eprintln!("warning: could not write commit-graph: {e}"),
+                _ => report(format_args!("warning: could not write commit-graph: {e}"))?,
             }
         }
         Ok(ExitStatus::Success)
