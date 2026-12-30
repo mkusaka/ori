@@ -937,6 +937,27 @@ fn truncated_last_run_rolls_back_the_whole_appended_image() -> Result<()> {
 }
 
 #[test]
+fn converted_conflict_stages_use_the_inserted_predecessor_and_restart_once() -> Result<()> {
+    let original = entries(2, &[(b"dir/b", 1), (b"dir/b", 2), (b"dir/b", 3), (b"dir/c", 0), (b"dir/d", 0)])?;
+    let inserted = Entry { path: b"dir/a-long", stage: 0, ..original.row(0)? };
+    let edits = [Edit::Put(inserted)];
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let plan = original.splice(&edits, &options)?.with_version(4)?.with_acceleration(true, 2);
+    let mut out = Vec::new();
+    let offsets = plan.write_with_offsets(None, &mut out)?;
+    let index = Index::<Sha1>::parse(out)?;
+    assert_eq!(index.blocks()?, [0, 3]);
+    assert_eq!(offsets.len(), 6);
+    // The third stage restarts despite having the same name as the second.
+    for (i, strip) in [0, 6, 0, 5, 1, 1].into_iter().enumerate() {
+        let name = offsets[i] as usize + 40 + Sha1::LEN + 2;
+        assert_eq!(index.as_bytes()[name], strip);
+        assert_eq!(index.row(i)?, plan.entry(i)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
     let mut calls = Vec::new();
     let result = offsets::walk::runs(3, 11, 1, |pos, ordinal, remaining| {
