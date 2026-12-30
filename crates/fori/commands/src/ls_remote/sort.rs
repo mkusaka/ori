@@ -498,7 +498,7 @@ impl<H: HashKind> Objects<H> {
             let text = matches!(kind, ObjectKind::Commit | ObjectKind::Tag);
             // ref-filter parses the commit even for an inapplicable tag atom.
             if kind == ObjectKind::Commit && !self.ancestry {
-                crate::ranges::read_ancestry(ctx, &mut self.replacements)?;
+                crate::ranges::read_ancestry_from(&ctx.repo.layout.common_dir, &mut self.replacements, None)?;
                 self.ancestry = true;
             }
             let links =

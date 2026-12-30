@@ -232,27 +232,28 @@ impl<'a, H: HashKind> Tag<'a, H> {
     }
 
     pub fn signatures(&self) -> impl Iterator<Item = (Format, Range<usize>)> {
-        headers(self.raw).filter_map(|h| h.signature()).chain(self.detached().map(|range| (H::FORMAT, range)))
+        headers(self.raw)
+            .filter_map(|h| h.signature())
+            .chain(detached_signature(self.raw).map(|range| (H::FORMAT, range)))
     }
+}
 
-    fn detached(&self) -> Option<Range<usize>> {
-        // Armor prefixes from Git gpg-interface.c.
-        const MARKERS: &[&[u8]] = &[
-            b"-----BEGIN PGP SIGNATURE-----",
-            b"-----BEGIN PGP MESSAGE-----",
-            b"-----BEGIN SIGNED MESSAGE-----",
-            b"-----BEGIN SSH SIGNATURE-----",
-        ];
-        // parse_signed_buffer chooses the last armor line. A tag message
-        // may itself contain an example PGP message or an older signature.
-        let mut end = self.raw.len();
-        for line in self.raw.rsplit(|&b| b == b'\n') {
-            let start = end.checked_sub(line.len())?;
-            if MARKERS.iter().any(|m| line.starts_with(m)) {
-                return Some(start..self.raw.len());
-            }
-            end = start.saturating_sub(1);
+/// The last line-start armor marker through the end of an arbitrary message.
+pub fn detached_signature(raw: &[u8]) -> Option<Range<usize>> {
+    // Armor prefixes from Git gpg-interface.c.
+    const MARKERS: &[&[u8]] = &[
+        b"-----BEGIN PGP SIGNATURE-----",
+        b"-----BEGIN PGP MESSAGE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
+        b"-----BEGIN SSH SIGNATURE-----",
+    ];
+    let mut end = raw.len();
+    for line in raw.rsplit(|&b| b == b'\n') {
+        let start = end.checked_sub(line.len())?;
+        if MARKERS.iter().any(|m| line.starts_with(m)) {
+            return Some(start..raw.len());
         }
-        None
+        end = start.saturating_sub(1);
     }
+    None
 }

@@ -4,6 +4,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Graph, History, Overrides, Peel};
 use fori_odb::ObjectStore;
 use fori_refs::{Next, Query, RefPage, RefStore};
+use fori_repo::Config;
 use std::{io::ErrorKind, path::Path};
 
 pub(crate) fn ref_pages<H: HashKind>(
@@ -108,16 +109,33 @@ fn read_replacements<H: HashKind, const N: usize>(
 }
 
 pub(crate) fn read_grafts<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overrides<H>) -> Result<()> {
-    let bytes = optional(&ctx.repo.layout.common_dir.join("info/grafts"))?;
-    if !bytes.is_empty() {
-        graft_advice(ctx)?;
-    }
+    read_grafts_from(&ctx.repo.layout.common_dir, overrides, Some(&ctx.repo.config))
+}
+
+fn read_grafts_from<H: HashKind>(dir: &Path, overrides: &mut Overrides<H>, config: Option<&Config>) -> Result<()> {
+    let path = dir.join("info/grafts");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", path, e)),
+    };
+    // Opening an empty graft file is enough to trigger Git's advice.
+    advise_grafts(config)?;
     overrides.read_grafts(&bytes, |_| eprintln!("error: bad graft data"));
     Ok(())
 }
 
 pub(super) fn graft_advice(ctx: &Context<'_>) -> Result<()> {
-    if ctx.repo.config.boolean("advice.graftfiledeprecated", true)? {
+    advise_grafts(Some(&ctx.repo.config))
+}
+
+fn advise_grafts(config: Option<&Config>) -> Result<()> {
+    if config.map_or(Ok(true), |c| c.boolean("advice.graftfiledeprecated", true))?
+        && std::env::var_os("GIT_ADVICE")
+            .map(|s| fori_repo::config_boolean(Some(s.as_encoded_bytes())))
+            .transpose()?
+            .unwrap_or(true)
+    {
         eprintln!(
             "hint: Support for <GIT_DIR>/info/grafts is deprecated\nhint: and will be removed in a future Git version.\nhint:\nhint: Please use \"git replace --convert-graft-file\"\nhint: to convert the grafts into replace refs.\nhint:\nhint: Turn this message off by running\nhint: \"git config set advice.graftFileDeprecated false\""
         );
@@ -138,8 +156,18 @@ pub(super) fn display_overrides<H: HashKind>(ctx: &Context<'_>) -> Result<Overri
 }
 
 pub(super) fn read_ancestry<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overrides<H>) -> Result<()> {
-    read_grafts(ctx, overrides)?;
-    let shallow = optional(&ctx.repo.layout.common_dir.join("shallow"))?;
+    read_ancestry_from(&ctx.repo.layout.common_dir, overrides, Some(&ctx.repo.config))
+}
+
+// Commands that do not load Git's default advice configuration (ls-remote)
+// still apply the same graft and shallow ancestry as ordinary history walks.
+pub(super) fn read_ancestry_from<H: HashKind>(
+    dir: &Path,
+    overrides: &mut Overrides<H>,
+    config: Option<&Config>,
+) -> Result<()> {
+    read_grafts_from(dir, overrides, config)?;
+    let shallow = optional(&dir.join("shallow"))?;
     if !shallow.is_empty() {
         overrides.read_shallow(&shallow)?;
     }

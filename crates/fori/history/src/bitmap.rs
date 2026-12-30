@@ -4,6 +4,9 @@ use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::{ObjectStore, PackIndex};
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[cfg(test)]
+mod tests;
+
 fn invalid() -> Error {
     Error::corrupt("invalid reachability bitmap")
 }
@@ -49,22 +52,34 @@ fn row<'a>(data: &mut &'a [u8], limit: usize) -> Result<&'a [u8]> {
     Ok(words)
 }
 
-fn xor(mut data: &[u8], mut dest: &mut [u64]) -> Result<()> {
+fn nonzero(mut data: &[u8], limit: usize, mut visit: impl FnMut(usize, u64) -> Result<()>) -> Result<()> {
+    let mut at = 0usize;
     while !data.is_empty() {
         let marker = u64::from_be_bytes(take(&mut data)?);
         let run = ((marker >> 1) & 0xffff_ffff) as usize;
         let literals = (marker >> 33) as usize;
-        let fill = dest.split_off_mut(..run).ok_or_else(invalid)?;
+        let end = at.checked_add(run).filter(|&n| n <= limit).ok_or_else(invalid)?;
         if marker & 1 != 0 {
-            for w in fill {
-                *w = !*w;
+            for i in at..end {
+                visit(i, u64::MAX)?;
             }
         }
-        for w in dest.split_off_mut(..literals).ok_or_else(invalid)? {
-            *w ^= u64::from_be_bytes(take(&mut data)?);
+        at = end.checked_add(literals).filter(|&n| n <= limit).ok_or_else(invalid)?;
+        for i in end..at {
+            let word = u64::from_be_bytes(take(&mut data)?);
+            if word != 0 {
+                visit(i, word)?;
+            }
         }
     }
     Ok(())
+}
+
+fn xor(data: &[u8], dest: &mut [u64]) -> Result<()> {
+    nonzero(data, dest.len(), |i, word| {
+        *dest.get_mut(i).ok_or_else(invalid)? ^= word;
+        Ok(())
+    })
 }
 
 type MidxOrder<H> = (Vec<Id<H>>, Vec<usize>);
@@ -144,47 +159,165 @@ fn header<H: HashKind>(input: &mut &[u8]) -> Result<(usize, Id<H>)> {
     Ok((entries, checksum))
 }
 
-// The footer indexes each pair of EWAHs by absolute file offset. Keep
-// compressed rows until all of a group's commits have been reached.
-fn groups(data: &[u8], flags: u16, objects: usize, entries: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn expand<T: AsRef<[u8]>>(
+    rows: &[(usize, T)],
+    mut cursor: usize,
+    pos: usize,
+    end: usize,
+    words: &mut [u64],
+) -> Result<()> {
+    words.fill(0);
+    loop {
+        let (prev, bytes) = rows.get(cursor).ok_or_else(invalid)?;
+        xor(bytes.as_ref(), words)?;
+        if *prev == cursor {
+            let tail = end % 64;
+            if tail != 0 && words.last().is_some_and(|w| w >> tail != 0)
+                || pos >= end
+                || words.get(pos / 64).is_none_or(|w| w & (1 << (pos % 64)) == 0)
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        cursor = *prev;
+    }
+}
+
+struct Group {
+    members: Vec<usize>,
+    closure: Vec<u8>,
+    end: usize,
+}
+
+impl Group {
+    fn visit(&self, mut visit: impl FnMut(usize, u64) -> Result<()>) -> Result<()> {
+        // Check this closure, not the union: a previous hit must not
+        // disguise an omitted member in this row.
+        let mut members = self.members.iter().copied().peekable();
+        nonzero(&self.closure, self.end.div_ceil(64), |n, bits| {
+            if n == self.end / 64 && bits >> (self.end % 64) != 0 {
+                return Err(invalid());
+            }
+            while let Some(pos) = members.next_if(|pos| pos / 64 == n) {
+                if bits & (1 << (pos % 64)) == 0 {
+                    return Err(invalid());
+                }
+            }
+            visit(n, bits)
+        })?;
+        if members.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+// Extension sizes use local counts, but both masks and the commit directory
+// use global pseudo-pack positions. The closure may reach earlier layers.
+fn groups(data: &[u8], base: usize, objects: usize, entries: usize) -> Result<(usize, Vec<Group>)> {
+    let flags = *data.get(7).ok_or_else(invalid)?;
     let mut end = data.len();
     if flags & 4 != 0 {
-        end = end.checked_sub(objects * 4).ok_or_else(invalid)?;
+        let fresh = objects.checked_sub(base).ok_or_else(invalid)?;
+        end = end.checked_sub(fresh.checked_mul(4).ok_or_else(invalid)?).ok_or_else(invalid)?;
     }
     if flags & 16 != 0 {
-        end = end.checked_sub(entries * 16).ok_or_else(invalid)?;
+        end = end.checked_sub(entries.checked_mul(16).ok_or_else(invalid)?).ok_or_else(invalid)?;
     }
     if flags & 32 == 0 {
-        return Ok(Vec::new());
+        return Ok((end, Vec::new()));
     }
     let mut footer = data.get(end.checked_sub(24).ok_or_else(invalid)?..end).ok_or_else(invalid)?;
     let count = word(&mut footer)?;
-    let _commits = word(&mut footer)?;
+    let commits = word(&mut footer)?;
     let offset = |bytes: &mut &[u8]| usize::try_from(u64::from_be_bytes(take(bytes)?)).map_err(|_| invalid());
     let table = offset(&mut footer)?;
     let start = end.checked_sub(offset(&mut footer)?).ok_or_else(invalid)?;
-    let positions = (end - 24).checked_sub(count * 8).ok_or_else(invalid)?;
+    let positions = (end - 24).checked_sub(count.checked_mul(8).ok_or_else(invalid)?).ok_or_else(invalid)?;
     let mut offsets = data.get(positions..end - 24).ok_or_else(invalid)?;
-    let mut rows = data
-        .get(start..start.checked_add(table).filter(|&n| n <= positions).ok_or_else(invalid)?)
-        .ok_or_else(invalid)?;
+    let table = start.checked_add(table).filter(|&n| n <= positions).ok_or_else(invalid)?;
+    let mut rows = data.get(start..table).ok_or_else(invalid)?;
+    let mut starts = Vec::new();
+    let mut masks = Vec::new();
     let mut result = Vec::new();
     for _ in 0..count {
-        if offset(&mut offsets)? != start + table - rows.len() {
+        let at = offset(&mut offsets)?;
+        if at != table - rows.len() {
             return Err(invalid());
         }
-        result.push((row(&mut rows, objects.div_ceil(64))?.to_vec(), row(&mut rows, objects.div_ceil(64))?.to_vec()));
+        starts.push(at);
+        masks.push(row(&mut rows, objects.div_ceil(64))?);
+        let closure = row(&mut rows, objects.div_ceil(64))?.to_vec();
+        result.push(Group { members: Vec::new(), closure, end: objects });
     }
-    Ok(result)
+    if !rows.is_empty() {
+        return Err(invalid());
+    }
+    let mut extra = data.get(table..positions).ok_or_else(invalid)?;
+    let mut directory = extra.split_off(..commits.checked_mul(12).ok_or_else(invalid)?).ok_or_else(invalid)?;
+    let mut next = base;
+    while !directory.is_empty() {
+        let pos = word(&mut directory)?;
+        if !(next..objects).contains(&pos) {
+            return Err(invalid());
+        }
+        next = pos + 1;
+        let pointer = u64::from_be_bytes(take(&mut directory)?);
+        let mut add = |at| {
+            let index = starts.binary_search(&at).map_err(|_| invalid())?;
+            let group = result.get_mut(index).ok_or_else(invalid)?;
+            if group.members.last() == Some(&pos) {
+                return Err(invalid());
+            }
+            group.members.push(pos);
+            Ok(())
+        };
+        if pointer >> 63 == 0 {
+            add(usize::try_from(pointer).map_err(|_| invalid())?)?;
+        } else {
+            // Shared members point to a packed list of absolute row offsets.
+            if pointer & !(1 << 63) != (positions - extra.len()) as u64 {
+                return Err(invalid());
+            }
+            let n = word(&mut extra)?;
+            if n < 2 || n > count {
+                return Err(invalid());
+            }
+            for _ in 0..n {
+                add(offset(&mut extra)?)?;
+            }
+        }
+    }
+    if !extra.is_empty() {
+        return Err(invalid());
+    }
+    // The directory bounds the expanded member lists even for a forged run.
+    for (group, mask) in result.iter().zip(masks) {
+        let mut positions = group.members.iter().copied();
+        nonzero(mask, objects.div_ceil(64), |i, mut bits| {
+            while bits != 0 {
+                if positions.next() != Some(i * 64 + bits.trailing_zeros() as usize) {
+                    return Err(invalid());
+                }
+                bits &= bits - 1;
+            }
+            Ok(())
+        })?;
+        if group.members.is_empty() || positions.next().is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok((start, result))
 }
 
 #[derive(Default)]
 pub struct Bitmap<H: HashKind> {
-    // Only single-layer indexes; incremental layers use the ordinary walk.
-    groups: Vec<(Vec<u8>, Vec<u8>)>,
+    groups: Vec<Group>,
+    newest: usize,
     positions: BTreeMap<Id<H>, (u8, usize)>,
     expected: Option<Vec<u64>>,
-    roots: BTreeMap<Id<H>, usize>,
+    roots: BTreeMap<Id<H>, (usize, usize)>,
     rows: Vec<(usize, Vec<u8>)>,
 }
 
@@ -203,43 +336,33 @@ impl<H: HashKind> Bitmap<H> {
         if checksum != index.checksum() {
             return None;
         }
-        let rows = groups(&data, u16::from(*data.get(7)?), index.count(), entries).ok()?;
+        let (_, rows) = groups(&data, 0, index.count(), entries).ok()?;
         let order = index.reverse().ok()?;
-        let mut words = vec![0u64; order.len().div_ceil(64)];
-        let mut translate = |bytes: &[u8], visit: &mut dyn FnMut(usize) -> Option<()>| {
-            words.fill(0);
-            xor(bytes, &mut words).ok()?;
-            for (i, &word) in words.iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let row = order.get(i * 64 + bits.trailing_zeros() as usize)?.1;
-                    visit(position(index.id(row).ok()?)?)?;
-                    bits &= bits - 1;
-                }
-            }
-            Some(())
-        };
-        for (members, closure) in rows {
+        'groups: for group in rows {
             let mut ids = Vec::new();
-            if translate(&members, &mut |pos| {
-                ids.push(u32::try_from(pos).ok()?);
-                Some(())
-            })
-            .is_none()
-            {
-                continue;
+            for &pos in &group.members {
+                let name = index.id(order.get(pos)?.1).ok()?;
+                let Some(mapped) = position(name) else { continue 'groups };
+                ids.push(u32::try_from(mapped).ok()?);
             }
             ids.sort_unstable();
-            let Some(group) = wanted.iter().position(|g| g == &ids) else { continue };
+            let Some(which) = wanted.iter().position(|g| g == &ids) else { continue };
             let mut mask = vec![0u8; size];
-            translate(&closure, &mut |pos| {
-                *mask.get_mut(pos)? = 1;
-                Some(())
-            })?;
+            group
+                .visit(|i, mut bits| {
+                    while bits != 0 {
+                        let row = order.get(i * 64 + bits.trailing_zeros() as usize).ok_or_else(invalid)?.1;
+                        let pos = position(index.id(row)?).ok_or_else(invalid)?;
+                        *mask.get_mut(pos).ok_or_else(invalid)? = 1;
+                        bits &= bits - 1;
+                    }
+                    Ok(())
+                })
+                .ok()?;
             for pos in ids {
                 *mask.get_mut(pos as usize)? |= 2;
             }
-            return Some((group, mask));
+            return Some((which, mask));
         }
         None
     }
@@ -289,12 +412,12 @@ impl<H: HashKind> Bitmap<H> {
                     }
                     let end = bitmap.positions.len().checked_add(count).ok_or_else(invalid)?;
                     bitmap.decode(
-                        input,
+                        &data,
                         entries,
                         names.get(..end).ok_or_else(invalid)?,
                         |pos| order.get(pos).copied(),
                         test,
-                        false,
+                        frontier,
                     )?;
                     if bitmap.indexed() {
                         break;
@@ -350,9 +473,7 @@ impl<H: HashKind> Bitmap<H> {
                     index
                 };
                 let mut bitmap = Self::default();
-                let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);
-                bitmap.groups = groups(&data, flags, names.len(), entries)?;
-                bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test, frontier)?;
+                bitmap.decode(&data, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test, frontier)?;
                 if single {
                     fori_core::trace::data("bitmap", "opened bitmap file", &path.to_string_lossy());
                     for (_, extra) in candidates {
@@ -367,7 +488,7 @@ impl<H: HashKind> Bitmap<H> {
 
     fn decode(
         &mut self,
-        mut input: &[u8],
+        data: &[u8],
         entries: usize,
         names: &[Id<H>],
         physical: impl Fn(usize) -> Option<Id<H>>,
@@ -379,12 +500,12 @@ impl<H: HashKind> Bitmap<H> {
         if entries > names.len().checked_sub(start).ok_or_else(invalid)? {
             return Err(invalid());
         }
-        let mut words = vec![0u64; names.len().div_ceil(64)];
+        let (end, groups) = groups(data, start, names.len(), entries)?;
+        let mut input = data.get(12 + H::LEN..end).ok_or_else(invalid)?;
+        let limit = names.len().div_ceil(64);
         for kind in 0..4 {
-            words.fill(0);
-            xor(row(&mut input, words.len())?, &mut words)?;
-            for (i, &bits) in words.iter().enumerate() {
-                let mut rest = bits;
+            // Type masks on appended layers begin with a compressed zero run.
+            nonzero(row(&mut input, limit)?, limit, |i, mut rest| {
                 while rest != 0 {
                     let pos = 64 * i + rest.trailing_zeros() as usize;
                     if !(start..names.len()).contains(&pos) {
@@ -396,7 +517,8 @@ impl<H: HashKind> Bitmap<H> {
                     }
                     rest &= rest - 1;
                 }
-            }
+                Ok(())
+            })?;
         }
         if positions.len() != names.len() {
             return Err(invalid());
@@ -404,36 +526,46 @@ impl<H: HashKind> Bitmap<H> {
         if test.is_none() && !frontier {
             return Ok(());
         }
+        if frontier {
+            for group in &groups {
+                for &pos in &group.members {
+                    let id = physical(pos).ok_or_else(invalid)?;
+                    if positions.get(&id) != Some(&(0, pos)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            self.newest = self.groups.len();
+            self.groups.extend(groups);
+        }
         let mut rows = Vec::new();
+        let first_row = self.rows.len();
         for i in 0..entries {
             let index = word(&mut input)?;
             let [delta, _] = take(&mut input)?;
             let base = i.checked_sub(usize::from(delta)).ok_or_else(invalid)?;
-            rows.push((base, row(&mut input, words.len())?));
+            rows.push((base, row(&mut input, limit)?));
             if index < start {
                 return Err(invalid());
             }
             let id = *names.get(index).ok_or_else(invalid)?;
-            if frontier {
-                self.roots.insert(id, i);
+            let &(0, pos) = positions.get(&id).ok_or_else(invalid)? else { return Err(invalid()) };
+            if frontier && self.roots.insert(id, (first_row + i, names.len())).is_some() {
+                return Err(invalid());
             }
             if Some(id) == test {
-                words.fill(0);
-                let mut cursor = i;
-                loop {
-                    let &(prev, data) = rows.get(cursor).ok_or_else(invalid)?;
-                    xor(data, &mut words)?;
-                    if prev == cursor {
-                        break;
-                    }
-                    cursor = prev;
-                }
+                let mut words = vec![0u64; limit];
+                expand(&rows, i, pos, names.len(), &mut words)?;
                 self.expected = Some(words);
                 return Ok(());
             }
         }
         if frontier {
-            self.rows = rows.into_iter().map(|(base, bytes)| (base, bytes.to_vec())).collect();
+            if !input.is_empty() {
+                return Err(invalid());
+            }
+            // XOR distances never cross a layer, even though the mask can.
+            self.rows.extend(rows.into_iter().map(|(base, bytes)| (first_row + base, bytes.to_vec())));
         }
         Ok(())
     }
@@ -447,71 +579,88 @@ impl<H: HashKind> Bitmap<H> {
     ) -> Result<usize> {
         let mut covered = vec![0u64; self.positions.len().div_ceil(64)];
         let mut mask = vec![0u64; covered.len()];
-        let mut used = vec![false; self.groups.len()];
+        // Each member releases its waiting groups once. Avoid scanning every
+        // group again for each loose generation above the bitmap chain.
+        let mut waiting = BTreeMap::<usize, Vec<usize>>::new();
+        let mut remaining = Vec::new();
+        for (i, group) in self.groups.iter().enumerate() {
+            remaining.push(group.members.len());
+            for &pos in &group.members {
+                waiting.entry(pos).or_default().push(i);
+            }
+        }
+        let mut ready = Vec::new();
+        let mut satisfied = 0;
         let mut hits = 0;
         let mut cascades = 0;
         // Start with just the positive frontier. A group's closure can unlock
         // another group, or make a later commit bitmap redundant.
-        let mut frontier = tips.to_vec();
+        let mut frontier: Vec<_> = tips.iter().rev().copied().collect();
         let mut visited = std::collections::HashSet::new();
-        let mut reached = covered.clone();
+        let mut initial = true;
         let mut buf = Vec::new();
         while !frontier.is_empty() {
+            // Git cascades the newest layer over the initial roots. Older
+            // layers participate when the fill-in walk reaches a bitmap miss.
+            let mut reach = |pos, ready: &mut Vec<usize>| -> Result<()> {
+                let Some(indices) = waiting.get(&pos) else { return Ok(()) };
+                if initial && indices.first().is_some_and(|&i| i < self.newest) {
+                    return Ok(());
+                }
+                for i in waiting.remove(&pos).into_iter().flatten() {
+                    let left = remaining.get_mut(i).ok_or_else(invalid)?;
+                    *left = left.checked_sub(1).ok_or_else(invalid)?;
+                    if *left == 0 {
+                        ready.push(i);
+                    }
+                }
+                Ok(())
+            };
             for id in &frontier {
-                if let Some(&(_, pos)) = self.positions.get(id) {
-                    reached[pos / 64] |= 1 << (pos % 64);
+                if (initial || !self.roots.contains_key(id))
+                    && let Some(&(_, pos)) = self.positions.get(id)
+                {
+                    reach(pos, &mut ready)?;
                 }
             }
-            let mut changed = false;
-            loop {
-                let mut progress = false;
-                for ((members, closure), done) in self.groups.iter().zip(&mut used) {
-                    if *done {
-                        continue;
+            cascades += usize::from(initial && !ready.is_empty());
+            while let Some(i) = ready.pop() {
+                let group = self.groups.get(i).ok_or_else(invalid)?;
+                group.visit(|n, bits| {
+                    let word = covered.get_mut(n).ok_or_else(invalid)?;
+                    let mut added = bits & !*word;
+                    *word |= bits;
+                    while added != 0 {
+                        reach(64 * n + added.trailing_zeros() as usize, &mut ready)?;
+                        added &= added - 1;
                     }
-                    mask.fill(0);
-                    xor(members, &mut mask)?;
-                    if mask.iter().zip(&reached).any(|(m, r)| m & !r != 0) {
-                        continue;
-                    }
-                    mask.fill(0);
-                    xor(closure, &mut mask)?;
-                    for ((word, known), bits) in covered.iter_mut().zip(&mut reached).zip(&mask) {
-                        *word |= bits;
-                        *known |= bits;
-                    }
-                    *done = true;
-                    progress = true;
-                }
-                if !progress {
-                    break;
-                }
-                changed = true;
+                    Ok(())
+                })?;
+                satisfied += 1;
             }
-            cascades += usize::from(changed);
             for id in &frontier {
-                let Some(mut cursor) = self.roots.get(id).copied() else { continue };
+                let Some((cursor, end)) = self.roots.get(id).copied() else { continue };
                 let &(_, pos) = self.positions.get(id).ok_or_else(invalid)?;
                 if covered[pos / 64] & (1 << (pos % 64)) != 0 {
                     continue;
                 }
-                mask.fill(0);
-                loop {
-                    let (prev, bytes) = self.rows.get(cursor).ok_or_else(invalid)?;
-                    xor(bytes, &mut mask)?;
-                    if *prev == cursor {
-                        break;
-                    }
-                    cursor = *prev;
-                }
-                if mask[pos / 64] & (1 << (pos % 64)) == 0 {
-                    return Err(invalid());
-                }
-                for ((word, known), bits) in covered.iter_mut().zip(&mut reached).zip(&mask) {
+                let words = mask.get_mut(..end.div_ceil(64)).ok_or_else(invalid)?;
+                expand(&self.rows, cursor, pos, end, words)?;
+                for (word, bits) in covered.iter_mut().zip(words.iter()) {
                     *word |= bits;
-                    *known |= bits;
                 }
                 hits += 1;
+            }
+            if initial {
+                initial = false;
+                // Unmapped roots are also the first fill-in frontier. Only
+                // these can still require groups from a previous layer.
+                if self.newest != 0 && !waiting.is_empty() {
+                    frontier.retain(|id| {
+                        self.positions.get(id).is_none_or(|&(_, pos)| covered[pos / 64] & (1 << (pos % 64)) == 0)
+                    });
+                    continue;
+                }
             }
             for id in std::mem::take(&mut frontier) {
                 if self.positions.get(&id).is_some_and(|&(_, pos)| covered[pos / 64] & (1 << (pos % 64)) != 0)
@@ -539,7 +688,7 @@ impl<H: HashKind> Bitmap<H> {
             }
         }
         fori_core::trace::number("bitmap", "bitmap/hits", hits);
-        fori_core::trace::number("bitmap", "pseudo_merges_satisfied", used.into_iter().filter(|v| *v).count());
+        fori_core::trace::number("bitmap", "pseudo_merges_satisfied", satisfied);
         fori_core::trace::number("bitmap", "pseudo_merges_cascades", cascades);
         Ok(count)
     }

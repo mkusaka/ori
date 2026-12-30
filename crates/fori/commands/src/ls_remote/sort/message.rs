@@ -121,22 +121,7 @@ impl<'a> Message<'a> {
         while let Some(rest) = contents.strip_prefix(b"\n") {
             contents = rest;
         }
-        let mut end = contents.len();
-        let mut start = 0;
-        for line in contents.split_inclusive(|&b| b == b'\n') {
-            if [
-                b"-----BEGIN PGP SIGNATURE-----".as_slice(),
-                b"-----BEGIN PGP MESSAGE-----",
-                b"-----BEGIN SIGNED MESSAGE-----",
-                b"-----BEGIN SSH SIGNATURE-----",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-            {
-                end = start;
-            }
-            start += line.len();
-        }
+        let end = fori_history::detached_signature(contents).map_or(contents.len(), |range| range.start);
         let (unsigned, signature) = contents.split_at(end);
         let split = find(contents, b"\n\n").or_else(|| find(contents, b"\r\n\r\n")).unwrap_or(end).min(end);
         let mut subject = &contents[..split];

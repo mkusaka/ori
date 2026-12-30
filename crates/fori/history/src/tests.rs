@@ -48,6 +48,16 @@ fn mandatory_lines_only() {
 }
 
 #[test]
+fn last_armor_line_in_message_bytes() {
+    let raw = b"-----BEGIN PGP MESSAGE-----\n\xff\0\n-----BEGIN SSH SIGNATURE-----";
+    assert_eq!(
+        crate::detached_signature(raw).and_then(|r| raw.get(r)),
+        Some(b"-----BEGIN SSH SIGNATURE-----".as_slice())
+    );
+    assert_eq!(crate::detached_signature(b"inline -----BEGIN SIGNED MESSAGE-----"), None);
+}
+
+#[test]
 fn signed_tag() -> Result<(), Box<dyn std::error::Error>> {
     let raw = format!(
         "object {}\ntype commit\ntag v1\ntagger T <t> 123 +0000\n\nmsg\n-----BEGIN SSH SIGNATURE-----\ndata\n",

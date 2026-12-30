@@ -14,6 +14,6 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod walk;
-pub use parse::{Commit, Header, Tag, encode_commit};
+pub use parse::{Commit, Header, Tag, detached_signature, encode_commit};
 pub use table::{History, Overrides, Parsed, Position};
 pub use walk::{Need, ObjectEdge, Options, Order, Page, Parents, Walk, WalkBoundary};

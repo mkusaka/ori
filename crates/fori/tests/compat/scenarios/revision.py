@@ -356,6 +356,44 @@ def bitmap_layers(r):
     yield step('rev-list', '--use-bitmap-index', '--objects', '--filter=tree:1', 'tip')
 
 
+def layered_frontier(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    seed(r)
+    r.setup('tag', 'base')
+    r.setup('repack', '-d', '--no-write-bitmap-index')
+    write = ('multi-pack-index', 'write', '--incremental', '--bitmap')
+    r.setup(*write)
+    args = ('rev-list', '--use-bitmap-index', '--count', '--objects')
+    keys = ('bitmap/hits', 'pseudo_merges_satisfied', 'pseudo_merges_cascades')
+    for layer, cache in enumerate(('false', 'true'), 1):
+        r.setup('config', 'pack.writeBitmapHashCache', cache)
+        r.setup('config', 'pack.writeBitmapLookupTable', cache)
+        key = f'bitmapPseudoMerge.set{layer}'
+        r.setup('config', key + '.pattern', 'refs/tags/')
+        r.setup('config', key + '.maxMerges', '1')
+        for i in range(3):
+            name = f'v{layer}-{i}'
+            r.write('a', name.encode())
+            r.setup('commit', '-qam', name)
+            r.setup('tag', name)
+        r.setup('repack', '-d', '--no-write-bitmap-index')
+        r.setup(*write)
+        r.setup('commit', '--allow-empty', '-qm', 'loose')
+        for tips, expected in [(('--all',), (0, layer, 1)), (('HEAD',), (1, 0, 0)),
+                               (('HEAD', 'base'), (2, 0, 0)), (('base', name), (1, 0, 0))]:
+            with TemporaryDirectory() as directory:
+                trace = Path(directory) / 'events'
+                r.env['GIT_TRACE2_EVENT'] = str(trace)
+                yield step(*args, *tips)
+                del r.env['GIT_TRACE2_EVENT']
+                counters = {e['key']: int(e['value']) for e in map(json.loads, trace.read_bytes().splitlines())
+                            if e.get('category') == 'bitmap' and e.get('key') in keys}
+                assert tuple(counters[k] for k in keys) == expected, (layer, tips, counters)
+
+
 def kept(r):
     seed(r)
     r.setup('repack', '-ad')
@@ -1490,6 +1528,18 @@ def partial_walk(r):
         yield step('-C', '../partial', 'rev-list', '--objects', '--missing=' + mode, 'HEAD')
 
 
+def graft_advice(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    for data in (b'', r.setup('rev-parse', 'HEAD')):
+        r.write('.git/info/grafts', data)
+        yield step('rev-list', '--count', 'HEAD')
+        yield step('-c', 'advice.graftFileDeprecated=false', 'log', '--format=%s')
+        r.env['GIT_ADVICE'] = '0'
+        yield step('rev-list', '--count', 'HEAD')
+        del r.env['GIT_ADVICE']
+
+
 def graft(r):
     seed(r)
     base = r.setup('rev-parse', 'HEAD').strip()
@@ -1553,6 +1603,7 @@ cases = {
     'revision.counts': counts,
     'revision.bitmap': bitmap,
     'revision.bitmap-layers': bitmap_layers,
+    'revision.layered-frontier': layered_frontier,
     'revision.kept': kept,
     'revision.reflog-patches': reflog_patches,
     'revision.reflog-limits': reflog_limits,
@@ -1595,5 +1646,6 @@ cases = {
     'revision.broken-quote': broken_quote,
     'revision.promised': promised,
     'revision.graft': graft,
+    'revision.graft-advice': graft_advice,
     'revision.crlf': crlf,
 }
