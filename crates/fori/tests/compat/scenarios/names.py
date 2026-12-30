@@ -352,6 +352,82 @@ def listing(r):
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
 
 
+def display_referents(r):
+    seed(r)
+    r.setup('branch', 'dest')
+    r.setup('tag', 'dest')
+    r.setup('symbolic-ref', 'refs/heads/middle', 'refs/heads/dest')
+    r.setup('symbolic-ref', 'refs/heads/chain', 'refs/heads/middle')
+    r.setup('symbolic-ref', 'refs/heads/tagged', 'refs/tags/dest')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/chain')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/heads/chain')
+    fmt = '--format=%(refname):%(symref):%(symref:short):%(symref:lstrip=2):%(objectname)'
+    yield step('for-each-ref', '--sort=symref', fmt)
+    yield step('refs', 'list', '--sort=-symref', fmt, 'refs/heads/chain', 'refs/tags/link')
+    yield step('branch', '--list', 'chain', 'tagged')
+    yield step('branch', '--list', fmt)
+    yield step('branch', '-r')
+    yield step('branch', '-rv')
+    yield step('branch', '-a')
+    yield step('tag', '-l', fmt)
+    yield step('symbolic-ref', '--no-recurse', 'refs/heads/chain')
+    yield step('symbolic-ref', 'refs/heads/chain')
+    r.setup('pack-refs', '--all')
+    yield step('for-each-ref', fmt, 'refs/heads/chain')
+    yield step('branch', '-r')
+    yield step('branch', '-v', '--list', 'chain')
+    # The tag wins non-strict disambiguation; its colliding branch does not.
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'branch', '--list', 'chain', 'tagged')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'for-each-ref', fmt)
+    r.setup('symbolic-ref', 'refs/heads/middle', 'refs/heads/main')
+    yield step('branch', '--list', 'chain')
+    yield step('tag', '-l', fmt, 'link')
+    yield step('for-each-ref', '--sort=symref:short', fmt)
+
+
+def display_worktree_alias(r):
+    seed(r)
+    r.setup('branch', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('worktree', 'add', '-q', '../linked', 'other')
+    r.setup('symbolic-ref', 'refs/worktree/private', 'refs/heads/main')
+    r.setup('-C', '../linked', 'symbolic-ref', 'refs/worktree/private', 'refs/heads/other')
+    r.setup('symbolic-ref', 'refs/heads/via', 'refs/worktree/private')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/via')
+    fmt = '--format=%(refname):%(symref):%(objectname)'
+    # Both listings visit the same shared links, but their private hop differs.
+    for prefix in ((), ('-C', '../linked')):
+        yield step(*prefix, 'for-each-ref', fmt, 'refs/heads/alias', 'refs/heads/via')
+        yield step(*prefix, 'branch', '--list', 'alias')
+        yield step(*prefix, 'symbolic-ref', '--no-recurse', 'refs/heads/alias')
+        yield step(*prefix, 'symbolic-ref', 'refs/heads/alias')
+    r.setup('pack-refs', '--all')
+    yield step('-C', '../linked', 'for-each-ref', fmt, 'refs/heads/alias')
+    yield step('for-each-ref', fmt, 'refs/heads/alias')
+
+
+def display_alias_depth(r):
+    seed(r)
+    target = 'refs/heads/main'
+    for i in range(1, 5):
+        alias = f'refs/heads/link-{i}'
+        r.setup('symbolic-ref', alias, target)
+        target = alias
+    fmt = '--format=%(refname):%(symref):%(symref:short)'
+    yield step('for-each-ref', fmt, 'refs/heads/link-*')
+    yield step('branch', '--list', 'link-*')
+    yield step('symbolic-ref', '--no-recurse', target)
+    yield step('symbolic-ref', target)
+    yield step('for-each-ref', '--start-after=refs/heads/link-2', fmt, 'refs/heads/link-*')
+    r.setup('pack-refs', '--all')
+    yield step('for-each-ref', '--count=1', '--sort=-refname', fmt, 'refs/heads/link-*')
+    yield step('branch', '--list', 'link-4')
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/link-1')
+    yield step('for-each-ref', '--include-root-refs', fmt + ':%(HEAD)')
+    yield step('symbolic-ref', '--no-recurse', 'HEAD')
+    yield step('branch', '--show-current')
+
+
 def ref_formats(r):
     seed(r)
     r.write('.mailmap', b'Canonical <mapped@example.org> <test@example.org>\n')
@@ -2045,6 +2121,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.broken-tag-links': broken_tag_links,
          'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
+         'names.display-referents': display_referents,
+         'names.display-alias-depth': display_alias_depth,
+         'names.display-worktree-alias': display_worktree_alias,
          'names.ref-fields': ref_fields,
          'names.reflog-bounds': reflog_bounds,
          'names.reflog-patch': reflog_patch,

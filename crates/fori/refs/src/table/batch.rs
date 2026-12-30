@@ -89,6 +89,22 @@ impl<H: HashKind> Reftable<H> {
             Query::Candidates(names) => return page.candidates(names, lookup),
             Query::Prefix { prefix, after } => (prefix, after),
         };
+        // Many aliases in a page can point to one branch. Only memoize pinned raw hops;
+        // pseudo refs and other linked stacks are read outside this view.
+        let mut hops = std::collections::HashMap::<Vec<u8>, Option<crate::Target<H>>>::new();
+        let mut resolve = |name: RefName<'_>| {
+            if name.is_pseudo() || matches!(name.split_scope().0, Scope::Linked(_)) {
+                return lookup(name);
+            }
+            if let Some(target) = hops.get(name.as_bytes()) {
+                return Ok(crate::store::observed(name, target.clone(), false));
+            }
+            let target = lookup(name)?;
+            if hops.len() < 512 {
+                hops.insert(name.as_bytes().to_vec(), target.clone());
+            }
+            Ok(target)
+        };
         let start = after.map_or(prefix, |a| a.max(prefix));
         let mut rows = Vec::with_capacity(tables.len());
         let mut active = BinaryHeap::with_capacity(tables.len());
@@ -123,7 +139,7 @@ impl<H: HashKind> Reftable<H> {
                 if RefName::new(key).is_err() {
                     page.report_broken(key);
                 } else if !matches!(target,crate::Target::Symbolic(s) if RefName::new(s).is_err())
-                    && page.push(key, target, &mut lookup)? == Next::More
+                    && page.push(key, target, &mut resolve)? == Next::More
                 {
                     return Ok(Next::More);
                 }

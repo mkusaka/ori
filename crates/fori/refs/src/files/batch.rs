@@ -20,12 +20,13 @@ impl<H: HashKind> Pending<H> {
                 None => Ok(Next::Done),
             },
             Self::Alias { first, terminal, value } => {
+                let last = terminal.as_deref().unwrap_or(&first);
                 let result = match value {
                     Some(pair) => Some(pair),
-                    None => lookup(terminal.as_deref().unwrap_or(&first))?,
+                    None => lookup(last)?,
                 };
                 match result {
-                    Some((id, peel)) => page.resolved(key, Some(&first), id, peel),
+                    Some((id, peel)) => page.resolved(key, Some((&first, last)), id, peel),
                     None => Ok(Next::Done),
                 }
             }
@@ -79,7 +80,7 @@ impl<H: HashKind> Files<H> {
                 .map_err(|_| Error::corrupt("broken symbolic reference"))?;
             match loose(&self.path(name, false)?)? {
                 Some(Target::Direct(id, peel)) => {
-                    return Ok(Pending::Alias { first, terminal: None, value: Some((id, peel)) });
+                    return Ok(Pending::Alias { first, terminal, value: Some((id, peel)) });
                 }
                 Some(Target::Symbolic(next)) => terminal = Some(next),
                 None if name.split_scope().0 == Scope::Shared => {

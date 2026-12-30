@@ -18,14 +18,14 @@ pub enum Next {
 
 pub struct RefRow<'a, H: HashKind> {
     pub name: &'a [u8],
-    /// The immediate target, before following any further symbolic references.
+    /// Immediate target for `rows`, terminal referent for `display_rows`.
     pub symbolic: Option<&'a [u8]>,
     pub id: Id<H>,
     pub peel: Peel<H>,
 }
 struct Slot<H: HashKind> {
     name: Range<usize>,
-    symbolic: Option<Range<usize>>,
+    symbolic: Option<(Range<usize>, Range<usize>)>,
     id: Id<H>,
     peel: Peel<H>,
 }
@@ -43,10 +43,18 @@ impl<H: HashKind> Default for RefPage<H> {
 }
 impl<H: HashKind> RefPage<H> {
     pub fn rows(&self) -> impl DoubleEndedIterator<Item = RefRow<'_, H>> {
-        self.slots.iter().filter_map(|s| {
+        self.iter(false)
+    }
+    /// Ref-filter shows the final name that supplied the ID, not the first symbolic hop.
+    pub fn display_rows(&self) -> impl DoubleEndedIterator<Item = RefRow<'_, H>> {
+        self.iter(true)
+    }
+    fn iter(&self, display: bool) -> impl DoubleEndedIterator<Item = RefRow<'_, H>> {
+        self.slots.iter().filter_map(move |s| {
+            let symbolic = s.symbolic.as_ref().map(|(first, last)| if display { last } else { first });
             Some(RefRow {
                 name: self.bytes.get(s.name.clone())?,
-                symbolic: s.symbolic.clone().and_then(|r| self.bytes.get(r)),
+                symbolic: symbolic.and_then(|r| self.bytes.get(r.clone())),
                 id: s.id,
                 peel: s.peel,
             })
@@ -80,21 +88,29 @@ impl<H: HashKind> RefPage<H> {
         target: &Target<H>,
         mut read: impl FnMut(RefName<'_>) -> Result<Option<Target<H>>>,
     ) -> Result<Next> {
-        let (symbolic, id, peel) = match target {
-            Target::Direct(id, peel) => (None, *id, *peel),
+        match target {
+            Target::Direct(id, peel) => self.resolved(name, None, *id, *peel),
             Target::Symbolic(first) => {
-                let mut current = read(RefName::new(first)?)?;
-                for _ in 0..3 {
-                    let Some(Target::Symbolic(next)) = current else { break };
-                    current = read(RefName::new(&next)?)?;
+                let mut terminal: Option<Vec<u8>> = None;
+                for _ in 0..4 {
+                    let current = terminal.as_deref().unwrap_or(first);
+                    match read(RefName::new(current)?)? {
+                        Some(Target::Direct(id, peel)) => return self.resolved(name, Some((first, current)), id, peel),
+                        Some(Target::Symbolic(next)) => terminal = Some(next),
+                        None => break,
+                    }
                 }
-                let Some(Target::Direct(id, peel)) = current else { return Ok(Next::Done) };
-                (Some(first), id, peel)
+                Ok(Next::Done)
             }
-        };
-        self.resolved(name, symbolic.map(Vec::as_slice), id, peel)
+        }
     }
-    pub(crate) fn resolved(&mut self, name: &[u8], symbolic: Option<&[u8]>, id: Id<H>, peel: Peel<H>) -> Result<Next> {
+    pub(crate) fn resolved(
+        &mut self,
+        name: &[u8],
+        symbolic: Option<(&[u8], &[u8])>,
+        id: Id<H>,
+        peel: Peel<H>,
+    ) -> Result<Next> {
         if id.is_null() {
             self.report_broken(name);
             return Ok(Next::Done);
@@ -103,7 +119,11 @@ impl<H: HashKind> RefPage<H> {
             return Ok(Next::More);
         }
         let name = self.save(name);
-        let symbolic = symbolic.map(|v| self.save(v));
+        let symbolic = symbolic.map(|(first, last)| {
+            let span = self.save(first);
+            let terminal = if last == first { span.clone() } else { self.save(last) };
+            (span, terminal)
+        });
         self.slots.push(Slot { name, symbolic, id, peel });
         Ok(Next::Done)
     }

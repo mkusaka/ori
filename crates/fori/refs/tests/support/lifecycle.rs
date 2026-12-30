@@ -85,6 +85,61 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     }
     Ok(())
 }
+#[test]
+fn display_referents_keep_the_immediate_hop_for_plumbing() -> Test {
+    for tables in [false, true] {
+        alias_pages::<Sha1>("sha1", tables)?;
+        alias_pages::<Sha256>("sha256", tables)?;
+    }
+    Ok(())
+}
+
+fn alias_pages<H: HashKind>(algo: &str, tables: bool) -> Test {
+    use fori_refs::{Next, Query, RefPage};
+    let repo = fixture(algo, tables, "display-hops")?;
+    let store = open::<H>(&repo, tables);
+    let mut page = RefPage::default();
+    let middle = "refs/heads/middle";
+    let alias = "refs/heads/link-one";
+    let other = "refs/heads/link-two";
+    let start = "refs/heads/start";
+    let end = "refs/heads/end";
+    repo.git(&["branch", "start"]);
+    repo.git(&["branch", "end"]);
+    repo.git(&["symbolic-ref", middle, start]);
+    repo.git(&["symbolic-ref", alias, middle]);
+    repo.git(&["symbolic-ref", other, middle]);
+    let names = [RefName::new(other.as_bytes())?, RefName::new(alias.as_bytes())?, RefName::new(other.as_bytes())?];
+    let query = Query::Prefix { prefix: b"refs/heads/link-", after: None };
+    for packed in [false, true] {
+        if packed {
+            repo.git(&["pack-refs", "--all"]);
+        }
+        repo.git(&["symbolic-ref", middle, start]);
+        for request in [query, Query::Candidates(&names)] {
+            assert_eq!(store.read_batch(request, &mut page)?, Next::Done);
+            assert_eq!(page.rows().count(), if matches!(request, Query::Prefix { .. }) { 2 } else { 3 });
+            if matches!(request, Query::Candidates(_)) {
+                assert!(page.rows().map(|r| r.name).eq(names.iter().map(|n| n.as_bytes())));
+            }
+            // A same-ID redirect after enumeration must not change the name attached to this page.
+            repo.git(&["symbolic-ref", middle, end]);
+            for (raw, display) in page.rows().zip(page.display_rows()) {
+                assert_eq!(raw.symbolic, Some(middle.as_bytes()));
+                assert_eq!(display.symbolic, Some(start.as_bytes()));
+                assert_eq!((raw.name, raw.id, raw.peel), (display.name, display.id, display.peel));
+            }
+            assert_eq!(store.read_batch(request, &mut page)?, Next::Done);
+            assert!(page.display_rows().all(|row| row.symbolic == Some(end.as_bytes())));
+            repo.git(&["symbolic-ref", middle, start]);
+        }
+    }
+    repo.git(&["update-ref", "--no-deref", "-d", middle]);
+    assert_eq!(store.read_batch(query, &mut page)?, Next::Done);
+    assert!(page.rows().next().is_none() && page.display_rows().next().is_none());
+    Ok(())
+}
+
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "logs")?;
     let git = fixture(algo, tables, "logs-control")?;

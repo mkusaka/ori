@@ -157,11 +157,8 @@ impl List {
             out.extend(std::iter::repeat_n(b' ', width.saturating_sub(self.width(name))));
         }
         out.extend_from_slice(self.colour.reset());
+        // Ref-filter renders the arrow with the same ambiguity rules as %(symref:short).
         if !symref.is_empty() && (self.verbose == 0 || name.starts_with(b"refs/remotes/")) {
-            out.extend_from_slice(b" -> ");
-            out.extend_from_slice(
-                symref.strip_prefix(b"refs/remotes/").or_else(|| symref.strip_prefix(b"refs/heads/")).unwrap_or(symref),
-            );
             return false;
         }
         if self.verbose != 0 {

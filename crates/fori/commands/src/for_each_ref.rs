@@ -273,6 +273,7 @@ struct Reader<'a, H: HashKind> {
     descriptions: std::collections::BTreeMap<&'a [u8], crate::describe::Description<'a, H>>,
     worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
     strict: bool,
+    listed_prefix: &'a [u8],
 }
 
 impl<H: HashKind> Reader<'_, H> {
@@ -283,10 +284,10 @@ impl<H: HashKind> Reader<'_, H> {
         let rendered = match arg {
             b"" => name,
             b"short" => tracking::shorten(name, self.strict, &mut self.scratch, |candidate| {
-                if candidate.starts_with(b"refs/") {
+                if candidate.starts_with(b"refs/") && candidate.starts_with(self.listed_prefix) {
                     Ok(self.refs.binary_search_by(|r| r.name.cmp(candidate)).is_ok())
                 } else {
-                    // Only resolvable literals shadow a display name (refs_ref_exists).
+                    // A narrow branch listing omits tags and other potential collisions.
                     match tracking::target_id(self.store, candidate) {
                         Ok(id) => Ok(id.is_some()),
                         Err(e) if e.is_not_found() || matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(false),
@@ -481,7 +482,7 @@ fn list<H: HashKind>(
         pages.push(std::mem::take(page));
         Ok(())
     })?;
-    let names: Vec<_> = pages.iter().flat_map(RefPage::rows).collect();
+    let names: Vec<_> = pages.iter().flat_map(RefPage::display_rows).collect();
     // Reuse the already enumerated direct branch for the checkout marker.
     // Unborn, indirect and detached heads retain normal resolution rules.
     let head = if branches.is_some() || q.format.has(b"HEAD") || q.sorts.iter().any(|s| s.atom.key == b"HEAD") {
@@ -551,6 +552,7 @@ fn list<H: HashKind>(
     };
     let mut reader = Reader {
         strict: ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
+        listed_prefix: prefix,
         refs: &names,
         store: &*refs,
         head: detached
@@ -818,6 +820,9 @@ fn list<H: HashKind>(
                     reader.field(ctx, &mut row, atom, out)
                 }
             })?;
+        } else if !row.symref.is_empty() {
+            line.extend_from_slice(b" -> ");
+            reader.name(row.symref, b"short", &mut line)?;
         }
         if let Some(tags) = &mut q.tags {
             tags.append(&store, row.id, &mut line)?;
