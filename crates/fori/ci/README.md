@@ -231,12 +231,14 @@ number of green jobs. Each report lists closed assigned jobs longest first:
 - `span` is earliest non-skipped job creation to last observed finish. `last`
   identifies the finishing job, not necessarily the longest job. Check the
   run creation time separately when measuring push-to-result latency.
-- `setup`, `native` (the local CI action), `cache/post`, `artifacts` and
-  `checks` use known step names. `other` includes custom trial steps. Inspect
+- `setup`, `native` (the local CI action), `cache/post`, `artifacts`, `build`
+  and `checks` use known step names. For sequence interruptions the producer
+  build includes packing, setup includes client restoration and checks include
+  the nested trace uploads. `other` includes unrecognized trial steps. Inspect
   `longest` for the slowest closed step. Overlaps count once in step order;
   `gap` includes missing timings and any tail after a lost connection.
 - Optional full timestamped logs named `JOB_ID.log` beside the JSON give
-  estimates within the first native action. These are **not additional**
+  estimates within the recorded native actions. These are **not additional**
   seconds. Recognized command groups end at the next group; the last group
   in a truncated log has no estimate. `git-hit`, `rust-hit`, `git-miss` and
   `rust-miss` are seconds in cache actions with explicit restore or miss

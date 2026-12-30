@@ -93,7 +93,17 @@ For Linux write-site coverage, select `effects` in the mixed workflow or use a `
 
 ## Mixed schedules
 
-Sequence interruptions share one verified client download per shard. The default six Linux shards each run four format/case pairs, longest estimated pairs first. `SEQUENCE_COST` in `mixed_jobs.py` sums the two producer trial durations per pair; refresh it from completed trial steps, excluding checkout and artifact transfers. New cases use a default weight until measured.
+Sequence interruptions share one verified client download per shard. The six full Linux shards each run four format/case pairs. `SEQUENCE_GROUPS` in `mixed_jobs.py` balances the same layout against both Linux pools. Each shard has two pairs from `am`, `cherry-pick` and `rebase`, so recovering their missing continue phases won't concentrate that work on one machine. For a subset or changed inventory the planner instead packs the longest estimated pairs first, using `SEQUENCE_COST` and a default weight for new cases.
+
+To check a proposed placement against a saved full run, use the numeric run directory containing `jobs.json`:
+
+```sh
+python3 replay_sequence_jobs.py DIRECTORY FULL_HEAD_SHA
+```
+
+The replay sums GF and FG step seconds, including each composite's trace publication but excluding shared setup. Compare the trial spread and the span from plan creation through the last finish. The model holds actual queue times and non-trial overhead fixed by shard number. Real assignment order can change, and a short failed trial can understate the cost of a future success.
+
+The replay requires the original attempt, successful prerequisites, six assigned shards and all 48 named trial intervals. It returns 0 for successful jobs, 1 for a complete timing sample with failed trials, and 2 for invalid or incomplete input. It checks scheduling, not archive contents or recovery. Review traces and setup failures separately before refreshing weights; never treat missing trials as zero-cost.
 
 Each GF and FG trial has a separate ten-minute step, process, temporary repository and `sequence-<kind>-<case>-<producer>` artifact containing `sequence.jsonl`. A failed trial does not skip later steps, but a failed client verification stops the shard. Check all 48 trial steps and traces, not just the first failing step of each job. Manual kind selections may leave slots unused.
 

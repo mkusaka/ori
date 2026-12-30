@@ -67,13 +67,30 @@ def io_jobs(linux):
             yield dict(os=system, shard=i, writers=groups)
 
 
-# Combined GF and FG seconds in mixed-sequence-2, by hash and ref backend.
+# GF + FG including publication in mixed-sequence-3. Use complete pairs for subsets.
 SEQUENCE_COST = {
-    'sha1-reftable': {'detach': 46, 'cherry-pick': 81, 'revert': 75, 'rebase': 166, 'apply': 126, 'am': 84},
-    'sha256-reftable': {'detach': 42, 'cherry-pick': 100, 'revert': 74, 'rebase': 179, 'apply': 136, 'am': 69},
-    'sha256-files': {'detach': 27, 'cherry-pick': 41, 'revert': 41, 'rebase': 72, 'apply': 67, 'am': 67},
-    'sha1-files': {'detach': 24, 'cherry-pick': 39, 'revert': 39, 'rebase': 87, 'apply': 66, 'am': 48},
+    'sha1-reftable': {'detach': 50, 'cherry-pick': 88, 'revert': 86, 'rebase': 173, 'apply': 137, 'am': 82},
+    'sha256-reftable': {'detach': 46, 'cherry-pick': 94, 'revert': 80, 'rebase': 168, 'apply': 144, 'am': 75},
+    'sha256-files': {'detach': 30, 'cherry-pick': 48, 'revert': 45, 'rebase': 84, 'apply': 65, 'am': 58},
+    'sha1-files': {'detach': 32, 'cherry-pick': 42, 'revert': 44, 'rebase': 67, 'apply': 77, 'am': 57},
 }
+
+# Balance both Linux pools. Each shard has two pairs that stopped before
+# continue in mixed-sequence-4, so their return does not overload one job.
+SEQUENCE_GROUPS = (
+    (('sha1-reftable', 'rebase'), ('sha256-reftable', 'detach'),
+     ('sha1-files', 'am'), ('sha256-files', 'detach')),
+    (('sha256-reftable', 'rebase'), ('sha1-files', 'rebase'),
+     ('sha1-files', 'revert'), ('sha1-files', 'detach')),
+    (('sha256-reftable', 'apply'), ('sha256-reftable', 'cherry-pick'),
+     ('sha1-reftable', 'detach'), ('sha1-files', 'cherry-pick')),
+    (('sha1-reftable', 'apply'), ('sha256-files', 'rebase'),
+     ('sha256-files', 'cherry-pick'), ('sha256-files', 'revert')),
+    (('sha1-reftable', 'revert'), ('sha256-reftable', 'revert'),
+     ('sha1-reftable', 'am'), ('sha256-files', 'am')),
+    (('sha256-files', 'apply'), ('sha1-files', 'apply'),
+     ('sha1-reftable', 'cherry-pick'), ('sha256-reftable', 'am')),
+)
 
 
 def sequence_jobs(kinds):
@@ -81,6 +98,10 @@ def sequence_jobs(kinds):
 
     # Four pairs per job. New cases get a slot even without measurements.
     tasks = [(SEQUENCE_COST[kind].get(case, 75), kind, case) for kind in kinds for case in CASES]
+    recorded = sorted(pair for group in SEQUENCE_GROUPS for pair in group)
+    if sorted((kind, case) for _, kind, case in tasks) == recorded:
+        return [dict(shard=i, pairs=[dict(kind=k, case=c) for k, c in group])
+                for i, group in enumerate(SEQUENCE_GROUPS)]
     loads = [0] * ((len(tasks) + 3) // 4)
     jobs = [dict(shard=i, pairs=[]) for i in range(len(loads))]
     for cost, kind, case in sorted(tasks, key=lambda task: -task[0]):

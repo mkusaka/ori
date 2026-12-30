@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 
 
 def classify(job):
@@ -41,6 +42,12 @@ def seconds(start, end):
 
 
 def stage(name):
+    if name == 'Build interposable clients once for all interruption shards':
+        return 'build'
+    if name == 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar':
+        return 'setup'
+    if re.fullmatch(r'sha(?:1|256)-(?:files|reftable) [a-z-]+ (?:GF|FG)', name):
+        return 'checks'
     if name == 'Run ./crates/fori/ci':
         return 'native'
     if name.startswith(('Run actions/cache', 'Post Run actions/cache', 'Post Run ./crates/fori/ci')):
