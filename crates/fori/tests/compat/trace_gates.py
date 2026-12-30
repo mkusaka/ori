@@ -1,13 +1,58 @@
 """Check path and collector stops with and without the errno interposer."""
 import errno
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 
 import io_errors
+import names_pairs
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
 from writers import prepare
+
+
+def rebase_receipts(base, trace, table, algorithm):
+    # A real Git/Git run supplies the positive image. Damage one fact at a time
+    # so that a clean status or a matching object ID cannot mask a lost peer.
+    original = names_pairs.seed(base / 'seed', trace, table, algorithm)
+    r = Repo(base / 'case', GIT, trace, table, seed=original)
+    incoming = original.git('-C ../source rev-parse HEAD').decode()
+    receipt = names_pairs.RebaseReceipt(r, 138, incoming)
+    status = r.overlap('rebase change', 'after-create index.lock', 'pull -q --ff-only origin main',
+                       held=['index.lock'], failed_peer=receipt.failed_peer, success=(True, False))
+    check(not r.errors, r.errors)
+    receipt.verify(status)
+    saved = shutil.copytree(r.root, base / 'saved')
+    cases = [
+        ('HEAD', lambda: r.git('update-ref HEAD topic')),
+        ('symbolic', lambda: r.git('symbolic-ref HEAD refs/heads/change')),
+        ('ORIG_HEAD', lambda: r.git('update-ref ORIG_HEAD change')),
+        ('ORIG_HEAD', lambda: r.git('symbolic-ref ORIG_HEAD refs/heads/topic')),
+        ('index', lambda: r.git('update-index --force-remove picked')),
+        ('worktree', lambda: (r.root / 'picked').write_bytes(b'edited\n')),
+        ('refs', lambda: r.git('update-ref -d refs/remotes/origin/main')),
+        ('HEAD log', lambda: r.git('reflog delete HEAD@{0}')),
+        ('main log', lambda: r.git('reflog delete refs/heads/main@{0}')),
+        ('tracking log', lambda: r.git('reflog delete refs/remotes/origin/main@{0}')),
+        ('FETCH_HEAD', lambda: (r.dot / 'FETCH_HEAD').write_text(incoming + '\t\twrong source\n')),
+        ('locks', lambda: (r.dot / 'index.lock').touch()),
+        ('no journal', lambda: (r.dot / 'rebase-merge').mkdir()),
+        ('status', lambda: None),
+    ]
+    for key, damage in cases:
+        damage()
+        try:
+            receipt.verify((128, 1) if key == 'status' else status)
+        except AssertionError as error:
+            detail = error.args[0]
+            check(detail[0] == 'rebase receipt' and key in detail[1], (key, detail))
+        else:
+            raise AssertionError(('accepted damaged rebase receipt', key))
+        shutil.rmtree(r.root)
+        shutil.copytree(saved, r.root)
+    receipt.verify(status)
+    print('PASS rejected damaged rebase receipts', algorithm, 'reftable' if table else 'files', len(cases))
 
 
 def injections(base, trace):
@@ -55,6 +100,9 @@ if __name__ == '__main__':
                         check(phases == baseline[tool, writer], (tool, writer, phases))
                     baseline[tool, writer] = phases
                     print('PASS', tool.name, writer, 'IO_ERRORS', errors)
+            if not errors:
+                for table, algorithm in ((False, 'sha1'), (True, 'sha256')):
+                    rebase_receipts(base / 'rebase' / algorithm, trace, table, algorithm)
             for native in (False, True):
                 scenario(base / f'linked-{native}', trace, 'sha1', False, 'prune', 'commit', native)
         injections(base, trace)

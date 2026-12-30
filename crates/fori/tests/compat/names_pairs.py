@@ -355,8 +355,8 @@ PAIRS = (
 )
 
 
-def seed(base, trace, table):
-    r = Repo(base, FORI, trace, table, algorithm='sha1')
+def seed(base, trace, table, algorithm='sha1'):
+    r = Repo(base, FORI, trace, table, algorithm=algorithm)
     for name in ('add', 'refresh', *INDEX):
         (r.root / name).write_bytes(b'old\n')
     r.git('add .')
@@ -511,6 +511,107 @@ def verify(r, name, other, incoming):
         check(r.git(cmd) == expected.encode(), name)
 
 
+class RebaseReceipt:
+    """A failed Git fast-forward still writes ORIG_HEAD before trying index.lock."""
+
+    def __init__(self, r, number, incoming):
+        self.r = r
+        self.number = number
+        self.incoming = incoming
+        self.base = r.b.encode()
+        self.change = r.oid('change').encode()
+        self.refs = self.ref_image()
+        self.index = (r.dot / 'index').read_bytes()
+        self.head = self.log('HEAD')
+        self.main = self.log('refs/heads/main')
+        self.fetch = None
+        self.peer = None
+        check(self.orig() == self.change != self.base, (number, 'missing ORIG_HEAD transition'))
+        check(not os.path.lexists(r.dot / 'FETCH_HEAD'), (number, 'unexpected FETCH_HEAD'))
+        check(self.refs[b'refs/heads/main'] == (self.base, b''), (number, 'unexpected main'))
+        if incoming:
+            check(b'refs/remotes/origin/main' not in self.refs, (number, 'existing pull tracking ref'))
+            self.refs[b'refs/remotes/origin/main'] = (incoming.encode(), b'')
+
+    def ref_image(self):
+        rows = self.r.git('for-each-ref --format=%(refname):%(objectname):%(symref)')
+        return {name: (oid, sym) for name, oid, sym in (row.split(b':') for row in rows.splitlines())}
+
+    def log(self, name):
+        return self.r.git(['reflog', 'show', '--format=%H:%gs', name]).splitlines()
+
+    def orig(self):
+        sym = self.r.run('symbolic-ref --no-recurse -q ORIG_HEAD')
+        if sym.returncode == 0:
+            return ('symbolic', sym.stdout.strip())
+        check(sym.returncode == 1 and not sym.stdout, (self.number, 'cannot observe ORIG_HEAD', sym))
+        return self.r.oid('ORIG_HEAD').encode()
+
+    def checkout(self, tip):
+        # Compare staged modes, IDs and stages as well as the actual flat fixture files.
+        # Status alone can report a clean tree when HEAD moved to the wrong commit.
+        r = self.r
+        expected = r.git(['ls-tree', '-rz', tip.decode()]).removesuffix(b'\0').split(b'\0')
+        index = b''.join(row.replace(b' blob ', b' ').replace(b'\t', b' 0\t') + b'\0' for row in expected)
+        entries = [p for p in sorted(r.root.iterdir()) if p.name != '.git']
+        check(all(p.is_file() and not p.is_symlink() for p in entries), (self.number, 'unexpected worktree entry'))
+        ids = r.git(['hash-object', '--no-filters', '--', *(p.name for p in entries)]).splitlines()
+        check(len(entries) == len(ids), (self.number, 'wrong worktree hash count'))
+        disk = [(b'100755' if p.stat().st_mode & 0o111 else b'100644') + b' blob ' + oid + b'\t' + os.fsencode(p.name)
+                for p, oid in zip(entries, ids)]
+        return {'HEAD': r.oid().encode(), 'symbolic': r.git('symbolic-ref --no-recurse HEAD'), 'ORIG_HEAD': self.orig(),
+                'index': r.git('ls-files -s -z') == index, 'worktree': disk == expected,
+                'locks': sorted(str(p.relative_to(r.dot)) for p in r.dot.rglob('*.lock'))}
+
+    def failed_peer(self, result):
+        check(result.returncode == 1 and b'index.lock' in result.stderr, (self.number, result))
+        lock = self.r.dot / 'index.lock'
+        check(not lock.is_symlink() and lock.is_file() and lock.stat().st_size == 0, (self.number, 'damaged index lock'))
+        check((self.r.dot / 'index').read_bytes() == self.index, (self.number, 'published index while locked'))
+        self.peer = self.checkout(self.base)
+        self.verify(None)
+
+    def verify(self, status):
+        finished = status is not None
+        r = self.r
+        tip = self.change if finished else self.base
+        state = self.checkout(tip) if finished else self.peer
+        expected = {'HEAD': tip, 'symbolic': b'refs/heads/main', 'ORIG_HEAD': self.base,
+                    'index': True, 'worktree': True, 'locks': [] if finished else ['index.lock']}
+        refs = dict(self.refs)
+        refs[b'refs/heads/main'] = (tip, b'')
+        head, main = self.head, self.main
+        if finished:
+            head = [tip + b':rebase (finish): returning to refs/heads/main',
+                    tip + b':rebase (start): checkout change', *head]
+            main = [tip + b':rebase (finish): refs/heads/main onto ' + tip, *main]
+        observed = self.ref_image()
+        checks = {key: state[key] == value for key, value in expected.items()}
+        checks.update({'refs': observed == refs, 'HEAD log': self.log('HEAD') == head,
+                       'main log': self.log('refs/heads/main') == main, 'peer observed': self.peer is not None})
+        path = r.dot / 'FETCH_HEAD'
+        if self.incoming:
+            check(path.is_file() and not path.is_symlink(), (self.number, 'missing or redirected FETCH_HEAD'))
+            data = path.read_bytes()
+            if not finished:
+                self.fetch = data
+            checks['FETCH_HEAD'] = (data == self.fetch and len(data.splitlines()) == 1
+                                    and data.startswith(self.incoming.encode() + b"\t\tbranch 'main' of "))
+            checks['tracking log'] = (b'refs/remotes/origin/main' in observed
+                                      and self.log('refs/remotes/origin/main') == [
+                                          self.incoming.encode() + b':pull -q --ff-only origin main: storing head'])
+        else:
+            checks['no fetch'] = not os.path.lexists(path)
+        if finished:
+            checks['status'] = status == (0, 1)
+            journals = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'REBASE_HEAD')
+            checks['no journal'] = not any(os.path.lexists(r.dot / name) for name in journals)
+            checks['fsck'] = not r.run('fsck --full --strict').returncode
+        failed = [key for key, ok in checks.items() if not ok]
+        check(not failed, ('rebase receipt', failed, self.number, status, r.errors, 'peer', self.peer,
+                           'observed', state, 'expected', expected, 'index/worktree target', tip, 'refs', observed))
+
+
 def run(base, trace, number, pair, first_candidate, reverse, original, incoming):
     r = Repo(base, FORI, trace, (original.dot / 'reftable').exists(), seed=original)
     if 'sparse-checkout' in pair:
@@ -539,8 +640,13 @@ def run(base, trace, number, pair, first_candidate, reverse, original, incoming)
     gate = 'after-create index.lock' if held else 'create lock'
     if first == 'worktree':
         gate = 'create worktrees/linked/locked' if not first_candidate else 'link worktrees/linked/locked'
+    receipt = None
+    if first_candidate and first == 'rebase' and second in ('pull', 'merge'):
+        receipt = RebaseReceipt(r, number, incoming if second == 'pull' else None)
     status = r.overlap(commands[0], gate, commands[1], pause_candidate=first_candidate,
-                       held=['index.lock'] if held else [])
+                       held=['index.lock'] if held else [], failed_peer=receipt.failed_peer if receipt else None)
+    if receipt:
+        receipt.verify(status)
     if r.errors:
         check(len(r.errors) == 1 and (
             (held and status in ((0, 1), (0, 128)) and 'index.lock' in r.errors[0])
