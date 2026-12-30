@@ -88,26 +88,61 @@ def staged_closes(events, git):
         raise RuntimeError(('unexpected staged commit publication', stack))
     closes = [e for e in events if e[0] == 'close']
     selected = stack[-1:] if git else stack[-2:]
-    if (len(set(selected)) != len(selected)
-            or any(not 1 <= e[1] <= len(closes) or closes[e[1]-1] != e for e in selected)):
+    paths = ['.git/index.lock'] + ([draft, LOCK, cleanup, LOCK] if git else
+                                  ['.git/COMMIT_EDITMSG', LOCK, draft, LOCK, LOCK])
+    # The native temporary close is numbered by leaf but contributes to
+    # the global ordinal of the following list guards.
+    expected = [('close', 1 if path == ROOT+'tmp' else n, path) for n, path in enumerate(paths, 1)]
+    if closes != expected:
         raise RuntimeError(('ambiguous staged commit guards', closes))
     return {e: closes[:e[1]] for e in selected}
 
 
-def staged_guard(events, prefix, site, result, *, git=False, idle=None):
-    if events[:len(prefix)] != prefix or prefix[-1] != site[:3]:
+def staged_guard(root, events, prefix, site, result, *, git=False, idle=None):
+    ordinal = 5 if git or idle else 6
+    if (events != prefix or len(prefix) != ordinal or prefix[-1] != site[:3]
+            or site[:3] != ('close', ordinal, LOCK) or (git and idle)):
         raise RuntimeError(('shifted staged commit close', site, events))
+    error = (b"cannot close '"+os.fsencode(root/LOCK)+b"': "
+             +os.strerror(site[3]).encode()+f' (os error {site[3]})\n'.encode())
     if idle:
         tables.compaction_diagnostic(result, 'commit-staged', site)
         old, new = idle
-        warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD was updated')]
-        if warnings != [f'warning: HEAD was updated to {new} (previously {old}); do not retry'.encode()]:
-            raise RuntimeError(('missing staged HEAD publication warning', site))
-    lines = result.stderr.splitlines()
-    if (result.stdout or (git and (result.returncode or lines))
-            or (not git and not idle and (result.returncode or len(lines) != 1))
-            or (not git and not any(LOCK.encode() in line and os.strerror(site[3]).encode() in line for line in lines))):
+        expected = (b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n'
+                    b"hint: after correcting the error, run 'pack-refs --auto' for stack \""+os.fsencode(root/ROOT)
+                    +b'"; verify other command outputs separately\n'
+                    +f'warning: HEAD was updated to {new} (previously {old}); do not retry\n'.encode()
+                    +b'fatal: '+error)
+    else:
+        expected = b'' if git else b'warning: AUTO_MERGE was already absent: '+error
+    if result.stdout or result.returncode != (128 if idle else 0) or result.stderr != expected:
         raise RuntimeError(('unexpected staged commit diagnostic', site, result.stderr[:320]))
+
+
+def staged_publication(root, original):
+    import io_errors
+    from state import TABLE
+    image = io_errors.physical_tree(root)
+    manifest = Path(LIST)
+    index = Path('.git/index')
+    if manifest not in image or index not in image or not image[manifest][-1]:
+        raise RuntimeError('missing staged commit index or manifest')
+    name = image[manifest][-1].splitlines()[-1]
+    member = manifest.parent/os.fsdecode(name)
+    if (not TABLE.fullmatch(name) or not name.startswith(b'0x000000000009-0x000000000009-')
+            or member in original or member not in image
+            or image[manifest][-1] != original[manifest][-1]+name+b'\n'
+            or image[manifest][2] != original[manifest][2] or image[index][2] != original[index][2]
+            or any(image[path][3] != 1 for path in (manifest, index, member))
+            or image != original | {path: image[path] for path in (manifest, index, member)}):
+        raise RuntimeError('changed retained staged commit files')
+    return image
+
+
+def staged_unchanged(root, original):
+    import io_errors
+    if io_errors.physical_tree(root) != original:
+        raise RuntimeError('changed staged commit generation')
 
 
 def staged_refusal(retry):
@@ -171,7 +206,7 @@ def state(r, algorithm, base=None, *, gc=False):
     return snapshot(r, algorithm, base, gc=gc)[0]
 
 
-def maintenance(r, algorithm, first):
+def maintenance(r, algorithm, first, *, staged=None):
     # Never let the maintenance command repair the fixture used for retry.
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -185,6 +220,11 @@ def maintenance(r, algorithm, first):
         if gc:
             copied = gc_faults.check_copy(original, root)
             gc_faults.check_source(original, r.root)
+        if staged is not None:
+            import io_errors
+            copied = io_errors.physical_tree(root)
+            io_errors.check_recovery_copy(staged, copied, 'staged commit')
+            staged_unchanged(r.root, staged)
         tables.compact_copy(r, root, r.exe)
         after, image = snapshot(r, algorithm, base, gc=gc)
         if after.outputs != first.outputs:
@@ -197,6 +237,9 @@ def maintenance(r, algorithm, first):
         if gc:
             gc_faults.check_maintenance(copied, root)
             gc_faults.check_source(original, r.root)
+        if staged is not None:
+            staged_unchanged(root, copied)
+            staged_unchanged(r.root, staged)
         return after
 
 
@@ -210,13 +253,13 @@ class Outcome:
     images: tuple | None = None
 
 
-def counterpart(r, algorithm, result, args, data, env, writer):
+def counterpart(r, algorithm, result, args, data, env, writer, *, staged=None):
     capture = (writer in ('merge-pending', 'merge-driver', 'pull', 'commit-staged')
                or (writer == 'commit-amend' and not result.returncode))
     first, before = snapshot(r, algorithm, gc=writer == 'gc-full')
-    if writer == 'commit-staged' and (result.returncode or r.oid() != r.published):
+    if writer == 'commit-staged' and (staged is None or result.returncode or r.oid() != r.published):
         raise RuntimeError('Git did not publish the staged commit')
-    recovered = maintenance(r, algorithm, first)
+    recovered = maintenance(r, algorithm, first, staged=staged)
     path = r.root/'three'
     with path.open('rb') if writer == 'merge-pending' else nullcontext() as held:
         retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
@@ -224,6 +267,7 @@ def counterpart(r, algorithm, result, args, data, env, writer):
             raise RuntimeError(('Git retry signal', retry.returncode))
         if writer == 'commit-staged':
             staged_refusal(retry)
+            staged_unchanged(r.root, staged)
         if held:
             check_refusal(retry, path, held)
     end, after = snapshot(r, algorithm, gc=writer == 'gc-full')

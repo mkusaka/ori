@@ -2,11 +2,17 @@
 from dataclasses import replace
 import errno
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import io_errors
+import overlap
 import late_retry as late
 import retry_tables as tables
+import writers
 
 
 LOCK = late.LOCK
@@ -46,34 +52,57 @@ class StagedCloses(unittest.TestCase):
 
     def test_identical_hit_after_a_shifted_close_is_not_evidence(self):
         prefix = late.staged_closes(self.native, False)[SITE[:3]]
-        warning = b'warning: AUTO_MERGE was already absent: cannot close '+LOCK.encode()+os.strerror(errno.EIO).encode()
+        warning = (b"warning: AUTO_MERGE was already absent: cannot close 'repo/.git/reftable/tables.list.lock': "
+                   +os.strerror(errno.EIO).encode()+b' (os error 5)\n')
         result = SimpleNamespace(returncode=0, stdout=b'', stderr=warning)
-        late.staged_guard(prefix, prefix, SITE, result)
+        late.staged_guard(Path('repo'), prefix, prefix, SITE, result)
         changed = prefix[:-2] + [('close', 5, '.git/index.lock'), prefix[-1]]
         with self.assertRaisesRegex(RuntimeError, 'shifted'):
-            late.staged_guard(changed, prefix, SITE, result)
+            late.staged_guard(Path('repo'), changed, prefix, SITE, result)
+        with self.assertRaisesRegex(RuntimeError, 'shifted'):
+            late.staged_guard(Path('repo'), prefix+[prefix[-1]], prefix, SITE, result)
         for bad in (b'', warning.replace(LOCK.encode(), b'other'), warning+b'\nfatal: other error',
+                    warning.replace(b'.lock', b'.lock.peer'), warning.replace(b'error 5', b'error 28'),
+                    warning.replace(b'absent', b'present'), warning.replace(b'repo/', b'other/'), warning[:-1],
                     warning.replace(os.strerror(errno.EIO).encode(), b'')):
             result.stderr = bad
             with self.assertRaises(RuntimeError):
-                late.staged_guard(prefix, prefix, SITE, result)
+                late.staged_guard(Path('repo'), prefix, prefix, SITE, result)
         git = late.staged_closes(self.git, True)[self.git[-1]]
-        with self.assertRaises(RuntimeError):
-            late.staged_guard(git, git, (*self.git[-1], errno.EIO), result, git=True)
+        for bad in (warning, b'\n'):
+            result.stderr = bad
+            with self.assertRaises(RuntimeError):
+                late.staged_guard(Path('repo'), git, git, (*self.git[-1], errno.EIO), result, git=True)
+        result.stderr = b''
+        late.staged_guard(Path('repo'), git, git, (*self.git[-1], errno.EIO), result, git=True)
 
     def test_idle_compaction_requires_the_exact_head_warning(self):
         prefix = late.staged_closes(self.native, False)[self.idle]
         warning = b'warning: HEAD was updated to new (previously old); do not retry\n'
-        error = (b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n'
-                 b"hint: after correcting the error, run 'pack-refs --auto'; verify other command outputs separately\n"
-                 b'fatal: cannot close '+LOCK.encode()+os.strerror(errno.EIO).encode())
-        result = SimpleNamespace(returncode=128, stdout=b'', stderr=warning+error)
+        notice = (b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n'
+                  b'hint: after correcting the error, run \'pack-refs --auto\' for stack "repo/.git/reftable"; '
+                  b'verify other command outputs separately\n')
+        fatal = b"fatal: cannot close 'repo/.git/reftable/tables.list.lock': "+os.strerror(errno.EIO).encode()+b' (os error 5)\n'
+        full = notice+warning+fatal
+        result = SimpleNamespace(returncode=128, stdout=b'', stderr=full)
         site = (*self.idle, errno.EIO)
-        late.staged_guard(prefix, prefix, site, result, idle=('old', 'new'))
-        for bad in (error, warning+warning+error, warning.replace(b'old', b'other')+error, warning):
+        late.staged_guard(Path('repo'), prefix, prefix, site, result, idle=('old', 'new'))
+        for bad in (notice+fatal, notice+warning+warning+fatal, full.replace(b'old', b'other'), warning,
+                    full+fatal, warning+notice+fatal, full.replace(b'.lock', b'.lock.peer'),
+                    full.replace(b'repo/', b'other/', 1), full.replace(b'error 5', b'error 28')):
             result.stderr = bad
             with self.assertRaises(RuntimeError):
-                late.staged_guard(prefix, prefix, site, result, idle=('old', 'new'))
+                late.staged_guard(Path('repo'), prefix, prefix, site, result, idle=('old', 'new'))
+
+    def test_clean_guard_ordinals_include_private_and_global_closes(self):
+        for events, git in ((self.native, False), (self.git, True)):
+            for i, (op, n, path) in enumerate(events):
+                if op == 'close':
+                    for change in ((op, n+1, path), (op, n, 'other')):
+                        with self.subTest(git=git, i=i), self.assertRaises(RuntimeError):
+                            late.staged_closes(events[:i]+[change]+events[i+1:], git)
+            with self.assertRaises(RuntimeError):
+                late.staged_closes(events+[('close', 7, '.git/index.lock')], git)
 
     def test_only_a_clean_nothing_to_commit_refusal_counts(self):
         message = b'On branch main\nnothing to commit, working tree clean\n'
@@ -81,6 +110,75 @@ class StagedCloses(unittest.TestCase):
         for status, out, err in ((0, message, b''), (1, b'', b''), (1, message, b'error'), (128, message, b'')):
             with self.assertRaises(RuntimeError):
                 late.staged_refusal(SimpleNamespace(returncode=status, stdout=out, stderr=err))
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_publication_maintenance_and_refusal_keep_the_same_files(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            cmd, data = writers.prepare(r, 'commit-staged')
+            r.git('branch keep-tip')
+            original = io_errors.physical_tree(r.root)
+            r.run(cmd, data).check_returncode()
+            source = late.staged_publication(r.root, original)
+            first = late.state(r, 'sha1')
+            self.assertEqual(late.maintenance(r, 'sha1', first, staged=source), first)
+            late.staged_refusal(r.run(cmd, data))
+            late.staged_unchanged(r.root, source)
+            manifest = Path(late.LIST)
+            prior = manifest.parent/os.fsdecode(original[manifest][-1].splitlines()[0])
+            added = manifest.parent/os.fsdecode(source[manifest][-1].splitlines()[-1])
+            for path in (prior, Path('three'), Path('.git/config')):
+                replaced = original | {path: (0, 0, *original[path][2:])}
+                with self.assertRaisesRegex(RuntimeError, 'retained staged'):
+                    late.staged_publication(r.root, replaced)
+            with self.assertRaisesRegex(RuntimeError, 'retained staged'):
+                late.staged_publication(r.root, original | {added: source[added]})
+            bad = (*original[manifest][:-1], b'other.ref\n')
+            with self.assertRaisesRegex(RuntimeError, 'retained staged'):
+                late.staged_publication(r.root, original | {manifest: bad})
+            for path in (prior, added, manifest, Path('.git/index'), Path('three')):
+                alias = r.base/'alias'
+                os.link(r.root/path, alias)
+                with self.assertRaisesRegex(RuntimeError, 'retained staged'):
+                    late.staged_publication(r.root, original)
+                alias.unlink()
+                live = r.root/path
+                saved = r.base/'saved'
+                live.rename(saved)
+                live.write_bytes(saved.read_bytes())
+                live.chmod(saved.stat().st_mode)
+                with self.assertRaisesRegex(RuntimeError, 'changed staged commit generation'):
+                    late.staged_unchanged(r.root, source)
+                saved.replace(live)
+            late.staged_unchanged(r.root, source)
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_no_work_maintenance_cannot_replace_copy_or_source(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            cmd, data = writers.prepare(r, 'commit-staged')
+            r.git('branch keep-tip')
+            r.run(cmd, data).check_returncode()
+            first = late.state(r, 'sha1')
+            source = io_errors.physical_tree(r.root)
+            compact = tables.compact_copy
+
+            def damage(repo, root, exe):
+                compact(repo, root, exe)
+                path = (repo.root if change_source else root)/late.LIST
+                peer = path.with_name('new')
+                peer.write_bytes(path.read_bytes())
+                peer.chmod(path.stat().st_mode)
+                peer.replace(path)
+
+            with patch.object(tables, 'compact_copy') as call:
+                with self.assertRaisesRegex(RuntimeError, 'changed or reused staged commit'):
+                    late.maintenance(r, 'sha1', first, staged={})
+                call.assert_not_called()
+            for change_source in (False, True):
+                with patch.object(tables, 'compact_copy', side_effect=damage):
+                    with self.assertRaisesRegex(RuntimeError, 'changed staged commit generation'):
+                        late.maintenance(r, 'sha1', first, staged=source)
 
     def test_even_matching_clients_must_preserve_the_clean_result(self):
         layers = {tables.LIST: (420, b'a.ref\n'), tables.ROOT+'a.ref': (420, {'range': (9, 9)})}

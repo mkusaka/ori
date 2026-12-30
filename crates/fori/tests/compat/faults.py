@@ -555,6 +555,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
         cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull', 'commit-staged'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
+        if staged_close:
+            staged_input = io_errors.physical_tree(r.root)
         if filter_phase:
             filter_source = io_errors.physical_tree(r.root)
         if receiver_close or filter_phase or push_phase:
@@ -780,10 +782,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
+        staged_files = None
         if staged_close:
             prefix, peer_prefix = staged_close
             idle = (tip, r.published) if not oracle and not late else None
-            late_retry.staged_guard(events, prefix, io_site, p, git=oracle, idle=idle)
+            late_retry.staged_guard(r.root, events, prefix, io_site, p, git=oracle, idle=idle)
+            staged_files = late_retry.staged_publication(r.root, staged_input)
         if counterpart:
             algorithm = opts.kind.split('-')[0]
             if not io_site:
@@ -792,7 +796,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if (not any(path == '../marks.lock' for _, _, path in events)
                         or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
                     raise RuntimeError(('missed buffered marks failure', events, p.stderr[:200]))
-            outcome = late_retry.counterpart(r, algorithm, p, args, data, env, writer)
+            outcome = late_retry.counterpart(r, algorithm, p, args, data, env, writer, staged=staged_files)
             if git_drafts is not None:
                 gc_faults.check_git_retry(r, git_pack, git_drafts)
             return outcome
@@ -974,7 +978,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     first, first_image = late_retry.snapshot(r, algorithm, gc=writer == 'gc-full')
                     if staged_close and (first_image != baseline or observed != published):
                         raise RuntimeError('staged commit did not preserve the published image')
-                    recovered = late_retry.maintenance(r, algorithm, first)
+                    recovered = late_retry.maintenance(r, algorithm, first, staged=staged_files)
                     if staged_close and recovered != first:
                         raise RuntimeError('maintenance changed staged commit')
                 if interrupted_io:
@@ -1028,6 +1032,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         peer = r.run(cmd, data, cwd=copy)
                     if writer == 'diagnose':
                         archive_start = int(time.time())
+                    if staged_close:
+                        late_retry.staged_unchanged(r.root, staged_files)
                     if filter_phase and io_errors.physical_tree(r.root) != filter_source:
                         raise RuntimeError('changed filter input before retry')
                     if volume is not None and transition and io_errors.physical_tree(r.root) != volume_files:
@@ -1113,6 +1119,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     late_retry.check_refusal(retry, r.root/'three', addition)
                 if staged_close:
                     late_retry.staged_refusal(retry)
+                    late_retry.staged_unchanged(r.root, staged_files)
                 elif (late or receiver_close) and retry_error and not refused_merge:
                     raise RuntimeError(('failed late retry', writer, io_site, retry_error))
                 if baseline is not None and (not retry_error or refused_merge or staged_close):
