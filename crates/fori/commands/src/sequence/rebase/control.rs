@@ -345,13 +345,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let destination = target.map(|name| refs.resolve(name)).transpose()?;
     let moved = destination.as_ref().is_some_and(|dest| dest.name != branch || dest.id != Some(original));
+    let abort = command == b"--abort";
     if moved
-        && command == b"--abort"
+        && (abort || command == b"--skip" || !apply && command == b"--continue")
         && saved.is_none()
         && head.name == b"HEAD"
         && let Some(tip) = head.id
         && destination.as_ref().is_some_and(|dest| dest.name == branch && dest.id == Some(tip))
-        && super::rollback::published(ctx, &objects, &*refs, &dir, branch, (original, onto), tip)?
+        && super::rollback::published(ctx, &objects, &*refs, &dir, branch, (original, onto, tip), abort)?
     {
         return Ok(ExitStatus::Success);
     }

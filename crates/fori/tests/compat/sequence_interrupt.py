@@ -1246,9 +1246,40 @@ def check_branch_publication(base, trace, kind, backend='rebase'):
         assert p.returncode in (1, 128), p
         assert snapshot(r.git, base/'cut', r.env, r.algo, raw=True) == before
 
-    refused('continue')
-    refused('skip')
+    # A finished pick is not a new pick. Git refuses after refreshing the
+    # clean index and retiring the old conflict; the journal stays abortable.
     journal = root/directory
+    if apply:
+        refused('continue')
+    for action in (('skip',) if apply else ('continue', 'skip')):
+        oracle = base/(action+'-git')
+        native = base/(action+'-native')
+        g, left, _ = recover(oracle, root, r, 'rebase', action, TOOLS[0])
+        f, right, err = recover(native, root, r, 'rebase', action, TOOLS[1])
+        assert g == f == 1 and b'Do not replay' in err, (g, f, err)
+        assert not difference(left, right), difference(left, right)
+        assert b'AUTO_MERGE' not in right['references'] and 'repo/.git/MERGE_LABELS' not in right
+        repo = native/'repo'
+        assert git(repo, 'rev-parse', 'topic', 'HEAD') == tip + b'\n' + tip
+        assert git(repo, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD'
+        assert {p.name: p.read_bytes() for p in (repo/directory).iterdir()} == {
+            p.name: p.read_bytes() for p in journal.iterdir()}
+        before = snapshot(r.git, native, r.env, r.algo, raw=True)
+        repeat = subprocess.run([TOOLS[1], 'rebase', '--'+action], cwd=repo, env=r.env, capture_output=True)
+        assert repeat.returncode == 1 and snapshot(r.git, native, r.env, r.algo, raw=True) == before
+        # Either client can own the next explicit abort, including a handoff.
+        g, left, _ = recover(base/(action+'-abort-git'), repo, r, 'rebase', 'abort', TOOLS[0])
+        f, right, err = recover(base/(action+'-abort-native'), oracle/'repo', r, 'rebase', 'abort', TOOLS[1])
+        assert g == f == 0 and not difference(left, right), (g, f, err, difference(left, right))
+        git(base/(action+'-abort-native')/'repo', 'fsck', '--strict')
+
+    check_cleanup_faults(base/'cleanup', trace, r, root, apply, published=True)
+
+    def protected():
+        refused('continue')
+        refused('skip')
+        refused()
+
     if apply:
         changes = [('last', b'4\n'), ('next', b'3\n'), ('abort-safety', original+b'\n'),
                    ('rewritten', (journal/'rewritten').read_bytes().splitlines(True)[0]),
@@ -1264,28 +1295,63 @@ def check_branch_publication(base, trace, kind, backend='rebase'):
         prior = path.read_bytes()
         assert prior != edit
         path.write_bytes(edit)
-        refused()
+        protected()
         path.write_bytes(prior)
     for path in [journal/'draft', root/'.git/index.lock', root/'.git/MERGE_LABELS.lock', root/'.git/hooks/reference-transaction']:
         path.write_bytes(b'#!/bin/sh\nexit 0\n')
         path.chmod(0o755)
-        refused()
+        protected()
         path.unlink()
     (root/'file').write_bytes(b'private edit\n')
-    refused()
+    protected()
     git(root, 'add', 'file')
-    refused()
+    protected()
     git(root, 'restore', '--staged', '--worktree', 'file')
     git(root, 'update-ref', 'AUTO_MERGE', 'HEAD~1^{tree}')
-    refused()
+    protected()
     if apply:
         git(root, 'update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
-        refused()
+        protected()
     git(root, 'update-ref', 'AUTO_MERGE', auto.decode())
     # Even the same final ID is not a publication receipt after a peer round trip.
     git(root, 'update-ref', 'refs/heads/topic', 'main')
     git(root, 'update-ref', 'refs/heads/topic', 'HEAD')
-    refused()
+    protected()
+
+
+def check_cleanup_faults(base, trace, r, source, apply, *, published):
+    cmd = [TOOLS[1], 'rebase', '--skip' if apply else '--continue']
+    auto = subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=source, env=r.env).strip()
+    trial = base/'late'
+    repo = shutil.copytree(source, trial/'repo')
+    draft = repo/'.git'/('rebase-apply/rewritten' if apply else 'rebase-merge/rewritten-list')
+    index = repo/'.git/index'
+    old = index.read_bytes()
+    stopped_peer(trial, trace, r, cmd, 'after-create', index.with_suffix('.lock'), lambda: draft.write_bytes(b'peer\n'))
+    assert draft.read_bytes() == b'peer\n' and index.read_bytes() == old
+    assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env).strip() == auto
+
+    if apply:
+        assert (repo/'.git/MERGE_LABELS').exists()
+        trial = base/'late-labels'
+        repo = shutil.copytree(source, trial/'repo')
+        labels = repo/'.git/MERGE_LABELS'
+        stopped_peer(trial, trace, r, cmd, 'after-create', labels.with_suffix('.lock'), lambda: labels.write_bytes(b'peer\n'))
+        assert labels.read_bytes() == b'peer\n'
+        assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env).strip() == auto
+
+    events = check_refresh_faults(base, trace, r, source, cmd)
+    # A second fault can land after label retirement but before deleting AUTO_MERGE.
+    if published and apply and (source/'.git/reftable').is_dir():
+        site = next(e for e in events if e[0] == 'rename' and e[2] == '.git/reftable/tables.list')
+        trial = base/'second'
+        repo = shutil.copytree(source, trial/'repo')
+        p, _ = io_errors.run(trace, trial, repo, cmd, r.env, b'', (*site, errno.EIO), 'rebase')
+        assert p.returncode == 128 and not (repo/'.git/MERGE_LABELS').exists(), p
+        assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env).strip() == auto
+        g, left, _ = recover(base/'git', repo, r, 'rebase', 'abort', TOOLS[0])
+        f, right, err = recover(base/'native', repo, r, 'rebase', 'abort', TOOLS[1])
+        assert g == f == 0 and not difference(left, right), (g, f, err, difference(left, right))
 
 
 def check_apply_publication(base, trace, kind):
@@ -1403,31 +1469,26 @@ def check_interrupted_apply(base, trace, kind):
                 else:
                     assert not difference(expected, state), difference(expected, state)
             if suffix and not i:
-                check_interrupted_peers(work/'peers', trace, r, root)
+                check_cleanup_faults(work/'peers', trace, r, root, True, published=False)
+                check_interrupted_damage(work/'peers', r, root, [TOOLS[1], 'rebase', '--skip'])
 
 
-def check_interrupted_peers(base, trace, r, source):
-    cmd = [TOOLS[1], 'rebase', '--skip']
-    trial = base/'late'
-    repo = shutil.copytree(source, trial/'repo')
-    draft = repo/'.git/rebase-apply/rewritten'
-    index = repo/'.git/index'
-    old = index.read_bytes()
-    stopped_peer(trial, trace, r, cmd, 'after-create', index.with_suffix('.lock'), lambda: draft.write_bytes(b'peer\n'))
-    assert draft.read_bytes() == b'peer\n' and index.read_bytes() == old and (repo/'.git/MERGE_LABELS').exists()
-
-    trial = base/'late-labels'
-    repo = shutil.copytree(source, trial/'repo')
-    labels = repo/'.git/MERGE_LABELS'
-    auto = subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env)
-    stopped_peer(trial, trace, r, cmd, 'after-create', labels.with_suffix('.lock'), lambda: labels.write_bytes(b'peer\n'))
-    assert labels.read_bytes() == b'peer\n'
-    assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env) == auto
-
+def check_refresh_faults(base, trace, r, source, cmd):
     trial = base/'baseline'
     repo = shutil.copytree(source, trial/'repo')
+    # Even a byte-identical rewrite of the journal or checkout is a regression.
+    def retained():
+        raw = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        def keep(path):
+            return (path.startswith('repo/.git/rebase-') or path.startswith('repo/.git/logs/')
+                    or path.startswith('repo/.git/refs/') or path == 'repo/.git/HEAD'
+                    or path.startswith('repo/') and not path.startswith('repo/.git'))
+        return {k: v for k, v in raw.items() if keep(k[0] if isinstance(k, tuple) else k)}
+
+    before = retained()
     p, events = io_errors.run(trace, trial, repo, cmd, r.env, b'', None, 'rebase')
     assert p.returncode == 1 and not (repo/'.git/MERGE_LABELS').exists(), p
+    assert retained() == before
     for op in ('write', 'close', 'rename'):
         trial = base/op
         repo = shutil.copytree(source, trial/'repo')
@@ -1442,7 +1503,10 @@ def check_interrupted_peers(base, trace, r, source):
         parent = ('repo/.git', 'identity')
         assert before.pop(parent)[0] == after.pop(parent)[0]
         assert p.returncode == 128 and before == after, (op, p)
+    return events
 
+
+def check_interrupted_damage(base, r, source, cmd):
     for event in ('file', 'staged', 'auto', 'operation', 'undo', 'unrelated', 'reflog', 'labels', 'observer', 'draft',
                   'next', 'last', 'abort-safety', '0001', '0003', 'patch', 'patch-merge-index', 'rewritten',
                   'MERGE_LABELS.lock', 'MERGE_MSG', 'index.lock'):

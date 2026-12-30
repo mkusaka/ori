@@ -1,4 +1,4 @@
-//! Explicit abort between publishing the rebased branch and reattaching HEAD.
+//! Recovery between publishing the rebased branch and reattaching HEAD.
 use crate::{
     Context,
     effects::{refs, sequence as state},
@@ -202,11 +202,25 @@ pub(super) fn mail_conflict<H: HashKind>(
     undo: Option<&fori_index::Image<H>>,
 ) -> Result<Option<Id<H>>> {
     let mut budget = crate::bounded::Budget::new(128 << 20);
-    let (labels, _) = budget.regular_file(&ctx.repo.layout.git_dir.join("MERGE_LABELS"))?;
-    let Some(title) = labels.strip_prefix(b"constructed fake ancestor\nHEAD\n").and_then(|s| s.strip_suffix(b"\n"))
-    else {
-        return Ok(None);
+    let labels = ctx.repo.layout.git_dir.join("MERGE_LABELS");
+    let title = if Stamp::get(&labels)?.is_some() {
+        let (labels, _) = budget.regular_file(&labels)?;
+        let Some(title) = labels.strip_prefix(b"constructed fake ancestor\nHEAD\n").and_then(|s| s.strip_suffix(b"\n"))
+        else {
+            return Ok(None);
+        };
+        Some(title.to_vec())
+    } else {
+        None
     };
+    let (index, _) = budget.regular_file(&dir.join("patch-merge-index"))?;
+    let image = fori_index::Image::<H>::open_for_diff(index)?;
+    let mut slots = image.slots();
+    let Some(slot) = slots.next() else { return Ok(None) };
+    let entry = image.entry(slot)?;
+    if slots.next().is_some() || entry.stage != 0 {
+        return Ok(None);
+    }
     let (rewritten, _) = budget.regular_file(&dir.join("rewritten"))?;
     let mut previous = onto;
     let mut prior_source = None;
@@ -254,11 +268,29 @@ pub(super) fn mail_conflict<H: HashKind>(
             return Ok(None);
         }
         prior_source = Some(source);
-        if message::subject(commit.message()) == title {
+        let subject = message::subject(commit.message());
+        let matches = if let Some(title) = &title {
+            subject == title.as_slice()
+        } else {
+            // After a refused skip the labels are gone. Find the unique change
+            // that introduced the incoming blob saved in the fallback index.
+            let base = revision::tree(objects, parent, &mut Vec::new())?;
+            let mut found = false;
+            fori_diff::tree_to_tree(&stage::Store(objects), Some(base), Some(commit.tree), |change| {
+                if change.path == entry.path
+                    && change.after.is_some_and(|item| item.id == entry.id && item.mode == entry.mode)
+                {
+                    found = true;
+                }
+                Ok(())
+            })?;
+            found
+        };
+        if matches {
             if candidate.is_some() {
                 return Ok(None);
             }
-            candidate = Some((parent, previous, commit.tree));
+            candidate = Some((parent, previous, commit.tree, subject.to_vec()));
         }
         if objects.read(&id, &mut raw)? != fori_core::ObjectKind::Commit
             || !Commit::<H>::parse(&raw)?.parents().eq([previous])
@@ -267,7 +299,7 @@ pub(super) fn mail_conflict<H: HashKind>(
         }
         previous = id;
     }
-    let Some((parent, before, theirs)) = candidate else { return Ok(None) };
+    let Some((parent, before, theirs, subject)) = candidate else { return Ok(None) };
     if rows.next().is_some() {
         return Ok(None);
     }
@@ -276,7 +308,7 @@ pub(super) fn mail_conflict<H: HashKind>(
     let attrs = fori_index::Image::empty();
     let mut replay = merge::replay_trees(&ctx.repo, objects, &attrs, ours)?;
     let options = fori_diff::merge::Options {
-        labels: [b"constructed fake ancestor", b"HEAD", title],
+        labels: [b"constructed fake ancestor", b"HEAD", &subject],
         ..merge::settings(&ctx.repo.config)?
     };
     let merged = replay([base, ours, theirs], &options, &Default::default())?;
@@ -293,14 +325,7 @@ pub(super) fn mail_conflict<H: HashKind>(
             return Ok(None);
         }
     }
-    let (index, _) = budget.regular_file(&dir.join("patch-merge-index"))?;
-    let image = fori_index::Image::<H>::open_for_diff(index)?;
-    let mut slots = image.slots();
-    let Some(slot) = slots.next() else { return Ok(None) };
-    let entry = image.entry(slot)?;
     if merged.plan.conflicts.len() != 1
-        || slots.next().is_some()
-        || entry.stage != 0
         || entry.path != path.as_slice()
         || entry.id != incoming.id
         || entry.mode != incoming.mode
@@ -310,14 +335,16 @@ pub(super) fn mail_conflict<H: HashKind>(
     Ok(Some(merged.root))
 }
 
+// Return true only for an explicit, completed abort. Even a verified
+// continue or skip must report the moved branch and never replay the tip.
 pub(super) fn published<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     store: &dyn RefStore<H>,
     dir: &Path,
     name: &[u8],
-    (original, onto): (Id<H>, Id<H>),
-    tip: Id<H>,
+    (original, onto, tip): (Id<H>, Id<H>, Id<H>),
+    abort: bool,
 ) -> Result<bool> {
     let git = &ctx.repo.layout.git_dir;
     let mails = if dir.ends_with("rebase-apply") {
@@ -336,6 +363,9 @@ pub(super) fn published<H: HashKind>(
     if !complete()? {
         return Ok(false);
     }
+    if !abort && ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter.")) {
+        return Ok(false);
+    }
     super::check_observers(ctx)?;
     let mut buf = Vec::new();
     let tree = revision::tree(objects, tip, &mut buf)?;
@@ -352,13 +382,35 @@ pub(super) fn published<H: HashKind>(
         return Ok(false);
     }
     let labels = git.join("MERGE_LABELS");
-    let (auto, marker) = if mails != 0 {
-        let Some(stamp) = Stamp::get(&labels)? else { return Ok(false) };
-        let Some(auto) = mail_conflict(ctx, objects, dir, mails, onto, mails, None)? else { return Ok(false) };
-        (auto, Some(stamp))
-    } else {
-        (tree, None)
-    };
+    let marker = Stamp::get(&labels)?;
+    let auto = direct(b"AUTO_MERGE")?;
+    let cleaned = auto.is_none() && marker.is_none() && pick.is_none();
+    if !abort && (cleaned || pick.is_some()) {
+        return Ok(false);
+    }
+    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let undo = snapshot.index.extension(b"REUC").is_some();
+    if snapshot.index.conflicts().next().is_some() || undo && (cleaned || !abort && mails == 0) {
+        return Ok(false);
+    }
+    if mails != 0 {
+        // A second interruption can leave only AUTO_MERGE after the index
+        // and labels were cleaned. Only explicit abort can use this boundary.
+        if marker.is_none() && (!abort || undo) {
+            return Ok(false);
+        }
+        let index = (!abort && undo).then_some(&snapshot.index);
+        let Some(root) = mail_conflict(ctx, objects, dir, mails, onto, mails, index)? else { return Ok(false) };
+        if cleaned {
+            if objects.read(&root, &mut buf)? != fori_core::ObjectKind::Tree {
+                return Ok(false);
+            }
+        } else if auto != Some(root) {
+            return Ok(false);
+        }
+    } else if marker.is_some() || !cleaned && auto != Some(tree) {
+        return Ok(false);
+    }
     let check = || {
         for file in [
             "MERGE_HEAD",
@@ -366,6 +418,8 @@ pub(super) fn published<H: HashKind>(
             "MERGE_MODE",
             "MERGE_AUTOSTASH",
             "MERGE_RR",
+            "MERGE_RR.lock",
+            "SQUASH_MSG",
             "BISECT_LOG",
             "sequencer",
             if mails == 0 { "rebase-apply" } else { "rebase-merge" },
@@ -384,11 +438,11 @@ pub(super) fn published<H: HashKind>(
         }
         Ok(())
     };
-    let detached = || {
+    let verify_detached = |expected_labels| {
         check()?;
         super::check_checkout(store, b"HEAD", tip)?;
-        if direct(b"AUTO_MERGE")? != Some(auto)
-            || (mails != 0 && Stamp::get(&labels)? != marker)
+        if direct(b"AUTO_MERGE")? != auto
+            || Stamp::get(&labels)? != expected_labels
             || direct(b"CHERRY_PICK_HEAD")? != pick
             || direct(name)? != Some(tip)
             || !complete()?
@@ -397,15 +451,43 @@ pub(super) fn published<H: HashKind>(
         }
         Ok(())
     };
+    let detached = || verify_detached(marker);
     detached()?;
-    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if plan::preview_index(ctx, objects, &snapshot.index)?.0 != tree {
         return Ok(false);
     }
     let scan = fori_work::scan(&ctx.repo, &snapshot.index, fori_work::Untracked::No)?;
     let mut dirty = false;
-    crate::status::refresh_after(ctx, &snapshot, objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+    let ((), mut updates) =
+        crate::status::refresh_after(ctx, &snapshot, objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
     if dirty {
+        return Ok(false);
+    }
+    if !abort {
+        // Git cleans the finished pick before its branch CAS refuses. Do not
+        // replay a pick, move a ref back or retire the journal on this path.
+        updates.discard_undo = undo;
+        let lock = crate::working::LockedIndex::after_preflight(ctx, snapshot)?;
+        let mut checked = lock.check(ctx, updates)?;
+        if checked.tree(ctx, objects)? != tree {
+            return Err(Error::invalid("index changed during rebase recovery"));
+        }
+        checked.publish_after(ctx, detached)?;
+        let current = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if current.index.extension(b"REUC").is_some() || plan::preview_index(ctx, objects, &current.index)?.0 != tree {
+            return Err(Error::invalid("index changed during rebase recovery"));
+        }
+        let verify = |expected_labels| {
+            verify_detached(expected_labels)?;
+            if !current.unchanged(&ctx.repo.layout.index_file) {
+                return Err(Error::invalid("index changed during rebase recovery"));
+            }
+            Ok(())
+        };
+        state::finish_merge_checked(ctx, store, || verify(marker), || verify(None))?;
+        if direct(b"AUTO_MERGE")?.is_some() || Stamp::get(&labels)?.is_some() {
+            return Err(Error::invalid("incomplete rebase cleanup"));
+        }
         return Ok(false);
     }
     merge::preflight::target(ctx, objects, tree, old, None)?;
@@ -444,13 +526,16 @@ pub(super) fn published<H: HashKind>(
     super::move_checkout(ctx, store, (b"HEAD", tip), Some(branch), original, &log)?;
     let restored = || {
         check()?;
+        if marker.is_none() && Stamp::get(&labels)?.is_some() || auto.is_none() && direct(b"AUTO_MERGE")?.is_some() {
+            return Err(Error::invalid("merge state appeared during rebase rollback"));
+        }
         super::check_checkout(store, name, original)
     };
     if let Some(stamp) = marker {
         // Check both the locked labels and the prepared AUTO_MERGE deletion.
         let verify = || {
             restored()?;
-            if direct(b"AUTO_MERGE")? != Some(auto) || direct(b"CHERRY_PICK_HEAD")?.is_some() {
+            if direct(b"AUTO_MERGE")? != auto || direct(b"CHERRY_PICK_HEAD")?.is_some() {
                 return Err(Error::invalid("apply conflict changed during rollback"));
             }
             Ok(())
@@ -471,7 +556,7 @@ pub(super) fn published<H: HashKind>(
             return Err(Error::invalid("apply conflict cleanup incomplete"));
         }
     } else {
-        for (key, id) in [(b"CHERRY_PICK_HEAD".as_slice(), pick), (b"AUTO_MERGE", Some(tree))] {
+        for (key, id) in [(b"CHERRY_PICK_HEAD".as_slice(), pick), (b"AUTO_MERGE", auto)] {
             if let Some(id) = id {
                 restored()?;
                 super::update(ctx, store, key, Expected::Direct(id), Change::Delete, b"")?;
