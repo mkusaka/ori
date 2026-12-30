@@ -44,15 +44,23 @@ pub(super) fn show<H: HashKind>(
     };
     let mut raw = Vec::new();
     let mut scratch = Vec::new();
-    let unfiltered = !list.has_paths();
+    let use_walk_boundary = !list.has_paths() || list.exclude_promisor;
     let order = list.walk.order;
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     if list.children && !list.count {
         walk.prepare_children()?;
     }
+    let mut deferred = None;
     while remaining != 0 || comparison.is_some() {
         let Some(id) = walk.next() else { break };
-        let id = id?;
+        let id = match id {
+            Ok(id) => id,
+            Err(err) if list.exclude_promisor && !reverse && !list.count => {
+                deferred = Some(err);
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         let side = left.contains(&id);
         if list.only_left.is_some_and(|wanted| side != wanted) {
             continue;
@@ -110,9 +118,8 @@ pub(super) fn show<H: HashKind>(
             }
         }
     }
-    let mut deferred = None;
-    if list.boundary {
-        let sorted = if unfiltered {
+    if list.boundary && deferred.is_none() {
+        let sorted = if use_walk_boundary {
             crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| walk.boundary_row(id, out))
         } else {
             crate::log::boundaries::sort(store, &mut edges, &shown, false)
@@ -156,7 +163,7 @@ pub(super) fn show<H: HashKind>(
             if list.parents || list.children {
                 if list.children {
                     walk.child_ids(id, &mut parents)?;
-                } else if mark == b'-' && unfiltered {
+                } else if mark == b'-' && use_walk_boundary {
                     walk.boundary_row(id, &mut parents)?;
                 } else {
                     walk.rewritten_parents(id, &mut parents)?;

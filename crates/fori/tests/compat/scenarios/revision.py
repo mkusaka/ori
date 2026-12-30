@@ -1408,6 +1408,79 @@ def boundary_order(r):
     yield step('rev-list', '--boundary', '--reverse', '-1', 'HEAD')
 
 
+def path_fork(r):
+    middle = promised_fork(r)
+    # Each parent supplies a different path to the merge.
+    r.setup('update-index', '--force-remove', 'side')
+    tree = r.setup('write-tree').strip().decode()
+    other = r.setup('commit-tree', tree, '-p', middle, '-m', 'other').strip().decode()
+    r.setup('update-ref', 'refs/heads/other', other)
+    merge = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'other', '-p', 'side', '-m', 'merge').strip().decode()
+    tip = r.setup('commit-tree', 'HEAD^{tree}', '-p', merge, '-m', 'tip').strip().decode()
+    r.setup('update-ref', 'refs/heads/main', tip)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    return r.root / '.git/objects' / middle[:2] / middle[2:]
+
+
+def promisor_paths(r):
+    hole = path_fork(r)
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--first-parent', '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--full-history', '--parents', 'HEAD', '--', 'missing')
+    yield step(*args, '--children', 'HEAD', '--', 'other')
+    yield step(*args, '--stdin', '--objects', data=b'HEAD\n--\nside\n')
+    yield step(*args, '--objects', 'HEAD', '--', 's*')
+    yield step(*args, '--parents', 'HEAD', '--', ':(glob)other')
+    yield step(*args, '--no-walk', '--parents', 'side', '--', 'side')
+    hole.unlink()
+    yield step(*args, '--no-walk', '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--no-walk', '--children', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--boundary', '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--parents', 'other', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--parents', '--first-parent', 'HEAD', '--', 'other')
+    yield step(*args, '--sparse', '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--children', 'HEAD', '--', 'side')
+    assert not hole.exists()
+
+
+def promisor_path_errors(r):
+    hole = path_fork(r)
+    hole.unlink()
+    args = ('rev-list', '--exclude-promisor-objects')
+    for flags in ((), ('--parents',), ('--objects',), ('--full-history',), ('--full-history', '--boundary'),
+                  ('--full-history', '--reverse'), ('--full-history', '--children'), ('--first-parent',)):
+        yield step(*args, *flags, 'HEAD', '--', 'side')
+    yield step(*args, '--full-history', '-1', 'HEAD', '^base', '--', 'side')
+    yield step(*args, '--date-order', 'other', 'side', '--', 'side')
+    mark_promisor(r, 'side')
+    yield step(*args, '--no-walk', 'side', '--', 'side')
+    yield step(*args, '--boundary', 'HEAD', '--', 'side')
+    yield step(*args, '--objects-edge', 'HEAD', '^side', '--', 'side')
+    yield step(*args, '--sparse', '--parents', 'HEAD', '^side', '--', 'side')
+    assert not hole.exists()
+
+
+def promisor_path_graph(r):
+    hole = path_fork(r)
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    saved = hole.read_bytes()
+    hole.unlink()
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--boundary', 'HEAD', '--', 'side')
+    yield step(*args, '--full-history', '--children', 'HEAD', '--', 'other')
+    yield step('-c', 'core.commitGraph=false', *args, '--parents', 'HEAD', '--', 'side')
+    mark_promisor(r, 'side')
+    yield step(*args, '--full-history', '--parents', 'HEAD', '--', 'other')
+    yield step(*args, '--sparse', '--topo-order', '--parents', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--date-order', '--boundary', 'HEAD', '--', 'side')
+    yield step(*args, '--sparse', '--date-order', '--children', 'HEAD', '--', 'side')
+    yield step(*args, '--full-history', '--topo-order', '--parents', 'HEAD', '--', 'other')
+    assert not hole.exists()
+    hole.write_bytes(saved)
+
+
 def promisor_order(r):
     middle = promised_fork(r)
     args = ('rev-list', '--exclude-promisor-objects')
@@ -1569,6 +1642,9 @@ cases = {
     'revision.promisor-marks': promisor_marks,
     'revision.promisor-tips': promisor_tips,
     'revision.boundary-order': boundary_order,
+    'revision.promisor-paths': promisor_paths,
+    'revision.promisor-path-errors': promisor_path_errors,
+    'revision.promisor-path-graph': promisor_path_graph,
     'revision.promisor-order': promisor_order,
     'revision.promisor-edges': promisor_edges,
     'revision.promisor-input': promisor_input,
