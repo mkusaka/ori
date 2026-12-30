@@ -211,6 +211,7 @@ def check_retry(base, trace, kind):
     check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
     check_lost_pick(base/'lost-pick', trace, kind)
+    check_program_gap(base/'program-gap', trace, kind)
     check_interactive_progress(base/'interactive-progress', trace, kind)
     check_replay_progress(base/'replay-progress', trace, kind)
     check_apply_publication(base/'published', trace, kind)
@@ -1196,13 +1197,18 @@ def check_rebase_opening(base, trace, kind):
 def check_lost_pick(base, trace, kind):
     # Exercise both the empty append and a failed lock publication. The
     # detached single-pick case has no surviving todo rows at all.
-    cases = [('detach', TOOLS[0]), ('custom', TOOLS[0])]
+    cases = [('detach', TOOLS[0]), ('custom', TOOLS[0]), ('short', TOOLS[0]), ('keep', TOOLS[0])]
     cases.extend((case, tool) for case in ('rebase', 'last') for tool in TOOLS)
     for case, producer in cases:
         native = producer == TOOLS[1]
         work = base/(case + ('-native' if native else '-git'))
         r = Repo(work/'seed', TOOLS[0], kind)
-        if case == 'last':
+        short = case == 'short'
+        if case in ('short', 'keep'):
+            case = 'rebase'
+            args, data = series(r, case)
+            args = ['-c', 'rebase.abbreviateCommands=true', *args] if short else ['rebase', '--empty=keep', 'main']
+        elif case == 'last':
             phase, args, data = list(phases(r, 'rebase', producer))[-1]
             assert phase == 'continue'
         elif case == 'custom':
@@ -1223,6 +1229,9 @@ def check_lost_pick(base, trace, kind):
             journal = source/'.git/rebase-merge'
             backup = (journal/'git-rebase-todo.backup').read_bytes()
             plan = [line for line in backup.splitlines(keepends=True) if line.startswith(b'pick ')]
+            if short:
+                assert not plan and backup.startswith(b'p ')
+                plan = [b'pick ' + line[2:] for line in backup.splitlines(keepends=True) if line.startswith(b'p ')]
             assert (journal/'git-rebase-todo').read_bytes() == b''.join(plan[pos+1:])
             if native and not pos:
                 assert not (journal/'done').exists()
@@ -1294,6 +1303,92 @@ def check_lost_pick(base, trace, kind):
                 assert not state.exists() and git('symbolic-ref', 'HEAD') == branch
                 assert git('rev-parse', 'HEAD') == original and not git('status', '--porcelain')
                 git('fsck', '--strict')
+
+
+def check_program_gap(base, trace, kind):
+    for mode in ('interactive', 'exec', 'short-exec', 'updates'):
+        work = base/mode
+        r = Repo(work/'seed', TOOLS[0], kind)
+        args, data = series(r, 'rebase')
+        r.env['GIT_SEQUENCE_EDITOR'] = ':'
+        if mode == 'interactive':
+            args.insert(1, '-i')
+        elif mode == 'updates':
+            r.setup('branch', 'mid', 'topic~2')
+            args.insert(1, '--update-refs')
+        else:
+            args[1:1] = ['-x', 'echo ran >>exec-log']
+            if mode == 'short-exec':
+                args = ['-c', 'rebase.abbreviateCommands=true', *args]
+        _, _, events = run(work/'probe', trace, r, r.git, args, data)
+        sites = [e for e in events if e[1] == '.git/rebase-merge/done']
+        assert len(sites) == {'interactive': 2, 'updates': 4}.get(mode, 3), events
+        # The update-ref and its blank separator have separate append sites.
+        positions = (0, 3) if mode == 'updates' else range(len(sites))
+        for pos in positions:
+            trial = work/str(pos)
+            root, code, _ = run(trial, trace, r, r.git, args, data, (*sites[pos], 'error'))
+            journal = root/'.git/rebase-merge'
+            assert code == 1 and journal.exists(), (sites[pos], code)
+            backup = (journal/'git-rebase-todo.backup').read_bytes()
+            plan = backup.split(b'\n\n# Rebase ', 1)[0].splitlines()
+            missing = plan[pos]
+            is_exec = missing.startswith((b'exec ', b'x '))
+            reason = b'exec is missing' if is_exec else missing.split()[1]
+            if mode == 'short-exec':
+                assert plan[0].startswith(b'p ') and plan[1].startswith(b'x ')
+
+            def call(tool, *argv):
+                env = dict(r.env, GIT_SEQUENCE_EDITOR='touch editor-ran; :')
+                return subprocess.run([tool, *argv], cwd=root, env=env, capture_output=True, timeout=15)
+
+            if is_exec:
+                # With the original total intact, an explicit reinsertion must
+                # run exactly once. A partial append is not a completed exec.
+                repaired = shutil.copytree(root, work/'repair')
+                editor = '''{ echo 'exec echo ran >>exec-log'; sed -n p "$1"; } >"$1.new" && mv "$1.new" "$1" && :'''
+                subprocess.run([TOOLS[1], 'rebase', '--edit-todo'], cwd=repaired,
+                               env=dict(r.env, GIT_SEQUENCE_EDITOR=editor), capture_output=True, check=True, timeout=15)
+                p = subprocess.run([TOOLS[1], 'rebase', '--continue'], cwd=repaired, env=r.env,
+                                   capture_output=True, timeout=15)
+                assert p.returncode == 1 and (repaired/'exec-log').read_bytes() == b'ran\n', p
+                stopped = subprocess.check_output([r.git, 'rev-parse', 'REBASE_HEAD'], cwd=repaired,
+                                                  env=r.env, timeout=15)
+                assert stopped.strip() == plan[2].split()[1]
+                subprocess.run([TOOLS[1], 'rebase', '--abort'], cwd=repaired, env=r.env,
+                               capture_output=True, check=True, timeout=15)
+                subprocess.run([r.git, 'fsck', '--strict'], cwd=repaired, env=r.env,
+                               capture_output=True, check=True, timeout=15)
+                done = journal/'done'
+                prefix = done.read_bytes()
+                done.write_bytes(prefix + b'exec echo')
+                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+                for action in ('--continue', '--skip', '--edit-todo'):
+                    p = call(TOOLS[1], 'rebase', action)
+                    assert p.returncode == 1 and reason in p.stderr, (mode, action, p)
+                    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+                done.write_bytes(prefix)
+
+            # Use a real staged refusal to reduce end without executing a command.
+            (root/'unrelated').write_bytes(b'local edit\n')
+            call(r.git, 'add', 'unrelated').check_returncode()
+            p = call(r.git, 'rebase', '--continue')
+            assert p.returncode == 1 and b'you have staged changes' in p.stderr, p
+            assert int((journal/'end').read_bytes()) == len([row for row in plan if row])-1
+            call(r.git, 'restore', '--staged', '--worktree', 'unrelated').check_returncode()
+            log = root/'exec-log'
+            if log.exists():
+                assert log.read_bytes() == b'ran\n' and pos == 2
+            before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+            for action in (['--skip'] if is_exec else []) + ['--edit-todo', '--continue']:
+                p = call(TOOLS[1], 'rebase', action)
+                assert p.returncode == 1 and b'incomplete rebase todo' in p.stderr and reason in p.stderr, p
+                assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (mode, pos, action)
+            assert (journal/'git-rebase-todo.backup').read_bytes() == backup
+            call(TOOLS[1], 'rebase', '--abort').check_returncode()
+            assert not journal.exists() and call(r.git, 'symbolic-ref', 'HEAD').stdout == b'refs/heads/topic\n'
+            assert call(r.git, 'rev-parse', 'HEAD').stdout == r.setup('rev-parse', 'topic')
+            call(r.git, 'fsck', '--strict').check_returncode()
 
 
 def progress_series(base, trace, kind, producer, mode):

@@ -214,9 +214,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             eprintln!("error: missing git-rebase-todo; save local edits and run 'git rebase --abort' to restart");
             return Ok(ExitStatus::Failure);
         };
-        if read(&dir, "drop_redundant_commits")?.is_some()
-            && read(&dir, "stopped-sha")?.is_none()
-            && super::missing::interrupted::<H>(&dir, &read(&dir, "done")?.unwrap_or_default(), &todo, true)?
+        if read(&dir, "stopped-sha")?.is_none()
+            && super::missing::interrupted::<H>(&dir, &read(&dir, "done")?.unwrap_or_default(), &todo, command)?
         {
             return Ok(ExitStatus::Failure);
         }
@@ -513,6 +512,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Ok(ExitStatus::Failure);
         }
     }
+    // The command boundary can exclude a trailing blank after update-ref.
+    let done_len = done.as_ref().map_or(0, Vec::len);
     let (journal, ids, completed) = Journal::parse(done.unwrap_or_default(), &todo, |name| {
         Id::parse(name).or_else(|_| crate::ranges::commit(ctx, &objects, name))
     })?;
@@ -605,12 +606,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
         return Ok(ExitStatus::Failure);
     }
-    if !skip
-        && !dropped
+    let history = journal.text.get(..done_len).ok_or_else(|| Error::corrupt("missing rebase history"))?;
+    // Empty-commit policy does not tell us whether a pick reached done.
+    if !dropped
         && resolved.is_none()
-        && request.redundant == super::Redundant::Drop
         && (tree == base || read(&dir, "message")?.is_some())
-        && super::missing::interrupted::<H>(&dir, journal.split(completed)?.0, &todo, false)?
+        && super::missing::interrupted::<H>(&dir, history, &todo, command)?
     {
         return Ok(ExitStatus::Failure);
     }

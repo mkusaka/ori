@@ -20,20 +20,57 @@ fn entry<H: HashKind>(line: &[u8]) -> Option<(Id<H>, &[u8])> {
     Id::<H>::from_hex(name).map(|id| (id, subject))
 }
 
-// A failed done append can remove one pick from both files. A later
+// The initial backup can use `p` even when Git expands the live program
+// to `pick`. Match everything after the verb literally, including subjects.
+fn instruction(line: &[u8]) -> Option<(&'static [u8], &[u8])> {
+    let mut fields = line.splitn(2, |&b| b == b' ');
+    let op = super::edit::command(fields.next()?)?;
+    let body = fields.next()?;
+    matches!(op, b"pick" | b"exec" | b"update-ref").then_some((op, body))
+}
+
+fn strip_program<'a>(mut backup: &'a [u8], program: &[u8]) -> Option<&'a [u8]> {
+    for line in program.split_inclusive(|&b| b == b'\n') {
+        if line == b"\n" {
+            backup = backup.strip_prefix(line)?;
+            continue;
+        }
+        let (op, body) = instruction(line)?;
+        let (expected, rest) = instruction(backup)?;
+        if op != expected {
+            return None;
+        }
+        backup = rest.strip_prefix(body)?;
+    }
+    Some(backup)
+}
+
+// A failed done append can remove one command from both files. A later
 // reader can recompute end from those same incomplete lists. Only use the
 // original linear backup as negative evidence, never as a replay program.
-pub(super) fn interrupted<H: HashKind>(dir: &std::path::Path, done: &[u8], todo: &[u8], editing: bool) -> Result<bool> {
+pub(super) fn interrupted<H: HashKind>(
+    dir: &std::path::Path,
+    done: &[u8],
+    todo: &[u8],
+    command: &[u8],
+) -> Result<bool> {
     use crate::sequence::resume::read;
     let Some(backup) = read(dir, "git-rebase-todo.backup")? else { return Ok(false) };
     // An interrupted append can leave just "p" or "pick". Counting this
     // fragment as a completed command would even satisfy the original end.
     let complete = done.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let (history, fragment) = done.split_at(complete);
-    let Some(rest) = backup.strip_prefix(history) else { return Ok(false) };
+    let Some(rest) = strip_program(&backup, history) else { return Ok(false) };
     let mut rows = rest.splitn(2, |&b| b == b'\n');
-    let (Some(pick), Some(remaining)) = (rows.next(), rows.next()) else { return Ok(false) };
-    let Some(footer) = remaining.strip_prefix(todo) else { return Ok(false) };
+    let (Some(row), Some(remaining)) = (rows.next(), rows.next()) else { return Ok(false) };
+    let Some((op, body)) = instruction(row) else { return Ok(false) };
+    if !row.starts_with(fragment)
+        && !op.starts_with(fragment)
+        && !instruction(fragment).is_some_and(|(verb, part)| op == verb && body.starts_with(part))
+    {
+        return Ok(false);
+    }
+    let Some(footer) = strip_program(remaining, todo) else { return Ok(false) };
     // Git can use a custom comment string just for the original invocation.
     // The line after the Rebase heading contains that prefix on its own.
     let Some(footer) = footer.strip_prefix(b"\n") else { return Ok(false) };
@@ -42,26 +79,31 @@ pub(super) fn interrupted<H: HashKind>(dir: &std::path::Path, done: &[u8], todo:
     let custom = lines.next().is_some_and(|prefix| {
         !prefix.is_empty() && heading.strip_prefix(prefix).is_some_and(|text| text.starts_with(b" Rebase "))
     });
-    if !(heading.starts_with(b"# Rebase ") || custom)
-        || !pick.starts_with(b"pick ")
-        || !pick.starts_with(fragment)
-        || !history
-            .split_inclusive(|&b| b == b'\n')
-            .chain(todo.split_inclusive(|&b| b == b'\n'))
-            .all(|line| line.starts_with(b"pick "))
-    {
+    if !(heading.starts_with(b"# Rebase ") || custom) {
         return Ok(false);
     }
-    let Some((id, _)) = entry::<H>(pick) else { return Ok(false) };
+    let missing = match op {
+        // Explicit skip may consume a pick, but cannot acknowledge a missing exec.
+        b"pick" if command != b"--skip" => {
+            let Some((id, _)) = entry::<H>(row) else { return Ok(false) };
+            format!("pick {id}")
+        }
+        b"exec" if !body.trim_ascii().is_empty() => "exec".to_owned(),
+        _ => return Ok(false),
+    };
     // With the original total still intact the normal editor can repair the
     // list. Otherwise replacing the backup would erase the last gap receipt.
-    if editing && fragment.is_empty() && (!history.is_empty() || read(dir, "msgnum")?.is_none()) {
-        let expected = 1 + history.iter().chain(todo).filter(|&&b| b == b'\n').count();
+    if command == b"--edit-todo" && fragment.is_empty() && (!history.is_empty() || read(dir, "msgnum")?.is_none()) {
+        let expected = 1 + [history, todo]
+            .into_iter()
+            .flat_map(|text| text.split(|&b| b == b'\n'))
+            .filter(|line| !line.is_empty())
+            .count();
         if read(dir, "end")?.as_deref() == Some(format!("{expected}\n").as_bytes()) {
             return Ok(false);
         }
     }
-    eprintln!("error: incomplete rebase todo; pick {id} is missing between done and todo");
+    eprintln!("error: incomplete rebase todo; {missing} is missing between done and todo");
     eprintln!("hint: Save your edits and inspect git-rebase-todo.backup before running 'git rebase --abort'.");
     Ok(true)
 }
