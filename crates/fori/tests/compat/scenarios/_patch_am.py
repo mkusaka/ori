@@ -121,6 +121,30 @@ def interactive(repo, client, action):
         assert not journal.exists()
 
 
+def moved_link(repo, client, placeholder):
+    from scenarios.patches import link_mail
+
+    mail = link_mail(repo, 'rename', placeholder=placeholder)
+    source = repo.root / 'pointer'
+    if not placeholder:
+        source.unlink()
+    # Neither worktree represents the indexed link as a physical symlink.
+    mail = mail.split(b'\n-- \n')[0] + (
+        b'\ndiff --git a/moved/child b/moved/child\nnew file mode 100644\n'
+        b'--- /dev/null\n+++ b/moved/child\n@@ -0,0 +1 @@\n+new\n')
+    head = repo.setup('rev-parse', 'HEAD')
+    index = (repo.root / '.git/index').read_bytes()
+    code, _, err = repo.call(client, ['am'], mail)
+    assert code == 128 and b'beyond a symbolic link' in err, err
+    assert repo.setup('rev-parse', 'HEAD') == head
+    assert (repo.root / '.git/index').read_bytes() == index
+    assert not os.path.lexists(repo.root / 'moved')
+    assert not source.is_symlink() and source.exists() == placeholder
+    if placeholder:
+        assert source.read_bytes() == b'target'
+    assert (repo.root / 'target').read_bytes() == b'keep this content\n'
+
+
 def sparse_staged_abort(repo, client):
     for name in ('in/a', 'in/b', 'out/file'):
         repo.write(name, b'base\n')
@@ -227,6 +251,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        for placeholder in (False, True):
+            moved_link(Repo(Path(directory) / f'link-{placeholder}', args.upstream, 'sha1-files'), client, placeholder)
         sparse_peer(Repo(Path(directory) / 'sparse', args.upstream, 'sha1-files'), client)
         sparse_staged_abort(Repo(Path(directory) / 'staged', args.upstream, 'sha256-reftable'), client)
         retarget(Repo(Path(directory) / 'late', args.upstream, 'sha1-files'), client)

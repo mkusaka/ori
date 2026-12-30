@@ -119,11 +119,18 @@ struct Options {
     three: bool,
     am: bool,
     refresh_failed_mail: bool,
+    no_symlinks: bool,
     mail_subject: Option<Vec<u8>>,
     favor: Favor,
     driver: Driver,
     marker_size: u16,
     style: Style,
+}
+impl Options {
+    // Only the checkout image changes; the index always records a link.
+    fn checkout_mode(&self, mode: u32) -> u32 {
+        if self.no_symlinks && mode == 0o120000 { 0o100644 } else { mode }
+    }
 }
 /// Apply only the selected @@ fragments to a single in-memory preimage.
 /// No patch pathname participates in interactive staging.
@@ -148,7 +155,7 @@ fn whitespace(value: &[u8]) -> Result<Whitespace> {
     }
 }
 fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Options, Vec<&'a OsString>)> {
-    let mut opts = Options { strip: 1, ..Default::default() };
+    let mut opts = Options { strip: 1, no_symlinks: !config.boolean("core.symlinks", true)?, ..Default::default() };
     if let Some(value) = config.get("core.whitespace") {
         opts.rules.style = space::Style::parse(value)?;
     }
@@ -415,7 +422,7 @@ fn process(
             let styles = std::iter::repeat_n((opts.rules.style, opts.favor, Driver::Auto, 7), patches.len());
             let plan =
                 prepare::<Sha1>(cwd, None, None, &mut opts, &patches, styles, |patch, _, _| Source::local(cwd, patch))?;
-            plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
+            plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts, false).map(|_| ()))?
         };
     }
     Ok((status, report))
@@ -499,14 +506,19 @@ impl Plan {
         let Source { identity: before, mode: prior, bytes: data } = source;
         if let (Some(expected), Some(actual), Some(name)) = (p.before, prior, p.old.as_deref())
             && expected != actual
-            && !opts.quiet
         {
-            writeln!(
-                self.notes,
-                "warning: {} has type {actual:o}, expected {expected:o}",
-                String::from_utf8_lossy(name)
-            )
-            .map_err(crate::output_error)?;
+            if (expected ^ actual) & 0o170000 != 0 {
+                self.problem(name, b"wrong type", opts);
+                return Ok(());
+            }
+            if !opts.quiet {
+                writeln!(
+                    self.notes,
+                    "warning: {} has type {actual:o}, expected {expected:o}",
+                    String::from_utf8_lossy(name)
+                )
+                .map_err(crate::output_error)?;
+            }
         }
         if opts.target == Target::Both
             && before.is_none()
@@ -676,7 +688,7 @@ impl Plan {
             && let Some(new) = &p.new
         {
             let name = [new.as_slice(), b".rej"].concat();
-            let expected = files::reject_target(root, &name)?;
+            let expected = files::leaf(root, &name)?;
             self.changes.push(Change {
                 name,
                 expected,
@@ -723,7 +735,7 @@ impl Plan {
         // successful replacement can create its final image directly.
         if !write || self.errors != 0 && opts.rules.whitespace == Whitespace::Error {
             for (name, data, mode) in &self.missing {
-                files::write(root, name, None, Some((data, *mode)))?;
+                files::write(root, name, None, Some((data, opts.checkout_mode(*mode))))?;
             }
         }
         io::stderr().write_all(&self.whitespace).map_err(crate::output_error)?;
@@ -973,11 +985,9 @@ fn execute<H: HashKind>(
         }
     }
     if let Some(status) = check_links(patches, |path| {
-        if target == Target::Cached {
-            Ok(cursor.get(path, 0)?.is_some_and(|entry| entry.mode == 0o120000))
-        } else {
-            files::symlink(root, path)
-        }
+        // A missing indexed source or a regular placeholder can still move a link.
+        Ok(target != Target::Worktree && cursor.get(path, 0)?.is_some_and(|entry| entry.mode == 0o120000)
+            || target != Target::Cached && files::symlink(root, path)?)
     })? {
         return Ok(status);
     }
@@ -1069,10 +1079,10 @@ fn execute<H: HashKind>(
             }
             if target == Target::Cached {
                 for change in changes.iter().filter(|c| c.reject_file) {
-                    index::worktree(root, std::slice::from_ref(change), &options.prefix, false)?;
+                    index::worktree(root, std::slice::from_ref(change), &options, false)?;
                 }
             } else {
-                index::worktree(root, changes, &options.prefix, false)?;
+                index::worktree(root, changes, &options, false)?;
             }
             Ok(())
         });

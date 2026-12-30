@@ -1228,6 +1228,120 @@ def inline_colour(r):
     yield step('diff', '--submodule=diff', '--src-prefix=old/', '--dst-prefix=new/')
 
 
+def link_mail(r, action='edit', *, placeholder=False):
+    r.write('target', b'keep this content\n')
+    path = r.root / 'pointer'
+    if action != 'add':
+        path.symlink_to('target')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    if action == 'rename':
+        path.rename(r.root / 'moved')
+    elif action == 'copy':
+        (r.root / 'second').symlink_to('target')
+    else:
+        path.unlink(missing_ok=True)
+        path.symlink_to('missing')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'change pointer')
+    if action == 'series':
+        r.setup('mv', 'pointer', 'renamed')
+        r.setup('commit', '-qm', 'rename pointer')
+        r.setup('rm', '-q', 'renamed')
+        r.setup('commit', '-qm', 'delete pointer')
+    count = 3 if action == 'series' else 1
+    mail = r.setup('format-patch', '--stdout', f'-{count}', '--find-copies-harder' if action == 'copy' else '-M')
+    if action == 'copy':
+        assert b'copy from pointer' in mail
+    if placeholder:
+        r.setup('config', 'core.symlinks', 'false')
+        path.unlink(missing_ok=True)
+    r.setup('reset', '-q', '--hard', f'HEAD~{count}')
+    return mail
+
+
+def am_link_series(r):
+    yield step('am', data=link_mail(r, 'series'))
+
+
+def am_link_copy(r):
+    yield step('am', data=link_mail(r, 'copy'))
+
+
+def am_link_occupied(r):
+    mail = link_mail(r, 'rename')
+    (r.root / 'moved').symlink_to('dangling')
+    yield step('am', data=mail)
+    yield step('am', '--abort')
+
+
+def am_link_dirty(r):
+    mail = link_mail(r)
+    path = r.root / 'pointer'
+    path.unlink()
+    path.symlink_to('local-target')
+    yield step('am', data=mail)
+    path.unlink()
+    path.symlink_to('target')
+    yield step('am', '--retry')
+
+
+def am_link_placeholder(r):
+    yield step('am', data=link_mail(r, placeholder=True))
+    yield step('ls-files', '-s', 'pointer')
+
+
+def am_link_racy(r):
+    r.setup('config', 'core.trustctime', 'false')
+    r.setup('config', 'core.checkstat', 'minimal')
+    mail = link_mail(r, placeholder=True)
+    path = r.root / 'pointer'
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b'edited')
+    os.utime(path, ns=(stamp, stamp))
+    os.utime(r.root / '.git/index', (1700000000,) * 2)
+    yield step('am', data=mail)
+    assert path.read_bytes() == b'edited' and r.setup('show', ':pointer') == b'target'
+    assert b'size: 0\t' in r.setup('ls-files', '--debug', 'pointer')
+    yield step('am', '--quit')
+
+
+def apply_link_add(r):
+    mail = link_mail(r, 'add', placeholder=True)
+    yield step('apply', data=mail)
+    (r.root / 'pointer').unlink()
+    yield step('apply', '--index', data=mail)
+
+
+def apply_link_missing(r):
+    mail = link_mail(r, placeholder=True)
+    (r.root / 'pointer').unlink()
+    yield step('apply', '--index', '--check', data=mail)
+    (r.root / 'pointer').unlink()
+    yield step('apply', '--index', data=mail)
+
+
+def apply_link_type(r):
+    mail = link_mail(r)
+    (r.root / 'pointer').unlink()
+    r.write('pointer', b'target')
+    r.setup('config', 'core.filemode', 'true')
+    yield step('apply', data=mail)
+    # Ignoring executable bits must not hide a changed file type in the index.
+    r.setup('config', 'core.filemode', 'false')
+    yield step('apply', '--index', data=mail)
+
+
+def apply_link_move(r):
+    mail = link_mail(r, 'rename')
+    yield step('apply', data=mail)
+    yield step('apply', '--cached', data=mail)
+
+
+def apply_link_copy(r):
+    yield step('apply', '--index', data=link_mail(r, 'copy'))
+
+
 def apply_operands(r):
     r.write('empty', b'')
     yield step('am', 'empty')
@@ -2333,6 +2447,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
+         'patches.am-link-series': am_link_series,
+         'patches.am-link-copy': am_link_copy,
+         'patches.am-link-occupied': am_link_occupied,
+         'patches.am-link-dirty': am_link_dirty,
+         'patches.am-link-placeholder': am_link_placeholder,
+         'patches.am-link-racy': am_link_racy,
+         'patches.apply-link-add': apply_link_add,
+         'patches.apply-link-missing': apply_link_missing,
+         'patches.apply-link-type': apply_link_type,
+         'patches.apply-link-move': apply_link_move,
+         'patches.apply-link-copy': apply_link_copy,
          'patches.apply-destination': apply_destination,
          'patches.apply-rename-preimage': apply_rename_preimage,
          'patches.apply-rename-reject': apply_rename_reject,
