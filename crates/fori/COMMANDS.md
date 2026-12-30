@@ -20,6 +20,13 @@ See [When fori refuses a command](REFUSALS.md) for examples and next steps.
 - Index writes can retain valid cache-tree entries that Git invalidates.
   The cached tree must still describe the same staged entries.
 
+### Optional path lists
+
+In `add`, `stage`, `rm` and `stash push`, a missing `--pathspec-from-file=:(optional)list`
+leaves the previous path list in effect. With no earlier list, the command behaves
+as if the option were absent. In particular, `stash push` can then save and remove
+all tracked changes. Omit `:(optional)` if the list must exist to limit the operation.
+
 ### Tracking updates after push
 
 If automatic reftable compaction fails with an I/O error while merging a

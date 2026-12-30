@@ -9,13 +9,38 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct PathFile<'a> {
-    file: Option<&'a OsStr>,
+    pub(super) file: Option<&'a OsStr>,
     pub(crate) nul: bool,
 }
 
 impl<'a> PathFile<'a> {
-    pub(crate) fn source(&mut self, file: &'a [u8]) {
-        self.file = Some(OsStr::from_bytes(file));
+    pub(crate) fn source(&mut self, ctx: &Context<'_>, value: &'a [u8]) -> Result<()> {
+        let optional = value.strip_prefix(b":(optional)");
+        let file = OsStr::from_bytes(optional.unwrap_or(value));
+        if optional.is_some() {
+            if file.is_empty() {
+                return Err(Error::invalid("empty optional pathspec filename"));
+            }
+            // Git prefixes filenames except for the stdin sentinel. Only ENOENT
+            // leaves the previous source in force; a failed stat must not widen selection.
+            let base = if file == "-" { ctx.root()? } else { &ctx.cwd };
+            let path = base.join(file);
+            if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+                return Ok(());
+            }
+        }
+        self.file = (!file.is_empty()).then_some(file);
+        Ok(())
+    }
+
+    pub(crate) fn append<'b>(
+        self,
+        ctx: &Context<'_>,
+        input: &'b mut Vec<u8>,
+        decoded: &'b mut Vec<u8>,
+        specs: &mut Vec<&'b [u8]>,
+    ) -> Result<()> {
+        super::file_paths(ctx, self.file, self.nul, input, decoded, specs)
     }
 
     pub(crate) fn option(&mut self, flag: &'a [u8], args: &mut std::slice::Iter<'a, OsString>) -> Result<bool> {
@@ -25,7 +50,9 @@ impl<'a> PathFile<'a> {
             b"--pathspec-from-file" => {
                 self.file = Some(args.next().ok_or_else(|| Error::invalid("--pathspec-from-file requires a value"))?);
             }
-            _ if let Some(file) = flag.strip_prefix(b"--pathspec-from-file=") => self.source(file),
+            _ if let Some(file) = flag.strip_prefix(b"--pathspec-from-file=") => {
+                self.file = Some(OsStr::from_bytes(file))
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -50,7 +77,7 @@ impl<'a> PathFile<'a> {
             return Ok(None);
         }
         let (mut input, mut decoded, mut specs) = (Vec::new(), Vec::new(), Vec::new());
-        super::file_paths(ctx, self.file, self.nul, &mut input, &mut decoded, &mut specs)?;
+        self.append(ctx, &mut input, &mut decoded, &mut specs)?;
         Ok(Some(specs.into_iter().map(|s| OsStr::from_bytes(s).to_owned()).collect()))
     }
 }

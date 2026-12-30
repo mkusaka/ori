@@ -124,11 +124,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let (mut menu, mut patch, mut edit, mut resolved) = (false, false, false, false);
     let (mut context, mut inter_hunk) = (-1, -1);
     let mut settings = patch::Settings::default();
-    let (mut from_file, mut chmod) = (None, None);
-    let mut nul = false;
+    let mut file = PathFile::default();
+    let mut chmod = None;
     let mut negatable = None;
     let mut args = Flags::with_dash_operand(args);
-    while let Some(arg) = args.next_with_end_of_options() {
+    loop {
+        if args.path_typo(NAMES) {
+            return Ok(ExitStatus::Usage);
+        }
+        let Some(arg) = args.next_with_end_of_options() else { break };
         let (flag, positive, inline) = match arg {
             Argument::Operand(path) => {
                 opts.paths.push(path.as_bytes());
@@ -173,7 +177,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 if flag == b"chmod" {
                     chmod = Some(value);
                 } else if flag == b"pathspec-from-file" {
-                    from_file = Some(OsStr::from_bytes(value));
+                    file.source(ctx, value)?;
                 } else if let Some(n) = fori_repo::config_integer(value).ok().and_then(|n| i32::try_from(n).ok()) {
                     if flag == b"inter-hunk-context" { inter_hunk = n } else { context = n }
                 } else {
@@ -213,7 +217,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"chmod" => chmod = None,
             // Negating the filename switch does not discard an earlier source.
             b"pathspec-from-file" => (),
-            b"pathspec-file-nul" => nul = positive,
+            b"pathspec-file-nul" => file.nul = positive,
             _ => {
                 eprintln!("error: unknown {}", label());
                 return crate::help::usage_error(b"add");
@@ -290,7 +294,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.rules = crate::sparse_checkout::Rules::open(ctx)?;
     }
     if let Some(mode) = mode {
-        if from_file.is_some() {
+        if file.file.is_some() {
             let other = if mode == patch::Mode::Edit { "--edit" } else { "--interactive/--patch" };
             return Err(Error::invalid(format!(
                 "options '--pathspec-from-file' and '{other}' cannot be used together"
@@ -307,7 +311,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || opts.ignore_removal
             || opts.refresh
             || opts.renormalize
-            || nul
+            || file.nul
             || opts.ignore_missing
             || opts.force
             || opts.verbose
@@ -333,7 +337,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         };
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
-    file_paths(ctx, from_file, nul, &mut input, &mut decoded, &mut opts.paths)?;
+    file.append(ctx, &mut input, &mut decoded, &mut opts.paths)?;
     if opts.refresh && (opts.intent || opts.renormalize || opts.chmod.is_some()) {
         return Err(Error::unsupported("combined add --refresh"));
     }

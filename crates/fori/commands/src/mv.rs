@@ -29,7 +29,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     use crate::options::Argument::{Flag, Operand};
     const NAMES: &[&[u8]] = &[b"verbose", b"dry-run", b"force", b"sparse"];
     let mut args = crate::options::Flags::with_dash_operand(args);
-    while let Some(arg) = args.next_with_end_of_options() {
+    loop {
+        if args.path_typo(NAMES) {
+            return Ok(ExitStatus::Usage);
+        }
+        let Some(arg) = args.next_with_end_of_options() else { break };
         let (flag, positive) = match arg {
             Operand(path) => {
                 paths.push(path);

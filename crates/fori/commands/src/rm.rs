@@ -25,7 +25,7 @@ struct Options {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     use crate::options::Argument::{Flag, Operand};
-    let (mut file, mut nul) = (None, false);
+    let mut file = add::PathFile::default();
     let mut words = Vec::new();
     const NAMES: &[&[u8]] = &[
         b"dry-run",
@@ -38,7 +38,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"pathspec-file-nul",
     ];
     let mut args = crate::options::Flags::with_dash_operand(args);
-    while let Some(arg) = args.next_with_end_of_options() {
+    loop {
+        if args.path_typo(NAMES) {
+            return Ok(ExitStatus::Usage);
+        }
+        let Some(arg) = args.next_with_end_of_options() else { break };
         let (flag, positive) = match arg {
             Operand(path) => {
                 words.push(path.as_bytes());
@@ -55,15 +59,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         eprintln!("error: option `pathspec-from-file' requires a value");
                         return Ok(ExitStatus::Usage);
                     };
-                    let optional = value.strip_prefix(b":(optional)");
-                    let path = std::ffi::OsStr::from_bytes(optional.unwrap_or(value));
-                    if optional.is_some() {
-                        let full = ctx.cwd.join(path);
-                        if !full.try_exists().map_err(|e| Error::io("stat", &full, e))? {
-                            continue;
-                        }
-                    }
-                    file = (!path.is_empty()).then_some(path);
+                    file.source(ctx, value)?;
                     continue;
                 }
                 if inline.is_some() {
@@ -76,7 +72,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match flag {
             b"cached" => opts.cached = positive,
             b"sparse" => opts.sparse = positive,
-            b"pathspec-file-nul" => nul = positive,
+            b"pathspec-file-nul" => file.nul = positive,
             // A negated filename option leaves an earlier source in effect.
             b"pathspec-from-file" => (),
             b"ignore-unmatch" => opts.ignore = positive,
@@ -96,7 +92,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         words.push(b".");
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
-    add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
+    file.append(ctx, &mut input, &mut decoded, &mut words)?;
     let defaults = ctx.repo.config.pathspec_defaults.resolved()?;
     let literal = defaults.literal == Some(true);
     // A literal recursive removal and a plain directory/* can both

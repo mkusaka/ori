@@ -39,6 +39,13 @@ impl<'a> Flags<'a> {
         }
     }
 
+    // Inspect the whole word once, never a cluster tail, value or literal operand.
+    pub(super) fn path_typo(&self, names: &[&[u8]]) -> bool {
+        !self.literal
+            && self.cluster.is_empty()
+            && self.args.as_slice().first().is_some_and(|word| short_typo(word.as_bytes(), names))
+    }
+
     pub(super) fn next_with_end_of_options(&mut self) -> Option<Argument<'a>> {
         match self.next()? {
             Argument::Flag(b"--end-of-options") => {
@@ -65,6 +72,16 @@ impl<'a> Flags<'a> {
             }
         }
     }
+}
+
+pub(super) fn short_typo(word: &[u8], names: &[&[u8]]) -> bool {
+    let [b'-', arg @ ..] = word else { return false };
+    if arg.len() < 3 || !(arg.starts_with(b"no-") || names.iter().any(|name| name.starts_with(arg))) {
+        return false;
+    }
+    let name = arg.split(|&b| b == b'=' || b.is_ascii_control()).next().unwrap_or_default();
+    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
+    true
 }
 
 pub(super) fn no_value(name: &[u8], positive: bool) -> Result<ExitStatus> {

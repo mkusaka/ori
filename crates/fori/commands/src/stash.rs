@@ -551,6 +551,12 @@ fn create_inner<H: HashKind>(
                         (name, positive, long.splitn(2, |&c| c == b'=').nth(1))
                     }
                     [b'-', short @ ..] if !short.is_empty() => {
+                        // -m and -U consume the suffix before Git checks for typos.
+                        if !matches!(short.first(), Some(b'm' | b'U'))
+                            && crate::options::short_typo(arg.as_bytes(), names)
+                        {
+                            return Ok(ExitStatus::Usage);
+                        }
                         cluster = short;
                         continue;
                     }
@@ -585,7 +591,7 @@ fn create_inner<H: HashKind>(
                         return Ok(ExitStatus::Usage);
                     };
                     if flag == b"pathspec-from-file" {
-                        file.source(value);
+                        file.source(ctx, value)?;
                     } else if matches!(flag, b"m" | b"message") {
                         message = value.to_vec();
                     } else if let Some(n) = fori_repo::config_integer(value).ok().and_then(|v| i32::try_from(v).ok()) {
