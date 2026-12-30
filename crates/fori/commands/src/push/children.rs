@@ -151,6 +151,7 @@ struct Command<H: HashKind> {
 #[derive(Default)]
 pub(super) struct Preview<H: HashKind> {
     required: Vec<Id<H>>,
+    pub(super) report_rejection: bool,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
     // When the child itself recurses, keep one descendant plan per URL, even if empty.
@@ -223,6 +224,11 @@ impl<H: HashKind> Preview<H> {
         self.selection(rows, advertised, preview)?;
         // Top-level URLs may have mixed results. Only child pushes owe coverage to a parent.
         if self.required.is_empty() {
+            return Ok(());
+        }
+        // A sole rejected child can run its real hooks and report failure without
+        // publishing anything. Mixed batches still have to fail during preflight.
+        if self.report_rejection && !rows.is_empty() && rows.iter().all(|r| matches!(r.decision, Decision::Reject(_))) {
             return Ok(());
         }
         let mut tips = bases.to_vec();
@@ -312,7 +318,7 @@ impl<H: HashKind> Plan<H> {
         ids: &[Id<H>],
         opts: &Options<'_, H>,
         name: &[u8],
-        specs: Vec<&[u8]>,
+        specs: Vec<Vec<u8>>,
         options: &[&[u8]],
     ) -> Result<Self> {
         if opts.depth >= 32 {
@@ -371,11 +377,17 @@ impl<H: HashKind> Plan<H> {
         modules.finish()?;
         let request = Request {
             name: name.map(<[u8]>::to_vec),
-            specs: specs.into_iter().map(<[u8]>::to_vec).collect(),
+            specs,
             options: options.iter().map(|v| v.to_vec()).collect(),
             depth: opts.depth + 1,
         };
         let mut plan = Self { tasks, checks, request };
+        if !opts.multiple
+            && opts.depth == 0
+            && let [task] = plan.tasks.as_mut_slice()
+        {
+            task.preview.report_rejection = true;
+        }
         for task in &mut plan.tasks {
             plan.request.run(ctx, task, true, true)?;
         }

@@ -1,7 +1,28 @@
-use super::{Patterns, Plan};
+use super::{Operands, Patterns, Plan};
 use fori_core::{Id, Sha1};
 use fori_net::session::push::Update;
 use std::{collections::HashMap, fs};
+
+#[test]
+fn operand_priority_and_inverse_exclusions() -> Result<(), Box<dyn std::error::Error>> {
+    let main = b"refs/heads/main";
+    let exact = b"+refs/heads/main:refs/heads/first".as_slice();
+    let other = b"refs/heads/main:refs/heads/second".as_slice();
+    let pattern = b"refs/heads/*:refs/archive/*".as_slice();
+    for (rules, target) in [
+        ([exact, pattern, other], b"refs/heads/first".as_slice()),
+        ([pattern, exact, other], b"refs/archive/*".as_slice()),
+        ([other, exact, pattern], b"refs/heads/second".as_slice()),
+    ] {
+        let mapping = Operands::parse::<Sha1>(&rules)?.lookup(main)?.unwrap();
+        assert_eq!(mapping.destination, Some(target));
+    }
+    let rules = Operands::parse::<Sha1>(&[exact, b"refs/tmp/*:refs/heads/*", b"^refs/tmp/main"])?;
+    assert!(rules.lookup(main)?.is_none());
+    let rules = Operands::parse::<Sha1>(&[pattern, b"^refs/heads/main"])?;
+    assert!(rules.lookup(main)?.is_some());
+    Ok(())
+}
 
 #[test]
 fn push_patterns_preserve_captured_namespaces() -> Result<(), Box<dyn std::error::Error>> {

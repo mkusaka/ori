@@ -717,6 +717,11 @@ fn push<'a, H: HashKind>(
     if urls.is_empty() {
         return Err(Error::invalid("no push URL"));
     }
+    if urls.len() != 1
+        && let Some(saved) = child.as_deref_mut()
+    {
+        saved.report_rejection = false;
+    }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, nested| {
         let preview = child.as_deref_mut().or(nested.recursive.as_deref_mut());
@@ -829,18 +834,18 @@ fn push_url<H: HashKind>(
     let expanded = if explicit { selections(&specs, opts.delete)? } else { Vec::new() };
     let mut singles = Vec::new();
     if explicit {
-        for spec in &expanded {
+        for (index, spec) in expanded.iter().enumerate() {
             if !patterns.parse::<H>(spec)? {
                 validate::<H>(spec)?;
                 // Only ordinary source operands participate in configured remapping.
                 let remap = matches!(spec, Cow::Borrowed(_)) && !spec.contains(&b':') && !spec.starts_with(b"+");
-                singles.push((spec.as_ref(), remap));
+                singles.push((spec.as_ref(), remap.then_some(index)));
             }
         }
     } else {
         for &spec in &specs {
             if !patterns.parse::<H>(spec)? {
-                singles.push((spec, false));
+                singles.push((spec, None));
             }
         }
     }
@@ -928,8 +933,13 @@ fn push_url<H: HashKind>(
     if let Some(spec) = default_spec
         && !patterns.parse::<H>(spec)?
     {
-        singles.push((spec, false));
+        singles.push((spec, None));
     }
+    let operands = if singles.iter().any(|(_, index)| index.is_some()) {
+        send::Operands::parse::<H>(&configured)?
+    } else {
+        send::Operands::default()
+    };
     // Porcelain selects local sources before discovery. A receiver must not
     // replace a selected tip while advertising the destination refs.
     let mut sources = Vec::with_capacity(singles.len());
@@ -1030,29 +1040,33 @@ fn push_url<H: HashKind>(
     // Git passes the effective refspecs, not the parent's selection flags.
     // In particular, --all and an unmapped mirror give children matching ':';
     // forwarding the synthetic heads wildcard would publish child-only branches.
-    let child_default;
-    let child_specs = if opts.recursion == Recursion::No {
-        None
-    } else {
-        let mut specs = specs;
+    let mut child_specs = (opts.recursion != Recursion::No).then(|| {
         if opts.all || (opts.mirror && !mapped_mirror) {
-            specs.clear();
-            specs.push(b":");
-        } else if let Some(spec) = default_spec {
-            // An explicit destination prevents the child's push rules from remapping it.
-            specs.push(if spec == head {
-                child_default = [head, b":", head].concat();
-                &child_default
-            } else {
-                spec
-            });
-        } else if opts.tags {
-            specs.push(b"refs/tags/*");
+            return vec![b":".to_vec()];
         }
-        Some(specs)
-    };
+        if let Some(spec) = default_spec {
+            return vec![if spec == head { [head, b":", head].concat() } else { spec.to_vec() }];
+        }
+        // Shorthand can consume two arguments. Keep the expanded positions,
+        // including patterns and exclusions interleaved with single operands.
+        let mut child: Vec<_> = if explicit {
+            expanded.iter().map(|spec| spec.to_vec()).collect()
+        } else {
+            specs.iter().map(|spec| spec.to_vec()).collect()
+        };
+        if opts.tags {
+            child.push(b"refs/tags/*".to_vec());
+        }
+        child
+    });
     for (source, remap) in sources {
-        plan.expand(ctx, &*refs, &advertised, source, remap.then_some(&configured))?;
+        let mapped = if let Some(index) = remap {
+            let child = child_specs.as_mut().map(|specs| &mut specs[index]);
+            operands.remap(&source, ctx, child)?
+        } else {
+            None
+        };
+        plan.expand(ctx, &*refs, &advertised, source, mapped)?;
     }
     if !opts.mirror || mapped_mirror {
         plan.patterns(&*refs, &advertised, &patterns, opts.prune && !opts.mirror)?;

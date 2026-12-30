@@ -10255,6 +10255,132 @@ def push_child_sibling(r):
     assert r.setup('rev-parse', 'origin/main') == before
 
 
+def recursive_operand(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, peer = '../parent.git', '../child.git'
+
+    def child(*args):
+        return r.setup('-C', 'sub', *args)
+
+    src, dst = 'refs/heads/main', 'refs/heads/release'
+    child('config', 'remote.origin.push', 'refs/heads/*:refs/heads/other-*')
+    before = child('rev-parse', 'main^')
+    tip = child('rev-parse', 'main')
+    mapping = src+':'+dst
+    flags, specs = [], ['main']
+    if case == 'full':
+        specs = [src]
+    elif case == 'pattern':
+        mapping = 'refs/heads/*:refs/heads/release-*'
+        dst += '-main'
+    elif case in ('force', 'reject'):
+        rival = child('commit-tree', 'HEAD^{tree}', '-m', 'independent').strip().decode()
+        child('push', '-q', 'origin', rival+':'+dst)
+        if case == 'force':
+            mapping = '+'+mapping
+    elif case == 'ambiguous':
+        child('tag', 'main', 'HEAD^')
+    elif case == 'short':
+        # Resolve the same short destination against two different advertisements.
+        dst = 'refs/tags/release'
+        child('push', '-q', 'origin', 'HEAD^:'+dst)
+        mapping = '+'+src+':release'
+    elif case in ('upstream', 'fallback'):
+        r.setup('branch', '-u', 'origin/main', 'main')
+        r.setup('config', 'push.default', 'upstream')
+        r.setup('config', 'branch.main.merge', dst)
+        mapping = 'refs/heads/x:refs/heads/y' if case == 'fallback' else None
+    elif case == 'plain':
+        mapping, dst = None, 'refs/heads/other-main'
+    elif case == 'plus':
+        specs, dst = ['+main'], src
+    elif case == 'explicit':
+        dst = 'refs/heads/explicit'
+        specs = ['main:'+dst]
+    elif case == 'ordered':
+        r.setup('config', '--add', 'remote.origin.push', 'refs/heads/*:refs/heads/first-*')
+        dst = 'refs/heads/first-main'
+    elif case == 'mixed':
+        for repo in ('.', 'sub'):
+            r.setup('-C', repo, 'branch', 'topic')
+        specs = ['topic:refs/heads/topic', '^refs/heads/private*', 'main']
+    elif case == 'packed':
+        child('pack-refs', '--all')
+        r.setup('pack-refs', '--all')
+    elif case == 'dry':
+        flags.append('--dry-run')
+    elif case in ('tags', 'tag'):
+        child('tag', 'marker')
+        r.setup('tag', 'marker')
+        if case == 'tags':
+            flags.append('--tags')
+        else:
+            child('branch', 'marker', 'HEAD^')
+            specs = ['tag', 'marker', 'main']
+    elif case == 'veto':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\nexit 8\n').chmod(0o755)
+    if mapping:
+        r.setup('config', '--add', 'remote.origin.push', mapping)
+    for repo in (parent, peer):
+        r.write(repo+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    mode = 'only' if case == 'only' else 'on-demand'
+    yield step('push', '--porcelain', '--recurse-submodules='+mode, *flags, 'origin', *specs)
+    sent = case not in ('dry', 'veto', 'reject')
+    assert (r.root/peer/'sent').exists() == sent
+    assert (r.root/parent/'sent').exists() == (sent and case not in ('only', 'short'))
+    if case != 'plain':
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/other-main')
+    if sent:
+        assert r.setup('-C', peer, 'rev-parse', dst) == tip
+    if case == 'reject':
+        assert r.setup('-C', peer, 'rev-parse', dst).strip().decode() == rival
+    if dst != src:
+        assert r.setup('-C', peer, 'rev-parse', src) == before
+    for repo in (parent, peer):
+        r.setup('-C', repo, 'fsck', '--strict')
+
+
+def operand_exclusion(r, case):
+    upstream_peer(r)
+    main, dst = 'refs/heads/main', 'refs/heads/saved'
+    rival = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'independent').strip().decode()
+    r.setup('push', '-q', '../peer', rival+':'+dst)
+    mapping = '+'+main+':'+dst
+    negative = '^'+main
+    extra = []
+    if case == 'wildcard':
+        negative = '^refs/heads/m*'
+    elif case == 'upstream':
+        r.setup('config', 'push.default', 'upstream')
+        r.setup('config', 'branch.main.remote', 'origin')
+        r.setup('config', 'branch.main.merge', 'refs/heads/track')
+    elif case == 'destination':
+        negative = '^'+dst
+    elif case != 'exact':
+        mapping = '+refs/heads/*:refs/heads/saved-*'
+        if case == 'inverse':
+            negative = '^refs/tmp/main'
+            extra = ['refs/tmp/*:refs/heads/*']
+        elif case == 'matching':
+            extra = [':']
+        elif case == 'bare':
+            extra = ['refs/heads/*']
+        elif case == 'source':
+            extra = [main]
+    for spec in (mapping, *extra, negative):
+        r.setup('config', '--add', 'remote.origin.push', spec)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main')
+    target = {'upstream': 'refs/heads/track', 'destination': dst, 'forward': dst+'-main'}.get(case, main)
+    assert r.setup('-C', '../peer', 'rev-parse', target) == r.setup('rev-parse', 'main')
+    if target != dst:
+        assert r.setup('-C', '../peer', 'rev-parse', dst).strip().decode() == rival
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def recursive_selection(r, case):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -13958,6 +14084,35 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-source-duplicate': lambda r: push_child_source(r, 'duplicate'),
          'push.child-source-only': lambda r: push_child_source(r, 'only'),
          'push.child-source-dry': lambda r: push_child_source(r, 'dry'),
+         'push.operand-exclude-exact': lambda r: operand_exclusion(r, 'exact'),
+         'push.operand-exclude-wildcard': lambda r: operand_exclusion(r, 'wildcard'),
+         'push.operand-exclude-upstream': lambda r: operand_exclusion(r, 'upstream'),
+         'push.operand-exclude-destination': lambda r: operand_exclusion(r, 'destination'),
+         'push.operand-exclude-forward': lambda r: operand_exclusion(r, 'forward'),
+         'push.operand-exclude-inverse': lambda r: operand_exclusion(r, 'inverse'),
+         'push.operand-exclude-matching': lambda r: operand_exclusion(r, 'matching'),
+         'push.operand-exclude-bare': lambda r: operand_exclusion(r, 'bare'),
+         'push.operand-exclude-source': lambda r: operand_exclusion(r, 'source'),
+         'push.operand-exact': lambda r: recursive_operand(r, 'exact'),
+         'push.operand-full': lambda r: recursive_operand(r, 'full'),
+         'push.operand-pattern': lambda r: recursive_operand(r, 'pattern'),
+         'push.operand-force': lambda r: recursive_operand(r, 'force'),
+         'push.operand-reject': lambda r: recursive_operand(r, 'reject'),
+         'push.operand-ambiguous': lambda r: recursive_operand(r, 'ambiguous'),
+         'push.operand-short': lambda r: recursive_operand(r, 'short'),
+         'push.operand-upstream': lambda r: recursive_operand(r, 'upstream'),
+         'push.operand-fallback': lambda r: recursive_operand(r, 'fallback'),
+         'push.operand-plain': lambda r: recursive_operand(r, 'plain'),
+         'push.operand-plus': lambda r: recursive_operand(r, 'plus'),
+         'push.operand-explicit': lambda r: recursive_operand(r, 'explicit'),
+         'push.operand-ordered': lambda r: recursive_operand(r, 'ordered'),
+         'push.operand-mixed': lambda r: recursive_operand(r, 'mixed'),
+         'push.operand-packed': lambda r: recursive_operand(r, 'packed'),
+         'push.operand-only': lambda r: recursive_operand(r, 'only'),
+         'push.operand-dry': lambda r: recursive_operand(r, 'dry'),
+         'push.operand-tags': lambda r: recursive_operand(r, 'tags'),
+         'push.operand-tag': lambda r: recursive_operand(r, 'tag'),
+         'push.operand-veto': lambda r: recursive_operand(r, 'veto'),
          'push.selection-all': lambda r: recursive_selection(r, 'all'),
          'push.selection-branches': lambda r: recursive_selection(r, 'branches'),
          'push.selection-all-only': lambda r: recursive_selection(r, 'all-only'),

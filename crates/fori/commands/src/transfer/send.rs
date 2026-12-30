@@ -26,6 +26,14 @@ fn local_head(name: &[u8]) -> bool {
     name.strip_prefix(b"refs/").is_some_and(|tail| tail.contains(&b'/'))
 }
 
+fn inverse(spec: Spec<'_>) -> Result<Spec<'_>> {
+    Ok(Spec {
+        source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
+        destination: Some(spec.source),
+        mode: spec.mode,
+    })
+}
+
 /// Explicit updates reserve their destinations before patterns are matched.
 /// Matching `:` is the fallback in both directions, regardless of argument order.
 #[derive(Default)]
@@ -106,11 +114,7 @@ impl<'a> Patterns<'a> {
         let start = sources.len();
         let mut first_outside = false;
         for spec in &self.maps {
-            let reverse = Spec {
-                source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
-                destination: Some(spec.source),
-                mode: spec.mode,
-            };
+            let reverse = inverse(*spec)?;
             if !reverse.matches(dest) {
                 continue;
             }
@@ -286,24 +290,110 @@ impl<H: HashKind> Plan<H> {
         self.rows.push(row);
         Ok(())
     }
+}
 
-    // builtin/push.c:refspec_append_mapped. Explicit source-only names
-    // select a single mapping, never all branches matching that wildcard.
-    fn remap(name: &[u8], configured: &[&[u8]], ctx: &Context<'_>) -> Result<Option<(Vec<u8>, bool)>> {
-        if !name.starts_with(b"refs/") {
-            return Ok(None);
-        }
-        for raw in configured {
-            if !raw.contains(&b':') || matches!(*raw, b":" | b"+:") {
+// Source-only operands query configured mappings in declaration order. A
+// source without a destination participates in exclusion, not forwarding.
+#[derive(Default)]
+pub(crate) struct Operands<'a> {
+    wildcards: Vec<Spec<'a>>,
+    exact: HashMap<&'a [u8], (usize, Spec<'a>)>,
+    rules: Patterns<'a>,
+    direct: HashSet<&'a [u8]>,
+}
+
+impl<'a> Operands<'a> {
+    pub(crate) fn parse<H: HashKind>(configured: &[&'a [u8]]) -> Result<Self> {
+        let mut result = Self::default();
+        let negatives = configured.iter().any(|raw| raw.starts_with(b"^"));
+        for &raw in configured {
+            let value = raw.strip_prefix(b"+").unwrap_or(raw);
+            if value == b":" {
+                result.rules.parse::<H>(raw)?;
                 continue;
             }
-            let spec = Spec::fetch(raw)?;
-            if spec.matches(name) && spec.destination.is_some() {
-                let mut destination = Vec::new();
-                spec.expand_pattern(name, &mut destination)?;
-                RefName::new(&destination)?;
-                return Ok(Some((destination, spec.mode == Mode::Force)));
+            let Some(at) = value.iter().rposition(|&b| b == b':') else {
+                if negatives && !result.rules.parse::<H>(raw)? {
+                    result.direct.insert(value);
+                }
+                continue;
+            };
+            let source = &value[..at];
+            if source.contains(&b'*') {
+                let spec = Spec::fetch(raw)?;
+                result.wildcards.push(spec);
+                if negatives {
+                    result.rules.maps.push(spec);
+                }
+            } else if source.starts_with(b"refs/") {
+                // Exact names need only compete with wildcards declared before them.
+                let spec = Spec {
+                    source,
+                    destination: Some(&value[at + 1..]),
+                    mode: if raw == value { Mode::Normal } else { Mode::Force },
+                };
+                result.exact.entry(source).or_insert((result.wildcards.len(), spec));
             }
+        }
+        Ok(result)
+    }
+
+    // refspec_find_negative_match checks the inverses of *all* positive rules,
+    // not just the first forward mapping or its final destination.
+    fn excluded(&self, name: &[u8]) -> Result<bool> {
+        if (self.direct.contains(name) || self.exact.contains_key(name) || self.rules.matching.is_some())
+            && self.rules.excluded(name)
+        {
+            return Ok(true);
+        }
+        let mut source = Vec::new();
+        for &spec in &self.rules.maps {
+            let reverse = inverse(spec)?;
+            if reverse.matches(name) {
+                source.clear();
+                reverse.expand_pattern(name, &mut source)?;
+                if self.rules.excluded(&source) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Option<Spec<'a>>> {
+        if self.excluded(name)? {
+            return Ok(None);
+        }
+        let exact = self.exact.get(name);
+        let limit = exact.map_or(self.wildcards.len(), |&(index, _)| index);
+        Ok(self.wildcards[..limit]
+            .iter()
+            .copied()
+            .find(|spec| spec.matches(name))
+            .or_else(|| exact.map(|&(_, spec)| spec)))
+    }
+
+    pub(crate) fn remap<H: HashKind>(
+        &self,
+        input: &Source<'_, H>,
+        ctx: &Context<'_>,
+        child: Option<&mut Vec<u8>>,
+    ) -> Result<Option<(Vec<u8>, bool)>> {
+        let name = input.full.as_deref().unwrap_or(input.src);
+        if !input.named || !name.starts_with(b"refs/") {
+            return Ok(None);
+        }
+        if let Some(spec) = self.lookup(name)? {
+            let mut destination = Vec::new();
+            spec.expand_pattern(name, &mut destination)?;
+            RefName::new(&destination)?;
+            let force = spec.mode == Mode::Force;
+            if let Some(child) = child {
+                // Propagate the literal mapping before each peer resolves its destination.
+                let prefix = if force { b"+".as_slice() } else { b"" };
+                *child = [prefix, name, b":", &destination].concat();
+            }
+            return Ok(Some((destination, force)));
         }
         if matches!(ctx.repo.config.get("push.default"), Some(b"upstream" | b"tracking"))
             && let Some(branch) = name.strip_prefix(b"refs/heads/")
@@ -315,12 +405,19 @@ impl<H: HashKind> Plan<H> {
                 && targets.next().is_none()
             {
                 RefName::qualified(target)?;
+                if let Some(child) = child {
+                    // Unlike a configured mapping, upstream keeps the operand's spelling.
+                    child.push(b':');
+                    child.extend_from_slice(target);
+                }
                 return Ok(Some((target.to_vec(), false)));
             }
         }
         Ok(None)
     }
+}
 
+impl<H: HashKind> Plan<H> {
     pub(crate) fn mirror(
         &mut self,
         refs: &dyn RefStore<H>,
@@ -616,7 +713,7 @@ impl<H: HashKind> Plan<H> {
         refs: &dyn RefStore<H>,
         remote: &HashMap<&[u8], Id<H>>,
         input: Source<'_, H>,
-        remap: Option<&[&[u8]]>,
+        mapped: Option<(Vec<u8>, bool)>,
     ) -> Result<()> {
         let Source { src, dst, full, id, force, .. } = input;
         let source = full.as_deref().unwrap_or(src);
@@ -636,10 +733,6 @@ impl<H: HashKind> Plan<H> {
         }
         // A configured mapping for a single operand becomes an explicit
         // refspec: resolve its destination against the peer, not as a fetch.
-        let mapped = match remap {
-            Some(configured) => Self::remap(source, configured, ctx)?,
-            None => None,
-        };
         let dst = mapped.as_ref().map_or(dst.unwrap_or(base), |(name, _)| name.as_slice());
         let target = match ref_match(dst, |name| {
             Ok((remote.contains_key(name) || self.claimed.contains(name)).then_some(()))
