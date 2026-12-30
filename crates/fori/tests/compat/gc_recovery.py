@@ -64,6 +64,7 @@ def schedule(native, git, pins):
     selected = [e for e in native if e[0] == 'write' and (8 <= e[1] <= 23 or e[1] in SERVER)]
     check(len(selected) == 18 and all(peers[e] for e in selected), 'missing GC counterpart')
     check({e for e, peer in peers.items() if not peer} == set(pins) and len(pins) == 2, 'unverified private writes')
+    check_pairs(selected, peers, phases)
     for event in selected + pins:
         other = peers[event]
         faults = [(errno.EIO, False), (errno.ENOSPC, False)]
@@ -71,6 +72,19 @@ def schedule(native, git, pins):
             faults.append((errno.ENOSPC, True))
         for error, full in faults:
             yield (*event, error), (*other, error) if other else None, full, phases[event]
+
+
+def check_pairs(selected, peers, phases):
+    # Only the three writes of a single native manifest share a Git trial.
+    groups = {}
+    for event in selected:
+        groups.setdefault(peers[event], []).append(event)
+    for peer, events in groups.items():
+        if peer[2] == gc_faults.LOCK:
+            check(len(events) == 3 and all(e[2] == gc_faults.LOCK and phases[e] == phases[events[0]] for e in events),
+                  ('wrong Git manifest group', peer, events))
+        else:
+            check(len(events) == 1 and events[0][2] != gc_faults.LOCK, ('reused Git write', peer, events))
 
 
 def stopped(proc, site, phase, before, actual, clean):
@@ -91,13 +105,66 @@ def stopped(proc, site, phase, before, actual, clean):
     check(expiry.non_tables(actual) == expected, 'unexpected output before recovery')
 
 
-def completed(repo, image):
+def completed(repo, image, *, failed_packs=False):
     # Compression is not fixed. Require the exact advertised pack, then compare its membership.
     pack, = repo.packs.glob('*.pack')
     fields = expiry.non_tables(image)
-    mode, data = fields.pop('repo/.git/objects/info/packs')
-    check(data == f'P {pack.name}\n\n'.encode(), 'wrong advertised pack')
+    key = 'repo/.git/objects/info/packs'
+    if failed_packs:
+        check(key not in fields, 'published failed pack advertisement')
+        mode = None
+    else:
+        mode, data = fields.pop(key)
+        check(data == f'P {pack.name}\n\n'.encode(), 'wrong advertised pack')
     return fields, mode, upkeep.result(repo)
+
+
+def git_layers(clean, phase):
+    # A failed append leaves that log live. Compaction failures leave the
+    # append installed; a subsequent append can compact the whole suffix.
+    action, published = phase
+    end = published[-1][1]
+    skip = None
+    if action == 'append':
+        check(end in (5, 6), ('unexpected interrupted append', phase))
+        skip = retry_tables.LOGS[end - 4]
+        ranges = gc_faults.BASE + ((5, 6),)
+    elif action == 'compact' and end == 7:
+        ranges = published
+    else:
+        check((action, end) in (('compact', 6), ('objects', 7)), ('unexpected expiry counterpart', phase))
+        ranges = gc_faults.BASE + ((5, 7),)
+    first, retry = retry_tables.gc(clean, ranges, skipped=skip)
+    repaired = first if skip else retry_tables.parts(clean)
+    return first, repaired, retry
+
+
+def check_layers(clean, physical, expected, stage):
+    mode, names = clean[retry_tables.LIST]
+    bits = clean[retry_tables.ROOT + names.decode().splitlines()[0]][0]
+    check(physical == (mode, [(bits, layer) for layer in expected]),
+          ('wrong Git input layers', stage, expiry.ranges(physical), [layer['range'] for layer in expected]))
+
+
+def git_outputs(proc, site, outputs, actual):
+    fields, mode, result = outputs
+    expected = fields.copy()
+    if site[1] in (23, 25):
+        target = SERVER[29 if site[1] == 23 else 30]
+        check(site[2] == '.git/'+target+'_#', ('wrong Git server site', site))
+        message = f'error: unable to update .git/{target}: {os.strerror(site[3])}'.encode()
+        if site[1] == 23:
+            del expected['repo/.git/info/refs']
+        else:
+            mode = None
+    else:
+        message = b'error: failed to run reflog'
+    check(proc.returncode == 0 and proc.stderr.splitlines() == [message],
+          ('unexpected Git GC diagnostic', site, proc.returncode, proc.stderr[:200]))
+    if actual[:2] != (expected, mode) or actual[2][:4] != result[:4]:
+        changed = sorted(k for k in expected.keys() | actual[0].keys() if expected.get(k) != actual[0].get(k))
+        raise AssertionError(('wrong Git GC output', site, changed, 'pack mode', actual[1], mode,
+                              'membership differs', actual[2][:4] != result[:4]))
 
 
 def next_gc(copy, command, data, first, algo):
@@ -142,13 +209,15 @@ def run(base, algo):
           'different clean GC results')
     server_controls(trace, control)
 
-    def recover(directory, repo, expired, visible):
+    def recover(directory, repo, expired, visible, layers):
         first = writers.retry_state(repo, algo)
         expected = initial[:2] + (visible, initial[3])
         repaired = late.maintenance(directory, repo, algo, names, expected)
         if repo.exe == FORI:
             expiry.check_passes(seed_stack, repaired, expired)
             check(expiry.ranges(repaired) == ((1, 4), (5, 4 + len(expired))), 'wrong repaired prefix')
+        else:
+            check_layers(reference, repaired, layers[1], 'maintenance')
         recovered = []
         for i, tool in enumerate((GIT, FORI)):
             copy = Repo(directory / f'next-{i}', tool, {}, True, seed=repo)
@@ -157,6 +226,8 @@ def run(base, algo):
             physical, _, _ = expiry.inspect(copy, held, initial, names, original, complete=True)
             if repo.exe == FORI:
                 expiry.check_passes(seed_stack, physical, expired, retry=True)
+            else:
+                check_layers(reference, physical, layers[2], 'next GC')
             fields, mode, result = completed(copy, writers.retry_state(copy, algo))
             check((fields, mode) == outputs[:2] and result[:4] == outputs[2][:4], 'unexpected output after recovery')
             recovered.append((physical, result))
@@ -179,16 +250,23 @@ def run(base, algo):
                     check(loose and late.loose_inputs(repo) == loose and not list(repo.packs.iterdir()),
                           'object change before pack publication')
             else:
-                check(result.returncode == 0, ('unexpected counterpart status', result.returncode))
+                actual = completed(repo, writers.retry_state(repo, algo), failed_packs=site[1] == 25)
+                git_outputs(result, site, outputs, actual)
+                repo.git('commit-graph verify')
             physical, expired, visible = expiry.inspect(repo, held, initial, names, original, complete=False)
             check(len(set(visible.values())) == 1, 'different visible logs')
+            layers = None
             if tool == FORI:
                 expiry.check_publication(phase[1], physical, site, tables, seed_stack)
                 expiry.check_passes(seed_stack, physical, expired)
+            else:
+                layers = git_layers(reference, phase)
+                expiry.check_publication(tuple(layer['range'] for layer in layers[0]), physical, site, tables, seed_stack)
+                check_layers(reference, physical, layers[0], 'first GC')
             if private:
                 late.interrupted_pin(directory, repo, algo, names, initial, original, seed_stack, clean, baseline, held, expired)
             else:
-                recover(directory, repo, expired, visible['expected'])
+                recover(directory, repo, expired, visible['expected'], layers)
 
     checked = set()
     stops = private = 0
@@ -203,7 +281,7 @@ def run(base, algo):
         else:
             private += 1
             print('GC recovery no Git counterpart, recovery verified', site, 'full', full, flush=True)
-    check((stops, private) == (36, 6), 'incomplete GC recovery schedule')
+    check((stops, private, len(checked)) == (36, 6, 20), 'incomplete GC recovery schedule')
     print('GC recovery counts stops', stops, 'private', private, flush=True)
 
 

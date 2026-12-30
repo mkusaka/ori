@@ -101,6 +101,105 @@ class Expiry(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'wrong server information'):
             recovery.stopped(proc, site, phase, self.initial, actual, clean)
 
+    def test_only_list_writes_in_the_same_phase_can_share_a_git_injection(self):
+        import gc_recovery as recovery
+        draft = 'write', 8, gc.TMP
+        manifest = [('write', n, gc.LOCK) for n in (9, 10, 11)]
+        selected = [draft, *manifest]
+        peer = 'write', 7, gc.LOCK
+        peers = dict.fromkeys(manifest, peer) | {draft: ('write', 5, 'draft')}
+        phases = dict.fromkeys(selected, ('append', gc.BASE + ((5, 5),)))
+        recovery.check_pairs(selected, peers, phases)
+        changed = phases | {manifest[-1]: ('compact', gc.BASE + ((5, 5), (6, 6)))}
+        with self.assertRaisesRegex(AssertionError, 'wrong Git manifest group'):
+            recovery.check_pairs(selected, peers, changed)
+        with self.assertRaisesRegex(AssertionError, 'wrong Git manifest group'):
+            recovery.check_pairs(selected[:-1], peers, phases)
+        with self.assertRaisesRegex(AssertionError, 'reused Git write'):
+            recovery.check_pairs(selected, peers | {manifest[0]: peers[draft]}, phases)
+
+    def test_git_append_failure_skips_one_name_without_consuming_its_index(self):
+        import gc_recovery as recovery
+        head, keep, main = tables.LOGS
+        for end, failed, survivor in ((5, keep, main), (6, main, keep)):
+            with self.subTest(failed=failed):
+                phase = 'append', gc.BASE + ((5, end),)
+                first, repaired, retry = recovery.git_layers(self.clean, phase)
+                self.assertEqual(first, repaired)
+                self.assertEqual(first[0], self.old)
+                self.assertEqual(first[1]['range'], (5, 6))
+                deleted = {k for k in self.old if isinstance(k, tuple) and k[1] != failed}
+                self.assertEqual({k for k, v in first[1].items() if v is None}, deleted)
+                self.assertEqual({k for k, v in first[1].items() if isinstance(k, tuple) and v},
+                                 {('log', head, 5), ('log', survivor, 6)})
+                self.assertEqual([row['range'] for row in retry], [(1, 6), (7, 9)])
+                old, = [k for k in self.old if isinstance(k, tuple) and k[1] == failed]
+                self.assertEqual(retry[0][old], self.old[old])
+                self.assertIsNone(retry[1][old])
+                for index, name in enumerate(tables.LOGS, 7):
+                    self.assertEqual(retry[1]['log', name, index][-1], b'\n')
+        # The original native predictor still requires a prefix, not a skipped name.
+        wrong, _, _ = recovery.git_layers(self.clean, ('append', gc.BASE + ((5, 5),)))
+        with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
+            gc.check_image(self.clean, tables.assemble(self.clean, wrong) | {'references': {}}, gc.BASE + ((5, 6),))
+        with self.assertRaisesRegex(RuntimeError, 'unexpected skipped expiry'):
+            tables.gc(self.clean, gc.BASE + ((5, 7),), skipped=keep)
+
+    def test_git_compaction_boundary_and_both_recovery_images(self):
+        import gc_recovery as recovery
+        early = 'compact', gc.BASE + ((5, 5), (6, 6))
+        late = 'compact', gc.BASE + ((5, 6), (7, 7))
+        clean = tables.parts(self.clean)
+        self.assertEqual(recovery.git_layers(self.clean, early)[:2], (clean, clean))
+        first, repaired, retry = recovery.git_layers(self.clean, late)
+        self.assertEqual([row['range'] for row in first], list(late[1]))
+        self.assertEqual(first[-1]['log', tables.LOGS[2], 7][-1], b'')
+        self.assertEqual(repaired, clean)
+        self.assertEqual([row['range'] for row in retry], [(1, 10)])
+
+        def physical(layers):
+            return 420, [(420, layer) for layer in layers]
+
+        for stage, layers in enumerate((first, repaired, retry)):
+            recovery.check_layers(self.clean, physical(layers), layers, stage)
+            for wrong in (first, repaired, retry):
+                if wrong != layers:
+                    with self.assertRaisesRegex(AssertionError, 'wrong Git input layers'):
+                        recovery.check_layers(self.clean, physical(wrong), layers, stage)
+            mode, rows = physical(layers)
+            key = next(k for k in layers[-1] if isinstance(k, tuple))
+            damaged = layers[-1].copy()
+            del damaged[key]
+            for wrong in ((mode+1, rows), (mode, rows[:-1]+[(mode+1, layers[-1])]),
+                          (mode, rows[:-1]+[(mode, damaged)])):
+                with self.assertRaisesRegex(AssertionError, 'wrong Git input layers'):
+                    recovery.check_layers(self.clean, wrong, layers, stage)
+
+    def test_git_first_gc_cannot_rely_on_next_gc_to_restore_outputs(self):
+        import gc_recovery as recovery
+        refs, graph = 'repo/.git/info/refs', 'repo/.git/objects/info/commit-graph'
+        files = {refs: (420, b'refs'), graph: (292, b'graph')}
+        pack = ([], [[b'object']], ['.pack', '.rev'], [], 2)
+        outputs = files, 420, pack
+        for n, target in ((7, 'reftable/tables.list.lock'), (23, 'info/refs_#'), (25, 'objects/info/packs_#')):
+            site = 'write', n, '.git/'+target, errno.EIO
+            message = (b'error: failed to run reflog' if n == 7 else
+                       b'error: unable to update .git/'+target[:-2].encode()+b': '+os.strerror(errno.EIO).encode())
+            actual = files.copy()
+            if n == 23:
+                del actual[refs]
+            mode = None if n == 25 else 420
+            result = SimpleNamespace(returncode=0, stderr=message+b'\n')
+            recovery.git_outputs(result, site, outputs, (actual, mode, pack))
+            for bad in (b'', message+b'\n'+message, message+b' extra'):
+                with self.assertRaisesRegex(AssertionError, 'unexpected Git GC diagnostic'):
+                    recovery.git_outputs(SimpleNamespace(returncode=0, stderr=bad), site, outputs, (actual, mode, pack))
+            for image in (({k: v for k, v in actual.items() if k != graph}, mode, pack),
+                          (actual | {refs: (420, b'wrong')}, mode, pack), (actual, 384, pack),
+                          (actual, mode, ([], [[]], ['.pack', '.rev'], [], 2))):
+                with self.assertRaisesRegex(AssertionError, 'wrong Git GC output'):
+                    recovery.git_outputs(result, site, outputs, image)
+
     def test_advertisement_must_name_the_installed_pack(self):
         import gc_recovery as recovery
         with TemporaryDirectory() as td, patch.object(recovery.upkeep, 'result', return_value='membership'):
@@ -109,6 +208,9 @@ class Expiry(unittest.TestCase):
             key = 'repo/.git/objects/info/packs'
             image = {key: (420, b'P pack-one.pack\n\n')}
             self.assertEqual(recovery.completed(repo, image), ({}, 420, 'membership'))
+            self.assertEqual(recovery.completed(repo, {}, failed_packs=True), ({}, None, 'membership'))
+            with self.assertRaisesRegex(AssertionError, 'published failed pack advertisement'):
+                recovery.completed(repo, image, failed_packs=True)
             with self.assertRaisesRegex(AssertionError, 'wrong advertised pack'):
                 recovery.completed(repo, {key: (420, b'P pack-other.pack\n\n')})
 

@@ -72,7 +72,7 @@ def bisect(clean, ranges, split):
     return [layer(*bounds) for bounds in ranges], complete(ranges[-1][1] - 5 + 1, split)
 
 
-def gc(clean, ranges):
+def gc(clean, ranges, *, skipped=None):
     # Expiry skips zero/zero existence markers and writes a new one for each
     # empty log. Only actual log entries get deletion records. Compaction
     # terminates marker messages with LF and removes bottom-level deletions.
@@ -90,12 +90,19 @@ def gc(clean, ranges):
     markers = {('log', name, n): marker for n, name in enumerate(LOGS, 5)}
     if expiry != header | {'range': (5, 7)} | tombstones | markers:
         raise RuntimeError('incorrect GC markers or tombstones')
+    # A failed Git append does not consume an index. Later logs can still
+    # expire, leaving a hole in the names, not in the update numbers.
+    first_pass = LOGS
+    if skipped is not None:
+        if skipped not in LOGS[1:] or ranges != ((1, 4), (5, 6)):
+            raise RuntimeError('unexpected skipped expiry')
+        first_pass = tuple(name for name in LOGS if name != skipped)
     before = [base]
     bottom = base | {'range': (1, end)}
     for start, last in ranges[1:]:
         part = header | {'range': (start, last)}
         for n in range(start, last + 1):
-            name = LOGS[n - 5]
+            name = first_pass[n - 5]
             for key in live:
                 if key[1] == name:
                     part[key] = None
