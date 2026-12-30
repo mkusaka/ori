@@ -4008,6 +4008,96 @@ def stream_exit(r):
             yield step('diff-tree', '--stdin', '--exit-code', *flags, data=data)
 
 
+def stream_separate(r):
+    merge, left, right = width_merge(r)
+    data = requests(merge, 'literal', left, right, merge)
+    for flags in (('--raw',), ('--name-status', '-z'), ('--stat', '-p'), ('--numstat',), ('-s',),
+                  ('--no-commit-id', '--name-only'), ('--line-prefix=Q', '--summary', '-p')):
+        yield step('diff-tree', '--stdin', '-m', *flags, data=data)
+        yield step('diff-tree', '--stdin', '-m', '--format=%s', *flags, data=data)
+
+
+def stream_combined(r):
+    merge, left, right = width_merge(r)
+    trees = r.setup('rev-parse', left + '^{tree}', right + '^{tree}').decode().splitlines()
+    data = requests(merge, 'literal', ' '.join(trees), left, merge)
+    for mode in ('-c', '--cc'):
+        for flags in ((), ('--raw', '-z'), ('--stat', '-p'), ('--numstat', '-p'), ('--name-status', '-z'),
+                      ('--line-prefix=Q', '--raw', '-p'), ('-s',), ('--no-commit-id', '--name-only')):
+            yield step('diff-tree', '--stdin', mode, *flags, data=data)
+            yield step('diff-tree', '--stdin', mode, '--format=%s', *flags, data=data)
+
+
+def stream_merge_search(r):
+    merge, left, right = searched_merge(r)
+    data = requests(merge, left + ' ' + merge + ' ' + right, 'literal', merge)
+    for mode in ('-m', '-c', '--cc'):
+        for flags in (('-Sneedle', '--stat'), ('-Gnew', '--pickaxe-all', '--stat', '-p'),
+                      ('--raw', '--diff-filter=A'), ('--name-status', '-Sabsent'), ('--always', '-Sabsent', '-s')):
+            yield step('diff-tree', '--stdin', mode, '--format=%s', *flags, data=data)
+
+
+def stream_merge_copies(r):
+    merge, left, right = copied_merge(r, unchanged=True)
+    data = requests(merge, 'literal', merge + ' ' + right + ' ' + left)
+    for mode in ('-c', '--cc'):
+        for flags in (('--raw', '-z'), ('--stat', '-p'), ('--name-status', '--diff-filter=C'),
+                      ('--line-prefix=Q', '--numstat', '-z')):
+            yield step('diff-tree', '--stdin', mode, '-C', '-C', '--combined-all-paths', *flags, data=data)
+    yield step('diff-tree', '--stdin', '-m', '--combined-all-paths', '--raw', data=data)
+
+
+def stream_merge_advice(r):
+    merge, left, right = limit_merge(r, 5, 3)
+    for mode in ('-m', '-c'):
+        for limit in ('-l1', '-l3'):
+            yield step('diff-tree', '--stdin', mode, '-M', limit, '--stat', data=requests(merge))
+            # The last parent in each request determines its limit, then the
+            # stream retains the largest request value in either order.
+            swapped = merge + ' ' + right + ' ' + left
+            natural = merge + ' ' + left + ' ' + right
+            for data in (requests(merge, swapped), requests(swapped, 'literal', natural)):
+                yield step('diff-tree', '--stdin', mode, '-M', limit, '--raw', data=data)
+
+
+def stream_merge_empty_side(r):
+    left = detection_commit(r, {'a': b'left\n'})
+    right = detection_commit(r, {'a': b'right\n'})
+    merge = detection_commit(r, {'a': b'right\n'}, left, right)
+    r.setup('reset', '--hard', merge)
+    for order in ((left, right), (right, left)):
+        data = requests(' '.join((merge, *order)))
+        for mode in ('-m', '-c', '--cc'):
+            for flags in (('--name-status', '--exit-code'), ('--always', '--format=%s', '--stat', '-p'),
+                          ('--always', '--no-commit-id', '--name-only'), ('--always', '--raw', '--', 'absent')):
+                yield step('diff-tree', '--stdin', mode, *flags, data=data)
+
+
+def stream_octopus(r):
+    def record(value, *parents):
+        return detection_commit(r, {'a': value, 'dir/f': value}, *parents)
+
+    a, b, c = (record(value) for value in (b'one\n', b'two\n', b'three\n'))
+    merge = record(b'result\n', a, b, c)
+    r.setup('reset', '--hard', merge)
+    data = requests(merge, 'literal', ' '.join((a, c, b, merge)))
+    for mode in ('-m', '-c', '--cc'):
+        for flags in (('--raw',), ('--stat', '-p'), ('-r', '--name-only', '-z'), ('-s', '--format=%s')):
+            yield step('diff-tree', '--stdin', mode, *flags, data=data)
+
+
+def stream_parent_replacements(r):
+    merge, left, right = width_merge(r)
+    one = merge + ' ' + left
+    two = left + ' ' + right + ' ' + merge
+    data = requests(one, 'literal', right, merge, two, left, merge + ' ' + right, merge, left)
+    for mode in ((), ('-m',), ('-c',), ('--cc',)):
+        for flags in (('--name-status', '--format=%s'), ('-p', '--stat'), ('--always', '--raw', '-z')):
+            yield step('diff-tree', '--stdin', *mode, *flags, data=data)
+    # A later invocation must see the commit's original parents.
+    yield step('diff-tree', '--stdin', '-c', '--name-status', data=requests(merge, left))
+
+
 def stream_attributes(r):
     attr_sources(r)
     r.setup('commit', '-qm', 'copy')
@@ -5901,6 +5991,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-subjects': stream_subjects,
          'patches.stream-exit': stream_exit,
          'patches.stream-attributes': stream_attributes,
+         'patches.stream-separate': stream_separate,
+         'patches.stream-combined': stream_combined,
+         'patches.stream-merge-search': stream_merge_search,
+         'patches.stream-merge-copies': stream_merge_copies,
+         'patches.stream-merge-advice': stream_merge_advice,
+         'patches.stream-merge-empty-side': stream_merge_empty_side,
+         'patches.stream-octopus': stream_octopus,
+         'patches.stream-parent-replacements': stream_parent_replacements,
          'patches.diff-stream-widths': diff_stream_widths,
          'patches.diff-config-widths': diff_config_widths,
          'patches.filesystem-widths': filesystem_widths,

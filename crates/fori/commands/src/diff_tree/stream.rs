@@ -1,9 +1,10 @@
 //! `diff-tree --stdin` multiplexes object requests and literal lines. Use one
 //! store and renderer for the stream, flushing each record independently.
-use super::{AttrWalk, Batches, Command, DisplayTrees, Header, Options, Output, Queue, Render, gitlinks, top_level};
+use super::{AttrWalk, Command, DisplayTrees, Header, Options, Output, gitlinks, top_level};
 use crate::{Context, ExitStatus, output_error, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::Commit;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -14,6 +15,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut paths = false;
     let mut subject = false;
     let mut quick = false;
+    let mut all_paths = false;
     for arg in args {
         if paths {
             flags.push(arg.clone());
@@ -36,6 +38,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--stdin" => (),
             b"--always" => always = true,
+            b"--combined-all-paths" => all_paths = true,
+            b"-m" | b"-c" | b"--cc" => flags.push(arg.clone()),
             [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B', ..] => flags.push(arg.clone()),
             value => {
                 // arguments() already joined detached values. Leave validation to
@@ -76,8 +80,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, quick),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, quick),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, quick, all_paths),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, quick, all_paths),
     }
 }
 
@@ -87,13 +91,25 @@ fn render<H: HashKind>(
     always: bool,
     subject: bool,
     quick: bool,
+    all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
     if !revs.is_empty() {
         return Err(Error::unsupported("diff-tree --stdin revision"));
     }
+    if all_paths && !opts.combined_tree {
+        return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
+    }
+    if opts.reverse && opts.combined_tree {
+        return Err(Error::unsupported("reverse combined diff-tree stream"));
+    }
+    opts.combined_paths = all_paths;
     opts.record_prefix = !opts.line_prefix.is_empty();
     let limit = opts.walk_limit.insert(Default::default()).clone();
+    let mut advice = super::queue::Limit::default();
+    let high = ctx.repo.config.boolean("core.quotepath", true)?;
+    let diff = super::LogDiff { opts, paths, high };
+    let (opts, paths) = (&diff.opts, &diff.paths);
     let store = ctx.objects::<H>()?;
     let trees = DisplayTrees::<_, false> { store: &store, visit_equal: paths.has_object_mode() };
     let snapshot;
@@ -105,19 +121,29 @@ fn render<H: HashKind>(
     } else {
         None
     };
-    let high = ctx.repo.config.boolean("core.quotepath", true)?;
-    let mut output = Output {
-        store: &store,
-        opts: &opts,
-        paths: &paths,
-        batches: Batches::new(&store, opts.width(), high),
-        links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree)),
-        queue: Queue::default(),
-        render: Render::default(),
-        out: ctx.out,
-        header: None,
-        changed: false,
+    let mut output = diff.output(&store, opts.width(), ctx.out);
+    output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
+    let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
+        // tree-diff.c checks the previous quick result before visiting entries.
+        // Each actual diffcore flush then replaces the exit status.
+        let skip = quick && !opts.statuses.active() && output.changed;
+        output.changed = false;
+        if !skip {
+            let emit = |c: fori_diff::Change<'_, H>| output.tree_entry(c, AttrWalk::DiffTree, source.as_mut());
+            if opts.recursive {
+                opts.walk(&trees, before, Some(after), emit)?;
+            } else {
+                top_level(&store, before, Some(after), opts.top_sources(), emit)?;
+            }
+            output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
+            output.flush()?;
+            output.render.next_request();
+        }
+        Ok(())
     };
+    let mut grafts = HashMap::new();
+    let mut parent_data = Vec::new();
+    let mut combined = Vec::new();
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     let mut raw = Vec::new();
@@ -142,31 +168,59 @@ fn render<H: HashKind>(
             Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
             Err(err) => return Err(err),
         };
-        let (before, after) = match kind {
+        match kind {
             ObjectKind::Commit => {
                 let commit = Commit::<H>::parse(&raw)?;
-                let (first, merge) = if let Some((fake, tail)) = parent::<H>(rest) {
-                    (Some(fake), parent::<H>(tail).is_some())
-                } else {
-                    let mut actual = commit.parents();
-                    (actual.next(), actual.next().is_some())
-                };
-                output.header = Some(if subject {
-                    let mut bytes = Vec::new();
-                    crate::pretty::commit_subject(commit.message(), &mut bytes);
-                    Header::Subject(bytes)
-                } else {
-                    Header::Id(id)
-                });
-                if merge || first.is_none() && !opts.root {
-                    if always {
-                        output.heading(false)?;
-                        output.out.flush().map_err(output_error)?;
+                let header = || {
+                    if subject {
+                        let mut bytes = Vec::new();
+                        crate::pretty::commit_subject(commit.message(), &mut bytes);
+                        Header::Subject(bytes)
+                    } else {
+                        Header::Id(id)
                     }
-                    continue;
+                };
+                let supplied = graft(&mut grafts, id, rest)?;
+                let parents = || {
+                    let actual = supplied.is_none().then(|| commit.parents());
+                    actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
+                };
+                let mut list = parents().peekable();
+                let first = list.next();
+                let merge = list.peek().is_some();
+                let mut shown = false;
+                if merge && opts.combined_tree {
+                    combined.clear();
+                    if !opts.quiet {
+                        diff.combined(&store, opts.width(), commit.tree, parents, false, &mut combined)?;
+                    }
+                    // Combined headings precede even an empty path intersection.
+                    if !opts.no_id {
+                        output.header = Some(header());
+                        output.heading(false)?;
+                        if subject && !opts.quiet {
+                            output
+                                .out
+                                .write_all(&opts.line_prefix)
+                                .and_then(|()| output.out.write_all(&[opts.term()]))
+                                .map_err(output_error)?;
+                        }
+                        shown = true;
+                    }
+                    output.out.write_all(&combined).map_err(output_error)?;
+                } else if (!merge || opts.separate) && (first.is_some() || opts.root) {
+                    // A root has one comparison against an empty tree.
+                    for parent in std::iter::once(first).chain(list.map(Some)) {
+                        let base = parent.map(|p| revision::tree(&store, p, &mut parent_data)).transpose()?;
+                        output.header = (!opts.no_id).then(header);
+                        compare(&mut output, base, commit.tree)?;
+                        shown |= !opts.no_id && output.header.is_none();
+                    }
                 }
-                let tree = commit.tree;
-                (first.map(|p| revision::tree(&store, p, &mut raw)).transpose()?, tree)
+                if always && !shown {
+                    output.header = Some(header());
+                    output.heading(false)?;
+                }
             }
             ObjectKind::Tree => {
                 let Some((right, [])) = parent::<H>(rest) else {
@@ -181,36 +235,44 @@ fn render<H: HashKind>(
                 }
                 writeln!(output.out, "{id} {right}").map_err(output_error)?;
                 output.header = None;
-                (Some(id), right)
+                compare(&mut output, Some(id), right)?;
             }
             _ => {
                 eprintln!("error: Object {id} is a {}, not a commit or tree", kind.name());
                 continue;
             }
-        };
-        // tree-diff.c checks the previous quick result before visiting entries.
-        // Each actual diffcore flush then replaces the exit status.
-        let skip = quick && !opts.statuses.active() && output.changed;
-        output.changed = false;
-        if !skip {
-            let emit = |c: fori_diff::Change<'_, H>| output.tree_entry(c, AttrWalk::DiffTree, source.as_mut());
-            if opts.recursive {
-                opts.walk(&trees, before, Some(after), emit)?;
-            } else {
-                top_level(&store, before, Some(after), opts.top_sources(), emit)?;
-            }
-            output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
-            output.flush()?;
-            output.render.next_request();
         }
-        if always {
-            output.heading(false)?;
-        }
+        // Within a separate merge only the last matrix check wins. Across
+        // requests builtin/diff-tree.c retains the largest resulting limit.
+        let current = limit.take();
+        advice.needed = advice.needed.max(current.needed);
+        advice.degraded |= current.degraded;
         output.out.flush().map_err(output_error)?;
     }
-    super::warn_limit("diff.renameLimit", limit.take());
+    super::warn_limit("diff.renameLimit", advice);
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
 }
+
+// Git replaces the parsed commit's parents for subsequent requests, not just
+// for the current line. Retain only explicit replacements, never ordinary IDs.
+fn graft<'a, H: HashKind>(
+    grafts: &'a mut HashMap<Id<H>, Vec<Id<H>>>,
+    id: Id<H>,
+    rest: &[u8],
+) -> Result<Option<&'a [Id<H>]>> {
+    if let Some(first) = parent(rest) {
+        // Each replacement fits one 999-byte input record.
+        if grafts.len() >= 65_536 && !grafts.contains_key(&id) {
+            return Err(Error::unsupported("too many diff-tree parent replacements"));
+        }
+        let ids = grafts.entry(id).or_default();
+        ids.clear();
+        ids.extend(std::iter::successors(Some(first), |(_, tail)| parent(tail)).map(|(p, _)| p));
+        return Ok(Some(ids));
+    }
+    Ok(grafts.get(&id).map(Vec::as_slice))
+}
+
 fn request<H: HashKind>(bytes: &[u8]) -> Option<(Id<H>, &[u8])> {
     let (hex, tail) = bytes.split_at_checked(2 * H::LEN)?;
     Some((Id::from_hex(hex)?, tail))
