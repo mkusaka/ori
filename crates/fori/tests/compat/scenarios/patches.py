@@ -1327,6 +1327,46 @@ def mail_outputs(r):
     yield step('format-patch', '--stdout', '--creation-factor=100', '--range-diff=HEAD~2..HEAD~1', '-1')
 
 
+def output_series(r):
+    for n in range(3):
+        r.write('f', f'{n}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'change {n}')
+    r.write('signature', b'from file\n')
+
+
+def mail_output_replace(r):
+    output_series(r)
+    r.write('stream', b'old stream\n').chmod(0o755)
+    yield step('format-patch', '--signature-file=signature', '--output', 'stream', '-2')
+    yield step('format-patch', '--output=stream', '--attach=boundary', '--cover-letter', '-2')
+    yield step('format-patch', '--output=stream', 'HEAD..HEAD')
+
+
+def mail_output_numbered(r):
+    output_series(r)
+    r.write('sent/2', b'old second\n').chmod(0o755)
+    yield step('format-patch', '--numbered-files', '-o', 'sent', '--signature-file=signature', '-2')
+    yield step('format-patch', '--numbered-files', '--cover-letter', '--output-directory=sent', '--quiet', '-2')
+
+
+def mail_output_nested(r):
+    output_series(r)
+    yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
+    yield step('format-patch', '-o', 'new/sub/patches/', '--cover-letter', '-v', '2', '--suffix=.mail', '-2')
+    yield step('format-patch', '-o', 'new/sub/patches/', '--cover-letter', '-v', '2', '--suffix=.mail',
+               '--signature-file=signature', '--inline=boundary', '-2')
+
+
+def mail_output_config(r):
+    output_series(r)
+    r.setup('config', 'format.outputDirectory', 'nested/files')
+    r.setup('config', 'format.signatureFile', 'signature')
+    yield step('format-patch', '--start-number=4', '-2')
+    yield step('format-patch', '--output=single', '-1')
+    yield step('format-patch', '--stdout', '--no-signature', '-1')
+
+
 def inline_colour(r):
     import struct
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
@@ -1675,9 +1715,10 @@ def diff_option_stats(r):
 def diff_option_markers(r):
     option_changes(r)
     r.write('a', b'first\0text\nsame\nlast\n')
-    yield step('diff', '--text', '--output-indicator-new=', '--output-indicator-old', '<', '--', 'a')
-    yield step('diff', '--text', '--output-indicator-context=', '--output-indicator-old=', '--', 'a')
-    yield step('diff', '--output-indicator-new=xx')
+    yield step('diff', '--text', '--output-indicator-new=>', '--output-indicator-old', '<', '--', 'a')
+    yield step('diff', '--text', '--output-indicator-context=|', '--output-indicator-old=!', '--', 'a')
+    for role in ('new', 'old', 'context'):
+        yield step('diff', f'--output-indicator-{role}=xx')
 
 
 def diff_option_missing(r):
@@ -3122,6 +3163,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.clipped-log': clipped_log,
          'patches.mail-details': mail_details,
          'patches.mail-outputs': mail_outputs,
+         'patches.mail-output-replace': mail_output_replace,
+         'patches.mail-output-numbered': mail_output_numbered,
+         'patches.mail-output-nested': mail_output_nested,
+         'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,
          'patches.am-selection': am_selection,
          'patches.am-hook-edits': am_hook_edits,

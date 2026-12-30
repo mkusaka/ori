@@ -1,4 +1,4 @@
-"""Standalone native safety checks for peer changes during am, apply and diff."""
+"""Standalone native safety checks for peer changes during am, apply, diff and format-patch."""
 import argparse
 import array
 import fcntl
@@ -197,6 +197,87 @@ def output_guard(repo, client):
     repo.setup('fsck', '--full', '--strict')
 
 
+def empty_markers(repo, client):
+    from scenarios.patches import option_changes
+    option_changes(repo)
+    repo.write('a', b'first\0text\nsame\nlast\n')
+    plain = repo.setup('diff', '--text', '--', 'a')
+    header, sep, body = plain.partition(b'@@ -1,3 +1,3 @@\n')
+    assert sep and body == b'-one\n+first\0text\n same\n-three\n+last\n'
+    before = repo.state(raw=True)
+    for flags, expected in [
+        (['--output-indicator-new=', '--output-indicator-old', '<'], b'<one\nfirst\0text\n same\n<three\nlast\n'),
+        (['--output-indicator-context=', '--output-indicator-old='], b'one\n+first\0text\nsame\nthree\n+last\n'),
+    ]:
+        result = repo.call(client, ['diff', '--text', *flags, '--', 'a'])
+        assert result == (0, header + sep + expected, b''), (flags, result)
+        assert repo.state(raw=True) == before
+
+
+def patch_outputs(repo, client):
+    for i in range(3):
+        repo.write('p', f'{i}\n'.encode())
+        repo.setup('add', 'p')
+        repo.setup('commit', '-qm', f'change {i}')
+    for layout in ('stream', 'numbered', 'named', 'nested'):
+        actions = ('create', 'parent') if layout == 'nested' else ('edit', 'replace', 'remove', 'create', 'parent', 'link')
+        for action in actions:
+            folder = repo.root / f'{layout}-{action}'
+            folder.mkdir()
+            if layout == 'nested':
+                args = ['--numbered-files', '-o', folder.name + '/new/dir']
+                path = folder / 'new/dir/2'
+            elif layout == 'stream':
+                args = ['--output', f'{folder.name}/series']
+                path = folder / 'series'
+            elif layout == 'numbered':
+                args = ['--numbered-files', '-o', folder.name]
+                path = folder / '2'
+            else:
+                args = ['--cover-letter', '--output-directory=' + folder.name]
+                path = folder / '0002-change-2.patch'
+            if action != 'create' and layout != 'nested':
+                path.write_bytes(b'original')
+            read, write = os.pipe()
+            with os.fdopen(read, 'rb') as reader, os.fdopen(write, 'wb') as writer, subprocess.Popen(
+                [client, 'format-patch', '-2', '--signature-file=/dev/stdin', *args], cwd=repo.root,
+                env=repo.env, stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as child:
+                writer.write(b'signature\n')
+                writer.flush()
+                consumed(reader, child)
+                if action == 'parent':
+                    folder.rename(repo.root / (folder.name + '-old'))
+                    folder.mkdir()
+                if layout == 'nested':
+                    path.parent.mkdir(parents=True)
+                if action in ('remove', 'replace'):
+                    path.unlink()
+                if action == 'link':
+                    os.link(path, folder / 'alias')
+                elif action != 'remove':
+                    path.write_bytes(b'peer edit')
+                before = repo.state(raw=True)
+                writer.close()
+                out, err = child.communicate(timeout=10)
+                assert child.returncode == 128 and not out and b'output' in err and b'not supported' not in err, (
+                    layout, action, child.returncode, out, err)
+                assert repo.state(raw=True) == before, (layout, action)
+    repo.write('files/1', b'keep first')
+    repo.write('target', b'keep target')
+    (repo.root / 'files/2').symlink_to('../target')
+    for args in (['--numbered-files', '-o', 'files'], ['--output=.git/index'], ['-o', '.git/new/dir'],
+                 ['--output=.git/HEAD'], ['--output=files/2'], ['--output=stream-link/alias']):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '-2', *args])
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (args, code, out, err)
+    assert not (repo.root / '.git/new').exists()
+    result = subprocess.run([client, 'format-patch', '-2', '-o', 'alternate/sub'], cwd=repo.root,
+                            env=dict(repo.env, GIT_INDEX_FILE='alternate'), capture_output=True, timeout=10)
+    assert result.returncode == 128 and not result.stdout and b'metadata' in result.stderr, result
+    assert not (repo.root / 'alternate').exists()
+
+
 def ancestor_guard(repo, client):
     mail, _ = series(repo)
     repo.write('held.lock', b'foreign lock\n')
@@ -357,6 +438,9 @@ if __name__ == '__main__':
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
+        patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        for kind in ('sha1-files', 'sha256-reftable'):
+            empty_markers(Repo(Path(directory) / f'markers-{kind}', args.upstream, kind), client)
         for trailing in (False, True):
             for action in ('edit', 'replace', 'create', 'link', 'parent'):
                 output_peer(Repo(Path(directory) / f'output-{action}-{trailing}', args.upstream, 'sha256-reftable'),

@@ -1,6 +1,10 @@
 use crate::{
-    Context, ExitStatus, diff_tree::LogDiff, for_each_ref::object::date_value, output_error, pretty::Person, ranges,
-    revision,
+    Context, ExitStatus,
+    diff_tree::{Destination, LogDiff, OutputDirectory},
+    for_each_ref::object::date_value,
+    output_error,
+    pretty::Person,
+    ranges, revision,
 };
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
@@ -402,10 +406,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.diff.push("--stat".into());
         opts.diff.extend_from_slice(&opts.widths);
     }
-    let file_bytes;
-    if !explicit_signature && let Some(path) = signature_file {
-        file_bytes = crate::bounded::Budget::new(1 << 20).file(&ctx.cwd.join(std::ffi::OsStr::from_bytes(&path)))?;
-        opts.signature = &file_bytes;
+    if explicit_signature {
+        signature_file = None;
     }
     if !paths.is_empty() {
         opts.paths = paths;
@@ -420,8 +422,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.comparison.mboxrd = false;
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => series::<Sha1>(ctx, &opts, capture),
-        Format::Sha256 => series::<Sha256>(ctx, &opts, capture),
+        Format::Sha1 => series::<Sha1>(ctx, &opts, capture, signature_file.as_deref()),
+        Format::Sha256 => series::<Sha256>(ctx, &opts, capture, signature_file.as_deref()),
     }
 }
 
@@ -430,7 +432,7 @@ fn patch_replacement_keeps_old_descriptor_intact() -> std::result::Result<(), Bo
     let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
     file.write_all(b"saved edit")?;
     let mut original = std::fs::File::open(file.path())?;
-    publish(file.path(), b"replacement")?;
+    Destination::prepare(None, &std::env::temp_dir(), file.path().as_os_str().as_bytes())?.publish(b"replacement")?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut original, &mut bytes)?;
     assert_eq!(bytes, b"saved edit");
@@ -438,28 +440,15 @@ fn patch_replacement_keeps_old_descriptor_intact() -> std::result::Result<(), Bo
     Ok(())
 }
 
-fn publish(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 => {
-            crate::effects::merge_file::replace(path, Some(meta), bytes)
-        }
-        Ok(_) => Err(Error::invalid("expected unshared regular patch output file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let dir = path.parent().ok_or_else(|| Error::invalid("missing patch directory"))?;
-            let mut file = fori_core::TempFile::new(dir, fori_core::FileMode::Normal)?;
-            file.write_all(bytes).map_err(|e| Error::io("write patch", path, e))?;
-            file.persist_new(path)
-        }
-        Err(e) => Err(Error::io("stat", path, e)),
-    }
-}
-
 fn series<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Mail<'_>,
     mut capture: Option<&mut Vec<u8>>,
+    signature_file: Option<&[u8]>,
 ) -> Result<ExitStatus> {
+    let output = opts.output.map(|name| Destination::prepare(Some(ctx), &ctx.cwd, name)).transpose()?;
+    let directory = ctx.cwd.join(std::ffi::OsStr::from_bytes(opts.dir.unwrap_or_default()));
+    let folder = (!opts.stdout).then(|| OutputDirectory::prepare(ctx, &directory)).transpose()?;
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
@@ -685,7 +674,6 @@ fn series<H: HashKind>(
                 content.push(b'\n');
             }
             budget.charge(content.len().saturating_sub(body.len()))?;
-            budget.charge(opts.signature.len())?;
             content.try_reserve_exact(patch.len()).map_err(|_| Error::invalid("patch allocation"))?;
             if opts.multipart.is_some() {
                 // Search only the rendered diff, never the user's message or notes.
@@ -741,13 +729,52 @@ fn series<H: HashKind>(
         let info = comparison::base_info(ctx, &store, &mut history, &ids, name, opts.optional_base)?;
         content.extend_from_slice(&info);
     }
+    // Bind every generated name before a signature file can block. The same
+    // names are used in MIME headers and for publication.
+    let first = opts.start.saturating_sub(usize::from(cover));
+    let mut names = Vec::new();
+    let mut destinations = Vec::new();
+    if !opts.stdout || opts.multipart.is_some() {
+        for (index, (_, title, _)) in series.iter().enumerate().rev() {
+            let n = first + names.len();
+            let name = if opts.numbered_files {
+                n.to_string().into_bytes()
+            } else {
+                let mut name = reroll.clone();
+                write!(name, "{n:04}-").map_err(output_error)?;
+                let subject = match message_info.get(index) {
+                    Some((len, _, _)) => title.get(..*len).unwrap_or(title),
+                    None => b"cover-letter".as_slice(),
+                };
+                crate::pretty::filename(subject, &mut name);
+                name.truncate(opts.filename_max);
+                name.extend_from_slice(opts.suffix);
+                name
+            };
+            if let Some(folder) = &folder {
+                budget.charge(directory.as_os_str().len().saturating_add(name.len()))?;
+                if !folder.initially_missing() {
+                    destinations.push(Destination::prepare(Some(ctx), &directory, &name)?);
+                }
+            }
+            names.push(name);
+        }
+    }
+    let file_bytes;
+    let signature_bytes = if let Some(path) = signature_file {
+        file_bytes = crate::bounded::Budget::new(1 << 20).file(&ctx.cwd.join(std::ffi::OsStr::from_bytes(path)))?;
+        &file_bytes[..]
+    } else {
+        opts.signature
+    };
+    budget.charge(signature_bytes.len().saturating_mul(count))?;
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
     // Finish the mail after commentary and base information. A signature can itself contain "-- ".
     let mut signature = Vec::new();
-    if !opts.signature.is_empty() && (opts.multipart.is_none() || cover) {
+    if !signature_bytes.is_empty() && (opts.multipart.is_none() || cover) {
         signature.extend_from_slice(b"-- \n");
-        signature.extend_from_slice(opts.signature);
+        signature.extend_from_slice(signature_bytes);
         if !signature.ends_with(b"\n") {
             signature.push(b'\n');
         }
@@ -805,19 +832,12 @@ fn series<H: HashKind>(
         b"  "
     };
     let numbered = opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
-    let directory = if let Some(name) = opts.dir {
-        let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
-        if !path.is_dir() {
-            std::fs::create_dir_all(&path).map_err(|e| Error::io("create output directory", &path, e))?;
-        }
-        path
-    } else {
-        ctx.cwd.clone()
-    };
+    let mut files = Vec::new();
+    let mut rendered = crate::bounded::Budget::new(SERIES_BYTES);
     let mut stream = Vec::new();
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
         let is_cover = cover && index == 0;
-        let n = opts.start.saturating_sub(usize::from(cover)).saturating_add(index);
+        let n = first + index;
         header.extend_from_slice(b"\nSubject: ");
         if !opts.keep && (numbered || !opts.prefix.is_empty() || opts.comparison.version.is_some()) {
             header.push(b'[');
@@ -834,11 +854,10 @@ fn series<H: HashKind>(
             }
             header.extend_from_slice(b"] ");
         }
-        let (first_line, eight_bit) = if is_cover {
-            (title.len(), !title.is_ascii() || !content.is_ascii())
+        let eight_bit = if is_cover {
+            !title.is_ascii() || !content.is_ascii()
         } else {
-            let (first, eight_bit, _) = message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?;
-            (first, eight_bit)
+            message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?.1
         };
         text::field(&mut header, &title, false, opts.encode, charset)?;
         header.push(b'\n');
@@ -880,21 +899,13 @@ fn series<H: HashKind>(
                 out.write_all(&header).and_then(|_| out.write_all(&content)).map_err(output_error)?;
                 continue;
             }
-            let mut name = reroll.clone();
-            write!(name, "{n:04}-").map_err(output_error)?;
-            let title = if is_cover { b"cover-letter".as_slice() } else { title.get(..first_line).unwrap_or(&title) };
-            crate::pretty::filename(title, &mut name);
-            name.truncate(opts.filename_max);
-            name.extend_from_slice(opts.suffix);
-            if opts.numbered_files {
-                name = n.to_string().into_bytes();
-            }
             if let Some(mime) = mime {
+                let name = names.get(index).ok_or_else(|| Error::invalid("missing patch filename"))?;
                 let (text, patch) = splits
                     .pop()
                     .and_then(|offset| content.split_at_checked(offset))
                     .ok_or_else(|| Error::invalid("missing MIME part"))?;
-                mime.write(&mut header, if opts.stat { &name } else { &[] }, text, patch)?;
+                mime.write(&mut header, if opts.stat { name } else { &[] }, text, patch)?;
             } else {
                 header.extend_from_slice(&content);
             }
@@ -902,8 +913,26 @@ fn series<H: HashKind>(
                 out.write_all(&header).map_err(output_error)?;
                 continue;
             }
-            let path = directory.join(std::ffi::OsStr::from_bytes(&name));
-            publish(&path, &header)?;
+            rendered.charge(header.len())?;
+            files.push(header);
+        }
+    }
+    if let Some(mut folder) = folder {
+        if names.len() != files.len() {
+            return Err(Error::invalid("incomplete patch series"));
+        }
+        folder.create()?;
+        if folder.initially_missing() {
+            for name in &names {
+                destinations.push(Destination::prepare(Some(ctx), &directory, name)?);
+            }
+        }
+        // Catch changes to later letters before publishing the first one.
+        for dest in &destinations {
+            folder.check(dest)?;
+        }
+        for ((name, dest), bytes) in names.iter().zip(destinations).zip(files) {
+            dest.publish(&bytes)?;
             if !opts.quiet {
                 if let Some(dir) = opts.dir {
                     ctx.out.write_all(dir).map_err(output_error)?;
@@ -911,13 +940,12 @@ fn series<H: HashKind>(
                         ctx.out.write_all(b"/").map_err(output_error)?;
                     }
                 }
-                ctx.line(&name)?;
+                ctx.line(name)?;
             }
         }
     }
-    if let Some(name) = opts.output {
-        let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
-        publish(&path, &stream)?;
+    if let Some(dest) = output {
+        dest.publish(&stream)?;
     }
     Ok(ExitStatus::Success)
 }
