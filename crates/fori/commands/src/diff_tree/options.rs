@@ -177,6 +177,8 @@ pub(super) struct Options {
     pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
+    /// Apply the prefix while rendering records, not at the output destination.
+    pub record_prefix: bool,
     pub separate: bool,
     pub stat: bool,
     pub compact_summary: bool,

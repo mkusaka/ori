@@ -687,6 +687,13 @@ impl<H: HashKind> Output<'_, H> {
         }
         self.changed |= changed;
         if !opts.quiet {
+            // Paths in -z records can contain LF, and renames have several NUL fields.
+            // Names, numstat and check diagnostics already carry their prefix.
+            let records = if opts.record_prefix && (opts.z || opts.check) {
+                self.render.raw.len() + self.render.stats.numbers.len()
+            } else {
+                0
+            };
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
                 if let Some(settings) = opts.dirstat {
@@ -702,10 +709,21 @@ impl<H: HashKind> Output<'_, H> {
             if !self.render.raw.is_empty() && !self.render.patch.is_empty() {
                 self.render.raw.push(opts.term());
             }
-            self.out
-                .write_all(&self.render.raw)
-                .and_then(|()| self.out.write_all(&self.render.patch))
-                .map_err(output_error)?;
+            if opts.record_prefix {
+                let (framed, text) = self
+                    .render
+                    .raw
+                    .split_at_checked(records)
+                    .ok_or_else(|| Error::corrupt("invalid diff record boundary"))?;
+                self.out.write_all(framed).map_err(output_error)?;
+                opts.write_output(self.out, text)?;
+                opts.write_output(self.out, &self.render.patch)?;
+            } else {
+                self.out
+                    .write_all(&self.render.raw)
+                    .and_then(|()| self.out.write_all(&self.render.patch))
+                    .map_err(output_error)?;
+            }
         }
         self.queue.clear();
         self.render.raw.clear();
@@ -1294,6 +1312,28 @@ impl LogDiff {
     /// diffs. Merge the changed paths before rename detection and stats;
     /// never materialize the union in the index or write a tree to the ODB.
     pub(crate) fn render_stash<H: HashKind>(
+        mut self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        trees: (Option<Id<H>>, Id<H>, Option<Id<H>>),
+        prefix: &[u8],
+        out: &mut dyn Write,
+    ) -> Result<ExitStatus> {
+        // Stash uses a fixed default stat width, independent of terminal and prefix.
+        if !self.opts.explicit_width {
+            self.opts.stat_width = 80;
+            self.opts.explicit_width = true;
+        }
+        self.opts.record_prefix = !prefix.is_empty();
+        self.opts.line_prefix.extend_from_slice(prefix);
+        // A later batch or external driver can fail after the first flush.
+        let mut pending = Vec::new();
+        let status = self.stash_trees(store, minimum, trees, &mut pending)?;
+        out.write_all(&pending).map_err(output_error)?;
+        Ok(status)
+    }
+
+    fn stash_trees<H: HashKind>(
         &self,
         store: &ObjectStore<H>,
         minimum: usize,

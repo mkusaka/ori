@@ -113,7 +113,50 @@ pub(super) fn run<H: HashKind>(
     let mut iter = bound.iter();
     let mut limits = fori_history::Options::default();
     while let Some(arg) = iter.next() {
-        match arg.as_bytes() {
+        let word = arg.as_bytes();
+        if let Some(option) = word.strip_prefix(b"--") {
+            let mut parts = option.splitn(2, |&b| b == b'=');
+            let key = parts.next().unwrap_or_default();
+            let output = |name: &[u8]| {
+                matches!(
+                    name,
+                    b"name-only"
+                        | b"name-status"
+                        | b"raw"
+                        | b"numstat"
+                        | b"shortstat"
+                        | b"summary"
+                        | b"check"
+                        | b"patch-with-stat"
+                        | b"patch-with-raw"
+                        | b"binary"
+                )
+            };
+            if let Some(name) = key.strip_prefix(b"no-")
+                && (output(name) || matches!(name, b"stat" | b"line-prefix" | b"dirstat"))
+            {
+                eprint!("{USAGE}");
+                return Ok(ExitStatus::Usage);
+            }
+            if parts.next().is_some()
+                && (output(key)
+                    || matches!(
+                        key,
+                        b"patch"
+                            | b"no-patch"
+                            | b"quiet"
+                            | b"no-quiet"
+                            | b"exit-code"
+                            | b"no-exit-code"
+                            | b"compact-summary"
+                            | b"full-index"
+                    ))
+            {
+                eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(key));
+                return Ok(ExitStatus::Usage);
+            }
+        }
+        match word {
             b"--" => break,
             // setup_revisions validates walk options, but show compares two trees
             // directly. These options still displace the configured stat default.
@@ -172,10 +215,6 @@ pub(super) fn run<H: HashKind>(
     } else if exit {
         flags.push("--exit-code".into());
     }
-    // NUL-delimited records can have several fields and embedded newlines.
-    if !prefix.is_empty() && flags.iter().any(|flag| flag == "-z") {
-        return Err(Error::unsupported("stash line prefix with NUL records"));
-    }
     if end {
         flags.push("--".into());
         flags.extend_from_slice(iter.as_slice());
@@ -194,8 +233,5 @@ pub(super) fn run<H: HashKind>(
         }
         _ => (Some(base), commit.tree, None),
     };
-    let mut out = Vec::new();
-    let status = diff.render_stash(&objects, minimum, trees, &mut out)?;
-    diff_tree::options::write_prefixed(ctx.out, &out, prefix)?;
-    Ok(status)
+    diff.render_stash(&objects, minimum, trees, prefix, ctx.out)
 }

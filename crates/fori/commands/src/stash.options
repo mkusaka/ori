@@ -30,4 +30,4 @@
 -i --regexp-ignore-case|ignore case in stash show searches
 -S<string> -G<regex>|search for changes in stash show
 --src-prefix=<text> --dst-prefix=<text>|set stash show path prefixes
---line-prefix=<text>|prefix each stash show output line without -z
+--line-prefix=<text>|prefix stash show lines and NUL-delimited records

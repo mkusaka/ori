@@ -1879,6 +1879,118 @@ def stash_show_prefix(r):
     yield step('stash', 'show', '--line-prefix', '--exit-code', '--name-only')
 
 
+def stash_prefix_changes(r):
+    seed(r)
+    r.write('old\nname', b'moved\n')
+    r.setup('add', 'old\nname')
+    r.setup('commit', '-qm', 'source')
+    r.setup('mv', 'old\nname', 'new\nname')
+    r.write('a', b'changed\n')
+    r.write('extra\nrow', b'untracked\n')
+    r.setup('stash', 'push', '-uq', '-m', 'records')
+
+
+def stash_prefix_names(r):
+    stash_prefix_changes(r)
+    for flag in ('--name-only', '--name-status', '--raw'):
+        yield step('stash', 'show', '-uz', '--line-prefix=row: ', flag)
+        yield step('stash', 'show', '-zR', flag, '--line-prefix=>')
+        yield step('stash', 'show', '-z', '--line-prefix=|', '--no-renames', flag)
+    yield step('stash', 'show', '-z', '--line-prefix=ignored', '--line-prefix=final', '--raw', '--abbrev=5')
+
+
+def stash_prefix_numbers(r):
+    stash_prefix_changes(r)
+    for flags in ((), ('--raw',), ('--stat',), ('--shortstat',), ('--summary',), ('--raw', '--summary'),
+                  ('--no-renames',), ('--abbrev=12', '--raw', '--stat=36')):
+        yield step('stash', 'show', '-u', '-z', '--line-prefix=| ', '--numstat', *flags)
+    yield step('stash', 'show', '--only-untracked', '-z', '--numstat', '--line-prefix=prefix\n')
+
+
+def stash_prefix_patch(r):
+    stash_prefix_changes(r)
+    for flags in (('--raw',), ('--numstat',), ('--raw', '--numstat'), ('--shortstat',), ('--stat',),
+                  ('--raw', '--stat', '--numstat'), ('--summary', '--numstat')):
+        yield step('stash', 'show', '-upz', '--line-prefix=::', *flags)
+    yield step('stash', 'show', '-zp', '--line-prefix=first', '--line-prefix=', '--raw')
+    yield step('stash', 'show', '-zp', '--line-prefix=one\ntwo', '--raw')
+
+
+def stash_prefix_filters(r):
+    stash_prefix_changes(r)
+    for flags in (('--diff-filter=R',), ('--diff-filter=M',), ('--diff-filter=A',), ('--diff-filter=D',),
+                  ('--quiet',), ('--no-patch',), ('--exit-code', '--no-patch'), ('--only-untracked',)):
+        yield step('stash', 'show', '-uz', '--line-prefix=|', '--raw', '--numstat', '--exit-code', *flags)
+    yield step('stash', 'show', '--line-prefix', '--quiet', '--name-status', '-z')
+    yield step('stash', 'show', '-z', '--line-prefix=-z', '--name-only')
+
+
+def stash_prefix_check(r):
+    seed(r)
+    r.write('bad\nname', b'<<<<<<< side\nspace \n\n')
+    r.setup('stash', 'push', '-uq')
+    for flags in ((), ('-z',), ('-z', '--raw'), ('--exit-code', '-z'), ('-z', '--numstat'),
+                  ('--only-untracked', '-z'), ('--quiet', '-z')):
+        yield step('stash', 'show', '-u', '--line-prefix=here: ', '--check', *flags)
+
+
+def stash_prefix_copies(r):
+    seed(r)
+    r.setup('mv', 'a', 'source\npath')
+    r.setup('commit', '-qm', 'source')
+    r.write('source\npath', b'new\n')
+    r.write('copy\tname', b'first\n')
+    r.setup('stash', 'push', '-uq')
+    for flags in (('--name-status',), ('--raw', '--numstat', '-p'), ('--summary',),
+                  ('--numstat', '--diff-filter=C'), ('--name-only', '--diff-filter=M')):
+        yield step('stash', 'show', '-uz', '-C', '--line-prefix=@', *flags)
+
+
+def stash_prefix_width(r):
+    seed(r)
+    r.write('directory/' + 'x' * 72, b'added\n' * 18)
+    r.setup('stash', 'push', '-uq')
+    for flags in (('--stat',), ('--stat=48',), ('--stat-width=50',), ('--numstat', '--stat'),
+                  ('--stat', '--stat-graph-width=8'), ('--stat=60,32', '--summary')):
+        yield step('stash', 'show', '-uz', '--line-prefix=record: ', *flags)
+    yield step('stash', 'show', '-u', '--line-prefix=record: ', '--stat')
+
+
+def stash_prefix_empty(r):
+    stash_show_changes(r)
+    for flags in (('--name-only',), ('--name-status',), ('--raw', '--numstat', '-p'), ('--stat', '-p'),
+                  ('--check',), ('--quiet',)):
+        yield step('stash', 'show', '--line-prefix=never', '-z', '--diff-filter=D', *flags)
+    yield step('stash', 'show', '-uz', '--line-prefix=never', '-s')
+
+
+def stash_prefix_binary(r):
+    seed(r)
+    r.write('a', b'prefix\0inside\nsecond line\n')
+    r.write('bin\nfile', b'\0binary\n')
+    r.setup('stash', 'push', '-uq')
+    for flags in (('--numstat',), ('--raw', '--numstat', '-p'), ('--numstat', '--stat'),
+                  ('--text', '-p'), ('--raw', '--text', '-p')):
+        yield step('stash', 'show', '-uz', '--line-prefix=B:', *flags)
+
+
+def stash_output_values(r):
+    stash_show_changes(r)
+    for name in ('name-only', 'name-status', 'raw', 'numstat', 'shortstat', 'summary', 'check', 'patch',
+                 'no-patch', 'patch-with-stat', 'patch-with-raw', 'quiet', 'no-quiet', 'exit-code',
+                 'no-exit-code', 'compact-summary', 'full-index', 'binary'):
+        yield step('stash', 'show', '-z', '--line-prefix=|', '--' + name + '=1')
+    yield step('stash', 'show', '--line-prefix', '--name-status=1', '-z', '--name-only')
+
+
+def stash_output_negations(r):
+    stash_show_changes(r)
+    for name in ('name-only', 'name-status', 'raw', 'numstat', 'stat', 'shortstat', 'summary', 'check',
+                 'patch-with-stat', 'patch-with-raw', 'line-prefix', 'binary', 'dirstat'):
+        yield step('stash', 'show', '--line-prefix=a', '-z', '--no-' + name)
+    yield step('stash', 'show', '--line-prefix', '--no-line-prefix', '-z', '--name-only')
+
+
 def stash_show_missing_values(r):
     stash_show_changes(r)
     for flag in ('--stat-width', '--stat-count', '--line-prefix', '--diff-filter', '--src-prefix',
@@ -3150,6 +3262,17 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-show-missing-values': stash_show_missing_values,
          'ordinary.stash-show-invalid-values': stash_show_invalid_values,
          'ordinary.stash-show-prefix': stash_show_prefix,
+         'ordinary.stash-prefix-names': stash_prefix_names,
+         'ordinary.stash-prefix-numbers': stash_prefix_numbers,
+         'ordinary.stash-prefix-patch': stash_prefix_patch,
+         'ordinary.stash-prefix-filters': stash_prefix_filters,
+         'ordinary.stash-prefix-check': stash_prefix_check,
+         'ordinary.stash-prefix-binary': stash_prefix_binary,
+         'ordinary.stash-prefix-width': stash_prefix_width,
+         'ordinary.stash-prefix-copies': stash_prefix_copies,
+         'ordinary.stash-prefix-empty': stash_prefix_empty,
+         'ordinary.stash-output-values': stash_output_values,
+         'ordinary.stash-output-negations': stash_output_negations,
          'ordinary.stash-list-records': stash_list_records,
          'ordinary.stash-list-selection': stash_list_selection,
          'ordinary.stash-list-names': stash_list_names,

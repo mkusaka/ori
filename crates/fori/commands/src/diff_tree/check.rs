@@ -35,6 +35,7 @@ pub(super) fn inspect<H: HashKind>(
     let length = opts.whitespace.as_ref().map_or(7, |r| r.marker_length(file.path));
     let mut lines = file.new.split_inclusive(|&c| c == b'\n').enumerate().peekable();
     let start = out.len();
+    let prefix = if opts.record_prefix { opts.line_prefix.as_slice() } else { &[] };
     for edit in work.diff(file.old, file.new, opts.unified.diff) {
         if edit.ignorable || edit.new.is_empty() {
             continue;
@@ -44,6 +45,7 @@ pub(super) fn inspect<H: HashKind>(
                 continue;
             }
             if marker(line, length) {
+                out.extend_from_slice(prefix);
                 out.extend_from_slice(file.path);
                 writeln!(out, ":{}: leftover conflict marker", n + 1).map_err(output_error)?;
             }
@@ -51,11 +53,13 @@ pub(super) fn inspect<H: HashKind>(
             if desc.is_empty() {
                 continue;
             }
+            out.extend_from_slice(prefix);
             out.extend_from_slice(file.path);
             writeln!(out, ":{}: {desc}.", n + 1).map_err(output_error)?;
             if desc == "no newline at the end of file" {
                 continue;
             }
+            out.extend_from_slice(prefix);
             if opts.colour.enabled() {
                 super::colour::added(&opts.colour, style, line.strip_suffix(b"\n").unwrap_or(line), false, out);
             } else {

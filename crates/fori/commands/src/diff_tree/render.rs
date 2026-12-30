@@ -51,6 +51,9 @@ fn oid<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, width: usize) {
 impl<H: HashKind> File<'_, H> {
     fn names(&self, opts: &Options, out: &mut Vec<u8>) -> Result<()> {
         let p = self.pair;
+        if opts.record_prefix && opts.z {
+            out.extend_from_slice(&opts.line_prefix);
+        }
         if opts.names == Names::Raw {
             let [left, right] = if opts.full_raw { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;

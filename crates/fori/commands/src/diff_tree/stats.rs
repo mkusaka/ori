@@ -130,6 +130,9 @@ impl Stats {
         if visible {
             self.longest = self.longest.max(width);
         }
+        if opts.record_prefix && opts.z && opts.numstat {
+            self.numbers.extend_from_slice(&opts.line_prefix);
+        }
         match stat.unwrap_or(Stat::Text { added: 0, deleted: 0 }) {
             Stat::Text { added, deleted } => {
                 if visible {
