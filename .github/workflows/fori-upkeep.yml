@@ -238,6 +238,9 @@ jobs:
       - name: Compare GC and independent reflog expiry in both orders
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_expire.py" --kind '${{ matrix.kind }}' --native
+      - name: Check foreground packing failure and retry before GC
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-files') }}
+        run: python3 "$SUITE/upkeep_pack_failure.py" --kind '${{ matrix.kind }}'
       - name: Check GC alongside both foreground maintenance tasks
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_group.py" --kind '${{ matrix.kind }}' --native
