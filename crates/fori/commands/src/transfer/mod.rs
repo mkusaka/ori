@@ -253,9 +253,14 @@ pub(crate) fn open_upload(
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
+pub(super) struct SingleBranch<'a> {
+    pub name: Option<&'a [u8]>,
+    pub no_tags: bool,
+}
+
 pub(super) enum Request<'a> {
     List,
-    Clone { controls: Controls<'a>, all_branches: bool, single_branch: Option<&'a [u8]> },
+    Clone { controls: Controls<'a>, all_branches: bool, single_branch: Option<SingleBranch<'a>> },
     Fetch(Controls<'a>, bool),
 }
 

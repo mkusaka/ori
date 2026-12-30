@@ -244,7 +244,10 @@ impl Batch {
         Ok((self.helper, self.format))
     }
 
-    pub(super) fn snapshot(mut self, single_branch: Option<&[u8]>) -> Result<crate::bundle::Source> {
+    pub(super) fn snapshot(
+        mut self,
+        single_branch: Option<super::super::SingleBranch<'_>>,
+    ) -> Result<crate::bundle::Source> {
         let refs = std::mem::take(&mut self.refs);
         let head = refs
             .iter()
@@ -255,19 +258,24 @@ impl Batch {
         if multiple && !matches!(self.operation, Operation::Clone { all_branches: true }) {
             return Err(Error::unsupported("selective multi-branch import"));
         }
-        if !refs.iter().any(|r| r.name == head && r.symref.is_none()) {
+        if !head.starts_with(b"refs/heads/") || !refs.iter().any(|r| r.name == head && r.symref.is_none()) {
             return Err(Error::invalid("missing helper HEAD target"));
         }
-        let selected = single_branch.map(|short| [b"refs/heads/".as_slice(), short].concat());
+        let no_tags = single_branch.as_ref().is_some_and(|s| s.no_tags);
+        let selected =
+            single_branch.as_ref().and_then(|s| s.name).map(|short| [b"refs/heads/".as_slice(), short].concat());
         let checkout = selected.as_deref().unwrap_or(head);
         let mut expected = HashMap::new();
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
+            if no_tags && branch.name.starts_with(b"refs/tags/") {
+                continue;
+            }
             if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() || multiple && branch.hex.is_empty()
             {
                 return Err(Error::unsupported("remote import branch"));
             }
-            if selected.is_some() && branch.name != checkout {
+            if single_branch.is_some() && branch.name != checkout {
                 continue;
             }
             expected.insert(branch.name.as_slice(), branch.hex.as_slice());

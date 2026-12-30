@@ -162,7 +162,11 @@ def check(root, client, fmt):
         assert len(imports) == (len(tips) if mode in ('mismatch', 'swapped', 'missing', 'extra', 'late') else 0), mode
         if mode in ('mismatch', 'swapped', 'missing', 'extra'):
             assert b'imported refs do not match' in result.stderr, (mode, result.stderr[:180])
-    for flags in (['--single-branch'], ['--revision=main'], ['--bare']):
+    # A selective request must not accept this helper's unconditional full stream.
+    result, imports = invoke(client, 'full', ['--single-branch'])
+    assert imports == [b'refs/heads/main'] and b'imported refs do not match' in result.stderr, imports
+    assert result.returncode == 128 and not (root/'copy').exists()
+    for flags in (['--revision=main'], ['--bare']):
         result, imports = invoke(client, 'full', flags)
         assert result.returncode == 128 and not imports and not (root/'copy').exists(), (flags, result.stderr[:160])
     setup('init', '-qb', 'start', '--object-format='+fmt, 'reader')

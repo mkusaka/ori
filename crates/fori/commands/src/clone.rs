@@ -824,7 +824,7 @@ fn prepare<'a>(
                     && !opts.init.bare
                     && remote.field(config, b".fetch")?.is_empty()
                 {
-                    opts.branch
+                    Some(transfer::SingleBranch { name: opts.branch, no_tags: opts.no_tags })
                 } else {
                     None
                 },

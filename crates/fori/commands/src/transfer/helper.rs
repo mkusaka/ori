@@ -220,7 +220,7 @@ impl Helper {
         operation: Operation,
         controls: Controls<'_>,
         family: Option<fori_net::process::Family>,
-        single_branch: Option<&[u8]>,
+        single_branch: Option<super::SingleBranch<'_>>,
     ) -> Result<Peer> {
         let thin = match operation {
             Operation::Push { thin, .. } => Some(thin),
