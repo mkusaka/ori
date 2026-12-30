@@ -3,12 +3,12 @@ use super::{Flags, StatData, envelope, expand::{self, Plain}, forward, row, sect
 use vstd::prelude::*;
 verus! {
 
-struct Entry<'a> {
-    stat: (StatData, u32),
-    id: &'a [u8],
-    flags: Flags,
-    stage: u8,
-    path: &'a [u8],
+pub(super) struct Entry<'a> {
+    pub stat: (StatData, u32),
+    pub id: &'a [u8],
+    pub flags: Flags,
+    pub stage: u8,
+    pub path: &'a [u8],
 }
 
 spec fn extended(rows: Seq<Entry>, n: int) -> bool {
@@ -19,17 +19,22 @@ spec fn version(rows: Seq<Entry>, n: int, initial: u32) -> u32 {
     if initial == 2 && extended(rows, n) { 3u32 } else { initial }
 }
 
-spec fn previous<'a>(rows: Seq<Entry<'a>>, i: int, empty: &'a [u8]) -> &'a [u8] {
+pub(super) open spec fn previous<'a>(rows: Seq<Entry<'a>>, i: int, empty: &'a [u8]) -> &'a [u8] {
     if i == 0 { empty } else { rows[i-1].path }
 }
 
 #[verifier::opaque]
 spec fn field(bytes: Seq<u8>, start: int, end: int, e: Entry, prev: &[u8], compressed: bool) -> bool {
+    encoded(bytes, start, end, e, prev, compressed, false)
+}
+
+pub(super) open spec fn encoded(bytes: Seq<u8>, start: int, end: int, e: Entry, prev: &[u8],
+    compressed: bool, restart: bool) -> bool {
     let width = row::width(e.id@, e.flags);
     let name = start + width;
     &&& 0 <= start < name <= end <= bytes.len()
     &&& row::header(bytes.subrange(start, name), e.stat, e.id@, e.flags, e.stage, e.path@.len() as usize)
-    &&& row::name(bytes.subrange(name, end), width, e.path@, if compressed { Some((prev, false)) } else { None })
+    &&& row::name(bytes.subrange(name, end), width, e.path@, if compressed { Some((prev, restart)) } else { None })
 }
 
 // Endpoints are proof witnesses; the writer has no offset table.
@@ -147,17 +152,17 @@ proof fn retained(rows: Seq<Entry>, ends: Seq<int>, old: Seq<u8>, body: Seq<u8>,
     span(old, body, name, end);
 }
 
-spec fn clean(rows: Seq<Entry>) -> bool {
+pub(super) open spec fn clean(rows: Seq<Entry>) -> bool {
     forall|i: int, j: int| 0 <= i < rows.len() && 0 <= j < rows[i].path@.len() ==>
         #[trigger] rows[i].path@[j] != 0
 }
 
 // Only the reader's cursor advances. Neither the row end nor the extension offset
 // is passed to a production decoder.
-fn advance<'a>(disk: &'a [u8], e: &Entry, prev: &[u8], compressed: bool,
+pub(super) fn advance<'a>(disk: &'a [u8], e: &Entry, prev: &[u8], compressed: bool,
     bytes: Ghost<Seq<u8>>, start: Ghost<int>, end: Ghost<int>,
-    decode: impl Fn([u8; 4]) -> u32, find: impl Fn(&[u8]) -> Option<usize>) -> (rest: &'a [u8])
-    requires field(bytes@, start@, end@, *e, prev, compressed), disk@ == bytes@.skip(start@),
+    decode: impl Fn([u8; 4]) -> u32, find: impl Fn(&[u8]) -> Option<usize>, restart: bool) -> (rest: &'a [u8])
+    requires encoded(bytes@, start@, end@, *e, prev, compressed, restart), disk@ == bytes@.skip(start@),
         e.stage <= 3, forall|j: int| 0 <= j < e.path@.len() ==> e.path@[j] != 0,
         forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
         forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
@@ -165,7 +170,6 @@ fn advance<'a>(disk: &'a [u8], e: &Entry, prev: &[u8], compressed: bool,
         forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> super::compressed::first(s@, n),
     ensures rest@ == bytes@.skip(end@), 0 <= start@ < end@ <= bytes@.len(),
 {
-    reveal(field);
     let _ = disk.len();
     let width = 42 + e.id.len() + if e.flags.skip_worktree || e.flags.intent_to_add { 2 } else { 0 };
     let (header, suffix) = disk.split_at(width);
@@ -177,7 +181,7 @@ fn advance<'a>(disk: &'a [u8], e: &Entry, prev: &[u8], compressed: bool,
     let ghost following = bytes@.skip(end@);
     assert(tail@ =~= encoded + following);
     if compressed {
-        super::compressed_name(tail, Ghost(encoded), Ghost(following), expected, e.path, prev, false, prev, usize::MAX, find)
+        super::compressed_name(tail, Ghost(encoded), Ghost(following), expected, e.path, prev, restart, prev, usize::MAX, find)
     } else {
         super::plain_name(tail, Ghost(encoded), Ghost(following), width, expected, e.path, find)
     }
@@ -212,8 +216,9 @@ fn scan<'a>(decoded: envelope::Envelope<'a>, rows: &[Entry], ends: Ghost<Seq<int
         decreases decoded.count - i,
     {
         let e = &rows[i];
+        proof { reveal(field); }
         cursor = advance(cursor, e, prev, decoded.version == 4, Ghost(decoded.body@),
-            Ghost(ends@[i as int]), Ghost(ends@[i+1]), decode, find);
+            Ghost(ends@[i as int]), Ghost(ends@[i+1]), decode, find, false);
         prev = e.path;
         i += 1;
     }

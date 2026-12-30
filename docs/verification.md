@@ -3275,6 +3275,35 @@ the choice of restart ordinals, or a contiguous block of fixed headers.
 The regression reopens a generated second block after replacing only its
 two-byte initial strip with zero for a standalone index.
 
+### F127 — match reencoded v4 rows to their restart records (F70 root)
+
+`compat/verify/restart_rows.rs` starts after a 12-byte image header at
+an arbitrary offset in a caller's buffer. For each supplied row it calls
+`output::mark` and `records::run` at the current position and passes the
+returned restart flag to `row::write`. The block width comes from
+`block::width`. Each run emits one row, but a restart pair counts the
+whole block, capped by the number of rows left.
+
+The proof relates the growing byte buffer, image-relative marks and raw
+IEOT pairs after each append. Once all rows and an arbitrary suffix have
+been written, `replay` reads from the first row using F96's header and name
+readers. Only the reader cursor locates the next field. The endpoint and
+pair history are ghost arguments, not inputs to the decoders.
+
+Every measured start equals the corresponding mark. At each enabled block
+boundary the stored offset equals that measured start, and the name field
+contains the full preceding length as a varint, the complete current path
+and a NUL. This gives F126's restart condition even for equal paths at
+different stages. The cursor ends exactly at the supplied suffix.
+
+The proof assumes clean supplied paths, valid stages, the supplied ID
+widths and F96's conversion and search contracts. An unrepresentable mark
+stops the check before that row. This covers reencoding, not raw copying,
+block selection by the enclosing emitter, cumulative name admission,
+IEOT framing or checksum verification. The regression converts a v3 index
+with a stage group, adds an extended row, and checks all seven positions
+and three block records after a caller-owned prefix.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

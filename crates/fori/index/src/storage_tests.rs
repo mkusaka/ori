@@ -2353,6 +2353,46 @@ fn converted_conflict_stages_use_the_inserted_predecessor_and_restart_once() -> 
 }
 
 #[test]
+fn converted_restarts_match_decoded_positions_after_a_caller_prefix() -> Result<()> {
+    let path = [b'b'; 128];
+    let mut child = path.to_vec();
+    child.push(b'x');
+    let rows: &[(&[u8], u8)] = &[(b"a", 0), (&path, 1), (&path, 2), (&path, 3), (&child, 0), (b"d", 0)];
+    let image = entries(3, rows)?;
+    let inserted = Entry {
+        path: b"c",
+        flags: Flags { assume_valid: true, skip_worktree: true, ..Default::default() },
+        ..image.row(0)?
+    };
+    let edits = [Edit::Put(inserted)];
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let plan = image.splice(&edits, &options)?.with_version(4)?.with_acceleration(true, 3);
+    let mut out = b"prefix!".to_vec();
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let bytes = out.split_off(7);
+    assert_eq!(out, b"prefix!");
+    let index = Index::<Sha1>::parse(bytes)?;
+    index.verify_checksum()?;
+    assert_eq!(index.blocks()?, [0, 3, 6]);
+    assert_eq!(marks.len(), 7);
+    let pairs = [1, marks[0], 3, marks[3], 3, marks[6], 1].map(u32::to_be_bytes);
+    assert_eq!(index.extension(b"IEOT"), Some(pairs.as_flattened()));
+    for (i, &mark) in marks.iter().enumerate() {
+        assert_eq!(mark as usize, index.offset(i)?);
+        assert_eq!(index.row(i)?, plan.entry(i)?);
+    }
+    // Stage two uses an empty suffix. Stage three must repeat the full
+    // name, even though the block starts in the middle of a stage group.
+    let name = |i: usize| marks[i] as usize + 40 + Sha1::LEN + 2;
+    assert_eq!(&index.as_bytes()[name(2)..marks[3] as usize], &[0, 0]);
+    assert_eq!(&index.as_bytes()[name(3)..marks[4] as usize], [&[0x80, 0][..], &path, &[0]].concat());
+    assert_eq!(&index.as_bytes()[name(4)..marks[5] as usize], b"\0x\0");
+    assert_eq!(&index.as_bytes()[name(5) + 2..marks[6] as usize], b"\x80\x01c\0");
+    assert_eq!(&index.as_bytes()[name(6)..index.end], b"\x01d\0");
+    Ok(())
+}
+
+#[test]
 fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
     let mut calls = Vec::new();
     let result = offsets::walk::runs(3, 11, 1, |pos, ordinal, remaining| {

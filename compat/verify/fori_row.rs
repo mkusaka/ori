@@ -41,6 +41,13 @@ mod envelope;
 mod forward;
 mod expanded_rows;
 mod expanded_envelope;
+#[path = "../../crates/fori/index/src/emit/output.rs"]
+mod output;
+#[path = "../../crates/fori/index/src/offsets/block.rs"]
+mod block;
+#[path = "../../crates/fori/index/src/offsets/records.rs"]
+mod records;
+mod restart_rows;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;

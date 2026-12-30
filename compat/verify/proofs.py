@@ -1801,6 +1801,9 @@ PROOFS = [
         ("scan", EXPANDED_ROWS, "cursor = advance(cursor, e, prev,", "cursor = advance(decoded.rows, e, prev,", "precondition not satisfied"),
         ("scan", EXPANDED_ROWS, "prev, decoded.version == 4, Ghost", "prev, decoded.version == 3, Ghost", "precondition not satisfied"),
         ("scan", EXPANDED_ROWS, "    cursor\n}", "    decoded.rows\n}", "postcondition not satisfied"),
+        ("mark", INDEX_OUTPUT, "position(start, end)", "position(0, end)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "&bytes(offset)", "&bytes(nr)", "postcondition not satisfied"),
+        ("check", "compat/verify/restart_rows.rs", "e.path, Some((prev, restart))", "e.path, Some((prev, false))", "precondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),
