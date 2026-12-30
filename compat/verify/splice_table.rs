@@ -1,0 +1,187 @@
+//! F119: select the emitted monitor through the index extension table.
+use super::{dispatch, dispatch::Extension, envelope, frame, metadata, sections};
+use vstd::prelude::*;
+
+verus! {
+
+pub(super) struct Around<'a> {
+    pub cut: usize,
+    pub tail: &'a [u8],
+    pub trailer: &'a [u8],
+    pub sparse: bool,
+}
+
+spec fn monitor() -> [u8; 4] { [b'F', b'S', b'M', b'N'] }
+spec fn link() -> [u8; 4] { [b'l', b'i', b'n', b'k'] }
+spec fn marker() -> [u8; 4] { [b's', b'd', b'i', b'r'] }
+
+// IEOT, TREE, REUC and UNTR before the monitor, EOIE after it. Allow
+// other optional records; payload bytes never participate in dispatch.
+spec fn neighbors(s: Seq<u8>) -> bool
+    decreases s.len(),
+{
+    s.len() == 0 || {
+        &&& s.len() >= 8
+        &&& 65 <= s[0] <= 90
+        &&& !dispatch::same(sections::tag(s), monitor())
+        &&& 8 + sections::length(s) <= s.len()
+        &&& neighbors(s.skip(8 + sections::length(s)))
+    }
+}
+
+pub(super) closed spec fn valid(before: Seq<u8>, a: Around) -> bool {
+    &&& a.cut <= before.len()
+    &&& neighbors(before.skip(a.cut as int))
+    &&& if a.sparse {
+        a.tail@.len() >= 8 && sections::tag(a.tail@) == marker() && sections::length(a.tail@) == 0 &&
+            neighbors(a.tail@.skip(8))
+    } else { neighbors(a.tail@) }
+}
+
+// The original single-extension case remains available for every prefix.
+fn alone(before: &[u8]) -> (a: Around<'static>)
+    ensures valid(before@, a), a.cut == before.len(), a.tail.len() == 0, a.trailer.len() == 0,
+{
+    Around { cut: before.len(), tail: &[], trailer: &[], sparse: false }
+}
+
+pub(super) open spec fn framed(wire: Seq<u8>) -> bool {
+    &&& wire.len() >= 8
+    &&& wire.take(4) == seq![b'F', b'S', b'M', b'N']
+    &&& frame::be(wire, 4) == wire.len() - 8
+}
+
+spec fn absent(rows: Seq<Extension>, key: [u8; 4]) -> bool {
+    forall|i: int| 0 <= i < rows.len() ==> !dispatch::same(#[trigger] rows[i].tag, key)
+}
+
+proof fn missing(image: Seq<u8>, rows: Seq<Extension>, key: [u8; 4])
+    requires absent(rows, key),
+    ensures metadata::payload(image, rows, key) is None,
+{
+    let i = choose|i: int| metadata::first(rows, key, i);
+    assert(!metadata::first(rows, key, i));
+}
+
+// Advance the production parse relation by a whole sequence of records.
+// An index in the retained table counts known tags, not wire headers.
+proof fn advance(s: Seq<u8>, tail: Seq<u8>, body: usize, rows: Seq<Extension>) -> (r: Seq<Extension>)
+    requires neighbors(s), s.len() + tail.len() <= body,
+    ensures sections::parse(s + tail, body, rows) == sections::parse(tail, body, r),
+        rows.len() <= r.len(),
+        forall|j: int| 0 <= j < rows.len() ==> #[trigger] r[j] == rows[j],
+        forall|j: int| rows.len() <= j < r.len() ==> {
+            let t = #[trigger] r[j].tag;
+            !dispatch::same(t, monitor()) && !dispatch::same(t, link()) && !dispatch::same(t, marker())
+        },
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(s + tail =~= tail);
+        return rows;
+    }
+    reveal_with_fuel(neighbors, 2);
+    reveal_with_fuel(sections::parse, 2);
+    let t = sections::tag(s);
+    let n = sections::length(s);
+    assert(sections::tag(s + tail) == t && sections::length(s + tail) == n);
+    let start = body - s.len() - tail.len() + 8;
+    let row = Extension { tag: t, payload: start as usize..(start + n) as usize };
+    let next = if dispatch::known(t) { rows.push(row) } else { rows };
+    assert((s + tail).skip(8 + n) =~= s.skip(8 + n) + tail);
+    let result = advance(s.skip(8 + n), tail, body, next);
+    assert forall|j: int| 0 <= j < rows.len() implies #[trigger] result[j] == rows[j] by {
+        assert(next[j] == rows[j]);
+    }
+    if dispatch::known(t) { assert(result[rows.len() as int] == row); }
+    result
+}
+
+proof fn finish(tail: Seq<u8>, body: usize, sparse: bool, rows: Seq<Extension>) -> (r: Seq<Extension>)
+    requires tail.len() <= body,
+        if sparse { tail.len() >= 8 && sections::tag(tail) == marker() && sections::length(tail) == 0 &&
+            neighbors(tail.skip(8)) } else { neighbors(tail) },
+        absent(rows, marker()), absent(rows, link()),
+    ensures sections::parse(tail, body, rows) == Ok(r), absent(r, link()),
+        rows.len() <= r.len(), forall|j: int| 0 <= j < rows.len() ==> #[trigger] r[j] == rows[j],
+        sparse ==> metadata::first(r, marker(), rows.len() as int) &&
+            r[rows.len() as int].payload.start == r[rows.len() as int].payload.end <= body,
+        !sparse ==> absent(r, marker()),
+{
+    reveal_with_fuel(sections::parse, 2);
+    let pos = (body - tail.len() + 8) as usize;
+    let next = if sparse { rows.push(Extension { tag: marker(), payload: pos..pos }) } else { rows };
+    let rest = if sparse { tail.skip(8) } else { tail };
+    let result = advance(rest, Seq::empty(), body, next);
+    assert(rest + Seq::empty() =~= rest);
+    assert forall|j: int| 0 <= j < rows.len() implies #[trigger] result[j] == rows[j] by {
+        assert(next[j] == rows[j]);
+    }
+    if sparse { assert(result[rows.len() as int] == next[rows.len() as int]); }
+    result
+}
+
+proof fn table(image: Seq<u8>, before: Seq<u8>, wire: Seq<u8>, a: Around, body: usize)
+    requires valid(before, a), framed(wire), image == before + wire + a.tail@ + a.trailer@,
+        body == before.len() + wire.len() + a.tail@.len(),
+    ensures ({
+        let result = sections::parse(image.subrange(a.cut as int, body as int), body, Seq::empty());
+        let rows = result->Ok_0;
+        &&& result is Ok
+        &&& metadata::payload(image, rows, monitor()) == Some(wire.skip(8))
+        &&& metadata::payload(image, rows, link()) is None
+        &&& metadata::payload(image, rows, marker()) == if a.sparse { Some(Seq::empty()) } else { None }
+    }),
+{
+    let prefix = before.skip(a.cut as int);
+    let rest = wire + a.tail@;
+    assert(image.subrange(a.cut as int, body as int) =~= prefix + rest);
+    let prior = advance(prefix, rest, body, Seq::empty());
+    let i = prior.len() as int;
+    let start = before.len() + 8;
+    let end = before.len() + wire.len();
+    assert(sections::tag(rest) == monitor());
+    assert(sections::length(rest) == wire.len() - 8);
+    assert(rest.skip(wire.len() as int) =~= a.tail@);
+    let row = Extension { tag: monitor(), payload: start as usize..end as usize };
+    let next = prior.push(row);
+    let rows = finish(a.tail@, body, a.sparse, next);
+    reveal_with_fuel(sections::parse, 2);
+    assert(sections::parse(rest, body, prior) == Ok(rows));
+    assert(rows[i] == row);
+    assert forall|j: int| 0 <= j < i implies !dispatch::same(#[trigger] rows[j].tag, monitor()) by {
+        assert(next[j] == prior[j]);
+    }
+    metadata::unique(rows, monitor(), i);
+    assert(image.subrange(start as int, end as int) =~= wire.skip(8));
+    missing(image, rows, link());
+    if a.sparse {
+        metadata::unique(rows, marker(), i+1);
+        let p = rows[i+1].payload.start as int;
+        assert(image.subrange(p, p) =~= Seq::<u8>::empty());
+    } else { missing(image, rows, marker()); }
+}
+
+pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around) -> (data: &'a [u8])
+    requires base <= old(out)@.len(), valid(old(out)@.take(base as int), a),
+        framed(old(out)@.skip(base as int)),
+    ensures data@ == old(out)@.skip(base as int).skip(8),
+{
+    let ghost before = out@.take(base as int);
+    let ghost wire = out@.skip(base as int);
+    assert(out@ =~= before + wire);
+    out.extend_from_slice(a.tail);
+    assert(out@ =~= before + wire + a.tail@);
+    let body = out.len();
+    out.extend_from_slice(a.trailer);
+    assert(out@ =~= before + wire + a.tail@ + a.trailer@);
+    proof { table(out@, before, wire, a, body); }
+    let (content, _) = out.as_slice().split_at(body);
+    let (_, rest) = content.split_at(a.cut);
+    assert(rest@ =~= out@.subrange(a.cut as int, body as int));
+    let (cut, rows) = envelope::finish(body, rest).ok().unwrap();
+    assert(cut == a.cut);
+    let result = metadata::monitor(out, &rows, false, a.sparse, a.trailer.len());
+    result.ok().unwrap().unwrap()
+}
+}

@@ -3073,9 +3073,32 @@ The regression removes the first of 66 entries, checks wire lengths 0,
 1, 64 and 65 and reopens all 65 remaining rows for each case. An empty
 bitmap still carries the new token. The proof uses F117's input and
 allocation assumptions and F63's exact big-endian and first-NUL callback
-contracts. It checks a single appended extension at a known boundary,
-not the capturing emitter, extension selection or the freshness of the
-update.
+contracts. F119 below extends the original single-extension check to
+selection through the extension table.
+
+### F119 — recover a spliced monitor through its neighbors (F60 root)
+
+`compat/verify/splice_table.rs` starts at the supplied end of the rows,
+not at the monitor header. F118 now passes the result of production
+`envelope::finish` and `metadata::monitor` to the FSMN decoder. The proof
+shows that this lookup returns exactly the newly written payload, so the
+token and per-piece validity checks use the selected bytes. `alone` checks
+that the original case still works for an arbitrary existing prefix.
+
+`advance` follows `sections::parse` across framed uppercase records other
+than `FSMN`. It advances the byte cursor even for an unknown optional tag
+that adds no table entry. Payloads are opaque. The writer may place IEOT,
+TREE, REUC or UNTR before FSMN and EOIE after it. The suffix may start
+with an empty `sdir`; the proof checks admission with the sparse flag set
+when the marker is supplied. The trailer is excluded from framing but is
+present in the image passed to lookup. The regression replaces a stale
+monitor, writes IEOT, FSMN, `sdir` and EOIE after an unrelated output
+prefix, and checks ranges, checksum, token and shifted dirty position.
+
+This assumes named rows, no split link or competing monitor, a correct
+row cut and well-framed neighbors as above. It does not verify the
+capturing emitter, construction of those neighbors, the checksum itself,
+or freshness of the update.
 
 ## Properties
 

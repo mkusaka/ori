@@ -15,7 +15,18 @@ mod decode;
 #[path = "../../crates/fori/index/src/bitmap/fsmn.rs"]
 mod fsmn;
 #[path = "../../crates/fori/index/src/bitmap/extension.rs"]
+mod fsmn_write;
+#[path = "../../crates/fori/index/src/dispatch.rs"]
+mod dispatch;
+#[path = "../../crates/fori/index/src/extension.rs"]
 mod extension;
+#[path = "../../crates/fori/index/src/sections.rs"]
+mod sections;
+#[path = "../../crates/fori/index/src/metadata.rs"]
+mod metadata;
+#[path = "../../crates/fori/index/src/envelope.rs"]
+mod envelope;
+mod splice_table;
 #[path = "../../crates/fori/index/src/split/delta.rs"]
 mod delta;
 #[path = "../../crates/fori/index/src/split/link.rs"]
@@ -391,7 +402,7 @@ fn split_round_trip(id: &[u8], c: &delta::Changes, limit: usize, pos: usize, ext
 }
 
 proof fn payload(s: Seq<u8>, token: Seq<u8>, words: Seq<u64>, count: usize)
-    requires extension::wire(s, token, words),
+    requires fsmn_write::wire(s, token, words),
         forall|i: int| 0 <= i < token.len() ==> #[trigger] token[i] != 0,
         stream::bits(words) <= count, words.len() == (stream::bits(words) + 63) / 64,
         stream::bits(words) % 64 == 0 || words.last() >> (stream::bits(words) % 64) == 0,
@@ -443,11 +454,12 @@ fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
 
 // Exercise the production writer and reader for any baseline token and
 // representable dirty bitmap, with an arbitrary pre-existing output prefix.
-fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
+fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize, around: splice_table::Around,
     field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
     read: impl Fn(&[u8]) -> Option<u64>) -> (decoded: Vec<u64>)
-    requires token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
+    requires splice_table::valid(out@, around),
+        token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
         forall|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) ==>
             stream::bits(w) <= u32::MAX && stream::bits(w) <= count,
         forall|w: u64| #[trigger] bytes.requires((w,)),
@@ -462,23 +474,22 @@ fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
     let words = stream::trim(dirty);
     let bits = stream::length(words).unwrap();
     let base = out.len();
-    let written = extension::write(&mut out, token, dirty, field, bytes);
+    let written = fsmn_write::write(&mut out, token, dirty, field, bytes);
     proof {
         let s = out@.skip(base as int);
         let w = choose|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) &&
-            (written is Some ==> extension::wire(s, token@, w)) &&
-            (written is None ==> extension::oversized(token@, w));
+            (written is Some ==> fsmn_write::wire(s, token@, w)) &&
+            (written is None ==> fsmn_write::oversized(token@, w));
         unique(dirty@, w, words@);
         if bits % 64 != 0 { assert(bits % 64 == bits - (words.len() - 1) * 64); }
         assert(w.len() == (bits + 63) / 64);
-        assert(!extension::oversized(token@, w));
+        assert(!fsmn_write::oversized(token@, w));
         assert(written is Some);
         payload(s, token@, w, count);
     }
-    let end = out.len();
-    assert(base + 8 <= end);
-    let (_, data) = out.as_slice().split_at(base + 8);
-    assert(data@ =~= out@.skip(base as int).skip(8));
+    let ghost wire = out@.skip(base as int);
+    let data = splice_table::select(&mut out, base, around);
+    assert(data@ == wire.skip(8));
     assert(fsmn::valid(data@, 5 + token.len() as int, count));
     recover(data, token, words, count, find, trailer, read)
 }

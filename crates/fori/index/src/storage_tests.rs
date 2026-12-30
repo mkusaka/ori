@@ -1814,6 +1814,43 @@ fn splice_monitor_wire_length_ends_at_the_last_surviving_dirty_bit() -> Result<(
 }
 
 #[test]
+fn splice_monitor_is_selected_between_offset_tables_and_the_sparse_marker() -> Result<()> {
+    let mut bytes = encoded(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"e", 0)])?;
+    bytes.truncate(bytes.len() - Sha1::LEN);
+    bitmap::Monitor::baseline(b"old", 5)?.write(&mut bytes, &[1])?;
+    bytes.extend_from_slice(b"sdir\0\0\0\0");
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let image = Image::<Sha1>::open(bytes, Timestamp::default(), false)?;
+    let mut update = image.monitor_update(Some(b"FSMNsdirEOIE"))?;
+    for slot in image.slots() {
+        if slot.index() != 3 {
+            update.checked(slot)?;
+        }
+    }
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let plan = image.splice(&[Edit::Remove(b"b")], &options)?.with_monitor(&update)?.with_acceleration(true, 2);
+    let mut output = b"prefix".to_vec();
+    plan.write(None, &mut output)?;
+    let index = Index::<Sha1>::parse(output.split_off(6))?;
+    assert_eq!(output, b"prefix");
+    index.verify_checksum()?;
+    let rows = &index.extensions;
+    assert_eq!(rows.iter().map(|row| &row.tag).collect::<Vec<_>>(), [b"IEOT", b"FSMN", b"sdir", b"EOIE"]);
+    let cut = rows[0].payload.start - 8;
+    assert_eq!(&index.extension(b"EOIE").ok_or_else(bad)?[..4], &(cut as u32).to_be_bytes());
+    assert_eq!(rows[1].payload.start, rows[0].payload.end + 8);
+    assert_eq!(rows[1].payload.end + 8, rows[2].payload.start);
+    assert!(rows[2].payload.is_empty());
+    assert_eq!(rows[3].payload.end + Sha1::LEN, index.as_bytes().len());
+    assert_eq!(index.monitor.as_ref().ok_or_else(bad)?.token, b"FSMNsdirEOIE");
+    assert_eq!(index.len(), 4);
+    for n in 0..index.len() {
+        assert_eq!(index.row(n)?.flags.fsmonitor_valid, n != 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn monitor_budget_exhaustion_discards_inherited_clean_bits() -> Result<()> {
     let original = entries(4, &[(b"Dir", 0), (b"dir/a", 0), (b"dir/b", 0), (b"direct", 0)])?;
     let options = WriteOptions { allow_null: true, ..Default::default() };

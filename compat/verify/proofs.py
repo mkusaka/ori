@@ -1480,6 +1480,9 @@ PROOFS = [
         ("trim", INDEX_STREAM, "&input[..n]", "input", "postcondition not satisfied"),
         ("parse", INDEX_FSMN, "let dirty = decode::bitmap", "let dirty = Vec::<u64>::new(); let _ = decode::bitmap", "assertion failed"),
         ("persist", "compat/verify/splice_wire.rs", "monitor(out, token, &dirty,", "monitor(out, token, input,", "precondition not satisfied"),
+        ("read", INDEX_SECTIONS, "&mut rest, body, len as usize", "&mut rest, input.len(), len as usize", "invariant not satisfied at end of loop body"),
+        ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
+        ("select", "compat/verify/splice_table.rs", "content.split_at(a.cut)", "content.split_at(base)", "assertion failed"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),
