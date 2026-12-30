@@ -222,6 +222,10 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Check late receiver exits
+
+From `crates/fori`, run `python3 -B tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. A wrapper exits 42 after a real receive-pack. Both clients must keep the accepted receipt and update tracking for a creation, advance, up-to-date branch or deletion. A separate candidate check changes the tracking ref before the wrapper exits. The local conflict must take precedence without losing the receipt, retrying the command or overwriting the competing edit.
+
 ## Verify recursive push certificates
 
 From `crates/fori`, run `python3 -B tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` with Git 2.98.0, the candidate binary and an OpenSSH `ssh-keygen` that supports signing. Repeat with `--kind sha256-reftable` to check the longer object IDs.

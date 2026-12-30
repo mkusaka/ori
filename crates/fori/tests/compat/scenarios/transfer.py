@@ -13351,6 +13351,89 @@ def send_rewrites(r, case):
     r.setup('-C', peer, 'fsck', '--full', '--strict')
 
 
+def late_receiver(r, code):
+    action = 'kill -TERM $$' if code == 'signal' else f'exit {code}'
+    r.write('gate', f'''#!/bin/sh
+echo call >>calls
+git receive-pack "$@"
+{action}
+'''.encode()).chmod(0o755)
+    return '--exec=./gate'
+
+
+def send_exit(r, case, code=42, *, helper=True):
+    upstream_peer(r)
+    peer = '../peer'
+    url = peer
+    flags = [late_receiver(r, code), '--remote=origin']
+    if helper:
+        flags.append('--helper-status')
+    if case == 'ssh':
+        ssh_script(r)
+        url = 'fixture:../peer'
+        r.setup('remote', 'set-url', 'origin', url)
+    specs = ['main']
+    published = {'main'}
+    tracked = {'main'}
+    if case in ('reject', 'mixed', 'remote-atomic'):
+        r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/main\n').chmod(0o755)
+        if case != 'reject':
+            specs.append('main:second')
+        if case == 'remote-atomic':
+            flags.append('--atomic')
+        published = tracked = {'second'} if case == 'mixed' else set()
+    elif case in ('same', 'unmatched', 'local', 'atomic', 'stale', 'delete'):
+        if case in ('local', 'atomic'):
+            r.setup('commit', '--allow-empty', '-qm', 'advance')
+            specs = ['main~1:refs/heads/main', 'main:second']
+            if case == 'atomic':
+                flags.append('--atomic')
+                tracked = set()
+            else:
+                published.add('second')
+                tracked = {'second'}
+        elif case == 'unmatched':
+            specs = ['refs/heads/other*:refs/heads/other*']
+            tracked = set()
+        elif case == 'stale':
+            flags.append('--force-with-lease=main:')
+            specs = [':main']
+            tracked = set()
+        if case == 'delete':
+            r.setup('push', 'origin', 'main')
+            assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+            r.setup('-C', peer, 'config', 'receive.denyDeleteCurrent', 'ignore')
+            specs = [':main']
+            published = tracked = set()
+        else:
+            r.setup('send-pack', peer, 'main')
+            assert not r.setup('for-each-ref', 'refs/remotes/origin/')
+    elif case in ('dry', 'empty', 'match'):
+        if case == 'dry':
+            flags.append('--dry-run')
+        else:
+            specs = [':' if case == 'empty' else 'absent']
+        published = tracked = set()
+    if case == 'stdin':
+        yield step('send-pack', *flags, '--stdin', url, data=b'main\n')
+    else:
+        yield step('send-pack', *flags, url, *specs)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    head = r.setup('rev-parse', 'HEAD').strip()
+    for args, prefix, names in [(('-C', peer), 'refs/heads/', published), ((), 'refs/remotes/origin/', tracked)]:
+        refs = r.setup(*args, 'for-each-ref', '--format=%(refname) %(objectname)', prefix)
+        assert refs.splitlines() == [(prefix+name).encode()+b' '+head for name in sorted(names)]
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def send_late_report(r, case):
+    # Exercise the same receipt and tracking assertions with a failing service wrapper.
+    fixture = send_rewrites(r, 'multi') if case == 'rewrite' else send_partial_report(r, case)
+    for args, data in fixture:
+        yield step('send-pack', late_receiver(r, 42), *args[1:], data=data)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+
+
 def send_partial_report(r, mode):
     upstream_peer(r)
     # Filter actual receive-pack packets after publication, not the updates.
@@ -13365,6 +13448,8 @@ while True:
         writer.write(header)
         break
     packet = reader.read(size-4)
+    if mode == 'unpack' and packet.startswith(b'unpack ok'):
+        packet = packet.replace(b'unpack ok', b'unpack no')
     if packet.startswith(b'ok ') and (mode == 'both' or packet.strip().endswith(b'/'+mode.encode())):
         continue
     writer.write(header+packet)
@@ -13588,6 +13673,38 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'send-pack.match-option': lambda r: send_match_failure(r, 'option'),
          'send-pack.match-dry': lambda r: send_match_failure(r, 'dry'),
          'send-pack.match-atomic': lambda r: send_match_failure(r, 'atomic'),
+         'send-pack.exit-success': lambda r: send_exit(r, 'accept', 0),
+         'send-pack.exit-odd': lambda r: send_exit(r, 'accept', 7),
+         'send-pack.exit-even': lambda r: send_exit(r, 'accept'),
+         'send-pack.exit-high': lambda r: send_exit(r, 'accept', 143),
+         'send-pack.exit-max': lambda r: send_exit(r, 'accept', 255),
+         'send-pack.exit-signal': lambda r: send_exit(r, 'accept', 'signal'),
+         'send-pack.exit-ordinary': lambda r: send_exit(r, 'accept', helper=False),
+         'send-pack.exit-ssh': lambda r: send_exit(r, 'ssh'),
+         'send-pack.exit-stdin': lambda r: send_exit(r, 'stdin'),
+         'send-pack.exit-delete': lambda r: send_exit(r, 'delete'),
+         'send-pack.exit-reject': lambda r: send_exit(r, 'reject'),
+         'send-pack.exit-reject-odd': lambda r: send_exit(r, 'reject', 7),
+         'send-pack.exit-mixed': lambda r: send_exit(r, 'mixed'),
+         'send-pack.exit-mixed-ordinary': lambda r: send_exit(r, 'mixed', helper=False),
+         'send-pack.exit-remote-atomic': lambda r: send_exit(r, 'remote-atomic'),
+         'send-pack.exit-local': lambda r: send_exit(r, 'local'),
+         'send-pack.exit-atomic': lambda r: send_exit(r, 'atomic'),
+         'send-pack.exit-atomic-ordinary': lambda r: send_exit(r, 'atomic', helper=False),
+         'send-pack.exit-stale': lambda r: send_exit(r, 'stale'),
+         'send-pack.exit-same': lambda r: send_exit(r, 'same'),
+         'send-pack.exit-same-ordinary': lambda r: send_exit(r, 'same', helper=False),
+         'send-pack.exit-unmatched': lambda r: send_exit(r, 'unmatched'),
+         'send-pack.exit-dry': lambda r: send_exit(r, 'dry'),
+         'send-pack.exit-dry-ordinary': lambda r: send_exit(r, 'dry', helper=False),
+         'send-pack.exit-empty': lambda r: send_exit(r, 'empty'),
+         'send-pack.exit-empty-ordinary': lambda r: send_exit(r, 'empty', 7, helper=False),
+         'send-pack.exit-match': lambda r: send_exit(r, 'match'),
+         'send-pack.exit-rewrite': lambda r: send_late_report(r, 'rewrite'),
+         'send-pack.exit-drop-first': lambda r: send_late_report(r, 'first'),
+         'send-pack.exit-drop-both': lambda r: send_late_report(r, 'both'),
+         'send-pack.exit-unpack': lambda r: send_late_report(r, 'unpack'),
+         'send-pack.report-unpack': lambda r: send_partial_report(r, 'unpack'),
          'send-pack.empty-status': lambda r: empty_push_exchange(r, 'send-pack', 'status'),
          'send-pack.empty-ssh': lambda r: empty_push_exchange(r, 'send-pack', 'ssh'),
          'send-pack.empty-masked': lambda r: empty_push_exchange(r, 'send-pack', 'masked'),

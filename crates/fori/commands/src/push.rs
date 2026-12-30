@@ -1130,11 +1130,16 @@ fn push_url<H: HashKind>(
         let name = plan.name(&candidate.dest)?;
         order.insert(name, usize::MAX);
     }
-    // Only a receiver exit can be secondary to a match failure. Preserve wait errors.
-    let abort = |wire: fori_net::session::Session<H>| match wire.abort_push() {
-        Ok(()) => Ok(true),
-        Err(err) if fori_net::process::remote_status(&err).is_some() => Ok(false),
-        Err(err) => Err(transfer::transport_error(err)),
+    let receiver_code = |exit: io::Result<()>| -> Result<u8> {
+        let Err(error) = exit else { return Ok(0) };
+        let Some(status) = fori_net::process::remote_status(&error) else {
+            return Err(transfer::transport_error(error));
+        };
+        if opts.plumbing {
+            // A service command or proxy argument can contain credentials.
+            fori_core::child::report_signal(OsStr::new("receive-pack"), status);
+        }
+        Ok(u8::try_from(fori_core::child::exit_code(status)).unwrap_or(128))
     };
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
         for message in &plan.errors {
@@ -1144,7 +1149,7 @@ fn push_url<H: HashKind>(
             && let Download::Wire(wire) = session
         {
             // builtin/send-pack.c returns -1 on match failure even if the receiver also fails.
-            abort(wire)?;
+            receiver_code(wire.abort_push())?;
             return Ok(ExitStatus::Negative);
         }
         session.finish().map_err(transfer::transport_error)?;
@@ -1447,6 +1452,7 @@ fn push_url<H: HashKind>(
     let reports;
     let mut rewrites = None;
     let mut exit_failed = false;
+    let mut receiver = Ok(0);
     if let Some(send::Objects { ids, bases, names }) = selected {
         let store = refreshed.as_ref().unwrap_or(&store);
         let options = PackOptions {
@@ -1511,7 +1517,12 @@ fn push_url<H: HashKind>(
         };
         // A failing wrapper can still have forwarded the full receive-pack
         // report. Keep those decisions for tracking, never retry the push.
-        exit_failed = exit.is_err() || reports.unpack_failed;
+        exit_failed = reports.unpack_failed;
+        if opts.plumbing {
+            receiver = receiver_code(exit);
+        } else {
+            exit_failed |= exit.is_err();
+        }
         for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
             row.refusal = match status {
                 Status::Accepted => None,
@@ -1530,10 +1541,10 @@ fn push_url<H: HashKind>(
                 );
         eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
         if direct && let Download::Wire(wire) = session {
-            if !abort(wire)? {
-                if opts.plumbing {
-                    return Ok(ExitStatus::Fatal);
-                }
+            let code = receiver_code(wire.abort_push())?;
+            if opts.plumbing {
+                receiver = Ok(code);
+            } else if code != 0 {
                 failed_push(&opts, &transfer::anonymize(url));
                 return Ok(ExitStatus::Failure);
             }
@@ -1541,6 +1552,8 @@ fn push_url<H: HashKind>(
             session.finish().map_err(transfer::transport_error)?;
             return Ok(ExitStatus::Failure);
         }
+    } else if opts.plumbing {
+        receiver = Ok(receiver_code(session.finish())?);
     } else {
         session.finish().map_err(transfer::transport_error)?;
     }
@@ -1563,7 +1576,7 @@ fn push_url<H: HashKind>(
         } else {
             out.append(&mut helper_output);
         }
-        Ok(if exit_failed { ExitStatus::Failure } else { status })
+        Ok(status)
     } else {
         report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)
     };
@@ -1600,10 +1613,13 @@ fn push_url<H: HashKind>(
         receipts.output.extend_from_slice(b"Done\n");
     }
     if opts.plumbing {
-        if result == ExitStatus::Success && rows.iter().all(|row| row.decision == Decision::Same) {
+        // builtin/send-pack.c combines the send result with finish_connect, even on rejection.
+        let send = if exit_failed { ExitStatus::Negative } else { result };
+        let code = send.code() | receiver?;
+        if code == 0 && rows.iter().all(|row| row.decision == Decision::Same) {
             eprintln!("Everything up-to-date");
         }
-        return Ok(result);
+        return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) });
     }
     let rejected = rows
         .iter()
