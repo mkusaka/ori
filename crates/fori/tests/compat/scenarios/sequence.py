@@ -995,6 +995,100 @@ def interrupted(r, command, *args):
     assert code == 1
 
 
+CUT_LINE = b' ------------------------ >8 ------------------------\n'
+
+
+def comment_resolution(command, mode):
+    def run(r):
+        divergence(r, True)
+        r.setup('config', 'core.commentString', '//')
+        args = [command]
+        if mode in ('scissors', 'override', 'git'):
+            r.setup('config', 'commit.cleanup', 'scissors')
+        if mode == 'override':
+            args += ['--no-edit', '--cleanup=strip']
+        elif mode == 'flag':
+            args += ['--no-edit', '--cleanup=scissors']
+        args.append('topic')
+        if mode == 'git':
+            interrupted(r, *args)
+        else:
+            yield step(*args)
+        draft = (r.root/'.git/MERGE_MSG').read_bytes()
+        assert draft.endswith(b'// Conflicts:\n//\tfile\n')
+        assert draft.count(b'//'+CUT_LINE) == (mode in ('scissors', 'flag', 'git'))
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        yield step(command, '--continue')
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode == 'override':
+            # --cleanup=strip suppressed the cut; configured scissors first applies after the hints.
+            assert body == draft == b"Merge branch 'topic'\n\n// Conflicts:\n//\tfile\n"
+        else:
+            assert b'Conflicts:' not in body and b'>8' not in body
+        assert not (r.root/'.git/MERGE_MSG').exists()
+        if command == 'merge' and mode in ('scissors', 'git', 'override'):
+            assert (r.root/'.git/COMMIT_EDITMSG').read_bytes().count(b'//'+CUT_LINE) == 1
+    return run
+
+
+def multiline_conflict(command):
+    def run(r):
+        name = 'first\nsecond\n\n\tthird'
+        r.setup('config', 'core.commentChar', '%')
+        r.write(name, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'topic')
+        r.write(name, b'side\n')
+        r.setup('commit', '-qam', 'topic')
+        r.setup('switch', '-q', 'main')
+        r.write(name, b'main\n')
+        r.setup('commit', '-qam', 'main')
+        yield step(command, 'topic')
+        draft = (r.root/'.git/MERGE_MSG').read_bytes()
+        assert draft.endswith(b'% Conflicts:\n%\tfirst\n% second\n%\n%\tthird\n')
+        r.write(name, b'resolved\n')
+        r.setup('add', '.')
+        yield step(command, '--continue')
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        assert b'second' not in body and b'third' not in body
+    return run
+
+
+def comment_editor(command, mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'core.commentString', '//')
+        if mode == 'scissors':
+            r.setup('config', 'commit.cleanup', mode)
+        r.env['GIT_EDITOR'] = 'cp "$1" saved-draft; :'
+        yield step(command, '--edit', 'HEAD' if command == 'revert' else 'topic')
+        raw = (r.root/'saved-draft').read_bytes()
+        assert raw.count(b'//'+CUT_LINE) == (mode == 'scissors')
+        if mode == 'scissors':
+            assert b'// Everything below it will be ignored.\n' in raw
+        else:
+            assert b"with '//' will be ignored" in raw
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        assert b'//' not in body
+    return run
+
+
+def comment_cut(command):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'core.commentString', '//')
+        r.setup('config', 'commit.cleanup', 'scissors')
+        keep = b'subject\n\n#'+CUT_LINE+b'not //'+CUT_LINE+b'kept\n'
+        r.write('replacement', keep+b'//'+CUT_LINE+b'discarded\n')
+        r.env['GIT_EDITOR'] = 'cp replacement'
+        args = ['--allow-empty', '--edit', '-m', 'initial'] if command == 'commit' else ['--edit', 'topic']
+        yield step(command, *args)
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == keep
+    return run
+
+
 def scissors_continue(mode):
     def run(r):
         divergence(r, mode != 'clean')
@@ -5194,6 +5288,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.last-pick': last_pick,
          'sequence.revert-continue': resolved('revert'), 'merge.continue': resolved('merge'),
          **{'merge.continue-scissors-' + k: scissors_continue(k) for k in ('clean', 'conflict', 'late')},
+         **{'sequence.comment-pick-'+k: comment_resolution('cherry-pick', k) for k in ('plain', 'scissors', 'git')},
+         **{'sequence.comment-revert-'+k: comment_resolution('revert', k) for k in ('plain', 'scissors', 'git')},
+         **{'merge.comment-resolve-'+k: comment_resolution('merge', k) for k in ('plain', 'scissors', 'git', 'flag', 'override')},
+         **{'sequence.comment-multiline-'+k: multiline_conflict(k) for k in ('cherry-pick', 'revert', 'merge')},
+         **{'sequence.comment-edit-'+k: comment_editor(k, 'plain') for k in ('cherry-pick', 'revert', 'merge')},
+         **{'sequence.comment-scissors-'+k: comment_editor(k, 'scissors') for k in ('cherry-pick', 'revert', 'merge')},
+         **{'sequence.comment-cut-'+k: comment_cut(k) for k in ('commit', 'cherry-pick', 'merge')},
          'sequence.am-empty-stop': am_empty_stop, 'sequence.am-folder-metadata': am_folder_metadata,
          'sequence.am-quit-incomplete': am_quit_incomplete, 'sequence.am-separator-only': am_separator_only,
          'sequence.am-apply-rerere': am_apply_rerere,

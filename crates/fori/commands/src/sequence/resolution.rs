@@ -92,19 +92,6 @@ pub(crate) fn merge<H: HashKind>(
     Ok(if committed.is_some() { ExitStatus::Success } else { ExitStatus::Failure })
 }
 
-// Git wt-status.c:wt_status_append_cut_line. A conflicting merge may
-// already have inserted this separator ahead of the conflict list.
-const CUT: &[u8] = b"# ------------------------ >8 ------------------------\n";
-
-pub(super) fn append_cut(text: &mut Vec<u8>) {
-    text.extend_from_slice(CUT);
-    text.extend_from_slice(b"# Do not modify or remove the line above.\n# Everything below it will be ignored.\n");
-}
-
-pub(super) fn cut_at(text: &[u8]) -> usize {
-    text.split_inclusive(|&b| b == b'\n').take_while(|&line| line != CUT).map(<[u8]>::len).sum()
-}
-
 fn template<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -116,13 +103,12 @@ fn template<H: HashKind>(
     if !ctx.repo.config.boolean("commit.status", true)? {
         return Ok(());
     }
-    if editor::comment(ctx)? != b"#" {
-        return Err(Error::unsupported("custom merge template comments"));
+    let prefix = editor::comment(ctx)?;
+    // A conflicting merge may already have inserted a cut ahead of the conflict list.
+    if scissors && commit::cut_at(text, prefix) == text.len() {
+        commit::append_cut(text, prefix);
     }
-    // Editor instructions from Git builtin/commit.c and wt-status.c.
-    if scissors && cut_at(text) == text.len() {
-        append_cut(text);
-    }
+    let start = text.len();
     text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n");
     if !scissors {
         text.extend_from_slice(b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
@@ -139,7 +125,9 @@ fn template<H: HashKind>(
         text.extend_from_slice(heading.unwrap_or(b"Not currently on any branch."));
     }
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
-    append_changes(ctx, objects, Some(tip), text, true, None)
+    append_changes(ctx, objects, Some(tip), text, true, None)?;
+    super::message::comment_instructions(text, start, prefix);
+    Ok(())
 }
 
 pub(super) fn changes<H: HashKind>(
@@ -298,9 +286,8 @@ pub(super) fn finish<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let Ready { tip, tree } = ready;
     let config = &ctx.repo.config;
-    let scissors = matches!(kind, Kind::Merge(..))
-        && config.get("commit.cleanup") == Some(b"scissors")
-        && editor::comment(ctx)? == b"#";
+    editor::comment(ctx)?;
+    let scissors = matches!(kind, Kind::Merge(..)) && config.get("commit.cleanup") == Some(b"scissors");
     if config.boolean("commit.gpgsign", false)?
         || config.get("i18n.commitencoding").is_some()
         // Noninteractive continue supplies --cleanup=strip to the commit child.
@@ -396,10 +383,11 @@ pub(super) fn finish<H: HashKind>(
     text.clear();
     let mut edited =
         if editing { draft.read()? } else { crate::effects::message::Message::budget().regular_file(draft.path())?.0 };
+    let prefix = editor::comment(ctx)?;
     if scissors {
-        edited.truncate(cut_at(&edited));
+        edited.truncate(commit::cut_at(&edited, prefix));
     }
-    let comment = if scissors { None } else { Some(editor::comment(ctx)?) };
+    let comment = (!scissors).then_some(prefix);
     editor::strip(&edited, comment, &mut text);
     if commit::message_is_empty(&text) {
         eprintln!("Aborting commit due to empty commit message.");

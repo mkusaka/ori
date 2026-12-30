@@ -120,17 +120,10 @@ impl Options {
     }
 
     fn check_message(&self, ctx: &Context<'_>) -> Result<()> {
-        if self.cleanup == Some(Cleanup::Scissors) && crate::config::editor::comment(ctx)? != b"#" {
-            return Err(Error::unsupported("replay scissors with custom comment"));
-        }
+        crate::config::editor::comment(ctx)?;
         if self.edit == Some(true) && !self.no_commit {
-            let mode = edited_cleanup(ctx)?;
-            if (!self.reference || mode == Cleanup::Scissors) && crate::config::editor::comment(ctx)? != b"#" {
-                return Err(Error::unsupported("replay editor configuration"));
-            }
+            edited_cleanup(ctx)?;
             ctx.repo.config.boolean("commit.status", true)?;
-        } else if self.cleanup == Some(Cleanup::Strip) {
-            crate::config::editor::comment(ctx)?;
         }
         Ok(())
     }

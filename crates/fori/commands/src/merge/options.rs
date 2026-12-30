@@ -262,7 +262,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         verify,
         verify_signatures,
         signoff,
-        cleanup: crate::commit::Cleanup::parse(cleanup, edit)?,
+        // A conflict needs the requested separator even when a clean merge would not edit.
+        cleanup: crate::commit::Cleanup::parse(cleanup, edit || cleanup == b"scissors")?,
         rerere_auto,
         quiet,
         stat,

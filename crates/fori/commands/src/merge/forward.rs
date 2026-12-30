@@ -613,26 +613,7 @@ fn execute<H: HashKind>(
         }
         if !merged.plan.conflicts.is_empty() {
             let prefix = crate::config::editor::comment(ctx)?;
-            message.push(b'\n');
-            if ctx.repo.config.get("commit.cleanup") == Some(b"scissors") {
-                for line in [
-                    b" ------------------------ >8 ------------------------\n".as_slice(),
-                    b" Do not modify or remove the line above.\n",
-                    b" Everything below it will be ignored.\n",
-                    b"\n",
-                ] {
-                    message.extend_from_slice(prefix);
-                    message.extend_from_slice(line);
-                }
-            }
-            message.extend_from_slice(prefix);
-            message.extend_from_slice(b" Conflicts:\n");
-            for path in merged.plan.conflicts.keys() {
-                message.extend_from_slice(prefix);
-                message.push(b'\t');
-                message.extend_from_slice(path);
-                message.push(b'\n');
-            }
+            super::conflicts(&mut message, &merged.plan, prefix, opts.cleanup == crate::commit::Cleanup::Scissors);
         }
         if clean
             && opts.commit

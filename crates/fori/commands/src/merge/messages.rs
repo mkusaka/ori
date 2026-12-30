@@ -2,6 +2,30 @@ use fori_core::{Error, HashKind, Result};
 use fori_diff::merge::{Kind, Plan};
 use std::io::Write;
 
+// Git sequencer.c:append_conflicts_hint. A path can span multiple comment lines.
+pub(crate) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &Plan<H>, prefix: &[u8], scissors: bool) {
+    text.push(b'\n');
+    if scissors {
+        crate::commit::append_cut(text, prefix);
+        text.extend_from_slice(prefix);
+        text.push(b'\n');
+    }
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(b" Conflicts:\n");
+    for path in plan.conflicts.keys() {
+        for (i, line) in path.split(|&b| b == b'\n').enumerate() {
+            text.extend_from_slice(prefix);
+            if i == 0 {
+                text.push(b'\t');
+            } else if !line.is_empty() && !line.starts_with(b"\t") {
+                text.push(b' ');
+            }
+            text.extend_from_slice(line);
+            text.push(b'\n');
+        }
+    }
+}
+
 // Advice text from Git merge-ort.c:print_submodule_conflict_suggestion.
 pub(crate) fn submodule_advice<H: HashKind>(plan: &Plan<H>, config: &fori_repo::Config) -> Result<()> {
     let mut paths = plan

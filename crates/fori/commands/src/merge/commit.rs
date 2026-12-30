@@ -35,31 +35,31 @@ fn prepare<H: HashKind>(
             );
         }
     }
-    const CUT: &[u8] = b" ------------------------ >8 ------------------------\n";
     if opts.edit {
-        if opts.cleanup == Cleanup::Scissors {
-            template.extend_from_slice(comment);
-            template.extend_from_slice(CUT);
-        }
         // Editor instructions from Git builtin/merge.c:prepare_to_commit.
-        template.extend_from_slice(
-            &[
-                b"\n".as_slice(),
-                comment,
-                b" Please enter a commit message to explain why this merge is necessary,\n",
-                comment,
-                b" especially if it merges an updated upstream into a topic branch.\n",
-                comment,
-                b"\n",
-                comment,
-                b" Lines starting with '",
-                comment,
-                b"' will be ignored, and an empty message aborts\n",
-                comment,
-                b" the commit.\n",
-            ]
-            .concat(),
-        );
+        if opts.cleanup == Cleanup::Scissors {
+            crate::commit::append_cut(&mut template, comment);
+            template.extend_from_slice(comment);
+            template.push(b'\n');
+        }
+        for line in [
+            b" Please enter a commit message to explain why this merge is necessary,\n".as_slice(),
+            b" especially if it merges an updated upstream into a topic branch.\n",
+            b"\n",
+        ] {
+            template.extend_from_slice(comment);
+            template.extend_from_slice(line);
+        }
+        template.extend_from_slice(comment);
+        if opts.cleanup == Cleanup::Scissors {
+            template.extend_from_slice(b" An empty message aborts the commit.\n");
+        } else {
+            template.extend_from_slice(b" Lines starting with '");
+            template.extend_from_slice(comment);
+            template.extend_from_slice(b"' will be ignored, and an empty message aborts\n");
+            template.extend_from_slice(comment);
+            template.extend_from_slice(b" the commit.\n");
+        }
     }
     let draft = crate::effects::message::Message::merge(ctx, next, opts.ff == FastForward::Never, &template)?;
     if draft.prepare_merge(ctx, opts.edit)? == Outcome::Veto {
@@ -75,15 +75,8 @@ fn prepare<H: HashKind>(
         return Ok(None);
     }
     let mut raw = draft.read()?;
-    if opts.cleanup == Cleanup::Scissors {
-        let mut end = 0;
-        for line in raw.split_inclusive(|&c| c == b'\n') {
-            if line.strip_prefix(comment) == Some(CUT) {
-                break;
-            }
-            end += line.len();
-        }
-        raw.truncate(end);
+    if opts.edit && opts.cleanup == Cleanup::Scissors {
+        raw.truncate(crate::commit::cut_at(&raw, comment));
     }
     let mut message = Vec::new();
     if opts.cleanup == Cleanup::Verbatim {

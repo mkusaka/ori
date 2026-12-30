@@ -120,23 +120,6 @@ pub(super) fn trailers<H: HashKind>(
     Ok(())
 }
 
-pub(super) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &fori_diff::merge::Plan<H>, scissors: bool) {
-    if !text.ends_with(b"\n") {
-        text.push(b'\n');
-    }
-    text.push(b'\n');
-    if scissors {
-        super::resolution::append_cut(text);
-        text.extend_from_slice(b"#\n");
-    }
-    text.extend_from_slice(b"# Conflicts:\n");
-    for path in plan.conflicts.keys() {
-        text.extend_from_slice(b"#\t");
-        text.extend_from_slice(path);
-        text.push(b'\n');
-    }
-}
-
 // Advice wording from Git sequencer.c:print_advice.
 pub(super) fn advice<H: HashKind>(
     ctx: &Context<'_>,

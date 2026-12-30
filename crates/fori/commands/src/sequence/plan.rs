@@ -215,7 +215,13 @@ pub(super) fn for_commit<H: HashKind>(
     let mut output = Vec::new();
     merge::display_with_children(&mut output, &merged.plan, [b"HEAD", &next_label], false, Some(ctx))?;
     if !merged.plan.clean() && !machine.opts.mail {
-        message::conflicts(&mut text, &merged.plan, machine.opts.cleanup == Some(crate::commit::Cleanup::Scissors));
+        let prefix = crate::config::editor::comment(ctx)?;
+        merge::conflicts(
+            &mut text,
+            &merged.plan,
+            prefix,
+            machine.opts.cleanup == Some(crate::commit::Cleanup::Scissors),
+        );
     }
     let mut prepared = Prepared::collect(merged, base, next_label, base_label, output, text, pending);
     prepared.plain = merge::preflight::inspect(ctx, store, ours, prepared.merged.root, Some(pending))?;

@@ -2,7 +2,7 @@
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
-pub(crate) use editor::{message_is_empty, read_template, untouched};
+pub(crate) use editor::{append_cut, cut_at, message_is_empty, read_template, untouched};
 mod maintenance;
 pub(crate) use maintenance::Auto;
 mod message;

@@ -94,6 +94,23 @@ pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<
     }
 }
 
+// Git wt-status.c:wt_status_append_cut_line and wt_status_locate_end.
+const CUT: &[u8] = b" ------------------------ >8 ------------------------\n";
+
+pub(crate) fn append_cut(text: &mut Vec<u8>, prefix: &[u8]) {
+    for line in [CUT, b" Do not modify or remove the line above.\n", b" Everything below it will be ignored.\n"] {
+        text.extend_from_slice(prefix);
+        text.extend_from_slice(line);
+    }
+}
+
+pub(crate) fn cut_at(text: &[u8], prefix: &[u8]) -> usize {
+    text.split_inclusive(|&b| b == b'\n')
+        .take_while(|line| line.strip_prefix(prefix) != Some(CUT))
+        .map(<[u8]>::len)
+        .sum()
+}
+
 // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
 pub(crate) fn message_is_empty(message: &[u8]) -> bool {
     message.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
@@ -215,7 +232,7 @@ impl Editor {
             // A verbose patch is deliberately not commented. The cut line
             // separates it from the message, including a user-written diff.
             if opts.cleanup != Cleanup::Scissors {
-                self.scissors(&mut out);
+                append_cut(&mut out, &self.prefix);
             }
             let twice = opts.verbose > 1;
             let baseline = match old_tree {
@@ -239,16 +256,6 @@ impl Editor {
         }
         Ok(out)
     }
-    // Git wt-status.c:wt_status_append_cut_line.
-    const CUT: &'static [u8] = b" ------------------------ >8 ------------------------\n";
-    fn scissors(&self, text: &mut Vec<u8>) {
-        for line in
-            [Self::CUT, b" Do not modify or remove the line above.\n", b" Everything below it will be ignored.\n"]
-        {
-            text.extend_from_slice(&self.prefix);
-            text.extend_from_slice(line);
-        }
-    }
     pub(super) fn instructions(&self, text: &mut Vec<u8>, opts: &Options) {
         if !text.is_empty() && !text.ends_with(b"\n") {
             text.push(b'\n');
@@ -269,7 +276,7 @@ impl Editor {
         }
         text.push(b'\n');
         if opts.cleanup == Cleanup::Scissors {
-            self.scissors(text);
+            append_cut(text, &self.prefix);
             return;
         }
         text.extend_from_slice(&self.prefix);
@@ -303,14 +310,7 @@ impl Editor {
     pub(super) fn cleanup(&self, message: &mut Vec<u8>, opts: &Options) -> bool {
         let mode = opts.cleanup;
         if mode == Cleanup::Scissors || opts.verbose > 0 {
-            let mut offset = 0;
-            for line in message.split_inclusive(|&b| b == b'\n') {
-                if line.strip_prefix(self.prefix.as_slice()) == Some(Self::CUT) {
-                    break;
-                }
-                offset += line.len();
-            }
-            message.truncate(offset);
+            message.truncate(cut_at(message, &self.prefix));
         }
         if mode == Cleanup::Verbatim {
             return false;

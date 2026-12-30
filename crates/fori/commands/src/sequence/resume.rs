@@ -187,7 +187,9 @@ pub(super) fn run<H: HashKind>(
     super::check_replay_locks(ctx)?;
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
     opts.check_forward(action)?;
-    opts.check_message(ctx)?;
+    if control != Control::Abort {
+        opts.check_message(ctx)?;
+    }
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }

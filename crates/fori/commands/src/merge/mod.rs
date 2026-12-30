@@ -24,7 +24,7 @@ pub(crate) mod preflight;
 mod rules;
 pub(crate) use forward::{preflight_pull, pull, run};
 mod messages;
-pub(super) use messages::{display, display_with_children, submodule_advice};
+pub(super) use messages::{conflicts, display, display_with_children, submodule_advice};
 
 /// Explicit patterns replace the built-in defaults; an empty entry
 /// clears patterns accumulated from earlier configuration sources.

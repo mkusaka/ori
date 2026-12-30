@@ -62,14 +62,14 @@ fn template<H: HashKind>(
     }
     if pick {
         if cleanup == Cleanup::Scissors {
-            super::resolution::append_cut(text);
+            crate::commit::append_cut(text, b"#");
         }
         text.extend_from_slice(PICK_ADVICE);
     }
     text.push(b'\n');
     if cleanup == Cleanup::Scissors {
         if !pick {
-            super::resolution::append_cut(text);
+            crate::commit::append_cut(text, b"#");
         }
     } else {
         text.extend_from_slice(
@@ -216,7 +216,7 @@ pub(super) fn commit<H: HashKind>(
     }
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
     if edited && cleanup == Cleanup::Scissors {
-        text.truncate(super::resolution::cut_at(&text));
+        text.truncate(crate::commit::cut_at(&text, editor::comment(ctx)?));
     }
     if cleanup != Cleanup::Verbatim {
         let comment = if cleanup == Cleanup::Strip { Some(editor::comment(ctx)?) } else { None };
