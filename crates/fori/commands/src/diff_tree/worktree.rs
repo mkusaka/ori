@@ -326,7 +326,9 @@ pub(super) fn compare<H: HashKind>(
                     }
                 } else {
                     let mode = working::mode(&f, Some(e.mode), policy)?;
+                    let raw_id = output.opts.content_exit && output.opts.names == super::Names::Raw;
                     if !output.opts.bodies()
+                        && !raw_id
                         && ((!auto && e.stage != 0)
                             // Plumbing reports a stale index stat even if the
                             // file would clean to the very same blob. Only a

@@ -10,40 +10,66 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if !args.iter().take_while(|v| *v != "--").any(|v| v == "-z") {
-        eprintln!("usage: working without -z is not supported");
-        return Ok(ExitStatus::Usage);
-    }
-    if args.iter().skip_while(|v| *v != "--").nth(1).is_some() {
-        eprintln!("usage: pathspec arguments not supported");
-        return Ok(ExitStatus::Usage);
-    }
-    let mut args = args.to_vec();
-    let mut format = false;
-    for arg in &args {
-        match arg.as_bytes() {
-            b"--raw" | b"-p" | b"--patch" | b"--name-only" | b"--name-status" | b"--stat" | b"--numstat"
-            | b"--shortstat" => format = true,
-            b"--" | b"-z" | b"--abbrev" | b"--no-abbrev" | b"--full-index" | b"--exit-code" | b"--quiet" => (),
-            value if value.starts_with(b"--abbrev=") => (),
-            value if value.starts_with(b"-") => return Err(Error::unsupported("diff-pairs option")),
-            _ => {
-                eprintln!("usage: revision arguments not allowed");
-                return Ok(ExitStatus::Usage);
-            }
-        }
-    }
-    if !format {
-        args.insert(0, OsString::from("-p"));
-    }
-    match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &args),
-        Format::Sha256 => render::<Sha256>(ctx, &args),
-    }
+    super::options::arguments(args, true)
+        .and_then(|args| match ctx.repo.layout.format {
+            Format::Sha1 => render::<Sha1>(ctx, &args),
+            Format::Sha256 => render::<Sha256>(ctx, &args),
+        })
+        .or_else(super::option_error)
 }
 
 fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (mut opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    for arg in &args[..end] {
+        let value = arg.as_bytes();
+        let key = value.split(|&c| c == b'=').next().unwrap_or_default();
+        match key {
+            // Raw input already carries statuses. Do not run fresh detection or external helpers.
+            [b'-', b'M' | b'C' | b'B', ..]
+            | b"--find-renames"
+            | b"--find-copies"
+            | b"--find-copies-harder"
+            | b"--break-rewrites"
+            | b"--output"
+            | b"--ext-diff"
+            | b"--textconv"
+            | b"--submodule"
+            | b"--relative"
+            | b"--ignore-submodules"
+            | b"--max-depth"
+            | [b'-', b'O', ..] => {
+                return Err(Error::unsupported("diff-pairs option"));
+            }
+            _ => (),
+        }
+    }
+    let (mut opts, revs, paths) = match Options::parse(ctx, args, Command::Pairs) {
+        Err(ref error)
+            if let fori_core::Reason::Invalid(msg) = error.reason()
+                && let Some(option) = msg.strip_prefix("invalid option: ") =>
+        {
+            super::no_index::unknown(option);
+            return crate::help::usage_error(b"diff-pairs");
+        }
+        result => result?,
+    };
+    if !revs.is_empty() {
+        super::stream::validate_revisions::<H>(ctx, &revs, end < args.len())?;
+    }
+    if !opts.z {
+        eprintln!("usage: working without -z is not supported");
+        return Ok(ExitStatus::Usage);
+    }
+    if args.len() > end + 1 || paths.patterns().next().is_some() {
+        eprintln!("usage: pathspec arguments not supported");
+        return Ok(ExitStatus::Usage);
+    }
+    if !revs.is_empty() {
+        eprintln!("usage: revision arguments not allowed");
+        return Ok(ExitStatus::Usage);
+    }
+    opts.stream = true;
+    opts.record_prefix = !opts.line_prefix.is_empty();
     let store = ctx.objects::<H>()?;
     // diff-pairs resets the revision abbreviation after parsing diff flags.
     opts.full_raw = true;
@@ -60,6 +86,10 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         header: None,
         changed: false,
     };
+    let whole = opts.summary()
+        || opts.pickaxe_all
+        || opts.statuses.all_or_none()
+        || opts.patch && (opts.names != super::Names::None || opts.moved.active());
     let mut input = io::stdin().lock();
     let mut meta = Vec::new();
     loop {
@@ -68,17 +98,20 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
             break;
         }
         if meta.is_empty() {
-            output.flush()?;
+            output.flush_request()?;
             output.out.write_all(&[0]).and_then(|()| output.out.flush()).map_err(output_error)?;
+            if !opts.content_filter() {
+                output.changed = false;
+            }
         } else {
-            add(&mut output.queue, &meta, &mut input)?;
-            if !opts.summary() && !(opts.patch && opts.names != super::Names::None) && output.queue.pairs.len() >= 64 {
+            add(&mut output.queue, &meta, &mut input, opts.reverse)?;
+            if !whole && output.queue.pairs.len() >= 64 {
                 output.flush()?;
             }
         }
     }
-    output.flush()?;
-    Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+    output.flush_request()?;
+    Ok(output.receipt().result_code(opts.exit))
 }
 
 fn field(input: &mut impl BufRead, out: &mut Vec<u8>) -> Result<bool> {
@@ -112,7 +145,7 @@ fn mode(text: &[u8]) -> Result<u32> {
         _ => Err(invalid()),
     }
 }
-fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead) -> Result<()> {
+fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead, reverse: bool) -> Result<()> {
     let mut fields = meta.strip_prefix(b":").ok_or_else(invalid)?.split(|&b| b == b' ');
     let a = mode(fields.next().ok_or_else(invalid)?)?;
     let b = mode(fields.next().ok_or_else(invalid)?)?;
@@ -134,6 +167,8 @@ fn add<H: HashKind>(queue: &mut Queue<H>, meta: &[u8], input: &mut impl BufRead)
         }
         _ => return Err(Error::invalid(format!("unknown diff status: {}", char::from(status)))),
     };
+    // -R swaps ordinary inputs, not the supplied status or explicit two-path pairs.
+    let (old, new) = if reverse && from.is_none() { (new, old) } else { (old, new) };
     queue.pairs.push(Pair { path, from, old, new, status, score, unknown: false, dirty: *b".." });
     Ok(())
 }

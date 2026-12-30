@@ -4492,6 +4492,113 @@ def stream_attributes(r):
         yield step('diff-tree', '--stdin', '--stat', '--format=%s', '--', path, data=data)
 
 
+def pair_batches(r):
+    r.setup('config', 'core.abbrev', '9')
+    base = detection_commit(r, {'old': b'keep\n', 'gone': b'delete\n', 'b\nx': b'base\n', 'f': b'one two\ntail\n'})
+    first = detection_commit(r, {'new': b'keep\n', 'added': b'add\n', 'b\nx': b'base  \n', 'f': b'one xxx \ntail\n'}, base)
+    last = detection_commit(r, {'new': b'keep\n', 'added': b'add\n', 'b\nx': b'base  \n', 'f': b'one end\ntail\n'}, first)
+    r.setup('reset', '--hard', last)
+    return (r.setup('diff-tree', '-r', '-z', '-M', base, first), r.setup('diff-tree', '-r', '-z', first, last))
+
+
+def pair_stats(r):
+    a, b = pair_batches(r)
+    for flag in ('--stat', '--stat=25', '--numstat', '--shortstat', '--summary', '--compact-summary',
+                 '--patch-with-stat', '--patch-with-raw', '--dirstat=lines'):
+        yield step('diff-pairs', '-z', flag, data=a + b'\0' + b + b'\0' + a)
+
+
+def pair_records(r):
+    a, b = pair_batches(r)
+    for flag in ('--raw', '--name-only', '--name-status', '--numstat', '--stat', '--patch-with-raw',
+                 '--patch-with-stat', '--word-diff=porcelain', '--check', '-s'):
+        yield step('diff-pairs', '-z', '--line-prefix', '|', flag, data=b'\0' + a + b'\0\0' + b)
+
+
+def pair_hunks(r):
+    a, b = pair_batches(r)
+    for flags in (('-U0',), ('--diff-algorithm', 'histogram'), ('--minimal',), ('--patience',), ('-W',),
+                  ('--inter-hunk-context', '1'), ('--anchored=one',), ('--no-indent-heuristic',),
+                  ('--src-prefix', '--no-binary', '--dst-prefix', 'to/'), ('--output-indicator-new=X',),
+                  ('--color=always',), ('--color-words',), ('--word-diff-regex', '.'), ('--binary',)):
+        yield step('diff-pairs', '-z', *flags, data=a + b'\0' + b)
+
+
+def pair_selection(r):
+    a, b = pair_batches(r)
+    for flags in (('--diff-filter', 'M', '--raw'), ('--diff-filter=A*', '--name-only'), ('--diff-filter=R', '--summary'),
+                  ('-S', 'xxx', '--name-status'), ('-Sxxx', '--pickaxe-all', '--name-status'),
+                  ('-Gbase', '--pickaxe-all', '--stat'), ('-Gend', '--raw'), ('--find-object', 'HEAD:f', '--name-only')):
+        yield step('diff-pairs', '-z', '--exit-code', *flags, data=b + b'\0' + a + b'\0' + b)
+
+
+def pair_results(r):
+    a, b = pair_batches(r)
+    yield step('diff-pairs', '-z', '--check', '-Gbase', '--pickaxe-all', data=a + b'\0' + b)
+    for data in (a, a + b'\0', a + b'\0' + b, b + b'\0' + a + b'\0\0'):
+        for flags in (('--quiet',), ('--exit-code',), ('--check', '--exit-code'), ('-w', '--exit-code'),
+                      ('--exit-code', '-I.'), ('--exit-code', '--diff-filter=R', '--name-status')):
+            yield step('diff-pairs', '-z', *flags, data=data)
+
+
+def pair_reverse(r):
+    a, b = pair_batches(r)
+    for flag in ('--raw', '--name-status', '-p', '--stat', '--numstat'):
+        yield step('diff-pairs', '-z', '-R', flag, data=a + b'\0' + b)
+
+
+def pair_arguments(r):
+    a, _ = pair_batches(r)
+    for flags in (('--no-binary',), ('-r',), ('--bad-option',), ('--color=bad',), ('-I[',), ('--line-prefix',),
+                  ('--', 'f'), ('f',), ('HEAD',), ('missing',), ('--',)):
+        yield step('diff-pairs', '-z', *flags, data=a)
+    yield step('diff-pairs', '--line-prefix', '-z', data=a)
+
+
+def plumbing_usage(r):
+    width_merge(r)
+    for cmd in ('diff', 'diff-index', 'diff-files', 'diff-tree'):
+        for flags in (('--no-binary',), ('--binary', '--no-binary', 'HEAD'), ('--bad-option', 'HEAD'),
+                      ('--color=bad',), ('-I[',), ('--', '--no-binary')):
+            yield step(cmd, *flags)
+    yield step('diff', '--no-index', '--no-binary', 'a', 'z')
+    yield step('format-patch', '--stdout', '--no-binary', '-1', 'HEAD^')
+
+
+def plumbing_revisions(r):
+    width_merge(r)
+    for args in ((), ('--cached',), ('HEAD', 'HEAD'), ('HEAD..HEAD',), ('a',), ('--staged', 'HEAD'),
+                 ('HEAD', 'a'), ('HEAD', '--', 'missing'), ('--cached', 'HEAD'), ('HEAD^!',), ('missing',),
+                 ('missing', '--'), ('--line-prefix', '--no-binary', '-p', 'HEAD')):
+        yield step('diff-index', *args)
+    r.write('a', b'changed\n')
+    for args in (('--word-diff', '-p'), ('--line-prefix', '--no-binary', '-p'),
+                 ('HEAD',), ('HEAD', '--'), ('HEAD', 'a'), ('HEAD..HEAD',), ('HEAD^',), ('missing',),
+                 ('missing', '--'), ('--', 'missing'), ('a',), ('a*',)):
+        yield step('diff-files', *args)
+
+
+def filtered_raw_ids(r):
+    width_merge(r)
+    r.write('a', b'edit\n')
+    for cmd in (('diff-files',), ('diff-index', 'HEAD'), ('diff',), ('diff', '--no-index', 'a', 'z')):
+        for flags in ((), ('-w',), ('-I', '--no-binary'), ('--ignore-space-at-eol', '-R', '-z'),
+                      ('--exit-code',), ('--ignore-blank-lines',), ('-I.',)):
+            yield step(cmd[0], '--raw', *flags, *cmd[1:])
+    yield step('diff', 'z*')
+
+
+def preview_prefixes(r):
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.write('file', b'staged\n')
+    r.setup('add', 'file')
+    r.write('file', b'work\n')
+    yield step('commit', '-avv', '--dry-run')
+    yield step('status', '-vv')
+
+
 def diff_stream_widths(r):
     option_changes(r)
     r.setup('config', 'core.abbrev', '9')
@@ -6419,6 +6526,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-initial-errors': stream_initial_errors,
          'patches.stream-chunks': stream_chunks,
          'patches.stream-object-types': stream_object_types,
+         'patches.pair-stats': pair_stats,
+         'patches.pair-records': pair_records,
+         'patches.pair-hunks': pair_hunks,
+         'patches.pair-selection': pair_selection,
+         'patches.pair-results': pair_results,
+         'patches.pair-reverse': pair_reverse,
+         'patches.pair-arguments': pair_arguments,
+         'patches.plumbing-usage': plumbing_usage,
+         'patches.plumbing-revisions': plumbing_revisions,
+         'patches.filtered-raw-ids': filtered_raw_ids,
+         'patches.preview-prefixes': preview_prefixes,
          'patches.diff-stream-widths': diff_stream_widths,
          'patches.diff-config-widths': diff_config_widths,
          'patches.filesystem-widths': filesystem_widths,

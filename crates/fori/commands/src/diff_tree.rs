@@ -54,6 +54,7 @@ fn warn_limit(setting: &str, queue::Limit { needed, degraded, .. }: queue::Limit
 #[derive(Clone, Copy, PartialEq)]
 enum Command {
     Tree,
+    Pairs,
     Index,
     Files,
     Diff,
@@ -61,7 +62,16 @@ enum Command {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    options::arguments(args, false).and_then(|args| tree(ctx, &args)).or_else(option_error)
+    plumbing(b"diff-tree", options::arguments(args, false).and_then(|args| tree(ctx, &args)))
+}
+
+fn plumbing(name: &[u8], result: Result<ExitStatus>) -> Result<ExitStatus> {
+    match result {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) => {
+            crate::help::usage_error(name)
+        }
+        result => result.or_else(option_error),
+    }
 }
 
 fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -164,10 +174,10 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, args, Command::Tree)
 }
 pub(crate) fn files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(ctx, args, Command::Files)
+    plumbing(b"diff-files", options::arguments(args, false).and_then(|args| dispatch(ctx, &args, Command::Files)))
 }
 pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(ctx, args, Command::Index)
+    plumbing(b"diff-index", options::arguments(args, false).and_then(|args| dispatch(ctx, &args, Command::Index)))
 }
 
 pub(crate) fn sourced_diff(ctx: &mut Context<'_>, args: &[OsString], source: &[u8]) -> Result<ExitStatus> {
@@ -345,7 +355,7 @@ fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]
         [] => (),
         [parent] => range.tips.insert(0, *parent),
         // diff-tree treats a merge exclusion as the single merge commit.
-        parents if command == Command::Diff => range.tips.extend_from_slice(parents),
+        parents if command != Command::Tree => range.tips.extend_from_slice(parents),
         _ => (),
     }
     Ok(range.tips.iter().map(ToString::to_string).collect())
@@ -359,7 +369,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     };
     let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, &args, command)?;
     let expanded;
-    if matches!(command, Command::Diff | Command::Tree)
+    if matches!(command, Command::Diff | Command::Tree | Command::Index)
         && let [arg] = revs.as_slice()
         && !arg.contains(&b':')
         && (arg.ends_with(b"^!") || arg.ends_with(b"^@") || crate::ranges::parent_range(arg)?.is_some())
@@ -382,6 +392,27 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         }
     } else {
         opts.direct_revisions = command == Command::Diff && !opts.merge_base;
+    }
+    // Resolve invalid arities too: an unknown name is fatal before the usage check.
+    let validate = |ctx: &Context<'_>, names: &[&[u8]]| {
+        let explicit = args.iter().any(|a| a == "--");
+        match ctx.repo.layout.format {
+            Format::Sha1 => stream::validate_revisions::<Sha1>(ctx, names, explicit),
+            Format::Sha256 => stream::validate_revisions::<Sha256>(ctx, names, explicit),
+        }
+    };
+    if command == Command::Files && !revs.is_empty() {
+        validate(ctx, &revs)?;
+        return crate::help::usage_error(b"diff-files");
+    }
+    if command == Command::Index && (revs.len() != 1 || revs.iter().any(|rev| crate::ranges::dots(rev).is_some())) {
+        if !revs.is_empty() {
+            validate(ctx, &revs)?;
+        }
+        return crate::help::usage_error(b"diff-index");
+    }
+    if command == Command::Tree && revs.is_empty() && !opts.merge_base {
+        return crate::help::usage_error(b"diff-tree");
     }
     if opts.merge_base {
         if revs.iter().any(|rev| rev.windows(2).any(|p| p == b"..")) {
@@ -460,7 +491,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     let status = match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
         Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
-    }?;
+    }
+    .or_else(|error| {
+        if revision::is_missing(&error) && !revs.is_empty() {
+            validate(ctx, &revs)?;
+        }
+        Err(error)
+    })?;
     if let Some(bytes) = buffered {
         if let Some(dest) = dest {
             if opts.record_prefix || opts.line_prefix.is_empty() {
@@ -731,6 +768,15 @@ impl<H: HashKind> Output<'_, H> {
         Ok(self.receipt())
     }
 
+    fn flush_request(&mut self) -> Result<()> {
+        // Discarding a failed --pickaxe-all selection can replace the renderer.
+        let checked = self.render.check_failed;
+        self.flush()?;
+        self.render.check_failed |= checked;
+        self.render.next_request();
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<()> {
         if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
             return Ok(());
@@ -885,7 +931,8 @@ pub(crate) fn status_patch<H: HashKind>(
     let args = [OsString::from("--cached")];
     let (mut opts, _, paths) = Options::parse(ctx, if cached { &args } else { &[] }, Command::Diff)?;
     if mnemonic {
-        opts.prefixes = Some(if cached { (b"c/", b"i/") } else { (b"i/", b"w/") });
+        // A commit -a preview reads the worktree as the proposed index.
+        opts.prefixes = Some(if cached || baseline.is_some() { (b"c/", b"i/") } else { (b"i/", b"w/") });
     }
     let hex = baseline.map(|id| id.hex());
     let rev = hex.as_ref().map(|s| s.as_bytes());

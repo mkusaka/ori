@@ -658,7 +658,7 @@ impl Options {
                     options.destination = None;
                 }
                 _ if let Some(value) = arg.strip_prefix(b"--line-prefix=")
-                    && matches!(command, Command::Diff | Command::Tree) =>
+                    && command != Command::Log =>
                 {
                     options.line_prefix = value.to_vec()
                 }
@@ -676,7 +676,7 @@ impl Options {
                     options.show_trees = true;
                     options.recursive = true;
                 }
-                _ if matches!(command, Command::Tree | Command::Diff | Command::Log)
+                _ if matches!(command, Command::Tree | Command::Pairs | Command::Diff | Command::Log)
                     && let Some(value) = arg.strip_prefix(b"--find-object=") =>
                 {
                     let ctx = ctx.ok_or_else(|| Error::unsupported("object search without repository"))?;
@@ -787,7 +787,7 @@ impl Options {
                 }
                 b"--exit-code" => options.exit = true,
                 b"-z" => options.z = true,
-                b"-r" => options.recursive = true,
+                b"-r" if command != Command::Pairs => options.recursive = true,
                 _ if arg == b"--max-depth" || arg.starts_with(b"--max-depth=") => {
                     let raw = arg
                         .strip_prefix(b"--max-depth=")
@@ -824,10 +824,11 @@ impl Options {
                     let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
                     options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to="), command == Command::Diff));
                 }
-                b"--root" => options.root = true,
-                b"--no-commit-id" => options.no_id = true,
+                b"--root" if command != Command::Pairs => options.root = true,
+                b"--no-commit-id" if command != Command::Pairs => options.no_id = true,
                 [b'-', stage @ b'0'..=b'3'] if command == Command::Files => options.worktree_stage = Some(stage - b'0'),
-                b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
+                b"--cached" if command == Command::Index => options.cached = true,
+                b"--cached" | b"--staged" if command == Command::Diff => options.cached = true,
                 _ if arg.starts_with(b"--diff-filter=") => {
                     options.statuses.add(arg.strip_prefix(b"--diff-filter=").unwrap_or_default())?;
                 }
@@ -859,7 +860,7 @@ impl Options {
                 }
                 b"--full-index" | b"--no-full-index" => options.full_index = arg == b"--full-index",
                 b"--binary" => options.binary_level = Some(binary_level(config)?),
-                b"--no-binary" => options.binary_level = None,
+                b"--no-binary" if command == Command::Log => options.binary_level = None,
                 b"-a" | b"--text" => options.unified.force_text = true,
                 b"-w" | b"--ignore-all-space" => options.unified.diff.whitespace = Whitespace::IgnoreAll,
                 b"-b" | b"--ignore-space-change" => {
@@ -894,7 +895,7 @@ impl Options {
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
                 _ if options.moved.option(arg)? => (),
-                _ if (porcelain || command == Command::Tree) && words.option(arg)? => (),
+                _ if words.option(arg)? => (),
                 b"--no-color" | b"--color=never" => options.colour = options.colour.force(false),
                 b"--color" | b"--color=always" => options.colour = options.colour.force(true),
                 b"--color=auto" => options.colour = options.colour.auto(),
@@ -910,7 +911,10 @@ impl Options {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
                     let unknown = || {
-                        if command != Command::Diff
+                        if !porcelain && !matches!(key, b"--output" | b"--find-object" | b"--skip-to" | b"--rotate-to")
+                        {
+                            Error::invalid(format!("invalid option: {}", arg.escape_ascii()))
+                        } else if command != Command::Diff
                             || matches!(
                                 key,
                                 b"--no-follow"
@@ -1017,12 +1021,16 @@ impl Options {
                     }
                 }
                 [b'-', b'B' | b'X' | b'h', ..] => return Err(Error::refused_option("diff", arg)),
-                [b'-', _, ..] if command == Command::Diff => {
+                [b'-', _, ..] if command != Command::Log => {
                     return Err(Error::invalid(format!("invalid option: {}", arg.escape_ascii())));
                 }
                 _ if arg.starts_with(b"-") => return Err(Error::refused_option("diff", arg)),
                 _ if !explicit
-                    && (command == Command::Files
+                    && (command != Command::Log
+                        && !arg.contains(&b':')
+                        && arg.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
+                        || !porcelain
+                            && (arg.starts_with(b":(") || arg.starts_with(b":!") || arg.starts_with(b":^"))
                         || command == Command::Diff
                             && !revs.is_empty()
                             && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
@@ -1072,7 +1080,10 @@ impl Options {
         } else if options.binary_level.is_some() && !matches!(options.names, Names::Only | Names::Status) {
             options.patch = true;
         } else if options.names == Names::None && !options.patch && !options.summary() {
-            if porcelain || (options.combined_tree && (command == Command::Files || !options.non_dense)) {
+            if porcelain
+                || command == Command::Pairs
+                || (options.combined_tree && (command == Command::Files || !options.non_dense))
+            {
                 options.patch = true;
             } else {
                 options.names = Names::Raw;
@@ -1133,7 +1144,7 @@ impl Options {
         }
         // diff-tree uses a fixed 80-column default; only terminal widths
         // reserve space for the output prefix.
-        options.explicit_width |= command == Command::Tree;
+        options.explicit_width |= matches!(command, Command::Tree | Command::Pairs);
         if porcelain && options.stat && !options.explicit_width {
             options.stat_width = std::env::var("COLUMNS")
                 .ok()

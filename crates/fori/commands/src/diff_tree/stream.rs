@@ -321,11 +321,7 @@ fn render<H: HashKind>(
                 top_level(&store, before, Some(after), opts.top_sources(), emit)?;
             }
             output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
-            // Discarding a failed --pickaxe-all selection can replace the renderer.
-            let checked = output.render.check_failed;
-            output.flush()?;
-            output.render.check_failed |= checked;
-            output.render.next_request();
+            output.flush_request()?;
         }
         Ok(())
     };
@@ -606,6 +602,11 @@ fn parent_tree<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, data: &mut Vec<u8
         Err(e) => return Err(e),
     }
     Err(Error::invalid(format!("unable to parse commit {id}")))
+}
+
+pub(super) fn validate_revisions<H: HashKind>(ctx: &Context<'_>, revs: &[&[u8]], explicit: bool) -> Result<()> {
+    initial(ctx, &ctx.display_objects::<H>()?, revs, explicit, &mut HashSet::new())?;
+    Ok(())
 }
 
 // diff-tree dispatches by pending object count, not by revision walk order.

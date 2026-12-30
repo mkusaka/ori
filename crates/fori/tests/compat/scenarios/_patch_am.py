@@ -630,6 +630,29 @@ def empty_markers(repo, client):
         assert repo.state(raw=True) == before
 
 
+def pair_inputs(repo, client):
+    from scenarios.patches import pair_batches
+    raw, _ = pair_batches(repo)
+    repo.setup('config', 'diff.probe.command', 'touch started')
+    repo.setup('config', 'diff.probe.textconv', 'touch started')
+    repo.write('.gitattributes', b'* diff=probe\n')
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    for flags, data in [(['--output=saved'], raw), (['--output', 'created'], raw), (['--ext-diff'], raw),
+                        (['--textconv'], raw), (['-I['], raw), (['--stat'], raw[:-1]),
+                        (['--word-diff'], raw + b'invalid\0')]:
+        code, out, err = repo.call(client, ['diff-pairs', '-z', *flags], data)
+        assert code and not out and err, (flags, code, out, err)
+        assert repo.state(raw=True) == before
+    for flags in (['--line-prefix', '--output=saved'], ['--src-prefix', '--ext-diff'], ['--word-diff']):
+        args = ['diff-pairs', '-z', *flags]
+        expected = repo.call(repo.git, args, raw)
+        assert expected[0] == 0 and expected[1] and repo.call(client, args, raw) == expected
+        assert repo.state(raw=True) == before
+    assert (repo.root / 'saved').read_bytes() == b'peer\n'
+    assert not (repo.root / 'created').exists() and not (repo.root / 'started').exists()
+
+
 def stream_literals(repo, client):
     from scenarios.patches import detection_commit, requests, stream_edits
     base, _, _, _, _, _ = stream_edits(repo)
@@ -1376,6 +1399,7 @@ if __name__ == '__main__':
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         sender_identity(Repo(Path(directory) / 'sender', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        pair_inputs(Repo(Path(directory) / 'pairs', args.upstream, 'sha1-files'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

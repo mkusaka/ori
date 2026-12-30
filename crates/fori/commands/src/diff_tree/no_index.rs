@@ -78,6 +78,11 @@ fn parse(
 fn diagnostic(error: Error) -> Result<ExitStatus> {
     let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
     let Some(arg) = message.strip_prefix("invalid option: ") else { return super::option_error(error) };
+    unknown(arg);
+    Ok(usage())
+}
+
+pub(super) fn unknown(arg: &str) {
     if arg == "--no-rename" {
         eprintln!("error: ambiguous option: no-rename (could be --no-renames or --no-rename-empty)");
     } else if let Some(name) = arg.strip_prefix("--") {
@@ -85,7 +90,6 @@ fn diagnostic(error: Error) -> Result<ExitStatus> {
     } else if let Some(ch) = arg.chars().nth(1) {
         eprintln!("error: unknown switch `{ch}'");
     }
-    Ok(usage())
 }
 
 fn usage() -> ExitStatus {
