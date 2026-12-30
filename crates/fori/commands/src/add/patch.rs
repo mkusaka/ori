@@ -82,6 +82,55 @@ struct Selection<'a, H: HashKind> {
     stat: fori_index::StatData,
 }
 
+// A binary notice carries no data. Only a complete index line can identify a
+// deletion or an existing replacement blob, even when the mode was selected.
+struct Binary<H: HashKind> {
+    full: bool,
+    mode: u32,
+    id: fori_core::Id<H>,
+}
+
+impl<H: HashKind> Binary<H> {
+    fn select<'a>(
+        self,
+        store: &fori_odb::ObjectStore<H>,
+        path: &'a [u8],
+        stat: fori_index::StatData,
+    ) -> Result<Option<Selection<'a, H>>> {
+        if self.full && (self.mode == 0 || store.contains(&self.id)?) {
+            let mut data = Vec::new();
+            if self.mode != 0
+                && (store.read(&self.id, &mut data)? != ObjectKind::Blob
+                    || hash_object::<H>(ObjectKind::Blob, &data)? != self.id)
+            {
+                return Err(Error::invalid("invalid binary patch object"));
+            }
+            // The verified blob matches the worktree image captured before the prompt.
+            return Ok(Some(Selection { path, mode: self.mode, tip: None, data, stat }));
+        }
+        let mut err = io::stderr().lock();
+        let lines: &[&[u8]] = if self.full {
+            &[
+                b"error: missing binary patch data for '",
+                path,
+                b"'\nerror: binary patch does not apply to '",
+                path,
+                b"'\n",
+            ]
+        } else {
+            &[b"error: cannot apply binary patch to '", path, b"' without full index line\n"]
+        };
+        for part in lines.iter().copied().chain([
+            b"error: ".as_slice(),
+            path,
+            b": patch does not apply\nerror: 'git apply' failed\n",
+        ]) {
+            err.write_all(part).map_err(output_error)?;
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn check_standalone(args: &[std::ffi::OsString]) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let mut args = args.iter();
@@ -278,7 +327,9 @@ fn plan_with_draft<H: HashKind>(
             continue;
         }
         let rules = cleaner.indexed_attributes(e.path)?;
-        if old != new && crate::restore::patch::binary_change(ctx, rules.get(b"diff"), &old, &new)? {
+        let is_binary = old != new && crate::restore::patch::binary_change(ctx, rules.get(b"diff"), &old, &new)?;
+        let mode_change = file.is_some() && !addition && work_mode != e.mode;
+        if is_binary && (mode == Mode::Edit || file.is_some() && !mode_change) {
             binary = true;
             if manual {
                 pending.push(None);
@@ -290,10 +341,11 @@ fn plan_with_draft<H: HashKind>(
             Some(tip) => tip,
             None => hash_object::<H>(ObjectKind::Blob, &new)?,
         };
-        workspace.unified(&old, &new, unified, &mut patch)?;
+        if !is_binary {
+            workspace.unified(&old, &new, unified, &mut patch)?;
+        }
         let (mut header, a, b) = file_header(e.path, high);
-        let change_mode = (file.is_some() && !addition && work_mode != e.mode)
-            .then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
+        let change_mode = mode_change.then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
         if mode == Mode::Edit
             && let Some(lines) = &change_mode
         {
@@ -305,6 +357,7 @@ fn plan_with_draft<H: HashKind>(
         if addition {
             writeln!(header, "new file mode {work_mode:o}").map_err(output_error)?;
         }
+        let mut notice = None;
         if file.is_none() || addition || old != new {
             let old_hex = e.id.hex();
             let new_hex = id.hex();
@@ -326,6 +379,17 @@ fn plan_with_draft<H: HashKind>(
                 write!(header, " {:o}", e.mode).map_err(output_error)?;
             }
             header.push(b'\n');
+            if is_binary {
+                let target = if file.is_none() { b"/dev/null".as_slice() } else { &b };
+                for part in [b"Binary files ".as_slice(), &a, b" and ", target, b" differ\n"] {
+                    header.extend_from_slice(part);
+                }
+                notice = Some(Binary {
+                    full: before == old_hex.as_bytes() && after == new_hex.as_bytes(),
+                    mode: work_mode,
+                    id,
+                });
+            }
         }
         if !patch.is_empty() {
             patch_labels(&mut header, (!addition).then_some(&a), file.map(|_| b.as_slice()));
@@ -354,6 +418,7 @@ fn plan_with_draft<H: HashKind>(
                     return Err(Error::invalid("interactive diff too large"));
                 }
                 pending.push(Some(manual::Pending {
+                    notice,
                     stage,
                     old: (!e.flags.intent_to_add).then_some(e.id),
                     new: id,
@@ -367,6 +432,13 @@ fn plan_with_draft<H: HashKind>(
             }
             ctx.out.write_all(&header).map_err(output_error)?;
             quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old, stage))?;
+            if let Some(binary) = notice {
+                ctx.out.write_all(b"\n").map_err(output_error)?;
+                if pieces.any_selected() {
+                    selected.extend(binary.select(&store, e.path, stat)?);
+                }
+                continue;
+            }
             if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
                 if pieces.any_selected() {

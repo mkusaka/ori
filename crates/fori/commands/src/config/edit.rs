@@ -237,6 +237,16 @@ pub(crate) fn rewrite_annotated(
     out: &mut Vec<u8>,
     comment: Option<&[u8]>,
 ) -> Result<Outcome> {
+    rewrite_run(bytes, request, out, comment, &[])
+}
+
+fn rewrite_run(
+    bytes: &[u8],
+    request: Request<'_>,
+    out: &mut Vec<u8>,
+    comment: Option<&[u8]>,
+    more: &[LocalPair<'_>],
+) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
         Request::Batch { path, expected, pairs, series } => return batch(bytes, path, expected, pairs, series, out),
         Request::AddSection { name, fields } => {
@@ -327,6 +337,10 @@ pub(crate) fn rewrite_annotated(
     if let Some(value) = value {
         pair_annotated(field, value, out, comment);
     }
+    for pair in more {
+        let LocalPair::Append(_, value) = pair else { return Err(invalid()) };
+        pair_annotated(field, value, out, None);
+    }
     out.extend_from_slice(bytes.get(cursor..).ok_or_else(invalid)?);
     Ok(Outcome::Changed)
 }
@@ -372,7 +386,9 @@ fn batch(
     }
     let mut scratch = Vec::new();
     let mut result = Outcome::Missing;
-    for &pair in pairs {
+    // Only consecutive appends with identical spelling share an insertion point and field name.
+    for run in pairs.chunk_by(|a, b| matches!((a, b), (Append(k, _), Append(other, _)) if k == other)) {
+        let (&pair, more) = run.split_first().ok_or_else(invalid)?;
         let (key, value, all, append) = match pair {
             Check(_) => continue,
             ReplaceAll(k, v) => (k, v, true, false),
@@ -382,7 +398,7 @@ fn batch(
         let request = Request::Pair { key, value, matcher: Matcher::Any, all, append };
         let input = if result == Outcome::Changed { out.as_slice() } else { bytes };
         scratch.clear();
-        match rewrite(input, request, &mut scratch)? {
+        match rewrite_run(input, request, &mut scratch, None, more)? {
             Outcome::Changed => {
                 if let Some((_, next)) = series.as_mut() {
                     next.0.entry(canonical(key)?).or_default();
@@ -466,6 +482,52 @@ fn checked_batch_series_trusts_only_its_own_keys() -> Result<()> {
     }
     let swapped = String::from_utf8_lossy(&written).replace("merge\nmerge =\n", "merge =\nmerge\n");
     assert!(retry(swapped.as_bytes(), &pairs).is_err());
+    Ok(())
+}
+
+#[test]
+fn checked_batch_appends_in_order() -> Result<()> {
+    use LocalPair::{Append, Check, ReplaceAll};
+    let path = Path::new("config");
+    let key = b"branch.Topic.merge";
+    let pairs = [
+        Append(key, b"one"),
+        Append(key, b"one"),
+        Append(key, b""),
+        Append(key, b" with #comment\n"),
+        Append(b"branch.Topic.MERGE", b"other spelling"),
+        Check(key),
+        ReplaceAll(b"branch.Topic.remote", Some(b"origin")),
+        Append(key, b"two"),
+        Append(key, b"three"),
+    ];
+    for base in [
+        b"".as_slice(),
+        b"[branch \"Topic\"]\nmerge\nmerge = old\n# tail\n[other]\na = b",
+        b"[branch.Topic]\nmerge = old\n[branch \"Topic\"] remote = old",
+    ] {
+        let mut expected = Config::default();
+        expected.parse(Source { scope: Scope::Local, file: Some(path.into()) }, base)?;
+        let mut out = Vec::new();
+        let mut next = LocalWrites::default();
+        let prior = LocalWrites::default();
+        batch(base, path, &expected, &pairs, Some((&prior, &mut next)), &mut out)?;
+        let mut sequential = base.to_vec();
+        for pair in &pairs {
+            let mut current = Config::default();
+            current.parse(Source { scope: Scope::Local, file: Some(path.into()) }, &sequential)?;
+            let mut updated = Vec::new();
+            if batch(&sequential, path, &current, std::slice::from_ref(pair), None, &mut updated)? == Outcome::Changed {
+                sequential = updated;
+            }
+        }
+        assert_eq!(out, sequential);
+        assert!(next.0.get(key.as_slice()).is_some_and(|values| values.len() >= 7));
+        let peer = [base, b"\n[branch \"Topic\"]\nmerge = peer\n"].concat();
+        let mut rejected = Vec::new();
+        assert!(batch(&peer, path, &expected, &pairs, None, &mut rejected).is_err());
+        assert!(rejected.is_empty());
+    }
     Ok(())
 }
 

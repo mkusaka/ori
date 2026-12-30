@@ -5,6 +5,7 @@ use fori_core::{Error, Id, ObjectKind, Result, hash_object};
 use std::io::BufRead;
 
 pub(super) struct Pending<'a, H: HashKind> {
+    pub notice: Option<super::Binary<H>>,
     pub stage: super::Stage<'a>,
     pub old: Option<Id<H>>,
     pub new: Id<H>,
@@ -46,6 +47,10 @@ pub(super) fn choose<'a, H: HashKind>(
     let mut selected = Vec::new();
     for file in files.into_iter().flatten() {
         if !file.pieces.any_selected() {
+            continue;
+        }
+        if let Some(binary) = file.notice {
+            selected.extend(binary.select(&store, file.stage.path, file.stat)?);
             continue;
         }
         old.clear();
