@@ -65,6 +65,7 @@ struct Options<'a> {
 
 pub(crate) mod bundles;
 mod connectivity;
+mod long;
 pub(crate) mod modules;
 mod recursive;
 mod reference;
@@ -189,6 +190,11 @@ pub(crate) fn guess(url: &[u8], bare: bool, bundle: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [arg] = args
+        && let Some(all) = long::completion(arg.as_bytes())
+    {
+        return long::complete(ctx.out, all);
+    }
     run_at(ctx, args, None, false)
 }
 
@@ -231,7 +237,7 @@ fn prepare<'a>(
     let mut required_refs = Vec::new();
     let mut optional_refs = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes());
-    // Options can follow the source URL. Only -- ends option parsing.
+    // Options can follow the source URL until -- or --end-of-options.
     let mut operands = Vec::with_capacity(2);
     let mut short: &[u8] = &[];
     loop {
@@ -242,12 +248,17 @@ fn prepare<'a>(
         } else {
             let Some(arg) = args.next() else { break };
             match arg {
-                b"--" => break,
+                b"--" | b"--end-of-options" => break,
                 [b'-', b'-', ..] => {
                     let mut split = arg.splitn(2, |&b| b == b'=');
-                    (split.next().unwrap_or_default(), split.next())
+                    let Some(key) = long::resolve(split.next().unwrap_or_default())? else { return Ok(None) };
+                    (key, split.next())
                 }
                 [b'-', rest @ ..] if !rest.is_empty() => {
+                    if long::typo(rest) {
+                        eprintln!("error: use two dashes for a long clone option");
+                        return Ok(None);
+                    }
                     short = rest;
                     continue;
                 }
