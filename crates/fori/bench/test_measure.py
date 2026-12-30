@@ -597,7 +597,7 @@ class Measurement(unittest.TestCase):
                                  env=dict(os.environ, GITHUB_REF_NAME=ref, OPS=''), text=True)
         plan = {k: json.loads(v) for k, v in (line.split('=', 1) for line in output.splitlines())}
         rows = plan['shards']
-        self.assertLessEqual(2 + len(rows) * len(plan['runners']), 20)
+        self.assertLessEqual(4 + len(rows) * len(plan['runners']), 20)  # Plan, two builds and join.
         self.assertEqual({r['pairs'] for r in plan['runners']}, {20})
         labels = {(r['size'], op) for r in rows for op in r['ops'].split()}
         self.assertTrue(all(r['hour'] for r in rows))
