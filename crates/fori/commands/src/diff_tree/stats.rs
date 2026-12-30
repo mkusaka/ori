@@ -126,7 +126,7 @@ impl Stats {
         let display = self.names.get(offset..).unwrap_or_default();
         let width = crate::shortlog::columns(display, true).saturating_add(note.len());
         // Hidden rows contribute to totals and --numstat, not histogram widths.
-        let visible = opts.stat_count == 0 || self.rows.len() < opts.stat_count;
+        let visible = opts.stat_count.is_none_or(|limit| self.rows.len() < limit);
         if visible {
             self.longest = self.longest.max(width);
         }
@@ -190,7 +190,7 @@ impl Stats {
             let green = opts.colour.slot("new", b"\x1b[32m");
             let reset = opts.colour.reset();
             for (i, (range, stat, width, identical_move)) in self.rows.iter().enumerate() {
-                if opts.stat_count != 0 && i == opts.stat_count {
+                if opts.stat_count == Some(i) {
                     out.extend_from_slice(b" ...\n");
                     break;
                 }

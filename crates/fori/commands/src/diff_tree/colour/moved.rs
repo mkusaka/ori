@@ -47,8 +47,16 @@ impl Settings {
                 }
             }
             b"--no-color-moved-ws" => self.space = Space::Exact,
-            _ if let Some(v) = arg.strip_prefix(b"--color-moved=") => self.mode = mode(v)?,
-            _ if let Some(v) = arg.strip_prefix(b"--color-moved-ws=") => self.space = spaces(v)?,
+            _ if let Some(v) = arg.strip_prefix(b"--color-moved=") => {
+                self.mode = mode(v).map_err(|_| Error::invalid(format!(
+                    "color moved setting must be one of 'no', 'default', 'blocks', 'zebra', 'dimmed-zebra', 'plain'\nerror: bad --color-moved argument: {}", v.escape_ascii()
+                )))?;
+            }
+            _ if let Some(v) = arg.strip_prefix(b"--color-moved-ws=") => {
+                self.space = spaces(v).map_err(|e| {
+                    Error::invalid(format!("{e}\nerror: invalid mode '{}' in --color-moved-ws", v.escape_ascii()))
+                })?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -87,13 +95,15 @@ fn spaces(v: &[u8]) -> Result<Space> {
             b"allow-indentation-change" => Space::Indent,
             _ => {
                 return Err(Error::invalid(format!(
-                    "invalid mode '{}'; possible values are no, ignore-all-space, ignore-space-change, ignore-space-at-eol, allow-indentation-change",
-                    String::from_utf8_lossy(v)
+                    "unknown color-moved-ws mode '{}', possible values are 'ignore-space-change', 'ignore-space-at-eol', 'ignore-all-space', 'allow-indentation-change'",
+                    word.escape_ascii()
                 )));
             }
         };
         if s != Space::Exact && (s == Space::Indent) != (next == Space::Indent) {
-            return Err(Error::invalid("allow-indentation-change cannot be combined with other whitespace modes"));
+            return Err(Error::invalid(
+                "color-moved-ws: allow-indentation-change cannot be combined with other whitespace modes",
+            ));
         }
         if s != Space::All && !(s == Space::Change && next == Space::End) {
             s = next;

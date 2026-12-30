@@ -258,6 +258,9 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             _ => files.push(arg),
         }
     }
+    if opts.reject && opts.three {
+        return Err(Error::invalid(REJECT_THREE));
+    }
     if opts.three {
         if opts.target == Target::Worktree {
             opts.target = Target::Both;
@@ -272,13 +275,10 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             return Err(Error::unsupported("custom merge driver"));
         }
     } else if opts.favor != Favor::Conflict {
-        return Err(Error::invalid("merge variant requires --3way"));
+        return Err(Error::invalid("--ours, --theirs, and --union require --3way"));
     }
     if unsafe_paths && opts.target == Target::Worktree {
         return Err(Error::unsupported("worktree apply outside the repository"));
-    }
-    if opts.reject && opts.three {
-        return Err(Error::invalid("options '--reject' and '--3way' cannot be used together"));
     }
     if opts.check && !opts.apply && config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;
@@ -305,8 +305,20 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
     opts.multiple = files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled());
     Ok((opts, files))
 }
+const REJECT_THREE: &str = "options '--reject' and '--3way' cannot be used together";
+
+fn cli_options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<Option<(Options, Vec<&'a OsString>)>> {
+    match options(config, args) {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == REJECT_THREE) => {
+            eprintln!("error: {e}");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (mut opts, files) = options(&ctx.repo.config, args)?;
+    let Some((mut opts, files)) = cli_options(&ctx.repo.config, args)? else { return Ok(ExitStatus::Fatal) };
     opts.prefix.clone_from(&ctx.repo.layout.prefix);
     if !opts.prefix.is_empty() && !opts.prefix.ends_with(b"/") {
         opts.prefix.push(b'/');
@@ -318,7 +330,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(status)
 }
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (opts, files) = options(&ctx.config, args)?;
+    let Some((opts, files)) = cli_options(&ctx.config, args)? else { return Ok(ExitStatus::Fatal) };
     if opts.target != Target::Worktree || opts.three || opts.intent {
         return Err(Error::invalid("not a git repository"));
     }
