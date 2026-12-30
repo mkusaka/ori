@@ -7,6 +7,7 @@ pub(crate) struct VerifiedFormat<'a>(Format<'a>);
 impl<'a> VerifiedFormat<'a> {
     pub(crate) fn parse(input: &'a [u8]) -> Result<Self> {
         let format = Format::parse(input, None)?;
+        format.check_nesting()?;
         for atom in format.atoms() {
             if atom.peel
                 || !atom.arg.is_empty()
@@ -177,7 +178,8 @@ impl<'a> Atom<'a> {
                 let arg = if spec.contains(&b':') { arg } else { b"default" };
                 return Ok(Self { peel, key, arg });
             }
-            b"flag" | b"color" | b"align" | b"if" | b"then" | b"else" | b"end" | b"rest" => false,
+            b"flag" => true,
+            b"color" | b"align" | b"if" | b"then" | b"else" | b"end" | b"rest" => false,
             _ => return Err(Error::invalid(format!("unknown field name: {}", String::from_utf8_lossy(spec)))),
         };
         if !valid {
@@ -205,25 +207,45 @@ struct Align<'a> {
 
 impl<'a> Align<'a> {
     fn parse(options: &'a [u8]) -> Result<Self> {
+        if options.is_empty() {
+            return Err(Error::invalid("expected format: %(align:<width>,<position>)"));
+        }
         let mut width = None;
         let mut position = b"left".as_slice();
         for item in options.split(|&b| b == b',') {
             let value = item.strip_prefix(b"position=").unwrap_or(item);
             if matches!(value, b"left" | b"middle" | b"right") {
                 position = value;
+            } else if item.starts_with(b"position=") {
+                return Err(Error::invalid(format!("unrecognized position:{}", String::from_utf8_lossy(value))));
             } else {
-                let n = crate::revision::number(item.strip_prefix(b"width=").unwrap_or(item))?;
-                if n > 16_384 {
-                    return Err(Error::unsupported("excessive alignment width"));
+                let digits = item.strip_prefix(b"width=").unwrap_or(item);
+                width = std::str::from_utf8(digits.trim_ascii_start()).ok().and_then(|s| s.parse::<u32>().ok());
+                if width.is_none() {
+                    let message = if item.starts_with(b"width=") { "width:" } else { "%(align) argument: " };
+                    return Err(Error::invalid(format!("unrecognized {message}{}", String::from_utf8_lossy(digits))));
                 }
-                width = Some(n);
             }
         }
-        Ok(Self { width: width.ok_or_else(|| Error::invalid("missing alignment width"))?, position })
+        let Some(width) = width.filter(|&n| n != u32::MAX) else {
+            return Err(Error::invalid("positive width expected with the %(align) atom"));
+        };
+        if width > 16_384 {
+            return Err(Error::unsupported("excessive alignment width"));
+        }
+        Ok(Self { width: width as usize, position })
     }
 
     fn pad(self, out: &mut Vec<u8>, start: usize) {
-        let columns = crate::shortlog::columns(out.get(start..).unwrap_or_default(), true);
+        // Alignment consumes a C string, unlike literal text outside the field.
+        if let Some(n) = out.get(start..).and_then(|s| s.iter().position(|&b| b == 0)) {
+            out.truncate(start + n);
+        }
+        // Git counts printable characters even inside a color escape sequence.
+        let field = out.get(start..).unwrap_or_default();
+        let columns = std::str::from_utf8(field).map_or(field.len(), |text| {
+            text.split(char::is_control).map(|s| crate::shortlog::columns(s.as_bytes(), true)).sum()
+        });
         let spaces = self.width.saturating_sub(columns);
         let left = match self.position {
             b"right" => spaces,
@@ -250,9 +272,44 @@ enum Token<'a> {
     End,
 }
 
+enum Stage {
+    Align,
+    Condition,
+    Then,
+    Else,
+}
+
+impl Token<'_> {
+    fn nest(&self, stack: &mut Vec<Stage>) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::Align(_) => stack.push(Stage::Align),
+            Self::If(_) => stack.push(Stage::Condition),
+            Self::Then => match stack.last_mut() {
+                Some(stage @ Stage::Condition) => *stage = Stage::Then,
+                Some(Stage::Then | Stage::Else) => return Err("format: %(then) atom used more than once"),
+                _ => return Err("format: %(then) atom used without a %(if) atom"),
+            },
+            Self::Else => match stack.last_mut() {
+                Some(stage @ Stage::Then) => *stage = Stage::Else,
+                Some(Stage::Condition) => return Err("format: %(else) atom used without a %(then) atom"),
+                Some(Stage::Else) => return Err("format: %(else) atom used more than once"),
+                _ => return Err("format: %(else) atom used without a %(if) atom"),
+            },
+            Self::End => match stack.pop() {
+                Some(Stage::Condition) => return Err("format: %(if) atom used without a %(then) atom"),
+                None => return Err("format: %(end) atom used without corresponding atom"),
+                _ => (),
+            },
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Format<'a> {
     tokens: Vec<Token<'a>>,
     stack: Vec<Frame<'a>>,
+    nesting_error: Option<&'static str>,
     pub(super) quote: Option<super::quote::Quote>,
 }
 
@@ -277,6 +334,7 @@ impl<'a> Format<'a> {
         let mut reset = false;
         let mut text = Vec::new();
         let mut nesting = Vec::new();
+        let mut nesting_error = None;
         let invalid = || Error::invalid("invalid conditional format");
         while let Some((&byte, rest)) = s.split_first() {
             s = rest;
@@ -307,52 +365,49 @@ impl<'a> Format<'a> {
             if !text.is_empty() {
                 tokens.push(Token::Text(std::mem::take(&mut text)));
             }
-            let token = match name {
-                b"color" | b"color:" => return Err(Error::invalid("expected format: %(color:<color>)")),
-                _ if let Some(value) = name.strip_prefix(b"color:") => {
+            let control = name.strip_prefix(b"*").unwrap_or(name);
+            let mut parts = control.splitn(2, |&c| c == b':');
+            let key = parts.next().unwrap_or_default();
+            let arg = parts.next().unwrap_or_default();
+            let token = match key {
+                b"color" if arg.is_empty() => return Err(Error::invalid("expected format: %(color:<color>)")),
+                b"color" => {
+                    let value = arg;
                     let enabled = colour.ok_or_else(|| Error::unsupported("verified tag format atom"))?;
                     let code = crate::colour::parse(value).map_err(|_| {
                         let value = String::from_utf8_lossy(value);
                         eprintln!("error: invalid color value: {value}");
                         Error::invalid(format!("unrecognized color: %(color:{value})"))
                     })?;
-                    reset = enabled && value != b"reset";
+                    if name.starts_with(b"color:") {
+                        reset = enabled && value != b"reset";
+                    }
                     Token::Colour(if enabled { code } else { Vec::new() })
                 }
-                _ if let Some(options) = name.strip_prefix(b"align:") => {
-                    nesting.push(3);
-                    Token::Align(Align::parse(options)?)
-                }
+                b"align" => Token::Align(Align::parse(arg)?),
                 b"if" => {
-                    nesting.push(0);
-                    Token::If(b"")
-                }
-                _ if name.starts_with(b"if:equals=") || name.starts_with(b"if:notequals=") => {
-                    nesting.push(0);
-                    Token::If(name.strip_prefix(b"if:").ok_or_else(invalid)?)
-                }
-                b"then" => {
-                    let Some(stage @ 0) = nesting.last_mut() else { return Err(invalid()) };
-                    *stage = 1;
-                    Token::Then
-                }
-                b"else" => {
-                    let Some(stage @ 1) = nesting.last_mut() else { return Err(invalid()) };
-                    *stage = 2;
-                    Token::Else
-                }
-                b"end" => {
-                    if !matches!(nesting.pop(), Some(1..=3)) {
-                        return Err(invalid());
+                    if !arg.is_empty() && !arg.starts_with(b"equals=") && !arg.starts_with(b"notequals=") {
+                        return Err(Error::invalid(format!(
+                            "unrecognized %(if) argument: {}",
+                            String::from_utf8_lossy(arg)
+                        )));
                     }
-                    Token::End
+                    Token::If(arg)
                 }
+                b"then" => Token::Then,
+                b"else" => Token::Else,
+                b"end" => Token::End,
                 _ => Token::Field(Atom::parse(name)?),
             };
+            // Git checks the atoms even for an empty selection, but runs the
+            // supporting atom handlers only when formatting a selected row.
+            if nesting_error.is_none() {
+                nesting_error = token.nest(&mut nesting).err();
+            }
             tokens.push(token);
         }
         if !nesting.is_empty() {
-            return Err(invalid());
+            nesting_error.get_or_insert("format: %(end) atom missing");
         }
         if !text.is_empty() {
             tokens.push(Token::Text(text));
@@ -360,7 +415,14 @@ impl<'a> Format<'a> {
         if reset {
             tokens.push(Token::Colour(b"\x1b[m".to_vec()));
         }
-        Ok(Self { tokens, stack: Vec::new(), quote: None })
+        Ok(Self { tokens, stack: Vec::new(), nesting_error, quote: None })
+    }
+
+    fn check_nesting(&self) -> Result<()> {
+        match self.nesting_error {
+            Some(message) => Err(Error::invalid(message)),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn render(
@@ -369,6 +431,7 @@ impl<'a> Format<'a> {
         mut field: impl FnMut(Atom<'a>, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let invalid = || Error::invalid("invalid conditional format");
+        self.check_nesting()?;
         let mut unquoted = Vec::new();
         for token in &self.tokens {
             // Only the outermost expansion is quoted, never its condition or individual arms.
@@ -389,7 +452,7 @@ impl<'a> Format<'a> {
                     } else if let Some(v) = f.test.strip_prefix(b"notequals=") {
                         v != value
                     } else {
-                        !value.trim_ascii().is_empty()
+                        value.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
                     };
                     target.truncate(f.start);
                 }

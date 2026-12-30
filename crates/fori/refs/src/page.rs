@@ -22,12 +22,15 @@ pub struct RefRow<'a, H: HashKind> {
     pub symbolic: Option<&'a [u8]>,
     pub id: Id<H>,
     pub peel: Peel<H>,
+    /// The resolved ID came from packed-refs, possibly through a symbolic ref.
+    pub packed: bool,
 }
 struct Slot<H: HashKind> {
     name: Range<usize>,
     symbolic: Option<(Range<usize>, Range<usize>)>,
     id: Id<H>,
     peel: Peel<H>,
+    packed: bool,
 }
 /// Storage is reused by the next batch. Prefix pages resume after the last name.
 pub struct RefPage<H: HashKind> {
@@ -57,6 +60,7 @@ impl<H: HashKind> RefPage<H> {
                 symbolic: symbolic.and_then(|r| self.bytes.get(r.clone())),
                 id: s.id,
                 peel: s.peel,
+                packed: s.packed,
             })
         })
     }
@@ -89,13 +93,15 @@ impl<H: HashKind> RefPage<H> {
         mut read: impl FnMut(RefName<'_>) -> Result<Option<Target<H>>>,
     ) -> Result<Next> {
         match target {
-            Target::Direct(id, peel) => self.resolved(name, None, *id, *peel),
+            Target::Direct(id, peel) => self.resolved(name, None, *id, *peel, false),
             Target::Symbolic(first) => {
                 let mut terminal: Option<Vec<u8>> = None;
                 for _ in 0..4 {
                     let current = terminal.as_deref().unwrap_or(first);
                     match read(RefName::new(current)?)? {
-                        Some(Target::Direct(id, peel)) => return self.resolved(name, Some((first, current)), id, peel),
+                        Some(Target::Direct(id, peel)) => {
+                            return self.resolved(name, Some((first, current)), id, peel, false);
+                        }
                         Some(Target::Symbolic(next)) => terminal = Some(next),
                         None => break,
                     }
@@ -110,6 +116,7 @@ impl<H: HashKind> RefPage<H> {
         symbolic: Option<(&[u8], &[u8])>,
         id: Id<H>,
         peel: Peel<H>,
+        packed: bool,
     ) -> Result<Next> {
         if id.is_null() {
             self.report_broken(name);
@@ -124,7 +131,7 @@ impl<H: HashKind> RefPage<H> {
             let terminal = if last == first { span.clone() } else { self.save(last) };
             (span, terminal)
         });
-        self.slots.push(Slot { name, symbolic, id, peel });
+        self.slots.push(Slot { name, symbolic, id, peel, packed });
         Ok(Next::Done)
     }
     pub(crate) fn candidates(

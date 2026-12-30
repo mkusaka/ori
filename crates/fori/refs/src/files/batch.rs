@@ -14,9 +14,9 @@ impl<H: HashKind> Pending<H> {
     fn emit(self, key: &[u8], packed: &PackedRefs<'_, H>, page: &mut RefPage<H>) -> Result<Next> {
         let lookup = |name: &[u8]| -> Result<Option<_>> { Ok(packed.get(RefName::new(name)?).map(|r| (r.id, r.peel))) };
         match self {
-            Self::Direct(id, peel) => page.resolved(key, None, id, peel),
+            Self::Direct(id, peel) => page.resolved(key, None, id, peel, false),
             Self::Packed => match lookup(key)? {
-                Some((id, peel)) => page.resolved(key, None, id, peel),
+                Some((id, peel)) => page.resolved(key, None, id, peel, true),
                 None => Ok(Next::Done),
             },
             Self::Alias { first, terminal, value } => {
@@ -26,7 +26,7 @@ impl<H: HashKind> Pending<H> {
                     None => lookup(last)?,
                 };
                 match result {
-                    Some((id, peel)) => page.resolved(key, Some((&first, last)), id, peel),
+                    Some((id, peel)) => page.resolved(key, Some((&first, last)), id, peel, value.is_none()),
                     None => Ok(Next::Done),
                 }
             }
@@ -148,7 +148,7 @@ impl<H: HashKind> Files<H> {
         for (span, target) in rows {
             let key = names.get(span).ok_or_else(|| Error::invalid("invalid reference span"))?;
             while let Some(r) = packed.next_if(|r| r.name.as_bytes() < key) {
-                if page.resolved(r.name.as_bytes(), None, r.id, r.peel)? == Next::More {
+                if page.resolved(r.name.as_bytes(), None, r.id, r.peel, true)? == Next::More {
                     return Ok(Next::More);
                 }
             }
@@ -163,7 +163,7 @@ impl<H: HashKind> Files<H> {
             }
         }
         for r in packed {
-            if page.resolved(r.name.as_bytes(), None, r.id, r.peel)? == Next::More {
+            if page.resolved(r.name.as_bytes(), None, r.id, r.peel, true)? == Next::More {
                 return Ok(Next::More);
             }
         }

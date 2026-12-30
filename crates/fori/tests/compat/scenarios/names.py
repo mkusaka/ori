@@ -352,6 +352,62 @@ def listing(r):
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
 
 
+def display_flags(r):
+    seed(r)
+    r.setup('tag', '-m', 'release', 'release')
+    r.setup('branch', 'topic')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/topic')
+    r.setup('symbolic-ref', 'refs/tags/link', 'refs/heads/alias')
+    fmt = '--format=%(refname)|%(flag)|%(*flag)|%(symref)|%(objectname)'
+    yield step('for-each-ref', '--include-root-refs', fmt)
+    r.setup('pack-refs', '--all')
+    r.setup('tag', 'loose')
+    yield step('refs', 'list', '--sort=flag', '--include-root-refs', fmt)
+    yield step('branch', '--list', '--sort=-flag', fmt)
+    yield step('tag', '-l', '--sort=*flag', fmt)
+    yield step('for-each-ref', '--shell', '--omit-empty', '--format=%(flag)')
+    # A loose update shadows the packed value for both the branch and its aliases.
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('update-ref', 'refs/heads/topic', 'HEAD')
+    yield step('for-each-ref', '--include-root-refs', fmt)
+    yield step('for-each-ref', '--sort=flag', '--format=%(if)%(flag)%(then)%(refname)%(end)', '--omit-empty')
+    r.setup('pack-refs', '--all', '--no-prune')
+    yield step('refs', 'list', fmt)
+    r.setup('pack-refs', '--all')
+    yield step('for-each-ref', '--format=%(flag:short):%(refname)', 'refs/tags/link')
+
+
+def format_conditions(r):
+    seed(r)
+    r.setup('tag', 'one')
+    for cmd in (('for-each-ref',), ('refs', 'list'), ('branch', '--list'), ('tag', '-l')):
+        yield step(*cmd, '--format=%(if)%(then)', 'absent')
+        yield step(*cmd, '--format=%(then)', 'absent')
+        yield step(*cmd, '--format=%(if:invalid)', 'absent')
+        yield step(*cmd, '--format=%(if)%(then)%(else)%(else)%(end)')
+        yield step(*cmd, '--format=%(*if)%(HEAD)%(*then)current%(*else)other%(*end)')
+    for fmt in ('%(then)', '%(else)', '%(end)', '%(if)', '%(if)%(end)', '%(if)%(else)',
+                '%(if)%(then)%(then)', '%(if)%(then)%(else)%(then)', '%(then)%(unknown)',
+                '%(align:3)%(then)%(end)', '%(if)%(then)%(align:3)%(else)%(end)%(end)'):
+        yield step('for-each-ref', '--format=' + fmt)
+    for value in ('%09%0a%0d ', '%0c', '%00', 'x'):
+        yield step('for-each-ref', '--shell', '--format=%(if:)' + value + '%(then)yes%(else)no%(end)')
+
+
+def format_alignment(r):
+    seed(r)
+    for spec in ('align', 'align:', 'align:width=', 'align:bad', 'align:position=bad', 'align:right',
+                 'align:width=-1', 'align:width=4294967296'):
+        yield step('for-each-ref', '--format=%(' + spec + ')x%(end)', 'absent')
+    yield step('refs', 'list', '--format=%(align:4)', 'absent')
+    yield step('branch', '--list', '--format=%(align:4)')
+    for spec in ('align:width=+5', '*align: 5,right', 'align:0', 'align:10,position=middle,width=6'):
+        yield step('for-each-ref', '--format=before%00%(' + spec + ')a%00b%(end)%00after')
+    yield step('refs', 'list', '--shell', '--format=%(align:7,right)%(if)%(HEAD)%(then)x%00y%(end)%(end)')
+    yield step('for-each-ref', '--color=always', '--format=%(align:10)%(color:red)xx%(color:reset)%(end)|')
+    yield step('for-each-ref', '--color=always', '--format=%(*color:red)%(align:5)a%0ab%(end)|')
+
+
 def display_referents(r):
     seed(r)
     r.setup('branch', 'dest')
@@ -2121,6 +2177,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.broken-tag-links': broken_tag_links,
          'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
+         'names.display-flags': display_flags,
+         'names.format-conditions': format_conditions,
+         'names.format-alignment': format_alignment,
          'names.display-referents': display_referents,
          'names.display-alias-depth': display_alias_depth,
          'names.display-worktree-alias': display_worktree_alias,

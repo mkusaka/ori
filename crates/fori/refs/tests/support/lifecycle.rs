@@ -86,6 +86,33 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 #[test]
+fn packed_origin_stays_with_the_observed_id() -> Test {
+    use fori_refs::{Next, Query, RefPage};
+    let repo = fixture("sha1", false, "packed-origin")?;
+    let store = open::<Sha1>(&repo, false);
+    let mut page = RefPage::default();
+    let alias = "refs/heads/origin-alias";
+    let direct = "refs/heads/origin-direct";
+    repo.git(&["update-ref", direct, "HEAD"]);
+    repo.git(&["symbolic-ref", alias, direct]);
+    let names = [RefName::new(direct.as_bytes())?, RefName::new(alias.as_bytes())?];
+    for request in [Query::Prefix { prefix: b"refs/heads/origin-", after: None }, Query::Candidates(&names)] {
+        assert_eq!(store.read_batch(request, &mut page)?, Next::Done);
+        repo.git(&["pack-refs", "--all"]);
+        assert_eq!(page.display_rows().map(|row| row.packed).collect::<Vec<_>>(), [false, false]);
+        assert_eq!(store.read_batch(request, &mut page)?, Next::Done);
+        let tip = page.rows().next().ok_or("missing tip")?.id;
+        // Restore a loose shadow with the same ID before consuming the packed page.
+        repo.git(&["update-ref", direct, "HEAD^"]);
+        repo.git(&["update-ref", direct, "HEAD"]);
+        assert_eq!(page.rows().map(|row| (row.id, row.packed)).collect::<Vec<_>>(), [(tip, true); 2]);
+        assert_eq!(store.read_batch(request, &mut page)?, Next::Done);
+        assert_eq!(page.display_rows().map(|row| (row.id, row.packed)).collect::<Vec<_>>(), [(tip, false); 2]);
+    }
+    Ok(())
+}
+
+#[test]
 fn display_referents_keep_the_immediate_hop_for_plumbing() -> Test {
     for tables in [false, true] {
         alias_pages::<Sha1>("sha1", tables)?;

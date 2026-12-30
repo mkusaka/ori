@@ -251,6 +251,7 @@ fn dispatch(ctx: &mut Context<'_>, query: Query<'_>, branches: Option<&crate::br
 struct Row<'a, H: HashKind> {
     name: &'a [u8],
     symref: &'a [u8],
+    packed: bool,
     id: Id<H>,
     peeled: Option<Id<H>>,
     key_start: usize,
@@ -340,6 +341,12 @@ impl<H: HashKind> Reader<'_, H> {
                     out.extend_from_slice(b"^{}");
                 }
             }
+            b"flag" => out.extend_from_slice(match (row.symref.is_empty(), row.packed) {
+                (true, false) => b"",
+                (true, true) => b"packed",
+                (false, false) => b"symref",
+                (false, true) => b"symref,packed",
+            }),
             b"HEAD" => out.push(if row.name == self.head { b'*' } else { b' ' }),
             b"ahead-behind" | b"describe" => {
                 let (tip, kind, _) = self.objects.peel(row.id, &[])?;
@@ -664,8 +671,13 @@ fn list<H: HashKind>(
     // Branch validates base arguments but only tag and for-each-ref select a winner.
     let find_base = branches.is_none() && !base_queries.is_empty();
     let mut rows = Vec::new();
-    let extra =
-        detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
+    let extra = detached.as_ref().map(|(id, label)| RefRow {
+        name: label,
+        id: *id,
+        symbolic: None,
+        peel: Peel::NotTag,
+        packed: false,
+    });
     for reference in extra.iter().chain(&names) {
         let name = reference.name;
         if q.start_after.is_some_and(|after| name <= after) {
@@ -688,7 +700,7 @@ fn list<H: HashKind>(
         let symref = reference.symbolic.unwrap_or_default();
         // Cached peel data is not proof that the named object still exists.
         // Keep objectname-only listings cheap, but verify on the first * atom.
-        let mut row = Row { name, symref, id, peeled: None, key_start: 0, width: 0 };
+        let mut row = Row { name, symref, packed: reference.packed, id, peeled: None, key_start: 0, width: 0 };
         if !points.is_empty() || needs_commit {
             let (tip, kind, hit) = match reader.objects.peel(id, &points) {
                 Err(e) if points.is_empty() && matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
