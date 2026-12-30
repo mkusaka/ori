@@ -552,9 +552,14 @@ pub(super) fn complete<H: HashKind>(
     refs: &dyn fori_refs::RefStore<H>,
     listing: &super::map::Listing<H>,
     wants: &[Id<H>],
+    present: &mut [bool],
     verbose: bool,
-) -> Result<HashSet<Id<H>>> {
+) -> Result<Vec<Id<H>>> {
     use fori_core::{ObjectKind, Reason};
+    let mut remote = advertised_commits(store, listing)?;
+    if remote.is_empty() && wants.is_empty() {
+        return Ok(remote);
+    }
     let mut complete = HashSet::new();
     let mut roots = Vec::new();
     let mut buf = Vec::new();
@@ -577,29 +582,52 @@ pub(super) fn complete<H: HashKind>(
             roots.push(target);
         }
     }
-    if roots.is_empty() || !verbose && wants.iter().all(|id| complete.contains(id)) {
-        return Ok(complete);
+    if !roots.is_empty() && (verbose || wants.iter().chain(&remote).any(|id| !complete.contains(id))) {
+        mark_recent(ctx, store, &roots, &remote, &mut complete, verbose)?;
     }
-    // The cutoff uses the full advertisement, including names not requested.
-    let mut remote: Vec<_> = listing.advertised().map(|(_, id)| id).collect();
-    remote.sort_unstable();
-    remote.dedup();
+    for (id, found) in wants.iter().zip(present) {
+        *found &= complete.contains(id);
+    }
+    remote.retain(|id| complete.contains(id));
+    Ok(remote)
+}
+
+fn advertised_commits<H: HashKind>(store: &ObjectStore<H>, listing: &super::map::Listing<H>) -> Result<Vec<Id<H>>> {
+    let remote = listing.negotiation_ids();
     let mut present = Vec::new();
     store.probe(&remote, &mut present)?;
-    let mut history = crate::ranges::history_with(ctx, store, Default::default())?;
-    let mut cutoff = 0;
+    let mut commits = Vec::new();
+    let mut reader = store.reader();
     for (id, found) in remote.into_iter().zip(present) {
-        if found && store.header(&id)?.0 == ObjectKind::Commit {
-            let pos = history.position(id)?;
-            cutoff = cutoff.max(history.get(pos)?.time);
+        if found && reader.stored_header(&id)?.0 == fori_core::ObjectKind::Commit {
+            commits.push(id);
         }
     }
+    Ok(commits)
+}
+
+fn mark_recent<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    roots: &[Id<H>],
+    remote: &[Id<H>],
+    complete: &mut HashSet<Id<H>>,
+    verbose: bool,
+) -> Result<()> {
+    use fori_core::Reason;
+    // The cutoff uses the full advertisement, including names not requested.
+    let mut history = crate::ranges::history_with(ctx, store, Default::default())?;
+    let mut cutoff = 0;
+    for &id in remote {
+        let pos = history.position(id)?;
+        cutoff = cutoff.max(history.get(pos)?.time);
+    }
     if cutoff == 0 {
-        return Ok(complete);
+        return Ok(());
     }
     // Equal dates retain ref and parent insertion order, independent of history positions.
     let mut queue = BinaryHeap::new();
-    for (order, id) in roots.into_iter().enumerate() {
+    for (order, &id) in roots.iter().enumerate() {
         let pos = history.position(id)?;
         let time = history.get(pos)?.time;
         if time >= cutoff {
@@ -630,7 +658,62 @@ pub(super) fn complete<H: HashKind>(
             }
         }
     }
-    Ok(complete)
+    Ok(())
+}
+
+// An unrestricted walk already has all local commit roots. Avoid a second
+// ref scan and tag peel when only the common offers are needed.
+pub(super) fn common_tips<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    listing: &super::map::Listing<H>,
+    roots: &[Id<H>],
+) -> Result<Vec<Id<H>>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remote = advertised_commits(store, listing)?;
+    if !remote.is_empty() {
+        let mut complete = roots.iter().copied().collect::<HashSet<_>>();
+        if remote.iter().any(|id| !complete.contains(id)) {
+            mark_recent(ctx, store, roots, &remote, &mut complete, false)?;
+            remote.retain(|id| complete.contains(id));
+        }
+    }
+    Ok(remote)
+}
+
+// default.c:known_common marks parents before add_tip, even if a parent
+// sorts ahead of its child. Skipping waits for the queue instead.
+pub(super) fn prepend_common<H: HashKind>(
+    store: &ObjectStore<H>,
+    mut common: Vec<Id<H>>,
+    offers: &mut Vec<Id<H>>,
+    algorithm: Algorithm,
+    shallow: &BTreeSet<Id<H>>,
+) -> Result<()> {
+    if common.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    if algorithm == Algorithm::Consecutive {
+        let mut history = History::new(store, Default::default());
+        let mut parents = Vec::new();
+        for &id in &common {
+            if !shallow.contains(&id) {
+                let pos = history.position(id)?;
+                parents.extend_from_slice(history.get(pos)?.parents);
+                for parent in parents.drain(..) {
+                    seen.insert(history.id(parent)?);
+                }
+            }
+        }
+        common.retain(|id| !seen.contains(id));
+    }
+    seen.extend(common.iter().copied());
+    offers.retain(|id| !seen.contains(id));
+    offers.splice(..0, common);
+    Ok(())
 }
 
 pub(super) fn offers<H: HashKind>(

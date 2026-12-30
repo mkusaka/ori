@@ -3087,6 +3087,110 @@ def fetch_packets(r, *args):
             del r.env['GIT_TRACE_PACKET']
 
 
+def negotiation_common(r, mode):
+    clone_source(r)
+    first = r.setup('rev-parse', 'HEAD').strip()
+    tree = r.setup('rev-parse', 'HEAD:').strip().decode()
+    linked = mode in ('parent', 'parent-v0', 'cut', 'skip')
+    parents = ['-p', first.decode()] if linked else []
+    second = r.setup('commit-tree', tree, *parents, '-m', 'second').strip()
+    r.setup('branch', 'aa', second.decode())
+    r.setup('branch', 'zz', first.decode())
+    r.setup('branch', 'alias', second.decode())
+    r.setup('tag', '-am', 'annotated', 'annotated', first.decode())
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    # Keep both objects without local references. Storage alone is not a
+    # common mark, even when HEAD points directly to a detached commit.
+    r.setup(*c, 'fetch-pack', '--no-progress', '--all', '../repo')
+    r.setup('commit', '--allow-empty', '-qm', 'wanted')
+    wanted = r.setup('rev-parse', 'HEAD').strip()
+    local = r.setup(*c, 'commit-tree', tree, '-m', 'local').strip()
+    r.setup(*c, 'branch', 'local', local.decode())
+    dot = r.base/'client/.git'
+    if mode == 'staged':
+        (dot/'modules').mkdir()
+    if mode in ('recent', 'shallow', 'older'):
+        if mode == 'older':
+            r.env['GIT_COMMITTER_DATE'] = '1699999999 +0000'
+        parent = r.setup(*c, 'commit-tree', tree, '-p', first.decode(), '-m', 'parent').strip()
+        child = r.setup(*c, 'commit-tree', tree, '-p', parent.decode(), '-m', 'child').strip()
+        r.setup(*c, 'branch', 'other', child.decode())
+        if mode == 'shallow':
+            (dot/'shallow').write_bytes(parent+b'\n')
+    elif mode == 'detached':
+        r.setup(*c, 'update-ref', '--no-deref', 'HEAD', first.decode())
+    elif mode != 'orphan':
+        # Local name order is the reverse of the remote order.
+        r.setup(*c, 'branch', 'a', first.decode())
+        r.setup(*c, 'tag', '-am', 'last', 'last', second.decode())
+    if mode == 'cut':
+        (dot/'shallow').write_bytes(second+b'\n')
+    if mode == 'skip':
+        r.setup(*c, 'config', 'fetch.negotiationAlgorithm', 'skipping')
+    legacy = mode in ('0', '1', 'parent-v0')
+    version = '0' if mode == 'parent-v0' else mode if legacy else '2'
+    args = ['-c', 'protocol.version='+version, 'fetch', '-q', '--no-auto-maintenance',
+            '--recurse-submodules' if mode == 'staged' else '--no-recurse-submodules']
+    if mode != 'peeled':
+        args.append('--no-tags')
+    if mode == 'configured':
+        r.setup(*c, 'remote', 'add', 'origin', '../repo')
+        r.setup(*c, 'config', 'remote.origin.negotiationRestrict', 'local')
+    elif mode != 'all':
+        args.append('--negotiation-tip='+('absent' if mode == 'absent' else 'local'))
+    if mode == 'depth':
+        args.append('--depth=1')
+    if mode == 'refetch':
+        args.append('--refetch')
+    single = legacy or mode in ('prefix', 'peeled', 'depth', 'refetch')
+    source = 'origin' if mode == 'configured' else '../repo'
+    spec = 'main:refs/remotes/up/main' if single else '+refs/heads/*:refs/remotes/up/*'
+    packets = yield from fetch_packets(r, *c, *args, source, spec)
+    sent = [line.split(b'fetch> ')[1] for line in packets.splitlines() if b'fetch> ' in line]
+    # Only the first window establishes the initial offer order. Later
+    # windows repeat ACKs in object-set order, not advertisement order.
+    window = sent[:sent.index(b'0000', sent.index(b'command=fetch'))] if not legacy else sent
+    haves = [p.split()[1] for p in window if p.startswith(b'have ')]
+    common = [second, first]
+    if mode in ('orphan', 'detached', 'older', 'shallow', 'prefix', 'depth', 'refetch'):
+        common = []
+    elif mode in ('recent', 'peeled'):
+        common = [first]
+    # A common parent is not offered again, but it is still complete.
+    offered = [second] if mode in ('parent', 'parent-v0', 'skip') else common
+    expected = offered + ([] if mode in ('absent', 'refetch') else [local])
+    assert haves == expected, (mode, haves, expected)
+    if not single:
+        wants = [p.split()[1] for p in window if p.startswith(b'want ')]
+        # aa and alias are distinct source names even when their ID is shared.
+        assert wants == [oid for oid in (second, second, wanted, first) if oid not in common]
+    assert r.setup(*c, 'rev-parse', 'up/main').strip() == wanted
+    assert r.setup(*c, 'rev-parse', 'local').strip() == local
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def negotiation_aliases(r, version, depth=False):
+    clone_source(r)
+    r.setup('branch', 'first')
+    r.setup('branch', 'second')
+    old = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    opts = ['--depth=1'] if depth else []
+    # Two distinct sources point to old; two destinations of main share one want.
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, 'fetch', '-q', '--no-tags',
+                                     *opts, '../repo', 'second:refs/heads/b', 'main:refs/heads/n',
+                                     'main:refs/heads/m', 'first:refs/heads/a')
+    wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
+    assert wants == [old, tip, old], wants
+    assert r.setup(*c, 'rev-parse', 'a', 'b', 'm', 'n').splitlines() == [old, old, tip, tip]
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
 def negotiation_tip_order(r, mode):
     clone_source(r)
     r.setup('branch', 'old')
@@ -13218,6 +13322,29 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.common-aliases': lambda r: negotiation_aliases(r, '2'),
+         'fetch.common-aliases-v0': lambda r: negotiation_aliases(r, '0'),
+         'fetch.common-aliases-v1': lambda r: negotiation_aliases(r, '1'),
+         'fetch.common-aliases-depth': lambda r: negotiation_aliases(r, '2', True),
+         'fetch.common-v0': lambda r: negotiation_common(r, '0'),
+         'fetch.common-v1': lambda r: negotiation_common(r, '1'),
+         'fetch.common-all': lambda r: negotiation_common(r, 'all'),
+         'fetch.common-parent': lambda r: negotiation_common(r, 'parent'),
+         'fetch.common-parent-v0': lambda r: negotiation_common(r, 'parent-v0'),
+         'fetch.common-cut': lambda r: negotiation_common(r, 'cut'),
+         'fetch.common-skip': lambda r: negotiation_common(r, 'skip'),
+         'fetch.common-configured': lambda r: negotiation_common(r, 'configured'),
+         'fetch.common-staged': lambda r: negotiation_common(r, 'staged'),
+         'fetch.common-absent': lambda r: negotiation_common(r, 'absent'),
+         'fetch.common-recent': lambda r: negotiation_common(r, 'recent'),
+         'fetch.common-older': lambda r: negotiation_common(r, 'older'),
+         'fetch.common-shallow': lambda r: negotiation_common(r, 'shallow'),
+         'fetch.common-orphan': lambda r: negotiation_common(r, 'orphan'),
+         'fetch.common-detached': lambda r: negotiation_common(r, 'detached'),
+         'fetch.common-prefix': lambda r: negotiation_common(r, 'prefix'),
+         'fetch.common-peeled': lambda r: negotiation_common(r, 'peeled'),
+         'fetch.common-depth': lambda r: negotiation_common(r, 'depth'),
+         'fetch.common-refetch': lambda r: negotiation_common(r, 'refetch'),
          'fetch.tip-order': lambda r: negotiation_tip_order(r, 'refs'),
          'fetch.tip-order-tags': lambda r: negotiation_tip_order(r, 'tags'),
          'fetch.tip-order-v0': lambda r: negotiation_tip_order(r, '0'),

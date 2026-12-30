@@ -284,6 +284,18 @@ impl<H: HashKind> Listing<H> {
         self.tips().map(|tip| (tip.name, tip.id))
     }
 
+    // Negotiation sees the full advertisement, including peeled tag lines,
+    // in name order. Keep the original rows intact for FETCH_HEAD and updates.
+    pub(super) fn negotiation_ids(&self) -> Vec<Id<H>> {
+        let mut rows: Vec<_> = self.tips().collect();
+        rows.sort_by_key(|tip| tip.name);
+        let mut seen = HashSet::new();
+        rows.into_iter()
+            .flat_map(|tip| std::iter::once(tip.id).chain(tip.peeled))
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
     fn tips(&self) -> impl Iterator<Item = Tip<&[u8], H>> {
         // Only record() creates these spans; their storage never leaves this listing.
         self.rows.iter().map(|row| Tip { name: &self.names[row.name.clone()], id: row.id, peeled: row.peeled })

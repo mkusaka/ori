@@ -154,7 +154,9 @@ pub(super) fn prepare<H: HashKind>(
     scratch.packs()?;
     let store = staged_store::<H>(ctx, &scratch)?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
-    if specs.is_empty() && !remote.merge.is_empty() {
+    // A wider v2 listing would seed unrelated common tips. Keep the
+    // complete listing where pruning needs to check remote membership.
+    if opts.prune != Some(true) || specs.is_empty() && !remote.merge.is_empty() {
         transfer::server::fetch_prefixes::<H>(
             &mut peer,
             &specs,
@@ -165,6 +167,8 @@ pub(super) fn prepare<H: HashKind>(
         )
         .map_err(transfer::transport_error)?;
     }
+    // By-ID validation may list more names than the actual fetch needs.
+    let by_id = matches!(&peer, transfer::source::Peer::Wire(wire) if wire.is_v2()) && opts.by_id::<H>(&specs);
     let (list, mut session) = Listing::<H>::read(peer)?;
     if (local_shallow || deepen)
         && (!matches!(&session, transfer::source::Download::Wire(_))
@@ -214,9 +218,17 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    let received =
-        receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, (&mut rows, empty), &haves)
-            .and_then(receive::Receipt::into_pack);
+    let listing = (!by_id).then_some(&list);
+    let received = receive::try_fetch(
+        &options,
+        (session, listing),
+        opts.depth.clone(),
+        &*refs,
+        &store,
+        (&mut rows, empty),
+        &haves,
+    )
+    .and_then(receive::Receipt::into_pack);
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
     }

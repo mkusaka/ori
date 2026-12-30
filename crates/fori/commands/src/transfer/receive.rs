@@ -412,7 +412,7 @@ pub(crate) fn unadvertised<H: HashKind>(id: Id<H>) -> Error {
 
 pub(crate) fn try_fetch<H: HashKind>(
     options: &Options<'_, '_>,
-    session: Download<H>,
+    (session, listing): (Download<H>, Option<&super::map::Listing<H>>),
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
@@ -430,7 +430,7 @@ pub(crate) fn try_fetch<H: HashKind>(
     // Keep the selected names through want-ref negotiation: an unchanged alias
     // of a wanted object is not itself a request to follow that alias.
     let tips = wanted.chunk_by(|a, b| a.source == b.source).map(|group| group[0].new).collect();
-    receive(options, session, depth, refs, store, (tips, Sources::Mapped(wanted)), haves)
+    receive(options, session, depth, refs, store, (tips, Sources::Mapped(wanted, listing)), haves)
 }
 
 pub(crate) struct Haves<H: HashKind> {
@@ -474,7 +474,7 @@ impl<H: HashKind> Haves<H> {
 enum Sources<'a, 'b, H: HashKind> {
     Ids,
     Advertised(Plumbing<'a, H>),
-    Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>),
+    Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>, Option<&'a super::map::Listing<H>>),
 }
 
 fn receive<H: HashKind>(
@@ -486,12 +486,16 @@ fn receive<H: HashKind>(
     (mut wants, sources): (Vec<Id<H>>, Sources<'_, '_, H>),
     Haves { seeds, restricted, include }: &Haves<H>,
 ) -> Result<Receipt<H>> {
-    let (rows, plumbing) = match sources {
-        Sources::Ids => (Vec::new(), None),
-        Sources::Mapped(rows) => (rows, None),
-        Sources::Advertised(request) => (Vec::new(), Some(request)),
+    let (rows, plumbing, listing) = match sources {
+        Sources::Ids => (Vec::new(), None, None),
+        Sources::Mapped(rows, listing) => (rows, None, listing),
+        Sources::Advertised(request) => {
+            let listing = request.listing;
+            (Vec::new(), Some(request), Some(listing))
+        }
     };
     let advertised = plumbing.as_ref().map_or(&[][..], |p| p.selected);
+    let source_count = wants.len();
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
     // the order by hash also changes the server's pack traversal.
@@ -505,6 +509,7 @@ fn receive<H: HashKind>(
         wants.sort_unstable();
         wants.dedup();
     }
+    let aliases = !rows.is_empty() && wants.len() < source_count;
     let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
     if options.from_promisor && !matches!(session, Download::Wire(_)) {
         return Err(Error::unsupported("promisor fetch-pack without a wire session"));
@@ -561,20 +566,12 @@ fn receive<H: HashKind>(
     }
     // A partial repository's own refs are not proof of a complete subtree.
     let stops = if options.existing_promises { &[][..] } else { &haves[..] };
+    let mut common = None;
     // --refetch applies a new filter to existing history: neither a local
     // tip nor a negotiated common commit implies that its blobs are present.
     if depth.is_none() && !options.refetch && !options.deepen_backfill {
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
-        if let Some(p) = &plumbing
-            && (p.verbose || present.contains(&true))
-        {
-            // Completeness can require another want, never bypass the closure check below.
-            let complete = negotiate::complete(options.ctx, store, refs, p.listing, &wants, p.verbose)?;
-            for (id, found) in wants.iter().zip(&mut present) {
-                *found &= complete.contains(id);
-            }
-        }
         if ordinary || updating {
             // A visible tag or custom ref may already name the exact wanted object.
             let mut local = std::collections::HashSet::new();
@@ -601,6 +598,15 @@ fn receive<H: HashKind>(
                     boundary.connected(store, id, &haves)?
                 };
             }
+        }
+        // Porcelain can skip transport if the entire map connects. Once
+        // it needs a pack, fetch-pack wants even stored tips outside COMPLETE.
+        let verbose = plumbing.as_ref().is_some_and(|p| p.verbose);
+        if let Some(listing) = listing
+            && (plumbing.is_some() || matches!(session, Download::Wire(_)))
+            && (verbose || present.contains(&true) && (plumbing.is_some() || present.contains(&false)))
+        {
+            common = Some(negotiate::complete(options.ctx, store, refs, listing, &wants, &mut present, verbose)?);
         }
         if options.borrowed && !check_objects {
             // No incoming pack can vouch for a tip satisfied entirely by the cache.
@@ -680,10 +686,12 @@ fn receive<H: HashKind>(
             }
         }
         wants.retain(|id| literal.remove(id));
-    } else if !advertised.is_empty() && wants.len() < advertised.len() {
-        // Probe closure once per ID, but send one wire want per selected name.
+    } else if aliases || wants.len() < advertised.len() {
+        // Probe closure once per ID, but send one wire want per selected
+        // name. Multiple destinations of one source are still one want.
         let missing: std::collections::HashSet<_> = wants.drain(..).collect();
-        wants.extend(advertised.iter().map(|(_, id)| *id).filter(|id| missing.contains(id)));
+        let mapped = rows.chunk_by(|a, b| a.source == b.source).map(|group| group[0].new);
+        wants.extend(mapped.chain(advertised.iter().map(|(_, id)| *id)).filter(|id| missing.contains(id)));
     }
     if options.receive.fix_thin {
         session.request_thin();
@@ -718,6 +726,19 @@ fn receive<H: HashKind>(
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
+    if negotiate
+        && depth.is_none()
+        && let Some(listing) = listing
+    {
+        let known = match common {
+            Some(ids) => ids,
+            None if restricted.is_some() => {
+                negotiate::complete(options.ctx, store, refs, listing, &[], &mut [], false)?
+            }
+            None => negotiate::common_tips(options.ctx, store, listing, &offers)?,
+        };
+        negotiate::prepend_common(store, known, &mut offers, options.algorithm, boundary.current())?;
+    }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     // Filters constrain the pack, not the v2 history walk. Raw hydration
     // requests have no walk and clones use their own reference window.
@@ -797,7 +818,7 @@ fn receive<H: HashKind>(
             }
         }
     }
-    if named || options.refetch || !advertised.is_empty() {
+    if named || aliases || options.refetch || !advertised.is_empty() {
         wants.sort_unstable();
         wants.dedup();
     }

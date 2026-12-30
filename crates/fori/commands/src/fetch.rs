@@ -723,6 +723,13 @@ impl Options {
         }
     }
 
+    fn by_id<H: HashKind>(&self, specs: &[Spec<'_>]) -> bool {
+        self.tags == Tags::None
+            && self.prune != Some(true)
+            && !specs.is_empty()
+            && specs.iter().all(|spec| Id::<H>::from_hex(spec.source).is_some())
+    }
+
     fn open_fetch(&self, ctx: &Context<'_>, remote: &Remote<'_>) -> Result<transfer::source::Peer> {
         let config = &ctx.repo.config;
         let server = transfer::server::Options::select(config, remote.name, &self.server)?;
@@ -1073,13 +1080,7 @@ fn fetch<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
     let (list, mut session) = match peer {
-        transfer::source::Peer::Wire(peer)
-            if peer.is_v2()
-                && opts.tags == Tags::None
-                && opts.prune != Some(true)
-                && !specs.is_empty()
-                && specs.iter().all(|spec| Id::<H>::from_hex(spec.source).is_some()) =>
-        {
+        transfer::source::Peer::Wire(peer) if peer.is_v2() && opts.by_id::<H>(&specs) => {
             let session = peer.by_id::<H>().map_err(transfer::transport_error)?;
             (Listing::default(), transfer::source::Download::Wire(session))
         }
@@ -1241,7 +1242,7 @@ fn fetch<H: HashKind>(
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
     let installed = match receive::try_fetch(
         &options,
-        session,
+        (session, Some(&list)),
         opts.depth.clone(),
         &*refs,
         &store,
