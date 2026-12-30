@@ -1,9 +1,11 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 
 use fori_core::{Error, HashKind, Id, Result};
 
 use crate::{History, Position, table::WalkRow};
+mod children;
+use children::{ChildEdges, ChildSlots};
 mod page;
 pub use page::{Need, Page};
 mod paths;
@@ -128,7 +130,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     paths: Paths<H>,
     seen: Visited,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
-    children: HashMap<Position, usize>,
+    children: ChildSlots,
     pending: BinaryHeap<(u64, Position)>,
     serial: usize,
     backwards: Vec<Id<H>>,
@@ -359,7 +361,7 @@ impl<'a, H: HashKind> History<'a, H> {
             tips_only: false,
             seen: seen.into(),
             queue: BinaryHeap::new(),
-            children: HashMap::new(),
+            children: ChildSlots::default(),
             pending: BinaryHeap::new(),
             serial: 0,
             backwards: Vec::new(),
@@ -406,14 +408,6 @@ struct Missing<H: HashKind> {
     ordered: HashSet<Position>,
     pending: VecDeque<Position>,
     selected: Vec<Id<H>>,
-}
-
-// Git prepends each child. Store links by position rather than allocating a
-// vector per parent or copying two full object IDs per edge.
-#[derive(Default)]
-struct ChildEdges {
-    heads: HashMap<Position, usize>,
-    links: Vec<(Position, Option<usize>)>,
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
@@ -531,13 +525,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
     pub fn child_ids(&self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<()> {
         out.clear();
         let Some(edges) = &self.child_edges else { return Ok(()) };
-        let mut next = self.history.known_position(id).and_then(|p| edges.heads.get(&p).copied());
-        while let Some(index) = next {
-            let &(child, prior) = edges.links.get(index).ok_or_else(|| Error::corrupt("child link"))?;
+        let Some(parent) = self.history.known_position(id) else { return Ok(()) };
+        edges.visit(parent, |child| {
             out.push(self.history.id(child)?);
-            next = prior;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn bloom_skips(&self) -> usize {
@@ -642,7 +634,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if self.promisor_paths() {
                 self.paths.choose(self.history, &self.options, row)?;
             }
-            self.children.insert(pos, 0);
+            self.children.select(pos, 0);
             let generation = row.generation;
             cutoff = cutoff.min(generation);
             self.pending.push((generation, pos));
@@ -653,7 +645,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             tips.reverse();
         }
         for pos in tips {
-            if self.children.get(&pos) == Some(&0) {
+            if self.children.get(pos) == Some(0) {
                 self.ready(pos)?;
             }
         }
@@ -705,15 +697,14 @@ impl<H: HashKind> Walk<'_, '_, H> {
                             missing.ordered.insert(parent);
                         }
                     }
-                    self.children.insert(parent, 0);
-                }
-                if let Some(n) = self.children.get_mut(&parent) {
+                    self.children.select(parent, 1);
+                } else if let Some(n) = self.children.get_mut(parent) {
                     *n = n.saturating_add(1);
                 }
             }
         }
         for parent in side_parents {
-            if let Some(n) = self.children.get_mut(&parent) {
+            if let Some(n) = self.children.get_mut(parent) {
                 *n = n.saturating_add(1);
             }
         }
@@ -826,7 +817,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 let parents =
                     row.parents(self.history)?.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
                 for &parent in parents {
-                    edges.links.push((pos, edges.heads.insert(parent, edges.links.len())));
+                    edges.prepend(parent, pos);
                 }
             }
             let release = if !self.children.is_empty() && self.order_selected_parents() {
@@ -849,14 +840,14 @@ impl<H: HashKind> Walk<'_, '_, H> {
                         continue;
                     }
                     // Stopped and unselected side parents never entered the queue.
-                    if !self.children.contains_key(&parent) {
-                        continue;
-                    }
                     if !self.pending.is_empty() {
+                        if self.children.get(parent).is_none() {
+                            continue;
+                        }
                         let cutoff = self.history.get(parent)?.generation;
                         self.count_children(cutoff)?;
                     }
-                    if let Some(remaining) = self.children.get_mut(&parent) {
+                    if let Some(remaining) = self.children.get_mut(parent) {
                         *remaining = remaining.saturating_sub(1);
                         if *remaining == 0 {
                             self.ready(parent)?;

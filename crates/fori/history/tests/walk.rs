@@ -502,6 +502,63 @@ fn merge_edges_survive_parent_loads_during_the_same_walk_step() -> Test {
 }
 
 #[test]
+fn ordered_children_match_git_across_dense_and_gapped_positions() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        for i in 1..=40 {
+            writeln!(
+                input,
+                "commit refs/heads/main\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 1\nx\n",
+                1700000000 + i
+            )?;
+        }
+        input.push_str("commit refs/heads/side\nmark :41\ncommitter A <a@b> 1700000010 +0000\ndata 1\ny\nfrom :4\n\n");
+        input
+            .push_str("commit refs/heads/main\ncommitter A <a@b> 1700000042 +0000\ndata 1\nz\nfrom :40\nmerge :41\n\n");
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let tips = repo.list::<H>(&["rev-parse", "HEAD", "side"])?;
+        let store = repo.store::<H>()?;
+        repo.git(&["commit-graph", "write", "--reachable"], "")?;
+        for (order, flag) in
+            [(Order::Topo, "--topo-order"), (Order::Date, "--date-order"), (Order::AuthorDate, "--author-date-order")]
+        {
+            let expected = repo.git(&["rev-list", "--children", flag, "HEAD", "side"], "")?;
+            for indexed in [false, true] {
+                for gap in [0u32, 512] {
+                    let graph = indexed.then(|| Graph::open(&repo.0.join(".git/objects"))).flatten();
+                    assert_eq!(graph.is_some(), indexed);
+                    let mut history = History::with_graph(&store, Overrides::default(), graph);
+                    history.position(tips[0])?;
+                    for n in 0..gap {
+                        let mut bytes = H::Bytes::default();
+                        bytes.as_mut()[..4].copy_from_slice(&n.to_be_bytes());
+                        history.position(Id::from_bytes(bytes.as_ref()).ok_or("bad test name")?)?;
+                    }
+                    let mut walk = history.walk(&tips, Options { order, ..Options::default() })?;
+                    walk.prepare_children()?;
+                    let mut actual = String::new();
+                    let mut children = Vec::new();
+                    while let Some(row) = walk.next() {
+                        let id = row?;
+                        write!(actual, "{id}")?;
+                        walk.child_ids(id, &mut children)?;
+                        for child in &children {
+                            write!(actual, " {child}")?;
+                        }
+                        actual.push('\n');
+                    }
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn overlapping_tips_keep_git_order_across_walks() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();
