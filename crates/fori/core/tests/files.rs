@@ -229,6 +229,103 @@ fn private_index_cleanup_stops_following_edits_after_seal() -> Test {
 }
 
 #[test]
+fn disputed_hook_indexes_are_neither_published_nor_reclaimed() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-disputed-index-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("index");
+    let peer = dir.join("peer");
+    fs::write(&target, b"original")?;
+    let lock = Lock::take(&target, FileMode::Private)?.close()?;
+    let path = lock.editable_path().to_owned();
+    fs::rename(&path, &peer)?;
+    assert!(lock.seal_edit().is_err());
+    fs::rename(&peer, &path)?;
+    assert!(lock.commit().is_err());
+    fs::remove_file(&path)?;
+
+    for change in ["link", "symlink"] {
+        for action in ["drop", "unlock", "commit", "rollback", "seal"] {
+            let lock = Lock::take(&target, FileMode::Private)?.close()?;
+            let path = lock.editable_path().to_owned();
+            fs::write(&path, b"draft")?;
+            if change == "link" {
+                fs::hard_link(&path, &peer)?;
+            } else {
+                fs::rename(&path, &peer)?;
+                std::os::unix::fs::symlink(&peer, &path)?;
+            }
+            match action {
+                "drop" => drop(lock),
+                "unlock" => assert!(lock.unlock().is_err()),
+                "commit" => assert!(lock.commit().is_err()),
+                "rollback" => assert!(lock.commit_or_rollback(|| panic!("unowned rollback")).is_err()),
+                _ => {
+                    assert!(lock.seal_if_edited().is_err());
+                    // Even if the alias goes away, a failed seal cannot be retried as unedited.
+                    fs::remove_file(&peer)?;
+                    assert!(lock.seal_if_edited().is_err());
+                    assert!(lock.commit().is_err());
+                }
+            }
+            assert_eq!(fs::read(&target)?, b"original");
+            if change == "link" {
+                assert_eq!(fs::read(&path)?, b"draft");
+            } else {
+                assert_eq!(fs::read_link(&path)?, peer);
+            }
+            if action != "seal" {
+                assert_eq!(fs::read(&peer)?, b"draft");
+                fs::remove_file(&peer)?;
+            }
+            fs::remove_file(&path)?;
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn editable_link_publication_distinguishes_a_peer_alias_from_its_own_link() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-index-link-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("index");
+    let alias = dir.join("alias");
+    for sealed in [false, true] {
+        let lock = Lock::take(&target, FileMode::Private)?.close()?;
+        let path = lock.editable_path().to_owned();
+        fs::write(&path, b"draft")?;
+        if sealed {
+            lock.seal_edit()?;
+        }
+        fs::hard_link(&path, &alias)?;
+        assert!(lock.persist_new().is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&path)?, b"draft");
+        fs::remove_file(&path)?;
+        fs::remove_file(&alias)?;
+    }
+    for sealed in [false, true] {
+        let lock = Lock::take(&target, FileMode::Private)?.close()?;
+        fs::write(lock.editable_path(), b"clean")?;
+        if sealed {
+            lock.seal_edit()?;
+        }
+        lock.persist_new()?;
+        let loser = Lock::take(&target, FileMode::Private)?.close()?;
+        fs::write(loser.editable_path(), b"later")?;
+        if sealed {
+            loser.seal_edit()?;
+        }
+        assert!(loser.persist_new().is_err());
+        assert_eq!(fs::read(&target)?, b"clean");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_file(&target)?;
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn failed_rename_keeps_ownership_during_rollback() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-rollback-{}", std::process::id()));
     fs::create_dir(&dir)?;
@@ -369,6 +466,8 @@ fn signal_cleanup() -> Test {
     if let Some(dir) = std::env::var_os("FORI_TEST_SIGNAL_DIR") {
         let dir = std::path::Path::new(&dir);
         let _closed = Lock::take(&dir.join("index"), FileMode::Normal)?.close()?;
+        let edited = Lock::take(&dir.join("edited"), FileMode::Private)?.close()?;
+        fs::hard_link(edited.editable_path(), dir.join("alias"))?;
         let _temp = TempFile::new(dir, FileMode::Private)?;
         let _open = Lock::take(&dir.join("ref"), FileMode::Normal)?;
         let mut batch = Vec::new();
@@ -392,6 +491,8 @@ fn signal_cleanup() -> Test {
             .status;
         assert_eq!(status.signal(), Some(sig), "{status}");
         assert_eq!(fs::read(dir.join("foreign.lock"))?, b"other");
+        fs::remove_file(dir.join("edited.lock"))?;
+        fs::remove_file(dir.join("alias"))?;
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
     }
     fs::remove_dir_all(dir)?;

@@ -180,9 +180,17 @@ impl OwnedFile {
         !self.path.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| identity(m) == parent.id))
     }
 
-    fn check_version(&self, version: (u64, i64, i64, i64, i64)) -> io::Result<()> {
+    fn edited_index(&self) -> Result<fs::Metadata> {
+        let stat = self.path.symlink_metadata().map_err(|e| Error::io("inspect edited index", &self.path, e))?;
+        if !stat.is_file() || stat.nlink() != 1 || self.moved() {
+            return Err(Error::invalid("expected a private regular index"));
+        }
+        Ok(stat)
+    }
+
+    fn check_version(&self, version: (u64, u64, i64, i64, i64, i64)) -> io::Result<()> {
         if let Some(s) = &self.sealed
-            && version != (s.len(), s.mtime(), s.mtime_nsec(), s.ctime(), s.ctime_nsec())
+            && version != (s.nlink(), s.len(), s.mtime(), s.mtime_nsec(), s.ctime(), s.ctime_nsec())
         {
             return Err(io::Error::other("file changed after editing; leaving it in place"));
         }
@@ -193,7 +201,17 @@ impl OwnedFile {
         let inspect = || self.path.symlink_metadata();
         let stat =
             ownership::inspect(inspect(), |e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()), inspect)?;
-        self.check_version((stat.len(), stat.mtime(), stat.mtime_nsec(), stat.ctime(), stat.ctime_nsec()))?;
+        self.check_version((
+            stat.nlink(),
+            stat.len(),
+            stat.mtime(),
+            stat.mtime_nsec(),
+            stat.ctime(),
+            stat.ctime_nsec(),
+        ))?;
+        if self.editable && (!stat.is_file() || stat.nlink() != 1) {
+            return Err(io::Error::other("expected a private regular index"));
+        }
         if identity(stat) != self.id {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
@@ -229,7 +247,15 @@ impl OwnedFile {
         use rustix::fs::{AtFlags, statat};
         let inspect = || statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
         let stat = ownership::inspect(inspect(), |e| *e == rustix::io::Errno::IO, inspect)?;
+        // Vetoes and signals can reach cleanup before the editor's result is sealed.
+        if self.editable
+            && (stat.st_nlink != 1
+                || rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile)
+        {
+            return Err(io::Error::other("expected a private regular index; leaving it in place"));
+        }
         self.check_version((
+            stat.st_nlink as _,
             stat.st_size as _,
             stat.st_mtime as _,
             stat.st_mtime_nsec as _,
@@ -377,16 +403,26 @@ impl Guard {
         if slot.get().moved() {
             return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
         }
+        // Creating a hard link invalidates the seal before cleanup. Install sealed
+        // drafts exclusively in one step instead of accepting a changed generation.
+        let how = if matches!(how, Publish::Link) && slot.get().sealed.is_some() { Publish::Exclusive } else { how };
         if matches!(how, Publish::Exclusive) && slot.get().editable {
             return Err(Error::invalid("cannot exclusively publish an editable lock"));
         }
-        if !matches!(how, Publish::Replace) || !slot.get().editable {
+        if matches!(how, Publish::Replace) && slot.get().editable {
+            if let Err(error) = slot.get().edited_index() {
+                slot.remove();
+                return Err(error);
+            }
+        } else {
             slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?;
         }
         if matches!(how, Publish::Link) {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
             // The caller reports this failure; Drop must not retry against a different file.
-            slot.remove().unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
+            let mut linked = slot.remove();
+            linked.editable = false; // Our own link now shares the original inode, not a hook replacement.
+            linked.unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         } else {
             if matches!(how, Publish::Exclusive) {
                 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -729,11 +765,15 @@ impl ClosedLock {
         if !file.editable {
             return if required { Err(Error::invalid("lock is not editable")) } else { Ok(()) };
         }
+        let stat = match file.edited_index() {
+            Ok(stat) => stat,
+            Err(error) => {
+                // No later cleanup may reclaim a rejected edit by its original inode.
+                files.remove(&self.guard.1);
+                return Err(error);
+            }
+        };
         file.editable = false;
-        let stat = self.path().symlink_metadata().map_err(|e| Error::io("inspect edited index", self.path(), e))?;
-        if file.moved() || !stat.is_file() || stat.nlink() != 1 {
-            return Err(Error::invalid("expected a private regular index"));
-        }
         file.id = (stat.dev(), stat.ino());
         file.sealed = Some(Box::new(stat));
         Ok(())
