@@ -3827,6 +3827,81 @@ def pack_update_shallow(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_local_selection(r, mode):
+    clone_source(r)
+    r.setup('branch', 'old')
+    r.setup('tag', '-am', 'inner', 'inner')
+    r.setup('tag', '-am', 'outer', 'outer', 'inner')
+    r.setup('tag', '-am', 'direct', 'direct', 'HEAD:a')
+    r.setup('tag', 'blob', 'HEAD:a')
+    r.setup('tag', 'tree', 'HEAD:')
+    for n in range(1, 4):
+        if mode != 'equal-dates':
+            r.env['GIT_COMMITTER_DATE'] = f'{1700000000+n} +0000'
+        r.setup('commit', '-qm', str(n), '--allow-empty')
+    main, old, outer, direct, blob, tree = r.setup(
+        'rev-parse', 'HEAD', 'old', 'outer', 'direct', 'blob', 'tree').splitlines()
+    r.setup('branch', 'parent', 'HEAD^')
+    r.setup('init', '-qb', 'local', '../client')
+    client = ['-C', '../client']
+    git = r.base/'client/.git'
+    if mode == 'alternate':
+        r.write('../client/.git/objects/info/alternates', b'../../../repo/.git/objects\n')
+    elif mode == 'marked':
+        r.setup(*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', 'HEAD')
+    else:
+        # A prior fetch-pack installs objects without giving them local names.
+        r.setup(*client, 'fetch-pack', '--no-progress', '--all', '../repo')
+    local = []
+    flags = ['-v']
+    names = ['HEAD', 'refs/heads/main']
+    expected = [main, main]
+    if mode == 'detached':
+        r.setup(*client, 'update-ref', '--no-deref', 'HEAD', main.decode())
+    elif mode == 'alternate':
+        expected = []
+    elif mode == 'orphan':
+        flags = []
+    elif mode == 'marked':
+        flags.append('--from-promisor')
+    elif mode == 'mixed':
+        local = [old]
+        names.append('refs/heads/old')
+    elif mode == 'tags':
+        local = [outer, direct, blob, tree]
+        names = ['refs/tags/'+name for name in ('outer', 'inner', 'direct', 'blob', 'tree')] + ['refs/heads/old']
+        expected = [blob, tree]
+    elif mode == 'depth':
+        local = [main]
+        flags.append('--depth=2')
+    elif mode in ('cutoff', 'equal-dates'):
+        local = [main]
+        names = ['refs/heads/old', 'refs/heads/parent']
+        if mode == 'equal-dates':
+            # Include all commits tied at the cutoff, not only the first parent.
+            expected = []
+        else:
+            # Unrequested main stops expansion after its parent. Both v2 rounds want old.
+            expected = [old, old]
+    else:
+        raise AssertionError(mode)
+    for n, oid in enumerate(local):
+        r.setup(*client, 'update-ref', 'refs/custom/'+str(n), oid.decode())
+    before = r.setup(*client, 'for-each-ref')
+    packets = yield from fetch_packets(r, *client, 'fetch-pack', '--no-progress', *flags, '../repo', *names)
+    wants = [line.split(b'> want ')[1] for line in packets.splitlines() if b'> want ' in line]
+    assert wants == expected, (mode, wants, expected)
+    assert r.setup(*client, 'for-each-ref') == before and not (git/'FETCH_HEAD').exists()
+    if mode == 'marked':
+        pack, = (git/'objects/pack').glob('*.pack')
+        assert pack.with_suffix('.promisor').is_file()
+        rows = r.setup('verify-pack', '-v', str(pack.with_suffix('.idx'))).splitlines()
+        protected = {row.split()[0] for row in rows if len(row.split()[0]) == len(main)}
+        assert protected == set(r.setup('rev-list', '--objects', '--no-object-names', 'HEAD').splitlines())
+    assert not list((git/'objects/pack').glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_refetch(r):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
@@ -9933,6 +10008,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.depth-revisions': lambda r: pack_depth(r, 'revisions'),
          'fetch-pack.depth-all': lambda r: pack_depth(r, 'all'),
          'fetch-pack.depth-explicit': lambda r: pack_depth(r, 'explicit'),
+         'fetch-pack.local-orphan': lambda r: pack_local_selection(r, 'orphan'),
+         'fetch-pack.local-marked': lambda r: pack_local_selection(r, 'marked'),
+         'fetch-pack.local-detached': lambda r: pack_local_selection(r, 'detached'),
+         'fetch-pack.local-alternate': lambda r: pack_local_selection(r, 'alternate'),
+         'fetch-pack.local-mixed': lambda r: pack_local_selection(r, 'mixed'),
+         'fetch-pack.local-tags': lambda r: pack_local_selection(r, 'tags'),
+         'fetch-pack.local-depth': lambda r: pack_local_selection(r, 'depth'),
+         'fetch-pack.local-cutoff': lambda r: pack_local_selection(r, 'cutoff'),
+         'fetch-pack.local-equal-dates': lambda r: pack_local_selection(r, 'equal-dates'),
          'fetch-pack.refetch': pack_refetch,
          'fetch-pack.update-shallow': pack_update_shallow,
          'fetch.summary-width': fetch_summary_width,

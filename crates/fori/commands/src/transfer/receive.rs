@@ -267,16 +267,22 @@ pub(crate) fn fetch_with_haves<H: HashKind>(
     receive(options, session, depth, refs, store, (tips.collect(), Sources::Ids), haves)?.into_pack()
 }
 
+pub(crate) struct Plumbing<'a, H: HashKind> {
+    pub(crate) selected: &'a [(&'a [u8], Id<H>)],
+    pub(crate) listing: &'a super::map::Listing<H>,
+    pub(crate) verbose: bool,
+}
+
 pub(crate) fn fetch_pack<H: HashKind>(
     options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    advertised: &[(&[u8], Id<H>)],
+    advertised: Plumbing<'_, H>,
 ) -> Result<Option<ReceivedPack<H>>> {
     let haves = Haves { seeds: Vec::new(), restricted: None, include: Default::default() };
-    let tips = advertised.iter().map(|(_, id)| *id).collect();
+    let tips = advertised.selected.iter().map(|(_, id)| *id).collect();
     receive(options, session, depth, refs, store, (tips, Sources::Advertised(advertised)), &haves)?.into_pack()
 }
 
@@ -307,9 +313,13 @@ impl<H: HashKind> Receipt<H> {
 }
 
 pub(crate) fn report_want<H: HashKind>(store: &ObjectStore<H>, name: &[u8], id: &Id<H>) -> Result<()> {
-    let state = if store.stored(id)? { "already have" } else { "want" };
-    eprintln!("{state} {id} ({})", String::from_utf8_lossy(name));
+    report_selection(name, id, store.stored(id)?);
     Ok(())
+}
+
+fn report_selection<H: HashKind>(name: &[u8], id: &Id<H>, local: bool) {
+    let state = if local { "already have" } else { "want" };
+    eprintln!("{state} {id} ({})", String::from_utf8_lossy(name));
 }
 
 pub(crate) fn unadvertised<H: HashKind>(id: Id<H>) -> Error {
@@ -379,7 +389,7 @@ impl<H: HashKind> Haves<H> {
 
 enum Sources<'a, 'b, H: HashKind> {
     Ids,
-    Advertised(&'a [(&'b [u8], Id<H>)]),
+    Advertised(Plumbing<'a, H>),
     Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>),
 }
 
@@ -392,11 +402,12 @@ fn receive<H: HashKind>(
     (mut wants, sources): (Vec<Id<H>>, Sources<'_, '_, H>),
     Haves { seeds, restricted, include }: &Haves<H>,
 ) -> Result<Receipt<H>> {
-    let (rows, advertised) = match sources {
-        Sources::Ids => (Vec::new(), &[][..]),
-        Sources::Mapped(rows) => (rows, &[][..]),
-        Sources::Advertised(names) => (Vec::new(), names),
+    let (rows, plumbing) = match sources {
+        Sources::Ids => (Vec::new(), None),
+        Sources::Mapped(rows) => (rows, None),
+        Sources::Advertised(request) => (Vec::new(), Some(request)),
     };
+    let advertised = plumbing.as_ref().map_or(&[][..], |p| p.selected);
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
     // the order by hash also changes the server's pack traversal.
@@ -463,6 +474,15 @@ fn receive<H: HashKind>(
     if depth.is_none() && !options.refetch && !options.deepen_backfill {
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
+        if let Some(p) = &plumbing
+            && (p.verbose || present.contains(&true))
+        {
+            // Completeness can require another want, never bypass the closure check below.
+            let complete = negotiate::complete(options.ctx, store, refs, p.listing, &wants, p.verbose)?;
+            for (id, found) in wants.iter().zip(&mut present) {
+                *found &= complete.contains(id);
+            }
+        }
         if ordinary || updating {
             // A visible tag or custom ref may already name the exact wanted object.
             let mut local = std::collections::HashSet::new();
@@ -497,6 +517,12 @@ fn receive<H: HashKind>(
         }
         let mut present = present.into_iter();
         wants.retain(|_| !present.next().unwrap_or(false));
+    }
+    if !options.refetch && plumbing.is_some_and(|p| p.verbose) {
+        let requested: std::collections::HashSet<_> = wants.iter().copied().collect();
+        for (name, id) in advertised {
+            report_selection(name, id, !requested.contains(id));
+        }
     }
     if wants.is_empty() {
         session.finish().map_err(transport_error)?;

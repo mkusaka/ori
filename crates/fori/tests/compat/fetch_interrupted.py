@@ -536,6 +536,27 @@ def promisor_receipts(base, cli, trace, table):
         assert not (git/'FETCH_HEAD').exists() and not list(git.rglob('*.lock'))
         assert not r.git(['-C', client, 'for-each-ref'])
         r.git(['-C', client, 'fsck', '--full', '--strict'])
+    # Unreferenced loose objects must not suppress the incoming marked pack.
+    r.git('init -qb main ../loose')
+    r.git('-C ../loose fetch-pack --no-progress ../repo HEAD')
+    packs = base/'loose/.git/objects/pack'
+    assert not list(packs.iterdir()) and not r.git('-C ../loose for-each-ref')
+    result = r.run('-C ../loose fetch-pack --no-progress --from-promisor ../repo HEAD refs/heads/main', exe=cli)
+    assert result.returncode == 0, result
+    expected = set(r.git('rev-list --objects --no-object-names HEAD').splitlines())
+    incoming = None
+    for pack in packs.glob('*.pack'):
+        assert pack.with_suffix('.promisor').read_bytes() == b''
+        rows = r.git(['-C', '../loose', 'verify-pack', '-v', str(pack.with_suffix('.idx'))])
+        ids = {row.split()[0] for row in rows.splitlines() if len(row.split()[0]) == len(tip)}
+        assert ids <= expected
+        if tip in ids:
+            assert incoming is None and ids == expected
+            incoming = pack.stem.removeprefix('pack-').encode()
+    assert incoming and result.stdout == b'pack\t'+incoming+b'\n'+tip+b' HEAD\n'+tip+branch, result
+    assert not list(packs.glob('*.keep')) and not list(packs.glob('*.lock'))
+    assert not (base/'loose/.git/FETCH_HEAD').exists() and not r.git('-C ../loose for-each-ref')
+    r.git('-C ../loose fsck --full --strict')
     # A locally compressed protection pack has its own checksum. Verify each
     # pack independently and require the exact object partition, not just a tip.
     r.git('clone -q --local . ../local')

@@ -7,7 +7,7 @@ use fori_net::session::{Pack, Progress, Session};
 use fori_odb::ObjectStore;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -300,7 +300,7 @@ pub(crate) fn probe<H: HashKind>(
 
 // fetch-pack.c:mark_tips visits refs, not detached HEAD. Restrictions replace
 // local refs only; alternate refs are independent negotiation hints.
-pub(super) fn offers<H: HashKind>(
+fn tips<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
@@ -324,6 +324,106 @@ pub(super) fn offers<H: HashKind>(
     {
         crate::rev_list::alternate_refs(ctx, store, &mut tips)?;
     }
+    Ok(tips)
+}
+
+// Git fetch-pack.c:mark_complete_and_common_ref. Only local refs and their
+// recent ancestry mark commits complete. Presence alone is not a wire stop.
+pub(super) fn complete<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    refs: &dyn fori_refs::RefStore<H>,
+    listing: &super::map::Listing<H>,
+    wants: &[Id<H>],
+    verbose: bool,
+) -> Result<HashSet<Id<H>>> {
+    use fori_core::{ObjectKind, Reason};
+    let mut complete = HashSet::new();
+    let mut roots = Vec::new();
+    let mut buf = Vec::new();
+    let mut chain = Vec::new();
+    for id in tips(ctx, store, refs, None, &[])? {
+        if complete.contains(&id) {
+            continue;
+        }
+        chain.clear();
+        let peeled = fori_history::peel_with(store, id, fori_history::Peel::Tags, &mut buf, |id| chain.push(id));
+        let (target, kind) = match peeled {
+            Ok(pair) => pair,
+            Err(e) if matches!(e.reason(), Reason::Missing(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        // Every intermediate tag is complete, but not a pointed-to tree or blob.
+        chain.pop();
+        complete.extend(chain.iter().copied());
+        if kind == ObjectKind::Commit && complete.insert(target) {
+            roots.push(target);
+        }
+    }
+    if roots.is_empty() || !verbose && wants.iter().all(|id| complete.contains(id)) {
+        return Ok(complete);
+    }
+    // The cutoff uses the full advertisement, including names not requested.
+    let mut remote: Vec<_> = listing.advertised().map(|(_, id)| id).collect();
+    remote.sort_unstable();
+    remote.dedup();
+    let mut present = Vec::new();
+    store.probe(&remote, &mut present)?;
+    let mut history = crate::ranges::history_with(ctx, store, Default::default())?;
+    let mut cutoff = 0;
+    for (id, found) in remote.into_iter().zip(present) {
+        if found && store.header(&id)?.0 == ObjectKind::Commit {
+            let pos = history.position(id)?;
+            cutoff = cutoff.max(history.get(pos)?.time);
+        }
+    }
+    if cutoff == 0 {
+        return Ok(complete);
+    }
+    // Equal dates retain ref and parent insertion order, independent of history positions.
+    let mut queue = BinaryHeap::new();
+    for (order, id) in roots.into_iter().enumerate() {
+        let pos = history.position(id)?;
+        let time = history.get(pos)?.time;
+        if time >= cutoff {
+            queue.push((time, Reverse(order), pos));
+        }
+    }
+    let mut parents = Vec::new();
+    while let Some((_, _, pos)) = queue.pop() {
+        let commit = history.get(pos)?;
+        if verbose {
+            eprintln!("Marking {} as complete", commit.id);
+        }
+        parents.extend_from_slice(commit.parents);
+        for parent in parents.drain(..) {
+            let id = history.id(parent)?;
+            if complete.contains(&id) {
+                continue;
+            }
+            let time = match history.get(parent) {
+                Ok(commit) => commit.time,
+                Err(e) if matches!(e.reason(), Reason::Missing(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            // Mark even the first parent below the cutoff, but don't expand it.
+            complete.insert(id);
+            if time >= cutoff {
+                queue.push((time, Reverse(complete.len()), parent));
+            }
+        }
+    }
+    Ok(complete)
+}
+
+pub(super) fn offers<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    refs: &dyn fori_refs::RefStore<H>,
+    restricted: Option<&[Id<H>]>,
+    seeds: &[Id<H>],
+) -> Result<Vec<Id<H>>> {
+    let mut tips = tips(ctx, store, refs, restricted, seeds)?;
     tips.sort_unstable();
     tips.dedup();
     let mut reader = store.reader();

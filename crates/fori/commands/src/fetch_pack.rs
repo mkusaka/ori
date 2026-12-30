@@ -233,12 +233,8 @@ fn fetch<'a, H: HashKind>(
             failed = true;
         }
     }
-    if opts.verbose && !opts.refetch {
-        for (name, id) in &selected {
-            receive::report_want(&store, name, id)?;
-        }
-    }
-    let pack = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, &selected)?;
+    let request = receive::Plumbing { selected: &selected, listing: &listing, verbose: opts.verbose };
+    let pack = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, request)?;
     let report_pack = !opts.report_lock && !options.strict();
     let connected = options.connectivity.is_some_and(|result| result.get());
     // Plumbing transfers ownership of the keep to the caller, whereas
