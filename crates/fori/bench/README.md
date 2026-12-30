@@ -206,6 +206,16 @@ A failed batch retries ordinary checks. Those visits appear in
 These counters are not additive. Older rows without header counts are not
 proof that the client performed a batched type check.
 
+`boundary_scan_reads` and `boundary_scan_bytes` report successful reads and
+returned bytes from the ordered header stream of each completed batch. They
+include continuation reads for long delta prefixes. Out-of-order base lookups
+use a separate window, even when they reach a requested header first. These
+counters exclude that window, ordinary walks, pack framing and index reads.
+Compare them with the receiver totals below, not by subtracting across probes.
+Older rows omit both fields. The read planner groups offsets within 64 KiB,
+skips gaps over 16 KiB and asks for 128 bytes past the last offset. That
+allowance is not a validation limit; a slow-to-inflate prefix can need more.
+
 For one-commit SSH fetches the Git arm also restores the old tracking ref
 with an expected-tip check in the disposable receiver, keeping the new
 objects. `connectivity` reports the three positive IDs from `rev-list

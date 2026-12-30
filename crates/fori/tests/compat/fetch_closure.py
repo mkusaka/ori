@@ -113,9 +113,11 @@ def boundary(root, cli):
                 if name == 'candidate' and not os.path.samefile(reference, cli):
                     events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if e.get('category') == 'fetch']
                     counts = {e['key']: int(e['value']) for e in events if e.get('key') in
-                              ('closure_objects', 'boundary_blob_edges', 'boundary_headers')}
+                              ('closure_objects', 'boundary_blob_edges', 'boundary_headers',
+                               'boundary_scan_reads', 'boundary_scan_bytes')}
                     assert counts.get('boundary_blob_edges') == 12 and 8 <= counts['closure_objects'] <= 11, counts
                     assert counts.get('boundary_headers') == 12, counts
+                    assert 0 < counts['boundary_scan_reads'] <= counts['boundary_scan_bytes'] <= 4096, counts
                     print(case, counts)
         print(case, 'both refused without publication' if missing else 'both connected')
 

@@ -2,6 +2,7 @@
 mod boundary_tests;
 mod headers;
 mod offsets;
+mod ordered;
 mod window;
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
@@ -291,9 +292,13 @@ impl<H: HashKind> ObjectStore<H> {
             }
             offsets.sort_unstable();
             offsets.dedup();
-            let Some(parsed) = blob_headers(index, &file, end, offsets)? else { return Ok(None) };
-            let stable = !catalog.changed() && fs::metadata(&index.path).is_ok_and(|m| stamp == m.into());
-            return Ok(stable.then_some(parsed));
+            let Some((parsed, calls, bytes)) = blob_headers(index, &file, end, offsets)? else { return Ok(None) };
+            if catalog.changed() || !fs::metadata(&index.path).is_ok_and(|m| stamp == m.into()) {
+                return Ok(None);
+            }
+            fori_core::trace::number("fetch", "boundary_scan_reads", calls);
+            fori_core::trace::number("fetch", "boundary_scan_bytes", bytes);
+            return Ok(Some(parsed));
         }
         Ok(None)
     }
@@ -394,8 +399,13 @@ pub struct Reader<'a, H: HashKind> {
     headers: headers::Headers,
     pin: bool,
 }
-fn blob_headers<H: HashKind>(index: &Index<H>, file: &File, end: u64, offsets: Vec<u64>) -> Result<Option<usize>> {
-    let mut scan = window::Window::default();
+fn blob_headers<H: HashKind>(
+    index: &Index<H>,
+    file: &File,
+    end: u64,
+    offsets: Vec<u64>,
+) -> Result<Option<(usize, u64, u64)>> {
+    let mut scan = ordered::Scan::buffered(file, end);
     let mut bases = window::Window::default();
     // Requested offsets already have dense slots. Only unrequested bases need a map.
     let Some(limit) = index.count.checked_sub(offsets.len()) else { return Ok(None) };
@@ -426,25 +436,39 @@ fn blob_headers<H: HashKind>(index: &Index<H>, file: &File, end: u64, offsets: V
                 return Ok(None);
             }
             // Keep the ordered scan resident during out-of-order base reads.
-            let window = if pos == start { &mut scan } else { &mut bases };
-            let mut input = window.cursor(index.checksum, Region { file, pos, end });
-            let (entry, size) = header::<H>(&mut input, pos)?;
+            let entry = if pos == start {
+                ordered::Scan::position(&mut scan, pos, &offsets[row + 1..]);
+                boundary_entry::<H>(&mut scan, pos, true, &mut state)?
+            } else {
+                let input = bases.cursor(index.checksum, Region { file, pos, end });
+                boundary_entry::<H>(input, pos, target.is_some(), &mut state)?
+            };
             let base = match entry {
                 Entry::Whole(ObjectKind::Blob) => break,
                 Entry::Whole(_) => return Ok(None),
                 Entry::Ofs(base) => base,
                 Entry::Ref(id) => index.find(&id)?.ok_or_else(invalid)?,
             };
-            // A forward REF can reach a later target before its ordered turn.
-            // Preserve stored_header's prefix check before memoizing that ID.
-            if target.is_some() {
-                delta_size(input, size, &mut state)?;
-            }
             pos = base;
             target = offsets.binary_search(&base).ok();
         }
     }
-    Ok(Some(offsets.len() + extra.len()))
+    let scan = scan.into_inner();
+    Ok(Some((offsets.len() + extra.len(), scan.calls, scan.bytes)))
+}
+
+fn boundary_entry<H: HashKind>(
+    mut input: impl BufRead,
+    pos: u64,
+    requested: bool,
+    state: &mut Option<zlib_rs::Inflate>,
+) -> Result<Entry<H>> {
+    let (entry, size) = header::<H>(&mut input, pos)?;
+    // A forward REF can reach a later target before its ordered turn.
+    if requested && !matches!(entry, Entry::Whole(_)) {
+        delta_size(input, size, state)?;
+    }
+    Ok(entry)
 }
 
 fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>) -> Result<u64> {

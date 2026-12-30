@@ -369,6 +369,15 @@ def closure_visits(row):
                 or any(type(n) is not int or n <= 0 for n in headers)):
             raise ValueError('invalid boundary header counts')
         text += ' (headers parsed: ' + ' + '.join(map(str, headers)) + ')'
+    if 'boundary_scan_reads' in row or 'boundary_scan_bytes' in row:
+        reads, sizes = row.get('boundary_scan_reads'), row.get('boundary_scan_bytes')
+        for values in (reads, sizes):
+            if (not isinstance(values, list) or not values or len(values) != len(row.get('boundary_headers', []))
+                    or any(type(n) is not int or n <= 0 for n in values)):
+                raise ValueError('invalid boundary scan counts')
+        if any(not n <= size <= n * 65536 for n, size in zip(reads, sizes)):
+            raise ValueError('invalid boundary scan bytes')
+        text += ' (ordered reads/B: ' + ' + '.join(f'{n}/{size}' for n, size in zip(reads, sizes)) + ')'
     return text
 
 

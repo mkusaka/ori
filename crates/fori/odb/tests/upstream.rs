@@ -387,6 +387,48 @@ fn payload(source: &Repo, width: usize, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn
 }
 
 #[test]
+fn boundary_delta_prefix_can_extend_past_read_ahead() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use fori_core::{FileDigest, hash_object};
+        let source = Repo::new::<H>("prefix-source")?;
+        let repo = Repo::new::<H>("prefix-target")?;
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x31".to_vec();
+        pack.extend(payload(&source, H::LEN, b"a")?);
+        let distance = u8::try_from(pack.len() - 12)?;
+        pack.extend([0x66, distance]);
+        let compressed = payload(&source, H::LEN, &[1, 2, 0x90, 1, 1, b'b'])?;
+        let (zlib, body) = compressed.split_at(2);
+        pack.extend_from_slice(zlib);
+        // Empty non-final stored blocks postpone the first size byte.
+        pack.extend([0, 0, 0, 255, 255].repeat(900));
+        let delayed = pack.len();
+        pack.extend_from_slice(body);
+        let mut hash = H::File::default();
+        hash.update(&pack);
+        let checksum = hash.finish();
+        pack.extend_from_slice(checksum.as_bytes());
+        repo.git(&["index-pack", "--strict", "--stdin"], &pack);
+        let tip = hash_object::<H>(ObjectKind::Blob, b"ab")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        assert_eq!(store.packed_blob_headers(&[tip])?, Some(2));
+        assert_eq!(store.reader().stored_header(&tip)?, (ObjectKind::Blob, 2));
+        drop(store);
+
+        // Reserved block type after both the first prefix and a continuation.
+        let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        *pack.get_mut(delayed).ok_or("missing delayed block")? = 7;
+        fs::remove_file(&path)?;
+        fs::write(path, pack)?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        assert!(store.packed_blob_headers(&[tip]).is_err());
+        assert!(store.reader().stored_header(&tip).is_err());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn intermediate_delta_links_never_supply_target_headers() -> Test {
     fn check<H: HashKind>() -> Test {
         use fori_core::{FileDigest, hash_object};
