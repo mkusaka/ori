@@ -40,6 +40,7 @@ pub(super) struct Helper {
     push: bool,
     option: bool,
     object_format: bool,
+    initial_config: Vec<u8>,
     dir: Claimed,
 }
 
@@ -71,6 +72,8 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
     cmd.current_dir(cwd).arg(OsStr::from_bytes(alias)).arg(address);
     let dir = Claimed::scratch(None)?;
     native(&dir, &["init", "--bare", "-q", "."], Stdio::null(), |_| Ok(())).map_err(transport_error)?;
+    // Pin the scratch config before the helper can modify it during discovery.
+    let initial_config = std::fs::read(dir.path().join("config")).map_err(transport_error)?;
     for key in [
         "GIT_COMMON_DIR",
         "GIT_WORK_TREE",
@@ -120,6 +123,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
                     push: push && (!mapped || no_update),
                     option,
                     object_format,
+                    initial_config,
                     import,
                     mapped,
                     export: export && no_update && heads,

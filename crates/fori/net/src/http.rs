@@ -458,6 +458,62 @@ fn language_tags(locale: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn persistent(version: Version, headers: &hyper::HeaderMap) -> bool {
+    let mut keep = version == Version::HTTP_11;
+    for value in headers.get_all("connection") {
+        for token in value.as_bytes().split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+            if token.eq_ignore_ascii_case(b"close") {
+                return false;
+            }
+            keep |= token.eq_ignore_ascii_case(b"keep-alive");
+        }
+    }
+    keep
+}
+
+#[test]
+fn connection_close_precedes_sender_shutdown() {
+    let mut headers = hyper::HeaderMap::new();
+    assert!(persistent(Version::HTTP_11, &headers));
+    assert!(!persistent(Version::HTTP_10, &headers));
+    headers.append("connection", hyper::header::HeaderValue::from_static("keep-alive"));
+    assert!(persistent(Version::HTTP_10, &headers));
+    headers.append("connection", hyper::header::HeaderValue::from_static("other, ClOsE , keep-alive"));
+    assert!(!persistent(Version::HTTP_11, &headers));
+    assert!(!persistent(Version::HTTP_10, &headers));
+}
+
+#[test]
+fn empty_probe_retires_closing_connection() -> io::Result<()> {
+    use smol::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    smol::block_on(async {
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/git-receive-pack", listener.local_addr()?).parse().map_err(io::Error::other)?;
+        let peer = async {
+            let (socket, _) = listener.accept().await?;
+            let mut input = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(input.read_line(&mut line).await?, 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut probe = [0; 4];
+            input.read_exact(&mut probe).await?;
+            assert_eq!(&probe, b"0000");
+            input.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            Ok::<_, io::Error>(input)
+        };
+        let client = Client::new(plain, Follow::Never);
+        let probe = Operation::Rpc(Bytes::from_static(b"0000"));
+        let (_socket, response) = smol::future::try_zip(peer, client.exchange(&url, &probe, false)).await?;
+        assert!(response.status().is_success());
+        assert!(client.active.lock().await.is_none());
+        Ok(())
+    })
+}
+
 fn same(a: &Uri, b: &Uri) -> bool {
     a.scheme() == b.scheme() && a.authority() == b.authority()
 }
@@ -804,7 +860,12 @@ where
                         fori_core::trace::curl(true, false, b"<redacted>");
                     }
                 }
+                let keep = persistent(request.version(), request.headers());
                 let response = tx.send_request(request).await.map_err(io::Error::other)?;
+                // An empty probe can complete before Hyper marks its sender closed. Never replay the update.
+                if !keep || !persistent(response.version(), response.headers()) {
+                    *active = None;
+                }
                 if self.strict {
                     trace_response(&response, authenticated);
                 }

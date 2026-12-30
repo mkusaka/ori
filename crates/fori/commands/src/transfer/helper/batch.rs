@@ -55,9 +55,9 @@ impl Helper {
                 Operation::Push => self.push,
             }
     }
-    fn option(&mut self, value: &str, required: bool) -> Result<()> {
+    fn option(&mut self, value: &str, required: bool) -> Result<bool> {
         if !self.option {
-            return if required { Err(Error::unsupported("remote helper options")) } else { Ok(()) };
+            return if required { Err(Error::unsupported("remote helper options")) } else { Ok(false) };
         }
         writeln!(self.upload.input, "option {value}").map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
@@ -65,8 +65,29 @@ impl Helper {
         if !input.buffer().is_empty() || reply != b"ok" && (required || reply != b"unsupported") {
             return Err(Error::unsupported("remote helper declined requested option"));
         }
+        Ok(reply == b"ok")
+    }
+
+    // Like clone's initialize_repository_version, switch only after the full advertisement.
+    fn select_sha256(&self) -> Result<()> {
+        use crate::config::{LocalPair, Outcome, Request};
+        use fori_repo::{Config, Scope, Source};
+        self.dir.directory_handle()?;
+        let path = self.dir.path().join("config");
+        let mut expected = Config::default();
+        expected.parse(Source { scope: Scope::Local, file: Some(path.clone()) }, &self.initial_config)?;
+        let pairs = [
+            LocalPair::Single(b"core.repositoryformatversion", Some(b"1")),
+            LocalPair::Single(b"extensions.objectformat", Some(b"sha256")),
+        ];
+        let request = Request::Batch { path: &path, expected: &expected, pairs: &pairs, series: None };
+        let result = crate::effects::config::apply_locked(&path, request, 0, &path, None, Some(&self.initial_config))?;
+        if result != Outcome::Changed {
+            return Err(Error::invalid("cannot set helper repository format"));
+        }
         Ok(())
     }
+
     pub(crate) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
         let inspect = operation == Operation::List;
         let push = operation == Operation::Push;
@@ -82,9 +103,7 @@ impl Helper {
             let Depth::Absolute(n) = depth else { return Err(Error::unsupported("relative helper depth")) };
             self.option(&format!("depth {n}"), true)?;
         }
-        if self.object_format {
-            self.option("object-format true", false)?;
-        }
+        let negotiated = self.object_format && self.option("object-format true", false)?;
         self.upload.input.write_all(if push { b"list for-push\n" } else { b"list\n" }).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
         let mut refs: Vec<Listed> = Vec::new();
@@ -113,8 +132,8 @@ impl Helper {
                         .strip_prefix(b":object-format ")
                         .and_then(Format::from_name)
                         .ok_or_else(|| Error::invalid("unknown helper object format"))?;
-                    if !inspect && format != Format::Sha1 {
-                        return Err(Error::unsupported("expected SHA-1 helper format for transfer"));
+                    if !inspect && format == Format::Sha256 && !negotiated {
+                        return Err(Error::unsupported("unnegotiated SHA-256 helper transfer"));
                     }
                     advertised = Some(format);
                 }
@@ -185,6 +204,9 @@ impl Helper {
             }
         }
         let format = advertised.unwrap_or(Format::Sha1);
+        if !inspect && format == Format::Sha256 {
+            self.select_sha256()?;
+        }
         Ok(Box::new(Batch { helper: self, refs, format, operation, force: HashSet::new() }))
     }
 }

@@ -188,7 +188,11 @@ def check(root, client):
         r = subprocess.run([client, '-c', 'protocol.sample.allow=always', 'clone', 'sample::'+mode, 'bad'],
                            cwd=root, env=env, capture_output=True, timeout=10)
         assert r.returncode == 128 and not r.stdout and not (root / 'bad').exists(), mode
-        assert not any(cmd.startswith(('fetch ', 'import ')) for cmd in seen.read_text().splitlines())
+        commands = seen.read_text().splitlines()
+        assert not any(cmd.startswith('import ') for cmd in commands)
+        # Git requests both concrete tips before detecting missing objects, never the peel or an unknown ID.
+        requests = [cmd.split()[1] for cmd in commands if cmd.startswith('fetch ')]
+        assert sorted(requests) == (['1'*64, '2'*64] if mode == 'sha256' else []), mode
     print('helper permission, malformed advertisement and transfer isolation controls passed')
 
 

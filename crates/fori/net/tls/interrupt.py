@@ -202,6 +202,8 @@ def check(cli, root, transport):
                     args = ['-c', 'transfer.bundleURI=true', *args]
                     phases.insert(3, 'bundle-uri')
                 if op == 'fetch':
+                    # Equal-sized URI packs trigger geometric repacking. Join it before removing the fixture.
+                    args = ['-c', 'maintenance.autoDetach=false', *args]
                     phases.insert(3, 'negotiation')
                 phases.append('flush')
                 if op != 'push' and scheme in ('http', 'https'):
@@ -217,9 +219,14 @@ def check(cli, root, transport):
                     marker.unlink(missing_ok=True)
                     before = snapshot(root / repo)
                     result = subprocess.run([cli, *args], cwd=root, env=env, capture_output=True, timeout=12)
-                    assert marker.exists(), (transport, op, phase, 'not reached', result.returncode)
+                    def failure(reason, process=result):
+                        # This fixture uses only disposable repositories and unauthenticated loopback peers.
+                        stderr = process.stderr.replace(os.fsencode(root), b'<fixture>')[-1024:]
+                        return transport, op, phase, reason, process.returncode, stderr
+
+                    assert marker.exists(), failure('not reached')
                     if phase in ('complete', 'uri-complete'):
-                        assert result.returncode == 0, (transport, op, phase, result.returncode)
+                        assert result.returncode == 0, failure('control')
                         assert setup('-C', repo, 'rev-parse', 'refs/remotes/origin/main').strip() == oid
                         if phase == 'uri-complete':
                             for blob in blobs:
@@ -230,8 +237,10 @@ def check(cli, root, transport):
                             assert result.stderr and result.returncode == 128, (op, phase, result.returncode)
                             if phase in ('body', 'report'):
                                 print('h2 reset', op, phase, result.returncode, result.stderr.splitlines()[-1][:145])
-                        assert result.returncode > 0, (transport, op, phase, result.returncode)
-                        assert snapshot(root / repo) == before, (transport, op, phase, 'repository changed')
+                        assert result.returncode > 0, failure('interruption')
+                        after = snapshot(root / repo)
+                        changed = sorted(str(p) for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+                        assert not changed, (failure('repository changed'), changed[:12])
                         if op == 'clone':
                             assert not (root / repo).exists()
                         elif op == 'fetch':
@@ -242,8 +251,13 @@ def check(cli, root, transport):
                             complete = 'uri-complete' if phase.startswith('uri-') else 'complete'
                             (root / 'case').write_text(op + ' ' + complete)
                             retry = subprocess.run([cli, *args], cwd=root, env=env, capture_output=True, timeout=12)
-                            assert retry.returncode == 0, (op, phase, 'retry', retry.returncode)
+                            assert retry.returncode == 0, failure('retry', retry)
                             assert setup('-C', repo, 'rev-parse', 'refs/remotes/origin/main').strip() == oid
+                            if complete == 'uri-complete':
+                                for blob in blobs:
+                                    assert setup('-C', repo, 'cat-file', '-t', blob).strip() == b'blob'
+                            assert not list((root / repo / '.git').rglob('tmp_fori_*')), failure('temporary file', retry)
+                            assert not list((root / repo / '.git').rglob('*.lock')), failure('lock', retry)
                             shutil.rmtree(root / repo)
                             if op != 'clone':
                                 shutil.copytree(root / (repo + '-start'), root / repo)
