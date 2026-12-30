@@ -380,60 +380,49 @@ jobs:
       - *verify-tools
       - *random-trial
       - *random-log
-  scale:
-    if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - *checkout
-      - uses: ./crates/fori/ci
-        id: tools
-      - name: Check idle maintenance
-        shell: bash
-        run: python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee idle.stderr >&2) | tee idle.jsonl
-      - name: Check idle maintenance without detaching
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        shell: bash
-        run: python3 "$SUITE/upkeep_idle.py" --foreground --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee foreground.stderr >&2) | tee foreground.jsonl
-      - name: Check maintenance scaling
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        shell: bash
-        run: python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: upkeep-scale
-          path: |
-            scale.jsonl
-            idle.jsonl
-            idle.stderr
-            foreground.jsonl
-            foreground.stderr
+  # Configured functional runners must not wait for or use a hosted release.
   retention:
-    if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
+    if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && vars.FORI_MACOS != ''
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &before-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           # Parent of the loose retention change.
-          ref: aa4c05da660564963d4db63b3a0d2958b4c5890f
+          ref: &before-revision aa4c05da660564963d4db63b3a0d2958b4c5890f
           path: before
           persist-credentials: false
-      - working-directory: before/crates/fori
-        run: cargo build --locked --release -p fori
-      - shell: bash
+      - &before-build
+        working-directory: before/crates/fori
+        env:
+          BEFORE: *before-revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$BEFORE"
+          cargo build --locked --release -p fori
+      - &retention-trial
+        id: retention
+        shell: bash
         run: |
           host=$(rustc -vV | awk '/^host:/ {print $2}')
-          python3 "$SUITE/upkeep_retention.py" --upstream "$FORI_GIT" --before "before/crates/fori/target/$host/release/fori" --fori "$FORI" | tee retention.jsonl
-      - if: ${{ !cancelled() }}
+          before="before/crates/fori/target/$host/release/fori"
+          [[ -n $host && -f $before && -x $before && ! -L $before ]] || exit 1
+          [[ -f $FORI && -x $FORI && ! $before -ef $FORI ]] || exit 1
+          [[ ! -e retention.jsonl && ! -L retention.jsonl ]] || exit 1
+          shasum -a 256 "$before" "$FORI"
+          echo 'started=true' >> "$GITHUB_OUTPUT"
+          python3 "$SUITE/upkeep_retention.py" --upstream "$FORI_GIT" --before "$before" --fori "$FORI" | tee retention.jsonl
+          test -s retention.jsonl
+      - &retention-log
+        if: ${{ !cancelled() && steps.retention.outputs.started == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: retention-counts
+          if-no-files-found: error
           path: retention.jsonl
-  # Only the hosted ARM fallback can use the timing build for functional work.
   bench-tools:
     outputs:
       digest: ${{ steps.package.outputs.digest }}
@@ -475,13 +464,16 @@ jobs:
         sample: [1, 2, 3, 4, 5]
     steps:
       - *checkout
-      - uses: ./crates/fori/ci
+      - &bench-oracle
+        uses: ./crates/fori/ci
         with:
           mode: controls
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - &bench-download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: *bench-client
-      - env:
+      - &bench-restore
+        env:
           FORI_CLIENT_DIGEST: ${{ needs.bench-tools.outputs.digest }}
         run: bash crates/fori/ci/compat_clients.sh restore-bench
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -527,3 +519,56 @@ jobs:
           PRODUCER: *producer
           DOWNLOAD: ${{ steps.download.outcome }}
         run: python3 -B crates/fori/bench/upkeep_samples.py >> "$GITHUB_STEP_SUMMARY"
+  scale:
+    needs: bench-tools
+    if: ${{ !cancelled() && startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && needs.bench-tools.outputs.measurement == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *bench-oracle
+      - *bench-download
+      - *bench-restore
+      - id: tools
+        name: Check for stale maintenance reports after restore
+        shell: bash
+        run: |
+          for file in scale.jsonl idle.jsonl idle.stderr foreground.jsonl foreground.stderr; do
+            [[ ! -e $file && ! -L $file ]] || exit 1
+          done
+      - name: Check idle maintenance
+        shell: bash
+        run: python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee idle.stderr >&2) | tee idle.jsonl
+      - name: Check idle maintenance without detaching
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        shell: bash
+        run: python3 "$SUITE/upkeep_idle.py" --foreground --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee foreground.stderr >&2) | tee foreground.jsonl
+      - name: Check maintenance scaling
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        shell: bash
+        run: python3 "$SUITE/upkeep_scale.py" --upstream "$FORI_GIT" --fori "$FORI" | tee scale.jsonl
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: upkeep-scale
+          if-no-files-found: error
+          path: |
+            scale.jsonl
+            idle.jsonl
+            idle.stderr
+            foreground.jsonl
+            foreground.stderr
+  retention-hosted:
+    needs: bench-tools
+    if: ${{ !cancelled() && startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && !vars.FORI_MACOS && needs.bench-tools.outputs.measurement == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *bench-oracle
+      - *bench-download
+      - *bench-restore
+      - *before-checkout
+      - *before-build
+      - *retention-trial
+      - *retention-log

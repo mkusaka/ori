@@ -465,6 +465,24 @@ random and storage trials. Those trials keep the Git prefix check and
 never share a measurement machine. Configured functional pools still build
 separately. The x64 stress and interposable recovery clients are distinct.
 
+On `fori-ci/upkeep-mac-*`, `scale` also restores that hosted release on a
+separate Mac. With `FORI_MACOS` unset, `retention-hosted` does the same.
+With it set, `retention` builds locally on the configured runner instead,
+without waiting for the hosted producer. Only one retention job should run.
+Both routes check out the pinned historical revision in `before`, check its
+identity and build it separately. The trial prints the historical executable
+hash first, then the current hash. On hosted Macs the second must match the
+CLI hash from `bench-tools`.
+The measurements still run on the consumer, never on the producer.
+
+Check `upkeep-scale` for both idle modes, their stderr logs and the scaling
+rows. A failed idle trial must not suppress the other checks. Inspect
+`retention-counts` separately for all six operations on Git, the historical
+client and the current client. A partial artifact is not a successful trial.
+These count jobs need neither the timing sample results nor their summary.
+A failed hosted client publication blocks its consumers, not the configured
+retention job or the separate interposition build.
+
 Check the two upload outcomes independently. A failed timing upload must
 not skip functional trials that have a valid bundle, or vice versa. A
 failed shared build blocks both groups. The job itself stays red if either

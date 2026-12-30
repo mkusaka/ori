@@ -8,10 +8,138 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 import unittest
 
 
 FORI = Path(__file__).resolve().parents[2]
+
+
+class MacCounts(unittest.TestCase):
+    workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
+    configured = workflow.split('\n  retention:\n', 1)[1].split('\n  bench-tools:', 1)[0]
+    scale, hosted = workflow.split('\n  scale:\n', 1)[1].split('\n  retention-hosted:\n', 1)
+
+    def test_hosted_counts_share_the_verified_release_not_a_sample_machine(self):
+        companion = "startsWith(github.ref_name, 'fori-ci/upkeep-mac-')"
+        for job, gate in [(self.scale, ''), (self.hosted, '!vars.FORI_MACOS && ')]:
+            self.assertIn('needs: bench-tools', job)
+            self.assertIn('if: ${{ !cancelled() && ' + companion + ' && ' + gate +
+                          "needs.bench-tools.outputs.measurement == 'success' }}", job)
+            self.assertIn('runs-on: macos-26', job)
+            self.assertIn('- *checkout\n      - *bench-oracle\n      - *bench-download\n      - *bench-restore', job)
+            self.assertNotIn('uses: ./crates/fori/ci', job)
+            self.assertNotIn('upkeep_bench.py', job)
+        self.assertNotIn('vars.', self.scale)
+        self.assertIn("if: " + companion + " && vars.FORI_MACOS != ''", self.configured)
+        self.assertIn("runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}", self.configured)
+        self.assertIn('uses: ./crates/fori/ci', self.configured)
+        self.assertNotIn('needs:', self.configured)
+        for block, token in [('bench-oracle', 'mode: controls'), ('bench-download', 'name: *bench-client'),
+                             ('bench-restore', 'FORI_CLIENT_DIGEST: ${{ needs.bench-tools.outputs.digest }}')]:
+            step = self.workflow.split('      - &' + block + '\n', 1)[1].split('\n      - ', 1)[0]
+            self.assertIn(token, step)
+            if block == 'bench-restore':
+                self.assertIn('run: bash crates/fori/ci/compat_clients.sh restore-bench', step)
+
+    def test_exact_baseline_and_trials_are_shared_across_retention_routes(self):
+        steps = ['before-checkout', 'before-build', 'retention-trial', 'retention-log']
+        for marker, job in [('&', self.configured), ('*', self.hosted)]:
+            positions = [job.index('- ' + marker + name) for name in steps]
+            self.assertEqual(positions, sorted(positions))
+        self.assertIn('ref: &before-revision aa4c05da660564963d4db63b3a0d2958b4c5890f', self.configured)
+        self.assertIn('BEFORE: *before-revision', self.configured)
+        self.assertIn('working-directory: before/crates/fori', self.configured)
+        self.assertIn('persist-credentials: false', self.configured)
+        self.assertIn('name: retention-counts', self.configured)
+        self.assertIn("!cancelled() && steps.retention.outputs.started == 'true'", self.configured)
+        self.assertIn('if-no-files-found: error', self.configured)
+        self.assertNotIn('continue-on-error', self.configured + self.scale + self.hosted)
+
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='count client ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.current = self.root / 'current client'
+        self.before = self.root / 'before/crates/fori/target/native/release/fori'
+        self.before.parent.mkdir(parents=True)
+        self.output = self.root / 'output'
+        for path in (self.current, self.before):
+            path.write_text(path.name)
+            path.chmod(0o755)
+        for tool, body in [('rustc', 'echo host: native'), ('git', 'echo "$REVISION"'),
+                           ('cargo', 'echo "$*" > build')]:
+            path = self.root / tool
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                        SUITE=str(self.root), FORI_GIT='pinned git', FORI=str(self.current),
+                        GITHUB_OUTPUT=str(self.output))
+
+    def step(self, anchor, **env):
+        job = self.scale if anchor == 'id: tools' else self.configured
+        block = job.split('      - ' + anchor + '\n', 1)[1].split('\n      - ', 1)[0]
+        script = dedent(block.split('run: |\n', 1)[1])
+        return subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
+                              env=dict(self.env, **env), capture_output=True, text=True)
+
+    def test_checkout_mismatch_stops_before_the_historical_build(self):
+        bad = self.step('&before-build', BEFORE='old', REVISION='other')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse((self.root / 'build').exists())
+        good = self.step('&before-build', BEFORE='old', REVISION='old')
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual((self.root / 'build').read_text(), 'build --locked --release -p fori\n')
+
+    def test_retention_keeps_partial_results_but_fails_empty_or_failed_runs(self):
+        (self.root / 'upkeep_retention.py').write_text('''import os, sys
+assert sys.argv[1:] == ['--upstream', 'pinned git', '--before', 'before/crates/fori/target/native/release/fori',
+                        '--fori', os.environ['FORI']]
+sys.stdout.write(os.environ['ROW'])
+sys.exit(int(os.environ['STATUS']))
+''')
+        report = self.root / 'retention.jsonl'
+        for row, status, expected in [('complete', 0, 0), ('partial', 7, 7), ('', 0, 1)]:
+            result = self.step('&retention-trial', ROW=row, STATUS=str(status))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            for client in (self.current, self.before):
+                self.assertIn(hashlib.sha256(client.read_bytes()).hexdigest(), result.stdout)
+            self.assertEqual(self.output.read_text(), 'started=true\n')
+            self.assertEqual(report.read_text(), row)
+            self.output.unlink()
+            report.unlink()
+
+    def test_reject_missing_linked_or_identical_baseline_before_publication(self):
+        self.before.unlink()
+        for form in ('missing', 'symlink', 'hardlink', 'not executable'):
+            if form == 'symlink':
+                self.before.symlink_to(self.current)
+            elif form == 'hardlink':
+                os.link(self.current, self.before)
+            elif form == 'not executable':
+                self.before.write_text('old')
+            self.assertNotEqual(self.step('&retention-trial').returncode, 0)
+            self.assertFalse(self.output.exists())
+            self.before.unlink(missing_ok=True)
+
+    def test_count_outputs_are_fresh_before_any_trial_or_upload(self):
+        self.assertEqual(self.step('id: tools').returncode, 0)
+        self.assertEqual(self.scale.count("!cancelled() && steps.tools.outcome == 'success'"), 3)
+        self.assertIn('name: upkeep-scale', self.scale)
+        self.assertIn('if-no-files-found: error', self.scale)
+        for name in ('idle.jsonl', 'idle.stderr', 'foreground.jsonl', 'foreground.stderr', 'scale.jsonl',
+                     'retention.jsonl'):
+            anchor = '&retention-trial' if name == 'retention.jsonl' else 'id: tools'
+            path = self.root / name
+            path.write_text('old')
+            self.assertNotEqual(self.step(anchor).returncode, 0)
+            self.assertEqual(path.read_text(), 'old')
+            path.unlink()
+            path.symlink_to('missing')
+            self.assertNotEqual(self.step(anchor).returncode, 0)
+            self.assertTrue(path.is_symlink())
+            self.assertFalse(self.output.exists())
+            path.unlink()
 
 
 class UpkeepSamples(unittest.TestCase):
