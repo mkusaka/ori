@@ -8,6 +8,7 @@ use std::ops::Range;
 
 pub(super) mod bounds;
 mod name;
+mod prefix;
 mod stack;
 mod validate;
 use stack::Directory;
@@ -221,9 +222,8 @@ impl Layout {
             };
             // The shared directory prefix is already ordered and validated.
             // Compare only the remaining names for siblings in a sequential scan.
-            if !RANGES && prefix != 0 && path.get(..prefix) != prev.get(..prefix) {
-                prefix = 0;
-                depth = 0;
+            if !RANGES {
+                prefix = prefix::reuse(prefix, &mut depth, |n| path.get(..n) == prev.get(..n));
             }
             let tail = path.get(prefix..).ok_or_else(bad)?;
             if path.is_empty() {
@@ -248,7 +248,7 @@ impl Layout {
             if row.stage() != 0 {
                 layout.conflicts.push(i);
             }
-            if layout.sparse && prev.ends_with(b"/") && path.starts_with(prev) {
+            if prefix::overlap(layout.sparse, prev, || path.starts_with(prev)) {
                 return Err(bad());
             }
             layout.sparse |= validate::sparse(mode, extra, row.stage(), path.ends_with(b"/")).ok_or_else(bad)?;

@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -701,6 +702,21 @@ PROOFS = [
         ("close", INDEX_STACK, "d.end = pos;", "d.first = pos;", "invariant not satisfied at end of loop body"),
         ("close", INDEX_STACK, "d.end = pos;", "d.len = pos;", "invariant not satisfied at end of loop body"),
         ("close", INDEX_STACK, "active.pop();", "active.clear();", "assertion failed"),
+    ]),
+    ("F28", "verus", "compat/verify/fori_prefix.rs", set(), [
+        ("reuse", INDEX_PREFIX, "if prefix != 0 && !shared(prefix)", "if prefix > 1 && !shared(prefix)", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "if prefix != 0 && !shared(prefix)", "if !shared(prefix)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("reuse", INDEX_PREFIX, "&& !shared(prefix)", "&& shared(prefix)", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "!shared(prefix)", "!shared(*depth)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("reuse", INDEX_PREFIX, "*depth = 0;", "*depth = 1;", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "return 0;", "return prefix;", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "    prefix\n}", "    0\n}", "postcondition not satisfied"),
+        ("overlap", INDEX_PREFIX, "sparse && matches!", "!sparse && matches!", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("overlap", INDEX_PREFIX, "matches!(prev.last()", "matches!(prev.first()", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("overlap", INDEX_PREFIX, "Some(b'/')", "Some(b'.')", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("overlap", INDEX_PREFIX, "&& starts()", "&& !starts()", "postcondition not satisfied"),
+        ("overlap", INDEX_PREFIX, "&& starts()", "&& false", "postcondition not satisfied"),
+        ("overlap", INDEX_PREFIX, "&& starts()", "&& true", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
