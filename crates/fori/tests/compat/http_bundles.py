@@ -67,6 +67,8 @@ def concurrent(base, git, fori, kind, target):
     catalog(r, (1, 'base', r.setup('bundle', 'create', '-', 'main')))
     ref = 'refs/bundles/heads/main'
     token = 'fetch.bundleCreationToken'
+    uri = 'fetch.bundleURI'
+    config = r.base/'copy/.git/config'
     with backend(r) as url:
         code, out, err = r.call(fori, ['clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy'])
         assert (code, out, err) == (0, b'', b'')
@@ -74,23 +76,132 @@ def concurrent(base, git, fori, kind, target):
         increment = r.setup('bundle', 'create', '-', 'main', '^main~1')
         r.setup('push', '-q', '../peer/.git', 'main')
 
+        original = url + '/bundle-list'
+        if target in ('inherited', 'insert'):
+            r.setup('-C', '../copy', 'config', '--unset', uri)
+            r.env['GIT_CONFIG_GLOBAL'] = str(r.base/'global')
+            r.setup('config', '--global', uri, original)
+        if target == 'comment':
+            line = original.encode() + b' # preserve this URI'
+            config.write_bytes(config.read_bytes().replace(original.encode(), line))
+        observed = []
+
         def interfere():
+            def edit(*args):
+                r.setup('-C', '../copy', 'config', *args)
             if target == 'ref':
                 r.setup('-C', '../copy', 'update-ref', ref, 'HEAD~1')
+            elif target == 'token':
+                edit(token, '99')
+            elif target == 'replace':
+                edit(uri, url + '/different')
+            elif target == 'remove':
+                edit('--unset', uri)
+            elif target in ('append', 'insert'):
+                # The effective URL is unchanged; the direct local series is not.
+                edit('--add', uri, original)
+            elif target in ('comment', 'inherited'):
+                edit('demo.peer', 'retained')
             else:
-                r.setup('-C', '../copy', 'config', token, '99')
+                raise AssertionError(target)
+            observed.append(config.read_bytes())
             return increment
 
         catalog(r, (2, 'next', interfere))
-        code, out, err = r.call(fori, ['-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin'])
-        assert code != 0 and not out and err, (code, out, err)
-        assert r.downloads == ['bundle-list', 'next.bundle']
-        if target == 'ref':
-            assert r.setup('-C', '../copy', 'rev-parse', ref) == r.setup('rev-parse', 'main~2')
-        assert r.setup('-C', '../copy', 'config', token) == (b'1\n' if target == 'ref' else b'99\n')
-        assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'main~1')
+        fetch = ['-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin']
+        code, out, err = r.call(fori, fetch)
+        assert r.downloads == ['bundle-list', 'next.bundle'] and len(observed) == 1
+        if target in ('comment', 'inherited'):
+            assert (code, out, err) == (0, b'', b'')
+            assert r.setup('-C', '../copy', 'config', 'demo.peer') == b'retained\n'
+            if target == 'comment':
+                assert line in config.read_bytes()
+            else:
+                assert r.call(git, ['-C', '../copy', 'config', '--local', uri]) == (1, b'', b'')
+        else:
+            assert code != 0 and not out and err, (target, code, out, err)
+            assert config.read_bytes() == observed[0]
+            if target == 'ref':
+                assert r.setup('-C', '../copy', 'rev-parse', ref) == r.setup('rev-parse', 'main~2')
+            elif target != 'token':
+                assert b"config changed before updating 'fetch.bundleuri'" in err, err
+            assert r.setup('-C', '../copy', 'config', token) == (b'99\n' if target == 'token' else b'1\n')
+            assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'main~1')
+            assert not config.with_name('config.lock').exists()
+            r.setup('-C', '../copy', 'fsck', '--strict')
+            # Restore the original tracking pair and retry in the same repository.
+            r.setup('-C', '../copy', 'config', '--replace-all', uri, original)
+            r.setup('-C', '../copy', 'config', token, '1')
+            catalog(r, (2, 'next', increment))
+            assert r.call(fori, fetch) == (0, b'', b'')
+            assert r.downloads == ['bundle-list', 'next.bundle']
+        assert r.setup('-C', '../copy', 'config', token) == b'2\n'
+        for name in (ref, 'origin/main'):
+            assert r.setup('-C', '../copy', 'rev-parse', name) == r.setup('rev-parse', 'main')
         r.setup('-C', '../copy', 'fsck', '--strict')
         print(kind, target, 'concurrent update preserved')
+
+
+def moved_download(base, git, fori, kind, target):
+    r = Repo(base, git, kind)
+    peer(r)
+    r.setup('branch', 'other')
+    bundle = r.setup('bundle', 'create', '-', 'main')
+    catalog(r, (1, 'base', bundle))
+    scratch = base/'scratch'
+    scratch.mkdir()
+    r.env['TMPDIR'] = str(scratch)
+    name = 'bundle-list' if target == 'manifest' else 'base.bundle'
+    original = r.catalog[name]
+    replacement = (original.replace(b'creationToken = 1', b'creationToken = 99') if target == 'manifest'
+                   else r.setup('bundle', 'create', '-', 'other'))
+    assert replacement != original
+    moved = base/'moved'
+    paths = []
+
+    def swap():
+        # The client has opened the output but the HTTP response has not started.
+        path, = scratch.glob('tmp_fori_*')
+        path.rename(moved)
+        path.write_bytes(replacement)
+        paths.append(path)
+        return original
+
+    r.catalog[name] = swap
+    with backend(r) as url:
+        result = r.call(fori, ['clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy'])
+        assert len(paths) == 1 and paths[0].read_bytes() == replacement
+        warning = b"warning: unable to remove '%s': file was replaced; leaving it in place\n" % bytes(paths[0])
+        assert result == (0, b'', warning), result
+        assert r.downloads == ['bundle-list', 'base.bundle']
+        assert moved.read_bytes() == original
+        token = r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken')
+        names = r.setup('-C', '../copy', 'for-each-ref', '--format=%(refname)', 'refs/bundles/')
+        assert (token, names) == (b'1\n', b'refs/bundles/heads/main\n'), (target, token, names)
+        r.setup('-C', '../copy', 'fsck', '--strict')
+        print(kind, target, 'original download used, replacement untouched')
+
+
+def local_resources(base, git, fori, kind):
+    r = Repo(base, git, kind)
+    peer(r)
+    full = r.setup('bundle', 'create', '-', 'main')
+    filtered = r.setup('bundle', 'create', '-', '--filter=blob:none', 'main')
+    seed = base/'seed.bundle'
+    args = ['-c', 'protocol.file.allow=always', 'clone', '-q', '--bundle-uri='+seed.as_uri(),
+            r.root.as_uri(), '../copy']
+    for payload, reason in [(filtered, b'cannot clone from filtered bundle'),
+                            (full.split(b'\n\n', 1)[0] + b'\n', b'incomplete or oversized bundle header'),
+                            (b'# v2 git bundle\nbad\n\n', b'invalid bundle header')]:
+        seed.write_bytes(payload)
+        code, out, err = r.call(fori, args)
+        assert code == 128 and not out and reason in err, (code, out, err)
+        assert not (base/'copy').exists()
+    seed.write_bytes(full)
+    assert r.call(fori, args) == (0, b'', b'')
+    assert r.setup('-C', '../copy', 'rev-parse', 'refs/bundles/heads/main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../copy', 'fsck', '--strict')
+    print(kind, 'filtered, truncated and malformed resources refused; valid local retry passed')
 
 
 if __name__ == '__main__':
@@ -104,5 +215,8 @@ if __name__ == '__main__':
             print(name, end=': ', flush=True)
             compare(Path(directory)/name, args.upstream.resolve(), args.fori.resolve(), args.kind, scenario)
         if args.upstream.resolve() != args.fori.resolve():
-            for target in ('ref', 'token'):
+            for target in ('ref', 'token', 'replace', 'remove', 'append', 'insert', 'inherited', 'comment'):
                 concurrent(Path(directory)/target, args.upstream.resolve(), args.fori.resolve(), args.kind, target)
+            for target in ('manifest', 'member'):
+                moved_download(Path(directory)/target, args.upstream.resolve(), args.fori.resolve(), args.kind, target)
+            local_resources(Path(directory)/'local', args.upstream.resolve(), args.fori.resolve(), args.kind)

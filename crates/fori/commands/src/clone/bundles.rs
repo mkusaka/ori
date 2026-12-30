@@ -8,7 +8,7 @@ use fori_repo::Config;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -103,7 +103,17 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
                 eprintln!("warning: failed to download bundle from URI");
                 return Ok(None);
             }
-            let result = read_resource(file.path(), uri);
+            // A peer can replace the scratch name during the GET. Read the
+            // descriptor we wrote, and still check the writer's delayed close.
+            let result = file
+                .file()
+                .try_clone()
+                .and_then(|mut input| {
+                    input.rewind()?;
+                    Ok(input)
+                })
+                .map_err(|e| Error::io("rewind bundle", file.path(), e))
+                .and_then(|input| read_resource(input, uri));
             file.finish()?;
             return result;
         }
@@ -114,35 +124,44 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
         }
         _ => return Err(Error::unsupported("bundle URI transport")),
     };
-    read_resource(&path, uri)
-}
-
-fn read_resource(path: &Path, uri: &[u8]) -> Result<Option<Resource>> {
     if !path.is_file() {
         eprintln!("warning: failed to download bundle from URI");
         return Ok(None);
     }
-    // Cap header scanning independently of the streamed pack. Do not feed
-    // an arbitrary HTTP body to the local bundle reader's line parser.
-    let file = File::open(path).map_err(|e| Error::io("open bundle", path, e))?;
-    let mut input = BufReader::new(file.take(8 << 20));
-    let mut line = Vec::new();
+    use rustix::fs::{Mode, OFlags, open};
+    let file = File::from(
+        open(&path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| Error::io("open bundle", &path, e.into()))?,
+    );
+    if !file.metadata().map_err(|e| Error::io("stat bundle", &path, e))?.is_file() {
+        return Err(Error::invalid("bundle source is not a regular file"));
+    }
+    read_resource(file, uri)
+}
+
+fn read_resource(file: File, uri: &[u8]) -> Result<Option<Resource>> {
+    // Limit the header, not the pack. Place the limit above the buffer so
+    // read-ahead across the empty line remains available to the receiver.
+    let mut pack = BufReader::new(file);
+    let mut input = (&mut pack).take(8 << 20);
+    let mut header = Vec::new();
     for row in 0..=65536 {
-        line.clear();
-        input.read_until(b'\n', &mut line).map_err(|e| Error::io("read bundle", path, e))?;
-        if row == 0 && !matches!(line.as_slice(), b"# v2 git bundle\n" | b"# v3 git bundle\n") {
+        let start = header.len();
+        input.read_until(b'\n', &mut header).map_err(|e| Error::io("read bundle", "input", e))?;
+        let line = &header[start..];
+        if row == 0 && !matches!(line, b"# v2 git bundle\n" | b"# v3 git bundle\n") {
             if line.trim_ascii_start().starts_with(b"[") {
-                input.take(1 << 20).read_to_end(&mut line).map_err(|e| Error::io("read bundle list", path, e))?;
-                if line.len() > 1 << 20 {
+                input.take(1 << 20).read_to_end(&mut header).map_err(|e| Error::io("read bundle list", "input", e))?;
+                if header.len() > 1 << 20 {
                     return Err(Error::invalid("oversized bundle list"));
                 }
-                return list::parse(uri, &line).map(Resource::List).map(Some);
+                return list::parse(uri, &header).map(Resource::List).map(Some);
             }
             eprintln!("error: input is not a bundle");
             return Ok(None);
         }
         if line == b"\n" {
-            return Source::open(path).map(Resource::Bundle).map(Some);
+            return Source::from_resource(&header, pack).map(Resource::Bundle).map(Some);
         }
         if !line.ends_with(b"\n") {
             break;
@@ -199,8 +218,13 @@ pub(crate) fn update<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     publish(ctx, &*refs, &tips, observed)?;
     if latest > after {
         let token = latest.to_string();
-        let change = crate::config::LocalPair::ReplaceAll(b"fetch.bundleCreationToken", Some(token.as_bytes()));
-        crate::config::set_local_checked(ctx, &[change])?;
+        use crate::config::LocalPair::{Check, ReplaceAll};
+        // The cursor belongs to the list we fetched. Compare its local URI
+        // under the token lock without materializing an inherited setting.
+        crate::config::set_local_checked(
+            ctx,
+            &[Check(b"fetch.bundleURI"), ReplaceAll(b"fetch.bundleCreationToken", Some(token.as_bytes()))],
+        )?;
     }
     Ok(())
 }

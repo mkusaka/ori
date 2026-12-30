@@ -33,11 +33,19 @@ impl Source {
         connected(&self.header, store, &mut history, false)
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let source = Self::read(path)?;
-        if source.header.filter.is_some() {
+        Self::read(path)?.unfiltered()
+    }
+    /// The resource reader has already consumed a bounded header. Keep its
+    /// buffered pack bytes and never resolve the source pathname again.
+    pub(crate) fn from_resource(mut bytes: &[u8], pack: BufReader<File>) -> Result<Self> {
+        let header = Header::read(&mut bytes)?;
+        Self { header, pack }.unfiltered()
+    }
+    fn unfiltered(self) -> Result<Self> {
+        if self.header.filter.is_some() {
             return Err(Error::invalid("cannot clone from filtered bundle"));
         }
-        Ok(source)
+        Ok(self)
     }
     fn read(path: &Path) -> Result<Self> {
         let mut pack = BufReader::new(File::open(path).map_err(|e| Error::io("open bundle", path, e))?);
