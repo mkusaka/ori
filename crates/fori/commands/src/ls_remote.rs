@@ -197,6 +197,81 @@ impl Location<'_, '_> {
     }
 }
 
+// Keep parse-options order, including hidden spellings: ambiguity reports the
+// last two candidates, and --ex must never select a program over --exit-code.
+const NAMES: &[&[u8]] = &[
+    b"quiet",
+    b"upload-pack",
+    b"exec",
+    b"tags",
+    b"branches",
+    b"heads",
+    b"refs",
+    b"get-url",
+    b"sort",
+    b"exit-code",
+    b"symref",
+    b"show-object-format",
+    b"server-option",
+];
+
+fn takes_value(name: &[u8]) -> bool {
+    matches!(name, b"upload-pack" | b"exec" | b"sort" | b"server-option")
+}
+
+fn complete(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
+    let mut words = Vec::new();
+    let mut negative = Vec::new();
+    for &name in NAMES {
+        if !all && matches!(name, b"exec" | b"heads" | b"exit-code") {
+            continue;
+        }
+        let suffix = if takes_value(name) { "=" } else { "" };
+        let name = String::from_utf8_lossy(name);
+        words.push(format!("--{name}{suffix}"));
+        negative.push(format!("--no-{name}"));
+        // Git's completion protocol puts the separator after the first negation.
+        if negative.len() == 1 {
+            negative.push("--".into());
+        }
+    }
+    writeln!(out, "{} {}", words.join(" "), negative.join(" ")).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn long_option(arg: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
+    let name = arg.split(|&b| b == b'=').next().unwrap_or_default();
+    let negative = name.starts_with(b"no-") || matches!(arg, b"n" | b"no");
+    let prefix = if negative { name.strip_prefix(b"no-").unwrap_or_default() } else { name };
+    let mut candidates = NAMES.iter().copied().rev().filter(|n| n.starts_with(prefix));
+    let Some(found) = candidates.next() else {
+        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(name));
+        return Ok(None);
+    };
+    if found != prefix {
+        if let Some(flag) = std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
+            && fori_repo::config_boolean(Some(flag.as_bytes()))?
+        {
+            return Err(Error::invalid(format!(
+                "disallowed abbreviated or ambiguous option '{}'",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        if let Some(other) = candidates.next() {
+            let other = if arg == b"no-" { found } else { other };
+            let neg = if negative { "no-" } else { "" };
+            eprintln!(
+                "error: ambiguous option: {} (could be --{neg}{} or --{neg}{})",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(other),
+                String::from_utf8_lossy(found)
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some((found, !negative)))
+}
+
 fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let (config, layout, cwd, out) = match &mut location {
         Location::Repository(ctx) => {
@@ -205,57 +280,85 @@ fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStat
         }
         Location::Standalone(ctx) => (&ctx.config, None, ctx.cwd.as_path(), &mut *ctx.out),
     };
+    if let [arg] = args
+        && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
+    {
+        return complete(out, arg == "--git-completion-helper-all");
+    }
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     let mut opts = Options::default();
     let mut sorts = Vec::new();
     let mut server = Vec::new();
     let mut upload = None;
     while let Some(arg) = args.next_if(|a| a.starts_with(b"-") && *a != b"-") {
-        match arg {
-            b"--" => break,
-            b"--upload-pack" | b"--exec" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                upload = Some(OsStr::from_bytes(value));
+        if matches!(arg, b"--" | b"--end-of-options") {
+            break;
+        }
+        let Some(long) = arg.strip_prefix(b"--") else {
+            let short = &arg[1..];
+            if short.len() >= 3 && (short.starts_with(b"no-") || NAMES.iter().any(|n| n.starts_with(short))) {
+                let name = short.split(|&b| b == b'=').next().unwrap_or_default();
+                eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
+                return Ok(ExitStatus::Usage);
             }
-            _ if let Some(value) = arg.strip_prefix(b"--upload-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
-                upload = Some(OsStr::from_bytes(value));
-            }
-            b"-o" | b"--server-option" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                server.push(value.to_vec());
-            }
-            _ if let Some(value) = arg.strip_prefix(b"--server-option=").or_else(|| arg.strip_prefix(b"-o")) => {
-                server.push(value.to_vec());
-            }
-            b"--no-upload-pack" | b"--no-exec" => upload = None,
-            b"--no-server-option" => server.clear(),
-            b"--heads" | b"--branches" => opts.branches = true,
-            b"--no-heads" | b"--no-branches" => opts.branches = false,
-            b"--tags" | b"--no-tags" => opts.tags = arg == b"--tags",
-            b"--refs" | b"--no-refs" => opts.refs = arg == b"--refs",
-            b"--symref" | b"--no-symref" => opts.symref = arg == b"--symref",
-            b"--show-object-format" | b"--no-show-object-format" => opts.format = arg == b"--show-object-format",
-            b"--get-url" | b"--no-get-url" => opts.get_url = arg == b"--get-url",
-            b"--quiet" | b"--no-quiet" => opts.quiet = arg == b"--quiet",
-            b"--exit-code" | b"--no-exit-code" => opts.exit_code = arg == b"--exit-code",
-            b"--no-sort" => sorts.clear(),
-            _ if arg == b"--sort" || arg.starts_with(b"--sort=") => {
-                let Some(sort) = arg.strip_prefix(b"--sort=").or_else(|| args.next()) else {
-                    return Ok(ExitStatus::Usage);
-                };
-                sorts.push(sort);
-            }
-            [b'-', flags @ ..] if !flags.starts_with(b"-") => {
-                for flag in flags {
-                    match flag {
-                        b'h' | b'b' => opts.branches = true,
-                        b't' => opts.tags = true,
-                        b'q' => opts.quiet = true,
-                        _ => return Ok(ExitStatus::Usage),
+            let mut flags = short.iter();
+            while let Some(&flag) = flags.next() {
+                match flag {
+                    b'h' | b'b' => opts.branches = true,
+                    b't' => opts.tags = true,
+                    b'q' => opts.quiet = true,
+                    b'o' => {
+                        let value = match flags.as_slice() {
+                            [] => args.next(),
+                            rest => Some(rest),
+                        };
+                        let Some(value) = value else {
+                            eprintln!("error: switch `o' requires a value");
+                            return Ok(ExitStatus::Usage);
+                        };
+                        server.push(value.to_vec());
+                        break;
+                    }
+                    _ => {
+                        eprintln!("error: unknown switch `{}'", char::from(flag));
+                        return crate::help::usage_error(b"ls-remote");
                     }
                 }
             }
-            _ => return Err(Error::unsupported("ls-remote option")),
+            continue;
+        };
+        let Some((name, enabled)) = long_option(long)? else { return crate::help::usage_error(b"ls-remote") };
+        let attached = long.splitn(2, |&b| b == b'=').nth(1);
+        if enabled && takes_value(name) {
+            let Some(value) = attached.or_else(|| args.next()) else {
+                eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                return Ok(ExitStatus::Usage);
+            };
+            match name {
+                b"sort" => sorts.push(value),
+                b"server-option" => server.push(value.to_vec()),
+                _ => upload = Some(OsStr::from_bytes(value)),
+            }
+            continue;
+        }
+        if attached.is_some() {
+            let neg = if enabled { "" } else { "no-" };
+            eprintln!("error: option `{neg}{}' takes no value", String::from_utf8_lossy(name));
+            return Ok(ExitStatus::Usage);
+        }
+        match name {
+            b"upload-pack" | b"exec" => upload = None,
+            b"server-option" => server.clear(),
+            b"sort" => sorts.clear(),
+            b"heads" | b"branches" => opts.branches = enabled,
+            b"tags" => opts.tags = enabled,
+            b"refs" => opts.refs = enabled,
+            b"symref" => opts.symref = enabled,
+            b"show-object-format" => opts.format = enabled,
+            b"get-url" => opts.get_url = enabled,
+            b"quiet" => opts.quiet = enabled,
+            b"exit-code" => opts.exit_code = enabled,
+            _ => return Ok(ExitStatus::Usage),
         }
     }
     let requested = args.next();

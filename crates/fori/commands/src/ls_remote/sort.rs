@@ -59,6 +59,34 @@ pub(super) struct Key {
     short: Option<usize>,
 }
 
+// Alignment controls sort as constants. Validate the width but never allocate
+// padding: ls-remote orders rows without formatting a ref-filter template.
+fn align(arg: &[u8]) -> Result<()> {
+    if arg.is_empty() {
+        return Err(Error::invalid("expected format: %(align:<width>,<position>)"));
+    }
+    let position = |s: &[u8]| matches!(s, b"left" | b"right" | b"middle");
+    let mut width = u32::MAX;
+    for part in arg.split(|&b| b == b',') {
+        if let Some(value) = part.strip_prefix(b"position=") {
+            if !position(value) {
+                return Err(Error::invalid(format!("unrecognized position:{}", String::from_utf8_lossy(value))));
+            }
+        } else if !position(part) {
+            let value = part.strip_prefix(b"width=").unwrap_or(part);
+            width =
+                std::str::from_utf8(value.trim_ascii_start()).ok().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                    let prefix = if value == part { "unrecognized %(align) argument: " } else { "unrecognized width:" };
+                    Error::invalid(format!("{prefix}{}", String::from_utf8_lossy(value)))
+                })?;
+        }
+    }
+    if width == u32::MAX {
+        return Err(Error::invalid("positive width expected with the %(align) atom"));
+    }
+    Ok(())
+}
+
 impl Key {
     pub(super) fn parse(raw: &[u8], repository: bool) -> Result<Self> {
         let key = raw.strip_prefix(b"-").unwrap_or(raw);
@@ -149,10 +177,25 @@ impl Key {
             b"HEAD" if !arg.is_empty() => return Err(Error::invalid("%(HEAD) does not take arguments")),
             b"HEAD" if repository => Field::Head,
             // ls-remote's ref_array_push sets neither local flags nor branch kind.
-            b"flag" | b"worktreepath" => Field::Empty,
-            b"upstream" | b"push" | b"HEAD" | b"color" | b"align" | b"end" | b"if" | b"then" | b"else" | b"rest" => {
-                return Err(Error::unsupported("ls-remote sort key"));
+            b"flag" | b"worktreepath" | b"then" | b"else" | b"end" => Field::Empty,
+            b"rest" if arg.is_empty() => Field::Empty,
+            b"rest" => return Err(Error::invalid("%(rest) does not take arguments")),
+            b"if" if arg.is_empty() || arg.starts_with(b"equals=") || arg.starts_with(b"notequals=") => Field::Empty,
+            b"if" => {
+                return Err(Error::invalid(format!("unrecognized %(if) argument: {}", String::from_utf8_lossy(arg))));
             }
+            b"align" => {
+                align(arg)?;
+                Field::Empty
+            }
+            b"color" if arg.is_empty() => return Err(Error::invalid("expected format: %(color:<color>)")),
+            b"color" => {
+                crate::colour::parse(arg).map_err(|_| {
+                    Error::invalid(format!("unrecognized color: %(color:{})", String::from_utf8_lossy(arg)))
+                })?;
+                Field::Empty
+            }
+            b"upstream" | b"push" | b"HEAD" => return Err(Error::unsupported("ls-remote sort key")),
             _ if identity => Field::Identity(Identity::parse(field, version.is_some())?),
             _ if object => return Err(Error::unsupported("ls-remote sort key")),
             _ => return Err(Error::invalid(format!("unknown field name: {}", String::from_utf8_lossy(field)))),

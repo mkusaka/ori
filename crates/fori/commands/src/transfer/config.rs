@@ -242,7 +242,9 @@ pub(crate) fn check_services(config: &Config, layout: Option<&Layout>) -> Result
         let Some(rest) = key.strip_prefix(b"remote.") else { continue };
         let Some(dot) = rest.iter().rposition(|&b| b == b'.') else { continue };
         let field = &rest[dot + 1..];
-        if dot == 0 || !matches!(field, b"uploadpack" | b"receivepack") {
+        // Check transport lists before multi-remote fetch can truncate FETCH_HEAD.
+        let service = matches!(field, b"uploadpack" | b"receivepack");
+        if dot == 0 || !service && !matches!(field, b"serveroption" | b"negotiationrestrict" | b"negotiationinclude") {
             continue;
         }
         if value.is_none() {
@@ -260,7 +262,7 @@ pub(crate) fn check_services(config: &Config, layout: Option<&Layout>) -> Result
             }
             return Err(Error::invalid(format!("unable to parse '{key}' from command-line config")));
         }
-        if !seen.insert(key) {
+        if service && !seen.insert(key) {
             eprintln!("error: more than one {} given, using the first", String::from_utf8_lossy(field));
         }
     }
