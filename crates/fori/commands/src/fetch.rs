@@ -71,7 +71,7 @@ struct Options {
     porcelain: bool,
     compact: bool,
     quiet: bool,
-    verbose: bool,
+    verbose: u8,
     progress: Option<bool>,
     no_head: bool,
     append: bool,
@@ -154,6 +154,19 @@ fn execute(
     }
 }
 
+// parse-options checks for a misspelled long option before continuing a cluster.
+fn short_typo(arg: &[u8]) -> bool {
+    arg.len() >= 3
+        && !matches!(arg[0], b'j' | b'o')
+        && (arg.starts_with(b"no-")
+            || include_bytes!("fetch.options").split(|&b| b == b'\n').any(|line| {
+                let flags = line.split(|&b| b == b'|').next().unwrap_or_default();
+                flags
+                    .split(|&b| b == b' ')
+                    .any(|flag| flag.strip_prefix(b"--").is_some_and(|name| name.starts_with(arg)))
+            }))
+}
+
 fn execute_for<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
@@ -175,11 +188,30 @@ fn execute_for<H: HashKind>(
     let mut options = true;
     use fori_net::protocol::Depth;
     let mut argv = args.iter().map(|s| s.as_bytes());
-    while let Some(opt) = argv.next() {
-        if !options || !opt.starts_with(b"-") {
-            positional.push(opt);
-            continue;
-        }
+    let mut cluster: &[u8] = &[];
+    loop {
+        let opt = if cluster.is_empty() {
+            let Some(arg) = argv.next() else { break };
+            if !options || !arg.starts_with(b"-") || arg == b"-" {
+                positional.push(arg);
+                continue;
+            }
+            if arg.starts_with(b"--") {
+                arg
+            } else {
+                cluster = &arg[1..];
+                if short_typo(cluster) {
+                    let name = cluster.split(|&b| b == b'=' || b.is_ascii_control()).next().unwrap_or_default();
+                    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
+                    return Ok(ExitStatus::Code(129));
+                }
+                continue;
+            }
+        } else {
+            let (flag, tail) = cluster.split_at(1);
+            cluster = tail;
+            flag
+        };
         let mut parts = opt.splitn(2, |&b| b == b'=');
         let key = parts.next().unwrap_or_default();
         if matches!(key, b"--shallow-since" | b"--shallow-exclude") {
@@ -220,12 +252,46 @@ fn execute_for<H: HashKind>(
             }
             b"--refmap" => refmap.push(argv.next().ok_or_else(|| Error::invalid("missing refmap"))?),
             _ if let Some(value) = opt.strip_prefix(b"--refmap=") => refmap.push(value),
-            b"-o" | b"--server-option" => {
-                let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
-                opts.server.push(value.to_vec());
-            }
-            _ if let Some(value) = opt.strip_prefix(b"--server-option=").or_else(|| opt.strip_prefix(b"-o")) => {
-                opts.server.push(value.to_vec());
+            b"--no-server-option" => opts.server.clear(),
+            b"--no-upload-pack" => opts.upload = None,
+            b"--no-jobs" => opts.jobs = Some(0),
+            _ if matches!(opt, b"o" | b"j" | b"--server-option" | b"--jobs")
+                || opt.starts_with(b"--server-option=")
+                || opt.starts_with(b"--jobs=") =>
+            {
+                let label = match opt {
+                    b"o" => "switch `o'",
+                    b"j" => "switch `j'",
+                    _ if opt.starts_with(b"--jobs") => "option `jobs'",
+                    _ => "option `server-option'",
+                };
+                let value = if !cluster.is_empty() {
+                    Some(std::mem::take(&mut cluster))
+                } else {
+                    parts.next().or_else(|| argv.next())
+                };
+                let Some(value) = value else {
+                    eprintln!("error: {label} requires a value");
+                    return crate::help::usage_error(b"fetch");
+                };
+                if opt == b"o" || opt.starts_with(b"--server-option") {
+                    opts.server.push(value.to_vec());
+                } else {
+                    let Ok(n) = fori_repo::config_integer(value) else {
+                        let expected = if value.is_empty() {
+                            "a numerical value"
+                        } else {
+                            "an integer value with an optional k/m/g suffix"
+                        };
+                        eprintln!("error: {label} expects {expected}");
+                        return crate::help::usage_error(b"fetch");
+                    };
+                    let Ok(n) = i32::try_from(n) else {
+                        eprintln!("error: value {n} for {label} not in range [-2147483648,2147483647]");
+                        return crate::help::usage_error(b"fetch");
+                    };
+                    opts.jobs = usize::try_from(n).ok();
+                }
             }
             b"--upload-pack" => {
                 let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
@@ -256,20 +322,22 @@ fn execute_for<H: HashKind>(
                     });
                 }
             }
-            b"-k" | b"--keep" => opts.keep = true,
+            b"k" | b"--keep" | b"--no-keep" => opts.keep = opt != b"--no-keep",
             b"--prefetch" | b"--no-prefetch" => opts.prefetch = opt == b"--prefetch",
             b"--update-shallow" => opts.update_shallow = true,
-            b"--update-head-ok" | b"-u" => opts.update_head = true,
+            b"--update-head-ok" | b"u" => opts.update_head = true,
             b"--no-update-head-ok" => opts.update_head = false,
             b"--no-update-shallow" => opts.update_shallow = false,
-            b"--set-upstream" => opts.set_upstream = true,
-            b"--prune-tags" | b"-P" => opts.prune_tags = Some(true),
+            b"--set-upstream" | b"--no-set-upstream" => opts.set_upstream = opt == b"--set-upstream",
+            b"--prune-tags" | b"P" => opts.prune_tags = Some(true),
             b"--no-prune-tags" => opts.prune_tags = Some(false),
-            b"--atomic" => opts.atomic = true,
+            b"--atomic" | b"--no-atomic" => opts.atomic = opt == b"--atomic",
             b"--stdin" | b"--no-stdin" => stdin = opt == b"--stdin",
-            b"--dry-run" => opts.dry_run = true,
-            b"--no-tags" | b"-n" => opts.tags = Tags::None,
-            b"--negotiate-only" => probe = true,
+            b"--dry-run" | b"--no-dry-run" => opts.dry_run = opt == b"--dry-run",
+            b"--no-tags" | b"n" => opts.tags = Tags::None,
+            b"--negotiate-only" | b"--no-negotiate-only" => probe = opt == b"--negotiate-only",
+            b"--no-negotiation-include" => opts.include.clear(),
+            b"--no-negotiation-restrict" | b"--no-negotiation-tip" => opts.restrict.clear(),
             b"--negotiation-include" => {
                 let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
                 opts.include.push(tip.to_vec());
@@ -284,21 +352,21 @@ fn execute_for<H: HashKind>(
             {
                 opts.restrict.push(tip.to_vec())
             }
-            b"--tags" | b"-t" => opts.tags = Tags::All,
-            b"--force" | b"-f" => opts.force = true,
-            b"--prune" | b"-p" => opts.prune = Some(true),
+            b"--tags" | b"t" => opts.tags = Tags::All,
+            b"--force" | b"f" | b"--no-force" => opts.force = opt != b"--no-force",
+            b"--prune" | b"p" => opts.prune = Some(true),
             b"--no-prune" => opts.prune = Some(false),
             b"--porcelain" | b"--no-porcelain" => opts.porcelain = opt == b"--porcelain",
             b"--noshallow" => {
                 eprintln!("error: unknown option `noshallow'");
                 return crate::help::usage_error(b"fetch");
             }
-            b"--append" | b"-a" => opts.append = true,
+            b"--append" | b"a" => opts.append = true,
             b"--no-append" => opts.append = false,
             b"--write-fetch-head" => opts.no_head = false,
             b"--no-write-fetch-head" => opts.no_head = true,
             b"--all" => all = Some(true),
-            b"-m" | b"--multiple" => many = true,
+            b"m" | b"--multiple" => many = true,
             b"--no-multiple" => many = false,
             b"--no-all" => all = Some(false),
             b"--show-forced-updates" | b"--no-show-forced-updates" => {
@@ -321,20 +389,19 @@ fn execute_for<H: HashKind>(
                 opts.default_mode = Some(Mode::parse(Some(value))?);
             }
             _ if let Some(value) = opt.strip_prefix(b"--submodule-prefix=") => opts.prefix = value.to_vec(),
-            b"-j" | b"--jobs" => {
-                opts.jobs = Some(crate::revision::number(argv.next().ok_or_else(|| Error::invalid("missing jobs"))?)?)
-            }
-            _ if let Some(value) = opt.strip_prefix(b"--jobs=").or_else(|| opt.strip_prefix(b"-j")) => {
-                opts.jobs = Some(crate::revision::number(value)?)
-            }
             b"--progress" | b"--no-progress" => opts.progress = Some(opt == b"--progress"),
-            b"--quiet" | b"-q" => {
-                opts.quiet = true;
-                opts.verbose = false;
+            b"--quiet" | b"q" | b"--no-quiet" | b"--no-verbose" => {
+                opts.quiet = matches!(opt, b"--quiet" | b"q");
+                opts.verbose = 0;
             }
-            b"--verbose" | b"-v" => {
-                opts.verbose = true;
+            b"--verbose" | b"v" => {
+                // transport_set_verbosity caps the direct request at three.
+                opts.verbose = (opts.verbose + 1).min(3);
                 opts.quiet = false;
+            }
+            [flag] if flag.is_ascii_graphic() && !matches!(flag, b'4' | b'6' | b'h') => {
+                eprintln!("error: unknown switch `{}'", char::from(*flag));
+                return crate::help::usage_error(b"fetch");
             }
             _ => return Err(Error::unsupported("fetch option")),
         }
@@ -501,6 +568,10 @@ fn execute_for<H: HashKind>(
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
             // Multiple fetches reread config without forwarding the display override.
             forced_updates(config, &mut opts, None)?;
+            if !opts.no_recurse {
+                opts.recursion = opts.forward_recursion(config);
+                opts.no_recurse = opts.recursion == Some(Mode::No);
+            }
             return multiple(ctx, &opts, &names, inherited.then_some(action));
         }
     }
@@ -598,7 +669,7 @@ fn execute_for<H: HashKind>(
         None,
         None,
         transfer::Controls {
-            verbose: opts.verbose.into(),
+            verbose: opts.verbose,
             quiet: opts.quiet,
             progress: opts.progress,
             depth: opts.depth.as_ref(),
@@ -881,8 +952,20 @@ fn fetch_many(
 
 fn child_args(opts: &Options, parallel: bool) -> Vec<OsString> {
     let mut child: Vec<OsString> = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
-    // Git builtin/fetch.c:add_options_to_argv canonicalizes aliases and
-    // flag order. The resulting command is visible in tracking reflogs.
+    for value in &opts.server {
+        let mut arg = OsString::from("--server-option=");
+        arg.push(OsStr::from_bytes(value));
+        child.push(arg);
+    }
+    forward_options(&mut child, opts);
+    if parallel {
+        child.push("--end-of-options".into());
+    }
+    child
+}
+
+// builtin/fetch.c:add_options_to_argv publishes this exact order in child reflogs.
+fn forward_options(child: &mut Vec<OsString>, opts: &Options) {
     for (enabled, flag) in [
         (opts.dry_run, "--dry-run"),
         (opts.prune == Some(true), "--prune"),
@@ -893,11 +976,12 @@ fn child_args(opts: &Options, parallel: bool) -> Vec<OsString> {
         (opts.force, "--force"),
         (opts.keep, "--keep"),
         (opts.recursion == Some(Mode::Yes), "--recurse-submodules"),
-        (opts.no_recurse, "--no-recurse-submodules"),
+        (opts.recursion == Some(Mode::No) || opts.porcelain, "--no-recurse-submodules"),
         (opts.recursion == Some(Mode::Demand), "--recurse-submodules=on-demand"),
         (opts.tags == Tags::All, "--tags"),
         (opts.tags == Tags::None, "--no-tags"),
-        (opts.verbose, "-v"),
+        (opts.verbose >= 2, "-v"),
+        (opts.verbose >= 1, "-v"),
         (opts.quiet, "-q"),
         (opts.no_head, "--no-write-fetch-head"),
         (opts.porcelain, "--porcelain"),
@@ -906,15 +990,6 @@ fn child_args(opts: &Options, parallel: bool) -> Vec<OsString> {
             child.push(flag.into());
         }
     }
-    for value in &opts.server {
-        let mut arg = OsString::from("--server-option=");
-        arg.push(OsStr::from_bytes(value));
-        child.push(arg);
-    }
-    if parallel {
-        child.push("--end-of-options".into());
-    }
-    child
 }
 
 fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
@@ -1446,6 +1521,17 @@ fn pretty_ref(name: &[u8]) -> &[u8] {
 }
 
 impl Options {
+    // An implicit on-demand default is not an explicit child override.
+    fn forward_recursion(&self, config: &fori_repo::Config) -> Option<Mode> {
+        self.recursion.or_else(|| {
+            if config.raw("fetch.recursesubmodules").is_some() || config.raw("submodule.recurse").is_some() {
+                self.default_mode
+            } else {
+                None
+            }
+        })
+    }
+
     // builtin/fetch.c validates each declaration, even if a later one or the CLI
     // overrides it. Waiting for a worker can lose the previous FETCH_HEAD.
     fn configure(&mut self, config: &fori_repo::Config) -> Result<()> {
@@ -1614,7 +1700,7 @@ fn display_widths<H: HashKind>(
     opts: &Options,
     rows: &[Decided<'_, H>],
 ) -> Result<DisplayWidths> {
-    if opts.quiet || opts.porcelain || !rows.iter().any(|r| opts.verbose || r.action != Action::Same) {
+    if opts.quiet || opts.porcelain || !rows.iter().any(|r| opts.verbose != 0 || r.action != Action::Same) {
         return Ok(DisplayWidths::default());
     }
     let ids: Vec<_> = rows
@@ -1660,7 +1746,7 @@ fn source_width<H: HashKind, State>(opts: &Options, rows: &[updates::Update<'_, 
         for row in rows {
             if let Some(dst) = row.dest
                 && row.source != b"HEAD"
-                && (opts.verbose || row.old != Some(row.new))
+                && (opts.verbose != 0 || row.old != Some(row.new))
             {
                 let len = pretty_ref(row.source).len();
                 let local = if opts.compact { 0 } else { pretty_ref(dst.as_bytes()).len() };
@@ -1697,7 +1783,7 @@ fn report<H: HashKind>(
     let width = source_width(opts, rows);
     for row in rows {
         let abbrev = widths.next();
-        if row.action == Action::Same && !opts.verbose || row.dest.is_none() && opts.no_head && !opts.dry_run {
+        if row.action == Action::Same && opts.verbose == 0 || row.dest.is_none() && opts.no_head && !opts.dry_run {
             continue;
         }
         let dst = row.dest.map_or(b"FETCH_HEAD".as_slice(), |name| name.as_bytes());

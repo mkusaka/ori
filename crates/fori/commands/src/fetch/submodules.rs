@@ -121,29 +121,18 @@ fn changes<H: HashKind>(
 fn task_args(opts: &Options, mode: Mode) -> Vec<OsString> {
     use std::os::unix::ffi::OsStringExt;
     let mut args = Vec::new();
-    for (enabled, flag) in [
-        (opts.dry_run, "--dry-run"),
-        (true, if opts.prune == Some(true) { "--prune" } else { "--no-prune" }),
-        (true, if opts.prune_tags == Some(true) { "--prune-tags" } else { "--no-prune-tags" }),
-        (opts.update_head, "--update-head-ok"),
-        (opts.force, "--force"),
-        (opts.keep, "--keep"),
-        (opts.recursion == Some(Mode::Yes), "--recurse-submodules"),
-        (opts.recursion == Some(Mode::Demand), "--recurse-submodules=on-demand"),
-        (opts.tags == super::Tags::All, "--tags"),
-        (opts.tags == super::Tags::None, "--no-tags"),
-        (opts.verbose, "-v"),
-        (opts.quiet, "-q"),
-        (opts.no_head || opts.dry_run, "--no-write-fetch-head"),
-    ] {
-        if enabled {
-            args.push(OsString::from(flag));
-        }
-    }
+    super::forward_options(&mut args, opts);
     args.push("--recurse-submodules-default".into());
     args.push(if mode == Mode::Yes { "yes" } else { "on-demand" }.into());
     args.push(OsString::from_vec([b"--submodule-prefix=".as_slice(), &opts.prefix].concat()));
     args
+}
+
+fn open_fetch(ctx: &Context<'_>, remote: &config::Remote<'_>, args: &[Vec<u8>]) -> Result<transfer::source::Peer> {
+    let config = &ctx.repo.config;
+    let server = transfer::server::Options::select(config, remote.name, args)?;
+    let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
+    server.apply(transfer::open_remote(config, cwd, remote)?)
 }
 
 struct Task<H: HashKind> {
@@ -195,7 +184,7 @@ impl<H: HashKind> Task<H> {
             let configured = configured_specs::<H>(config, &remote, &opts)?;
             let follow = opts.follow_head::<H>(&ctx, &remote, &[], &configured)?;
             let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
-            let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+            let mut peer = open_fetch(&ctx, &remote, &[])?;
             super::automatic_filter(config, &mut opts, &mut peer)?;
             // A leaf's second, by-ID fetch needs no descendant preflight. Run it
             // after publication, against the objects the first fetch installed.
@@ -291,6 +280,8 @@ fn fetch_gitlinks<H: HashKind>(
     }
     let mut opts = Options {
         no_recurse: true,
+        prune: Some(false),
+        prune_tags: Some(false),
         tags: super::Tags::None,
         keep: parent.keep,
         quiet: parent.quiet,
@@ -305,7 +296,7 @@ fn fetch_gitlinks<H: HashKind>(
     let specs = missing.iter().map(|id| super::Spec::fetch(id.as_bytes())).collect::<Result<_>>()?;
     let remote = config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
     opts.negotiation_defaults(&ctx.repo.config, &remote)?;
-    let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
+    let peer = open_fetch(ctx, &remote, &[])?;
     let request = Request {
         action: &action,
         opts,
@@ -436,15 +427,7 @@ fn children<H: HashKind>(
             )?);
         }
         let child = Options {
-            recursion: opts.recursion.or_else(|| {
-                if ctx.repo.config.raw("fetch.recursesubmodules").is_some()
-                    || ctx.repo.config.raw("submodule.recurse").is_some()
-                {
-                    opts.default_mode
-                } else {
-                    None
-                }
-            }),
+            recursion: opts.forward_recursion(&ctx.repo.config),
             default_mode: Some(mode),
             strict_children: opts.strict_children,
             prune: opts.prune,
@@ -456,7 +439,7 @@ fn children<H: HashKind>(
             quiet: opts.quiet,
             verbose: opts.verbose,
             dry_run: opts.dry_run,
-            no_head: opts.no_head,
+            no_head: opts.no_head || opts.dry_run,
             prefix,
             ..Default::default()
         };
@@ -525,7 +508,7 @@ pub(super) fn multiple<H: HashKind>(
         let action = super::action(b"fetch", &args);
         let follow = child.follow_head::<H>(ctx, &remote, &[], &configured)?;
         let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
-        let mut peer = transfer::open_remote(config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
+        let mut peer = open_fetch(ctx, &remote, &child.server)?;
         super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {
             follow,

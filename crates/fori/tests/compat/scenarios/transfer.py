@@ -2399,7 +2399,10 @@ def negotiation_recursive(r, staged=False):
     for oid in (hidden[1], hidden[0], hidden[1]):
         r.setup('update-index', '--cacheinfo', '160000,'+oid.decode()+',sub')
         r.setup('commit', '-qm', 'new gitlink')
-    packets = yield from fetch_packets(r, *parent, 'fetch', '--recurse-submodules', 'origin')
+    r.setup(*child, 'config', 'remote.origin.serverOption', 'child')
+    packets = yield from fetch_packets(r, *parent, 'fetch', '--recurse-submodules', '-oparent', 'origin')
+    # Parent listing and fetch, child listing, then the child's by-ID listing and fetch.
+    assert fetch_server_values(packets) == [b'parent']*2 + [b'child']*3
     assert b'fetch> have '+child_base in packets and b'fetch> have '+private not in packets
     for oid in hidden:
         assert b'fetch> want '+oid in packets
@@ -2730,6 +2733,123 @@ def recursive_policy(r, all_remotes=False):
     assert r.setup(*client, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
     assert r.setup('-C', '../client/sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
     assert b'?'+r.setup('rev-parse', 'HEAD:a').strip() in r.setup(*client, 'rev-list', '--objects', '--missing=print', 'origin/main')
+
+
+def fetch_clusters(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('tag', 'one')
+    r.setup('tag', 'stale')
+    r.setup('update-ref', 'refs/remotes/up/gone', 'HEAD')
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'tag', '-d', 'stale')
+    r.setup('-C', '../peer', 'config', 'remote.origin.url', '../repo')
+    r.setup('remote', 'set-url', 'up', '../peer')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '-aqfpPt', 'up')
+    assert receipt.read_bytes().startswith(b'previous\n')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/gone', 'refs/tags/stale')
+    assert r.setup('rev-parse', 'up/main') == r.setup('rev-parse', 'HEAD')
+    yield step('fetch', '-vqn', 'up', '-atn', 'main')
+    yield step('fetch', '-qmu', 'up')
+
+
+def fetch_child_options(r, cases):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    for config, flags, expected in cases:
+        r.setup('update-ref', '-d', 'refs/remotes/up/main')
+        prefix = ('-c', config) if config else ()
+        yield step(*prefix, 'fetch', '--multiple', *flags.split(), 'up')
+        subject = r.setup('reflog', 'show', '-1', '--format=%gs', 'up/main')
+        action = 'fetch --append --no-auto-gc --no-write-commit-graph '+expected+'up: '
+        assert subject.startswith(action.encode()), subject
+
+
+def fetch_verbosity(r):
+    yield from fetch_child_options(r, [
+        ('', '-v -v', '-v -v '), ('', '-vvv', '-v -v '), ('', '-vvqv', '-v '),
+        ('', '-vq', '-q '), ('', '-q --no-verbose', ''), ('', '-vv --no-quiet', ''),
+        ('', '-qv --verbose', '-v -v ')])
+
+
+def fetch_config_recursion(r):
+    yield from fetch_child_options(r, [
+        ('fetch.recurseSubmodules=true', '-q', '--recurse-submodules -q '),
+        ('fetch.recurseSubmodules=false', '-q', '--no-recurse-submodules -q '),
+        ('fetch.recurseSubmodules=on-demand', '-q', '--recurse-submodules=on-demand -q '),
+        ('submodule.recurse', '-q', '--recurse-submodules -q '),
+        ('submodule.recurse', '-q --no-recurse-submodules', '--no-recurse-submodules -q '),
+        ('submodule.recurse', '--porcelain', '--no-recurse-submodules --porcelain ')])
+
+
+def fetch_server_actions(r):
+    yield from fetch_child_options(r, [
+        ('', '-q -oone -otwo -p', '--server-option=one --server-option=two --prune -q '),
+        ('', '-qpoone -o two', '--server-option=one --server-option=two --prune -q '),
+        ('', '-qo=one -o -v', '--server-option==one --server-option=-v -q '),
+        ('', '-qoone --no-server-option -olast', '--server-option=last -q ')])
+
+
+def fetch_job_options(r):
+    yield from fetch_child_options(r, [('', flags, '-q ') for flags in
+                                      ('-qj1', '-qj 1', '-qj-1', '-qj1k', '-q --jobs=0x2', '-qj2 --no-jobs')])
+
+
+def fetch_option_resets(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    yield step('fetch', '--upload-pack=./gate', '--no-upload-pack', '--dry-run', '--no-dry-run',
+               '--set-upstream', '--no-set-upstream', '-kf', '--no-keep', '--no-force', 'up')
+    assert not (r.root/'called').exists()
+    assert r.setup('rev-parse', 'up/main') == r.setup('rev-parse', 'HEAD')
+    yield step('fetch', '--atomic', '--no-atomic', '--negotiate-only', '--no-negotiate-only',
+               '--negotiation-tip=absent', '--no-negotiation-restrict', '--negotiation-include=absent',
+               '--no-negotiation-include', '--multiple', 'up')
+    yield step('fetch', '--negotiation-restrict=absent', '--no-negotiation-tip', 'up')
+
+
+def fetch_cluster_errors(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for bad in ['-prune', '-all', '-tags', '-force', '-quiet', '-qZ', '-qj', '-qo', '-j08', '-j=1',
+                '-j2147483648', '--jobs', '--jobs=', '--jobs=bad', '--server-option']:
+        yield step('fetch', 'up', bad)
+        assert receipt.read_bytes() == b'previous\n'
+        assert not r.setup('for-each-ref', 'refs/remotes/up')
+
+
+def fetch_server_values(packets):
+    return [line.split(b'fetch> server-option=')[1] for line in packets.splitlines()
+            if b'fetch> server-option=' in line]
+
+
+def fetch_recursive_options(r):
+    seed(r)
+    r.env.update(GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_REF_FORMAT=r.setup('rev-parse', '--show-ref-format').decode().strip())
+    r.setup('init', '-q', '-b', 'main', 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../client')
+    parent, child = ('-C', '../client'), ('-C', '../client/sub')
+    r.setup(*parent, 'remote', 'set-url', 'origin', '../repo')
+    r.setup(*parent, 'config', 'remote.origin.serverOption', 'parent')
+    r.setup(*child, 'config', 'remote.origin.serverOption', 'child')
+    for flags, value in [(('--multiple', '-v', '-v', '-oone'), b'one'), (('--multiple', '-q'), b'parent'),
+                         (('-v', '-v'), b'parent'), (('-qotwo',), b'two')]:
+        r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+        r.setup('commit', '--allow-empty', '-qm', 'parent')
+        packets = yield from fetch_packets(r, *parent, 'fetch', '--recurse-submodules', *flags, 'origin')
+        sent = fetch_server_values(packets)
+        assert sent == [value, value, b'child', b'child'], sent
+        subject = r.setup(*child, 'reflog', 'show', '-1', '--format=%gs', 'origin/main')
+        assert (b' -v -v ' if '-v' in flags else b' -q ') in subject
+        assert b'server-option' not in subject
+        for where, source in [(parent, ()), (child, ('-C', 'sub'))]:
+            assert r.setup(*where, 'rev-parse', 'origin/main') == r.setup(*source, 'rev-parse', 'HEAD')
 
 
 def fetch_parallel_actions(r):
@@ -7976,6 +8096,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.reftable-conflict': lambda r: fetch_directory_conflict(r, 'reftable'),
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
+         'fetch.clusters': fetch_clusters,
+         'fetch.verbosity': fetch_verbosity,
+         'fetch.config-recursion': fetch_config_recursion,
+         'fetch.server-actions': fetch_server_actions,
+         'fetch.job-options': fetch_job_options,
+         'fetch.option-resets': fetch_option_resets,
+         'fetch.cluster-errors': fetch_cluster_errors,
+         'fetch.recursive-options': fetch_recursive_options,
          'fetch.maintenance': fetch_maintenance,
          'fetch.recursive-missing': recursive_missing,
          'fetch.combined-filters': fetch_filters,
