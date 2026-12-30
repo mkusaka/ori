@@ -249,7 +249,7 @@ impl<H: HashKind> Session<'_, H> {
             stash.apply_detached(ctx)?;
         }
         super::check_saved(ctx, true, self.saved)?;
-        state::retire_rebase(self.dir)?;
+        state::retire_rebase_checked(self.dir, self.saved)?;
         Ok(ExitStatus::Success)
     }
 }

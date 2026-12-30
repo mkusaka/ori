@@ -367,9 +367,9 @@ impl Journal {
         let _ = state::TodoFile::Rebase.prepare(self.split(pos)?.1, ()).publish(ctx)?;
         Ok(crate::ExitStatus::Failure)
     }
-    pub(super) fn finish(self, ctx: &Context<'_>) -> Result<()> {
+    pub(super) fn finish<H: HashKind>(self, ctx: &Context<'_>, saved: Option<Id<H>>) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        state::retire_rebase(&dir)
+        state::retire_rebase_checked(&dir, saved)
     }
 }
 
