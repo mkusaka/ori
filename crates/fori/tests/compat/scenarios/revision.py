@@ -114,6 +114,87 @@ def verify_short(r):
     yield step('rev-parse', '--short=8', 'base...main', 'HEAD^!', 'HEAD')
 
 
+def prefix_objects(r):
+    # Fixed blob fixtures from t1512 share a short spelling under both hashes.
+    seed(r)
+    ids = [r.setup('hash-object', '-w', '--stdin', data=data) for data in (b'brocdnra\n', b'brigddsv\n')]
+    assert all(oid.startswith(b'dead') for oid in ids)
+    r.setup('pack-objects', '.git/objects/pack/pack', data=b''.join(ids))
+    yield step('rev-parse', '--disambiguate=DeAd', '--disambiguate=dea', '--disambiguate=deadg')
+    yield step('rev-parse', '--disambiguate=DE')
+    yield step('rev-parse', '--short=4', '--sq', '--not', '--disambiguate=dea', 'HEAD')
+    yield step('rev-parse', '--short', '--disambiguate=dead')
+    yield step('rev-parse', '--verify', '-q', 'dea')
+    yield step('rev-parse', '--verify', 'DEAD')
+    yield step('-c', 'advice.objectNameWarning=false', 'rev-parse', '--verify', 'dead')
+    r.setup('prune-packed')
+    yield step('rev-parse', '--sq', '--not', '--disambiguate=dead')
+    r.setup('branch', 'dead')
+    yield step('rev-parse', '--verify', 'dead')
+    yield step('rev-parse', '--symbolic-full-name', 'dead')
+    r.setup('clone', '-q', '--shared', '.', '../alternate')
+    yield step('-C', '../alternate', 'rev-parse', '--disambiguate=DEAD', '--disambiguate=Dea')
+
+
+def prefix_peel(r):
+    if r.algo == 'sha1':
+        # t1512's blob, tree, commit and annotated tag share the first ten digits.
+        r.env.update(GIT_AUTHOR_NAME='A U Thor', GIT_AUTHOR_EMAIL='author@example.com',
+                     GIT_COMMITTER_NAME='C O Mitter', GIT_COMMITTER_EMAIL='committer@example.com',
+                     GIT_AUTHOR_DATE='1112911993 -0700', GIT_COMMITTER_DATE='1112911993 -0700')
+        r.write('a0blgqsjc', b'0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n\nb1rwzyc3\n')
+        r.setup('add', 'a0blgqsjc')
+        r.setup('commit', '-qm', 'a2onsxbvj')
+        r.setup('tag', '-a', '-m', 'j7cp83um', 'v1.0.0')
+        prefix = '000000000'
+        assert len(r.setup('rev-parse', '--disambiguate=' + prefix).splitlines()) == 4
+        for suffix in ('', '^{tag}', '^{blob}', '^{commit}', '^{tree}', ':a0blgqsjc'):
+            yield step('rev-parse', '--verify', prefix + suffix)
+        yield step('rev-parse', '--verify', '-q', prefix + '^{tag}')
+        yield step('rev-parse', '--verify', '-q', prefix + '^0')
+        yield step('-c', 'core.disambiguate=blob', 'rev-parse', prefix + ':a0blgqsjc')
+        yield step('-c', 'core.disambiguate=BlOb', 'rev-parse', '--verify', prefix + '^{blob}')
+        r.setup('repack', '-ad')
+        yield step('-c', 'core.abbrev=no', 'rev-parse', '--verify', prefix)
+        yield step('-c', 'core.disambiguate=treeish', 'rev-parse', '--verify', prefix)
+    else:
+        seed(r)
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()[:12]
+    yield step('rev-parse', '--verify', '-q', tree + '^{tag}')
+    yield step('rev-parse', '--verify', 'HEAD^{blob}^0')
+
+
+def abbreviation_widths(r):
+    seed(r)
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    r.setup('config', 'core.abbrev', '12')
+    for width in ('+9tail', '-1', '4294967310', 'no'):
+        yield step('rev-parse', '--short=' + width, 'HEAD')
+        yield step('log', '--oneline', '--abbrev=' + width)
+        yield step('rev-list', '--oneline', '--abbrev=' + width, 'HEAD')
+    yield step('log', '--oneline', '--raw', '--no-abbrev', '--abbrev')
+    yield step('log', '--raw', '--abbrev=5', '--no-abbrev-commit')
+    yield step('log', '--format=%h %p', '--abbrev=6', '--abbrev')
+    yield step('show', '--raw', '--abbrev=9', '--abbrev-commit', 'HEAD')
+
+
+def object_refname(r):
+    seed(r)
+    name = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'other')
+    r.setup('update-ref', 'refs/heads/' + name, 'HEAD')
+    yield step('rev-parse', '--verify', name)
+    yield step('rev-parse', '--verify', '-q', name)
+    yield step('rev-parse', '--symbolic-full-name', name)
+    yield step('-c', 'advice.objectNameWarning=false', 'rev-parse', '--abbrev-ref', name)
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--symbolic-full-name', name)
+    r.env['GIT_ADVICE'] = '0'
+    yield step('rev-parse', '--verify', name)
+    r.setup('update-ref', 'refs/tags/' + name, 'HEAD')
+    yield step('rev-parse', '--symbolic-full-name', name)
+
+
 def verify_ambiguous(r):
     seed(r)
     r.setup('tag', 'shared')
@@ -122,6 +203,7 @@ def verify_ambiguous(r):
     yield step('rev-parse', 'shared', 'refs/heads/shared')
     yield step('rev-parse', '--verify', 'shared', '--symbolic-full-name')
     yield step('rev-parse', '--verify', '-q', 'shared')
+    yield step('rev-parse', '--verify', '-q', 'shared^{commit}~0')
     yield step('rev-parse', '--verify', '--abbrev-ref', '^shared')
     yield step('rev-parse', '--verify', 'refs/tags/shared', '--abbrev-ref=loose')
     yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--verify', 'shared', '--abbrev-ref')
@@ -1739,6 +1821,10 @@ cases = {
     'rev-parse.verify-late': verify_late,
     'rev-parse.verify-expansions': verify_expansions,
     'rev-parse.verify-short': verify_short,
+    'rev-parse.prefix-objects': prefix_objects,
+    'rev-parse.prefix-peel': prefix_peel,
+    'rev-parse.object-refname': object_refname,
+    'revision.abbreviation-widths': abbreviation_widths,
     'rev-parse.verify-ambiguous': verify_ambiguous,
     'rev-parse.filters': parse_filters,
     'rev-parse.quoted': parse_quoted,

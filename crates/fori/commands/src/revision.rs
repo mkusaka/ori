@@ -102,6 +102,19 @@ fn missing() -> Error {
     Error::invalid("Needed a single revision")
 }
 
+// Git reads a decimal strtoul prefix into an unsigned int for --abbrev,
+// but into a signed int for rev-parse --short. Clamp after narrowing.
+pub(super) fn abbreviation_value(raw: &[u8]) -> u32 {
+    let raw = raw.trim_ascii_start();
+    let digits = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"-")).unwrap_or(raw);
+    digits
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .try_fold(0u64, |n, c| n.checked_mul(10)?.checked_add(u64::from(c - b'0')))
+        .map(|n| if raw.starts_with(b"-") { n.wrapping_neg() } else { n })
+        .unwrap_or(u64::MAX) as u32
+}
+
 pub(super) fn number(digits: &[u8]) -> Result<usize> {
     if !digits.iter().all(u8::is_ascii_digit) {
         return Err(missing());
@@ -312,7 +325,7 @@ fn base<H: HashKind>(
         } else {
             return Err(missing());
         };
-        let id = ambiguity::lookup(ctx, digits, kind, report)?;
+        let id = ambiguity::lookup(ctx, digits, kind, report)?.ok_or_else(missing)?;
         return Ok(Revision { id, name: None, mode: None });
     }
     Err(missing())
@@ -339,6 +352,7 @@ fn peel<H: HashKind>(
     objects: &ObjectStore<H>,
     replacements: &Overrides<H>,
     mut id: Id<H>,
+    expression: Option<&[u8]>,
     want: &[u8],
     buf: &mut Vec<u8>,
     on_commit: &mut impl FnMut() -> Result<()>,
@@ -362,9 +376,22 @@ fn peel<H: HashKind>(
             id = Id::parse(first)?;
         } else if want.is_empty() {
             return Ok(id);
-        } else if want == b"tree" && kind == ObjectKind::Commit {
-            return tree(objects, physical, buf);
+        } else if kind == ObjectKind::Commit && (want == b"tree" || expression.is_some()) {
+            id = tree_id(kind, physical, buf)?;
+            if want == b"tree" {
+                return Ok(id);
+            }
         } else {
+            if let Some(name) = expression
+                && let Some(expected) = ObjectKind::from_name(want)
+            {
+                eprintln!(
+                    "error: {}: expected {} type, but the object dereferences to {} type",
+                    String::from_utf8_lossy(name),
+                    expected.name(),
+                    kind.name()
+                );
+            }
             return Err(missing());
         }
     }
@@ -379,7 +406,7 @@ fn parent<H: HashKind>(
     buf: &mut Vec<u8>,
     on_commit: &mut impl FnMut() -> Result<()>,
 ) -> Result<Id<H>> {
-    let id = peel(objects, replacements, id, b"commit", buf, on_commit)?;
+    let id = peel(objects, replacements, id, None, b"commit", buf, on_commit)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
     if let Some(parents) = replacements.parents(id) {
         return parents.get(index).copied().ok_or_else(missing);
@@ -641,7 +668,14 @@ fn resolve_using<H: HashKind>(
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, &mut source)?;
+    // Parent and ancestor lookups restart with commit-ish flags, without quiet.
+    let mut outer = suffix;
+    while let Some(peel) = outer.strip_prefix(b"^{") {
+        let Some(end) = peel.iter().position(|&b| b == b'}') else { break };
+        outer = peel.split_at(end + 1).1;
+    }
+    let report_base = report || matches!(source, Source::Parse(..)) && matches!(outer, [b'^' | b'~', ..]);
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report_base, &mut source)?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }
@@ -662,6 +696,7 @@ fn resolve_using<H: HashKind>(
         &owned
     };
     let mut buf = Vec::new();
+    let report_peel = report || matches!(source, Source::Parse(..));
     let mut on_commit = || {
         if let Source::Parse(loaded, _) = &mut source
             && !**loaded
@@ -678,11 +713,12 @@ fn resolve_using<H: HashKind>(
             let mut parts = types.splitn(2, |c| *c == b'}');
             let want = parts.next().ok_or_else(missing)?;
             suffix = parts.next().ok_or_else(missing)?;
+            let expression = if report_peel { spec.strip_suffix(suffix) } else { None };
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(objects, &replacements, rev.id, b"commit", &mut buf, &mut || Ok(()))?;
+                let tip = peel(objects, &replacements, rev.id, expression, b"commit", &mut buf, &mut || Ok(()))?;
                 search(ctx, objects, Some(tip), pattern)?
             } else {
-                peel(objects, &replacements, rev.id, want, &mut buf, &mut on_commit)?
+                peel(objects, &replacements, rev.id, expression, want, &mut buf, &mut on_commit)?
             };
             continue;
         }
@@ -691,7 +727,7 @@ fn resolve_using<H: HashKind>(
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
             b'^' => rev.id = parent(objects, &replacements, rev.id, n, &mut buf, &mut on_commit)?,
-            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, b"commit", &mut buf, &mut on_commit)?,
+            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, None, b"commit", &mut buf, &mut on_commit)?,
             b'~' => {
                 // A replacement may point back into its own ancestry.
                 let mut seen = std::collections::HashMap::new();
@@ -716,7 +752,7 @@ fn resolve_using<H: HashKind>(
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(objects, &replacements, rev.id, b"tree", &mut buf, &mut || Ok(()))?;
+        rev.id = peel(objects, &replacements, rev.id, None, b"tree", &mut buf, &mut || Ok(()))?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

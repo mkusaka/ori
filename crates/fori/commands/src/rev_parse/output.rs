@@ -11,6 +11,19 @@ pub(super) fn group_name<H: HashKind>(
     mode: Names,
     warn: bool,
 ) -> Result<Vec<u8>> {
+    let (Some(full), ambiguous) = resolve_name(store, name, warn)? else { return Ok(Vec::new()) };
+    if ambiguous {
+        eprintln!("error: refname '{}' is ambiguous", String::from_utf8_lossy(name));
+        return Ok(Vec::new());
+    }
+    if mode == Names::Full { Ok(full) } else { shorten(store, &full, mode) }
+}
+
+pub(super) fn resolve_name<H: HashKind>(
+    store: &dyn RefStore<H>,
+    name: &[u8],
+    warn: bool,
+) -> Result<(Option<Vec<u8>>, bool)> {
     let mut found = None;
     for &(prefix, suffix) in REF_RULES {
         let candidate = [prefix, name, suffix].concat();
@@ -20,16 +33,14 @@ pub(super) fn group_name<H: HashKind>(
             continue;
         }
         if found.is_some() {
-            eprintln!("error: refname '{}' is ambiguous", String::from_utf8_lossy(name));
-            return Ok(Vec::new());
+            return Ok((found, true));
         }
         found = Some(resolved.name);
         if !warn {
             break;
         }
     }
-    let Some(full) = found else { return Ok(Vec::new()) };
-    if mode == Names::Full { Ok(full) } else { shorten(store, &full, mode) }
+    Ok((found, false))
 }
 
 pub(super) fn shorten<H: HashKind>(store: &dyn RefStore<H>, name: &[u8], mode: Names) -> Result<Vec<u8>> {
