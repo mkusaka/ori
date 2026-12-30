@@ -263,6 +263,14 @@ run on macOS, using the configured functional runner or the hosted fallback.
 The producer and consumers print and verify the kernel name. Check the logs
 rather than inferring the platform from an old branch name.
 
+For each upkeep run, `bench-tools` makes one release on the same hosted
+platform as the ten timing jobs. Check the SHA-256 printed when packing and
+restoring the client. Each sample installs its own pinned Git, restores the
+native release link and runs on a separate machine. Compare `sample-go-1`
+through `sample-go-5` and `sample-linux-1` through `sample-linux-5`. The
+summary shows available panels even after a failed join. A partial table
+is not a successful run; require all ten jobs and the summary to pass.
+
 Use a regular `fori-ci/upkeep-*` branch for Linux recovery, storage, stress
 and all Linux random seeds. The Mac branch does not repeat that Linux work.
 Both runs retain the macOS random sample. Compare the four formats and each
