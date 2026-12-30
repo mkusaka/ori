@@ -258,6 +258,7 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
         boundaries.push(id);
     }
     stateful_tails(&repo, tip, boundaries[0])?;
+    stateful_depth(&repo, tip, boundaries[0])?;
     depth_rounds(&repo, tip, &boundaries)
 }
 
@@ -319,6 +320,78 @@ fn stateful_tails<H: HashKind>(repo: &Repo, parent: Id<H>, tip: Id<H>) -> io::Re
         assert_eq!(pack.no_common(), no_common);
         io::copy(&mut pack, &mut io::sink())?;
         pack.finish()?;
+    }
+    Ok(())
+}
+
+fn stateful_depth<H: HashKind>(repo: &Repo, parent: Id<H>, tip: Id<H>) -> io::Result<()> {
+    use fori_net::{
+        process::Version,
+        protocol::{BlobFilter, Depth},
+        session::Negotiated,
+    };
+    let two = std::num::NonZeroU32::new(2).unwrap();
+    let unknown = Id::<H>::from_hex(&vec![b'1'; H::LEN * 2]).unwrap();
+    for (name, version, depth, filter, split) in [
+        ("absolute", Version::V0, Some(Depth::Absolute(two)), None, false),
+        ("relative", Version::V1, Some(Depth::Relative(two)), Some(BlobFilter::OMIT), false),
+        ("split", Version::V0, Some(Depth::Absolute(two)), Some(BlobFilter::OMIT), true),
+        ("filter", Version::V1, None, Some(BlobFilter::OMIT), false),
+    ] {
+        let trace = repo.0.join(format!("legacy-{name}.trace"));
+        let mut helper = repo.command();
+        helper.env("GIT_TRACE_PACKET", &trace).args(["-c", "uploadpack.allowFilter=true", "upload-pack"]);
+        let mut session = Negotiated::start(Upload::local_version(helper, &repo.0, version)?)?.list::<H>(|_| Ok(()))?;
+        let mut changes = Vec::new();
+        let change = |id, add| {
+            changes.push((id, add));
+            Ok(())
+        };
+        let mut common = Vec::new();
+        if split {
+            session.stateful_begin(&[tip], &[tip], depth.clone().unwrap(), filter, change)?;
+        } else {
+            assert!(!session.stateful_batch_with(
+                &[tip],
+                &[unknown],
+                &mut common,
+                (&[tip], depth.clone()),
+                filter,
+                change,
+            )?);
+        }
+        let mut expected = Vec::new();
+        if matches!(depth, Some(Depth::Absolute(_))) {
+            expected.push((parent, true));
+        }
+        if depth.is_some() {
+            expected.push((tip, false));
+        }
+        assert_eq!(changes, expected, "{name}");
+        assert!(common.is_empty());
+        assert!(!session.stateful_batch(&[], &[unknown], &mut common)?);
+        let mut pack = session.stateful_finish(&[tip], &common)?;
+        assert!(!pack.no_common());
+        io::copy(&mut pack, &mut io::sink())?;
+        pack.finish()?;
+        let trace = fs::read_to_string(trace)?;
+        let rows: Vec<_> = trace.lines().filter_map(|row| row.split_once("upload-pack< ").map(|(_, v)| v)).collect();
+        assert!(rows[0].starts_with(&format!("want {tip} multi_ack_detailed ")));
+        assert_eq!(rows[0].contains(" deepen-relative"), matches!(depth, Some(Depth::Relative(_))));
+        assert_eq!(rows[0].contains(" filter"), filter.is_some());
+        let mut expected = vec![format!("shallow {tip}")];
+        if depth.is_some() {
+            expected.push("deepen 2".to_owned());
+        }
+        if filter.is_some() {
+            expected.push("filter blob:none".to_owned());
+        }
+        expected.push("0000".to_owned());
+        for _ in 0..if split { 1 } else { 2 } {
+            expected.extend([format!("have {unknown}"), "0000".to_owned()]);
+        }
+        expected.extend([format!("have {tip}"), "done".to_owned()]);
+        assert_eq!(rows[1..], expected, "{name}");
     }
     Ok(())
 }

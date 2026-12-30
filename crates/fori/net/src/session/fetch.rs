@@ -110,6 +110,9 @@ fn legacy<H: HashKind>(
     depth: Option<&protocol::Depth>,
     filter: Option<protocol::BlobFilter>,
 ) -> io::Result<(Vec<u8>, AckMode)> {
+    if depth.is_some_and(|d| !session.supports_depth_request(d)) {
+        return Err(unsupported("server lacks required legacy fetch capabilities"));
+    }
     let caps = &session.caps;
     // Duplex peers can reply to each have before we finish writing. Keep large
     // unbatched requests in single-ACK mode until they can be drained concurrently.
@@ -320,9 +323,6 @@ impl<H: HashKind> Session<H> {
         }
         self.check_options(depth.is_some() || !shallow.is_empty(), filter)?;
         if self.legacy {
-            if depth.as_ref().is_some_and(|d| !self.supports_depth_request(d)) {
-                return Err(unsupported("server lacks required legacy fetch capabilities"));
-            }
             // A full initial batch can start the pack in the same HTTP
             // response. A NAK without ready needs a fresh, final request.
             if self.http_legacy() && self.caps.no_done && self.caps.detailed && haves.len() >= 16 {
@@ -346,11 +346,9 @@ impl<H: HashKind> Session<H> {
             let (request, mode) = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
             self.upload.request(&request)?;
             if depth.is_some() {
-                shallow_lines(&mut Reader::new(&mut self.upload), &mut change)?;
+                shallow_lines(&mut Reader::new(&mut self.upload), change)?;
                 if !self.http_legacy() {
-                    let mut have = Vec::new();
-                    legacy_haves(&mut have, haves, Round::Done)?;
-                    self.upload.request(&have)?;
+                    self.send_haves(haves, Round::Done)?;
                 }
             }
             return self.legacy_pack(haves, &[], mode);
@@ -435,6 +433,12 @@ impl<H: HashKind> Session<H> {
         Ok(())
     }
 
+    fn send_haves(&mut self, haves: &[Id<H>], round: Round) -> io::Result<()> {
+        let mut request = Vec::new();
+        legacy_haves(&mut request, haves, round)?;
+        self.upload.request(&request)
+    }
+
     pub fn stateful_rounds(&self) -> bool {
         self.legacy && !self.http_legacy() && self.caps.detailed && self.shallow.is_empty()
     }
@@ -443,21 +447,80 @@ impl<H: HashKind> Session<H> {
         self.advertised.contains(id)
     }
 
-    /// Stateful upload-pack remembers earlier offers. Only the first batch carries wants.
-    pub fn stateful_batch(&mut self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
-        if !self.stateful_rounds() || haves.is_empty() {
+    /// Complete the legacy depth handshake before walking history against the proposed roots.
+    /// Continue with empty wants or finish directly. Discard proposals and session on error.
+    pub fn stateful_begin(
+        &mut self,
+        wants: &[Id<H>],
+        shallow: &[Id<H>],
+        depth: protocol::Depth,
+        filter: Option<protocol::BlobFilter>,
+        change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.stateful_rounds() || self.stateful_common.is_some() {
             return Err(invalid("invalid stateful negotiation"));
         }
-        let request = if wants.is_empty() {
-            let mut request = Vec::new();
-            legacy_haves(&mut request, haves, Round::Negotiate)?;
-            request
-        } else {
-            legacy(wants, haves, self, Round::Negotiate, &[], None, None)?.0
-        };
+        self.check_options(true, filter)?;
+        let (request, _) = legacy(wants, &[], self, Round::Negotiate, shallow, Some(&depth), filter)?;
         self.upload.request(&request)?;
+        shallow_lines(&mut Reader::new(&mut self.upload), change)?;
+        self.stateful_common = Some(HashSet::new());
+        Ok(())
+    }
+
+    /// Stateful upload-pack remembers earlier offers. Only the first batch carries wants.
+    /// Start with an empty common vector and retain it unchanged between calls.
+    pub fn stateful_batch(&mut self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
+        self.stateful_batch_with(wants, haves, common, (&[], None), None, |_, _| Ok(()))
+    }
+
+    /// Send shallow roots, depth and filter only with the first wants. Continue with
+    /// `stateful_batch(&[], ...)`. Discard the session and proposed boundaries on error.
+    pub fn stateful_batch_with(
+        &mut self,
+        wants: &[Id<H>],
+        haves: &[Id<H>],
+        common: &mut Vec<Id<H>>,
+        (shallow, depth): (&[Id<H>], Option<protocol::Depth>),
+        filter: Option<protocol::BlobFilter>,
+        change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !self.stateful_rounds()
+            || haves.is_empty()
+            || self.stateful_common.is_some() != wants.is_empty()
+            || common.len() != self.stateful_common.as_ref().map_or(0, HashSet::len)
+        {
+            return Err(invalid("invalid stateful negotiation"));
+        }
+        if wants.is_empty() {
+            if !shallow.is_empty() || depth.is_some() || filter.is_some() {
+                return Err(invalid("unexpected options after initial wants"));
+            }
+            self.send_haves(haves, Round::Negotiate)?;
+        } else if let Some(depth) = depth {
+            self.stateful_begin(wants, shallow, depth, filter, change)?;
+            self.send_haves(haves, Round::Negotiate)?;
+        } else {
+            self.check_options(!shallow.is_empty(), filter)?;
+            let (request, _) = legacy(wants, haves, self, Round::Negotiate, shallow, None, filter)?;
+            self.upload.request(&request)?;
+            self.stateful_common = Some(HashSet::new());
+        }
+        let previous = common.len();
+        self.stateful_reply(haves, common).inspect_err(|_| {
+            if let Some(ids) = &mut self.stateful_common {
+                for id in common.drain(previous..) {
+                    ids.remove(&id);
+                }
+            }
+        })
+    }
+
+    fn stateful_reply(&mut self, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
+        let confirmed = self.stateful_common.as_mut().ok_or_else(|| invalid("missing stateful wants"))?;
         let mut reader = Reader::new(&mut self.upload);
         let mut ready = false;
+        let mut offered = None;
         for _ in 0..haves.len() + 2 {
             let row = line(&mut reader)?.ok_or_else(|| invalid("missing negotiation reply"))?;
             if row == b"NAK" {
@@ -465,13 +528,20 @@ impl<H: HashKind> Session<H> {
                 return Ok(ready);
             }
             let (id, status) = detailed_ack::<H>(row)?;
-            if !haves.contains(&id) && !common.contains(&id) {
+            ready |= status == b"ready";
+            if confirmed.contains(&id) {
+                continue;
+            }
+            let known = if haves.len() <= 32 {
+                haves.contains(&id)
+            } else {
+                offered.get_or_insert_with(|| haves.iter().collect::<HashSet<_>>()).contains(&id)
+            };
+            if !known {
                 return Err(invalid("acknowledgment of unknown offer"));
             }
-            ready |= status == b"ready";
-            if !common.contains(&id) {
-                common.push(id);
-            }
+            confirmed.insert(id);
+            common.push(id);
         }
         Err(invalid("too many acknowledgments"))
     }
@@ -480,19 +550,21 @@ impl<H: HashKind> Session<H> {
         self.stateful_finish(&[], common)
     }
 
-    /// Finish after `stateful_batch` with fewer than 32 remaining offers and no intervening flush.
+    /// Finish after `stateful_begin` or `stateful_batch` with fewer than 32 offers and no intervening flush.
     /// Pass the common IDs accumulated by previous batches, not all earlier offers.
     pub fn stateful_finish(mut self, haves: &[Id<H>], common: &[Id<H>]) -> io::Result<Pack> {
         // Git's PIPESAFE_FLUSH: a full batch needs its own reply before done.
-        if !self.stateful_rounds() || !self.sent_haves || haves.len() >= 32 {
+        let valid_common = self
+            .stateful_common
+            .take()
+            .is_some_and(|mut ids| ids.len() == common.len() && common.iter().all(|id| ids.remove(id)));
+        if !self.stateful_rounds() || haves.len() >= 32 || !valid_common {
             return Err(invalid("invalid stateful negotiation tail"));
         }
         if haves.is_empty() {
             self.upload.request(b"0009done\n")?;
         } else {
-            let mut request = Vec::new();
-            legacy_haves(&mut request, haves, Round::Done)?;
-            self.upload.request(&request)?;
+            self.send_haves(haves, Round::Done)?;
         }
         self.legacy_pack(haves, common, AckMode::Detailed)
     }

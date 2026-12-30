@@ -161,8 +161,150 @@ fn invalid_tail_fails_before_sending() -> io::Result<()> {
         upload.input = Box::new(NoWrite);
         let mut session = Negotiated::start(upload)?.list::<Sha1>(|_| Ok(()))?;
         session.sent_haves = started;
+        session.stateful_common = started.then(HashSet::new);
         let Err(err) = session.stateful_finish(&vec![id; count], &[]) else { panic!("accepted invalid tail") };
         assert_eq!(err.to_string(), "invalid stateful negotiation tail");
     }
+    Ok(())
+}
+
+fn scripted(caps: &str, rows: &[String], writes: usize) -> io::Result<Session<Sha1>> {
+    struct Requests(usize);
+    impl io::Write for Requests {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(1).expect("unexpected extra request");
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut response = Vec::new();
+    let greeting = format!("{} HEAD\0multi_ack_detailed side-band-64k {caps}\n", "1".repeat(40));
+    Packet::Data(greeting.as_bytes()).encode(&mut response)?;
+    Packet::Flush.encode(&mut response)?;
+    for row in rows {
+        if row.is_empty() {
+            Packet::Flush.encode(&mut response)?;
+        } else {
+            Packet::Data(row.as_bytes()).encode(&mut response)?;
+        }
+    }
+    let mut upload = Upload::local(Command::new("true"), Path::new("."))?;
+    upload.input = Box::new(Requests(writes));
+    upload.output = Box::new(io::Cursor::new(response));
+    Negotiated::start(upload)?.list::<Sha1>(|_| Ok(()))
+}
+
+#[test]
+fn depth_capabilities_and_round_order_checked_before_write() -> io::Result<()> {
+    use protocol::{BlobFilter, Depth};
+    let id = Id::from_hex(&[b'1'; 40]).unwrap();
+    let one = std::num::NonZeroU32::new(1).unwrap();
+    for (caps, depth, filter) in [
+        ("filter", Depth::Absolute(one), None),
+        ("shallow", Depth::Relative(one), None),
+        ("shallow", Depth::Revisions { since: Some(1), exclude: vec![] }, None),
+        ("shallow", Depth::Revisions { since: None, exclude: vec![b"base".to_vec()] }, None),
+        ("shallow", Depth::Absolute(one), Some(BlobFilter::OMIT)),
+    ] {
+        let mut session = scripted(caps, &[], 0)?;
+        let err = session.stateful_begin(&[id], &[], depth, filter, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+    let mut session = scripted("shallow filter", &[String::new()], 1)?;
+    let mut common = Vec::new();
+    assert!(session.stateful_batch(&[], &[id], &mut common).is_err());
+    session.stateful_begin(&[id], &[], Depth::Absolute(one), None, |_, _| Ok(()))?;
+    assert!(session.stateful_begin(&[id], &[], Depth::Absolute(one), None, |_, _| Ok(())).is_err());
+    assert!(session.stateful_batch(&[id], &[id], &mut common).is_err());
+    for (roots, depth, filter) in
+        [(vec![id], None, None), (vec![], Some(Depth::Absolute(one)), None), (vec![], None, Some(BlobFilter::OMIT))]
+    {
+        assert!(session.stateful_batch_with(&[], &[id], &mut common, (&roots, depth), filter, |_, _| Ok(())).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_boundary_response_never_sends_haves() -> io::Result<()> {
+    let id = Id::from_hex(&[b'1'; 40]).unwrap();
+    let depth = protocol::Depth::Unshallow;
+    let mut truncated = scripted("shallow", &[format!("shallow {id}")], 1)?;
+    let mut proposals = Vec::new();
+    let error = truncated
+        .stateful_batch_with(&[id], &[id], &mut Vec::new(), (&[], Some(depth.clone())), None, |root, add| {
+            proposals.push((root, add));
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(proposals, [(id, true)]);
+    assert!(truncated.stateful_common.is_none());
+    for (rows, expected) in [
+        (vec![format!("unshallow {id}"), String::new()], "boundary callback"),
+        (vec!["shallow bad".to_owned()], "invalid shallow id"),
+        (vec!["NAK".to_owned()], "invalid shallow boundary"),
+        (vec!["ERR refused".to_owned()], "remote error: refused"),
+    ] {
+        let mut session = scripted("shallow", &rows, 1)?;
+        let err = session
+            .stateful_batch_with(&[id], &[id], &mut Vec::new(), (&[id], Some(depth.clone())), None, |_, _| {
+                Err(io::Error::other("boundary callback"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(session.stateful_common.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn split_depth_allows_done_without_any_offers() -> io::Result<()> {
+    let id = Id::from_hex(&[b'1'; 40]).unwrap();
+    let mut session = scripted("shallow", &[String::new(), "NAK".into(), "\x01PACK".into(), String::new()], 2)?;
+    session.stateful_begin(&[id], &[], protocol::Depth::Unshallow, None, |_, _| Ok(()))?;
+    let mut pack = session.stateful_done(&[])?;
+    assert!(!pack.no_common());
+    let mut body = Vec::new();
+    pack.read_to_end(&mut body)?;
+    assert_eq!(body, b"PACK");
+    pack.finish()
+}
+
+#[test]
+fn substituted_common_ids_fail_before_done() -> io::Result<()> {
+    let first = Id::from_hex(&[b'1'; 40]).unwrap();
+    let second = Id::from_hex(&[b'2'; 40]).unwrap();
+    let rows = [format!("ACK {first} common"), format!("ACK {second} common"), "NAK".into()];
+    let mut session = scripted("shallow", &rows, 1)?;
+    let mut common = Vec::new();
+    session.stateful_batch(&[first], &[first, second], &mut common)?;
+    assert_eq!(common, [first, second]);
+    common[1] = first;
+    assert!(session.stateful_done(&common).is_err());
+    Ok(())
+}
+
+#[test]
+fn cumulative_acks_keep_first_seen_order_and_roll_back_a_failed_round() -> io::Result<()> {
+    let ids: Vec<_> = (1..=100).map(|i| Id::<Sha1>::from_hex(format!("{i:040x}").as_bytes()).unwrap()).collect();
+    let mut rows: Vec<_> = ids[..64].iter().rev().map(|id| format!("ACK {id} common")).collect();
+    rows.push("NAK".into());
+    rows.push(format!("ACK {} common", ids[0]));
+    rows.extend(ids[64..95].iter().map(|id| format!("ACK {id} common")));
+    rows.push("NAK".into());
+    rows.push(format!("ACK {} ready", ids[95]));
+    rows.push(format!("ACK {} common", ids[99]));
+    let mut session = scripted("shallow", &rows, 3)?;
+    let mut common = Vec::new();
+    assert!(!session.stateful_batch(&[ids[99]], &ids[..64], &mut common)?);
+    assert!(!session.stateful_batch(&[], &ids[64..95], &mut common)?);
+    let expected: Vec<_> = ids[..64].iter().rev().chain(&ids[64..95]).copied().collect();
+    assert_eq!(common, expected);
+    let err = session.stateful_batch(&[], &ids[95..98], &mut common).unwrap_err();
+    assert_eq!(err.to_string(), "acknowledgment of unknown offer");
+    assert_eq!(common, expected);
+    assert_eq!(session.stateful_common.as_ref().unwrap().len(), expected.len());
     Ok(())
 }
