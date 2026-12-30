@@ -2,7 +2,10 @@
 import argparse
 from pathlib import Path
 import re
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
+
+from io_assignments import VOLUME_CHECKS, inputs, volume_complete, zip_evidence
+from writers import LOCAL_WRITERS, NATIVE_RECOVERY
 
 
 TARGETS = {'add': ('index',), 'commit': ('refs/heads/main', 'index'), 'stash': ('refs/stash', 'index')}
@@ -25,11 +28,18 @@ def blob_sites(command, workers):
 
 
 def review(kernel, blobs, writers):
-    if len(kernel) != len(writers) or not writers:
-        raise ValueError('missing or extra kernel trials')
-    for writer, row in zip(writers, kernel):
-        if row != f'PASS kernel ENOSPC {writer} retry 0 {{}}':
+    # Old summaries cannot distinguish an actual retry from a missing retry.
+    rows = iter(kernel)
+    for writer in writers:
+        clients = ('candidate',) if writer in NATIVE_RECOVERY else ('candidate', 'Git')
+        for client in clients:
+            expected = rf'kernel retry {re.escape(writer)} {client} initial (?:1|2|128|255) retry 0'
+            if not re.fullmatch(expected, next(rows, '')):
+                raise ValueError(f'expected {client} failure and retry for {writer}')
+        if next(rows, '') != f'PASS kernel ENOSPC {writer} retry 0 {{}}':
             raise ValueError(f'expected kernel ENOSPC and successful retry for {writer}')
+    if not writers or next(rows, None) is not None:
+        raise ValueError('missing or extra kernel trials')
     lines = iter(blobs)
     totals = {}
     for command in TARGETS:
@@ -57,16 +67,49 @@ def audit(path, writers):
     with ZipFile(path) as z:
         if sorted(z.namelist()) != ['blobs.log', 'volume.log']:
             raise ValueError('expected exactly blobs.log and volume.log')
+        if any(item.file_size > 1 << 20 for item in z.infolist()):
+            raise ValueError('oversized volume log')
         return review(z.read('volume.log').decode().splitlines(), z.read('blobs.log').decode().splitlines(), writers)
 
 
-if __name__ == '__main__':
-    import writers
+KERNEL = [*LOCAL_WRITERS, 'module-absorb']
+VOLUME = 'writer-errors-ubuntu-24.04-volume'
 
+
+def saved_run(directory, expected_head):
+    run, attempt, head, owners, artifacts, files = inputs(directory)
+    if head != expected_head or str(run) != directory.name:
+        raise ValueError('wrong volume run or head')
+    job, phases = owners.get(VOLUME, ({}, None))
+    # The matrix name is a logical platform, not proof of the runner architecture.
+    setup = 'Run test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64'
+    checks = [s['name'] for s in job.get('steps', []) if s['name'] in (setup, VOLUME_CHECKS[0])
+              and s['conclusion'] == 'success']
+    if (checks != [setup, VOLUME_CHECKS[0]] or not job['runner_id'] or job['status'] != 'completed'
+            or job['conclusion'] != 'success' or not volume_complete(job, VOLUME)
+            or not phases or phases.get('Trial', 'skipped') != 'skipped'):
+        raise ValueError('need a successful x64 volume job with all four checks and publication')
+    artifact = artifacts.get(VOLUME)
+    with zip_evidence(VOLUME, files, artifact) as (state, stream):
+        if stream is None:
+            raise ValueError(f'{VOLUME}: {state}')
+        totals = audit(stream, KERNEL)
+    print(f"run={run} attempt={attempt} head={head} job={job['id']} artifact={artifact['id']}")
+    return totals
+
+
+if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive', type=Path)
+    parser.add_argument('path', type=Path, help='volume ZIP or cached run directory with --head')
+    parser.add_argument('--head', help='full tested revision; require jobs, manifest and archive together')
     args = parser.parse_args()
-    if not hasattr(writers, 'LOCAL_WRITERS'):
-        parser.error('run from the tested checkout with full_volume.py and its local writer list')
-    kernel = [*writers.LOCAL_WRITERS, 'module-absorb']
-    print(len(kernel), 'kernel recoveries; blob trials:', audit(args.archive, kernel))
+    try:
+        if args.head is not None:
+            totals = saved_run(args.path, args.head)
+        else:
+            totals = audit(args.path, KERNEL)
+            print('ZIP only: job, revision and digest not checked')
+        print('kernel retries: candidate', len(KERNEL), 'Git', len(set(KERNEL) - NATIVE_RECOVERY.keys()))
+        print('blob trials (not retry counts):', totals)
+    except (OSError, KeyError, TypeError, ValueError, BadZipFile) as error:
+        parser.error(str(error))

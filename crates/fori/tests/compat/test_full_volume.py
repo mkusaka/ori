@@ -60,12 +60,16 @@ class KernelRecovery(unittest.TestCase):
         names = [*writers.LOCAL_WRITERS, 'module-absorb']
         self.assertEqual(status, 0, rows)
         expected = []
+        receipts = []
         for name in names:
             expected.append((name, False))
+            receipts.append(f'kernel retry {name} candidate initial 128 retry 0')
             if name not in writers.NATIVE_RECOVERY:
                 expected.append((name, True))
+                receipts.append(f'kernel retry {name} Git initial 1 retry 0')
+            receipts.append(f'PASS kernel ENOSPC {name} retry 0 {{}}')
         self.assertEqual(calls, expected)
-        self.assertEqual(rows, [f'PASS kernel ENOSPC {name} retry 0 {{}}' for name in names])
+        self.assertEqual(rows, receipts)
         self.assertEqual(review(rows, log(4), names), {'add': 40, 'commit': 42, 'stash': 42})
 
     def test_failure_stays_red_and_later_writers_still_run(self):
@@ -82,13 +86,18 @@ class KernelRecovery(unittest.TestCase):
 
         status, rows = self.run_kernel(effect)
         self.assertEqual(status, 1)
-        self.assertEqual(len(rows), len(writers.LOCAL_WRITERS) + 1)
+        self.assertEqual(sum(row.startswith(('FAIL ', 'PASS ')) for row in rows), len(writers.LOCAL_WRITERS) + 1)
+        passed = {row.split()[3] for row in rows if row.startswith('PASS ')}
+        self.assertEqual({row.split()[2] for row in rows if row.startswith('kernel retry ')}, passed)
         self.assertEqual([row.split()[2] for row in rows if row.startswith('FAIL volume ')],
                          ['checkout-merge', 'reset-keep', 'sparse-dirty', 'smudge'])
         self.assertIn('missing recovery location', '\n'.join(rows))
-        self.assertIn("'Git': (128, 2)", '\n'.join(rows))
+        self.assertIn("{'Git': (128, 2)}, 'all initial/retry statuses', {'candidate': (128, 0), 'Git': (128, 2)}",
+                      next(row for row in rows if row.startswith('FAIL volume smudge ')))
         self.assertIn("'candidate': (1, 1), 'Git': (1, 1)", '\n'.join(rows))
-        self.assertEqual(rows[-1], 'PASS kernel ENOSPC module-absorb retry 0 {}')
+        self.assertEqual(rows[-3:], ['kernel retry module-absorb candidate initial 128 retry 0',
+                                     'kernel retry module-absorb Git initial 128 retry 0',
+                                     'PASS kernel ENOSPC module-absorb retry 0 {}'])
         with self.assertRaises(ValueError):
             review(rows, log(4), [*writers.LOCAL_WRITERS, 'module-absorb'])
 

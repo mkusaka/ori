@@ -303,8 +303,10 @@ jobs:
     needs: plan
     outputs: *transfer-output
     if: needs.plan.outputs.sequence != ''
-    runs-on: *linux
-    timeout-minutes: 10
+    runs-on: &sequence-runner >-
+      ${{ github.event_name == 'push' && startsWith(github.ref_name, 'fori-ci/mixed-sequence-mac-') && 'macos-26' ||
+          vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: ${{ startsWith(github.ref_name, 'fori-ci/mixed-sequence-mac-') && 30 || 10 }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -314,9 +316,9 @@ jobs:
         id: package
         working-directory: crates/fori
         env:
-          RUSTFLAGS: -C target-feature=-crt-static --cfg rustix_use_libc
           CARGO_PROFILE_DEV_DEBUG: 0
         run: |
+          if [[ $RUNNER_OS == Linux ]]; then export RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc'; fi
           cargo build --locked -p fori
           cp "target/$(rustc -vV | awk '/^host:/ {print $2}')/debug/fori" "$HOME/fori-work/fori"
           bash ci/transfer.sh pack "$GITHUB_WORKSPACE/clients.tar" fori
@@ -329,7 +331,7 @@ jobs:
       contents: read
     needs: [plan, sequence-tools]
     name: sequence shard ${{ matrix.shard }}
-    runs-on: *linux
+    runs-on: *sequence-runner
     # Eight independent ten-minute slots plus checkout and client verification.
     timeout-minutes: 90
     strategy:

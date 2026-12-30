@@ -66,7 +66,9 @@ def recover(opts, writer):
     failures = {client: (initial, retry) for client, (initial, retry) in results.items()
                 if initial not in (1, 2, 128, 255) or retry != 0}
     if failures:
-        raise RuntimeError(('failed volume recovery', failures))
+        raise RuntimeError(('failed volume recovery', failures, 'all initial/retry statuses', results))
+    for client, (initial, retry) in results.items():
+        print('kernel retry', writer, client, 'initial', initial, 'retry', retry)
     return results['candidate'][1], failures
 
 

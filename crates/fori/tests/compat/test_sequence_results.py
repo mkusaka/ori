@@ -78,7 +78,7 @@ class SequenceResults(unittest.TestCase):
     def test_diagnostics_and_status(self):
         data = rows()
         data[2]['producer'] = 137
-        data[2]['controls']['continue'] = [1, 128, '', '', 'refused']
+        data[2]['controls']['continue'] = [1, 128, '', '', 'hint: Before retrying, check for active writers']
         data[2]['classified']['continue'] = 'foreign-lock'
         self.assertIn('foreign-lock', read(data)[1].values())
         for bad in ([0, 0], [0, -9], [True, 128], [0, 0, 'delta', '', '']):
@@ -90,6 +90,29 @@ class SequenceResults(unittest.TestCase):
             data[1]['producer'] = status
             with self.assertRaises(ValueError):
                 read(data)
+
+    def test_refusal_needs_its_own_native_diagnostic(self):
+        for reason, message in [('foreign-lock', 'Before retrying'),
+                                ('unverified-progress', 'cannot verify the pending pick'),
+                                ('unverified-progress', 'index matches the'),
+                                ('unverified-progress', 'unfinished pick'),
+                                ('unverified-progress', 'incomplete rebase todo'),
+                                ('missing-head-name', 'invalid rebase head-name'),
+                                ('attached-branch', 'branch changed during rebase'),
+                                ('moved-branch', 'am after moving HEAD'),
+                                ('incomplete-abort-safety', 'malformed object name'),
+                                ('incomplete-mail-count', 'Needed a single revision')]:
+            action = 'abort' if reason == 'incomplete-mail-count' else 'continue'
+            data = rows()
+            data[1]['classified'][action] = reason
+            values = [1, 128, 'delta', message, 'error: ' + message]
+            data[1]['controls'][action] = values
+            with self.subTest(reason=reason, message=message):
+                self.assertIn(reason, read(data)[1].values())
+                for unrelated in ('', 'error: permission denied', 'fatal: not supported by fori yet'):
+                    values[-1] = unrelated
+                    with self.assertRaisesRegex(ValueError, 'missing native diagnostic'):
+                        read(data)
 
     def test_difference_is_not_equality(self):
         data = rows()
@@ -213,7 +236,7 @@ class SequenceResults(unittest.TestCase):
 
     def test_classification_is_not_a_matching_refusal(self):
         data = rows()
-        data[1]['controls']['skip'] = [1, 128, 'TREE', '', 'locked']
+        data[1]['controls']['skip'] = [1, 128, 'TREE', '', 'hint: Before retrying, check for active writers']
         trial = ('sha256-files', 'detach', 'FG')
         old, new = {}, {}
         _, left = trace(map(json.dumps, data), trial, statuses=old)
@@ -402,6 +425,59 @@ class SequenceResults(unittest.TestCase):
             path.write_bytes(path.read_bytes().replace(b'producer diagnostic', b'producer Xiagnostic'))
             with self.assertRaises(BadZipFile):
                 list(archive(path, item()))
+
+    def test_mac_subset_requires_assigned_runners_and_all_guards(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)/'10'
+            root.mkdir()
+            sha = 'a'*40
+            jobs, items = [], []
+            for name in ('plan', 'sequence-tools', *(f'sequence shard {i}' for i in range(4))):
+                jobs.append(dict(name=name, id=len(jobs)+1, steps=[], run_attempt=1, status='completed',
+                                 conclusion='success', run_id=10, head_sha=sha, runner_id=10+len(jobs),
+                                 labels=['ubuntu-24.04-arm' if name == 'plan' else 'macos-26']))
+            for job, kind in zip(jobs[2:], ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')):
+                job['steps'].append(dict(name=RESTORE, conclusion='success'))
+                for case in ('detach', 'rebase', 'cherry-pick', 'revert'):
+                    for direction in ('GF', 'FG'):
+                        job['steps'].append(dict(name=f'{kind} {case} {direction}', conclusion='success'))
+                        name = f'sequence-{kind}-{case}-{direction}'
+                        path = root/(name + '.zip')
+                        stderr = ''
+                        if case == 'detach' and direction == 'FG':
+                            stderr = (f'PASS ambiguous replay refusals {kind} cherry-pick revert GF FG\n'
+                                      f'PASS replay evidence {kind} reset draft manual modify-delete GF FG\n'
+                                      f'PASS native sequence guards {kind} detach FG\n')
+                        with ZipFile(path, 'w') as z:
+                            z.writestr('sequence.jsonl', '\n'.join(map(json.dumps, rows(case, direction))))
+                            z.writestr('sequence.stderr', stderr)
+                        items.append(dict(id=len(items)+1, name=name, workflow_run=dict(id=10, head_sha=sha),
+                                          digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
+
+            def run(mac=True):
+                (root/'jobs.json').write_text(json.dumps(dict(jobs=jobs, total_count=len(jobs))))
+                (root/'artifacts.json').write_text(json.dumps(dict(artifacts=items, total_count=len(items))))
+                return review(root, mac_replay=mac)[1]
+
+            self.assertTrue(run())
+            with self.assertRaises(ValueError):
+                run(False)
+            for job in jobs[1:]:
+                with patch.dict(job, labels=['ubuntu-24.04-arm']), self.assertRaisesRegex(ValueError, 'macos-26'):
+                    run()
+            with patch.dict(jobs[2]['steps'][2], conclusion='skipped'), self.assertRaises(ValueError):
+                run()
+            for i in (1, 9, 17, 25):
+                path = root/(items[i]['name'] + '.zip')
+                saved = path.read_bytes()
+                with ZipFile(path) as z:
+                    data = z.read('sequence.jsonl')
+                with ZipFile(path, 'w') as z:
+                    z.writestr('sequence.jsonl', data)
+                    z.writestr('sequence.stderr', '')
+                with patch.dict(items[i], digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()):
+                    self.assertFalse(run())
+                path.write_bytes(saved)
 
     def test_grouped_run(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):

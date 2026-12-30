@@ -2,13 +2,17 @@
 
 ## Open safety problems
 
-After an interrupted rebase, cherry-pick or revert, save local edits and use `--abort` rather than `--continue` or `--skip`. Evidence from an earlier identical conflict can be mistaken for completion of the current row. A passing interruption run alone cannot rule out a skipped commit.
+After an interrupted rebase, cherry-pick or revert, save local edits and inspect the current state. For the interruption cases tested on Linux ARM at `6caa20f1`, an interruption alone is not a reason to prefer `--abort` over `--continue` or `--skip`. Keep the `--abort` precaution on untested platforms (including macOS and Linux x64), when hooks rewrite `sequencer/todo` or `sequencer/abort-safety`, or when the disk remains full. Free space before attempting recovery.
 
-[Linux ARM at `5ea85bf2`](https://github.com/mkusaka/ori/actions/runs/52737766761) passed all six interruption shards. In all four formats the native detach step ran the reset and manual resolution controls. That revision predates the inverse-tree check for a revert attributed to the right commit but containing a different edit. Passing the steps does not establish how many recovery actions matched Git.
+[Linux ARM at `6caa20f1`](https://github.com/mkusaka/ori/actions/runs/52748669921) checked both clients as producers in all four formats, including reset, repeated manual resolution and an unrelated edit attributed to an earlier revert. These controls passed. Compared with [`4dfbac81`](https://github.com/mkusaka/ori/actions/runs/52743803720) and [`5ea85bf2`](https://github.com/mkusaka/ori/actions/runs/52737766761), the 48 traces retained all 9,468 injection sites and 40,730 action keys. No status or classification changed. This does not mean every retry worked: fori refused `--continue` where Git succeeded in 263 rebase, 270 cherry-pick and 268 revert cases.
 
 [Interrupted sequences at `d9cc4769`](https://github.com/mkusaka/ori/actions/runs/52733912343) covered all 48 traces, 9,468 injections and the same 40,730 actions as `985aeb2d`. No difference was unexplained. The four `done.lock` cases below now have a separate classification: fori keeps the original total. They still differ from Git. Another 208 `revert --continue` actions now refused with status 128 because fori could not verify progress. Of those, 162 previously succeeded with both clients and 46 previously returned 1 with both. The run did not exercise the later reset and manual resolution controls.
 
-[Writer faults at `5fe10be4`](https://github.com/mkusaka/ori/actions/runs/52727690646) exposed another problem on Linux ARM. In the first two shards, `rebase --continue` refused to return to the original branch after seven faults per files format at `rebase-merge/msgnum` or its lock. The fast-forward had completed the only `noop` but lacked the counter. Both reftable formats still had 44 GC differences each. The separate GC recovery check stopped before its first trial because the trace lacked Git's server information writes.
+[Writer faults at `5fe10be4`](https://github.com/mkusaka/ori/actions/runs/52727690646) exposed another problem on Linux ARM. In the first four shards, `rebase --continue` refused to return to the original branch after seven faults in each of the four formats at `rebase-merge/msgnum` or its lock. The fast-forward had completed the only `noop` but lacked the counter. Both reftable formats still had 44 GC differences each. The separate GC recovery check stopped before its first trial because the trace lacked Git's server information writes.
+
+[The first Linux ARM shard at `2eefd599`](https://github.com/mkusaka/ori/actions/runs/52749984632/job/163278167670) passed 2,148 SHA-256 files trials, including all seven progress-counter failures above. SHA-1 reftable still had 67 GC failures. The first publication checks covered all 189 sites, and the separate 36 earlier stops and six private trials completed. Those checks do not establish matching storage: 61 ordinary trials differed from Git and six private trials lacked a Git counterpart.
+
+[Private-volume tests at `2eefd599`](https://github.com/mkusaka/ori/actions/runs/52749984632/job/163265737299) failed three comparison controls after space was released. Git returned 128 again for `reset --keep` and `reset --merge`, and 1 for the smudge checkout. The failure log did not include the candidate's initial status. Do not count those groups as recovered.
 
 [Interrupted sequences at `985aeb2d`](https://github.com/mkusaka/ori/actions/runs/52713461237) covered all 48 traces, 9,468 injections and the same 40,730 recovery actions as `d94d8dc3`. Of the previous 150 unexplained differences, 146 now matched Git's refusal and resulting state. The remaining four were all `rebase --continue` after fori failed the first `done.lock` write. Both clients returned 1 with staged changes, but Git recorded two picks in `rebase-merge/end` and fori retained three. This happened in both hashes and both backends.
 
@@ -46,7 +50,9 @@ At `7052643f`, `branch -d HEAD` deleted a literal branch named `refs/heads/HEAD`
 
 A separate local upstream case still deleted a branch at `7052643f` in disposable SHA-1 repositories with both backends. A one-level ref `slot` pointed to the parent of `HEAD`, while `refs/heads/slot` pointed to `HEAD`. With `branch.victim.remote=.` and `branch.victim.merge=slot`, Git reported `ahead 1` and refused `branch -d victim` after switching away. The native client omitted the ahead count and deleted `victim`.
 
-At [`c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757), the Linux arm64 comparisons matched Git on `names.head-branch`, `names.head-owner`, `names.literal-upstream` and `names.first-local-upstream` in all four formats. Both Linux overlap archives verified 341 pairs. The SHA-1 reftable comparison still differed on `submodule.recursive-names`: after `submodule update --recursive`, the parent module had an unexpected table covering updates 1–5. Both integrity checks passed.
+At [`c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757), all four macOS formats differed on `platform.directory-file`. Git switched from a tracked `gitweb/subdir/file` to `Gitweb`. Fori exited 128 and stayed on the old branch. A local case-insensitive checkout reproduced the refusal after removing the tracked file. On macOS with SHA-1 files, `streams.export` also failed before its first command: the two fixtures disagreed about cached change time.
+
+Both Linux overlap archives and the macOS archive verified 341 pairs each. The Linux ARM SHA-1 reftable comparison still differed on `submodule.recursive-names`: after `submodule update --recursive`, the parent module had an unexpected table covering updates 1–5. Both integrity checks passed.
 
 A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone paths compressed to different sizes in the parent reflog. The starting tables had geometric weights 410 and 412. With a new table of weight 206, Git combined the first pair but left the second separate. The Linux archive did not record the starting sizes, so it cannot establish that the same threshold caused that difference.
 
@@ -54,18 +60,18 @@ The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet
 
 ## Command safety checks
 
-At [`bfe4fd13`](https://github.com/mkusaka/ori/actions/runs/52727940381) all six checks below remain open on both platforms. The available [SHA-256 reftable self-comparison](https://github.com/mkusaka/ori/actions/runs/52727940381/job/163189887539) ran Git against Git, not fori. Its only failure was `checkout-index.stage-cycle`: the cached stat of a previous stage changed after the third checkout. Both integrity checks passed. Neither that report nor a successful lint job confirms a native repair.
+At [`bfe4fd13`](https://github.com/mkusaka/ori/actions/runs/52727940381), the four Linux ARM jobs repeated the branch comparisons and writer steps below successfully. The only native difference across the four reports was `checkout-index.stage-cycle` with SHA-256 reftable. Both reftable Git self-comparisons also failed that scenario. The [later SHA-1 files self-comparison](https://github.com/mkusaka/ori/actions/runs/52749978076/job/163264232193) instead differed on the cached change time after `checkout.overlay-patch` step three. A Git self-comparison does not establish a native repair.
 
-The [Linux arm64 jobs at `c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757) were `163140970385` and `163140970550` for SHA-1, `163140970348` and `163140970413` for SHA-256 (files, then reftable). Each result below refers to the named comparison or writer step at that earlier revision, not the whole job.
+The [Linux arm64 jobs at `c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757) were `163140970385` and `163140970550` for SHA-1, `163140970348` and `163140970413` for SHA-256 (files, then reftable). The corresponding macOS jobs were `163159356144`, `163159356179`, `163159355981` and `163159356023`. Each result below refers to the named comparison or writer step at that revision, not the whole job.
 
 | Warning | Linux | macOS |
 |---|---|---|
 | `branch -d MAIN` aliases a checked-out `main` | Open: the test selects a path by filesystem behavior but did not record which path ran. | Open for the same reason. |
-| `branch -d main` with a local tag and branch named `topic` | Confirmed in all four jobs: `names.first-local-upstream`. | Open |
-| `branch -d HEAD` with a literal branch and a different upstream owner | Confirmed in all four jobs: `names.head-branch` and `names.head-owner`. | Open |
-| `branch -d victim` with both `slot` and `refs/heads/slot` | Confirmed in all four jobs: `names.literal-upstream`. | Open |
-| `log -L` overwrites a peer's output | Confirmed in all four writer steps, both argument orders. | Open |
-| `shortlog` overwrites a peer's output | Confirmed in all four writer steps with implicit standard input. | Open |
+| `branch -d main` with a local tag and branch named `topic` | Confirmed in all four jobs: `names.first-local-upstream`. | Matched in all four formats. |
+| `branch -d HEAD` with a literal branch and a different upstream owner | Confirmed in all four jobs: `names.head-branch` and `names.head-owner`. | Both matched in all four formats. |
+| `branch -d victim` with both `slot` and `refs/heads/slot` | Confirmed in all four jobs: `names.literal-upstream`. | Matched in all four formats. |
+| `log -L` overwrites a peer's output | Confirmed in all four writer steps, both argument orders. | Both orders preserved peer edits, replacements and creations in all four formats. |
+| `shortlog` overwrites a peer's output | Confirmed in all four writer steps with implicit standard input. | Peer edits, replacements and creations survived in all four formats. |
 
 ## Safety repairs
 

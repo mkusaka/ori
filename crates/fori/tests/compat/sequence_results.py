@@ -14,11 +14,23 @@ import zlib
 KINDS = ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')
 CASES = ('detach', 'rebase', 'apply', 'am', 'cherry-pick', 'revert')
 TRIALS = tuple(product(KINDS, CASES, ('GF', 'FG')))
+MAC_CASES = ('detach', 'rebase', 'cherry-pick', 'revert')
+MAC_TRIALS = tuple(t for t in TRIALS if t[1] in MAC_CASES)
 RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
 KEEPS_TOTAL = 'keeps the original total'
 DONE_LOCK = '.git/rebase-merge/done.lock'
-REFUSALS = {KEEPS_TOTAL, 'foreign-lock', 'unverified-progress', 'attached-branch', 'moved-branch',
-            'missing-head-name', 'incomplete-mail-count', 'incomplete-abort-safety'}
+# Match the saved native diagnostic, not just the producer's classification.
+REFUSALS = {
+    KEEPS_TOTAL: ('error: you have staged changes',),
+    'foreign-lock': ('Before retrying',),
+    'unverified-progress': ('cannot verify the pending pick', 'index matches the', 'unfinished pick',
+                            'incomplete rebase todo'),
+    'attached-branch': ('branch changed during rebase',),
+    'moved-branch': ('am after moving HEAD',),
+    'missing-head-name': ('invalid rebase head-name',),
+    'incomplete-mail-count': ('Needed a single revision',),
+    'incomplete-abort-safety': ('malformed object name',),
+}
 
 
 def require(ok, message):
@@ -65,6 +77,7 @@ def verdict(values, reason, action):
         return 'unclassified'
     if reason in REFUSALS:
         require(native, 'refusal reported as success')
+        require(any(marker in right for marker in REFUSALS[reason]), f'missing native diagnostic for {reason}')
         if reason in ('missing-head-name', 'incomplete-abort-safety'):
             require(git, 'expected Git refusal')
         if reason in ('unverified-progress', KEEPS_TOTAL):
@@ -182,12 +195,16 @@ def archive(path, item, *, trial=None, require_guards=False, require_replay=None
             yield from stream
 
 
-def grouped_jobs(jobs):
+def grouped_jobs(jobs, *, mac_replay=False):
     active = [j for j in jobs if j['conclusion'] != 'skipped']
     by_name = {j['name']: j for j in active}
-    shards = [f'sequence shard {i}' for i in range(6)]
+    shards = [f'sequence shard {i}' for i in range(4 if mac_replay else 6)]
     require(len(by_name) == len(active) and set(by_name) == {'plan', 'sequence-tools', *shards},
-            'need plan, tools and six distinct sequence jobs')
+            'need plan, tools and distinct sequence jobs for the selected matrix')
+    if mac_replay:
+        for name in ('sequence-tools', *shards):
+            require(by_name[name].get('labels') == ['macos-26'] and by_name[name].get('runner_id'),
+                    f'{name}: expected an assigned macos-26 runner')
     for name in ('plan', 'sequence-tools'):
         job = by_name[name]
         require(job['status'] == 'completed' and job['conclusion'] == 'success'
@@ -219,7 +236,9 @@ def shard_trials(job):
     return steps[first - 1], trials
 
 
-def inventory(directory, *, require_guards=False, require_replay=None):
+def inventory(directory, *, require_guards=False, require_replay=None, mac_replay=False):
+    if mac_replay:
+        require_replay = 'ambiguous'
     snapshot = json.loads((directory/'jobs.json').read_bytes(), object_pairs_hook=unique)
     jobs = snapshot['jobs']
     require(jobs and len(jobs) == snapshot['total_count'] == len({j['id'] for j in jobs}),
@@ -243,7 +262,7 @@ def inventory(directory, *, require_guards=False, require_replay=None):
     snapshot = json.loads((directory/'artifacts.json').read_bytes(), object_pairs_hook=unique)
     require(len(snapshot['artifacts']) == snapshot['total_count'] == len({a['id'] for a in snapshot['artifacts']}),
             'incomplete or duplicate artifacts')
-    by_name, shards = grouped_jobs(jobs)
+    by_name, shards = grouped_jobs(jobs, mac_replay=mac_replay)
     steps = {}
     for name in shards:
         _, paired = shard_trials(by_name[name])
@@ -251,7 +270,9 @@ def inventory(directory, *, require_guards=False, require_replay=None):
             trial = tuple(step['name'].split())
             require(trial not in steps, 'duplicate sequence step')
             steps[trial] = step['conclusion']
-    names = {'sequence-' + '-'.join(t): t for t in TRIALS}
+    if mac_replay:
+        require(steps.keys() == set(MAC_TRIALS), 'wrong Mac replay schedule')
+    names = {'sequence-' + '-'.join(t): t for t in steps}
     for item in snapshot['artifacts']:
         name = item['name']
         if not name.startswith('sequence-') or name == 'sequence-tools':
@@ -266,11 +287,13 @@ def inventory(directory, *, require_guards=False, require_replay=None):
     return sha, trials
 
 
-def review(directory, *, statuses=None, require_guards=False, require_replay=None):
-    sha, trials = inventory(directory, require_guards=require_guards, require_replay=require_replay)
+def review(directory, *, statuses=None, require_guards=False, require_replay=None, mac_replay=False):
+    sha, trials = inventory(directory, require_guards=require_guards, require_replay=require_replay,
+                            mac_replay=mac_replay)
+    expected = MAC_TRIALS if mac_replay else TRIALS
     verified = sites = 0
     outcomes = {}
-    for trial in TRIALS:
+    for trial in expected:
         if trial not in trials:
             print(*trial, 'missing')
             continue
@@ -293,8 +316,8 @@ def review(directory, *, statuses=None, require_guards=False, require_replay=Non
         if statuses is not None:
             statuses.update(trial_statuses)
     counts = Counter(outcomes.values())
-    print(directory.name, sha, f'{verified}/{len(TRIALS)} traces, {sites} sites', dict(counts))
-    return outcomes, verified == len(TRIALS)
+    print(directory.name, sha, f'{verified}/{len(expected)} traces, {sites} sites', dict(counts))
+    return outcomes, verified == len(expected)
 
 
 def changes(before, after):
@@ -351,6 +374,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--before', type=Path)
+    parser.add_argument('--mac-replay', action='store_true',
+                        help='require the hosted Mac replay subset and all guards; compare to a full baseline')
     parser.add_argument('--details', action='store_true', help='print changed, missing and new actions, unresolved differences and exceptions')
     parser.add_argument('--require-guards', action='store_true', help='require four native detach receipts and stderr')
     replay_options(parser)
@@ -360,10 +385,13 @@ def main():
     try:
         new_status = {} if args.before else None
         current, complete = review(args.directory, statuses=new_status, require_guards=args.require_guards,
-                                   require_replay=args.require_replay)
+                                   require_replay=args.require_replay, mac_replay=args.mac_replay)
         if args.before:
             old_status = {}
             previous, full = review(args.before, statuses=old_status)
+            if args.mac_replay:
+                print('Mac replay subset: excluding apply and am from the full baseline')
+                previous = {key: value for key, value in previous.items() if key[1] in MAC_CASES}
             matched = report_changes(previous, current, old_status, new_status, details=args.details)
             complete &= full and matched
         return int(not complete or any(v in ('unclassified', 'exception') for v in current.values()))

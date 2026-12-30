@@ -964,6 +964,21 @@ class MixedJobs(unittest.TestCase):
         costs = [sum(SEQUENCE_COST[p['kind']].get(p['case'], 75) for p in j['pairs']) for j in jobs]
         self.assertLessEqual(max(costs), min(costs) * 1.2)
 
+    def test_hosted_mac_replay_keeps_every_format_and_both_producers(self):
+        plan = workflow_outputs('push', '', 'fori-ci/mixed-sequence-mac-1', True)
+        self.assertEqual(set(plan), {'sequence'})
+        jobs = plan['sequence']['include']
+        self.assertEqual([j['shard'] for j in jobs], list(range(4)))
+        self.assertEqual([[p['case'] for p in j['pairs']] for j in jobs],
+                         [['detach', 'rebase', 'cherry-pick', 'revert']] * 4)
+        self.assertCountEqual([p['kind'] for j in jobs for p in j['pairs']], list(KINDS) * 4)
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+        tools, trials = workflow.split('\n  sequence-tools:', 1)[1].split('\n  sequence:', 1)
+        self.assertIn('runs-on: &sequence-runner', tools)
+        self.assertIn("startsWith(github.ref_name, 'fori-ci/mixed-sequence-mac-') && 'macos-26'", tools)
+        self.assertIn('runs-on: *sequence-runner', trials.split('    steps:', 1)[0])
+        self.assertIn('if [[ $RUNNER_OS == Linux ]]; then export RUSTFLAGS=', tools)
+
     def test_sequence_cpu_diagnostic_is_optional_and_excludes_other_host_details(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
         restore = workflow.split('transfer.sh restore-sequence clients.tar\n', 1)[1].split('      - name:', 1)[0]

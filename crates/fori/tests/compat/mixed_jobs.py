@@ -125,6 +125,10 @@ def effect_jobs():
 def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
     linux = 'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'
     parts = ('races', 'kills', 'series')
+    if event == 'push' and ref.startswith('fori-ci/mixed-sequence-mac-'):
+        from sequence_results import MAC_CASES
+        return {'sequence': {'include': [dict(shard=i, pairs=[dict(kind=kind, case=c) for c in MAC_CASES])
+                                         for i, kind in enumerate(KINDS)]}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-sequence-')) or (event != 'push' and part == 'sequence'):
         selected = KINDS if event == 'push' else select(kinds, KINDS)
         return {'sequence': {'include': sequence_jobs(selected)}}
