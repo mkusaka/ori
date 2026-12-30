@@ -29,6 +29,10 @@ mod fixed;
 mod varint;
 mod varint_inverse;
 mod merged_reader;
+#[path = "../../crates/fori/index/src/layout/arena.rs"]
+mod arena;
+#[path = "../../crates/fori/index/src/layout/storage.rs"]
+mod storage;
 #[path = "../../crates/fori/index/src/layout/header.rs"]
 mod header;
 #[path = "../../crates/fori/index/src/layout/name.rs"]

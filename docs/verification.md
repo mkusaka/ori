@@ -2864,6 +2864,41 @@ does not establish cumulative arena admission, path policy, checksum or
 extension payload validity, monitor freshness, or the enclosing parser
 and expansion closures.
 
+### F112 — charge the merged v4 names against the recovered body (F64 root)
+
+A split index and its base can each fit the name budget while their
+merged image does not. Interleaving the paths can remove a second copy
+of a long prefix on disk. The arena still needs every full name, including
+those inherited by anonymous replacements. The `link` and stale offsets
+no longer contribute to the budget.
+
+For version 4 with F111's width and input assumptions, `merged_bytes.rs`
+calls production `layout/storage.rs::budget` on the **recovered body**.
+That includes the twelve-byte header and retained extensions but excludes
+the checksum. Bodies larger than `u32::MAX` are refused separately. The
+limit otherwise is eight times the body size, capped at `u32::MAX`.
+
+`collect` reuses the same patched history, count and complete row region
+as F111. It does not take another list of expected names. `start_row`
+checks the header and supplies the actual name cursor and length bits.
+`merged_reader.rs::store` calls production `layout/arena.rs::expand` with
+one growing vector and the preceding decoded length. `strip` identifies
+the copied prefix and literal suffix even when the latter is empty.
+Each success preserves the previous bytes and appends exactly the full
+selected path. `stored` relates this concatenation to the source ordinals.
+On success the remainder agrees with F111's extension cursor. On failure
+`refused` identifies the first over-budget ordinal: its predecessors fit,
+adding this full path would exceed the limit, and none of it was appended.
+F111's separate framing result does not imply parser success on refusal.
+
+The regression interleaves two independently admissible inputs at the
+exact limit and one byte beyond it. Retaining an empty `TREE` adds 64
+bytes of budget; dropping an empty `IEOT` adds none. The extra scan is
+proof-only. As in F75 the prefix copy uses a verified bytewise witness,
+not a verification of native `extend_from_within`. This checks storage in
+isolation from allocation failures, row policy and the enclosing closures;
+an earlier policy error can stop the real parser first.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

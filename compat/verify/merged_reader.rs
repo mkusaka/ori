@@ -1,5 +1,7 @@
 //! F111: consume one row of a completed expansion without supplying its end.
 use super::{Flags, StatData, compress, compressed, fixed, flags, header, row, stat_words, uncompressed, varint, varint_inverse};
+use super::{arena, name};
+use std::ops::Range;
 use vstd::prelude::*;
 verus! {
 
@@ -84,6 +86,32 @@ pub(super) fn plain<'a>(tail: &'a [u8], header: usize, expected: usize,
     (cursor, got.unwrap())
 }
 
+proof fn strip(input: Seq<u8>, previous: Seq<u8>, path: Seq<u8>, following: Seq<u8>, n: int)
+    requires previous.len() <= usize::MAX, clean(path), compress::shared(previous, path, false, n),
+        input == (varint::encoded(previous.len()-n, 0) + path.skip(n)).push(0) + following,
+    ensures ({
+        let (removed, tail) = varint::parse(input, 0);
+        &&& removed == Some((previous.len()-n) as usize)
+        &&& compressed::zero(tail) == Some((path.len()-n) as usize)
+        &&& tail.take(path.len()-n) == path.skip(n)
+        &&& tail.skip(path.len()-n+1) == following
+        &&& previous.take(n) + path.skip(n) == path
+    }),
+{
+    let suffix = path.skip(n);
+    let rest = suffix.push(0) + following;
+    assert(input =~= varint::encoded(previous.len()-n, 0) + rest);
+    varint_inverse::inverse(previous.len()-n, 0, rest);
+    assert forall|i: int| 0 <= i < suffix.len() implies #[trigger] rest[i] != 0 by {
+        assert(rest[i] == path[n+i]);
+    }
+    assert(rest[suffix.len() as int] == 0);
+    compressed::unique(rest, Some(suffix.len() as usize));
+    assert(rest.take(suffix.len() as int) =~= suffix);
+    assert(rest.skip(suffix.len() as int + 1) =~= following);
+    assert(previous.take(n) + suffix =~= path);
+}
+
 pub(super) fn v4<'a>(tail: &'a [u8], previous: usize, expected: usize, prior: Ghost<&[u8]>,
     field: Ghost<Seq<u8>>, path: Ghost<Seq<u8>>, following: Ghost<Seq<u8>>) -> (r: (&'a [u8], usize))
     requires tail@ == field@ + following@, previous == prior@.len() <= usize::MAX / 2,
@@ -96,16 +124,8 @@ pub(super) fn v4<'a>(tail: &'a [u8], previous: usize, expected: usize, prior: Gh
     proof {
         let n = choose|n: int| #[trigger] compress::shared(prior@@, path@, false, n) &&
             field@ == (varint::encoded(previous - n, 0) + path@.skip(n)).push(0);
+        strip(tail@, prior@@, path@, following@, n);
         let suffix = path@.skip(n);
-        let rest = suffix.push(0) + following@;
-        assert(tail@ =~= varint::encoded(previous - n, 0) + rest);
-        varint_inverse::inverse(previous - n, 0, rest);
-        assert forall|i: int| 0 <= i < suffix.len() implies #[trigger] rest[i] != 0 by {
-            assert(rest[i] == path@[n+i]);
-        }
-        assert(rest[suffix.len() as int] == 0);
-        compressed::unique(rest, Some(suffix.len() as usize));
-        assert(rest.skip(suffix.len() as int + 1) =~= following@);
         assert(result is Ok);
         let p = result->Ok_0;
         assert(p.prefix.start == 0 && p.prefix.end == n);
@@ -113,5 +133,54 @@ pub(super) fn v4<'a>(tail: &'a [u8], previous: usize, expected: usize, prior: Gh
         assert(prior@@.take(n) + p.suffix@ =~= path@);
     }
     (cursor, result.ok().unwrap().len)
+}
+
+// Checked witness for the native prefix copy in Layout::read.
+fn append(out: &mut Vec<u8>, r: Range<usize>)
+    requires r.start <= r.end <= old(out)@.len(), old(out)@.len() + r.end - r.start <= usize::MAX,
+    ensures final(out)@ == old(out)@ + old(out)@.subrange(r.start as int, r.end as int),
+{
+    let ghost v = *old(out);
+    let mut i = r.start;
+    while i < r.end
+        invariant r.start <= i <= r.end <= v@.len(), v@.len() + r.end - r.start <= usize::MAX,
+            out@ == v@ + v@.subrange(r.start as int, i as int),
+        decreases r.end - i,
+    {
+        let b = out[i];
+        assert(b == v@[i as int]);
+        out.push(b);
+        i += 1;
+        assert(out@ =~= v@ + v@.subrange(r.start as int, i as int));
+    }
+}
+
+pub(super) fn store<'a>(tail: &'a [u8], names: &mut Vec<u8>, previous: usize, limit: usize, expected: usize,
+    prior: Ghost<&[u8]>, field: Ghost<Seq<u8>>, path: Ghost<Seq<u8>>, following: Ghost<Seq<u8>>)
+    -> (r: (&'a [u8], Result<(usize, usize), name::Failure>))
+    requires tail@ == field@ + following@, previous == prior@.len() <= old(names)@.len() <= limit,
+        old(names)@.skip(old(names)@.len() - previous) == prior@@,
+        row::name(field@, 0, path@, Some((prior@, false))), clean(path@),
+        expected == if path@.len() < 4095 { path@.len() } else { 4095nat },
+    ensures r.0@ == following@,
+        if old(names)@.len() + path@.len() <= limit {
+            r.1 == Ok((old(names)@.len() as usize, path@.len() as usize)) && final(names)@ == old(names)@ + path@
+        } else {
+            r.1 == Err(name::Failure::Limit) && final(names)@ == old(names)@
+        },
+{
+    let mut cursor = tail;
+    let result = arena::expand(&mut cursor, names, previous, limit, expected, zero, append);
+    proof {
+        let n = choose|n: int| #[trigger] compress::shared(prior@@, path@, false, n) &&
+            field@ == (varint::encoded(previous - n, 0) + path@.skip(n)).push(0);
+        strip(tail@, prior@@, path@, following@, n);
+        if result is Ok {
+            let at = old(names)@.len() - previous;
+            assert(old(names)@.subrange(at, at+n) =~= prior@@.take(n));
+            assert(names@ =~= old(names)@ + path@);
+        }
+    }
+    (cursor, result)
 }
 }

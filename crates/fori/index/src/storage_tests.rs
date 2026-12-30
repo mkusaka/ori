@@ -748,6 +748,43 @@ fn compressed_names_charge_the_full_arena_up_to_the_last_byte() -> Result<()> {
         let bytes = encoded(4, &rows)?;
         let limit = (bytes.len() - Sha1::LEN) * 8;
         assert_eq!(paths.iter().map(Vec::len).sum::<usize>(), limit + extra);
+
+        // Each half fits on its own. The merged image loses a copy of the
+        // common prefix and the link, but still owes all sixteen full names.
+        let originals: Vec<_> = rows.iter().step_by(2).copied().collect();
+        let base = Index::<Sha1>::parse(encoded(4, &originals)?)?;
+        let mut link = base.checksum().as_bytes().to_vec();
+        bitmap::write(&mut link, &[])?;
+        bitmap::write(&mut link, &[1])?;
+        let mut additions = vec![(b"".as_slice(), 0)];
+        additions.extend(rows.iter().skip(1).step_by(2).copied());
+        let mut delta = encoded(4, &additions)?;
+        delta.truncate(delta.len() - Sha1::LEN);
+        delta.extend_from_slice(b"link");
+        delta.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        delta.extend_from_slice(&link);
+        delta.extend_from_slice(b"IEOT\0\0\0\0");
+        for retained in [b"".as_slice(), b"TREE\0\0\0\0"] {
+            let mut input = delta.clone();
+            input.extend_from_slice(retained);
+            encode::finish::<Sha1>(&mut input, 0, true)?;
+            let parsed = Index::<Sha1>::parse(input)?;
+            let expanded = parsed.expand_split(&base);
+            if extra == 1 && retained.is_empty() {
+                assert!(matches!(expanded.err().ok_or_else(bad)?.reason(), Reason::Unsupported(msg)
+                    if msg == "expanded index names exceed storage limit"));
+            } else {
+                // The retained header adds 64 bytes of budget; IEOT does not.
+                let expanded = expanded?;
+                let cut = bytes.len() - Sha1::LEN;
+                assert_eq!(expanded.offset(rows.len())?, cut);
+                assert_eq!(&expanded.as_bytes()[..cut], &bytes[..cut]);
+                assert_eq!(&expanded.as_bytes()[cut..expanded.as_bytes().len() - Sha1::LEN], retained);
+                for (i, path) in paths.iter().enumerate() {
+                    assert_eq!(expanded.row(i)?.path, path);
+                }
+            }
+        }
         let full = Index::<Sha1>::parse(bytes.clone());
         let compact = Image::<Sha1>::open_for_diff(bytes);
         if extra == 0 {

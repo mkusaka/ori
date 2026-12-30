@@ -1,6 +1,6 @@
 //! F108: serialize the sources at F107's cuts with the production writer.
 use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, forward, origins, range, row,
-    envelope, merged_reader as reader, reparsed, sections, slot, stat_words, streaming, survivors};
+    envelope, merged_reader as reader, name, reparsed, sections, slot, stat_words, storage, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
@@ -308,6 +308,29 @@ proof fn selected_field(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, q: int,
     }
 }
 
+fn start_row<'a>(disk: &'a [u8], width: u8, v: Ghost<u32>, before: Ghost<Seq<u8>>, bytes: Ghost<Seq<u8>>,
+    prior: Ghost<&[u8]>, entry: Ghost<Disk>, following: Ghost<Seq<u8>>) -> (r: (&'a [u8], usize))
+    requires disk@ == bytes@.skip(before@.len() as int) + following@,
+        written(before@, bytes@, entry@, prior@, v@), entry@.data.id.len() == width,
+    ensures ({
+        let e = entry@;
+        let size = row::width(e.data.id@, e.data.flags);
+        let field = bytes@.skip(before@.len() + size);
+        &&& disk.len() == size + r.0.len() && r.0@ == field + following@
+        &&& r.1 == if e.path.len() < 4095 { e.path.len() } else { 4095usize }
+        &&& row::name(field, size, e.path@, if v@ == 4 { Some((prior@, false)) } else { None })
+    }),
+{
+    let ghost e = entry@;
+    let ghost at = before@.len() as int;
+    let ghost name = at + row::width(e.data.id@, e.data.flags);
+    let ghost h = bytes@.subrange(at, name);
+    let ghost field = bytes@.skip(name);
+    assert(disk@ =~= h + (field + following@));
+    reader::fixed_fields(disk, width, Ghost(h), Ghost(field + following@),
+        Ghost(e.data.stat), Ghost(e.data.id@), Ghost(e.data.flags), Ghost(e.stage), Ghost(e.path.len()))
+}
+
 fn consume<'a>(disk: &'a [u8], width: u8, compressed: bool, previous: usize, v: Ghost<u32>,
     before: Ghost<Seq<u8>>, bytes: Ghost<Seq<u8>>, prior: Ghost<&[u8]>, entry: Ghost<Disk>,
     following: Ghost<Seq<u8>>) -> (r: (&'a [u8], usize))
@@ -318,13 +341,8 @@ fn consume<'a>(disk: &'a [u8], width: u8, compressed: bool, previous: usize, v: 
     ensures r.0@ == following@, r.1 == entry@.path.len(),
 {
     let ghost e = entry@;
-    let ghost at = before@.len() as int;
-    let ghost name = at + row::width(e.data.id@, e.data.flags);
-    let ghost h = bytes@.subrange(at, name);
-    let ghost field = bytes@.skip(name);
-    assert(disk@ =~= h + (field + following@));
-    let (tail, expected) = reader::fixed_fields(disk, width, Ghost(h), Ghost(field + following@),
-        Ghost(e.data.stat), Ghost(e.data.id@), Ghost(e.data.flags), Ghost(e.stage), Ghost(e.path.len()));
+    let ghost field = bytes@.skip(before@.len() + row::width(e.data.id@, e.data.flags));
+    let (tail, expected) = start_row(disk, width, v, before, bytes, prior, entry, following);
     if compressed {
         reader::v4(tail, previous, expected, prior, Ghost(field), Ghost(e.path@), following)
     } else {
@@ -351,6 +369,7 @@ proof fn peel<'a>(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, v: u32, count
     ensures ({
         let (before, prior, e) = r;
         &&& history(x, slots, cuts, v, count-1, before, prior)
+        &&& from(x, slots, cuts, count-1, e)
         &&& written(before, bytes, e, prior, v) && prev == e.path
         &&& reader::clean(e.path@) && e.data.id.len() == width
         &&& rows == before.skip(12) + (bytes.skip(before.len() as int) + following)
@@ -397,6 +416,107 @@ fn scan<'a>(rows: &'a [u8], count: usize, width: u8, compressed: bool,
     let (disk, previous) = scan(rows, count - 1, width, compressed, x, slots, cuts, v,
         Ghost(before), Ghost(prior), Ghost(tail));
     consume(disk, width, compressed, previous, v, Ghost(before), bytes, Ghost(prior), Ghost(e), following)
+}
+
+// F112: an arena is the concatenation of the first n selected full names,
+// not the compressed suffixes or the anonymous update names.
+spec fn appended(before: Seq<u8>, e: Disk, names: Seq<u8>) -> bool {
+    names == before + e.path@
+}
+
+#[verifier::opaque]
+spec fn stored(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, n: int, names: Seq<u8>) -> bool
+    decreases n,
+{
+    if n <= 0 { n == 0 && names.len() == 0 } else {
+        exists|before: Seq<u8>, e: Disk| stored(x, slots, cuts, n-1, before) &&
+            from(x, slots, cuts, n-1, e) && #[trigger] appended(before, e, names)
+    }
+}
+
+spec fn refused(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: usize, names: Seq<u8>, limit: usize) -> bool {
+    &&& stored(x, slots, cuts, i as int, names)
+    &&& names.len() <= limit
+    &&& exists|e: Disk| #[trigger] from(x, slots, cuts, i as int, e) && names.len() + e.path.len() > limit
+}
+
+proof fn charge(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: usize, before: Seq<u8>, e: Disk, limit: usize)
+    requires stored(x, slots, cuts, i as int, before), from(x, slots, cuts, i as int, e), before.len() <= limit,
+    ensures if before.len() + e.path.len() <= limit {
+        stored(x, slots, cuts, i+1, before + e.path@)
+    } else { refused(x, slots, cuts, i, before, limit) },
+{
+    assert(appended(before, e, before + e.path@));
+    reveal_with_fuel(stored, 2);
+}
+
+fn grow<'a>(disk: &'a [u8], width: u8, names: &mut Vec<u8>, previous: usize, limit: usize,
+    before: Ghost<Seq<u8>>, bytes: Ghost<Seq<u8>>, prior: Ghost<&[u8]>, entry: Ghost<Disk>,
+    following: Ghost<Seq<u8>>) -> (r: (&'a [u8], Result<(usize, usize), name::Failure>))
+    requires disk@ == bytes@.skip(before@.len() as int) + following@,
+        written(before@, bytes@, entry@, prior@, 4),
+        previous == prior@.len() <= old(names)@.len() <= limit,
+        old(names)@.skip(old(names)@.len() - previous) == prior@@,
+        reader::clean(entry@.path@), entry@.data.id.len() == width,
+    ensures r.0@ == following@,
+        if old(names)@.len() + entry@.path.len() <= limit {
+            r.1 == Ok((old(names)@.len() as usize, entry@.path.len())) && final(names)@ == old(names)@ + entry@.path@
+        } else { r.1 == Err(name::Failure::Limit) && final(names)@ == old(names)@ },
+{
+    let ghost e = entry@;
+    let ghost field = bytes@.skip(before@.len() + row::width(e.data.id@, e.data.flags));
+    let (tail, expected) = start_row(disk, width, Ghost(4u32), before, bytes, prior, entry, following);
+    reader::store(tail, names, previous, limit, expected, prior, Ghost(field), Ghost(e.path@), following)
+}
+
+fn collect<'a>(rows: &'a [u8], count: usize, width: u8, limit: usize, names: &mut Vec<u8>,
+    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>,
+    bytes: Ghost<Seq<u8>>, prev: Ghost<&[u8]>, following: Ghost<Seq<u8>>)
+    -> (r: Result<(&'a [u8], usize), usize>)
+    requires readable(x@, width), old(names)@.len() == 0,
+        history(x@, slots@, cuts@, 4, count as int, bytes@, prev@), rows@ == bytes@.skip(12) + following@,
+    ensures match r {
+        Ok((cursor, last)) => {
+            &&& cursor@ == following@ && last == prev@.len() <= final(names)@.len() <= limit
+            &&& final(names)@.skip(final(names)@.len() - last) == prev@@
+            &&& stored(x@, slots@, cuts@, count as int, final(names)@)
+        },
+        Err(i) => i < count && refused(x@, slots@, cuts@, i, final(names)@, limit),
+    },
+    decreases count,
+{
+    if count == 0 {
+        proof { reveal(history); reveal(stored); }
+        assert(rows@ =~= following@);
+        assert(names@.skip(0) =~= prev@@);
+        return Ok((rows, 0));
+    }
+    let ghost before;
+    let ghost prior;
+    let ghost e;
+    proof {
+        let r = peel(x@, slots@, cuts@, 4, count as int, bytes@, prev@, rows@, following@, width);
+        before = r.0;
+        prior = r.1;
+        e = r.2;
+    }
+    let ghost tail = bytes@.skip(before.len() as int) + following@;
+    let (disk, last) = collect(rows, count - 1, width, limit, names, x, slots, cuts,
+        Ghost(before), Ghost(prior), Ghost(tail))?;
+    let ghost accepted = names@;
+    let (cursor, result) = grow(disk, width, names, last, limit, Ghost(before), bytes, Ghost(prior), Ghost(e), following);
+    proof { charge(x@, slots@, cuts@, (count-1) as usize, accepted, e, limit); }
+    match result {
+        Err(failure) => {
+            assert(failure == name::Failure::Limit);
+            Err(count - 1)
+        },
+        Ok((at, len)) => {
+            assert(at == accepted.len() && len == e.path.len());
+            assert(names@.skip(at as int) =~= e.path@);
+            Ok((cursor, len))
+        },
+    }
 }
 
 fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32, source: &[u8], start: usize, end: usize,
@@ -458,6 +578,22 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
             Ghost(x), Ghost(slots@), Ghost(cuts@), Ghost(v), Ghost(bytes), Ghost(out.previous), Ghost(following));
         assert(last == out.previous.len());
         assert(cursor@ == forward::kept(ext@, source@, ext@.len() as int, true));
+        if decoded.version == 4 {
+            if let Some(limit) = storage::budget(decoded.body.len()) {
+                assert(limit == if decoded.body.len() * 8 <= u32::MAX { decoded.body.len() * 8 } else { u32::MAX as int });
+                let mut names = Vec::new();
+                match collect(decoded.rows, decoded.count, size, limit, &mut names,
+                    Ghost(x), Ghost(slots@), Ghost(cuts@), Ghost(bytes), Ghost(out.previous), Ghost(following)) {
+                    Ok((rest, len)) => {
+                        assert(rest@ == cursor@ && len == last);
+                        assert(stored(x, slots@, cuts@, total as int, names@));
+                    },
+                    Err(i) => {
+                        assert(i < total && refused(x, slots@, cuts@, i, names@, limit));
+                    },
+                }
+            } else { assert(decoded.body.len() > u32::MAX); }
+        }
         Some(cursor)
     } else { None };
     extensions(source, start, end, &ext, decoded.body, decoded.rows, stop, tag, unread);
