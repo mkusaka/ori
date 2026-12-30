@@ -158,6 +158,7 @@ INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
+COMPONENT_CHECK = "compat/verify/component_check.rs"
 ROW_VALIDATION = "compat/verify/row_validation.rs"
 PLAIN_VALIDATION = "compat/verify/plain_validation.rs"
 V4_VALIDATION = "compat/verify/v4_validation.rs"
@@ -1641,6 +1642,9 @@ PROOFS = [
         ("project", MERGED_BYTES, "storage::fields(span, body, width as usize)", "storage::fields(span, names, width as usize)", "assertion failed"),
         ("project", MERGED_BYTES, "super::flags::decode(span.bits, span.extra, valid)", "super::flags::decode(span.bits, span.extra, false)", "assertion failed"),
         ("project", MERGED_BYTES, "super::validate::stage(span.bits)", "super::validate::stage(span.bits ^ 0x1000)", "assertion failed"),
+        ("ordered", INDEX_VALIDATE, "(stage(old) != 0) & ", "", "postcondition not satisfied"),
+        ("decide", MERGED_BYTES, "Err(Stop::Policy(i, err)),", "Err(Stop::Limit(i)),", "postcondition not satisfied"),
+        ("decide", MERGED_BYTES, "Err(Stop::Limit(rows.len()))", "Ok(seen)", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),
@@ -1950,9 +1954,9 @@ PROOFS = [
         ("scan", INDEX_COMPONENTS, "level += 1;", "level += 0;", "invariant not satisfied at end of loop body"),
         ("scan", INDEX_COMPONENTS, "suffix.get(n + 1..)", "suffix.get(n..)", "invariant not satisfied at end of loop body"),
         ("scan", INDEX_COMPONENTS, "suffix.get(n + 1..)", "suffix.get(suffix.len()..)", "invariant not satisfied at end of loop body"),
-        ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 47", "invariant not satisfied at end of loop body"),
-        ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 0", "invariant not satisfied at end of loop body"),
-        ("check", "compat/verify/fori_components.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
+        ("find", COMPONENT_CHECK, "s[i] == 0 || s[i] == 47", "s[i] == 47", "invariant not satisfied at end of loop body"),
+        ("find", COMPONENT_CHECK, "s[i] == 0 || s[i] == 47", "s[i] == 0", "invariant not satisfied at end of loop body"),
+        ("check", COMPONENT_CHECK, "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
         ("ordered", INDEX_VALIDATE, "Ordering::Greater => false", "Ordering::Greater => true", "postcondition not satisfied"),
         ("ordered", INDEX_VALIDATE, "stage(old) < stage(current)", "stage(old) <= stage(current)", "postcondition not satisfied"),
         ("ordered", INDEX_VALIDATE, "(stage(old) != 0) & ", "", "postcondition not satisfied"),

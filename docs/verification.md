@@ -2115,7 +2115,7 @@ empty component is malformed, even at depth 128. Only a slash after a
 nonempty component at that depth gives the nesting-limit error. The first
 error wins. An empty name or a final slash needs separate row policy checks.
 
-`compat/verify/fori_components.rs` proves that replacing everything after
+`compat/verify/component_check.rs` proves that replacing everything after
 the last completed directory preserves the walk up to that boundary. Given
 the preceding path's successful result, calling `prefix::reuse` and scanning
 the remaining tail gives exactly the same result as starting the new path at
@@ -2933,6 +2933,35 @@ not additional runtime work. The proof uses the body for fixed fields;
 `Span::entry` normally receives the whole image. The regression exercises
 that wrapper, not a proof of its wiring, typed ID construction, native
 callbacks, monitor selection or row policy.
+
+### F114 — check merged row policy before reporting a name limit (F64 and F82)
+
+A successful split merge comparison is not sufficient for valid stage
+order. A stage-zero base row and a stage-two addition at the same path
+have distinct keys. The two rows must not coexist in the expanded index.
+If the second name exceeds the arena limit, its stage is never checked.
+If both fit, their ordering error must outrank a later storage failure.
+
+`merged_bytes.rs::project` returns F102's policy row using the path from
+`storage::path`, the mode from `stat_words::read` and both stored flag
+words. `inspect` proves that every projected ordinal corresponds to a
+merged source, including inherited paths with replacement metadata.
+F64 and F82 share `component_check.rs` and `row_validation.rs`. They check
+production `layout/validate.rs`, `layout/prefix.rs` and `layout/components.rs`
+with the same comparison and separator witnesses.
+
+`decide` calls F102's scan on exactly F113's stored prefix. An error names
+the first policy failure and its ordinal. Only if that prefix passes can a
+short table report the budget refusal. `validate_prefix` ties the ordinal
+to F112's first excessive full path. A complete successful scan reports
+whether any projected mode was a tree. The regression places the stage
+conflict first or last and changes only the retained extension budget to
+make the last conflicting name fit.
+
+This is a proof-only replay for F113's v4 inputs, not a change to the
+single-pass parser. It establishes precedence between compact row policy
+and name storage, not validation of the enclosing `Layout::read` closure,
+full directory ranges, extension admission or allocation failures.
 
 ## Properties
 

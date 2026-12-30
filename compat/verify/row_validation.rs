@@ -1,5 +1,5 @@
 //! F102: first rejected compact row, including competing failures on the same row.
-use super::{check, prefix, validate, walk};
+use super::{component_check, prefix, validate, walk};
 use std::cmp::Ordering;
 use vstd::prelude::*;
 
@@ -93,14 +93,14 @@ pub(super) fn step(prev: Row, row: Row, saved: usize, level: usize, sparse: bool
             walk(row.path@, 0, 0, 0) == Ok((end, depth)) && seen == (sparse || row.mode == 0o040000),
     },
 {
-    proof { super::replay(prev.path@, 0, 0, 0, saved, level, Seq::empty()); }
+    proof { component_check::replay(prev.path@, 0, 0, 0, saved, level, Seq::empty()); }
     let (order, shared, starts) = compare(prev.path, row.path, saved);
     if row.path.is_empty() {
         if !prev.path.is_empty() { return Err(Error::Unnamed); }
     } else if !validate::ordered(order, Some(prev.bits), row.bits) {
         return Err(Error::Order);
     }
-    let (end, depth) = match check(prev.path, row.path, saved, level, shared) {
+    let (end, depth) = match component_check::check(prev.path, row.path, saved, level, shared) {
         Ok(pair) => pair,
         Err(validate::Failure::Depth) => return Err(Error::Depth),
         Err(validate::Failure::Invalid) => return Err(Error::Component),
@@ -118,15 +118,15 @@ spec fn previous<'a>(rows: Seq<Row<'a>>, initial: Row<'a>, i: int) -> Row<'a> {
     if i == 0 { initial } else { rows[i-1] }
 }
 
-spec fn trees(rows: Seq<Row>, n: int) -> bool {
+pub(super) closed spec fn trees(rows: Seq<Row>, n: int) -> bool {
     exists|k: int| 0 <= k < n && #[trigger] rows[k].mode == 0o040000
 }
 
-spec fn issue(rows: Seq<Row>, initial: Row, i: int) -> Option<Error> {
+pub(super) closed spec fn issue(rows: Seq<Row>, initial: Row, i: int) -> Option<Error> {
     failure(previous(rows, initial, i), rows[i], trees(rows, i))
 }
 
-fn scan<'a>(rows: &[Row<'a>], initial: Row<'a>) -> (ret: Result<bool, (usize, Error)>)
+pub(super) fn scan<'a>(rows: &[Row<'a>], initial: Row<'a>) -> (ret: Result<bool, (usize, Error)>)
     requires initial.path.len() == 0,
     ensures match ret {
         Err((i, e)) => i < rows.len() && issue(rows@, initial, i as int) == Some(e) &&

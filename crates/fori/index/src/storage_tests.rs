@@ -728,6 +728,49 @@ fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<
 }
 
 #[test]
+fn split_stage_order_competes_with_the_last_name_budget() -> Result<()> {
+    use fori_core::Reason;
+
+    // The inputs are independently valid. A stage-zero base entry and a
+    // stage-two addition compare unequal, but cannot coexist after merging.
+    let paths: Vec<_> = (b'a'..=b'o')
+        .map(|last| {
+            let mut path = vec![b'x'; 1050];
+            path.push(last);
+            path
+        })
+        .collect();
+    let originals: Vec<_> = paths.iter().step_by(2).map(|p| (p.as_slice(), 0)).collect();
+    let base = Index::<Sha1>::parse(encoded(4, &originals)?)?;
+    for tie in [0, 14] {
+        let mut additions: Vec<_> = paths.iter().skip(1).step_by(2).map(|p| (p.as_slice(), 0)).collect();
+        additions.insert(tie / 2, (paths[tie].as_slice(), 2));
+        let mut delta = encoded(4, &additions)?;
+        delta.truncate(delta.len() - Sha1::LEN);
+        delta.extend_from_slice(b"link\0\0\0\x14");
+        delta.extend_from_slice(base.checksum().as_bytes());
+        // One empty suffix saves one byte on disk. The first fifteen names
+        // fit, but the sixteenth exceeds the resulting budget by eight bytes.
+        let body = 12 + 16 * 62 + 1050 + 15 * 3 + 2;
+        assert_eq!(16 * paths[0].len(), 8 * body + 8);
+        for retained in [b"".as_slice(), b"TREE\0\0\0\0"] {
+            let mut bytes = delta.clone();
+            bytes.extend_from_slice(retained);
+            encode::finish::<Sha1>(&mut bytes, 0, true)?;
+            let index = Index::<Sha1>::parse(bytes)?;
+            let error = index.expand_split(&base).err().ok_or_else(bad)?;
+            if tie == 14 && retained.is_empty() {
+                assert!(matches!(error.reason(), Reason::Unsupported(msg)
+                    if msg == "expanded index names exceed storage limit"));
+            } else {
+                assert!(matches!(error.reason(), Reason::Corrupt(msg) if msg == "unordered index entries"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compressed_names_charge_the_full_arena_up_to_the_last_byte() -> Result<()> {
     use fori_core::Reason;
 

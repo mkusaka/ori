@@ -2,6 +2,7 @@
 use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, forward, origins, range, row,
     envelope, merged_reader as reader, name, reparsed, sections, slot, stat_words, storage, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
+use super::row_validation::{self as policy, Row};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
 verus! {
@@ -538,8 +539,20 @@ proof fn locate(body: Seq<u8>, before: Seq<u8>, bytes: Seq<u8>, prior: &[u8], e:
     assert(names.subrange(span.name as int, span.name + span.len) =~= e.path@);
 }
 
-fn project(body: &[u8], names: &[u8], width: u8, span: storage::Span, valid: bool, entry: Ghost<Disk>)
+// F114: policy must see the projected replacement metadata and inherited path.
+spec fn represents(row: Row, e: Disk) -> bool {
+    row.path@ == e.path@ && row.mode == e.data.stat.1 &&
+        reader::persisted(row.bits, row.extra, e.data.flags, e.stage)
+}
+
+spec fn sourced(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: int, row: Row) -> bool {
+    exists|e: Disk| from(x, slots, cuts, i, e) && #[trigger] represents(row, e)
+}
+
+fn project<'a>(body: &[u8], names: &'a [u8], width: u8, span: storage::Span, valid: bool, entry: Ghost<Disk>)
+    -> (r: Row<'a>)
     requires points(body@, names@, width, span, entry@),
+    ensures represents(r, entry@), r.bits == span.bits, r.extra == span.extra,
 {
     proof { reveal(points); }
     let ghost e = entry@;
@@ -554,22 +567,78 @@ fn project(body: &[u8], names: &[u8], width: u8, span: storage::Span, valid: boo
     assert(flags.intent_to_add == e.data.flags.intent_to_add && flags.skip_worktree == e.data.flags.skip_worktree);
     let stage = super::validate::stage(span.bits);
     assert(stage == e.stage);
+    Row { path, bits: span.bits, extra: span.extra, mode }
 }
 
-fn inspect(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span], valid: bool,
-    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>)
+fn inspect<'a>(body: &[u8], names: &'a [u8], width: u8, spans: &[storage::Span], valid: bool,
+    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>) -> (rows: Vec<Row<'a>>)
     requires table(x@, slots@, cuts@, body@, names@, width, spans@),
+    ensures rows.len() == spans.len(),
+        forall|j: int| 0 <= j < rows.len() ==> sourced(x@, slots@, cuts@, j, #[trigger] rows@[j]),
 {
+    let mut rows = Vec::new();
     let mut i = 0usize;
     while i < spans.len()
-        invariant i <= spans.len(), table(x@, slots@, cuts@, body@, names@, width, spans@),
+        invariant i == rows.len() <= spans.len(), table(x@, slots@, cuts@, body@, names@, width, spans@),
+            forall|j: int| 0 <= j < i ==> sourced(x@, slots@, cuts@, j, #[trigger] rows@[j]),
         decreases spans.len() - i,
     {
         assert(located(x@, slots@, cuts@, body@, names@, width, spans@, i as int));
         let ghost e = choose|e: Disk| from(x@, slots@, cuts@, i as int, e) &&
             #[trigger] points(body@, names@, width, spans@[i as int], e);
-        project(body, names, width, spans[i], valid, Ghost(e));
+        let row = project(body, names, width, spans[i], valid, Ghost(e));
+        assert(sourced(x@, slots@, cuts@, i as int, row));
+        rows.push(row);
         i += 1;
+    }
+    rows
+}
+
+enum Stop { Policy(usize, policy::Error), Limit(usize) }
+
+spec fn clean_prefix(rows: Seq<Row>, first: Row, n: int) -> bool {
+    forall|j: int| 0 <= j < n ==> #[trigger] policy::issue(rows, first, j) is None
+}
+
+// Storage produced exactly the rows preceding its first refusal. A policy
+// error on any of those rows wins; at the refused ordinal no policy runs.
+fn decide<'a>(rows: &[Row<'a>], first: Row<'a>, total: usize) -> (r: Result<bool, Stop>)
+    requires first.path.len() == 0, rows.len() <= total,
+    ensures match r {
+        Err(Stop::Policy(i, err)) => i < rows.len() && clean_prefix(rows@, first, i as int) &&
+            policy::issue(rows@, first, i as int) == Some(err),
+        Err(Stop::Limit(i)) => i == rows.len() < total && clean_prefix(rows@, first, i as int),
+        Ok(seen) => rows.len() == total && clean_prefix(rows@, first, total as int) &&
+            seen == policy::trees(rows@, total as int),
+    },
+{
+    match policy::scan(rows, first) {
+        Err((i, err)) => Err(Stop::Policy(i, err)),
+        Ok(seen) => if rows.len() < total { Err(Stop::Limit(rows.len())) } else { Ok(seen) },
+    }
+}
+
+fn validate_prefix(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span], total: usize, limit: usize,
+    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>)
+    requires table(x@, slots@, cuts@, body@, names@, width, spans@), spans.len() <= total,
+        spans.len() < total ==> refused(x@, slots@, cuts@, spans.len(), names@, limit),
+{
+    let rows = inspect(body, names, width, spans, false, x, slots, cuts);
+    let first = Row { path: &[], bits: 0, extra: 0, mode: 0 };
+    match decide(rows.as_slice(), first, total) {
+        Err(Stop::Policy(i, err)) => {
+            assert(i < total && clean_prefix(rows@, first, i as int));
+            assert(sourced(x@, slots@, cuts@, i as int, rows@[i as int]));
+            assert(policy::issue(rows@, first, i as int) == Some(err));
+        },
+        Err(Stop::Limit(i)) => {
+            assert(i < total && refused(x@, slots@, cuts@, i, names@, limit));
+            assert(clean_prefix(rows@, first, i as int));
+        },
+        Ok(seen) => {
+            assert(rows.len() == total && clean_prefix(rows@, first, total as int));
+            assert(seen == policy::trees(rows@, total as int));
+        },
     }
 }
 
@@ -718,7 +787,7 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
                         assert(spans.len() == i);
                     },
                 }
-                inspect(decoded.body, names.as_slice(), size, spans.as_slice(), false,
+                validate_prefix(decoded.body, names.as_slice(), size, spans.as_slice(), total, limit,
                     Ghost(x), Ghost(slots@), Ghost(cuts@));
             } else { assert(decoded.body.len() > u32::MAX); }
         }

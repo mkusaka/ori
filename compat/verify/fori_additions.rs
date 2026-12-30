@@ -35,6 +35,13 @@ mod arena;
 mod storage;
 #[path = "../../crates/fori/index/src/layout/validate.rs"]
 mod validate;
+#[path = "../../crates/fori/index/src/layout/components.rs"]
+mod components;
+#[path = "../../crates/fori/index/src/layout/prefix.rs"]
+mod prefix;
+use components::walk;
+mod component_check;
+mod row_validation;
 #[path = "../../crates/fori/index/src/layout/header.rs"]
 mod header;
 #[path = "../../crates/fori/index/src/layout/name.rs"]
