@@ -74,7 +74,7 @@ def files(folder, n, prefix=""):
 
 def environment(root):
     # Only this run's launcher may select the service log cleared before each arm.
-    for key in ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON'):
+    for key in ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON', 'FORI_TRACE_PACK_RANGES'):
         os.environ.pop(key, None)
     os.environ.update(
         HOME=str(root),
@@ -427,7 +427,7 @@ FETCH_PHASES = {
 }
 
 
-def fetch_visits(events, boundary=None):
+def fetch_visits(events, boundary=None, ranges=None):
     # The server and its helpers may append events before the client flushes.
     root = None
     phases = []
@@ -458,6 +458,10 @@ def fetch_visits(events, boundary=None):
                     raise ValueError('invalid fetch phase')
                 phases.append([label, round(seconds * 1e6)])
                 active = None
+        if (ranges is not None and event['event'] == 'data' and category == 'odb'
+                and event.get('thread') == 'main' and active in ('walk_objects', 'boundary_parse')
+                and event.get('key') in ('boundary_pack', 'pack_window', 'pack_ordered')):
+            ranges.append((active, event['key'], event['value']))
         if event['event'] == 'data' and category == 'odb' and event.get('key') == 'collision_index_bytes':
             value = event['value']
             if not str(value).isdecimal() or not 65536 < int(value) <= 1048576:
@@ -486,15 +490,17 @@ def fetch_visits(events, boundary=None):
     return visits
 
 
-def fetch_probe(cmd, stream, root, row, **extra):
+def fetch_probe(cmd, stream, root, row, *, ranges=None, **extra):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         trace = Path(tmp).resolve() / 'events'
         env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_EVENT_NESTING='20', **extra)
         env.pop('GIT_TRACE2_PARENT_SID', None)
+        if ranges is not None:
+            env['FORI_TRACE_PACK_RANGES'] = '1'
         result = sp.run(cmd, stdin=stream, capture_output=True, env=env)
         if not result.returncode:
             with trace.open('rb') as events:
-                row['closure_objects'] = fetch_visits(events, row)
+                row['closure_objects'] = fetch_visits(events, row, ranges)
         return result
 
 

@@ -137,6 +137,24 @@ def phase_report(rows):
         print(f'- {label}: {phases}')
 
 
+def rank_fetch_phases(jobs):
+    # Compare like paths only. A retry or a kept pack has different work.
+    expected = ('verify_received', 'install_loose', 'negative_trees', 'walk_objects',
+                'boundary_lookup', 'boundary_sort', 'boundary_parse')
+    for name in sorted(set().union(*jobs)):
+        if '/fetch-ssh-little/' not in name:
+            continue
+        traces = [job[name].get('fetch_phases_us', []) for job in jobs if name in job]
+        if not any(traces):
+            continue
+        if any(tuple(key for key, _ in trace) != expected for trace in traces):
+            print(f'{name}: no phase ranking (missing or different execution paths)')
+            continue
+        medians = [(statistics.median(us for _, us in phase), phase[0][0]) for phase in zip(*traces)]
+        print(f'{name}: {len(traces)} separate Trace2 probes, median µs by phase (not removable time): '
+              + ', '.join(f'{key} {us:g}' for us, key in sorted(medians, reverse=True)))
+
+
 def estimates(jobs, rng):
     panels = {}
     for name in sorted(set().union(*jobs)):
@@ -204,6 +222,7 @@ def transfer(root):
     run, files = archives(root, 'transfer-profile-', expected)
     rows = {}
     evidence = set()
+    overlaps = set()
     for path, size in zip(files, expected.values()):
         missing = {(op, side) for op in transfer_profile.operations(size) for side in ('git', 'fori')}
         job = json.loads(join.read_archive(path, f'transfer-{size}.json'))
@@ -221,6 +240,10 @@ def transfer(root):
         model(job)
         for row in job:
             receiver(row)  # Check both clients, even for unmatched CPU models.
+            if (row['op'], row['client']) == ('fetch-ssh-little', 'fori'):
+                overlaps.add('pack_overlap' in row)
+            elif 'pack_overlap' in row:
+                raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
                 reads = row.get('receiver_pread', {})
                 parts = [reads[k] for k in ('.pack', '.idx') if k in reads]
@@ -228,7 +251,7 @@ def transfer(root):
                 preads = row['calls'].get('pread64', 0)
                 if type(preads) is not int or preads < sum(p['calls'] for p in parts):
                     raise ValueError('receiver calls exceed process preads or invalid count')
-    if len(evidence) > 1:
+    if len(evidence) > 1 or len(overlaps) > 1:
         raise ValueError('inconsistent receiver evidence across fetch rows')
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for arms in rows.values() for _, row in arms.values()))
     return run, rows
@@ -272,9 +295,40 @@ def read_parts(part, field, minimum, label):
     return summary, f'{within}/{residual - within}'
 
 
+def overlap_report(row):
+    summary = row['pack_overlap']
+    streams = summary.get('streams') if isinstance(summary, dict) else None
+    names = ('walk', 'ordered', 'base')
+    if not isinstance(streams, dict) or set(streams) != set(names):
+        raise ValueError('invalid pack streams')
+    groups = ('walk', 'ordered', 'base', 'walk+ordered', 'walk+base', 'ordered+base', 'walk+ordered+base')
+    coverage = summary.get('coverage')
+    if (not isinstance(coverage, dict) or not coverage.keys() <= set(groups)
+            or any(type(n) is not int or n <= 0 for n in coverage.values())):
+        raise ValueError('invalid pack coverage')
+    fields = []
+    for name in names:
+        stats = streams[name]
+        if not isinstance(stats, dict):
+            raise ValueError('invalid pack stream counts')
+        calls, size = stats.get('calls'), stats.get('bytes')
+        union = sum(n for key, n in coverage.items() if name in key.split('+'))
+        if (type(size) is not int or not possible(calls, size, size - union)
+                or not calls <= size <= calls * 65536):
+            raise ValueError('invalid pack stream counts')
+        if name == 'ordered' and (not calls or row.get('boundary_scan_reads') != [calls]
+                                  or row.get('boundary_scan_bytes') != [size]):
+            raise ValueError('pack stream disagrees with boundary scan')
+        fields.append(f'{name} {calls}/{size}/{size - union}')
+    shared = [f'{key} {coverage.get(key, 0)}' for key in groups if '+' in key]
+    return ', '.join(fields) + '; exclusive overlaps B: ' + ', '.join(shared)
+
+
 def receiver(row):
     visits = join.closure_visits(row)
     check_phases(row)
+    if 'pack_overlap' in row:
+        overlap_report(row)
     if 'closure_reused_lookups' in row:
         visits += ' (reused lookups: ' + ' + '.join(map(str, row['closure_reused_lookups'])) + ')'
     if 'collision_index_bytes' in row:
@@ -319,6 +373,11 @@ def compare_transfer(before, after, *, counts_only=False):
         calls = ' → '.join(str(r['calls'].get('pread64', 0)) for r in (old, new))
         fields = '|'.join(f'{a} → {b}' for a, b in zip(receiver(old), receiver(new)))
         print(f'|{name}|{timing}{calls}|{fields}|')
+    for name in sorted(before):
+        for side, rows in [('old', before), ('new', after)]:
+            row = rows[name]['fori'][1]
+            if 'pack_overlap' in row:
+                print(f'\n{side} {name} pack probe calls/B/within-stream repeats B: {overlap_report(row)}')
     if not counts_only:
         phase_report((f'{side} {name}', rows[name]['fori'][1])
                      for side, rows in [('old', before), ('new', after)] for name in sorted(before))
@@ -364,6 +423,7 @@ def by_cpu(before, after, transfer):
             for label, jobs in [('Before', old), ('After', new)]:
                 print(label)
                 join.service_report(jobs)
+                rank_fetch_phases(jobs)
     if unmatched:
         compare_transfer({k: before[k] for k in unmatched}, after, counts_only=True)
 

@@ -140,6 +140,11 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             }
             // Never expose trailer bytes or growth past the pinned end.
             w.bytes.truncate(usize::try_from(self.region.end - start).unwrap_or(usize::MAX));
+            if super::trace_ranges()
+                && let Some(pack) = w.pack
+            {
+                fori_core::trace::number("odb", "pack_window", format_args!("{pack} {start} {}", w.bytes.len()));
+            }
             w.start = start;
             let offset = (pos - start) as usize;
             if offset == 0 || offset < w.bytes.len() {

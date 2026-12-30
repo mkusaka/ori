@@ -431,13 +431,26 @@ fn payload(source: &Repo, width: usize, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn
 
 #[test]
 fn boundary_delta_prefix_can_extend_past_read_ahead() -> Test {
-    fn check<H: HashKind>() -> Test {
+    fn check<H: HashKind>(forward: bool) -> Test {
         use fori_core::{FileDigest, hash_object};
         let source = Repo::new::<H>("prefix-source")?;
         let repo = Repo::new::<H>("prefix-target")?;
-        let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x31".to_vec();
+        let tip = hash_object::<H>(ObjectKind::Blob, b"ab")?;
+        let child = hash_object::<H>(ObjectKind::Blob, b"abc")?;
+        let mut pack = b"PACK\0\0\0\x02\0\0\0".to_vec();
+        if forward {
+            // Reach the requested delta through a forward REF before its
+            // ordered turn. Its prefix starts in the borrowed buffer.
+            pack.extend([3, 0x76]);
+            pack.extend_from_slice(tip.as_bytes());
+            pack.extend(payload(&source, H::LEN, &[2, 3, 0x90, 2, 1, b'c'])?);
+        } else {
+            pack.push(2);
+        }
+        let base = pack.len();
+        pack.push(0x31);
         pack.extend(payload(&source, H::LEN, b"a")?);
-        let distance = u8::try_from(pack.len() - 12)?;
+        let distance = u8::try_from(pack.len() - base)?;
         pack.extend([0x66, distance]);
         let compressed = payload(&source, H::LEN, &[1, 2, 0x90, 1, 1, b'b'])?;
         let (zlib, body) = compressed.split_at(2);
@@ -451,8 +464,10 @@ fn boundary_delta_prefix_can_extend_past_read_ahead() -> Test {
         let checksum = hash.finish();
         pack.extend_from_slice(checksum.as_bytes());
         repo.git(&["index-pack", "--strict", "--stdin"], &pack);
-        let tip = hash_object::<H>(ObjectKind::Blob, b"ab")?;
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        if forward {
+            assert_eq!(store.packed_blob_headers(&[child, tip])?, Some(3));
+        }
         assert_eq!(store.packed_blob_headers(&[tip])?, Some(2));
         assert_eq!(store.reader().stored_header(&tip)?, (ObjectKind::Blob, 2));
         drop(store);
@@ -463,12 +478,19 @@ fn boundary_delta_prefix_can_extend_past_read_ahead() -> Test {
         fs::remove_file(&path)?;
         fs::write(path, pack)?;
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        if forward {
+            assert_eq!(store.packed_blob_headers(&[child])?, Some(3));
+            assert!(store.packed_blob_headers(&[child, tip]).is_err());
+        }
         assert!(store.packed_blob_headers(&[tip]).is_err());
         assert!(store.reader().stored_header(&tip).is_err());
         Ok(())
     }
-    check::<Sha1>()?;
-    check::<Sha256>()
+    for forward in [false, true] {
+        check::<Sha1>(forward)?;
+        check::<Sha256>(forward)?;
+    }
+    Ok(())
 }
 
 #[test]
