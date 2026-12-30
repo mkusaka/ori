@@ -787,6 +787,10 @@ def base_sort(r):
     yield step('branch', fmt + '|%(*ahead-behind:HEAD)')
     yield step('for-each-ref', '--sort=is-base:HEAD^{tree}')
     yield step('refs', 'list', '--sort=ahead-behind:HEAD^{tree}')
+    r.setup('tag', '-am', 'tree', 'treetag', 'HEAD^{tree}')
+    yield step('for-each-ref', '--sort=is-base:treetag')
+    yield step('tag', '-d', '--sort=ahead-behind:treetag', 'root')
+    yield step('show-ref', '--verify', 'refs/tags/root')
 
 
 def sort_validation(r):
@@ -1144,6 +1148,66 @@ do
 done
 ''')
     yield step('branch', '-m', 'main', 'moved')
+
+
+def column_guards(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('config', 'branch.side.description', 'keep this')
+    r.setup('tag', '--create-reflog', 'release')
+    config = r.cwd / '.git/config'
+    original = config.read_bytes()
+    for command, name, ref in [('branch', 'side', 'refs/heads/side'), ('tag', 'release', 'refs/tags/release')]:
+        key = 'column.' + command
+        for setting in ('column.ui=bad', key, key + '=row,broken,dense'):
+            yield step('-c', setting, command, '-d', name)
+            yield step('-c', setting, command, '--no-column', '-l')
+        yield step('-c', key + '=bad', command, '--column=always', 'new')
+        yield step('-c', key + '=bad', command, '--unknown')
+        config.write_bytes(original + b'\n[column]\n\tui = row,broken,dense\n\tui = never\n')
+        yield step(command, '-d', name)
+        config.write_bytes(original)
+        yield step('show-ref', '--verify', ref)
+        yield step('reflog', 'show', ref)
+    yield step('config', 'get', 'branch.side.description')
+    yield step('-c', 'column.tag=bad', 'branch', '--list')
+    yield step('-c', 'column.branch=bad', 'tag', '--list')
+
+
+def column_switches(r):
+    seed(r)
+    r.env['COLUMNS'] = '24'
+    for command in ('branch', 'tag'):
+        for name in ('a', 'bb', 'ccc', 'dd', 'ee', 'fff', 'gg', 'longest'):
+            r.setup(command, name)
+        for options in [('--column=row', '--column=dense'), ('--column=dense', '--column=row'),
+                        ('--column=row', '--no-column', '--column'), ('--colu=row', '--column=nodense'),
+                        ('--column=plain', '--column'), ('--column=never', '--column=column'),
+                        ('--column=row,dense', '--column=never'), ('--column=auto', '--column=row'),
+                        ('--column=row,wrong,dense',), ('--column=always,,  wrong  ', '--no-column'),
+                        ('--column=row\tdense',), ('--no-column=always',)]:
+            yield step(command, '--list', *options)
+        conflict = '-v' if command == 'branch' else '-n0'
+        yield step(command, '--list', '--column=row', '--no-column', conflict)
+        yield step(command, '--list', '--no-column', '--column=plain', conflict)
+        yield step('-c', 'column.ui=row', '-c', 'column.' + command + '=dense', command, '-l')
+        yield step('-c', 'column.ui=always', command, '-l', conflict)
+    yield step('branch', '--column=row', 'new')
+    yield step('branch', '--column', '-v', '-D', 'new')
+    yield step('branch', '--column=bad', '-D', 'new')
+    yield step('branch', '--column', '--no-column', '-v', '-D', 'new')
+
+
+def column_records(r):
+    seed(r)
+    r.env['COLUMNS'] = '24'
+    for command in ('tag', 'branch'):
+        for name in ('a', 'bb', 'ccc', 'longest'):
+            r.setup(command, name)
+        for suffix in ('%00hidden', '%0aX', '%0d', '%0d%0aX', '%0a', '%00X%0aY%00Z'):
+            yield step(command, '-l', '--column=row', '--format=%(refname:strip=2)' + suffix)
+        yield step(command, '-l', '--column=plain', '--format=%(refname:strip=2)%00hidden')
+        yield step(command, '-l', '--no-column', '--format=%(refname:strip=2)%00visible')
 
 
 def tag_filter_order(r):
@@ -2789,6 +2853,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.prune-prepared': lambda r: pack_hooks(r, b'prune-prepared'),
          'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
          'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
+         'names.column-guards': column_guards, 'names.column-switches': column_switches,
+         'names.column-records': column_records,
          'names.tag-filter-order': tag_filter_order, 'names.tag-sort-actions': tag_sort_actions,
          'names.tag-display-actions': tag_display_actions, 'names.strip-fields': strip_fields,
          'names.tag-sort-values': tag_sort_values,

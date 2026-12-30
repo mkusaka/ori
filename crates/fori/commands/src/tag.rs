@@ -25,7 +25,7 @@ struct Options<'a> {
     log: bool,
     delete: bool,
     lines: Option<i32>,
-    column: Option<&'a [u8]>,
+    columns: crate::refs::Columns,
     sorts: Vec<Vec<u8>>,
 }
 
@@ -62,7 +62,7 @@ fn execute<H: HashKind>(
     if (mode.is_some() || listing) && (opt.force || opt.annotate) {
         return usage_error();
     }
-    let columns = if listing { opt.columns(ctx)? } else { None };
+    let columns = if listing { opt.columns.finish(opt.lines.map(|_| "-n"))? } else { None };
     // Git validates sort keys in every mode, but only after resets and mode conflicts.
     let sorts = opt.sorts.iter().map(|spec| for_each_ref::Sort::parse(spec)).collect::<Result<Vec<_>>>()?;
     if listing {
@@ -219,16 +219,6 @@ impl Listing {
         };
         for_each_ref::object::message_lines(msg, self.lines, line);
         Ok(())
-    }
-}
-
-impl Options<'_> {
-    fn columns(&self, ctx: &Context<'_>) -> Result<Option<crate::column::Mode>> {
-        let mode = crate::column::Mode::listing(&ctx.repo.config, b"tag", self.column)?;
-        if self.lines.is_some() && self.column.is_some() && mode.is_some() {
-            return Err(Error::invalid("options '--column' and '-n' cannot be used together"));
-        }
-        Ok(mode.filter(|_| self.lines.is_none()))
     }
 }
 

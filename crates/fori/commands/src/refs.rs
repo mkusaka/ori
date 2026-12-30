@@ -7,6 +7,66 @@ use fori_refs::RefName;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 pub(crate) use verify::verify as verify_stores;
 
+pub(super) fn config_error(ctx: &Context<'_>, index: usize, source: &fori_repo::Source, key: &[u8]) -> Error {
+    let key = String::from_utf8_lossy(key);
+    if let (Some(file), Some(line)) = (&source.file, ctx.repo.config.entry_line(index)) {
+        let file = ctx.repo.layout.worktree.as_ref().and_then(|root| file.strip_prefix(root).ok()).unwrap_or(file);
+        return Error::invalid(format!("bad config variable '{key}' in file '{}' at line {line}", file.display()));
+    }
+    Error::invalid(format!("unable to parse '{key}' from command-line config"))
+}
+
+#[derive(Default)]
+pub(super) struct Columns {
+    mode: crate::column::Mode,
+    explicit: bool,
+}
+
+impl Columns {
+    pub(super) fn configure(
+        &mut self,
+        ctx: &Context<'_>,
+        index: usize,
+        source: &fori_repo::Source,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        let name = String::from_utf8_lossy(key);
+        let Some(value) = value else {
+            eprintln!("error: missing value for '{name}'");
+            return Err(config_error(ctx, index, source, key));
+        };
+        if !self.apply(value) {
+            eprintln!("error: invalid {name} mode {}", String::from_utf8_lossy(value));
+            return Err(config_error(ctx, index, source, key));
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, style: &[u8]) -> bool {
+        if let Err(rest) = self.mode.reference(style, self.explicit) {
+            eprintln!("error: unsupported option '{}'", String::from_utf8_lossy(rest));
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn option(&mut self, style: &[u8]) -> bool {
+        self.explicit = true;
+        self.apply(style)
+    }
+
+    pub(super) fn finish(&self, conflict: Option<&str>) -> Result<Option<crate::column::Mode>> {
+        if let Some(flag) = conflict {
+            if self.explicit && self.mode.enabled() {
+                return Err(Error::invalid(format!("options '--column' and '{flag}' cannot be used together")));
+            }
+            return Ok(None);
+        }
+        Ok(self.mode.enabled().then_some(self.mode))
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match args.split_first() {
         Some((cmd, tail)) if cmd == "verify" => verify::run(ctx, tail),

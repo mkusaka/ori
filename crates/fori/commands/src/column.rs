@@ -60,18 +60,24 @@ impl Mode {
             .map_err(output_error)
     }
     fn set(&mut self, input: &[u8]) -> Result<()> {
+        self.parse_mode(input, false).map_err(|_| Error::invalid("invalid column mode"))
+    }
+    pub(crate) fn reference<'a>(&mut self, input: &'a [u8], explicit: bool) -> std::result::Result<(), &'a [u8]> {
+        self.enabled |= explicit;
         self.parse_mode(input, false)
     }
     pub(crate) fn status(&mut self, input: &[u8], explicit: bool) -> Result<()> {
         self.enabled |= explicit;
-        self.parse_mode(input, true)
+        self.parse_mode(input, true).map_err(|_| Error::invalid("invalid column mode"))
     }
-    fn parse_mode(&mut self, input: &[u8], status: bool) -> Result<()> {
+    fn parse_mode<'a>(&mut self, mut input: &'a [u8], status: bool) -> std::result::Result<(), &'a [u8]> {
         let mut active = None;
         let mut layout = None;
         let separator = |b: &u8| matches!(b, b' ' | b',') || status && b.is_ascii_whitespace();
-        for part in input.split(separator).filter(|s| !s.is_empty()) {
-            match part {
+        while !input.is_empty() {
+            let mut parts = input.splitn(2, separator);
+            match parts.next().unwrap_or_default() {
+                b"" => (),
                 b"always" => active = Some(true),
                 b"never" => active = Some(false),
                 b"auto" => active = Some(io::stdout().is_terminal()),
@@ -81,8 +87,9 @@ impl Mode {
                 b"plain" => layout = Some(Layout::Plain),
                 b"dense" => self.dense = true,
                 b"nodense" => self.dense = false,
-                _ => return Err(Error::invalid("invalid column mode")),
+                _ => return Err(input),
             }
+            input = parts.next().unwrap_or_default();
         }
         if let Some(layout) = layout {
             self.layout = layout;

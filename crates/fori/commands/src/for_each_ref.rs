@@ -1162,7 +1162,21 @@ fn list<H: HashKind>(
             continue;
         }
         if let Some((_, lines)) = &mut columns {
-            lines.push(std::mem::take(&mut line));
+            // Tag feeds newline-delimited output to column; branch passes one C string per ref.
+            if q.tags.is_some() && line.contains(&b'\n') {
+                for part in line.split(|&b| b == b'\n') {
+                    let part = part.strip_suffix(b"\r").unwrap_or(part);
+                    lines.push(part.split(|&b| b == 0).next().unwrap_or_default().to_vec());
+                }
+            } else {
+                if q.tags.is_some() && line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if let Some(nul) = line.iter().position(|&b| b == 0) {
+                    line.truncate(nul);
+                }
+                lines.push(std::mem::take(&mut line));
+            }
         } else {
             line.push(b'\n');
             ctx.out.write_all(&line).map_err(crate::output_error)?;

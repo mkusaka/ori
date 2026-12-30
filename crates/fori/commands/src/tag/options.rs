@@ -98,24 +98,18 @@ impl Mode {
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opt = Options::default();
-    let config = &ctx.repo.config;
-    for value in config.all("tag.sort") {
-        let Some(value) = value else {
-            eprintln!("error: missing value for 'tag.sort'");
-            if let Some((i, (source, _, _))) =
-                config.entries().enumerate().find(|(_, (_, key, v))| *key == b"tag.sort" && v.is_none())
-                && let (Some(file), Some(line)) = (&source.file, config.entry_line(i))
-            {
-                let file =
-                    ctx.repo.layout.worktree.as_ref().and_then(|root| file.strip_prefix(root).ok()).unwrap_or(file);
-                return Err(Error::invalid(format!(
-                    "bad config variable 'tag.sort' in file '{}' at line {line}",
-                    file.display()
-                )));
+    for (index, (source, key, value)) in ctx.repo.config.entries().enumerate() {
+        match key {
+            b"column.ui" | b"column.tag" => opt.columns.configure(ctx, index, source, key, value)?,
+            b"tag.sort" => {
+                let Some(value) = value else {
+                    eprintln!("error: missing value for 'tag.sort'");
+                    return Err(crate::refs::config_error(ctx, index, source, key));
+                };
+                opt.sorts.push(value.to_vec());
             }
-            return Err(Error::invalid("unable to parse 'tag.sort' from command-line config"));
-        };
-        opt.sorts.push(value.to_vec());
+            _ => (),
+        }
     }
     let mut mode = Mode::default();
     let mut filters = for_each_ref::TagFilters::<H>::default();
@@ -263,11 +257,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             b"ignore-case" => filters.ignore_case = enabled,
             b"column" => {
                 let style = if enabled { value.unwrap_or(b"always") } else { b"never" };
-                if crate::column::Mode::listing(&ctx.repo.config, b"tag", Some(style)).is_err() {
-                    eprintln!("error: unsupported option '{}'", String::from_utf8_lossy(style));
+                if !opt.columns.option(style) {
                     return Ok(ExitStatus::Usage);
                 }
-                opt.column = Some(style);
             }
             // A negated filename supplies no new path; an earlier -F still applies.
             b"file" => (),

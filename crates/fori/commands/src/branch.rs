@@ -255,17 +255,39 @@ fn usage_error() -> Result<ExitStatus> {
     Ok(ExitStatus::Usage)
 }
 
+fn column_option(arg: &[u8]) -> Option<&[u8]> {
+    let long = arg.strip_prefix(b"--")?;
+    let key = long.split(|&b| b == b'=').next()?;
+    let name = key.strip_prefix(b"no-").unwrap_or(key);
+    // Shorter prefixes also match --color.
+    (name.starts_with(b"colu") && b"column".starts_with(name)).then_some(long)
+}
+
+fn set_column(columns: &mut crate::refs::Columns, long: &[u8]) -> Result<bool> {
+    let Some((_, enabled)) = crate::options::long_option(long, &[b"column"])? else { return Ok(false) };
+    let value = long.splitn(2, |&b| b == b'=').nth(1);
+    if !enabled && value.is_some() {
+        eprintln!("error: option `no-column' takes no value");
+        return Ok(false);
+    }
+    Ok(columns.option(if enabled { value.unwrap_or(b"always") } else { b"never" }))
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    for value in ctx.repo.config.all("branch.autosetuprebase") {
-        if !matches!(value, Some(b"never" | b"local" | b"remote" | b"always")) {
-            return Err(Error::invalid("malformed value for branch.autosetuprebase"));
+    let mut columns = crate::refs::Columns::default();
+    for (index, (source, key, value)) in ctx.repo.config.entries().enumerate() {
+        match key {
+            b"column.ui" | b"column.branch" => columns.configure(ctx, index, source, key, value)?,
+            b"branch.autosetuprebase" if !matches!(value, Some(b"never" | b"local" | b"remote" | b"always")) => {
+                return Err(Error::invalid("malformed value for branch.autosetuprebase"));
+            }
+            _ => (),
         }
     }
     if change::handles(args) {
-        return change::run(ctx, args);
+        return change::run(ctx, args, columns);
     }
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
-    let mut columns = None;
     let mut forks = Vec::new();
     let mut forwarded = Vec::new();
     let mut patterns = Vec::new();
@@ -359,9 +381,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             | b"--no-create-reflog" => (),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
-            b"--column" => columns = Some(b"always".as_slice()),
-            b"--no-column" => columns = Some(b"never".as_slice()),
-            _ if key == b"--column" => columns = value,
+            _ if let Some(long) = column_option(bytes) => {
+                if !set_column(&mut columns, long)? {
+                    return Ok(ExitStatus::Usage);
+                }
+            }
             _ if key == b"--abbrev" => {
                 let Some(width) = crate::show_ref::Abbrev::parse(value.unwrap_or_default()) else {
                     eprintln!("error: option `abbrev' expects a numerical value");
@@ -462,13 +486,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         // Current-branch display validates filter targets, but never renders or sorts rows.
         forwarded.extend([OsString::from("--no-sort"), OsString::from("--no-format")]);
     }
-    opts.columns = crate::column::Mode::listing(&ctx.repo.config, b"branch", columns)?;
-    if opts.verbose != 0 {
-        if columns.is_some() && opts.columns.is_some() {
-            return Err(Error::invalid("options '--column' and '--verbose' cannot be used together"));
-        }
-        opts.columns = None;
-    }
+    opts.columns = columns.finish((opts.verbose != 0).then_some("--verbose"))?;
     for_each_ref::branches(ctx, &forwarded, &opts)
 }
 

@@ -11,7 +11,7 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ar
     let rev = revision::display_commit(ctx, arg, store)?;
     let (id, kind) = fori_history::peel(store, rev.id, fori_history::Peel::Tags, &mut Vec::new())?;
     if kind != ObjectKind::Commit {
-        eprintln!("error: object {id} is a {}, not a commit", kind.name());
+        eprintln!("error: object {} is a {}, not a commit", rev.id, kind.name());
         return Err(Error::invalid("expected commit"));
     }
     Ok(id)

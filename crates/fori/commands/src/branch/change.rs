@@ -61,6 +61,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
             {
                 return true;
             }
+            opt if super::column_option(opt).is_some() => (),
             opt if opt.starts_with(b"--") => list = true,
             [b'-', flags @ ..] => {
                 let flags = flags.split(|&c| c == b't').next().unwrap_or_default();
@@ -108,8 +109,9 @@ struct Options<'a> {
     names: Vec<&'a [u8]>,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::refs::Columns) -> Result<ExitStatus> {
     let mut opts = Options::default();
+    let mut verbose = false;
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
@@ -173,7 +175,12 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             [b'-', b'u', target @ ..] => opts.upstream = Some(target),
             arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
             b"--quiet" => opts.quiet = true,
-            b"--verbose" if opts.delete || opts.rename || opts.copy => (),
+            b"--verbose" | b"--no-verbose" => verbose = arg == b"--verbose",
+            _ if let Some(long) = super::column_option(arg) => {
+                if !super::set_column(&mut columns, long)? {
+                    return Ok(ExitStatus::Usage);
+                }
+            }
             [b'-', flags @ ..] if !flags.is_empty() => {
                 let mut flags = flags.iter();
                 while let Some(&flag) = flags.next() {
@@ -200,7 +207,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             break;
                         }
                         b'q' => opts.quiet = true,
-                        b'v' => (),
+                        b'v' => verbose = true,
                         _ => return Err(Error::unsupported("branch option")),
                     }
                 }
@@ -225,6 +232,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.dry && opts.merged.is_empty() {
         return Err(Error::invalid("--dry-run requires --delete-merged"));
     }
+    columns.finish(verbose.then_some("--verbose"))?;
     if !opts.dry {
         ctx.repo.layout.check_ref_writer()?;
     }
