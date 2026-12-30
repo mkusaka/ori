@@ -36,6 +36,7 @@ on:
       - 'crates/fori/index/src/varint.rs'
       - 'crates/fori/index/src/bitmap/marker.rs'
       - 'crates/fori/index/src/bitmap/slot.rs'
+      - 'crates/fori/index/src/bitmap/dirty.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
