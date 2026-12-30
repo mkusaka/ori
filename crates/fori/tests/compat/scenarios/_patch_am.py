@@ -97,6 +97,39 @@ def original_peer(repo, client):
                 shutil.rmtree(repo.root / '.git/rebase-apply')
 
 
+def foreign_mail(repo, client):
+    _, head = series(repo)
+    patch = b'diff --git a/p b/p\n--- a/p\n+++ b/p\n@@ -1 +1 @@\n-base\n+changed\n'
+    letter = b'Topic\n\nAuthor: A <a@example.org>\nDate: Fri, 13 Feb 2009 23:31:30 +0000\n\n' + patch
+    repo.write('stack/first', letter)
+    repo.write('outside/second', letter)
+    (repo.root / 'stack/link').symlink_to('../outside/second')
+    (repo.root / 'stack/dir').symlink_to('../outside')
+    for member in (b'../outside/second', b'link', b'dir/second', b'missing', b'.git/config'):
+        repo.write('stack/series', b'# This series applies on GIT commit base\nfirst\n' + member + b'\n')
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['am', 'stack/series'])
+        assert code == 128 and not out and err and before == repo.state(raw=True), (member, err)
+    journal = repo.root / '.git/rebase-apply'
+    code, out, err = repo.call(client, ['am'], letter)
+    assert code == 128 and out and b'empty ident name' in err and repo.setup('show', ':p') == b'changed\n'
+    assert (journal / '0001').read_bytes() == letter
+    assert repo.call(client, ['am', '--continue'])[0] == 128 and repo.setup('rev-parse', 'HEAD') == head
+    assert repo.call(client, ['am', '--abort'])[0] == 0 and not journal.exists()
+    assert (repo.root / 'p').read_bytes() == repo.setup('show', ':p') == b'base\n'
+    hg = b'# User A <a@example.org>\n# Date 1234567890 25200\nTopic\ncontinued\n\n' + patch.replace(b'-base', b'-wrong')
+    results = []
+    for writer, reader in ((repo.git, client), (client, repo.git)):
+        assert repo.call(writer, ['am', '--patch-format=hg'], hg)[0] == 128
+        image = {p.name: p.read_bytes() for p in journal.iterdir()}
+        repo.write('p', b'resolved\n')
+        repo.setup('add', 'p')
+        assert repo.call(reader, ['am', '--continue'])[0] == 0 and not journal.exists()
+        results.append((image, repo.setup('cat-file', 'commit', 'HEAD')))
+        repo.setup('reset', '--hard', head.strip().decode())
+    assert results[0] == results[1]
+
+
 def empty_dirty(repo, client):
     series(repo)
     repo.write('staged', b'keep\n')
@@ -725,6 +758,7 @@ if __name__ == '__main__':
         original_peer(Repo(Path(directory) / 'original', args.upstream, 'sha256-reftable'), client)
         maildir_inputs(Repo(Path(directory) / 'maildir', args.upstream, 'sha1-files'), client)
         empty_dirty(Repo(Path(directory) / 'empty-dirty', args.upstream, 'sha1-files'), client)
+        foreign_mail(Repo(Path(directory) / 'foreign', args.upstream, 'sha256-reftable'), client)
         split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)

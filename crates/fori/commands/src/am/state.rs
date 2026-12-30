@@ -364,11 +364,16 @@ impl State {
 
     pub(super) fn prepare(&self, ctx: &Context<'_>, letter: &Letter) -> Result<()> {
         self.position()?;
-        Apply::save(ctx, "info", &letter.info.metadata)?;
+        Apply::save(ctx, "info", if letter.empty_input { b"" } else { &letter.info.metadata })?;
         Apply::save(ctx, "msg", &letter.info.message)?;
         Apply::save(ctx, "patch", &letter.info.patch)?;
-        if letter.info.invalid_subject {
-            eprintln!("error: {}", crate::mail::Mail::SUBJECT_ERROR);
+        if letter.empty_input || letter.info.invalid_subject {
+            if letter.empty_input {
+                let path = self.journal.path().join("patch");
+                eprintln!("error: empty patch: '{}'", path.strip_prefix(ctx.root()?).unwrap_or(&path).display());
+            } else {
+                eprintln!("error: {}", crate::mail::Mail::SUBJECT_ERROR);
+            }
             return Err(Error::invalid("could not parse patch"));
         }
         Apply::save(ctx, "author-script", &letter.script)?;

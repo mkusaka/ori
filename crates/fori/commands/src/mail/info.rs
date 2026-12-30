@@ -64,7 +64,7 @@ fn line(input: &[u8]) -> (&[u8], &[u8]) {
     let n = input.iter().position(|&b| b == b'\n').map_or(input.len(), |i| i + 1);
     input.split_at(n)
 }
-fn field(value: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn field(value: &[u8]) -> Option<(&[u8], &[u8])> {
     let n = value.iter().position(|&c| c == b':')?;
     let (key, tail) = value.split_at(n);
     if key.is_empty() || !key.iter().all(u8::is_ascii_graphic) {
@@ -77,7 +77,8 @@ impl Headers {
         while !rest.is_empty() {
             let (first, mut tail) = line(rest);
             if first.trim_ascii().is_empty() {
-                return Ok(tail);
+                // Only a bare LF separates in-body headers from the message.
+                return Ok(if inbody && first != b"\n" { rest } else { tail });
             }
             if !inbody && (first.starts_with(b"From ") || first.starts_with(b">From ")) {
                 rest = tail;
@@ -107,8 +108,11 @@ impl Headers {
                 if inbody && opts.scissors && cut(more) {
                     break;
                 }
-                raw.push(b' ');
-                raw.extend_from_slice(more.trim_ascii());
+                let folded = more.trim_ascii();
+                if inbody || !folded.is_empty() {
+                    raw.push(b' ');
+                    raw.extend_from_slice(folded);
+                }
                 tail = next;
             }
             let key = key.to_ascii_lowercase();
