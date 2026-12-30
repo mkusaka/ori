@@ -112,6 +112,14 @@ class Timings(unittest.TestCase):
         self.assertEqual(stage('Trial writer-errors-macos-26-7'), 'checks')
         self.assertEqual(stage('Publish writer-errors-macos-26-7'), 'artifacts')
 
+    def test_seed_trials_and_publications_are_timed_separately(self):
+        self.assertEqual(stage('Reserve fresh race evidence directories'), 'setup')
+        self.assertEqual(stage('Check shared race controls'), 'checks')
+        self.assertEqual(stage('Verify stopped stash for seed 2002'), 'checks')
+        for seed in ('2002', '2001'):
+            self.assertEqual(stage('Trial concurrent seed ' + seed), 'checks')
+            self.assertEqual(stage('Publish concurrent seed ' + seed), 'artifacts')
+
     def test_nested_estimates_stop_at_other_steps_or_a_truncated_log(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / '1.log'
