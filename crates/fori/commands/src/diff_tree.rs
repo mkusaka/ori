@@ -25,7 +25,7 @@ mod worktree;
 
 use crate::{Context, ExitStatus, output_error, revision, stage};
 use batch::Batches;
-pub(crate) use destination::Destination;
+pub(crate) use destination::{Destination, OutputDirectory};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Change, Intent, TreeIter, base_name_compare, staged, tree_to_tree_with_limit};
 use fori_history::{Commit, Peel, peel};

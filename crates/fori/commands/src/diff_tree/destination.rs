@@ -65,6 +65,88 @@ fn fingerprint(path: &Path, meta: &Metadata) -> Result<Id<Sha256>> {
     Ok(digest.finish())
 }
 
+fn protect(ctx: Option<&Context<'_>>, path: &Path) -> Result<()> {
+    RepoPath::new(path.as_os_str().as_bytes().strip_prefix(b"/").unwrap_or_default())?;
+    if let Some(ctx) = ctx {
+        let layout = &ctx.repo.layout;
+        let (refs, shared) = layout.ref_dirs();
+        if path.starts_with(&layout.index_file)
+            || [layout.git_dir.as_path(), &layout.common_dir, &layout.objects_dir, refs, shared]
+                .iter()
+                .any(|root| path.starts_with(root))
+        {
+            return Err(Error::invalid("output overlaps repository metadata"));
+        }
+    }
+    Ok(())
+}
+
+/// Bind the nearest existing ancestor without creating directories during preflight.
+pub(crate) struct OutputDirectory {
+    requested: PathBuf,
+    root: PathBuf,
+    parent: (u64, u64),
+    tail: PathBuf,
+}
+
+impl OutputDirectory {
+    pub(crate) fn prepare(ctx: &Context<'_>, path: &Path) -> Result<Self> {
+        let mut requested = path;
+        while !requested.try_exists().map_err(|e| Error::io("stat output directory", requested, e))? {
+            requested = requested.parent().ok_or_else(|| Error::invalid("missing output ancestor"))?;
+        }
+        let root = requested.canonicalize().map_err(|e| Error::io("resolve output directory", requested, e))?;
+        let parent = directory(&root)?;
+        let tail = path.strip_prefix(requested).map_err(|_| Error::invalid("invalid output directory"))?;
+        if !tail.as_os_str().is_empty() {
+            protect(Some(ctx), &root.join(tail))?;
+        }
+        Ok(Self { requested: requested.to_owned(), root, parent, tail: tail.to_owned() })
+    }
+
+    pub(crate) fn initially_missing(&self) -> bool {
+        !self.tail.as_os_str().is_empty()
+    }
+
+    pub(crate) fn create(&mut self) -> Result<()> {
+        if directory(&self.root)? != self.parent || directory(&self.requested)? != self.parent {
+            return Err(Error::invalid("output directory changed"));
+        }
+        if !self.initially_missing() {
+            return Ok(());
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        let mut dir = fs::File::from(
+            rustix::fs::open(&self.root, flags, rustix::fs::Mode::empty())
+                .map_err(|e| Error::io("open output directory", &self.root, e.into()))?,
+        );
+        if identity(&dir.metadata().map_err(crate::output_error)?) != self.parent {
+            return Err(Error::invalid("output directory changed"));
+        }
+        for part in self.tail.components() {
+            let name = part.as_os_str();
+            rustix::fs::mkdirat(&dir, name, rustix::fs::Mode::from_raw_mode(0o777))
+                .map_err(|e| Error::io("create output directory", name, e.into()))?;
+            dir = fs::File::from(
+                rustix::fs::openat(&dir, name, flags, rustix::fs::Mode::empty())
+                    .map_err(|e| Error::io("open output directory", name, e.into()))?,
+            );
+        }
+        self.parent = identity(&dir.metadata().map_err(crate::output_error)?);
+        if directory(&self.requested.join(&self.tail))? != self.parent {
+            return Err(Error::invalid("output directory changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, dest: &Destination) -> Result<()> {
+        if dest.parent != self.parent || self.initially_missing() && dest.original.is_some() {
+            return Err(Error::invalid("patch output changed"));
+        }
+        dest.check().map(drop)
+    }
+}
+
 impl Destination {
     // Required values have already been bound by options::arguments.
     pub(super) fn extract<'a>(
@@ -95,18 +177,7 @@ impl Destination {
         let requested_dir = requested.parent().ok_or_else(|| Error::invalid("missing output directory"))?;
         let dir = requested_dir.canonicalize().map_err(|e| Error::io("resolve output directory", requested_dir, e))?;
         let path = dir.join(leaf);
-        RepoPath::new(path.as_os_str().as_bytes().strip_prefix(b"/").unwrap_or_default())?;
-        if let Some(ctx) = ctx {
-            let layout = &ctx.repo.layout;
-            let (refs, shared) = layout.ref_dirs();
-            if path == layout.index_file
-                || [layout.git_dir.as_path(), &layout.common_dir, &layout.objects_dir, refs, shared]
-                    .iter()
-                    .any(|root| path.starts_with(root))
-            {
-                return Err(Error::invalid("output overlaps repository metadata"));
-            }
-        }
+        protect(ctx, &path)?;
         let parent = directory(&dir)?;
         let original = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 => {
@@ -142,12 +213,17 @@ impl Destination {
         Ok(dir)
     }
 
-    fn stage(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
+    fn check(&self) -> Result<&Path> {
         let dir = self.checked_dir()?;
         let expected = self.original.as_ref().map(|(meta, _)| Stamp::from_metadata(meta));
         if Stamp::get(&self.path)? != expected {
             return Err(Error::invalid("output changed during comparison"));
         }
+        Ok(dir)
+    }
+
+    fn stage(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
+        let dir = self.check()?;
         let mode = if self.original.is_some() { FileMode::Private } else { FileMode::Normal };
         let mut temp = TempFile::new(dir, mode)?;
         write(&mut temp)?;
@@ -165,8 +241,8 @@ impl Destination {
             temp.into_closed_path()?;
             return Err(Error::invalid("staged output changed"));
         }
-        if let Some(stamp) = expected {
-            if !stamp.matches(&self.path) {
+        if let Some((meta, _)) = &self.original {
+            if !Stamp::from_metadata(meta).matches(&self.path) {
                 return Err(Error::invalid("output changed before publication"));
             }
             temp.persist(&self.path)
