@@ -417,7 +417,12 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         }
     }
     opts.record_prefix = !opts.line_prefix.is_empty()
-        && (command == Command::Tree || opts.z || opts.check || opts.combined_tree || revs.len() >= 3);
+        && (command == Command::Tree
+            || opts.z
+            || opts.check
+            || opts.words.is_some()
+            || opts.combined_tree
+            || revs.len() >= 3);
     if command == Command::Tree
         && (opts.combined_tree || opts.separate || opts.remerge)
         && let [name] = revs.as_slice()
@@ -772,7 +777,7 @@ impl<H: HashKind> Output<'_, H> {
         self.emit()?;
         self.queue.clear();
         self.render.raw.clear();
-        self.render.patch.clear();
+        self.render.clear_patch();
         Ok(())
     }
 
@@ -812,7 +817,9 @@ impl<H: HashKind> Output<'_, H> {
             result => result?,
         };
         if self.render.discard(opts) {
+            let previous = self.render.previous_heading;
             self.render = Render::default();
+            self.render.previous_heading = previous;
             return Ok(());
         }
         self.render.finish_patch(opts);
@@ -824,15 +831,16 @@ impl<H: HashKind> Output<'_, H> {
         {
             self.heading(true)?;
         }
-        self.changed |= changed;
+        // Git's compute_diffstat replaces found_changes for a nonempty selection.
+        if opts.stream && opts.content_filter() && opts.line_stats() && (changed || suppressed) {
+            self.changed = changed;
+        } else {
+            self.changed |= changed || opts.stream && suppressed && !opts.content_filter();
+        }
         self.render.selected |= changed || suppressed;
         if !opts.quiet {
             let records = self.render.framed_len(opts);
-            let mut separator = opts.names == Names::Raw
-                || opts.stat
-                || opts.numstat
-                || opts.shortstat
-                || opts.dirstat.is_some_and(dirstat::Settings::by_line);
+            let mut separator = opts.names == Names::Raw || opts.line_stats();
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
                 if let Some(settings) = opts.dirstat {

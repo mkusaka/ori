@@ -630,6 +630,27 @@ def empty_markers(repo, client):
         assert repo.state(raw=True) == before
 
 
+def stream_literals(repo, client):
+    from scenarios.patches import detection_commit, requests, stream_edits
+    base, _, _, _, _, _ = stream_edits(repo)
+    binary = detection_commit(repo, {'a.c': b'new\0data\n'}, base)
+    # The compressed literal need not be identical. Check its framing and both exact trees.
+    for flags in ([], ['--full-index'], ['--color=always'], ['--color-words']):
+        args = ['diff-tree', '--stdin', '--no-commit-id', '--binary', '--line-prefix=|', *flags]
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, args, requests(binary))
+        assert (code, err) == (0, b'') and before == repo.state(raw=True)
+        lines = out.splitlines(keepends=True)
+        assert all(line.startswith(b'|') for line in lines)
+        patch = b''.join(line[1:] for line in lines)
+        meta, literals = patch.split(b'GIT binary patch\n')
+        assert b'\x1b' not in literals
+        patch = meta.replace(b'\x1b[1m', b'').replace(b'\x1b[m', b'') + b'GIT binary patch\n' + literals
+        for direction, expected in ((['-R'], base), ([], binary)):
+            repo.setup('apply', '--cached', *direction, data=patch)
+            assert repo.setup('write-tree') == repo.setup('rev-parse', expected + '^{tree}')
+
+
 def combined_outputs(repo, client):
     from scenarios.patches import width_merge
     width_merge(repo)
@@ -1355,6 +1376,7 @@ if __name__ == '__main__':
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         sender_identity(Repo(Path(directory) / 'sender', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
         trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)

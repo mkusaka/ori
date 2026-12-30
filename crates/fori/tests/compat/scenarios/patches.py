@@ -3947,6 +3947,102 @@ def requests(*lines):
     return ('\n'.join(lines) + '\n').encode()
 
 
+def stream_edits(r):
+    def record(text, *parents):
+        return detection_commit(r, {'a.c': b'int f() {\n  ' + text + b'\n  y();\n}\n'}, *parents)
+
+    base = record(b'x();')
+    space = record(b'x();  ', base)
+    clean = record(b'z();', base)
+    dirty = record(b'z(); ', base)
+    empty = record(b'x();', base)
+    merge = record(b'u(); ', space, clean)
+    return base, space, clean, dirty, empty, merge
+
+
+def stream_checks(r):
+    _, space, clean, dirty, empty, _ = stream_edits(r)
+    for data in (requests(dirty, empty), requests(clean, 'literal', space), requests(space, clean)):
+        for flags in ((), ('--exit-code',), ('--quiet',), ('-z', '--color=always'), ('--raw', '-p')):
+            yield step('diff-tree', '--stdin', '--check', '--line-prefix=|', '--format=%s', *flags, data=data)
+
+
+def stream_check_selection(r):
+    _, space, clean, dirty, _, _ = stream_edits(r)
+    for flags in (('-w',), ('-I.',), ('--ignore-matching-lines', 'z'), ('-Gz', '--pickaxe-all'),
+                  ('-Gabsent', '--pickaxe-all'), ('-Sx', '--pickaxe-all')):
+        for data in (requests(dirty, space, clean), requests(space, dirty, space)):
+            yield step('diff-tree', '--stdin', '--check', '--exit-code', '--pretty=medium', *flags, data=data)
+
+
+def stream_content_exit(r):
+    _, space, clean, _, empty, _ = stream_edits(r)
+    for flags in (('-p',), ('-s',), ('--quiet',), ('--raw',), ('--name-status',), ('--stat',),
+                  ('--numstat',), ('--shortstat', '-p'), ('--stat', '-p'), ('--dirstat=lines',)):
+        for data in (requests(clean, empty), requests(clean, space)):
+            yield step('diff-tree', '--stdin', '--exit-code', '-w', '--format=%s', *flags, data=data)
+
+
+def stream_space_filters(r):
+    base, space, clean, _, _, _ = stream_edits(r)
+    blank = detection_commit(r, {'a.c': b'int f() {\n  x();\n\n  y();\n}\n'}, base)
+    for flag in ('-b', '--ignore-space-at-eol', '--ignore-cr-at-eol', '--ignore-all-space', '--ignore-blank-lines'):
+        for output in ('--name-only', '-p', '--stat'):
+            yield step('diff-tree', '--stdin', '--exit-code', flag, output, data=requests(clean, space, blank))
+
+
+def stream_hunks(r):
+    _, space, clean, _, _, merge = stream_edits(r)
+    for flags in (('-U0',), ('--unified=1',), ('--inter-hunk-context', '2'), ('--function-context', '-U0'),
+                  ('-W', '--no-function-context'), ('--minimal',), ('--patience',), ('--histogram',),
+                  ('--diff-algorithm', 'myers'), ('--anchored', 'int'), ('--no-indent-heuristic',),
+                  ('--output-indicator-new=X', '--output-indicator-old', 'O', '--output-indicator-context=.')):
+        yield step('diff-tree', '--stdin', '-m', '-p', '--line-prefix=|', *flags, data=requests(space, merge, clean))
+
+
+def stream_merge_filters(r):
+    _, space, clean, _, _, merge = stream_edits(r)
+    for mode in ('-c', '--cc'):
+        for flags in (('--check', '--raw'), ('--check', '--stat', '-p'), ('-w', '-p'), ('-U0',),
+                      ('--ignore-matching-lines=x', '-p'), ('-I.', '-s')):
+            yield step('diff-tree', '--stdin', mode, '--format=%s', *flags, data=requests(clean, merge, space))
+
+
+def stream_paint(r):
+    _, space, clean, _, _, merge = stream_edits(r)
+    for style in ('medium', 'oneline', 'raw', 'fuller', 'email', '%C(auto)%h', '%Cred%s%Creset'):
+        for flags in (('--parents', '--abbrev-commit'), ('--stat', '-p', '--ws-error-highlight=all')):
+            yield step('diff-tree', '--stdin', '-m', '--color=always', '--abbrev=6', '--format=' + style,
+                       '--line-prefix=|', *flags, data=requests(merge, space, clean))
+
+
+def stream_words(r):
+    base, _, clean, dirty, _, merge = stream_edits(r)
+    for flags in (('--word-diff',), ('--word-diff=porcelain',), ('--word-diff=porcelain', '--color=always'),
+                  ('--word-diff-regex', '.'), ('--color-words',), ('--color-moved=plain', '--color=always')):
+        yield step('diff-tree', '--stdin', '-m', '-p', '--line-prefix=|', *flags, data=requests(dirty, merge, clean))
+        yield step('diff-tree', '-p', '--line-prefix=|', *flags, base, dirty)
+        yield step('diff', '--line-prefix=|', *flags, base, dirty)
+
+
+def stream_render_errors(r):
+    _, left, _ = width_merge(r)
+    for flag in ('--no-binary', '--no-check', '--no-parents', '--no-encoding', '--no-unified',
+                 '--no-ignore-blank-lines', '--no-patience', '--no-histogram', '--no-minimal',
+                 '--diff-algorithm=bad', '-I[', '--word-diff=bad'):
+        yield step('diff-tree', '--stdin', flag, data=requests(left))
+
+
+def stream_binary(r):
+    # Compare stored blocks byte for byte; _patch_am also applies both compressed directions.
+    r.setup('config', 'core.compression', '0')
+    base, _, clean, _, _, _ = stream_edits(r)
+    binary = detection_commit(r, {'a.c': b'new\0data\n'}, base)
+    for flags in (('--binary',), ('--binary', '--no-binary'), ('-p', '-a'), ('--text', '--stat', '-p'),
+                  ('--binary', '--full-index'), ('--binary', '--name-only'), ('--binary', '--color=always')):
+        yield step('diff-tree', '--stdin', '--line-prefix=|', *flags, data=requests(binary, clean, binary))
+
+
 def stream_stats(r):
     _, moved, edited, empty = stream_history(r)
     data = requests(moved, 'literal', edited, empty, moved)
@@ -6267,6 +6363,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-sections': combined_sections,
          'patches.conflict-widths': conflict_widths,
          'patches.diff-raw-widths': diff_raw_widths,
+         'patches.stream-checks': stream_checks,
+         'patches.stream-check-selection': stream_check_selection,
+         'patches.stream-content-exit': stream_content_exit,
+         'patches.stream-space-filters': stream_space_filters,
+         'patches.stream-hunks': stream_hunks,
+         'patches.stream-merge-filters': stream_merge_filters,
+         'patches.stream-paint': stream_paint,
+         'patches.stream-words': stream_words,
+         'patches.stream-render-errors': stream_render_errors,
+         'patches.stream-binary': stream_binary,
          'patches.stream-stats': stream_stats,
          'patches.stream-tree-pairs': stream_tree_pairs,
          'patches.stream-detection': stream_detection,

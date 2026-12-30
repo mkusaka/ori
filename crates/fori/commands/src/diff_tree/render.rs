@@ -33,6 +33,7 @@ pub(super) struct Render {
     pub directories: super::dirstat::Directories,
     text: Workspace,
     words: super::words::Buffer,
+    continuations: Vec<usize>,
     hunks: Vec<u8>,
     a: Vec<u8>,
     b: Vec<u8>,
@@ -123,6 +124,11 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], base: &[u8], n
 }
 
 impl Render {
+    pub(super) fn clear_patch(&mut self) {
+        self.patch.clear();
+        self.continuations.clear();
+    }
+
     // Capture before adding text stats: raw names and numstat can contain literal LF.
     pub(super) fn framed_len(&self, opts: &Options) -> usize {
         if opts.record_prefix && (opts.z || opts.check) { self.raw.len() + self.stats.numbers.len() } else { 0 }
@@ -135,7 +141,19 @@ impl Render {
             .ok_or_else(|| fori_core::Error::corrupt("invalid diff record boundary"))?;
         out.write_all(framed).map_err(output_error)?;
         opts.write_output(out, text)?;
-        opts.write_output(out, &self.patch)
+        if self.continuations.is_empty() {
+            return opts.write_output(out, &self.patch);
+        }
+        let mut offsets = self.continuations.iter().copied().peekable();
+        let mut at = 0;
+        for line in self.patch.split_inclusive(|&c| c == b'\n') {
+            if offsets.next_if_eq(&at).is_none() {
+                out.write_all(&opts.line_prefix).map_err(output_error)?;
+            }
+            out.write_all(line).map_err(output_error)?;
+            at += line.len();
+        }
+        Ok(())
     }
 
     // Retain the text workspace and scratch buffers, not decisions or totals
@@ -310,11 +328,14 @@ impl Render {
                 return Ok(false);
             }
         }
-        if opts.check {
+        let check = |render: &mut Self| {
             if !opts.quiet {
-                self.check_failed |= super::check::inspect(opts, &file, &mut self.text, &mut self.raw)?;
+                render.check_failed |= super::check::inspect(opts, &file, &mut render.text, &mut render.raw)?;
             }
-            return Ok(true);
+            Ok(true)
+        };
+        if opts.check && !opts.content_filter() {
+            return check(self);
         }
         // Driver lookup and conversion use repository paths. Only the
         // labels and statistics use the caller's requested prefix.
@@ -393,8 +414,11 @@ impl Render {
         let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
         let suppressed = unchanged && p.dirty == *b".." && (opts.bodies() || !opts.ignored.is_empty());
         self.suppressed |= suppressed;
-        if suppressed && !opts.ignored.is_empty() {
+        if suppressed && opts.content_filter() {
             return Ok(false);
+        }
+        if opts.check {
+            return check(self);
         }
         if !opts.quiet && opts.names != Names::None {
             file.names(opts, &mut self.raw)?;
@@ -444,13 +468,20 @@ impl Render {
                 } else {
                     self.patch(&file, opts, stat)?;
                 }
-                let words = opts.words.as_ref().filter(|_| !rewrite);
+                let words = opts.words.as_ref().filter(|_| !rewrite && !matches!(stat, Stat::Binary { .. }));
                 if opts.colour.enabled() || words.is_some() {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(self.patch.get(start..).unwrap_or_default());
                     self.patch.truncate(start);
                     if let Some(words) = words {
-                        words.render(&mut self.words, &opts.colour, file.path, &self.scratch, &mut self.patch)?;
+                        words.render(
+                            &mut self.words,
+                            &opts.colour,
+                            file.path,
+                            &self.scratch,
+                            opts.record_prefix.then_some(&mut self.continuations),
+                            &mut self.patch,
+                        )?;
                     } else {
                         let style = opts
                             .whitespace

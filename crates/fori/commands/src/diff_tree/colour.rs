@@ -168,6 +168,7 @@ fn paint(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, mask: u8, style: St
     let whitespace = palette.slot("whitespace", b"\x1b[41m");
     let context = palette.slot("context", b"");
     let mut body = false;
+    let mut binary = false;
     for raw in bytes.split_inclusive(|&c| c == b'\n') {
         let mut emit = |colour: &[u8], text: &[u8]| {
             out.extend_from_slice(colour);
@@ -194,11 +195,13 @@ fn paint(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, mask: u8, style: St
             }
         } else if line.starts_with(b"diff --git ") {
             body = false;
+            binary = false;
             emit(meta, line);
         } else if !body {
-            if line.starts_with(b"Binary files ") {
+            binary |= line == b"GIT binary patch";
+            if binary || line.starts_with(b"Binary files ") {
                 out.extend_from_slice(raw);
-                return;
+                continue;
             }
             if (line.starts_with(b"--- ") || line.starts_with(b"+++ "))
                 && let Some(label) = line.strip_suffix(b"\t")

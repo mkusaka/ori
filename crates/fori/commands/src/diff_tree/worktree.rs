@@ -241,7 +241,7 @@ pub(super) fn compare<H: HashKind>(
                             &mut output.render.patch,
                         )?;
                         output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
-                        output.render.patch.clear();
+                        output.render.clear_patch();
                         output.changed = true;
                     }
                     if combined {

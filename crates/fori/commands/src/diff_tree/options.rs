@@ -462,6 +462,9 @@ impl Options {
     pub(super) fn summary(&self) -> bool {
         self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
     }
+    pub(super) fn line_stats(&self) -> bool {
+        self.stat || self.numstat || self.shortstat || self.dirstat.is_some_and(super::dirstat::Settings::by_line)
+    }
     pub(super) fn content_filter(&self) -> bool {
         self.content_exit || !self.ignored.is_empty() || self.unified.diff.whitespace != Whitespace::Exact
     }
@@ -891,7 +894,7 @@ impl Options {
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
                 _ if options.moved.option(arg)? => (),
-                _ if porcelain && words.option(arg)? => (),
+                _ if (porcelain || command == Command::Tree) && words.option(arg)? => (),
                 b"--no-color" | b"--color=never" => options.colour = options.colour.force(false),
                 b"--color" | b"--color=always" => options.colour = options.colour.force(true),
                 b"--color=auto" => options.colour = options.colour.auto(),

@@ -102,13 +102,24 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             rev if !rev.starts_with(b"-") => flags.push(arg.clone()),
             b"--stdin" => (),
+            b"--no-binary"
+            | b"--no-check"
+            | b"--no-parents"
+            | b"--no-encoding"
+            | b"--no-unified"
+            | b"--no-ignore-blank-lines"
+            | b"--no-patience"
+            | b"--no-histogram"
+            | b"--no-minimal" => {
+                return crate::help::usage_error(b"diff-tree");
+            }
             b"--merge-base" => {
                 return Err(Error::invalid("options '--stdin' and '--merge-base' cannot be used together"));
             }
             b"--always" => always = true,
             b"--combined-all-paths" => all_paths = true,
             b"-m" | b"-c" | b"--cc" => flags.push(arg.clone()),
-            [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B', ..] => flags.push(arg.clone()),
+            [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B' | b'I' | b'U', ..] => flags.push(arg.clone()),
             value => {
                 // arguments() already joined detached values. Leave validation to
                 // Options, but admit only modes supported by the stream walker.
@@ -118,6 +129,43 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev"
                     | b"--no-abbrev" | b"--exit-code" | b"-s" | b"--no-patch" | b"-R" | b"--no-full-index"
                     | b"--line-prefix" | b"--src-prefix" | b"--dst-prefix" | b"--no-prefix" | b"--default-prefix" => (),
+                    b"-a"
+                    | b"--text"
+                    | b"--binary"
+                    | b"--check"
+                    | b"--unified"
+                    | b"-W"
+                    | b"--function-context"
+                    | b"--no-function-context"
+                    | b"--inter-hunk-context"
+                    | b"--minimal"
+                    | b"--patience"
+                    | b"--histogram"
+                    | b"--diff-algorithm"
+                    | b"--anchored"
+                    | b"--indent-heuristic"
+                    | b"--no-indent-heuristic" => (),
+                    b"-w"
+                    | b"-b"
+                    | b"--ignore-all-space"
+                    | b"--ignore-space-change"
+                    | b"--ignore-space-at-eol"
+                    | b"--ignore-cr-at-eol"
+                    | b"--ignore-blank-lines"
+                    | b"--ignore-matching-lines" => (),
+                    b"--color"
+                    | b"--no-color"
+                    | b"--color-moved"
+                    | b"--no-color-moved"
+                    | b"--color-moved-ws"
+                    | b"--no-color-moved-ws"
+                    | b"--ws-error-highlight"
+                    | b"--output-indicator-new"
+                    | b"--output-indicator-old"
+                    | b"--output-indicator-context"
+                    | b"--word-diff"
+                    | b"--word-diff-regex"
+                    | b"--color-words" => (),
                     b"--stat"
                     | b"--shortstat"
                     | b"--numstat"
@@ -227,6 +275,7 @@ fn render<H: HashKind>(
     if !revs.is_empty() && paths.patterns().next().is_some() {
         return Err(Error::unsupported("diff-tree --stdin revisions with pathspecs"));
     }
+    fmt.colour = opts.colour.clone();
     opts.combined_paths = all_paths;
     opts.stream = true;
     opts.record_prefix = !opts.line_prefix.is_empty();
@@ -260,7 +309,10 @@ fn render<H: HashKind>(
         // tree-diff.c checks the previous quick result before visiting entries.
         // Each actual diffcore flush then replaces the exit status.
         let skip = quick && !opts.statuses.active() && output.changed;
-        output.changed = false;
+        // Content comparisons accumulate found_changes, even across empty queues.
+        if !opts.content_filter() {
+            output.changed = false;
+        }
         if !skip {
             let emit = |c: fori_diff::Change<'_, H>| output.tree_entry(c, AttrWalk::DiffTree, source.as_mut());
             if opts.recursive {
@@ -269,7 +321,10 @@ fn render<H: HashKind>(
                 top_level(&store, before, Some(after), opts.top_sources(), emit)?;
             }
             output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
+            // Discarding a failed --pickaxe-all selection can replace the renderer.
+            let checked = output.render.check_failed;
             output.flush()?;
+            output.render.check_failed |= checked;
             output.render.next_request();
         }
         Ok(())
@@ -416,8 +471,13 @@ fn render<H: HashKind>(
                 let merge = list.peek().is_some();
                 let mut shown = false;
                 if merge && opts.combined_tree {
+                    if !opts.ignored.is_empty() {
+                        return Err(Error::invalid(
+                            "combined diff and '--ignore-matching-lines' cannot be used together",
+                        ));
+                    }
                     combined.clear();
-                    if !opts.quiet {
+                    if !opts.quiet && !opts.check {
                         diff.combined(&store, opts.width(), commit.tree, parents, false, &mut combined)?;
                     }
                     // Combined headings precede even an empty path intersection.
@@ -485,7 +545,7 @@ fn render<H: HashKind>(
         advice.degraded |= current.degraded;
     }
     super::warn_limit("diff.renameLimit", advice);
-    Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+    Ok(output.receipt().result_code(opts.exit))
 }
 
 fn heading<H: HashKind>(
@@ -528,6 +588,8 @@ fn heading<H: HashKind>(
             bytes.get(start..).and_then(|s| memchr::memchr_iter(b' ', s).nth(count)).map(|n| n + start)
         }
         .ok_or_else(|| Error::invalid("missing commit heading"))?;
+        // The separate parent label belongs inside the commit colour span.
+        let offset = bytes[..offset].strip_suffix(fmt.colour.reset()).map_or(offset, <[u8]>::len);
         bytes.splice(offset..offset, [b" (from ".as_slice(), from, b")"].concat());
     }
     if empty || fmt.style == b"oneline" {

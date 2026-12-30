@@ -243,9 +243,17 @@ pub(super) struct Buffer {
 struct Output<'a> {
     mode: Mode,
     palette: &'a Palette,
+    continuations: Option<&'a mut Vec<usize>>,
     out: &'a mut Vec<u8>,
 }
 impl Output<'_> {
+    // Porcelain splits a source line into records, not new prefixed lines.
+    fn record_end(&mut self) {
+        self.out.push(b'\n');
+        if let Some(offsets) = &mut self.continuations {
+            offsets.push(self.out.len());
+        }
+    }
     fn fragment(&mut self, kind: u8, bytes: &[u8]) {
         let (slot, colour, open, close) = match kind {
             b'-' => ("old", b"\x1b[31m".as_slice(), b"[-".as_slice(), b"-]".as_slice()),
@@ -268,7 +276,7 @@ impl Output<'_> {
                     self.out.extend_from_slice(close);
                 }
                 if self.mode == Mode::Porcelain {
-                    self.out.push(b'\n');
+                    self.record_end();
                 }
                 if !colour.is_empty() {
                     self.out.extend_from_slice(self.palette.reset());
@@ -297,10 +305,11 @@ impl Output<'_> {
         if cr {
             self.out.push(b'\r');
         }
-        self.out.push(b'\n');
         if self.mode == Mode::Porcelain {
-            self.out.extend_from_slice(b"~\n");
+            self.record_end();
+            self.out.push(b'~');
         }
+        self.out.push(b'\n');
     }
 }
 impl Buffer {
@@ -355,6 +364,7 @@ impl Words {
         palette: &Palette,
         path: &[u8],
         patch: &[u8],
+        continuations: Option<&mut Vec<usize>>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut attrs = self.attrs.borrow_mut();
@@ -372,7 +382,7 @@ impl Words {
                 tokenizer = driver;
             }
         }
-        let mut output = Output { mode: self.mode, palette, out };
+        let mut output = Output { mode: self.mode, palette, continuations, out };
         let mut body = false;
         for line in patch.split_inclusive(|b| *b == b'\n') {
             if !body || line.starts_with(b"@@ ") {
