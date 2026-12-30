@@ -1,11 +1,12 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
+mod link;
 mod write;
 pub use write::SplitWrite;
 
 use super::{
     Entry, Index,
     bitmap::{bitmap, slot, slot::Action},
-    decode::{bad, take},
+    decode::bad,
     encode,
 };
 use fori_core::{Error, HashKind, Id, Result};
@@ -35,25 +36,24 @@ impl Plain {
 }
 impl<H: HashKind> Index<H> {
     pub fn shared_id(&self) -> Result<Option<Id<H>>> {
-        let Some(mut data) = self.extension(b"link") else { return Ok(None) };
-        Ok(Some(Id::from_bytes(take(&mut data, H::LEN)?).ok_or_else(bad)?))
+        let Some(data) = self.extension(b"link") else { return Ok(None) };
+        let (id, _) = link::parts(data, H::LEN).ok_or_else(bad)?;
+        Ok(Some(Id::from_bytes(id).ok_or_else(bad)?))
     }
     pub fn expand_split(&self, base: &Self) -> Result<Self> {
         Ok(self.expand_at(base, Default::default(), false)?.0)
     }
     pub(super) fn expand_at(&self, base: &Self, time: super::Timestamp, nanos: bool) -> Result<(Self, Vec<u64>)> {
-        let mut data = self.extension(b"link").ok_or_else(|| Error::invalid("not a split index"))?;
-        if take(&mut data, H::LEN)? != base.checksum.as_bytes() || base.extension(b"link").is_some() {
+        let data = self.extension(b"link").ok_or_else(|| Error::invalid("not a split index"))?;
+        let (id, maps) = link::parts(data, H::LEN).ok_or_else(bad)?;
+        if !link::accepts(id == base.checksum.as_bytes(), || base.extension(b"link").is_some()) {
             return Err(Error::corrupt("wrong shared index"));
         }
-        let (deleted, replaced) = if data.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            (bitmap(&mut data, base.len())?, bitmap(&mut data, base.len())?)
-        };
-        if !data.is_empty() {
-            return Err(bad());
-        }
+        let (deleted, replaced) = link::maps(maps, |mut rest| {
+            let words = bitmap(&mut rest, base.len())?;
+            Ok::<_, Error>((words, rest))
+        })?
+        .ok_or_else(bad)?;
         let n = replaced.iter().map(|w| w.count_ones() as usize).sum();
         let mut changes = self.cursor();
         let mut additions = self.cursor();
