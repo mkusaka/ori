@@ -5,6 +5,7 @@ use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
+mod args;
 pub(crate) mod autostash;
 mod fork;
 mod missing;
@@ -39,89 +40,110 @@ fn rebase_mode(value: Option<&[u8]>, interactive: &mut bool) -> Result<bool> {
 }
 
 impl Options {
-    fn parse(ctx: &Context<'_>, args: &[OsString], branch: Option<&[u8]>) -> Result<Option<Self>> {
+    fn parse(ctx: &Context<'_>, flags: Vec<OsString>, branch: Option<&[u8]>) -> Result<Option<Self>> {
         let mut opts = Self { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Self::default() };
         let mut interactive = false;
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
+        let mut quiet = false;
+        let mut unrelated = false;
+        let mut cleanup = None;
+        let mut strategy_options = Vec::new();
+        let mut refmap = None;
+        let mut jobs = None;
+        let mut after_jobs = Vec::new();
+        for arg in flags {
             match arg.as_bytes() {
-                b"--" => {
-                    opts.fetch.push(arg.clone());
-                    opts.fetch.extend(args.cloned());
-                    break;
+                b"--quiet" | b"--no-quiet" | b"--verbose" | b"--no-verbose" => {
+                    quiet = arg == "--quiet";
+                    opts.fetch.push(arg);
                 }
-                b"-q" | b"--quiet" => {
-                    opts.fetch.push(arg.clone());
-                    opts.merge.push(arg.clone());
-                    opts.rebase_args.push(arg.clone());
-                }
-                b"--recurse-submodules" | b"--no-recurse-submodules" => {
-                    opts.recurse = arg == "--recurse-submodules";
-                    opts.fetch.push(arg.clone());
+                b"--no-recurse-submodules" => {
+                    opts.recurse = false;
+                    opts.fetch.push(arg);
                 }
                 raw if let Some(value) = raw.strip_prefix(b"--recurse-submodules=") => {
                     opts.recurse = if value == b"on-demand" { true } else { fori_repo::config_boolean(Some(value))? };
-                    opts.fetch.push(arg.clone());
+                    opts.fetch.push(arg);
                 }
                 b"--ff-only" => opts.ff = Some(Ff::Only),
                 b"--no-ff" => opts.ff = Some(Ff::Never),
                 b"--ff" => opts.ff = Some(Ff::Allow),
-                b"--rebase" | b"-r" | b"--no-rebase" => {
+                b"--rebase" | b"--no-rebase" => {
                     interactive = false;
                     opts.rebase = Some(arg != "--no-rebase");
                 }
                 b"--autostash" => opts.autostash = Some(true),
                 b"--no-autostash" => opts.autostash = Some(false),
-                b"--dry-run" => {
-                    opts.dry = true;
-                    opts.fetch.push(arg.clone());
+                b"--dry-run" | b"--no-dry-run" => opts.dry = arg == "--dry-run",
+                b"--allow-unrelated-histories" | b"--no-allow-unrelated-histories" => {
+                    unrelated = arg == "--allow-unrelated-histories"
                 }
+                b"--jobs" | b"--no-jobs" => jobs = Some(arg),
+                raw if raw.starts_with(b"--jobs=") => jobs = Some(arg),
+                raw if raw.starts_with(b"--refmap=") => refmap = Some(arg),
+                b"--no-cleanup" => cleanup = None,
+                raw if raw.starts_with(b"--cleanup=") => cleanup = Some(arg),
                 b"--no-stat"
                 | b"--stat"
-                | b"-n"
+                | b"--summary"
+                | b"--no-summary"
+                | b"--compact-summary"
+                | b"--no-compact-summary"
                 | b"--squash"
                 | b"--no-squash"
                 | b"--commit"
                 | b"--no-commit"
                 | b"--no-edit"
                 | b"--edit"
-                | b"--allow-unrelated-histories"
                 | b"--log"
                 | b"--no-log"
                 | b"--verify"
-                | b"--no-verify" => opts.merge.push(arg.clone()),
+                | b"--no-verify" => opts.merge.push(arg),
                 b"--signoff" | b"--no-signoff" => {
                     opts.merge.push(arg.clone());
-                    opts.rebase_args.push(arg.clone());
+                    opts.rebase_args.push(arg);
                 }
                 b"--verify-signatures" | b"--no-verify-signatures" => {
                     // builtin/pull.c:pull_into_void tests option presence, not merge defaults.
                     opts.verify_initial = true;
-                    opts.merge.push(arg.clone());
+                    opts.merge.push(arg);
                 }
-                b"--strategy" | b"-s" | b"-X" | b"--strategy-option" | b"--cleanup" => {
-                    opts.merge.push(arg.clone());
-                    opts.merge.push(args.next().ok_or_else(|| Error::invalid("missing option value"))?.clone());
-                }
-                raw if raw.starts_with(b"--strategy=")
-                    || raw.starts_with(b"-X")
-                    || raw.starts_with(b"--log=")
-                    || raw.starts_with(b"--cleanup=") =>
-                {
-                    opts.merge.push(arg.clone())
-                }
+                // merge's strategy callback ignores unset; its -X vector clears.
+                b"--no-strategy" => (),
+                b"--no-strategy-option" => strategy_options.clear(),
+                raw if raw.starts_with(b"--strategy-option=") => strategy_options.push(arg),
+                raw if raw.starts_with(b"--strategy=") || raw.starts_with(b"--log=") => opts.merge.push(arg),
                 raw if let Some(value) = raw.strip_prefix(b"--rebase=") => {
-                    opts.rebase = Some(rebase_mode(Some(value), &mut interactive)?)
+                    opts.rebase = Some(match rebase_mode(Some(value), &mut interactive) {
+                        Ok(mode) => mode,
+                        Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)) => return Err(e),
+                        Err(_) => {
+                            eprintln!("error: invalid value for '--rebase'");
+                            return Ok(None);
+                        }
+                    });
                 }
-                b"--no-write-fetch-head" | b"--no-porcelain" | b"--noshallow" | b"--no-stdin" | b"--no-prefetch" => {
-                    eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg.as_bytes()[2..]));
-                    return Ok(None);
-                }
-                b"--prefetch" | b"--porcelain" | b"--stdin" => {
-                    return Err(Error::unsupported("pull fetch option"));
-                }
-                _ => opts.fetch.push(arg.clone()),
+                // builtin/pull.c:run_fetch places these before the optional --jobs.
+                b"--progress" | b"--no-progress" | b"--all" | b"--no-all" | b"--append" | b"--no-append"
+                | b"--no-upload-pack" | b"--force" | b"--no-force" | b"--tags" | b"--no-tags" | b"--prune"
+                | b"--no-prune" => opts.fetch.push(arg),
+                raw if raw.starts_with(b"--upload-pack=") => opts.fetch.push(arg),
+                _ => after_jobs.push(arg),
             }
+        }
+        if quiet {
+            opts.merge.push("--quiet".into());
+            opts.rebase_args.push("--quiet".into());
+        }
+        if unrelated {
+            opts.merge.push("--allow-unrelated-histories".into());
+        }
+        opts.merge.extend(cleanup);
+        opts.merge.extend(strategy_options);
+        opts.fetch.extend(jobs);
+        opts.fetch.extend(after_jobs);
+        opts.fetch.extend(refmap);
+        if opts.dry {
+            opts.fetch.push("--dry-run".into());
         }
         let config = &ctx.repo.config;
         if opts.ff.is_none()
@@ -178,6 +200,9 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
+    if let Some(status) = fetch::long::completion(fetch::long::Command::Pull, ctx.out, args)? {
+        return Ok(status);
+    }
     let result = match ctx.repo.layout.format {
         Format::Sha1 => pull::<Sha1>(ctx, args),
         Format::Sha256 => pull::<Sha256>(ctx, args),
@@ -295,9 +320,18 @@ fn after_fetch(error: Error) -> Error {
 
 fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let head = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
-    let Some(mut opts) = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))? else {
+    let Some(args::Args { flags, mut words }) = args::split(args)? else { return Ok(ExitStatus::Usage) };
+    let Some(mut opts) = Options::parse(ctx, flags, head.name.strip_prefix(b"refs/heads/"))? else {
         return Ok(ExitStatus::Usage);
     };
+    // Pull's optional -j becomes fetch's required --jobs, which can consume the first operand.
+    if let Some(last) = opts.fetch.last_mut()
+        && last == "--jobs"
+        && !words.is_empty()
+    {
+        last.push("=");
+        last.push(words.remove(0));
+    }
     if opts.autostash == Some(true) {
         if opts.recurse && ctx.repo.config.boolean("submodule.recurse", false)? {
             // Pull owns child checkout. Stash only the parent, as with explicit recursion.
@@ -335,7 +369,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if !opts.dry
             && let Some(tip) = head.id
         {
-            fork = fork::preflight(ctx, tip, head.name.strip_prefix(b"refs/heads/"), &opts.fetch)?;
+            fork = fork::preflight(ctx, tip, head.name.strip_prefix(b"refs/heads/"), &words)?;
         }
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
         apply = rebase::preflight_pull(ctx, &opts.rebase_args)?;
@@ -345,10 +379,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     // A single explicit src:current is both a fetch destination and the
     // merge candidate. Do not relax protection for unrelated worktrees.
-    let mut words = opts.fetch.iter().map(|s| s.as_bytes()).filter(|s| !s.starts_with(b"-"));
-    let update_current = words.nth(1).and_then(|spec| spec.splitn(2, |&b| b == b':').nth(1)).is_some_and(|dst| {
+    let update_current = matches!(words.as_slice(), [_, spec] if spec.as_bytes().splitn(2, |&b| b == b':').nth(1).is_some_and(|dst| {
         head.name.strip_prefix(b"refs/heads/").is_some_and(|short| dst == short || dst == head.name)
-    }) && words.next().is_none();
+    }));
+    opts.fetch.push("--".into());
+    opts.fetch.extend(words);
     if head.id.is_none() || update_current {
         opts.fetch.insert(0, "--update-head-ok".into());
     }

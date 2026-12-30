@@ -23,7 +23,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("push", "push", "--no-ipv4 --no-ipv6"),
         ("send-pack", "push/plumbing", ""),
-        ("pull", "pull fetch", "--no-write-fetch-head --prefetch --porcelain --stdin --no-ipv4 --no-ipv6"),
+        ("pull", "pull pull/args fetch", "--no-ipv4 --no-ipv6"),
         ("fetch", "fetch", "--no-ipv4 --no-ipv6"),
         ("merge", "merge/options merge/forward", ""),
         ("rebase", "sequence/rebase", ""),
@@ -52,7 +52,29 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(
                 (name, flag),
                 ("fetch" | "pull", "--noshallow")
-                    | ("pull", "--no-porcelain" | "--no-stdin" | "--no-prefetch")
+                    | (
+                        "pull",
+                        "--porcelain"
+                            | "--no-porcelain"
+                            | "--stdin"
+                            | "--no-stdin"
+                            | "--prefetch"
+                            | "--no-prefetch"
+                            | "--write-fetch-head"
+                            | "--no-write-fetch-head"
+                            | "--multiple"
+                            | "--atomic"
+                            | "--prune-tags"
+                            | "--update-head-ok"
+                            | "--filter"
+                            | "--refetch"
+                            | "--negotiate-only"
+                            | "--submodule-prefix"
+                            | "--recurse-submodules-default"
+                            | "--write-commit-graph"
+                            | "--auto-maintenance"
+                            | "--auto-gc"
+                    )
                     | ("send-pack", "--stateless-rpc")
             ) {
                 assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");

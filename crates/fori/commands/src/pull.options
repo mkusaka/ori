@@ -5,14 +5,15 @@
 --squash --no-squash|combine changes without a merge commit
 --edit --no-edit|edit the merge message
 --log[=<n>] --no-log|include commit subjects
---cleanup=<mode>|choose message cleanup rules
+--cleanup=<mode> --no-cleanup|choose or reset message cleanup rules
 --signoff --no-signoff|control the sign-off trailer
 --verify --no-verify|control verification hooks
 --verify-signatures --no-verify-signatures|control tip signature checks
---allow-unrelated-histories|merge without a shared ancestor
--s --strategy <name>|select a merge strategy
--X --strategy-option <value>|configure the strategy
--n --stat --no-stat|control the change summary
+--allow-unrelated-histories --no-allow-unrelated-histories|control merges without a shared ancestor
+-s --strategy <name> --no-strategy|select a merge strategy
+-X --strategy-option <value> --no-strategy-option|configure or clear strategy options
+-n --stat --no-stat --summary --no-summary|control the change summary
+--compact-summary --no-compact-summary|control the compact change summary
 --recurse-submodules[=<mode>] --no-recurse-submodules|update child repositories
 -t --tags --no-tags|select tag fetching policy
---write-fetch-head|record fetched heads
+--all --no-all|select all remotes

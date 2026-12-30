@@ -31,7 +31,26 @@ pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
     let (shared, skip): (&str, &[&str]) = match name {
         b"pull" => (
             include_str!("../fetch.options"),
-            &["-t", "--recurse-submodules", "--write-fetch-head", "--prefetch", "--porcelain", "--stdin"],
+            &[
+                "-t",
+                "--recurse-submodules",
+                "--write-fetch-head",
+                "--prefetch",
+                "--porcelain",
+                "--stdin",
+                "--all",
+                "--atomic",
+                "-P",
+                "-u",
+                "--filter=<spec>",
+                "--refetch",
+                "--negotiate-only",
+                "--submodule-prefix=<path>",
+                "--recurse-submodules-default=<mode>",
+                "--write-commit-graph",
+                "--auto-maintenance",
+                "--auto-gc",
+            ],
         ),
         b"stash" => (
             include_str!("../diff_tree/diff.options"),

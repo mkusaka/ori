@@ -5120,7 +5120,7 @@ def pull_partial(r):
     r.setup('-C', '../partial', 'fsck', '--full', '--strict')
 
 
-def pull_current(r, dirty=False):
+def pull_current(r, dirty=False, options=()):
     seed(r)
     r.setup('checkout', '-qb', 'second')
     r.write('a', b'updated\n')
@@ -5128,7 +5128,7 @@ def pull_current(r, dirty=False):
     r.setup('checkout', '-q', 'main')
     if dirty:
         r.write('a', b'conflict\n')
-    yield step('pull', '.', 'second:main')
+    yield step('pull', *options, '.', 'second:main')
     assert r.setup('rev-parse', 'main') == r.setup('rev-parse', 'second')
     assert (r.root/'a').read_bytes() == (b'conflict\n' if dirty else b'updated\n')
 
@@ -5234,6 +5234,89 @@ def pull_apply_forward(r):
     assert b'Fast-forward' in r.setup('reflog', '-1')
 
 
+def pull_rejected_options(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    r.setup('config', 'remote.up.uploadpack', './gate')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for option in ['--write-fetch-head', '--no-write-f', '--update-head-ok', '--prune-tags', '--atomic',
+                   '--refetch', '--filter=blob:none', '--auto-gc', '--no-auto-maintenance', '--porc', '--pref',
+                   '--stdi', '-qu', '-pP', '--pr', '--no-re', '--no-v', '--de', '--no-ff-only', '--no-refmap',
+                   '--ff-only=x', '--no-tags=x', '-qrf', '-dry-run', '-ff-only']:
+        yield step('pull', option, 'up', 'main')
+        assert not (r.root/'called').exists() and receipt.read_bytes() == b'previous\n'
+    for option in ['--server-option', '-o', '--strategy', '-X', '--depth']:
+        yield step('pull', 'up', 'main', option)
+        assert not (r.root/'called').exists() and receipt.read_bytes() == b'previous\n'
+
+
+def pull_prefixes(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('branch', 'side')
+    r.setup('checkout', '-q', 'side')
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    r.setup('checkout', '-q', 'main')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('pull', '--dry-r', '--ff-o', '--no-reb', '--rec=no', 'up', 'side')
+    assert receipt.read_bytes() == b'previous\n' and not r.setup('for-each-ref', 'refs/remotes/up')
+    yield step('pull', '--no-rec', '--ff-o', '--no-sum', '--no-aut', '--no-show-f', '--end-of-options', 'up', 'side')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'side')
+    assert r.setup('log', '-g', '-1', '--format=%gs').startswith(b'pull --no-rec --ff-o ')
+
+
+def pull_values(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('branch', 'side')
+    packets = yield from fetch_packets(r, 'pull', '--server-option', '--dry-run', '-qo--ff-only', 'up', 'side')
+    assert fetch_server_values(packets) == [b'--dry-run', b'--ff-only']
+    assert r.setup('rev-parse', 'up/side') == r.setup('rev-parse', 'HEAD')
+    yield step('pull', '--strategy', 'ort', '--no-strategy', '-Xunused', '--no-strategy-o', '--strategy-o=ours',
+               '--clea=strip', '--no-clea', '--no-allow-unrelated-histories', 'up', 'side')
+
+
+def pull_forwarding(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('branch', 'side')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('pull', '--jobs', '2', '--server-option=one', 'up', 'side')
+    assert receipt.read_bytes() == b'previous\n'
+    yield step('pull', '-qj', '2', 'up', 'side')
+    assert r.setup('rev-parse', 'up/side') == r.setup('rev-parse', 'HEAD')
+    yield step('pull', '--jobs=bad', '-j1', '--refmap=refs/heads/*:refs/remotes/extra/*', '--refmap=', 'up', 'main')
+    assert not r.setup('for-each-ref', 'refs/remotes/extra', 'refs/remotes/up/main')
+
+
+def pull_dry_reset(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.write('a', b'updated\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('checkout', '-q', 'main')
+    yield step('pull', '--dry-run', '--no-dry-run', '-qf', '.', 'side')
+    assert (r.root/'a').read_bytes() == b'updated\n'
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'side')
+
+
+def pull_strict_options(r):
+    seed(r)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for arg in ['--ff-o', '--pr', '--no-rec', '--ser=one']:
+        yield step('pull', arg, '.', 'main')
+        assert receipt.read_bytes() == b'previous\n'
+    yield step('pull', '--ff-only', '--no-recurse-submodules', '.', 'main')
+
+
+def pull_completion(r):
+    seed(r)
+    yield step('pull', '--git-completion-helper')
+    yield step('pull', '--git-completion-helper-all')
+
+
 def pull_options(r):
     seed(r)
     r.setup('checkout', '-qb', 'side')
@@ -5336,7 +5419,7 @@ def pull_changes(r, ssh=False, unborn=False):
     r.setup('fsck', '--full', '--strict')
 
 
-def pull_rewritten(r, ssh=False):
+def pull_rewritten(r, ssh=False, explicit=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
     if ssh:
@@ -5356,7 +5439,10 @@ def pull_rewritten(r, ssh=False):
     r.write('../source/new', b'replacement\n')
     r.setup('-C', '../source', 'add', 'new')
     r.setup('-C', '../source', 'commit', '-qm', 'replacement')
-    yield step('pull', '-q', '--rebase', *(['origin', 'main'] if ssh else []))
+    if explicit:
+        yield step('pull', '-qr', '--server-option', 'one', 'origin', 'main')
+    else:
+        yield step('pull', '-q', '--rebase', *(['origin', 'main'] if ssh else []))
     assert not (r.root/'obsolete').exists() and (r.root/'local').read_bytes() == b'keep this change\n'
     assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'origin/main')
     r.setup('fsck', '--full', '--strict')
@@ -9155,6 +9241,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.rewrite-upstream': push_rewrite_upstream,
          'pull.rebase-verify': pull_rebase_verify,
          'pull.options': pull_options,
+         'pull.rejected-options': pull_rejected_options,
+         'pull.prefixes': pull_prefixes,
+         'pull.values': pull_values,
+         'pull.forwarding': pull_forwarding,
+         'pull.dry-reset': pull_dry_reset,
+         'pull.strict-options': pull_strict_options,
+         'pull.completion': pull_completion,
+         'pull.current-option': lambda r: pull_current(r, options=('--server-option', 'one')),
+         'pull.rewritten-option': lambda r: pull_rewritten(r, explicit=True),
          'pull.nonlinear': pull_nonlinear,
          'fetch.hidden-head': hidden_head,
          'fetch.hidden-detached': lambda r: hidden_head(r, detached=True),
