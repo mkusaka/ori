@@ -170,9 +170,49 @@ class CompatibilityClients(unittest.TestCase):
                    GITHUB_ENV=str(self.root / 'exports'))
         result = subprocess.run(['bash', SCRIPT, mode], env=env, cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+        return result.stdout
 
-    def static_fixture(self):
-        host = 'x86_64-unknown-linux-gnu'
+    def test_bench_preserves_only_the_native_release_and_its_relative_link(self):
+        host = 'aarch64-apple-darwin'
+        self.folder.parent.rename(self.target / host)
+        self.cli.unlink()
+        self.cli.symlink_to(f'../{host}/release/fori')
+        digest = self.transfer('pack-bench', host, arch='ARM64')
+        self.assertRegex(digest, rb'^[a-f0-9]{64}  ')
+        members = subprocess.check_output(['tar', '-tf', 'bench-client.tar'], cwd=self.root, text=True)
+        self.assertEqual(members.splitlines(), ['target/release/fori', f'target/{host}/release/fori'])
+        shutil.rmtree(self.target)
+        self.assertEqual(self.transfer('restore-bench', host, arch='ARM64'), digest)
+        self.assertEqual(self.cli.readlink(), Path(f'../{host}/release/fori'))
+        self.assertTrue(os.access(self.cli, os.X_OK))
+        self.assertEqual(self.cli.read_bytes(), b'fori')
+        self.assertFalse((self.root / 'exports').exists())
+        self.cli.write_text('preserve')
+        self.transfer('restore-bench', host, arch='ARM64', success=False)
+        self.assertEqual(self.cli.read_text(), 'preserve')
+        shutil.rmtree(self.target)
+        self.transfer('restore-bench', 'aarch64-unknown-linux-gnu', system='Linux', arch='ARM64', success=False)
+
+    def test_bench_rejects_unexpected_symlink_and_empty_host(self):
+        self.cli.unlink()
+        self.cli.symlink_to(self.folder / 'fori')
+        self.transfer('pack-bench', success=False)
+        self.transfer('pack-bench', '', success=False)
+        self.assertFalse((self.root / 'bench-client.tar').exists())
+
+    def test_bench_linux_arm_keeps_the_static_guard_without_helper_binaries(self):
+        host = self.static_fixture('aarch64-unknown-linux-gnu')
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        for helper in ('fori-http', 'fori-tls'):
+            self.cli.resolve().with_name(helper).unlink()
+        for data, success in [('release', True), ('interposable', False)]:
+            self.cli.write_text(data)
+            self.transfer('pack-bench', host, system='Linux', arch='ARM64')
+            shutil.rmtree(self.target)
+            self.transfer('restore-bench', host, system='Linux', arch='ARM64', success=success)
+            self.assertEqual(self.cli.read_text(), data)
+
+    def static_fixture(self, host='x86_64-unknown-linux-gnu'):
         self.folder.parent.rename(self.target / host)
         self.cli.unlink()
         self.cli.symlink_to(f'../{host}/release/fori')
