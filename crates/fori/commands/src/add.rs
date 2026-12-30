@@ -26,6 +26,7 @@ use std::{
 #[derive(Default)]
 struct Options<'a> {
     update: bool,
+    resolved: bool,
     update_index: bool,
     sparse: bool,
     rules: Option<crate::sparse_checkout::Rules>,
@@ -257,7 +258,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if resolved {
-        return Err(Error::unsupported("add --resolved"));
+        if mode.is_some()
+            || opts.intent
+            || opts.refresh
+            || opts.renormalize
+            || chmod.is_some()
+            || opts.sparse
+            || ctx.repo.config.boolean("core.sparsecheckout", false)?
+            || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+            || ctx.repo.config.raw("attr.tree").is_some()
+        {
+            return Err(Error::unsupported("combined or sparse conflict-only staging"));
+        }
+        opts.resolved = true;
+        opts.update = true;
     }
     opts.chmod = match chmod {
         Some([sign @ (b'+' | b'-'), b'x']) => Some(*sign == b'+'),
@@ -415,6 +429,36 @@ fn guard_gitlinks<H: HashKind>(base: &Snapshot<H>, path: &[u8], argument: Option
     Ok(())
 }
 
+fn has_markers(data: &[u8], attrs: &fori_repo::Resolved<'_>) -> bool {
+    let width = match attrs.get(b"conflict-marker-size") {
+        fori_repo::Attribute::Value(value) => std::str::from_utf8(value)
+            .ok()
+            .and_then(|s| s.trim_ascii_start().parse::<i32>().ok())
+            .filter(|&n| n > 0)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(7),
+        _ => 7,
+    };
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        // Unlike diff --check, the outer markers require a literal space.
+        if let Some((&ch, _)) = line.split_first()
+            && let Some((&next, prefix)) = line.get(..=width).and_then(<[u8]>::split_last)
+            && match ch {
+                b'<' | b'>' => next == b' ',
+                b'=' | b'|' => matches!(next, b' ' | b'\t' | b'\n' | b'\r'),
+                _ => false,
+            }
+            && prefix.iter().all(|&b| b == ch)
+        {
+            return true;
+        }
+        if fori_diff::text::is_binary(line) {
+            break;
+        }
+    }
+    false
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     if !opts.update && !opts.all && opts.paths.is_empty() {
         if ctx.repo.config.boolean("advice.addemptypathspec", true)? {
@@ -570,7 +614,7 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             let file = if name.is_empty() { None } else { source.cleaner.stat(name)? };
             let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
             if name.is_empty() || directory || file.is_some() && !path.ends_with(b"/") {
-                if opts.update && !opts.ignore_errors {
+                if opts.update && !opts.resolved && !opts.ignore_errors {
                     unmatched.push(arg);
                 }
                 continue;
@@ -928,7 +972,7 @@ fn plan<H: HashKind>(
                 && let Some(original) = opts.paths.get(i)
                 && fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec))).is_ok()
             {
-                if !opts.ignore_errors {
+                if !opts.ignore_errors && !opts.resolved {
                     untracked_updates.push(OsStr::from_bytes(original));
                 }
                 continue;
@@ -1009,8 +1053,15 @@ fn plan<H: HashKind>(
     // or decode the entire index again while holding the lock.
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut pending = Vec::new();
+    let mut previous = Vec::new();
+    let mut unresolved = String::new();
+    let mut proofs = Vec::new();
+    let mut data = Vec::new();
     for (offset, file) in scan.tracked.iter().enumerate() {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
+        if opts.resolved && (entry.stage == 0 || previous == entry.path) {
+            continue;
+        }
         if !selected(entry.path, start + offset)? || entry.flags.assume_valid {
             continue;
         }
@@ -1019,6 +1070,25 @@ fn plan<H: HashKind>(
                 return Err(Error::unsupported("staging a skipped index entry"));
             }
             continue;
+        }
+        if opts.resolved {
+            previous.clear();
+            previous.extend_from_slice(entry.path);
+            if entry.mode == 0o160000 || file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
+                return Err(Error::unsupported("conflict-only directory staging"));
+            }
+            if file.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
+                if cleaner.read_raw_stat(entry.path, &mut data)? != *file {
+                    return Err(Error::invalid("worktree changed during conflict check"));
+                }
+                if has_markers(&data, &cleaner.attributes(entry.path, false)?) {
+                    unresolved.push('\t');
+                    unresolved.push_str(&String::from_utf8_lossy(entry.path));
+                    unresolved.push('\n');
+                }
+                // Bind marker clearance to the exact bytes supplied to the clean filter.
+                proofs.push(hash_object::<H>(ObjectKind::Blob, &data)?);
+            }
         }
         if opts.intent && entry.stage != 0 {
             return Err(Error::unsupported("intent to add unmerged entry"));
@@ -1077,6 +1147,10 @@ fn plan<H: HashKind>(
         }
         pending.push(offset);
     }
+    if !unresolved.is_empty() {
+        return Err(Error::invalid(format!("the following paths still have conflict markers:\n{unresolved}")));
+    }
+    let mut proofs = proofs.into_iter();
     for (offset, path) in untracked().enumerate() {
         if !selected(path, base.index.len() + offset)? {
             continue;
@@ -1161,7 +1235,6 @@ fn plan<H: HashKind>(
             let _ = err.write_all(&[b"hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> ".as_slice(),path,b"\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached ",path,b"\nhint:\nhint: See \"git help submodule\" for more information.\nhint: Disable this message with \"git config set --global advice.addEmbeddedRepo false\"\n"].concat());
         }
     }
-    let mut data = Vec::new();
     let mut cursor = base.index.cursor();
     let mut previous_conflict = Vec::new();
     let mut tracked_links = tracked_links.into_iter().peekable();
@@ -1241,6 +1314,9 @@ fn plan<H: HashKind>(
             }
         }
         let Some(file) = actual.as_ref().filter(|f| f.mode & 0o170000 != 0o040000) else {
+            if opts.resolved && cleaner.stat(entry.path)?.is_some() {
+                return Err(Error::invalid("worktree changed during conflict check"));
+            }
             if entry.stage != 0 && actual.is_none() && opts.ignore_removal && !opts.update {
                 return Err(Error::invalid(format!("unable to stat '{}'", String::from_utf8_lossy(entry.path))));
             }
@@ -1272,8 +1348,12 @@ fn plan<H: HashKind>(
         {
             continue;
         }
-        let read = match cleaner.read(entry.path, file, &mut data) {
-            Ok(read) => read,
+        let prove = opts.resolved && file.mode & 0o170000 == 0o100000;
+        let expected =
+            prove.then(|| proofs.next().ok_or_else(|| Error::corrupt("missing conflict proof"))).transpose()?;
+        let read = match cleaner.read_for_refresh(entry.path, file, &mut data, prove) {
+            Ok((read, raw)) if raw == expected => read,
+            Ok(_) => return Err(Error::invalid("worktree changed during conflict check")),
             Err(e) if opts.ignore_errors && matches!(e.reason(), fori_core::Reason::Io { .. }) => {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "error: {e}");

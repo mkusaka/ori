@@ -19,6 +19,7 @@ fn main() -> Test {
     }
     for hash in ["sha1", "sha256"] {
         Fixture::new(hash)?.preflight_and_gitlink(hash)?;
+        Fixture::new(hash)?.resolved_filter_peer()?;
         Fixture::new(hash)?.embedded(hash)?;
         Fixture::new(hash)?.renames_and_vars()?;
         Fixture::new(hash)?.commit_options()?;
@@ -604,6 +605,41 @@ echo post >>.git/seen"#,
         fs::remove_file(self.dir.join(".git/MERGE_HEAD"))?;
         self.write(".git/CHERRY_PICK_HEAD", &head)?;
         self.compare(&["status"])?;
+        Ok(())
+    }
+
+    fn resolved_filter_peer(&self) -> Test {
+        self.setup(&["checkout", "-qb", "side"])?;
+        for name in ["b", "c"] {
+            self.write(name, b"side\n")?;
+        }
+        self.setup(&["add", "b", "c"])?;
+        self.setup(&["commit", "-qm", "side"])?;
+        self.setup(&["checkout", "-q", "main"])?;
+        for name in ["b", "c"] {
+            self.write(name, b"main\n")?;
+        }
+        self.setup(&["add", "b", "c"])?;
+        self.setup(&["commit", "-qm", "main"])?;
+        let conflict = self.command(false)?.args(["merge", "side"]).output()?;
+        assert_eq!(conflict.status.code(), Some(1));
+        self.write("b", b"resolved\n")?;
+        self.write(".gitattributes", b"b filter=peer\n")?;
+        self.setup(&["config", "filter.peer.clean", "printf '<<<<<<< peer\\n' >c; cat"])?;
+        let index = self.dir.join(".git/index");
+        let before = fs::read(&index)?;
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(self.dir.join("c"))?;
+            } else {
+                self.write("c", b"resolved\n")?;
+            }
+            let out = self.command(true)?.args(["add", "--resolved"]).output()?;
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            assert_eq!(fs::read(&index)?, before);
+            assert_eq!(fs::read(self.dir.join("c"))?, b"<<<<<<< peer\n");
+            assert!(!self.dir.join(".git/index.lock").exists());
+        }
         Ok(())
     }
 

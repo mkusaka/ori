@@ -1642,7 +1642,7 @@ def add_help_options(repo, args, stdout):
     # Compare the synopsis and supported switches, not translated descriptions or column widths.
     synopsis, options = stdout.split(b'\n\n', 1)
     for name in (b'dry-run', b'verbose', b'interactive', b'patch', b'auto-advance', b'edit', b'force', b'update',
-                 b'renormalize', b'intent-to-add', b'all', b'ignore-removal', b'refresh', b'ignore-errors',
+                 b'renormalize', b'resolved', b'intent-to-add', b'all', b'ignore-removal', b'refresh', b'ignore-errors',
                  b'ignore-missing', b'sparse', b'chmod', b'pathspec-from-file', b'pathspec-file-nul'):
         assert b'--[no-]' + name in options or (b'--' + name in options and b'--no-' + name in options), name
     for flag in (b'--unified', b'--inter-hunk-context', b'-U', b'-A', b'-N'):
@@ -1663,6 +1663,164 @@ def add_option_strict(r):
     assert not r.setup('diff', '--cached', '--name-only')
     yield step('stage', '--no-verbose', '--update', '--', 'a')
     yield step('diff', '--cached', '--name-only')
+
+
+def resolution_inputs(r, *names):
+    os.utime(r.write('ordinary', b'base\n'), (1600000000,) * 2)
+    r.setup('add', 'ordinary')
+    r.setup('commit', '-qm', 'base')
+    r.write('ordinary', b'leave unstaged\n')
+    r.write('untracked', b'leave alone\n')
+    ids = [r.setup('hash-object', '-w', '--stdin', data=data).strip()
+           for data in (b'base\n', b'left\n', b'right\n')]
+    rows = [b'100644 %s %d\t%s\n' % (oid, stage, name.encode())
+            for name in names for stage, oid in enumerate(ids, 1)]
+    r.setup('update-index', '--index-info', data=b''.join(rows))
+    return r.setup('ls-files', '-u')
+
+
+def add_resolved_batch(r):
+    before = resolution_inputs(r, 'a', 'b', 'c', 'gone')
+    r.write('a', b'answer\n')
+    r.write('b', b'left\n=======\nright\n')
+    r.write('c', b'other\n>>>>>>> branch\n')
+    yield step('add', '-v', '--resolved')
+    assert r.setup('ls-files', '-u') == before
+    assert not r.setup('ls-files', '--resolve-undo')
+    r.write('b', b'left\n')
+    r.write('c', b'combined\n')
+    yield step('add', '-n', '--resolved')
+    assert r.setup('ls-files', '-u') == before
+    yield step('stage', '-v', '--reso')
+    assert r.setup('ls-files', '--resolve-undo') == before
+    assert not r.setup('ls-files', '-u') and not r.setup('ls-files', 'gone', 'untracked')
+    assert r.setup('show', ':ordinary') == b'base\n'
+    yield step('ls-files', '--stage', '--resolve-undo', '-z')
+    yield step('add', '--resolved')
+
+
+def add_resolved_merge(r):
+    for name in ('modify', 'delete', 'outside'):
+        os.utime(r.write(name, b'base\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'side')
+    r.setup('rm', '-q', 'delete')
+    for name in ('modify', 'new'):
+        r.write(name, b'side\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'side')
+    r.setup('checkout', '-q', 'main')
+    for name in ('modify', 'new', 'delete'):
+        r.write(name, b'main\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'main')
+    assert r.call(r.git, ('merge', '--no-edit', 'side'))[0] == 1
+    before = r.setup('ls-files', '-u')
+    assert before.count(b'\n') == 7
+    r.write('outside', b'unstaged\n')
+    (r.root / 'delete').unlink()
+    yield step('add', '--resolved')
+    assert r.setup('ls-files', '-u') == before
+    for name in ('modify', 'new'):
+        r.write(name, b'merged\n')
+    yield step('add', '--resolved')
+    assert r.setup('ls-files', '--resolve-undo') == before
+    assert r.setup('show', ':outside') == b'base\n'
+    yield step('status', '--porcelain=v2', '-z')
+    yield step('write-tree')
+
+
+def add_resolved_scope(r):
+    resolution_inputs(r, 'one/a', 'one/b', 'two/c')
+    r.write('one/a', b'answer\n')
+    r.write('one/b', b'<<<<<<< ours\n')
+    r.write('two/c', b'other\n')
+    yield step('-C', 'one', 'add', '--resolved', '.', ':(exclude)b')
+    assert r.setup('show', ':one/a') == b'answer\n'
+    yield step('add', '--resolved', '--pathspec-from-file=-', '--pathspec-file-nul', data=b'two/*\0')
+    assert r.setup('ls-files', '-u').count(b'\n') == 3
+    yield step('add', '--resolved', 'one/b')
+    yield step('ls-files', '--resolve-undo')
+
+
+def add_resolved_empty(r):
+    resolution_inputs(r)
+    yield step('add', '--resolved')
+    yield step('add', '--resolved', 'ordinary')
+    yield step('add', '--resolved', 'untracked')
+    yield step('add', '--resolved', 'missing')
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step('status', '--short')
+
+
+def add_resolved_markers(r):
+    before = resolution_inputs(r, 'pick')
+    for line in (b'<<<<<<< HEAD\n', b'>>>>>>> side', b'||||||| base\r\n', b'=======\n', b'=======\tmore',
+                 b'<<<<<<< label\0binary\n'):
+        r.write('pick', b'prefix\n' + line)
+        yield step('add', '--resolved', 'pick')
+        assert r.setup('ls-files', '-u') == before
+    r.write('pick', b'<<<<<<<\n>>>>>>>\tlabel\n========\n =======\n|||||| short\n=======')
+    yield step('add', '--resolved')
+    assert not r.setup('ls-files', '-u')
+    yield step('ls-files', '--resolve-undo')
+
+
+def add_resolved_attributes(r):
+    before = resolution_inputs(r, 'short', 'long', 'def')
+    r.write('.gitattributes', b'short conflict-marker-size=3\nlong conflict-marker-size=9\ndef conflict-marker-size=0\n')
+    r.write('short', b'<<< ours\n')
+    r.write('long', b'||||||||| base\n')
+    r.write('def', b'=======\n')
+    for name in ('short', 'long', 'def'):
+        yield step('add', '--resolved', name)
+        assert r.setup('ls-files', '-u') == before
+    for name in ('short', 'long'):
+        r.write(name, b'<<<<<<< data\n')
+    yield step('add', '--resolved', 'short', 'long')
+    assert r.setup('ls-files', '-u') == r.setup('ls-files', '-u', 'def')
+    yield step('ls-files', '--stage')
+
+
+def add_resolved_selection(r):
+    resolution_inputs(r, 'a', 'b')
+    r.write('.gitattributes', b'a pick\n')
+    r.write('a', b'answer\n')
+    r.write('b', b'<<<<<<< other\n')
+    yield step('add', '--resolved', ':(attr:pick)ordinary')
+    yield step('add', '--resolved', ':(attr:pick)untracked')
+    yield step('add', '--resolved', ':(attr:pick)')
+    assert r.setup('show', ':a') == b'answer\n'
+    assert r.setup('ls-files', '-u') == r.setup('ls-files', '-u', 'b')
+    yield step('ls-files', '--stage')
+
+
+def add_resolved_binary(r):
+    resolution_inputs(r, 'binary', 'link', 'exec')
+    r.write('binary', b'binary\0line\n=======\n')
+    (r.root / 'link').symlink_to('<<<<<<< target')
+    r.write('exec', b'resolved\n').chmod(0o755)
+    yield step('add', '--resolved')
+    assert r.setup('ls-files', '-s', 'exec').startswith(b'100755 ')
+    assert r.setup('ls-files', '-s', 'link').startswith(b'120000 ')
+    assert not r.setup('ls-files', '-u')
+    yield step('ls-files', '--resolve-undo', '-z')
+
+
+def add_resolved_filter(r):
+    before = resolution_inputs(r, 'a', 'b')
+    r.write('.gitattributes', b'a filter=upper\nb filter=upper\n')
+    r.setup('config', 'filter.upper.clean', 'echo run >>calls; tr a-z A-Z')
+    r.write('a', b'answer\n')
+    r.write('b', b'<<<<<<< label\n')
+    yield step('add', '--resolved')
+    assert not (r.root / 'calls').exists() and r.setup('ls-files', '-u') == before
+    r.write('b', b'other\n')
+    yield step('add', '--resolved')
+    assert (r.root / 'calls').read_bytes() == b'run\nrun\n'
+    assert r.setup('show', ':a') == b'ANSWER\n'
+    yield step('ls-files', '--stage')
 
 
 def add_attributes(r):
@@ -3671,6 +3829,15 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.add-option-ambiguity': add_option_ambiguity,
          'ordinary.add-option-help': add_option_help,
          'ordinary.add-option-strict': add_option_strict,
+         'ordinary.add-resolved-batch': add_resolved_batch,
+         'ordinary.add-resolved-merge': add_resolved_merge,
+         'ordinary.add-resolved-scope': add_resolved_scope,
+         'ordinary.add-resolved-empty': add_resolved_empty,
+         'ordinary.add-resolved-markers': add_resolved_markers,
+         'ordinary.add-resolved-attributes': add_resolved_attributes,
+         'ordinary.add-resolved-selection': add_resolved_selection,
+         'ordinary.add-resolved-binary': add_resolved_binary,
+         'ordinary.add-resolved-filter': add_resolved_filter,
          'ordinary.add-attributes': add_attributes,
          'ordinary.add-attribute-directories': add_attribute_directories,
          'ordinary.add-attribute-exclusions': add_attribute_exclusions,

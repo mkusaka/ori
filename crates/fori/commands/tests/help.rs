@@ -76,7 +76,6 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
                             | "--auto-maintenance"
                             | "--auto-gc"
                     )
-                    | ("add", "--resolved")
                     | ("send-pack", "--stateless-rpc")
                     | ("stash", "--no-only-untracked")
             ) {

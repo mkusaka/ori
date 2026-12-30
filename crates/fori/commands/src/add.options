@@ -13,7 +13,7 @@
 -N --intent-to-add --no-intent-to-add|record paths without their contents
 --refresh --no-refresh|refresh index stat information
 --renormalize --no-renormalize|reapply clean filters to tracked files
---no-resolved|cancel an earlier request for conflict-only staging
+--resolved --no-resolved|stage only unmerged paths after checking for conflict markers
 --chmod=<mode> --no-chmod|set or clear the executable bit override
 --sparse --no-sparse|allow paths outside the sparse checkout
 --ignore-errors --no-ignore-errors|continue after indexing errors
