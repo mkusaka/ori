@@ -345,6 +345,10 @@ jobs:
           name: gc-expiry-${{ matrix.kind }}
           path: gc-expiry.jsonl
           if-no-files-found: error
+      - name: Check interrupted reflog edits and private GC pin writes
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}
+        timeout-minutes: 5
+        run: python3 "$SUITE/upkeep_late_gc.py" --kind '${{ matrix.kind }}'
   stress:
     needs: release
     if: vars.FORI_LINUX_X64 != ''

@@ -517,6 +517,7 @@ fn prune<H: HashKind>(
             prior.insert(name.clone(), Deleted::new(log, index, rewrite));
         }
     }
+    let edits = work.len();
     for (step, (refs, name, plan, selector)) in work.into_iter().enumerate() {
         let name = RefName::new(&name)?;
         let cut = match plan {
@@ -568,7 +569,20 @@ fn prune<H: HashKind>(
             let result =
                 if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
             if let Err(e) = result {
-                let fori_core::Reason::Locked(path) = e.reason() else { return Err(e) };
+                let fori_core::Reason::Locked(path) = e.reason() else {
+                    // Retrying a published ordinal can delete a different entry.
+                    if e.is_ref_published() || step != 0 {
+                        use std::io::Write;
+                        let outcome = if e.is_ref_published() { "was published" } else { "failed" };
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "warning: reflog edit {} of {edits} for '{}' {outcome}; inspect the logs before retrying",
+                            step + 1,
+                            name.as_bytes().escape_ascii()
+                        );
+                    }
+                    return Err(e);
+                };
                 if let Some(last) = prior.get_mut(name.as_bytes()) {
                     last.ordinal = None;
                     last.rewrite = false;
