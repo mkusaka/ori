@@ -24,9 +24,9 @@ pub(super) fn convert<H: HashKind>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExitStatus::Failure),
         Err(e) => return Err(Error::io("stat", path, e)),
     }
-    let data = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+    let grafts = crate::effects::sequence::GraftFile::read(info)?;
     let mut pending = std::collections::BTreeMap::new();
-    for line in data.split(|b| *b == b'\n') {
+    for line in grafts.data.split(|b| *b == b'\n') {
         if line.starts_with(b"#") {
             continue;
         }
@@ -63,14 +63,14 @@ pub(super) fn convert<H: HashKind>(
             message: b"",
         });
     }
-    crate::effects::sequence::convert_grafts(ctx, &data, || {
+    grafts.convert(|check| {
         for (body, _, _) in pending.values() {
             objects.write(ObjectKind::Commit, body)?;
         }
         if !edits.is_empty() {
-            refs::publish_as(ctx, refs, &edits, &committer)?;
+            refs::publish_as_in(ctx, &objects, refs, &edits, &committer, check)?;
         }
-        Ok(())
+        Ok(!edits.is_empty())
     })?;
     Ok(ExitStatus::Success)
 }

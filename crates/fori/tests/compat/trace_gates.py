@@ -11,6 +11,7 @@ import module_retirement
 import names_pairs
 import writers
 from compaction_gate import check_compaction
+from graft_retirement import check_grafts
 from index_preimages import check_indexes
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
@@ -184,5 +185,6 @@ if __name__ == '__main__':
                 scenario(base / f'linked-{native}', trace, 'sha1', False, 'prune', 'commit', native)
         injections(base, trace)
         check_indexes(base / 'index', trace)
+        check_grafts(base / 'grafts', trace)
         for algorithm in ('sha1', 'sha256'):
             check_compaction(base / 'compaction' / algorithm, trace, algorithm)

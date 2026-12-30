@@ -49,6 +49,73 @@ impl Stamp {
     }
 }
 
+/// Pin the input before parsing, not just when its replacement refs are ready.
+pub(crate) struct GraftFile {
+    info: PathBuf,
+    dir: File,
+    _source: File,
+    meta: fs::Metadata,
+    stamp: Stamp,
+    pub(crate) data: Vec<u8>,
+}
+
+impl GraftFile {
+    pub(crate) fn read(info: PathBuf) -> Result<Self> {
+        use std::io::Read;
+        let path = info.join("grafts");
+        let inspect = |e| Error::io("read grafts", &path, e);
+        let dir = fori_core::open_parent_nofollow(&info).map_err(inspect)?;
+        let (source, meta) = fori_core::open_regular(&path).map_err(inspect)?;
+        let stamp = Stamp::of(fstat(&source).map_err(|e| inspect(e.into()))?);
+        let mut data = Vec::new();
+        (&source).take(meta.len().saturating_add(1)).read_to_end(&mut data).map_err(inspect)?;
+        let file = Self { info, dir, _source: source, meta, stamp, data };
+        file.check_binding()?;
+        Ok(file)
+    }
+
+    fn check_binding(&self) -> Result<()> {
+        let info = &self.info;
+        let inspect = |e| Error::io("verify graft directory", info, e);
+        let held = self.dir.metadata().map_err(inspect)?;
+        let now = info.symlink_metadata().map_err(inspect)?;
+        if !now.is_dir() || (now.dev(), now.ino()) != (held.dev(), held.ino()) {
+            return Err(Error::invalid("graft directory changed during conversion"));
+        }
+        self.stamp
+            .check(&self.dir, Path::new("grafts"))
+            .map_err(|e| Error::io("verify graft file", info.join("grafts"), e))
+    }
+
+    pub(crate) fn convert(self, publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<bool>) -> Result<()> {
+        let path = self.info.join("grafts");
+        self.check_binding()?;
+        let (lock, draft) = Lock::take(&path, 0o666)?.close_sealed()?;
+        let _pin = fori_core::pin_verified_file(lock.path(), &draft, b"")?;
+        let check = || {
+            fori_core::verify_file(&path, &self.meta, &self.data)?;
+            fori_core::verify_file(lock.path(), &draft, b"")?;
+            let current = lock.path().symlink_metadata().map_err(|e| Error::io("inspect lock", lock.path(), e))?;
+            if current.nlink() != 1 || (current.ctime(), current.ctime_nsec()) != (draft.ctime(), draft.ctime_nsec()) {
+                return Err(Error::invalid("graft lock changed during conversion"));
+            }
+            self.check_binding()
+        };
+        check()?;
+        let published = publish(&check)?;
+        let retire = check().and_then(|()| {
+            unlinkat(&self.dir, "grafts", AtFlags::empty()).map_err(|e| Error::io("remove", &path, e.into()))
+        });
+        retire.and_then(|()| lock.unlock()).map_err(|error| {
+            if !published {
+                return error;
+            }
+            eprintln!("warning: replacement refs were published; inspect the graft file before retrying");
+            error.after_ref_publication()
+        })
+    }
+}
+
 /// Lock the complete set before the first unlink. Never delete a newly arrived marker.
 pub(super) fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
     remove_checked(files, || Ok(()))
