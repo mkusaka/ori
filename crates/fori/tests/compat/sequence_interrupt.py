@@ -185,7 +185,7 @@ def check_retry(base, trace, kind):
         check_rebase_redirect(base/'redirect'/event, kind, event)
     for event in UPDATE_EVENTS:
         check_update_reservation(base/'update'/event, kind, event)
-    for event in ('create', 'replace', 'symbolic', 'alias', 'abort'):
+    for event in ('same', 'same-create', 'same-symbolic', 'same-race', 'create', 'replace', 'symbolic', 'alias', 'abort'):
         check_rebase_origin(base/'origin'/event, kind, event)
     check_checkout_hook(base/'checkout', kind)
     for event in ('preparing', 'committed', 'lock', 'staged'):
@@ -199,6 +199,7 @@ def check_retry(base, trace, kind):
     for event in ('editor', 'current', 'forward'):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
+    check_apply_publication(base/'published', trace, kind)
     check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
     check_late_message_lock(base/'late-message', kind)
@@ -402,6 +403,36 @@ def check_rebase_origin(base, kind, event):
     r = Repo(base, TOOLS[0], kind)
     divergence(r, event == 'abort')
     args = ['rebase', 'topic']
+    if event.startswith('same'):
+        old = r.setup('rev-parse', 'main')
+        if event == 'same-create':
+            r.setup('update-ref', '-d', 'ORIG_HEAD')
+        else:
+            r.setup('update-ref', 'ORIG_HEAD', 'main~')
+        command = (b'git symbolic-ref ORIG_HEAD refs/heads/main' if event == 'same-symbolic'
+                   else b'git -c core.hooksPath=/dev/null update-ref ORIG_HEAD main')
+        r.write('.git/hooks/pre-rebase', b'#!/bin/sh\n'+command+b'\n').chmod(0o755)
+        if event == 'same-race':
+            r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = preparing && grep -q ' ORIG_HEAD$' && mkdir .git/fired 2>/dev/null || exit 0
+git update-ref ORIG_HEAD topic
+''').chmod(0o755)
+        code, _, err = r.call(TOOLS[1], args)
+        if event == 'same-race':
+            assert code and b'ORIG_HEAD' in err and (r.root/'.git/fired').is_dir(), err
+            assert r.setup('rev-parse', 'ORIG_HEAD') == r.setup('rev-parse', 'topic')
+            assert r.setup('rev-parse', 'main') == old
+        elif event == 'same-symbolic':
+            assert code and b'symbolic ORIG_HEAD' in err and not (r.root/'.git/rebase-merge').exists(), err
+            assert r.setup('symbolic-ref', 'ORIG_HEAD') == b'refs/heads/main\n'
+            assert r.setup('rev-parse', 'main') == old
+        else:
+            assert not code and r.setup('rev-parse', 'ORIG_HEAD') == old, err
+            assert r.setup('rev-parse', 'main^') == r.setup('rev-parse', 'topic')
+            assert not r.setup('status', '--porcelain') and not (r.root/'.git/rebase-merge').exists()
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        r.setup('fsck', '--strict')
+        return
     if event == 'abort':
         assert r.call(TOOLS[0], args)[0] == 1
         r.setup('branch', 'peer', 'main')
@@ -920,6 +951,82 @@ def check_checkout_hook(base, kind):
     assert not (r.root/'one').exists() and not r.setup('status', '--porcelain')
     assert (r.root/'.git/rebase-merge').is_dir()
     r.setup('fsck', '--strict')
+
+
+def check_apply_publication(base, trace, kind):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, 'apply')
+    assert r.call(TOOLS[1], args, data)[0] == 1
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.write('.git/hooks/post-rewrite', b'#!/bin/sh\ncat >.git/mapping\n').chmod(0o755)
+    args = ['rebase', '--continue']
+    clean, _, events = run(base/'clean', trace, r, TOOLS[1], args, b'')
+    mapping = (clean/'.git/mapping').read_bytes()
+    assert len(mapping.splitlines()) == 3
+    sites = [(n, path) for n, path in events if path == '.git/rebase-apply/rewritten.lock']
+    assert len(sites) == 2, events
+    for number, (n, path) in enumerate(sites, 2):
+        trial = base/str(number)
+        root, code, _ = run(trial, trace, r, TOOLS[1], args, b'', (n, path, 'error'))
+        assert code == 128
+        journal = root/'.git/rebase-apply'
+        assert (journal/'next').read_bytes() == f'{number}\n'.encode()
+        assert (journal/'rewritten').read_bytes() == b''.join(mapping.splitlines(True)[:number-1])
+        for i, tool in enumerate(TOOLS):
+            dest = trial/str(i)
+            code, state, err = recover(dest, root, r, 'rebase', 'skip', tool)
+            assert not code and (dest/'repo/.git/mapping').read_bytes() == mapping, err
+            check_completion(state)
+            assert not (dest/'repo/.git/rebase-apply').exists()
+            subprocess.run([r.git, 'fsck', '--strict'], cwd=dest/'repo', env=r.env, check=True, capture_output=True)
+            if i == 0:
+                expected = state
+            else:
+                assert not difference(expected, state), difference(expected, state)
+
+        peer = shutil.copytree(root, trial/'peer')
+        hook = peer/'.git/hooks/reference-transaction'
+        hook.write_bytes(b'''#!/bin/sh
+if test "$1" = preparing && grep -q ' AUTO_MERGE$' && mkdir .git/fired 2>/dev/null; then
+    echo peer >.git/rebase-apply/final-commit
+fi
+exit 0
+''')
+        hook.chmod(0o755)
+        p = subprocess.run([TOOLS[1], 'rebase', '--skip'], cwd=peer, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode == 128 and b'apply rebase state changed' in p.stderr, p
+        assert (peer/'.git/rebase-apply/final-commit').read_bytes() == b'peer\n'
+        assert (peer/'.git/rebase-apply/rewritten').read_bytes() == (journal/'rewritten').read_bytes()
+
+        def refused(action='--skip'):
+            before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+            p = subprocess.run([TOOLS[1], 'rebase', action], cwd=root, env=r.env, capture_output=True, timeout=15)
+            assert p.returncode == (1 if action == '--continue' else 128) and b'apply rebase head changed' in p.stderr, p
+            assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+
+        refused('--continue')
+        for name in ('final-commit', 'author-script', 'abort-safety', 'rewritten'):
+            receipt = journal/name
+            old = receipt.read_bytes()
+            if name == 'rewritten':
+                receipt.write_bytes(mapping)
+            elif name == 'abort-safety':
+                receipt.write_bytes((journal/'original-commit').read_bytes())
+            elif name == 'author-script':
+                receipt.write_bytes(old.replace(b"GIT_AUTHOR_NAME='", b"GIT_AUTHOR_NAME='Other "))
+            else:
+                receipt.write_bytes(old+b'\nextra\n')
+            assert receipt.read_bytes() != old
+            refused()
+            receipt.write_bytes(old)
+        (root/'file').write_bytes(b'peer\n')
+        refused()
+        subprocess.run([r.git, 'add', 'file'], cwd=root, env=r.env, check=True)
+        refused()
+        subprocess.run([r.git, 'restore', '--staged', '--worktree', 'file'], cwd=root, env=r.env, check=True)
+        subprocess.run([r.git, 'reflog', 'expire', '--expire=all', 'HEAD'], cwd=root, env=r.env, check=True)
+        refused()
 
 
 def check_late_apply_head(base, kind):

@@ -246,7 +246,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     if apply {
         let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree }, saved };
-        return match session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip") {
+        return match session.resume(ctx, &objects, &*refs, snapshot, command == b"--skip") {
             Err(e)
                 if command == b"--continue"
                     && matches!(e.reason(), fori_core::Reason::Corrupt(_) | fori_core::Reason::Invalid(_)) =>

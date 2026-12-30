@@ -1212,18 +1212,8 @@ fn start<H: HashKind>(
         finish_saved(ctx, &*refs, (branch, before), saved, false)?;
         return Ok(ExitStatus::Success);
     }
-    let orig_head = || match refs.read(RefName::new(b"ORIG_HEAD")?)? {
-        Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
-        Some(_) => Err(Error::invalid("cannot replace symbolic ORIG_HEAD during rebase")),
-        None => Ok(None),
-    };
-    let previous_orig = orig_head()?;
-    let check_orig = || {
-        if orig_head()? != previous_orig {
-            return Err(Error::invalid("ORIG_HEAD changed during rebase; inspect the checkout before recovering"));
-        }
-        Ok(())
-    };
+    let previous_orig = orig_head(&*refs)?;
+    let check_orig = || check_origin(&*refs, previous_orig, before);
     // Apply detaches before starting am. With a descendant target the
     // checkout itself completes the operation, even under --force-rebase.
     if request.apply {
@@ -1624,6 +1614,27 @@ fn failed_detach_advises_only_for_recoverable_head() -> Result<()> {
     Ok(())
 }
 
+fn orig_head<H: HashKind>(refs: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
+    match refs.read(RefName::new(b"ORIG_HEAD")?)? {
+        Some(fori_refs::Target::Direct(id, _)) => Ok(Some(id)),
+        Some(_) => Err(Error::invalid("cannot replace symbolic ORIG_HEAD during rebase")),
+        None => Ok(None),
+    }
+}
+
+fn check_origin<H: HashKind>(
+    refs: &dyn RefStore<H>,
+    previous: Option<Id<H>>,
+    original: Id<H>,
+) -> Result<Option<Id<H>>> {
+    // A concurrent merge can record our rollback tip before losing the index lock.
+    let current = orig_head(refs)?;
+    if current != previous && current != Some(original) {
+        return Err(Error::invalid("ORIG_HEAD changed during rebase; inspect the checkout before recovering"));
+    }
+    Ok(current)
+}
+
 fn detach<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -1634,7 +1645,8 @@ fn detach<H: HashKind>(
     initial: Id<H>,
 ) -> Result<()> {
     check_checkout(refs, checkout.0, checkout.1)?;
-    update_direct(ctx, refs, checkout, b"ORIG_HEAD", previous, original, b"rebase: updating ORIG_HEAD")?;
+    let expected = check_origin(refs, previous, original)?;
+    update_direct(ctx, refs, checkout, b"ORIG_HEAD", expected, original, b"rebase: updating ORIG_HEAD")?;
     let hex = onto.hex();
     let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
     let start = [request.action, b" (start): checkout ", target].concat();
