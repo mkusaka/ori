@@ -3165,6 +3165,76 @@ def clone_depth_replace(r):
     r.setup('-C', '../short', 'fsck', '--strict')
 
 
+def shallow_revisions(r, mode, fetch=False):
+    clone_source(r)
+    commits = [r.setup('rev-parse', 'HEAD').strip()]
+    for n in range(2, 6):
+        r.env['GIT_COMMITTER_DATE'] = str(1700000000 + 2*n) + ' +0000'
+        r.write('a', str(n).encode() + b'\n')
+        r.setup('commit', '-qam', 'change ' + str(n))
+        commits.append(r.setup('rev-parse', 'HEAD').strip())
+    for n in (1, 2, 3):
+        r.setup('branch', 'floor' + str(n), commits[n-1].decode())
+    since = '--shallow-since=2023-11-14T22:13:27Z'
+    first, second, third = ['--shallow-exclude=floor' + str(n) for n in (1, 2, 3)]
+    flags = [second, since, '--shallow-exclude', 'floor1', second]
+    lines = [b'deepen-since 1700000007', b'deepen-not floor2', b'deepen-not floor1', b'deepen-not floor2']
+    boundary = 4
+    if mode == 'many':
+        flags = [second, first]
+        lines = [b'deepen-not floor2', b'deepen-not floor1']
+        boundary = 3
+    elif mode == 'clear':
+        flags = ['--shallow-exclude=missing', since, '--no-shallow-exclude', first, second]
+        lines = [lines[0], b'deepen-not floor1', b'deepen-not floor2']
+    elif mode == 'clear-date':
+        flags = [first, since, '--no-shallow-since', second]
+        lines = [b'deepen-not floor1', b'deepen-not floor2']
+        boundary = 3
+    elif mode == 'replace':
+        flags = ['--shallow-since=2023-11-14T22:13:29Z', second, since]
+        lines = lines[:2]
+    elif mode == 'exclude-wins':
+        flags = ['--shallow-since=2023-11-14T22:13:23Z', first, third]
+        lines = [b'deepen-since 1700000003', b'deepen-not floor1', b'deepen-not floor3']
+    source = r.root.as_uri()
+    if mode == 'ssh':
+        ssh_script(r)
+        source = 'fixture:' + str(r.root)
+    version = {'legacy': '0', 'v1': '1'}.get(mode, '2')
+    command = ['-c', 'protocol.version=' + version]
+    if fetch:
+        r.setup('init', '-q', '-b', 'main', '../limited')
+        tip = 'refs/remotes/up/main'
+        command.extend(['-C', '../limited', 'fetch', '-q', *flags, source, 'main:' + tip])
+    else:
+        tip = 'HEAD'
+        command.extend(['clone', '-q', *flags, source, '../limited'])
+    trace = yield from fetch_packets(r, *command)
+    actual = [line.split(b'> ', 1)[1] for line in trace.splitlines() if b'> deepen' in line]
+    assert actual == lines, actual
+    git = r.base/'limited/.git'
+    assert (git/'shallow').read_bytes() == commits[boundary-1] + b'\n'
+    assert not (git/'shallow.lock').exists()
+    history = r.setup('-C', '../limited', 'rev-list', tip).splitlines()
+    assert history == list(reversed(commits[boundary-1:])), history
+    if not fetch:
+        assert (r.base/'limited/a').read_bytes() == b'5\n'
+    r.setup('-C', '../limited', 'fsck', '--full', '--strict')
+
+
+def local_shallow_options(r, numeric=False):
+    clone_source(r)
+    r.setup('branch', 'side')
+    flags = ['--shallow-exclude=first', '--shallow-since=2023-11-14T22:13:27Z', '--shallow-exclude=second']
+    if numeric:
+        flags.append('--depth=1')
+    yield step('clone', '-q', *flags, '.', '../local')
+    assert not (r.base/'local/.git/shallow').exists()
+    assert r.setup('-C', '../local', 'for-each-ref', '--format=%(refname)', 'refs/remotes').splitlines() == [
+        b'refs/remotes/origin/HEAD', b'refs/remotes/origin/main']
+
+
 def clone_reference_depth(r, mode):
     clone_source(r)
     commits = [r.setup('rev-parse', 'HEAD').strip()]
@@ -6679,6 +6749,23 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.reference-local-skip': lambda r: clone_skipped_reference(r, True),
          'clone.reference-depth-skip': lambda r: clone_skipped_reference(r, False),
          'clone.reference-contact': lambda r: clone_reference_contact(r, False),
+         'fetch.boundaries-many': lambda r: shallow_revisions(r, 'many', True),
+         'fetch.boundaries-combined': lambda r: shallow_revisions(r, 'combined', True),
+         'fetch.boundaries-clear': lambda r: shallow_revisions(r, 'clear', True),
+         'fetch.boundaries-clear-date': lambda r: shallow_revisions(r, 'clear-date', True),
+         'fetch.boundaries-replace': lambda r: shallow_revisions(r, 'replace', True),
+         'fetch.boundaries-legacy': lambda r: shallow_revisions(r, 'legacy', True),
+         'clone.boundaries-many': lambda r: shallow_revisions(r, 'many'),
+         'clone.boundaries-combined': lambda r: shallow_revisions(r, 'combined'),
+         'clone.boundaries-clear': lambda r: shallow_revisions(r, 'clear'),
+         'clone.boundaries-clear-date': lambda r: shallow_revisions(r, 'clear-date'),
+         'clone.boundaries-replace': lambda r: shallow_revisions(r, 'replace'),
+         'clone.boundaries-exclude': lambda r: shallow_revisions(r, 'exclude-wins'),
+         'clone.boundaries-ssh': lambda r: shallow_revisions(r, 'ssh'),
+         'clone.boundaries-legacy': lambda r: shallow_revisions(r, 'legacy'),
+         'clone.boundaries-v1': lambda r: shallow_revisions(r, 'v1'),
+         'clone.boundaries-local': local_shallow_options,
+         'clone.boundaries-local-all': lambda r: local_shallow_options(r, True),
          'clone.borrow-empty': lambda r: clone_reference_depth(r, 'empty'),
          'clone.borrow-boundary': lambda r: clone_reference_depth(r, 'boundary'),
          'clone.borrow-full': lambda r: clone_reference_depth(r, 'full'),

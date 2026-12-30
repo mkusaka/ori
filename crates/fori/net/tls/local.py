@@ -100,6 +100,26 @@ exec git-upload-pack "$@"
     print('reference redirection and incompatible hashes refused; stable retry verified')
 
 
+def shallow_guards():
+    service = root / 'unexpected-upload'
+    service.write_text('#!/bin/sh\ntouch "$HOME/upload-started"\nexit 1\n')
+    service.chmod(0o700)
+    url = (root / 'src').as_uri()
+    for flags in [
+            ['--depth=1', '--shallow-exclude=main'],
+            ['--shallow-since=2023-11-14T22:13:27Z', '--depth=1'],
+            ['--shallow-exclude=main', '--shallow-exclude=bad\ndeepen 2'],
+            ['--shallow-exclude=main', '--shallow-exclude='],
+            ['--shallow-exclude=main', '--shallow-exclude=' + 'x'*65506],
+            ['--bundle-uri=unused', '--shallow-exclude=one', '--shallow-exclude=two']]:
+        run('clone', '--upload-pack=' + str(service), *flags, url, 'bad-boundary', exe=cli, fail=True)
+        assert not (root / 'upload-started').exists() and not (root / 'bad-boundary').exists()
+        if not flags[0].startswith('--bundle-uri'):
+            run('-C', 'src', 'fetch', '--upload-pack=' + str(service), *flags, url, exe=cli, fail=True)
+            assert not (root / 'upload-started').exists() and not (root / 'src/.git/FETCH_HEAD').exists()
+    print('six clone and five fetch shallow refusals before upload and publication passed')
+
+
 def borrowed_depth():
     run('init', '-qb', 'main', 'origin')
     for n in range(3):
@@ -308,6 +328,7 @@ if __name__ == '__main__':
         run('-C', 'src', 'commit', '-qm', 'base')
         probe_sections()
         reference_guards()
+        shallow_guards()
         borrowed_depth()
         progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')

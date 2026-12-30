@@ -12,12 +12,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn revision(key: &[u8], raw: &[u8]) -> Result<Depth> {
+pub(crate) fn revisions(since: Option<&[u8]>, exclusions: &[&[u8]]) -> Result<Depth> {
+    let since = since.map(timestamp).transpose()?;
+    let mut exclude = Vec::with_capacity(exclusions.len());
+    for &name in exclusions {
+        if !Depth::valid_exclusion(name) {
+            return Err(Error::invalid("invalid shallow exclusion"));
+        }
+        exclude.push(name.to_vec());
+    }
+    Ok(Depth::Revisions { since, exclude })
+}
+
+fn timestamp(raw: &[u8]) -> Result<u64> {
     if raw.is_empty() || raw.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid shallow revision"));
-    }
-    if key == b"--shallow-exclude" {
-        return Ok(Depth::Exclude(raw.to_vec()));
     }
     // A bare eight-digit number is below Git's timestamp threshold and
     // too large for a date component. Approxidate leaves the clock at now.
@@ -25,7 +34,7 @@ pub(crate) fn revision(key: &[u8], raw: &[u8]) -> Result<Depth> {
     let compact = raw.len() == 8 && !raw.starts_with(b"0") && raw.iter().all(u8::is_ascii_digit);
     let now = std::env::var("GIT_TEST_DATE_NOW").ok().and_then(|v| v.parse().ok());
     if compact && let Some(now) = now {
-        return Ok(Depth::Since(now));
+        return Ok(now);
     }
     // Approxidate keeps the current local time of day for a bare calendar date.
     let dated;
@@ -44,7 +53,6 @@ pub(crate) fn revision(key: &[u8], raw: &[u8]) -> Result<Depth> {
     let date = fori_repo::parse_date(text).map_err(|_| Error::unsupported("shallow date"))?;
     date.split_once(' ')
         .and_then(|(seconds, _)| seconds.parse().ok())
-        .map(Depth::Since)
         .ok_or_else(|| Error::invalid("invalid shallow date"))
 }
 

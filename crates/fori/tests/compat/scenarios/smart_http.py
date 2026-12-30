@@ -531,6 +531,28 @@ def filtered_delta(r):
         assert r.setup('--no-lazy-fetch', '-C', '../copy', 'cat-file', 'blob', 'origin/main:data') == original + b'new line\n'
 
 
+def combined_boundaries(r, version):
+    peer(r)
+    for i in range(1, 5):
+        r.env['GIT_COMMITTER_DATE'] = f'{1800000000 + i} +0000'
+        r.setup('commit', '--allow-empty', '-qm', str(i))
+        r.setup('tag', 'v' + str(i))
+    r.setup('push', '-q', '--tags', '../peer/.git', 'main')
+    with backend(r) as url:
+        r.requests = []
+        yield step('-c', 'protocol.version=' + version, 'clone', '-q', '--shallow-exclude=v2',
+                   '--shallow-since=1800000003 +0000', '--shallow-exclude=v1', url, '../limited')
+        wants = [body for body in r.requests if b'want ' in body]
+        assert wants
+        for body in wants:
+            # Legacy want capabilities also contain the words deepen-since and deepen-not.
+            assert body.count(b'001bdeepen-since 18000000030011deepen-not v20011deepen-not v1') == 1
+            assert body.count(b'0011deepen-not ') == 2
+        assert (r.base/'limited/.git/shallow').read_bytes() == r.setup('rev-parse', 'v3')
+        assert r.setup('-C', '../limited', 'rev-list', '--count', 'HEAD') == b'2\n'
+        r.setup('-C', '../limited', 'fsck', '--strict')
+
+
 def revisions(r):
     peer(r)
     for i in range(1, 4):
@@ -597,6 +619,8 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+         'http.boundaries': lambda r: combined_boundaries(r, '2'),
+         'http.boundaries-legacy': lambda r: combined_boundaries(r, '0'),
          'http.progress': lambda r: progress(r, '2'),
          'http.progress-legacy': lambda r: progress(r, '0'),
          'http.archive-zip': lambda r: archive(r, 'zip'),

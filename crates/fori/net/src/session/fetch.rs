@@ -216,6 +216,23 @@ impl<H: HashKind> Session<H> {
         self.caps.depth && (!self.legacy || self.http_legacy() || self.shallow.is_empty() && self.caps.sideband)
     }
 
+    pub fn supports_depth_request(&self, depth: &protocol::Depth) -> bool {
+        if !self.supports_depth() {
+            return false;
+        }
+        if !self.legacy {
+            return true;
+        }
+        self.caps.sideband
+            && match depth {
+                protocol::Depth::Relative(_) => self.caps.relative,
+                protocol::Depth::Revisions { since, exclude } => {
+                    (since.is_none() || self.caps.since) && (exclude.is_empty() || self.caps.exclude)
+                }
+                _ => true,
+            }
+    }
+
     pub fn supports_filter(&self) -> bool {
         self.caps.filter && (!self.legacy || self.caps.sideband && self.shallow.is_empty() || self.http_legacy())
     }
@@ -239,13 +256,7 @@ impl<H: HashKind> Session<H> {
             return Err(unsupported("server lacks v2 shallow support"));
         }
         if self.legacy {
-            let supported = match &depth {
-                Some(protocol::Depth::Relative(_)) => self.caps.relative,
-                Some(protocol::Depth::Since(_)) => self.caps.since,
-                Some(protocol::Depth::Exclude(_)) => self.caps.exclude,
-                _ => true,
-            };
-            if !self.caps.sideband || !supported {
+            if !self.caps.sideband || depth.as_ref().is_some_and(|d| !self.supports_depth_request(d)) {
                 return Err(unsupported("server lacks required legacy fetch capabilities"));
             }
             // A full initial batch can start the pack in the same HTTP
@@ -701,6 +712,34 @@ mod tests {
     use fori_core::{Sha1, Sha256};
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn legacy_depth_requires_every_requested_capability() -> io::Result<()> {
+        for (extra, since, exclude) in [
+            ("", false, false),
+            (" deepen-since", true, false),
+            (" deepen-not", false, true),
+            (" deepen-since deepen-not", true, true),
+        ] {
+            let id = "1".repeat(40);
+            let line = format!("{id} HEAD\0shallow side-band-64k{extra}\n");
+            let mut helper = Command::new("/bin/sh");
+            let body = line.replace('\0', "\\000");
+            helper.arg("-c").arg(format!("printf '{:04x}{body}0000'", line.len() + 4));
+            let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
+            let session = peer.list::<Sha1>(|_| Ok(()))?;
+            for (date, names, supported) in
+                [(true, false, since), (false, true, exclude), (true, true, since && exclude)]
+            {
+                let depth = protocol::Depth::Revisions {
+                    since: date.then_some(123),
+                    exclude: if names { vec![b"a".to_vec(), b"b".to_vec()] } else { Vec::new() },
+                };
+                assert_eq!(session.supports_depth_request(&depth), supported, "{extra} {depth:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn direct_fetch_still_requires_fetch_capability() -> io::Result<()> {

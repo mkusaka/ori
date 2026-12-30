@@ -123,21 +123,34 @@ pub enum Depth {
     Absolute(std::num::NonZeroU32),
     Relative(std::num::NonZeroU32),
     Unshallow,
-    Since(u64),
-    Exclude(Vec<u8>),
+    Revisions { since: Option<u64>, exclude: Vec<Vec<u8>> },
 }
 
 impl Depth {
+    pub fn valid_exclusion(name: &[u8]) -> bool {
+        !name.is_empty()
+            && name.len() <= crate::packet::MAX_DATA - b"deepen-not ".len()
+            && !name.iter().any(u8::is_ascii_control)
+    }
+
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
         let line = match self {
             Self::Absolute(n) | Self::Relative(n) => format!("deepen {n}\n"),
             Self::Unshallow => format!("deepen {}\n", i32::MAX),
-            Self::Since(time) => format!("deepen-since {time}\n"),
-            Self::Exclude(name) => {
-                if name.is_empty() || name.iter().any(u8::is_ascii_control) {
-                    return Err(invalid("invalid shallow exclusion"));
+            Self::Revisions { since, exclude } => {
+                if since.is_none() && exclude.is_empty() {
+                    return Err(invalid("missing shallow revision"));
                 }
-                return Packet::Data(&[b"deepen-not ".as_slice(), name, b"\n"].concat()).encode(out);
+                if let Some(time) = since {
+                    Packet::Data(format!("deepen-since {time}").as_bytes()).encode(out)?;
+                }
+                for name in exclude {
+                    if !Self::valid_exclusion(name) {
+                        return Err(invalid("invalid shallow exclusion"));
+                    }
+                    Packet::Data(&[b"deepen-not ".as_slice(), name].concat()).encode(out)?;
+                }
+                return Ok(());
             }
         };
         Packet::Data(line.as_bytes()).encode(out)
@@ -434,6 +447,21 @@ mod tests {
     use super::*;
     use crate::packet::parse;
     use fori_core::{Sha1, Sha256};
+    #[test]
+    fn shallow_exclusions_are_individual_bounded_packets() -> io::Result<()> {
+        let limit = crate::packet::MAX_DATA - b"deepen-not ".len();
+        let mut request = Vec::new();
+        Depth::Revisions { since: None, exclude: vec![vec![b'a'; limit], b"second".to_vec()] }.encode(&mut request)?;
+        assert!(request.starts_with(b"fff0deepen-not "));
+        assert!(request.ends_with(b"0015deepen-not second"));
+        for bad in [Vec::new(), vec![b'a'; limit + 1], b"a\ndeepen 2".to_vec(), b"bad\0ref".to_vec()] {
+            let depth = Depth::Revisions { since: Some(123), exclude: vec![b"good".to_vec(), bad] };
+            assert!(depth.encode(&mut Vec::new()).is_err());
+        }
+        assert!(Depth::Revisions { since: None, exclude: vec![] }.encode(&mut Vec::new()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn named_and_literal_wants_can_coexist() -> io::Result<()> {
         let mut options = PackOptions::default();

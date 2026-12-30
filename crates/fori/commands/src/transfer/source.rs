@@ -66,6 +66,13 @@ impl<H: HashKind> Download<H> {
     pub(crate) fn supports_depth(&self) -> bool {
         matches!(self, Self::Helper(_)) || matches!(self,Self::Wire(s) if s.supports_depth())
     }
+    pub(crate) fn supports_depth_request(&self, depth: &fori_net::protocol::Depth) -> bool {
+        match self {
+            Self::Wire(session) => session.supports_depth_request(depth),
+            Self::Helper(_) => matches!(depth, fori_net::protocol::Depth::Absolute(_)),
+            Self::Bundle(_) => false,
+        }
+    }
     pub(crate) fn supports_filter(&self) -> bool {
         matches!(self,Self::Wire(s) if s.supports_filter())
     }

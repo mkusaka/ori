@@ -13,7 +13,8 @@
 -P --prune-tags --no-prune-tags|include tags in pruning
 -u --update-head-ok --no-update-head-ok|allow updates to the current branch
 --depth=<n> --deepen=<n> --unshallow|adjust shallow history depth
---shallow-since=<date> --shallow-exclude=<ref>|select history boundaries
+--shallow-since=<date> --shallow-exclude=<ref>|combine a date with repeated history exclusions
+--no-shallow-since --no-shallow-exclude|clear the date or the list of exclusions
 --update-shallow --no-update-shallow|allow changes to shallow boundaries
 --filter=<spec> --no-filter|select a partial object transfer
 --refetch|fetch without negotiating existing objects

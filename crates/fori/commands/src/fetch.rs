@@ -170,6 +170,8 @@ fn execute_for<H: HashKind>(
     let mut show_forced = None;
     let mut stdin = false;
     let mut positional = Vec::new();
+    let mut since = None;
+    let mut exclusions = Vec::new();
     let mut options = true;
     use fori_net::protocol::Depth;
     let mut argv = args.iter().map(|s| s.as_bytes());
@@ -179,9 +181,18 @@ fn execute_for<H: HashKind>(
             continue;
         }
         let mut parts = opt.splitn(2, |&b| b == b'=');
-        if let Some(key @ (b"--depth" | b"--deepen" | b"--unshallow" | b"--shallow-since" | b"--shallow-exclude")) =
-            parts.next()
-        {
+        let key = parts.next().unwrap_or_default();
+        if matches!(key, b"--shallow-since" | b"--shallow-exclude") {
+            let value =
+                parts.next().or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing shallow revision"))?;
+            if key == b"--shallow-since" {
+                since = Some(value);
+            } else {
+                exclusions.push(value);
+            }
+            continue;
+        }
+        if matches!(key, b"--depth" | b"--deepen" | b"--unshallow") {
             if opts.depth.is_some() {
                 return Err(Error::invalid("incompatible depth options"));
             }
@@ -190,11 +201,6 @@ fn execute_for<H: HashKind>(
                 Depth::Unshallow
             } else if key == b"--unshallow" {
                 return Err(Error::invalid("--unshallow takes no argument"));
-            } else if matches!(key, b"--shallow-since" | b"--shallow-exclude") {
-                transfer::shallow::revision(
-                    key,
-                    value.or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing shallow revision"))?,
-                )?
             } else {
                 let n = transfer::shallow::number(
                     value.or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing depth"))?,
@@ -204,6 +210,8 @@ fn execute_for<H: HashKind>(
             continue;
         }
         match opt {
+            b"--no-shallow-since" => since = None,
+            b"--no-shallow-exclude" => exclusions.clear(),
             b"--" | b"--end-of-options" => options = false,
             b"--refetch" => opts.refetch = true,
             b"--no-ipv4" | b"--no-ipv6" => {
@@ -330,6 +338,12 @@ fn execute_for<H: HashKind>(
             }
             _ => return Err(Error::unsupported("fetch option")),
         }
+    }
+    if since.is_some() || !exclusions.is_empty() {
+        if opts.depth.is_some() {
+            return Err(Error::invalid("incompatible depth options"));
+        }
+        opts.depth = Some(transfer::shallow::revisions(since, &exclusions)?);
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
