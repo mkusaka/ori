@@ -287,6 +287,48 @@ fn sparse_prefix_excludes_descendants_but_not_later_siblings() -> Result<()> {
 }
 
 #[test]
+fn sparse_marker_is_required_even_after_the_last_tree_closes() -> Result<()> {
+    let tree = Entry::<Sha1> {
+        path: b"a/",
+        stage: 0,
+        mode: 0o040000,
+        id: Id::null(),
+        flags: Flags { skip_worktree: true, ..Default::default() },
+        stat: StatData::default(),
+    };
+    let file = Entry { path: b"a0", mode: 0o100644, flags: Flags::default(), ..tree };
+    let other = Entry { path: b"b/c/", ..tree };
+    let marker = b"sdir\0\0\0\0".as_slice();
+    for (second, last, extension, valid) in [
+        (other, b"b/c0".as_slice(), marker, true),
+        (other, b"b/c/d", marker, false),
+        (Entry { stage: 1, ..other }, b"z", marker, false),
+        (Entry { flags: Flags::default(), ..other }, b"z", marker, false),
+        (other, b"z", b"", false),
+        (other, b"z", b"sdir\0\0\0\x01!", false),
+    ] {
+        let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x04".to_vec();
+        let mut prev = b"".as_slice();
+        for row in [tree, file, second, Entry { path: last, ..file }] {
+            encode::entry(&mut bytes, row, true, prev)?;
+            prev = row.path;
+        }
+        bytes.extend_from_slice(extension);
+        encode::finish::<Sha1>(&mut bytes, 0, true)?;
+        let full = Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false);
+        let compact = Image::<Sha1>::open_for_diff(bytes);
+        for result in [full, compact] {
+            assert_eq!(result.is_ok(), valid, "{last:?} {extension:?}");
+            if let Ok(image) = result {
+                assert_eq!(image.directory(b"a"), 0..1);
+                assert_eq!(image.directory(b"b/c"), 2..3);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn closing_nested_directories_keeps_only_shared_ancestors() -> Result<()> {
     let image = entries(
         4,

@@ -14,6 +14,9 @@ mod bounds;
 mod lookup;
 #[path = "../../crates/fori/index/src/layout/prefix.rs"]
 mod prefix;
+#[path = "../../crates/fori/index/src/extension.rs"]
+mod extension;
+mod sparse_rows;
 mod ancestors;
 mod row_order;
 mod coverage;

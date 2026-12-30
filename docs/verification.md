@@ -2258,6 +2258,31 @@ operations, `Layout::read` closure, source of saved lengths, split link
 admission, sparse overlap and precedence of other parse failures are not
 proved here. A successful ordering check alone does not admit an index.
 
+### F90 — sparse directory exclusion and marker admission (F83 root)
+
+`compat/verify/sparse_rows.rs` uses F89's ordering result and the actual
+`layout/validate.rs::{stage,sparse}` and `layout/prefix.rs::overlap`
+predicates. A slash-terminated row must have tree mode, skip-worktree
+and stage zero. A non-tree row must not end in a slash. The harness
+checks a prefix against a global condition: no later row starts with
+any earlier tree's name. Checking only the preceding name suffices:
+if a later row matched an older tree, sorted order would force the
+intervening row to match it too. The proof also rules out an earlier
+match, so a collapsed directory is its own only matching row.
+
+The sparse scan succeeds exactly for legal rows with no such overlap.
+On refusal it identifies the first invalid prefix. Its two summary bits
+record whether **any** row was unnamed or a tree, even after unrelated
+files. Passing them to production `extension::admit` requires a `link`
+for unnamed rows and `sdir` for trees. Any supplied link must be at least
+the hash width; any supplied sparse marker must be empty. This matches
+the marker requirement in Git's `Documentation/gitformat-index.adoc`.
+
+The harness uses separate passes on supplied fields, paths and extension
+payloads. It proves the sparse policy after ordering, not the interleaved
+parser's error precedence, the native prefix comparison, extension lookup,
+shared-base expansion or the contents of the referenced tree.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

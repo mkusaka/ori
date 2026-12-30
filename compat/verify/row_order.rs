@@ -10,7 +10,7 @@ verus! {
 spec fn stage(bits: u16) -> u16 { (bits >> 12) & 3 }
 
 // Split replacements may repeat the empty name, but only before all named rows.
-spec fn before(a: Seq<u8>, x: u16, b: Seq<u8>, y: u16) -> bool {
+pub(super) closed spec fn before(a: Seq<u8>, x: u16, b: Seq<u8>, y: u16) -> bool {
     less(a, b) || (a == b && (a.len() == 0 || 0 < stage(x) < stage(y)))
 }
 
@@ -78,7 +78,7 @@ proof fn transitive(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
     }
 }
 
-spec fn ordered(paths: Seq<&[u8]>, flags: Seq<u16>, n: int) -> bool {
+pub(super) closed spec fn ordered(paths: Seq<&[u8]>, flags: Seq<u16>, n: int) -> bool {
     forall|i: int, j: int| 0 <= i < j < n ==>
         #[trigger] before(paths[i]@, flags[i], paths[j]@, flags[j])
 }
@@ -111,7 +111,7 @@ proof fn global(paths: Seq<&[u8]>, flags: Seq<u16>)
 }
 
 // Zero saved lengths model the full scan. Compact lengths need only fit the preceding path.
-fn scan(paths: &[&[u8]], flags: &[u16], saved: &[usize]) -> (bad: Option<usize>)
+pub(super) fn scan(paths: &[&[u8]], flags: &[u16], saved: &[usize]) -> (bad: Option<usize>)
     requires paths@.len() == flags@.len() == saved@.len(),
         forall|i: int| 0 < i < paths@.len() ==> #[trigger] saved@[i] <= paths@[i-1]@.len(),
     ensures bad is None <==> ordered(paths@, flags@, paths@.len() as int),

@@ -150,6 +150,7 @@ ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
 DIRECTORY_COVERAGE = "compat/verify/coverage.rs"
 ROW_ORDER = "compat/verify/row_order.rs"
+SPARSE_ROWS = "compat/verify/sparse_rows.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1763,6 +1764,18 @@ PROOFS = [
         ("pair", ROW_ORDER, "validate::ordered(order, Some(old_bits), bits)", "validate::ordered(order, Some(bits), old_bits)", "postcondition not satisfied"),
         ("scan", ROW_ORDER, "return Some(i);", "return Some(0);", "postcondition not satisfied"),
         ("agree", ROW_ORDER, "let last = validate::stage(flags[j]);", "let last = validate::stage(flags[i]);", "assertion failed"),
+        ("sparse", INDEX_VALIDATE, "if mode == 0o040000 {", "if mode == 0o100644 {", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "(extra & 0x4000 != 0 && stage", "(extra & 0x4000 == 0 && stage", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "stage == 0 && slash).then_some", "stage <= 1 && slash).then_some", "postcondition not satisfied"),
+        ("overlap", INDEX_PREFIX, "&& starts()", "&& (starts() && prev.len() > 2)", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "|| sparse && sdir.is_none()", "|| sparse && link.is_none()", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "Some(data) if !data.is_empty()", "Some(data) if data.len() > 1", "postcondition not satisfied"),
+        ("overlaps", SPARSE_ROWS, "same(prev, path, prev.len())", "same(prev, path, path.len())", "unable to prove post-condition of closure"),
+        ("scan", SPARSE_ROWS, "seen = seen || dir;", "seen = dir;", "invariant not satisfied at end of loop body"),
+        ("scan", SPARSE_ROWS, "empty = empty || path.is_empty();", "empty = path.is_empty();", "invariant not satisfied at end of loop body"),
+        ("scan", SPARSE_ROWS, "if overlaps(prev, path, seen) { return Err(i); }", "if overlaps(prev, path, seen) { return Err(i-1); }", "postcondition not satisfied"),
+        ("check", SPARSE_ROWS, "extension::admit(empty, seen, link, sdir, width)", "extension::admit(empty, false, link, sdir, width)", "assertion failed"),
+        ("check", SPARSE_ROWS, "extension::admit(empty, seen, link, sdir, width)", "extension::admit(empty, seen, sdir, link, width)", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

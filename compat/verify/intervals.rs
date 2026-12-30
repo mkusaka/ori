@@ -153,7 +153,7 @@ pub(super) open spec fn sorted(paths: Seq<&[u8]>) -> bool {
     forall|i: int, j: int| 0 <= i < j < paths.len() ==> le(#[trigger] paths[i]@, #[trigger] paths[j]@)
 }
 
-proof fn convex(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, n: int)
+pub(super) proof fn convex(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, n: int)
     requires le(a, b), le(b, c), shared(a, c, n),
     ensures shared(a, b, n), shared(b, c, n),
 {
