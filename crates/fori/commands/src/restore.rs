@@ -33,6 +33,33 @@ struct Options<'a> {
     paths: Vec<OsString>,
 }
 
+fn can_save_inputs<H: HashKind>(plan: &Plan<'_, H>) -> bool {
+    !plan.removals.is_empty()
+        && plan.expected.len() == plan.removals.len()
+        && plan.expected.iter().all(|f| {
+            f.is_some_and(|f| match f.mode & 0o170000 {
+                0o100000 => true,
+                // Linked inputs require an open pin across each link-count change.
+                0o120000 => f.nlink == 1,
+                _ => false,
+            })
+        })
+        && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755 | 0o120000))
+}
+
+fn finish_inputs(tree: &mut Worktree, publish: bool, result: Result<()>) -> Result<()> {
+    if let Err(error) = tree.release_inputs(result.is_ok()) {
+        if result.is_ok() {
+            if publish {
+                eprintln!("warning: checkout index was installed; inspect the worktree before retrying");
+            }
+            return Err(error);
+        }
+        eprintln!("error: {error}");
+    }
+    result
+}
+
 // Retirement moves the original inode, not a clean approximation of its bytes.
 fn save_inputs<H: HashKind>(ctx: &Context<'_>, work: &mut Worktree, plan: &Plan<'_, H>) -> Result<()> {
     let removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
@@ -292,6 +319,7 @@ fn select<'a, H: HashKind>(
     checks.resize(opts.paths.len(), false);
     let mut paths = Vec::new();
     let mut failed = false;
+    let mut incomplete = Vec::new();
     let mut cursor = index.cursor();
     let mut current = cursor.advance()?;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
@@ -304,8 +332,10 @@ fn select<'a, H: HashKind>(
         let mut cached = None;
         let first = current.filter(|entry| entry.path == path);
         let mut conflict = false;
+        let mut theirs = false;
         while let Some(entry) = current.filter(|entry| entry.path == path) {
             conflict |= entry.stage != 0;
+            theirs |= entry.stage == 3;
             if entry.stage == 0 || entry.stage == opts.stage {
                 cached = Some(entry);
             }
@@ -388,6 +418,11 @@ fn select<'a, H: HashKind>(
                 }
                 continue;
             }
+            // Merge selects stage two as its target, but needs both sides before fetching blobs.
+            if opts.merge && conflict && (cached.is_none() || !theirs) {
+                incomplete.push(path);
+                continue;
+            }
             if conflict && cached.is_none() && (opts.overlay || opts.stage == 0) {
                 let reason = match opts.stage {
                     2 => "does not have our version",
@@ -423,6 +458,12 @@ fn select<'a, H: HashKind>(
             crate::work_path::unmatched(arg)?;
             failed = true;
         }
+    }
+    if !failed && !incomplete.is_empty() {
+        for path in incomplete {
+            eprintln!("error: path '{}' does not have all necessary versions", String::from_utf8_lossy(path));
+        }
+        return Ok(None);
     }
     Ok((!failed).then_some(paths))
 }
@@ -776,11 +817,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
-        let local = nested.is_none()
-            && !opts.reverse_stash
-            && !plan.removals.is_empty()
-            && plan.expected.iter().all(|f| f.is_some_and(|f| f.mode & 0o170000 == 0o100000))
-            && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755));
+        let local = nested.is_none() && !opts.reverse_stash && can_save_inputs(&plan);
         if local {
             save_inputs(ctx, tree, &plan)?;
         }
@@ -915,18 +952,11 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             cleanup(ctx, tree, &stats);
         }
     });
-    if let Some(tree) = &mut tree
-        && let Err(error) = tree.release_inputs(result.is_ok())
-    {
-        if result.is_ok() {
-            if publish {
-                eprintln!("warning: checkout index was installed; inspect the worktree before retrying");
-            }
-            return Err(error);
-        }
-        eprintln!("error: {error}");
+    if let Some(tree) = &mut tree {
+        finish_inputs(tree, publish, result)?;
+    } else {
+        result?;
     }
-    result?;
     let hook = crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?;
     Ok(if status == ExitStatus::Success { hook } else { status })
 }

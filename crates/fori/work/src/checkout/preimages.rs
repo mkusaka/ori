@@ -79,7 +79,7 @@ impl Preimages {
             let (index, deletion) = match change {
                 Change::Replace(Some(item)) => {
                     let index = outputs.next();
-                    if !matches!(item.mode, 0o100644 | 0o100755) {
+                    if !(matches!(item.mode, 0o100644 | 0o100755) || local && item.mode == 0o120000) {
                         continue;
                     }
                     (index, false)
@@ -109,7 +109,10 @@ impl Preimages {
         leaf: &[u8],
         mut expected: Input,
     ) -> rustix::io::Result<bool> {
-        let Some(slot) = self.slots.get(name) else { return Ok(false) };
+        let Some(slot) = self.slots.get(name) else {
+            // Only a merge may deliberately omit unproven paths from its backup set.
+            return if self.local { Err(Errno::INVAL) } else { Ok(false) };
+        };
         match fs::renameat_with(dir, leaf, &self.directory, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
             Ok(()) => (),
             // A linked worktree may be on another mount. Keep the blob-based recovery there.

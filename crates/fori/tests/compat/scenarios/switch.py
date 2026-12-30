@@ -904,6 +904,50 @@ def restore_recreate(r):
     assert b'||||||| base' in (r.root / 'a').read_bytes()
 
 
+def restore_resolution_links(r):
+    conflict(r)
+    r.write('a', b'staged resolution\n')
+    r.write('other', b'tracked\n')
+    r.setup('add', 'a', 'other')
+    assert r.setup('ls-files', '--resolve-undo')
+    r.write('a', b'local resolution\n')
+    (r.root / 'other').unlink()
+    os.link(r.root / 'a', r.root / 'other')
+    os.link(r.root / 'a', r.root / 'outside')
+    yield step('restore', '--conflict=diff3', '--', 'a', 'other')
+    assert b'||||||| base' in (r.root / 'a').read_bytes()
+    assert (r.root / 'outside').read_bytes() == b'local resolution\n'
+    assert (r.root / 'other').read_bytes() == b'tracked\n'
+    yield step('ls-files', '--stage', '--resolve-undo')
+
+
+def checkout_resolution_driver(r):
+    conflict(r)
+    r.write('.gitattributes', b'a merge=custom\n')
+    r.setup('config', 'merge.custom.driver', 'echo called >>.git/calls; echo resolved >%A')
+    (r.root / 'a').unlink()
+    (r.root / 'a').symlink_to('outside')
+    r.write('outside', b'unrelated\n')
+    yield step('checkout', '-m', '--', 'a')
+    assert (r.root / 'a').read_bytes() == b'resolved\n' and not (r.root / 'a').is_symlink()
+    assert (r.root / 'outside').read_bytes() == b'unrelated\n'
+    assert (r.root / '.git/calls').read_bytes() == b'called\n'
+    yield step('ls-files', '--stage', '--resolve-undo')
+
+
+def restore_mixed_links(r):
+    seed(r)
+    (r.root / 'link').symlink_to('missing-target')
+    r.setup('add', 'link')
+    (r.root / 'link').unlink()
+    r.write('link', b'unsaved replacement\n')
+    (r.root / 'a').unlink()
+    (r.root / 'a').symlink_to('link')
+    yield step('restore', '--', 'a', 'link')
+    assert (r.root / 'a').is_file() and not (r.root / 'a').is_symlink()
+    assert os.readlink(r.root / 'link') == 'missing-target'
+
+
 def restore_ignore(r):
     conflict(r)
     r.write('other', b'staged')
@@ -1577,6 +1621,21 @@ def checkout_incomplete(r):
     before = (r.root / '.git/index').read_bytes()
     yield step('checkout', '-m', '--', 'a', 'z')
     assert (r.root / 'a').read_bytes() == b'valuable' and (r.root / '.git/index').read_bytes() == before
+
+
+def restore_incomplete(r):
+    conflict(r)
+    oid = r.setup('rev-parse', ':2:a').strip()
+    r.setup('update-index', '--index-info', data=b'100644 ' + oid + b' 3\ty\n100644 ' + oid + b' 2\tz\n')
+    r.write('a', b'unsaved resolution\n')
+    r.write('.gitattributes', b'a merge=custom\n')
+    r.setup('config', 'merge.custom.driver', 'echo called >>.git/calls')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('restore', '--merge', '--', 'a', 'z', 'y')
+    yield step('checkout', '-m', '--', 'y', 'z')
+    yield step('restore', '--merge', '--', 'a', 'y', 'absent')
+    assert (r.root / 'a').read_bytes() == b'unsaved resolution\n'
+    assert (r.root / '.git/index').read_bytes() == before and not (r.root / '.git/calls').exists()
 
 
 def checkout_other_worktree(r):
@@ -4142,6 +4201,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.advice': checkout_advice,
          'restore.incompatible': restore_incompatible,
          'restore.recreate': restore_recreate,
+         'restore.resolution-links': restore_resolution_links,
+         'checkout.resolution-driver': checkout_resolution_driver,
+         'restore.mixed-links': restore_mixed_links,
+         'restore.incomplete': restore_incomplete,
          'restore.smudge-conflict': restore_smudge,
          'restore.ignore': restore_ignore,
          'checkout.track-paths': checkout_track_paths,

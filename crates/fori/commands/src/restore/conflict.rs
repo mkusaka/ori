@@ -76,7 +76,7 @@ pub(super) fn recreate<H: HashKind>(
         .style
         .or_else(|| style(config.get("merge.conflictstyle").unwrap_or(b"merge")))
         .ok_or_else(|| Error::invalid("invalid merge conflict style"))?;
-    let tree = Worktree::open(ctx.root()?, config)?;
+    let mut tree = Worktree::open(ctx.root()?, config)?;
     let refreshed = checkout_index::promised(ctx, objects, || {
         let mut ids = Vec::new();
         let mut cursor = image.cursor();
@@ -142,8 +142,7 @@ pub(super) fn recreate<H: HashKind>(
                 if stage == 1 {
                     continue;
                 }
-                eprintln!("error: path '{}' does not have necessary versions", String::from_utf8_lossy(name));
-                return Ok(ExitStatus::Failure);
+                return Err(Error::invalid("missing selected conflict stage"));
             };
             if !matches!(entry.mode, 0o100644 | 0o100755) {
                 return Err(Error::unsupported("non-file conflict stages"));
@@ -219,11 +218,13 @@ pub(super) fn recreate<H: HashKind>(
         data.extend_from_slice(body);
         Ok(())
     })?;
-    let cleanup = prepared.cleanup(&base, &plan);
+    let local = can_save_inputs(&plan);
+    let original = (!drivers.is_empty()).then(|| checkout_index::index_identity(&base));
+    let mut cleanup = original.is_none().then(|| prepared.cleanup_paths(&base, &plan, false, None, local));
     let mut written = Vec::new();
     let conflicts = regular.iter().filter(|&&file| !file).count();
     let checked = lock.bind(base)?.check(ctx, updates)?;
-    checked
+    let result = checked
         .publish_paths(ctx, || {
             // Run configured drivers only after every path and the index have passed preflight.
             for (slot, command, data, marker_size) in drivers {
@@ -239,6 +240,14 @@ pub(super) fn recreate<H: HashKind>(
                 item.id = hash_object::<H>(ObjectKind::Blob, &result.data)?;
                 merged.push(result.data);
             }
+            if let Some(original) = original {
+                // Drivers can replace the index, and only now are their final output IDs known.
+                let current = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                if checkout_index::index_identity(&current) != original {
+                    return Err(Error::invalid("index changed during merge driver"));
+                }
+                cleanup = Some(prepared.cleanup_paths(&current, &plan, false, None, local));
+            }
             let mut transaction = objects.transaction();
             for bytes in merged {
                 transaction.write(ObjectKind::Blob, &bytes)?;
@@ -247,7 +256,11 @@ pub(super) fn recreate<H: HashKind>(
             if !plan.removals.is_empty() {
                 tree.verify_absent(&missing)?;
             }
-            written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)?;
+            if local {
+                save_inputs(ctx, &mut tree, &plan)?;
+            }
+            written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)
+                .inspect_err(|_| tree.restore_unopened())?;
             Ok(plan
                 .files
                 .iter()
@@ -257,7 +270,14 @@ pub(super) fn recreate<H: HashKind>(
                 .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
                 .collect())
         })
-        .inspect_err(|_| cleanup(ctx, &tree, &written))?;
+        .inspect_err(|_| {
+            if !written.is_empty()
+                && let Some(cleanup) = cleanup
+            {
+                cleanup(ctx, &tree, &written);
+            }
+        });
+    finish_inputs(&mut tree, true, result)?;
     if opts.count {
         if conflicts != 0 {
             eprintln!("Recreated {conflicts} merge conflict{}", if conflicts == 1 { "" } else { "s" });
