@@ -161,11 +161,14 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    checked::<H>(ctx, args, None, None)
+    checked::<H>(ctx, args, None, None, switch::Operation::HardReset)
 }
 
-pub(super) fn after_stash<H: HashKind>(ctx: &mut Context<'_>, scanned: switch::Scanned<H>) -> Result<ExitStatus> {
-    checked(ctx, &["--hard".into(), "-q".into()], None, Some(scanned))
+pub(super) fn after_stash<H: HashKind>(
+    ctx: &mut Context<'_>,
+    scanned: Option<switch::Scanned<H>>,
+) -> Result<ExitStatus> {
+    checked(ctx, &["--hard".into(), "-q".into()], None, scanned, switch::Operation::StashReset)
 }
 
 pub(crate) fn replay<H: HashKind>(
@@ -178,7 +181,7 @@ pub(crate) fn replay<H: HashKind>(
     if !target.is_null() {
         args.push(target.to_string().into());
     }
-    checked(ctx, &args, Some((expected, operation)), None)
+    checked(ctx, &args, Some((expected, operation)), None, switch::Operation::Discard)
 }
 
 fn checked<H: HashKind>(
@@ -186,6 +189,7 @@ fn checked<H: HashKind>(
     args: &[OsString],
     replay: Option<(Id<H>, Option<&[u8]>)>,
     scanned: Option<switch::Scanned<H>>,
+    hard_reset: switch::Operation,
 ) -> Result<ExitStatus> {
     // Consume detached filenames before reordering, even if they look like flags.
     let mut file = crate::add::PathFile::default();
@@ -333,7 +337,7 @@ fn checked<H: HashKind>(
             let op = match kind {
                 Kind::Keep => switch::Operation::Keep,
                 Kind::Merge => switch::Operation::Merge,
-                Kind::Hard if replay.is_none() => switch::Operation::HardReset,
+                Kind::Hard => hard_reset,
                 _ => switch::Operation::Discard,
             };
             let applied = match scanned {

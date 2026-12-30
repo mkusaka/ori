@@ -1163,6 +1163,25 @@ def reset_directory_obstruction(r):
     assert (r.root / 'a').read_bytes() == b'first\n'
 
 
+def reset_displaced_aliases(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'second')
+    (r.root / 'a').unlink()
+    b = r.write('b', b'private\n')
+    child = r.root / 'a/sub'
+    child.mkdir(parents=True)
+    os.link(b, child / 'linked')
+    os.link(b, r.root / 'outside')
+    (child / 'link').symlink_to('../../outside')
+    yield step('reset', '--hard', 'HEAD^')
+    assert (r.root / 'a').read_bytes() == b'first\n' and not b.exists()
+    outside = r.root / 'outside'
+    assert outside.read_bytes() == b'private\n' and outside.stat().st_nlink == 1
+    assert not list((r.root / '.git').glob('.fori-stage-*'))
+
+
 def reset_summary(r):
     seed(r)
     r.setup('-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '-q', '--allow-empty', '-F', '-',
@@ -4627,6 +4646,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.merging': switch_merging,
          'reset.copied-stat': reset_copied_stat,
          'reset.directory-obstruction': reset_directory_obstruction,
+         'reset.displaced-aliases': reset_displaced_aliases,
          'reset.summary': reset_summary,
          'reset.keep-staged': reset_keep_staged,
          'clean.refusals': clean_refusals,

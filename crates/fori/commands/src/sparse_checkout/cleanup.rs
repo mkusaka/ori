@@ -164,19 +164,6 @@ impl Cleanup {
         if plan.removals.is_empty() {
             return Ok(());
         }
-        // Sparse cleanup only retires these entries, never reads their contents.
-        // A multiply linked input also needs a safe descriptor pin at release.
-        if plan.expected.len() != plan.removals.len()
-            || plan.expected.iter().any(|f| {
-                f.is_none_or(|f| {
-                    f.nlink > 1
-                        && !matches!(f.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
-                        && !cfg!(target_os = "linux")
-                })
-            })
-        {
-            return Err(Error::unsupported("unobserved or linked special file in sparse cleanup"));
-        }
         crate::restore::save_displaced(ctx, tree, plan, self.names.iter().map(Vec::as_slice))
     }
 

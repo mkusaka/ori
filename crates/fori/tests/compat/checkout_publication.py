@@ -1,6 +1,7 @@
 """Reproduce a blocked retry after checkout wrote files but not the index."""
 import errno
 import os
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,7 +15,8 @@ def path_inputs(base, trace, kind):
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'work': 'restore --source=HEAD -- one two', 'linked': 'checkout -- one two',
            'index': 'restore .', 'delete': 'restore -SW --source=HEAD^ -- dir',
-           'patch': 'checkout -p -- one two'}[kind]
+           'patch': 'checkout -p -- one two', 'hard': 'reset --hard HEAD'}[kind]
+    writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = b'y\ny\n' if kind == 'patch' else b''
     names = ('one', 'two')
@@ -25,7 +27,7 @@ def path_inputs(base, trace, kind):
             (seed.root/name).write_bytes(b'tracked\n')
         seed.git('add dir')
         seed.git('commit -qm additions')
-    if kind == 'index':
+    if kind in ('index', 'hard'):
         (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
 
     def prepare(key):
@@ -41,12 +43,12 @@ def path_inputs(base, trace, kind):
         return r, (a, b)
 
     control, outputs = prepare('control')
-    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, writer)
     check(not p.returncode and not list(control.dot.glob('.fori-stage-*')), (cmd, p.stderr))
     if kind == 'delete':
         check(not (control.root/'dir').exists(), cmd)
     else:
-        ending = b'\r\n' if kind == 'index' else b'\n'
+        ending = b'\r\n' if kind in ('index', 'hard') else b'\n'
         check([path.read_bytes() for path in outputs] == [b'one' + ending, b'two' + ending], cmd)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
     check((first[2], second[2]) == ('0', '1'), sites)
@@ -64,7 +66,7 @@ def path_inputs(base, trace, kind):
         original = [(path.stat(), path.read_bytes()) for path in paths]
         full = site[0] == 'write'
         error = errno.ENOSPC if full else errno.EIO
-        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=full)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), writer, full=full)
         check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (cmd, site, p.stderr))
         for path, (stat, data) in zip(paths, original):
             check(os.path.samestat(stat, path.stat()) and stat.st_nlink == path.stat().st_nlink, (cmd, site, path))
@@ -76,11 +78,25 @@ def path_inputs(base, trace, kind):
             check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
         r.git('fsck --strict')
 
-    if kind != 'index':
+    if kind == 'hard':
+        closes = [s for s in sites if s[0] == 'close' and s[2] == '.git/AUTO_MERGE.lock']
+        check(len(closes) >= 2, sites)
+        for site in closes:
+            r, paths = prepare(f'published-{site[1]}')
+            head = r.oid()
+            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), writer)
+            warning = f'warning: HEAD was updated to {head} (previously {head}); do not retry'.encode()
+            check(p.returncode == 128 and warning in p.stderr and b'cannot close' in p.stderr, (site, p.stderr))
+            check(r.oid() == r.oid('ORIG_HEAD') == head and not list(r.dot.glob('.fori-stage-*')), site)
+            check(r.git('reflog --format=%gs HEAD') == control.git('reflog --format=%gs HEAD'), site)
+            check([f.read_bytes() for f in paths] == [b'one\r\n', b'two\r\n'], site)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+    if kind not in ('index', 'hard'):
         return
     r, outputs = prepare('installed')
     site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/0')
-    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), 'restore')
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), writer)
     saved, = r.dot.glob('.fori-stage-*/*')
     check(p.returncode == 128 and b'checkout index was installed' in p.stderr and os.fsencode(saved) in p.stderr, p.stderr)
     check(saved.read_bytes() == b'unsaved first\n' and [x.read_bytes() for x in outputs] == [b'one\r\n', b'two\r\n'], site)
@@ -1476,6 +1492,112 @@ def racy_publication(base):
             r.git('fsck --strict')
 
 
+def reset_inputs(base, trace, kind):
+    table = kind in ('delete', 'links', 'sparse')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    cmd = 'reset --hard HEAD^' if kind == 'delete' else 'reset --hard HEAD'
+    args = argv(FORI, cmd)
+    if kind in ('blocker', 'sparse'):
+        for name in ('nested/deep', 'outside'):
+            d = seed.root/name
+            d.mkdir(parents=True)
+            (d/'file').write_bytes(b'tracked\n')
+        seed.git('add nested outside')
+        seed.git('commit -qm nested')
+        if kind == 'sparse':
+            seed.git('sparse-checkout set --sparse-index nested')
+            check(b'outside/' in seed.git('ls-files --sparse').splitlines(), kind)
+    if kind == 'conflict':
+        a, b = seed.oid(':one'), seed.oid(':two')
+        seed.git('update-index --force-remove one')
+        seed.git('update-index --index-info', f'100644 {a} 2\tone\n100644 {b} 3\tone\n'.encode())
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        two.write_bytes(b'private two\n')
+        paths = [two]
+        if kind == 'missing':
+            one.unlink()
+        elif kind == 'links':
+            one.unlink()
+            os.link(two, one)
+            paths.append(one)
+        elif kind == 'blocker':
+            (r.root/'nested/deep/file').unlink()
+            (r.root/'nested/deep').rmdir()
+            (r.root/'nested').rmdir()
+            (r.root/'nested').symlink_to('outside')
+            paths.append(r.root/'nested')
+        elif kind == 'sparse':
+            one.unlink()
+            (one/'empty').mkdir(parents=True)
+            (one/'sub').mkdir()
+            os.link(two, one/'sub/local')
+            (one/'link').symlink_to('../two')
+            paths.extend((one/'sub/local', one/'link'))
+        elif kind == 'fifo':
+            one.unlink()
+            one.mkdir()
+            os.mkfifo(one/'pipe')
+            paths.append(one/'pipe')
+        elif kind == 'conflict':
+            one.write_bytes(b'uncommitted resolution\n')
+            paths.append(one)
+        return r, paths
+
+    def contents(path):
+        if stat.S_ISFIFO(path.lstat().st_mode):
+            return None
+        return os.readlink(path) if path.is_symlink() else path.read_bytes()
+
+    def verify(r):
+        check((r.root/'one').read_bytes() == b'one\n', kind)
+        two = r.root/'two'
+        check(not two.exists() if kind == 'delete' else two.read_bytes() == b'two\n', kind)
+        if kind == 'blocker':
+            check((r.root/'nested/deep/file').read_bytes() == b'tracked\n', kind)
+            check((r.root/'outside/file').read_bytes() == b'tracked\n' and not (r.root/'outside/deep').exists(), kind)
+        if kind == 'sparse':
+            check(b'outside/' in r.git('ls-files --sparse').splitlines(), kind)
+        check(not list(r.dot.glob('.fori-stage-*')), kind)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    control, inputs = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'reset-hard')
+    check(p.returncode == 0, (kind, p.stderr))
+    verify(control)
+    moves = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check(len(moves) == len(inputs), (kind, sites))
+    targets = [moves[-1], next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index')]
+    if kind != 'delete':
+        targets.append(next(s for s in sites if s[0] == 'write' and s[2] == 'two'))
+    for i, site in enumerate(targets):
+        r, paths = prepare(str(i))
+        before = (r.dot/'index').read_bytes()
+        head = r.oid()
+        original = [(f.lstat(), contents(f)) for f in paths]
+        full = site[0] == 'write'
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'',
+                             (*site, errno.ENOSPC if full else errno.EIO), 'reset-hard', full=full)
+        check(p.returncode == 128 and r.oid() == head and (r.dot/'index').read_bytes() == before, (kind, site, p.stderr))
+        for path, (st, data) in zip(paths, original):
+            check(os.path.samestat(st, path.lstat()) and st.st_nlink == path.lstat().st_nlink, (kind, site))
+            check(contents(path) == data, (kind, site))
+        if kind == 'sparse':
+            check((r.root/'one/empty').is_dir(), site)
+        if kind == 'missing' and site[2] == '.git/index':
+            # Keep a completed restore if no original input existed to put back.
+            check((r.root/'one').read_bytes() == b'one\n', site)
+        check(not list(r.dot.glob('.fori-stage-*')), (kind, site))
+        writers.check_locks(r)
+        r.git('fsck --strict')
+        r.run(cmd, exe=FORI).check_returncode()
+        check(r.oid() == control.oid() and r.git('ls-files -st') == control.git('ls-files -st'), (kind, site))
+        verify(r)
+
+
 def reset_cleanup(base, trace):
     seed = Repo(base/'seed', FORI, trace, True)
     seed.git('switch -qc topic')
@@ -1562,6 +1684,10 @@ if __name__ == '__main__':
         for kind in ('work', 'linked', 'index', 'delete', 'patch'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
+        path_inputs(root/'paths-hard', trace, 'hard')
+        for kind in ('delete', 'missing', 'links', 'blocker', 'sparse', 'conflict', 'fifo'):
+            reset_inputs(root/f'hard-{kind}', trace, kind)
+        print('Hard reset recovered local inputs before index publication and preserved disputed edits')
         for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
