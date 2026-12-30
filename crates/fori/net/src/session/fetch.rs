@@ -119,6 +119,9 @@ fn legacy<H: HashKind>(
             if session.pack.thin {
                 buf.extend_from_slice(b" thin-pack");
             }
+            if caps.ofs_delta {
+                buf.extend_from_slice(b" ofs-delta");
+            }
             if matches!(depth, Some(protocol::Depth::Relative(_))) {
                 buf.extend_from_slice(b" deepen-relative");
             }

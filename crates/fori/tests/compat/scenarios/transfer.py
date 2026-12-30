@@ -2567,6 +2567,78 @@ def clone_corrupt_ref(r):
     yield step('clone', '-q', '../source.git', '../copy')
 
 
+def clone_revision(r, rev, *flags, transport='local'):
+    clone_source(r)
+    first = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('tag', '-am', 'release', 'v1')
+    r.setup('commit', '--allow-empty', '-qm', 'topic')
+    r.setup('branch', 'topic')
+    r.setup('update-ref', 'refs/snap/testing', 'HEAD')
+    r.write('a', b'new\n')
+    r.setup('commit', '-qam', 'later')
+    r.setup('branch', 'v1')
+    r.setup('config', 'uploadpack.allowfilter', 'true')
+    raw = rev == 'oid'
+    if raw:
+        rev = first.decode()
+    full = {'topic': 'refs/heads/topic', 'v1': 'refs/tags/v1'}.get(rev, rev)
+    want = r.setup('rev-parse', full).strip()
+    expected = r.setup('rev-parse', full + '^{commit}').strip()
+    source = '.' if transport == 'local' else r.root.as_uri()
+    if transport == 'ssh':
+        ssh_script(r)
+        source = 'fixture:' + str(r.root)
+    version = '0' if transport == 'v0' else '2'
+    dst = '../revision/.git' if '--bare' in flags else '../revision'
+    args = ['-c', 'advice.detachedHead=false', '-c', 'protocol.version=' + version,
+            'clone', '-q', '--revision=' + rev, *flags, source, dst]
+    if transport == 'local':
+        yield step(*args)
+    else:
+        packets = yield from fetch_packets(r, *args)
+        wants = [line.split(b'> want ')[1].split()[0] for line in packets.splitlines() if b'> want ' in line]
+        checkout_wants = [r.setup('rev-parse', full + ':a').strip()] if '--filter=blob:none' in flags else []
+        assert wants == [want, *checkout_wants], wants
+        prefixes = [line.split(b'> ref-prefix ')[1] for line in packets.splitlines() if b'> ref-prefix ' in line]
+        if version == '0':
+            assert not prefixes
+            assert any(b'> want ' in line and b'ofs-delta' in line.split() for line in packets.splitlines())
+        elif raw:
+            assert prefixes == [b'HEAD'], prefixes
+        else:
+            bases = (b'', b'refs/', b'refs/tags/', b'refs/heads/', b'refs/remotes/')
+            assert prefixes == [base + rev.encode() for base in bases] + [b'refs/remotes/' + rev.encode() + b'/HEAD'], prefixes
+    def get(*args):
+        return r.setup('-C', dst, *args)
+    assert get('rev-parse', 'HEAD').strip() == expected
+    assert not get('for-each-ref')
+    assert get('remote') == b'origin\n'
+    for check in [('symbolic-ref', '-q', 'HEAD'), ('config', '--get', 'remote.origin.fetch')]:
+        code, out, _ = r.call(r.git, ['-C', dst, *check])
+        assert code == 1 and not out
+    if '--depth=1' in flags:
+        assert get('rev-list', '--count', 'HEAD') == b'1\n'
+    checkout = r.base/'revision/a'
+    if '--bare' in flags or '--no-checkout' in flags:
+        assert not checkout.exists()
+    else:
+        assert checkout.read_bytes() == r.setup('show', expected.decode() + ':a')
+    if '--filter=blob:none' in flags:
+        markers = (r.base/'revision/.git/objects/pack').glob('*.promisor')
+        assert [body for path in markers if (body := path.read_bytes())] == [want + b' ' + full.encode() + b'\n']
+    get('fsck', '--strict')
+
+
+def clone_bad_revision(r, rev, *flags):
+    clone_source(r)
+    if rev == 'tree':
+        rev = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    if rev == 'short':
+        rev = r.setup('rev-parse', '--short', 'HEAD').strip().decode()
+    yield step('clone', '-q', '--revision', rev, *flags, '.', '../bad')
+    assert not (r.base/'bad').exists()
+
+
 def clone_implicit_suffix(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
@@ -5669,6 +5741,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.reference-mixed': lambda r: clone_reference_contact(r, True),
          'clone.settings': clone_settings,
          'clone.dissociate': clone_dissociate,
+         'clone.revision-branch': lambda r: clone_revision(r, 'refs/heads/topic'),
+         'clone.revision-tag': lambda r: clone_revision(r, 'refs/tags/v1'),
+         'clone.revision-head': lambda r: clone_revision(r, 'HEAD', transport='file'),
+         'clone.revision-custom': lambda r: clone_revision(r, 'refs/snap/testing', transport='ssh'),
+         'clone.revision-ambiguous': lambda r: clone_revision(r, 'v1', transport='file'),
+         'clone.revision-oid': lambda r: clone_revision(r, 'oid'),
+         'clone.revision-raw': lambda r: clone_revision(r, 'oid', transport='file'),
+         'clone.revision-bare': lambda r: clone_revision(r, 'topic', '--bare'),
+         'clone.revision-no-checkout': lambda r: clone_revision(r, 'topic', '--no-checkout', '--no-tags'),
+         'clone.revision-depth': lambda r: clone_revision(r, 'topic', '--depth=1', transport='file'),
+         'clone.revision-v0': lambda r: clone_revision(r, 'refs/heads/topic', transport='v0'),
+         'clone.revision-filter': lambda r: clone_revision(r, 'topic', '--filter=blob:none', transport='file'),
+         'clone.revision-filter-id': lambda r: clone_revision(r, 'oid', '--filter=blob:none', transport='ssh'),
+         'clone.revision-reset': lambda r: clone_resets(r, ['--revision=absent', '--no-revision']),
+         'clone.revision-short': lambda r: clone_bad_revision(r, 'short'),
+         'clone.revision-tree': lambda r: clone_bad_revision(r, 'tree'),
+         'clone.revision-parent': lambda r: clone_bad_revision(r, 'HEAD^'),
+         'clone.revision-conflict': lambda r: clone_bad_revision(r, 'HEAD', '--branch=main'),
+         'clone.revision-mirror': lambda r: clone_bad_revision(r, 'HEAD', '--mirror'),
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filter-promisor': filter_promisor,

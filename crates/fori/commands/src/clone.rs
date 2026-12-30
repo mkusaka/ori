@@ -32,6 +32,7 @@ struct Options<'a> {
     init: init::Options<'a>,
     origin: Option<&'a [u8]>,
     branch: Option<&'a [u8]>,
+    revision: Option<Spec<'a>>,
     mirror: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
     auto_filter: bool,
@@ -151,6 +152,7 @@ fn prepare<'a>(
     let mut opts = Options::default();
     let mut reject_shallow = None;
     let mut single = None;
+    let mut revision = None;
     let mut depth = None;
     let mut since = None;
     let mut exclusions = Vec::new();
@@ -179,6 +181,7 @@ fn prepare<'a>(
         match key {
             b"-o" | b"--origin" => opts.origin = Some(required()?),
             b"-b" | b"--branch" => opts.branch = Some(required()?),
+            b"--revision" => revision = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
             b"-j" | b"--jobs" => opts.jobs = Some(modules::jobs(required()?)?),
             b"--dissociate" if value.is_none() => opts.dissociate = true,
@@ -264,6 +267,7 @@ fn prepare<'a>(
             b"--no-upload-pack" => opts.upload = None,
             b"--no-jobs" => opts.jobs = None,
             b"--no-branch" => opts.branch = None,
+            b"--no-revision" => revision = None,
             b"--no-origin" => opts.origin = None,
             b"--no-server-option" => opts.server.clear(),
             b"--no-bundle-uri" => opts.bundle_uri = None,
@@ -403,7 +407,22 @@ fn prepare<'a>(
     if opts.bundle_uri.is_some() && (opts.filter.is_some() || opts.mirror) {
         return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
-    opts.single = single.unwrap_or(opts.depth.is_some());
+    if let Some(raw) = revision {
+        if opts.branch.is_some() {
+            return Err(Error::invalid("options '--revision' and '--branch' cannot be used together"));
+        }
+        if opts.mirror {
+            return Err(Error::invalid("options '--revision' and '--mirror' cannot be used together"));
+        }
+        let spec = Spec::fetch(raw)
+            .map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw))))?;
+        if spec.destination.is_some() || spec.wildcard() || spec.mode == transfer::refspec::Mode::Exclude {
+            return Err(Error::unsupported("clone revision must have one source and no destination"));
+        }
+        opts.revision = Some(spec);
+    } else {
+        opts.single = single.unwrap_or(opts.depth.is_some());
+    }
     if opts.also_filter == Some(true) && (!recursive || opts.filter.is_none()) {
         return Err(Error::invalid("--also-filter-submodules requires --filter and --recurse-submodules"));
     }
@@ -640,9 +659,12 @@ fn prepare<'a>(
     if opts.init.ref_uri.is_some() && direct.is_none() {
         return Err(Error::unsupported("alternate reference clone through a service"));
     }
+    let remote = Remote::new(name, url);
+    if opts.revision.is_some() && !remote.field(config, b".fetch")?.is_empty() {
+        return Err(Error::unsupported("clone revision with additional fetch mappings"));
+    }
     let seed =
         opts.bundle_uri.map(|uri| bundles::prepare(config, cwd, uri, &dest)).transpose()?.flatten().map(Box::new);
-    let remote = Remote::new(name, url);
     if !opts.init.quiet {
         eprintln!(
             "Cloning into {}'{}'...",
@@ -749,6 +771,7 @@ struct Selection<H: HashKind> {
     listing: Listing<H>,
     session: Option<transfer::source::Download<H>>,
     branch: Option<Vec<u8>>,
+    revision: Option<Vec<u8>>,
     head: Option<Id<H>>,
     prefix: Vec<u8>,
     mapping: Option<Vec<u8>>,
@@ -761,7 +784,12 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     let (mut listing, session) = match peer {
         Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
         Source::Remote(mut peer) => {
-            if !opts.mirror && remote.field(config, b".fetch")?.is_empty() {
+            if let Some(spec) = opts.revision {
+                // A raw want has no ref prefix. Ask only for HEAD to learn the server's format.
+                let raw = Id::<H>::from_hex(spec.source).is_some();
+                transfer::server::fetch_prefixes::<H>(&mut peer, &[spec], &[], &[], false, raw)
+                    .map_err(transfer::transport_error)?;
+            } else if !opts.mirror && remote.field(config, b".fetch")?.is_empty() {
                 transfer::server::clone_prefixes(&mut peer, opts.branch, !opts.no_tags)
                     .map_err(transfer::transport_error)?;
             }
@@ -776,7 +804,7 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     }
     // Git guess_remote_head: bundles and detached server HEADs can both
     // lack a symref even though a branch names the advertised commit.
-    if listing.head.is_none() {
+    if opts.revision.is_none() && listing.head.is_none() {
         let remote_head = listing.advertised().find_map(|(name, id)| (name == b"HEAD").then_some(id));
         if let Some(id) = remote_head {
             let default = [b"refs/heads/".as_slice(), &init::default_branch(config)].concat();
@@ -793,6 +821,37 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     }
     if opts.reject_shallow && session.as_ref().is_some_and(|s| s.shallow()) {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
+    }
+    if let Some(spec) = opts.revision {
+        // Use fetch's exact ID and shorthand precedence, but never install a destination ref.
+        let selected = Plan::select(&listing, remote, &[spec], &[], Tags::None, None).map_err(|_| {
+            Error::invalid(format!(
+                "Remote revision {} not found in upstream {}",
+                String::from_utf8_lossy(spec.source),
+                String::from_utf8_lossy(remote.name)
+            ))
+        })?;
+        let [row] = selected.rows.as_slice() else { return Err(Error::invalid("ambiguous clone revision")) };
+        let id = row.id;
+        if id.is_null() {
+            return Err(Error::invalid("null clone revision"));
+        }
+        if matches!(&session, Some(transfer::source::Download::Wire(wire)) if !wire.allows_unadvertised())
+            && !listing.advertised().any(|(_, tip)| tip == id)
+        {
+            return Err(receive::unadvertised(id));
+        }
+        let revision = Some(row.source.to_vec());
+        listing.head = None;
+        return Ok(Selection {
+            listing,
+            session,
+            branch: None,
+            revision,
+            head: Some(id),
+            prefix: Vec::new(),
+            mapping: None,
+        });
     }
     let find = |name: &[u8]| listing.advertised().find_map(|(key, id)| (key == name).then_some(id));
     // builtin/clone.c: a bundle may advertise branches but no HEAD. Use
@@ -839,7 +898,7 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         let suffix = if opts.single { short } else { Some(b"*".as_slice()) };
         suffix.map(|name| [b"+refs/heads/".as_slice(), name, b":", &prefix, name].concat())
     };
-    Ok(Selection { listing, session, branch, head, prefix, mapping })
+    Ok(Selection { listing, session, branch, revision: None, head, prefix, mapping })
 }
 
 // Release the download and publication frames before entering checkout.
@@ -898,7 +957,7 @@ fn download<'a, H: HashKind>(
     peer: Source,
     out: &'a mut dyn Write,
 ) -> Result<Option<Box<Checkout<'a, H>>>> {
-    let Selection { listing, mut session, branch, head, prefix, mapping } = select::<H>(&request, peer)?;
+    let Selection { listing, mut session, branch, revision, head, prefix, mapping } = select::<H>(&request, peer)?;
     let Request { cwd, config, dest, local, opts, remote, original, overrides, mut seed } = request;
     if opts.bundle_uri.is_none()
         && opts.depth.is_none()
@@ -1074,7 +1133,9 @@ fn download<'a, H: HashKind>(
     if opts.verbose > 1 && local.is_none() && matches!(session, Some(transfer::source::Download::Wire(_))) {
         // Use the final mapping, not another refspec scan for every advertised name.
         let mut names: std::collections::HashSet<_> = plan.rows.iter().map(|row| row.source).collect();
-        if !opts.single || opts.branch.is_none() {
+        if let (Some(name), Some(id)) = (&revision, head) {
+            receive::report_want(&store, name, &id)?;
+        } else if !opts.single || opts.branch.is_none() {
             names.insert(b"HEAD");
         }
         for (name, id) in listing.advertised() {
@@ -1094,17 +1155,23 @@ fn download<'a, H: HashKind>(
         let mut marker = Vec::new();
         // The sidecar describes requested names, not every advertised
         // alias of a wanted ID. Explicit single-branch clones omit HEAD.
-        for (name, id) in listing.advertised() {
-            if !(selections.iter().any(|spec| spec.matches(name))
-                || name == b"HEAD" && (!opts.single || opts.branch.is_none())
-                || tags == Tags::All && name.starts_with(b"refs/tags/"))
-            {
-                continue;
-            }
+        let mut record = |name: &[u8], id: Id<H>| {
             marker.extend_from_slice(id.hex().as_bytes());
             marker.push(b' ');
             marker.extend_from_slice(name);
             marker.push(b'\n');
+        };
+        if let (Some(name), Some(id)) = (&revision, head) {
+            record(name, id);
+        } else {
+            for (name, id) in listing.advertised() {
+                if selections.iter().any(|spec| spec.matches(name))
+                    || name == b"HEAD" && (!opts.single || opts.branch.is_none())
+                    || tags == Tags::All && name.starts_with(b"refs/tags/")
+                {
+                    record(name, id);
+                }
+            }
         }
         options.promisor(marker);
     }
@@ -1178,8 +1245,18 @@ fn download<'a, H: HashKind>(
             });
         }
     }
-    let checkout = if let Some(id) = head {
-        let (id, kind) = fori_history::peel(&store, id, fori_history::Peel::Tags, &mut Vec::new())?;
+    let checkout = if let Some(tip) = head {
+        let (id, kind) = fori_history::peel(&store, tip, fori_history::Peel::Tags, &mut Vec::new())?;
+        if let Some(name) = &revision {
+            let name = String::from_utf8_lossy(name);
+            if kind != ObjectKind::Commit {
+                eprintln!("error: object {id} is a {}, not a commit", kind.name());
+                return Err(Error::invalid(format!("could not parse {name}")));
+            }
+            if tip != id {
+                eprintln!("warning: {name} {tip} is not a commit!");
+            }
+        }
         if kind != ObjectKind::Commit {
             return Err(Error::invalid("clone HEAD is not a commit"));
         }
@@ -1282,9 +1359,9 @@ fn download<'a, H: HashKind>(
         if seed_first {
             bundles::publish(&ctx, &*refs, &seeds, Default::default())?;
         }
-        if !initial.is_empty() {
-            // Git's initial transaction packs only the advertised direct refs;
-            // the tracking symref and the local branch are created afterwards.
+        // A revision has a remote tip but no destination. Git still writes the
+        // files backend's packed-refs header before publishing detached HEAD.
+        if !initial.is_empty() || (revision.is_some() && !seed_first) {
             refs::initialize_refs(&ctx, &*refs, initial, &store)?;
         }
         if !seed_first {

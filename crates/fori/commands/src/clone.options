@@ -1,4 +1,5 @@
 -b --branch <name> --no-branch|select a branch or tag or restore the default
+--revision <rev> --no-revision|select or clear a single revision for detached checkout
 -o --origin <name> --no-origin|name the new remote or restore the default
 -n --no-checkout --checkout|control the initial checkout
 --bare --no-bare --mirror --no-mirror|control bare and mirror mode
