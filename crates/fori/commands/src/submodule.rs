@@ -70,9 +70,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "deinit" => {
             return deinit::run(ctx, rest, true);
         }
-        [action, rest @ ..] if action == "update" => return update::run(ctx, rest, false),
+        [action, rest @ ..] if action == "update" => return update::run(ctx, rest, false, false),
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "update" => {
-            return update::run(ctx, rest, true);
+            return update::run(ctx, rest, true, false);
         }
         [action, rest @ ..] if action == "foreach" => return foreach::run(ctx, rest, false, false),
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "foreach" => {
@@ -167,7 +167,7 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     if let [action, rest @ ..] = args
         && action == "update"
     {
-        return update::run(ctx, rest, false);
+        return update::run(ctx, rest, false, true);
     }
     if let [action, rest @ ..] = args
         && action == "get-default-remote"
