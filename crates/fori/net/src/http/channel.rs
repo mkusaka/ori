@@ -33,19 +33,61 @@ struct Request {
     banded: bool,
 }
 
+// The worker has already verified the smart HTTP preamble. A legacy server
+// declines stateless-connect; malformed discovery is not a fallback signal.
+fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<bool> {
+    use crate::protocol::{Advertisement, advertise};
+    use fori_core::{Sha1, Sha256};
+
+    let first = reader.read_untraced()?;
+    if matches!(first, Packet::Data(b"version 2\n" | b"version 2")) {
+        let mut buf = vec![b'\n'];
+        first.encode(&mut buf)?;
+        loop {
+            let packet = reader.read_untraced()?;
+            match packet {
+                Packet::Data(line) => {
+                    crate::protocol::capability(line)?;
+                }
+                Packet::Flush => (),
+                _ => return Err(crate::invalid("invalid capability packet")),
+            }
+            packet.encode(&mut buf)?;
+            out.write_all(&buf)?;
+            if packet == Packet::Flush {
+                return Ok(true);
+            }
+            buf.clear();
+        }
+    }
+    let mut packet = match first {
+        Packet::Data(b"version 1\n" | b"version 1") => reader.read_untraced()?,
+        packet => packet,
+    };
+    let mut sha256 = None;
+    while let Packet::Data(line) = packet {
+        let long = *sha256.get_or_insert_with(|| line.split(|&b| b == b' ').next().is_some_and(|id| id.len() == 64));
+        let valid = if long {
+            matches!(advertise::<Sha256>(line)?, Advertisement::Reference { .. } | Advertisement::Shallow(_))
+        } else {
+            matches!(advertise::<Sha1>(line)?, Advertisement::Reference { .. } | Advertisement::Shallow(_))
+        };
+        if !valid {
+            return Err(crate::invalid("unexpected version in advertisement"));
+        }
+        packet = reader.read_untraced()?;
+    }
+    if packet != Packet::Flush {
+        return Err(crate::invalid("missing advertisement flush"));
+    }
+    Ok(false)
+}
+
 // Only the helper may emit the response-end packet between HTTP entities.
-fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write, advertisement: bool) -> io::Result<Request> {
+fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<Request> {
     let mut buf = Vec::new();
     let mut request = Request::default();
     let mut arguments = false;
-    if advertisement {
-        let version = reader.read_untraced()?;
-        if !matches!(version, Packet::Data(b"version 2\n" | b"version 2")) {
-            return Err(unsupported("stateless-connect requires protocol v2"));
-        }
-        buf.push(b'\n');
-        version.encode(&mut buf)?;
-    }
     loop {
         // The caller owns packet tracing; opaque options and replies may contain private data.
         let packet = reader.read_untraced()?;
@@ -120,24 +162,33 @@ fn pack_packets(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Resul
 }
 
 impl crate::http_settings::Settings {
-    /// Remote-helper protocol v2 (Git remote-curl.c:stateless_connect).
+    fn discover_service(self, cwd: &Path, url: &[u8], service: u8, out: &mut dyn Write) -> io::Result<Option<Channel>> {
+        let mut channel = Channel::start(cwd, url, Version::V2, service, self)?;
+        let v2 = discovery(Reader::new(&mut channel), out)?;
+        if channel.read(&mut [0])? != 0 {
+            return Err(crate::invalid("trailing HTTP response data"));
+        }
+        if !v2 {
+            channel.finish()?;
+            return Ok(None);
+        }
+        Ok(Some(channel))
+    }
+
+    /// False returns control to the helper command loop for legacy discovery.
     pub fn stateless_connect(
         self,
         cwd: &Path,
         url: &[u8],
         input: &mut impl BufRead,
         out: &mut dyn Write,
-    ) -> io::Result<()> {
-        let mut channel = Channel::http(cwd, url, Version::V2, false, self)?;
-        relay(Reader::new(&mut channel), out, true)?;
-        if channel.read(&mut [0])? != 0 {
-            return Err(crate::invalid("trailing HTTP response data"));
-        }
+    ) -> io::Result<bool> {
+        let Some(mut channel) = self.discover_service(cwd, url, 0, out)? else { return Ok(false) };
         out.flush()?;
         while !input.fill_buf()?.is_empty() {
             let mut request = Request::default();
             channel.send(|body| {
-                request = relay(Reader::new(input.by_ref().take(64 << 20)), body, false)?;
+                request = relay(Reader::new(input.by_ref().take(64 << 20)), body)?;
                 Ok(())
             })?;
             let Channel::Stateless(response, _) = &mut channel else {
@@ -150,17 +201,13 @@ impl crate::http_settings::Settings {
             out.write_all(b"0002")?;
             out.flush()?;
         }
-        channel.finish()
+        channel.finish()?;
+        Ok(true)
     }
 
     /// The v2 capability listing belongs to upload-pack, not to the archive client.
-    fn archive_channel(self, cwd: &Path, url: &[u8]) -> io::Result<Channel> {
-        let mut channel = Channel::start(cwd, url, Version::V2, 3, self)?;
-        relay(Reader::new(&mut channel), &mut io::sink(), true)?;
-        if channel.read(&mut [0])? != 0 {
-            return Err(crate::invalid("trailing archive discovery data"));
-        }
-        Ok(channel.streaming_pack())
+    fn archive_channel(self, cwd: &Path, url: &[u8]) -> io::Result<Option<Channel>> {
+        Ok(self.discover_service(cwd, url, 3, &mut io::sink())?.map(Channel::streaming_pack))
     }
 
     pub fn archive<T>(
@@ -170,7 +217,8 @@ impl crate::http_settings::Settings {
         request: &[u8],
         receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut channel = self.archive_channel(cwd, url)?;
+        let mut channel =
+            self.archive_channel(cwd, url)?.ok_or_else(|| unsupported("stateless-connect requires protocol v2"))?;
         channel.send(|body| body.write_all(request))?;
         let result = receive(&mut channel)?;
         channel.finish()?;
@@ -184,15 +232,16 @@ impl crate::http_settings::Settings {
         url: &[u8],
         input: &mut impl BufRead,
         out: &mut dyn Write,
-    ) -> io::Result<()> {
-        let mut channel = self.archive_channel(cwd, url)?;
+    ) -> io::Result<bool> {
+        let Some(mut channel) = self.archive_channel(cwd, url)? else { return Ok(false) };
         out.write_all(b"\n")?;
         out.flush()?;
         channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
         archive_packets(&mut channel, out, false)?;
         channel.finish()?;
         out.write_all(b"0002")?;
-        out.flush()
+        out.flush()?;
+        Ok(true)
     }
 
     /// Download a single resource without service discovery or a Git preamble.
@@ -318,7 +367,7 @@ fn stateless_metadata_budget() -> io::Result<()> {
         [(b"0001".as_slice(), b"000dpackfile\n".as_slice()), (b"00010011sideband-all\n", b"0005\x02000e\x01packfile\n")]
     {
         let request = [b"0011command=fetch".as_slice(), arguments, b"0000"].concat();
-        let fetch = relay(Reader::new(request.as_slice()), &mut io::sink(), false)?;
+        let fetch = relay(Reader::new(request.as_slice()), &mut io::sink())?;
         let response = [section, pack, b"0000"].concat();
         let mut wire = response.as_slice().take(section.len() as u64 + 3);
         let mut copied = Vec::new();
@@ -340,13 +389,19 @@ fn stateless_metadata_budget() -> io::Result<()> {
 fn stateless_packets() -> io::Result<()> {
     let mut out = Vec::new();
     let mut input = b"000eversion 2\n00000001".as_slice();
-    relay(Reader::new(&mut input), &mut out, true)?;
+    assert!(discovery(Reader::new(&mut input), &mut out)?);
     assert_eq!(out, b"\n000eversion 2\n0000");
     assert_eq!(input, b"0001");
     for bad in [b"0002".as_slice(), b"0005x", b"0006x"] {
-        assert!(relay(Reader::new(bad), &mut io::sink(), false).is_err());
+        assert!(relay(Reader::new(bad), &mut io::sink()).is_err());
     }
-    assert!(relay(Reader::new(b"0000".as_slice()), &mut io::sink(), true).is_err());
+    out.clear();
+    assert!(!discovery(Reader::new(b"0000".as_slice()), &mut out)?);
+    assert!(out.is_empty());
+    for bad in [b"0001".as_slice(), b"0002", b"000eversion 1\n", b"000eversion 2\n0001", b"000eversion 3\n0000"] {
+        assert!(discovery(Reader::new(bad), &mut out).is_err());
+        assert!(out.is_empty());
+    }
     Ok(())
 }
 

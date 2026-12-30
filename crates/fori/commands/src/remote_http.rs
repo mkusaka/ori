@@ -55,16 +55,21 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 out.write_all(b"stateless-connect\n").map_err(output_error)?;
             }
             out.write_all(b"get\n\n").map_err(output_error)?;
-        } else if named && line == b"stateless-connect git-upload-archive" {
-            transfer::http::authenticated(config, cwd, url)?
-                .stateless_archive(cwd, &transfer::anonymize(url), &mut input, out)
-                .map_err(transfer::transport_error)?;
-            return Ok(ExitStatus::Success);
-        } else if named && line == b"stateless-connect git-upload-pack" {
-            transfer::http::authenticated(config, cwd, url)?
-                .stateless_connect(cwd, &transfer::anonymize(url), &mut input, out)
-                .map_err(transfer::transport_error)?;
-            return Ok(ExitStatus::Success);
+        } else if named
+            && matches!(line.as_slice(), b"stateless-connect git-upload-archive" | b"stateless-connect git-upload-pack")
+        {
+            let settings = transfer::http::authenticated(config, cwd, url)?;
+            let target = transfer::anonymize(url);
+            let connected = if line.ends_with(b"git-upload-archive") {
+                settings.stateless_archive(cwd, &target, &mut input, out)
+            } else {
+                settings.stateless_connect(cwd, &target, &mut input, out)
+            }
+            .map_err(transfer::transport_error)?;
+            if connected {
+                return Ok(ExitStatus::Success);
+            }
+            out.write_all(b"fallback\n").map_err(output_error)?;
         } else {
             // Bind each operation to the explicit command-line URL. A line
             // read from stdin cannot select another host or replace a file.

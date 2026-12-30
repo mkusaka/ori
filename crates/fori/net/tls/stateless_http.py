@@ -27,6 +27,7 @@ class Peer(BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.path == '/repo/info/refs?service=git-upload-pack'
         self.server.service = 'upload-pack'
+        self.server.discoveries += 1
         self.respond('advertisement', self.server.advert)
 
     def do_POST(self):
@@ -37,11 +38,88 @@ class Peer(BaseHTTPRequestHandler):
         self.respond('result', self.server.replies[len(self.server.seen)-1])
 
 
+def fallback(root, git, tool, peer, url, env):
+    preamble = pkt(b'# service=git-upload-pack\n') + b'0000'
+    requests = [b'stateless-connect git-upload-'+service+b'\n' for service in (b'pack', b'archive')]
+
+    def run(client, advert, data, bad=False):
+        peer.advert = advert
+        peer.seen = []
+        peer.replies = []
+        peer.discoveries = 0
+        trace = root/'legacy.trace'
+        trace.unlink(missing_ok=True)
+        settings = dict(env, GIT_TRACE_PACKET=str(trace)) if client != git else env
+        result = sp.run([client, '-c', 'protocol.version=2', 'remote-http', 'origin', url], input=data,
+                        cwd=root, env=settings, capture_output=True, timeout=15)
+        assert not peer.seen and peer.discoveries == 1, (peer.seen, peer.discoveries)
+        if bad:
+            assert result.returncode and not result.stdout, (result.returncode, result.stdout[:64])
+        else:
+            assert result.returncode == 0, (result.returncode, result.stderr[:120])
+        if client != git:
+            assert b'fixture-private' not in result.stderr
+            if trace.exists():
+                assert b'fixture-private' not in trace.read_bytes()
+        return result.stdout
+
+    def upstream(*args, **settings):
+        return sp.check_output([git, *args], cwd=root, env=dict(env, **settings))
+
+    for fmt in ('sha1', 'sha256'):
+        repo = root/fmt
+        upstream('init', '-qb', 'main', '--object-format='+fmt, repo)
+        for populated in (False, True):
+            if populated:
+                upstream('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         'commit', '-qm', 'base', '--allow-empty')
+                upstream('-C', repo, 'branch', 'fixture-private')
+            for version in ('0', '1'):
+                advert = preamble + upstream('upload-pack', '--stateless-rpc', '--advertise-refs', repo,
+                                             GIT_PROTOCOL='version='+version)
+                for request in requests:
+                    expected = run(git, advert, request+b'\n')
+                    assert expected == b'fallback\n', expected
+                    assert run(tool, advert, request+b'\n') == expected
+                    if tool != git:
+                        # The helper still speaks lines and advertises only its own implemented commands.
+                        assert run(tool, advert, request+b'capabilities\n\n') == b'fallback\nstateless-connect\nget\n\n'
+                    print('legacy', fmt, version, 'refs' if populated else 'empty', request.split()[-1], 'paired')
+    # Direct archive has no helper command loop to fall back to.
+    for client in (git, tool):
+        peer.discoveries = 0
+        peer.seen = []
+        result = sp.run([client, 'archive', '--remote='+url, '--output=legacy.tar', 'HEAD'],
+                        cwd=root, env=env, capture_output=True, timeout=15)
+        assert result.returncode == 128 and not result.stdout, (result.returncode, result.stderr[:100])
+        assert not peer.seen and peer.discoveries == 1
+        if client != git:
+            assert not (root/'legacy.tar').exists()
+        else:
+            (root/'legacy.tar').unlink(missing_ok=True)
+    print('legacy direct archive refusal paired')
+    if tool == git:
+        return
+    first = pkt(b'1'*40+b' HEAD\0multi_ack\n')
+    for label, body in [('cut', first[:-1]), ('no-flush', first), ('delimiter', first+b'0001'),
+                        ('end', first+b'0002'), ('extra', first+b'00000000'),
+                        ('error', pkt(b'ERR fixture-private\n')+b'0000'),
+                        ('version', pkt(b'version 3\n')+b'0000'),
+                        ('mixed', first+pkt(b'2'*64+b' refs/heads/other\n')+b'0000')]:
+        for request in requests:
+            run(tool, preamble+body, request+b'\n', bad=True)
+        print('legacy', label, 'both refused without fallback')
+    for request in requests:
+        assert run(tool, preamble+first+b'0000', request+b'\n') == b'fallback\n'
+    print('legacy retry passed')
+
+
 def check(root, tool, peer):
     git = Path(os.environ['FORI_GIT']).resolve()
     env = dict(HOME=str(root), PATH=os.environ['PATH'], GIT_CONFIG_NOSYSTEM='1', LC_ALL='C')
     sp.run([git, 'init', '-qb', 'main'], cwd=root, env=env, check=True)
     url = 'http://127.0.0.1:%d/repo' % peer.server_port
+    fallback(root, git, tool, peer, url, env)
     adv = (pkt(b'version 2\n') + pkt(b'ls-refs\n') + pkt(b'fetch=shallow sideband-all\n')
            + pkt(b'server-option\n') + b'0000')
     pack = sp.check_output([git, 'pack-objects', '--stdout'], input=b'', cwd=root, env=env)

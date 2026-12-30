@@ -242,7 +242,108 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     pack.finish()?;
     filtered_rounds(&repo, tip, false)?;
     filtered_rounds(&repo, tip, true)?;
-    push(&repo, tip).await
+    push(&repo, tip).await?;
+    let mut boundaries = Vec::new();
+    for name in ["left", "middle", "right"] {
+        let id = repo.run(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", name]).await?;
+        let id = Id::<H>::from_hex(id.trim_ascii()).unwrap();
+        repo.run(&["branch", name, &id.to_string()]).await?;
+        boundaries.push(id);
+    }
+    depth_rounds(&repo, tip, &boundaries)
+}
+
+fn depth_rounds<H: HashKind>(repo: &Repo, parent: Id<H>, tips: &[Id<H>]) -> io::Result<()> {
+    use fori_net::{
+        process::Version,
+        protocol::{BlobFilter, Depth},
+        session::{Negotiated, Progress},
+    };
+    let two = std::num::NonZeroU32::new(2).unwrap();
+    for (relative, depth) in [(false, Depth::Absolute(two)), (true, Depth::Relative(two))] {
+        for banded in [false, true] {
+            for filter in [None, Some(BlobFilter::OMIT)] {
+                let trace = repo.0.join(format!("depth-{relative}-{banded}-{}.trace", filter.is_some()));
+                let mut helper = repo.command();
+                helper.env("GIT_TRACE_PACKET", &trace).args([
+                    "-c",
+                    "uploadpack.allowFilter=true",
+                    "-c",
+                    &format!("uploadpack.allowSidebandAll={banded}"),
+                    "upload-pack",
+                ]);
+                let session =
+                    Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?.list::<H>(|_| Ok(()))?;
+                let mut common = Vec::new();
+                let session = if filter.is_some() {
+                    let Progress::Continue(session) = session.negotiate_depth_with(
+                        tips,
+                        &[Id::null()],
+                        &mut common,
+                        (tips, Some(depth.clone())),
+                        filter,
+                        |_, _| panic!("shallow change before ready"),
+                    )?
+                    else {
+                        panic!("unexpected depth pack")
+                    };
+                    assert!(common.is_empty());
+                    session
+                } else {
+                    session
+                };
+                let mut changes = Vec::new();
+                let Progress::Ready(mut pack) = session.negotiate_depth_with(
+                    tips,
+                    tips,
+                    &mut common,
+                    (tips, Some(depth.clone())),
+                    filter,
+                    |id, add| {
+                        changes.push((id, add));
+                        Ok(())
+                    },
+                )?
+                else {
+                    panic!("missing depth pack")
+                };
+                let mut expected = Vec::new();
+                if !relative {
+                    expected.push((parent, true));
+                }
+                expected.extend(tips.iter().map(|&id| (id, false)));
+                assert_eq!(changes, expected);
+                assert_eq!(common, tips);
+                io::copy(&mut pack, &mut io::sink())?;
+                pack.finish()?;
+                let trace = fs::read_to_string(trace)?;
+                let rows: Vec<_> = trace
+                    .lines()
+                    .filter_map(|row| row.split_once("upload-pack< ").map(|(_, v)| v))
+                    .filter(|v| {
+                        ["shallow ", "deepen", "filter ", "want ", "have ", "done"].iter().any(|s| v.starts_with(s))
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                let unknown = [Id::<H>::null()];
+                let first = filter.map(|_| unknown.as_slice());
+                for offers in first.into_iter().chain([tips]) {
+                    expected.extend(tips.iter().map(|id| format!("shallow {id}")));
+                    expected.push("deepen 2".to_owned());
+                    if relative {
+                        expected.push("deepen-relative".to_owned());
+                    }
+                    if filter.is_some() {
+                        expected.push("filter blob:none".to_owned());
+                    }
+                    expected.extend(tips.iter().map(|id| format!("want {id}")));
+                    expected.extend(offers.iter().map(|id| format!("have {id}")));
+                }
+                assert_eq!(rows, expected);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>, banded: bool) -> io::Result<()> {

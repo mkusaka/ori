@@ -542,7 +542,7 @@ impl<H: HashKind> Session<H> {
 
     /// Repeat the client's original boundaries without requesting a depth change.
     pub fn negotiate_shallow_with(
-        mut self,
+        self,
         wants: &[Id<H>],
         haves: &[Id<H>],
         common: &mut Vec<Id<H>>,
@@ -550,13 +550,26 @@ impl<H: HashKind> Session<H> {
         filter: Option<protocol::BlobFilter>,
         change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<Progress<H>> {
+        self.negotiate_depth_with(wants, haves, common, (shallow, None), filter, change)
+    }
+
+    /// Repeat the original boundaries and depth on every round, including the one returning a pack.
+    pub fn negotiate_depth_with(
+        mut self,
+        wants: &[Id<H>],
+        haves: &[Id<H>],
+        common: &mut Vec<Id<H>>,
+        (shallow, depth): (&[Id<H>], Option<protocol::Depth>),
+        filter: Option<protocol::BlobFilter>,
+        change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<Progress<H>> {
         if !self.supports_rounds() {
             return Err(unsupported("protocol v2 fetch round"));
         }
-        self.check_options(!shallow.is_empty(), filter)?;
+        self.check_options(depth.is_some() || !shallow.is_empty(), filter)?;
         let header = self.caps.header(super::Command::Fetch)?;
         let request =
-            protocol::fetch_with(header, wants, haves, Round::Negotiate, (shallow, None), filter, &self.pack)?;
+            protocol::fetch_with(header, wants, haves, Round::Negotiate, (shallow, depth), filter, &self.pack)?;
         self.upload.request(&request)?;
         let mut reader = Metadata::new(&mut self.upload, Some(&self.caps.diagnostics));
         reader.banded = self.pack.sideband_all;
@@ -975,12 +988,24 @@ mod tests {
 
     #[test]
     fn shallow_round_requires_advertised_support() -> io::Result<()> {
-        let mut helper = Command::new("/bin/sh");
-        helper.arg("-c").arg(r"printf '000eversion 2\n0011fetch=filter\n0000'");
-        let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
-        let session = peer.by_id::<Sha1>()?;
+        let open = || {
+            let mut helper = Command::new("/bin/sh");
+            helper.arg("-c").arg(r"printf '000eversion 2\n0011fetch=filter\n0000'");
+            crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?.by_id::<Sha1>()
+        };
+        let session = open()?;
         let tip = Id::from_hex(&[b'1'; 40]).unwrap();
-        let result = session.negotiate_shallow_with(
+        let result = session.negotiate_depth_with(
+            &[tip],
+            &[tip],
+            &mut Vec::new(),
+            (&[], Some(protocol::Depth::Unshallow)),
+            None,
+            |_, _| Ok(()),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Unsupported
+            && e.to_string().contains("server lacks v2 shallow support")));
+        let result = open()?.negotiate_shallow_with(
             &[tip],
             &[tip],
             &mut Vec::new(),
