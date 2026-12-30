@@ -3839,6 +3839,69 @@ def update_options(r):
     yield step('show-ref', '--branches')
 
 
+def stream_option(r):
+    seed(r)
+    r.setup('branch', 'target')
+    for n in range(6):
+        r.setup('symbolic-ref', f'refs/heads/alias{n}', 'refs/heads/target')
+    for n, close in enumerate((b'commit', b'abort', b'prepare\ncommit', b'prepare\nabort')):
+        data = b'start\noption no-deref\n' + close + b'\nstart\ndelete refs/heads/alias' + str(n).encode()
+        if n % 2:
+            yield step('update-ref', '--stdin', '-z', data=data.replace(b'\n', b'\0') + b'\0\0commit\0')
+        else:
+            yield step('update-ref', '--stdin', data=data + b'\ncommit\n')
+        yield step('show-ref', '--verify', 'refs/heads/target')
+        yield step('symbolic-ref', '-q', f'refs/heads/alias{n}')
+    # A verify consumes the option; the following ordinary edit must dereference again.
+    verify = b'option no-deref\ncommit\nstart\nsymref-verify refs/heads/alias4 refs/heads/target\n'
+    for phase in (b'prepare', b'commit'):
+        yield step('update-ref', '--stdin', data=verify + b'delete refs/heads/alias4\n' + phase + b'\n')
+    yield step('update-ref', '--stdin', data=verify + b'delete refs/heads/alias5\ncommit\n')
+    yield step('symbolic-ref', 'refs/heads/alias5')
+    yield step('show-ref', '--exists', 'refs/heads/target')
+    yield step('symbolic-ref', '-d', 'refs/heads/alias4')
+    yield step('symbolic-ref', '-d', 'refs/heads/alias5')
+
+
+def stream_incomplete(r):
+    seed(r)
+    r.setup('branch', 'keep')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/keep')
+    for data in (b'delete refs/heads/keep', b'delete refs/heads/keep HEAD', b'update refs/heads/keep HEAD',
+                 b'update refs/heads/new', b'verify refs/heads/keep', b'create refs/heads/new HEAD',
+                 b'create refs/heads/new HEAD\nverify refs/heads/keep HEAD',
+                 b'symref-create refs/heads/link refs/heads/keep',
+                 b'option no-deref\nsymref-delete refs/heads/alias',
+                 b'start\ndelete refs/heads/keep\ncommit', b'start\ndelete refs/heads/keep\nprepare\ncommit',
+                 b'option no-deref', b'option no-deref extra\n', b'option "no-deref"\n', b'start'):
+        yield step('update-ref', '--stdin', data=data)
+    yield step('symbolic-ref', 'refs/heads/alias')
+    yield step('show-ref', '--branches')
+
+
+def stream_symbolic(r):
+    seed(r)
+    r.setup('branch', 'keep')
+    update = b'symref-update refs/heads/link refs/heads/keep'
+    for suffix in (b' oid ', b' oid ""', b' ref', b' ref ""', b' ref bad..ref', b' unknown', b' unknown old',
+                   b'  ', b' oid HEAD extra'):
+        yield step('update-ref', '--stdin', data=b'delete refs/heads/keep\n' + update + suffix + b'\n')
+    for line in (b'symref-create refs/heads/link', b'symref-update refs/heads/link ""',
+                 b'symref-create refs/heads/link bad..name', b'symref-update bad..name',
+                 b'symref-delete ', b'symref-verify ', b'option no-deref\nsymref-verify refs/heads/link bad..ref',
+                 b'option no-deref\nsymref-delete refs/heads/link bad..ref'):
+        yield step('update-ref', '--stdin', data=line + b'\n')
+    binary = b'symref-update refs/heads/link\0refs/heads/keep\0'
+    for suffix in (b'oid\0\0', b'ref\0', b'oid\0', b'ref\0bad..ref\0'):
+        yield step('update-ref', '-z', '--stdin', data=b'delete refs/heads/keep\0\0' + binary + suffix)
+    yield step('update-ref', '-z', '--stdin', data=binary + b'\0\0')
+    yield step('symbolic-ref', 'refs/heads/link')
+    yield step('update-ref', '--stdin', '--no-deref', data=update + b' ref refs/heads/keep\n')
+    yield step('update-ref', '--stdin', '--no-deref', data=b'symref-delete refs/heads/link refs/heads/keep\n')
+    yield step('update-ref', '--stdin', data=update + b' \n')
+    yield step('show-ref', '--branches')
+
+
 def ref_option_errors(r):
     seed(r)
     name = 'refs/heads/side'
@@ -4312,6 +4375,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.symref-conflicts': symref_conflicts,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,
+         'names.stream-option': stream_option,
+         'names.stream-incomplete': stream_incomplete,
+         'names.stream-symbolic': stream_symbolic,
          'names.ref-option-errors': ref_option_errors,
          'names.show-widths': show_widths,
          'names.show-options': show_options,

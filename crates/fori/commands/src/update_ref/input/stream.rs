@@ -12,6 +12,9 @@ fn record(input: &mut impl BufRead, end: u8, data: &mut Vec<u8>) -> Result<Optio
     let terminated = data.last() == Some(&end);
     if terminated {
         data.pop();
+    } else if end == b'\n' && !data.contains(&b' ') {
+        // A truncated commit must not release a prepared transaction as successful.
+        return Err(Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(data))));
     }
     Ok(Some(if terminated && end == b'\n' { "\n" } else { "" }))
 }
@@ -79,6 +82,8 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
         let mut decoded = Vec::new();
         let mut closed = false;
         let mut started = false;
+        // `option no-deref` belongs to the next edit, not the transaction.
+        let mut no_deref = options.immediate;
         loop {
             let suffix = record(&mut input, end, &mut line)?;
             let eof = suffix.is_none();
@@ -115,15 +120,25 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                         || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
                     let Some(split) = line.iter().position(|&b| b == b' ') else {
                         // An extra NUL field must not mask an earlier malformed edit.
-                        parse::<H>(ctx, &options, &data, &decoded, &mut output)?;
+                        parse::<H>(ctx, &options, &data, &decoded, &mut output, &mut no_deref)?;
                         return Err(unknown());
                     };
                     let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
+                    if let Some(value) = line.strip_prefix(b"option ")
+                        && (value != b"no-deref" || (!options.nul && suffix.is_empty()))
+                    {
+                        return Err(Error::invalid(format!(
+                            "option unknown: {}{suffix}",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
                     if !options.nul && line.contains(&b'"') {
                         decoded.push(super::quoted(&line, suffix)?);
                     }
                     data.extend_from_slice(&line);
-                    data.push(end);
+                    if options.nul || !suffix.is_empty() {
+                        data.push(end);
+                    }
                     if options.nul {
                         for _ in 0..count {
                             // At EOF the command parser decides which trailing
@@ -138,7 +153,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     continue;
                 }
             }
-            let mut edits = parse::<H>(ctx, &options, &data, &decoded, &mut output)?;
+            let mut edits = parse::<H>(ctx, &options, &data, &decoded, &mut output, &mut no_deref)?;
             let aborting = line == b"abort" || (eof && started);
             let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
             let store = linked.as_deref().unwrap_or(&*store);
@@ -153,7 +168,14 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                 if options.batch {
                     proposal.allow_rejections();
                 }
-                let held = proposal.prepare(store)?;
+                let held = proposal.prepare(store).map_err(|error| {
+                    // An explicit commit includes preparation; implicit EOF has no command prefix.
+                    if !eof && matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+                        Error::invalid(format!("{}: {error}", String::from_utf8_lossy(&line)))
+                    } else {
+                        error
+                    }
+                })?;
                 if line == b"prepare" {
                     reply(&mut output, "prepare")?;
                     if record(&mut input, end, &mut line)?.is_none() {

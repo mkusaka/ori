@@ -46,25 +46,28 @@ fn quoted(mut input: &[u8], suffix: &str) -> Result<Vec<u8>> {
     }
 }
 
+fn refname(value: &[u8]) -> Result<RefName<'_>> {
+    RefName::new(value).map_err(|_| Error::invalid(format!("invalid ref format: {}", String::from_utf8_lossy(value))))
+}
+
 fn parse<'a, H: HashKind>(
     ctx: &Context<'_>,
     options: &Options<'a>,
     data: &'a [u8],
     decoded: &'a [Vec<u8>],
     output: &mut impl std::io::Write,
+    no_deref: &mut bool,
 ) -> Result<Vec<Edit<'a, H>>> {
     let objects = options.batch.then(|| ctx.objects::<H>()).transpose()?;
     let mut quoted = decoded.iter();
     let end = if options.nul { 0 } else { b'\n' };
-    let empty = data.is_empty();
-    let data = data.strip_suffix(&[end]).unwrap_or(data);
     let mut edits = Vec::new();
-    let mut no_deref = options.immediate;
-    let mut lines = data.split(|b| *b == end).skip(usize::from(empty));
+    let mut lines = data.split_inclusive(|b| *b == end);
     let mut fields = Vec::new();
-    while let Some(line) = lines.next() {
+    while let Some(record) = lines.next() {
+        let line = record.strip_suffix(&[end]).unwrap_or(record);
         if line == b"option no-deref" {
-            no_deref = true;
+            *no_deref = true;
             continue;
         }
         fields.clear();
@@ -76,21 +79,7 @@ fn parse<'a, H: HashKind>(
             let name = tail.strip_prefix(b" ").ok_or_else(|| Error::invalid("missing ref name"))?;
             fields.extend([command, name]);
             let count = extra(command)?;
-            fields.extend(lines.by_ref().take(count));
-            if !name.is_empty() && fields.len() != count + 2 && !command.starts_with(b"symref-") {
-                let which = if matches!(command, b"update" | b"create") && fields.len() == 2 { "new" } else { "old" };
-                return Err(Error::invalid(format!(
-                    "{}: unexpected end of input when reading <{which}-oid>",
-                    String::from_utf8_lossy(line)
-                )));
-            }
-            // A NUL-delimited empty old value omits the compare-and-swap.
-            if fields.len() > 2
-                && matches!(command, b"update" | b"delete" | b"verify" | b"symref-delete")
-                && fields.last().is_some_and(|value| value.is_empty())
-            {
-                fields.pop();
-            }
+            fields.extend(lines.by_ref().take(count).map(|field| field.strip_suffix(&[end]).unwrap_or(field)));
         } else if line.contains(&b'"') {
             let record = quoted.next().ok_or_else(|| Error::invalid("missing decoded command"))?;
             fields.extend(record.split(|b| *b == 0));
@@ -101,38 +90,35 @@ fn parse<'a, H: HashKind>(
             return Err(Error::invalid("missing ref name"));
         };
         let cmd = String::from_utf8_lossy(command);
+        if matches!(*command, b"symref-verify" | b"symref-delete") && !*no_deref {
+            return Err(Error::invalid(format!("{cmd}: cannot operate with deref mode")));
+        }
         if name.is_empty() {
             return Err(Error::invalid(format!("{cmd}: missing <ref>")));
         }
         let label = String::from_utf8_lossy(name);
-        if *command == b"option" {
-            return Err(Error::invalid(format!("option unknown: {label}")));
+        let name = refname(name)?;
+        let truncated = !record.ends_with(&[end]);
+        let mut count = extra(command)?;
+        if (options.nul || truncated) && rest.len() < count && !command.starts_with(b"symref-") {
+            let which = if rest.is_empty() && matches!(*command, b"update" | b"create") { "new" } else { "old" };
+            return Err(Error::invalid(format!("{cmd} {label}: unexpected end of input when reading <{which}-oid>")));
         }
         if matches!(*command, b"create" | b"update")
             && (rest.is_empty() || (options.nul && *command == b"create" && rest.first().is_some_and(|v| v.is_empty())))
         {
             return Err(Error::invalid(format!("{cmd} {label}: missing <new-oid>")));
         }
-        if matches!(*command, b"symref-verify" | b"symref-delete") && !no_deref {
-            return Err(Error::invalid(format!("{cmd}: cannot operate with deref mode")));
+        // An empty old-kind ends a text command; binary records reserve both old fields.
+        if !options.nul && matches!((*command, rest), (b"symref-update", [_, b"", ..])) {
+            count = 2;
         }
-        if *command == b"symref-update"
-            && let [_, arg, ..] = rest
-            && !matches!(*arg, b"" | b"oid" | b"ref")
-        {
-            return Err(Error::invalid(format!(
-                "{cmd} {label}: invalid arg '{}' for old value",
-                String::from_utf8_lossy(arg)
-            )));
-        }
-        if let Some(excess) = rest.get(extra(command)?..)
-            && !excess.is_empty()
-        {
-            return Err(Error::invalid(format!(
-                "{cmd} {label}: extra input:  {}",
-                String::from_utf8_lossy(&excess.join(&b' '))
-            )));
-        }
+        let (rest, excess) = rest.split_at(rest.len().min(count));
+        // Only a NUL-delimited empty old OID omits the compare-and-swap.
+        let rest = match (*command, rest) {
+            (b"update" | b"delete" | b"verify", [args @ .., b""]) if options.nul => args,
+            _ => rest,
+        };
         let resolve = |value: &[u8], which: &str| -> Result<Id<H>> {
             if value.is_empty() {
                 if options.nul && which == "new" {
@@ -153,9 +139,8 @@ fn parse<'a, H: HashKind>(
             let id = resolve(value, "old")?;
             Ok(if id.is_null() { Expected::Missing } else { Expected::Id(id) })
         };
-        let name = RefName::new(name).map_err(|_| Error::invalid(format!("invalid ref format: {label}")))?;
         let (change, old) = match (*command, rest) {
-            (b"update", [new, old @ ..]) if old.len() <= 1 => {
+            (b"update", [new, old @ ..]) => {
                 let id = resolve(new, "new")?;
                 (
                     if id.is_null() { Change::Delete } else { Change::Set(id) },
@@ -179,20 +164,47 @@ fn parse<'a, H: HashKind>(
             }
             (b"verify", []) => (Change::Verify, Expected::Missing),
             (b"verify", [old]) => (Change::Verify, expected(old)?),
-            (b"symref-create", [new]) => (Change::Symbolic(RefName::new(new)?), Expected::Missing),
-            (b"symref-update", [new] | [new, b"", b""]) => (Change::Symbolic(RefName::new(new)?), Expected::Any),
-            (b"symref-update", [new, b"ref", old]) => {
-                (Change::Symbolic(RefName::new(new)?), Expected::Symbolic(RefName::new(old)?))
+            (b"symref-create" | b"symref-update", [] | [b"", ..]) => {
+                return Err(Error::invalid(format!("{cmd} {label}: missing <new-target>")));
             }
-            (b"symref-update", [new, b"oid", old]) => (Change::Symbolic(RefName::new(new)?), expected(old)?),
+            (b"symref-create", [new]) => (Change::Symbolic(refname(new)?), Expected::Missing),
+            (b"symref-update", [new, args @ ..]) => {
+                let target = refname(new)?;
+                let old = match args {
+                    [] | [b""] | [b"", b""] => Expected::Any,
+                    [_] | [_, b""] => return Err(Error::invalid(format!("{cmd} {label}: expected old value"))),
+                    [b"oid", old] => expected(old)?,
+                    [b"ref", old] => Expected::Symbolic(RefName::new(old).map_err(|_| {
+                        Error::invalid(format!("{cmd} {label}: invalid ref: {}", String::from_utf8_lossy(old)))
+                    })?),
+                    [arg, ..] => {
+                        return Err(Error::invalid(format!(
+                            "{cmd} {label}: invalid arg '{}' for old value",
+                            String::from_utf8_lossy(arg)
+                        )));
+                    }
+                };
+                (Change::Symbolic(target), old)
+            }
             (b"symref-delete", [] | [b""]) => (Change::Delete, Expected::Any),
-            (b"symref-delete", [old]) => (Change::Delete, Expected::Symbolic(RefName::new(old)?)),
+            (b"symref-delete", [old]) => (Change::Delete, Expected::Symbolic(refname(old)?)),
             (b"symref-verify", [] | [b""]) => (Change::Verify, Expected::Missing),
-            (b"symref-verify", [old]) if no_deref => (Change::Verify, Expected::Symbolic(RefName::new(old)?)),
+            (b"symref-verify", [old]) => (Change::Verify, Expected::Symbolic(refname(old)?)),
             _ => return Err(Error::invalid("invalid update-ref input command")),
         };
-        let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
-        no_deref = options.immediate;
+        if !excess.is_empty() || truncated {
+            let mut tail = Vec::new();
+            if !excess.is_empty() {
+                tail.push(b' ');
+                tail.extend(excess.join(&b' '));
+                if !truncated {
+                    tail.push(b'\n');
+                }
+            }
+            return Err(Error::invalid(format!("{cmd} {label}: extra input: {}", String::from_utf8_lossy(&tail))));
+        }
+        let follow = if *no_deref { Follow::NoDeref } else { Follow::Dereference };
+        *no_deref = options.immediate;
         let mut edit = Edit { name, change, expected: old, follow, message: options.message };
         if let (Some(objects), Change::Set(id)) = (&objects, change) {
             match objects.header(&id) {
