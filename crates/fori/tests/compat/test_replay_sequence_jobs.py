@@ -11,7 +11,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from mixed_jobs import KINDS, SEQUENCE_COST, sequence_jobs
-from replay_sequence_jobs import CASES, RESTORE, replay
+from replay_sequence_jobs import CASES, RESTORE, milestones, replay
 from sequence_results import TRIALS
 from test_sequence_results import rows
 
@@ -49,6 +49,37 @@ class Placement(unittest.TestCase):
         for loads in (partial, restored):
             self.assertLessEqual(max(loads), min(loads) * 1.2)
             self.assertLess(max(loads), 600)
+
+    def test_detach_first_and_repeated_failures_in_first_two_slots(self):
+        rows = sequence_jobs(KINDS)
+        first = [row['pairs'][0] for row in rows]
+        self.assertCountEqual([p['kind'] for p in first if p['case'] == 'detach'], KINDS)
+        for row in rows:
+            for i, pair in enumerate(row['pairs']):
+                self.assertEqual(pair['case'] in ('apply', 'rebase', 'detach'), i < 2)
+
+    def test_complete_arm_samples_balance_without_dropping_late_trials(self):
+        # GF + FG composite seconds, including uploads. The fast runner in the
+        # first sample is a sensitivity case, not a permanent discount.
+        samples = [
+            {'sha1-reftable': (81, 131, 111, 232, 123, 117),
+             'sha256-reftable': (85, 135, 109, 229, 200, 124),
+             'sha256-files': (63, 41, 37, 69, 117, 96),
+             'sha1-files': (60, 75, 66, 120, 112, 99)},
+            {'sha1-reftable': (76, 119, 107, 238, 193, 112),
+             'sha256-reftable': (84, 125, 109, 235, 184, 113),
+             'sha256-files': (60, 74, 67, 121, 115, 92),
+             'sha1-files': (59, 69, 65, 120, 108, 100)},
+        ]
+        for sample, previous_max in zip(samples, (491, 482)):
+            loads = []
+            for row in sequence_jobs(KINDS):
+                costs = [sample[p['kind']][CASES.index(p['case'])] for p in row['pairs']]
+                self.assertLessEqual(sum(costs[:2]), 320)
+                loads.append(sum(costs))
+            self.assertEqual(sum(loads), sum(map(sum, sample.values())))
+            self.assertLessEqual(max(loads), previous_max)
+            self.assertLessEqual(max(loads), 1.2 * min(loads))
 
     def test_new_cases_bypass_the_recorded_groups_without_losing_trials(self):
         with patch('sequence_interrupt.CASES', (*CASES, 'new')):
@@ -170,6 +201,54 @@ class SequenceJobs(unittest.TestCase):
         proposed = sequence_jobs(KINDS)
         extra = sum(p['case'] == 'am' for p in proposed[-1]['pairs'])
         self.assertIn(f'span={80 + 2 * extra}s', text.split('model')[1])
+
+    def test_milestones_move_verdicts_and_direction_costs_not_slot_delays(self):
+        a, b = ('sha1-files', 'detach'), ('sha256-files', 'rebase')
+        durations = {(*a, 'GF'): 3, (*a, 'FG'): 7, (*b, 'GF'): 11, (*b, 'FG'): 2}
+        failures = {(*a, 'FG'), (*b, 'GF')}
+        # Runner starts 30 seconds after the plan. Two seconds before the
+        # second direction, then three more before the second pair.
+        slots = [[30, 32, 35, 35]]
+        before = milestones([[a, b]], slots, durations, failures)
+        after = milestones([[b, a]], slots, durations, failures)
+        self.assertEqual(before['detach'], [33, 42])
+        self.assertEqual(before['rebase'], [56, 58])
+        self.assertEqual(before['failed'], [42, 56])
+        self.assertEqual(after['detach'], [51, 58])
+        self.assertEqual(after['rebase'], [41, 45])
+        self.assertEqual(after['failed'], [41, 58])
+        with self.assertRaises(ValueError):
+            milestones([[a, a]], slots, durations, failures)
+        with self.assertRaises(ValueError):
+            milestones([[a, b]], [[30, 32]], durations, failures)
+
+    def test_measured_feedback_matches_step_ends_not_job_cleanup(self):
+        job = self.jobs[2]
+        job['conclusion'] = 'failure'
+        for i, trial in enumerate(job['steps'][1:]):
+            trial.update(step(trial['name'], 22 + i * 3, 2))
+            if i in (1, 2, 7):
+                trial['conclusion'] = 'failure'
+        job['completed_at'] = stamp(49)
+        status, text = self.run_snapshot()
+        self.assertEqual(status, 1)
+        self.assertIn('observed failed steps=3 first=27s half=30s last=45s', text)
+        self.assertIn('observed detach steps=8 first=24s half=33s last=45s', text)
+        self.assertIn('model failed steps=3 ', text)
+        self.assertEqual(text.count(' steps=8 '), 12)
+
+    def test_no_failure_deadline_in_a_green_sample(self):
+        status, text = self.run_snapshot()
+        self.assertEqual(status, 0)
+        self.assertNotIn(' failed steps=', text)
+        self.assertIn('observed am steps=8 first=72s half=75s last=79s', text)
+
+    def test_wrong_shard_ids_cannot_reuse_a_short_queue(self):
+        proposed = sequence_jobs(KINDS)
+        proposed[1]['shard'] = 0
+        with patch('replay_sequence_jobs.sequence_jobs', return_value=proposed):
+            with self.assertRaisesRegex(ValueError, 'shard numbers'):
+                self.run_snapshot()
 
     def test_candidate_cannot_gain_time_by_repeating_a_short_pair(self):
         proposed = sequence_jobs(KINDS)

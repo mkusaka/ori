@@ -121,6 +121,13 @@ For Linux write-site coverage, select `effects` in the mixed workflow or use a `
 
 Sequence interruptions share one verified client download per shard. The six full Linux shards each run four format/case pairs. `SEQUENCE_GROUPS` in `mixed_jobs.py` balances the same layout against both Linux pools. Each shard has two pairs from `am`, `cherry-pick` and `rebase`, so recovering their missing continue phases won't concentrate that work on one machine. For a subset or changed inventory the planner instead packs the longest estimated pairs first, using `SEQUENCE_COST` and a default weight for new cases.
 
+The first pair on four different shards is `detach`, one per format. This
+puts all four native FG guard checks near the start without separating them
+from their GF controls. The first two pairs on every shard cover `detach`,
+`apply` or `rebase`: these were the three cases with failing steps in both
+mixed-sequence-5 and mixed-sequence-6. This can delay initial feedback for
+other cases. Run every slot even when the first pair fails.
+
 To check a proposed placement against a saved full run, use the numeric run directory containing `jobs.json`:
 
 ```sh
@@ -128,6 +135,20 @@ python3 replay_sequence_jobs.py DIRECTORY FULL_HEAD_SHA
 ```
 
 The replay sums GF and FG step seconds, including each composite's trace publication but excluding shared setup. Compare the trial spread and the span from plan creation through the last finish. The model holds actual queue times and non-trial overhead fixed by shard number. Real assignment order can change, and a short failed trial can understate the cost of a future success.
+
+The `observed` and `model` rows for each case show when the first step,
+half the steps (rounded up) and the last step finish, in seconds from plan
+creation. Both directions count. The `failed` row follows just the steps
+that failed in that snapshot; it is omitted for a green sample. The replay
+keeps delays between steps with their original slots and moves each step's
+own duration and verdict with its identity. The last step can finish before
+job cleanup. These times do not include any wait before plan creation, or
+tell you when an archive became available to a reviewer.
+
+Compare all cases and the full span before changing placement. A faster
+machine may not repeat, and moving its trials does not move the machine.
+Check the traces separately for the actual guard receipts and recovery
+outcomes. An earlier failed step is not proof of earlier diagnosis.
 
 The replay requires the original attempt, successful prerequisites, six assigned shards and all 48 named trial intervals. It returns 0 for successful jobs, 1 for a complete timing sample with failed trials, and 2 for invalid or incomplete input. It checks scheduling, not archive contents or recovery. Review traces and setup failures separately before refreshing weights; never treat missing trials as zero-cost.
 
