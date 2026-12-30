@@ -208,10 +208,19 @@ proof fn prefix(rows: Seq<Row>, initial: Cursor, current: Cursor)
         by (nonlinear_arith) requires rows.len() == prev.len() + 1;
 }
 
-fn check(input: &[u8], width: u8, count: usize, limit: usize)
+pub(super) closed spec fn complete(input: &[u8], width: u8, count: usize, limit: usize, rest: &[u8]) -> bool {
+    let initial = Cursor { data: input, width, used: 0, limit };
+    exists|rows: Seq<Row>, current: Cursor| #[trigger] wire(rows, initial, current) &&
+        rows.len() == count && current.data == rest && valid(rows, current)
+}
+
+pub(super) fn check(input: &[u8], width: u8, count: usize, limit: usize) -> (ret: Option<&[u8]>)
     requires input@.len() <= u32::MAX,
+    ensures count == 0 ==> ret == Some(input),
+        ret is Some ==> complete(input, width, count, limit, ret->Some_0) &&
+            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
 {
-    let Some(total) = scan::admit(input.len(), width as usize, count) else { return; };
+    let Some(total) = scan::admit(input.len(), width as usize, count) else { return None; };
     let initial = Cursor { data: input, width, used: 0, limit };
     let mut cursor = initial;
     let mut rows = Vec::new();
@@ -230,5 +239,8 @@ fn check(input: &[u8], width: u8, count: usize, limit: usize)
             assert(valid(rows@, cursor));
         }
     }
+    if result.is_err() { return None; }
+    assert(complete(input, width, count, limit, cursor.data));
+    Some(cursor.data)
 }
 }

@@ -105,6 +105,35 @@ fn index_header_never_borrows_count_or_version_bytes_from_the_trailer() -> Resul
 }
 
 #[test]
+fn extension_offsets_follow_the_last_stage_in_each_index_version() -> Result<()> {
+    use fori_core::Reason;
+
+    for version in 2..=4 {
+        let mut bytes = encoded(version, &[(b"dir/a", 0), (b"dir/b", 1), (b"dir/b", 3)])?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        // Three 62-byte headers. V4 stores a full name, one changed byte, then an empty suffix.
+        let end = 12 + if version == 4 { 3 * 62 + 7 + 3 + 2 } else { 3 * 72 };
+        assert_eq!(bytes.len(), end);
+        bytes.extend_from_slice(b"TEST\0\0\0\x08REUC\0\0\0\0REUC\0\0\0\x03end");
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        let index = Index::<Sha1>::parse(bytes.clone())?;
+        assert_eq!(index.end, end);
+        assert_eq!(index.row(2)?.stage, 3);
+        assert_eq!(index.extensions.len(), 1);
+        assert_eq!(index.extensions[0].payload, end + 24..end + 27);
+        assert_eq!(index.extension(b"REUC"), Some(b"end".as_slice()));
+        index.verify_checksum()?;
+
+        // A fourth payload byte would have to come from the stored checksum.
+        bytes[end + 23] = 4;
+        bytes.truncate(end + 27);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        assert!(matches!(Index::<Sha1>::parse(bytes), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    }
+    Ok(())
+}
+
+#[test]
 fn extension_scan_never_reads_a_header_from_the_trailer() -> Result<()> {
     use fori_core::{Reason, Sha256};
 

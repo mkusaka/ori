@@ -1,4 +1,4 @@
-//! F77/F78: plain and compressed field boundaries across the sequential reader.
+//! F77/F78/F80: plain and compressed rows through the extension boundary.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
@@ -25,6 +25,15 @@ mod scan;
 #[path = "../../crates/fori/index/src/layout/arena.rs"]
 mod arena;
 mod v4_fields;
+#[path = "../../crates/fori/index/src/envelope.rs"]
+mod envelope;
+#[path = "../../crates/fori/index/src/dispatch.rs"]
+mod dispatch;
+#[path = "../../crates/fori/index/src/extension.rs"]
+mod extension;
+#[path = "../../crates/fori/index/src/sections.rs"]
+mod sections;
+mod handoff;
 use stat::StatData;
 use vstd::prelude::*;
 verus! {
@@ -204,12 +213,19 @@ fn lookup(input: &[u8], width: u8, rows: &[Row], rest: &[u8], j: usize)
     assert(row.0 == j);
 }
 
-fn check(input: &[u8], width: u8, count: usize, j: usize)
+spec fn complete(input: &[u8], width: u8, count: usize, rest: &[u8]) -> bool {
+    exists|rows: Seq<Row>| rows.len() == count && #[trigger] partition(input@, width, rows, rest@)
+}
+
+fn check(input: &[u8], width: u8, count: usize, j: usize) -> (ret: Option<&[u8]>)
     requires input@.len() <= u32::MAX,
+    ensures count == 0 ==> ret == Some(input),
+        ret is Some ==> complete(input, width, count, ret->Some_0) &&
+            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
 {
     let Some(total) = scan::admit(input.len(), width as usize, count) else {
         assert(count * (42 + width) > input@.len());
-        return;
+        return None;
     };
     let mut rows = Vec::new();
     let mut cursor = (width, input);
@@ -228,8 +244,11 @@ fn check(input: &[u8], width: u8, count: usize, j: usize)
             assert(rejected(prior.1@, width, cursor.1@));
         }
     }
-    if result.is_ok() && j < rows.len() {
+    if result.is_err() { return None; }
+    if j < rows.len() {
         lookup(input, width, &rows, cursor.1, j);
     }
+    assert(complete(input, width, count, cursor.1));
+    Some(cursor.1)
 }
 }

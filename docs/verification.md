@@ -2001,13 +2001,39 @@ length, not its digest.
 F76's `scan::admit` for bodies fitting `u32` and widths that fit with the
 42 fixed bytes. For any consumed prefix of that post-header slice, the
 first extension offset equals 12 plus the prefix length. The harness runs
-F36's `sections::read` on the remaining suffix. Induction over its parse
+F36's `sections::read` through `envelope::finish` on the remaining suffix.
+Induction over its parse
 shows that every retained range has its own matching tag and big-endian
 length in the original image, including after skipped optional records.
 F35's `dispatch::first` selects a matching payload after the rows and
 before the trailer. Allocation is assumed to succeed. This does not prove
 that the actual row scan picks a particular boundary, check payload
 semantics or verify the enclosing `Index::decode` error mapping.
+
+### F80 — from declared rows to extension payloads (F77 and F79 roots)
+
+`Index::decode` passes the body length and the cursor left by `Layout::read`
+to `index/src/envelope.rs::finish`. This production function computes the
+absolute end of the rows and parses extensions with the same body length.
+Given a cursor no longer than the body, its result is the exact F36 parse
+or the same extension error. On success every retained payload lies after
+the row boundary and within the body. F79 checks the matching wire headers.
+
+`compat/verify/handoff.rs` starts with `envelope::read` and uses its
+version, count and post-header bytes to run the F77 or F78 field scan.
+The v4 budget is eight times the body length capped at `u32::MAX`.
+For every successful field scan, the same suffix witnesses the completed
+plain partition or compressed predecessor chain and feeds `finish`.
+The image splits exactly into the 12-byte header, consumed row bytes,
+extension input and stored trailer. A zero count always reaches the
+extension parser at byte 12; its success is equivalent to acceptance of
+that suffix. This proof uses byte-sized hash widths, bodies fitting `u32`
+and the field readers' allocation and callback assumptions.
+
+This checks the production components in sequence with the harness field
+readers, not the `Layout::read` validation closure or `Index::decode` as a
+whole. It does not imply that framing alone makes an index valid, verify
+payload contents or authenticate the stored checksum.
 
 ## Properties
 

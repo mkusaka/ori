@@ -82,8 +82,11 @@ fn check(image: &[u8], width: usize, consumed: usize, key: &[u8; 4])
 fn lookup(image: &[u8], end: usize, body: usize, rest: &[u8], key: &[u8; 4])
     requires end <= body <= image@.len(), rest@ == image@.subrange(end as int, body as int),
 {
-    let rows = match sections::read(rest, body) {
-        Ok(rows) => rows,
+    let rows = match envelope::finish(body, rest) {
+        Ok((at, rows)) => {
+            assert(at == end);
+            rows
+        },
         Err(failure) => {
             assert(sections::parse(rest@, body, Seq::empty()) == Err(failure));
             return;

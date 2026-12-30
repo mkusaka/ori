@@ -107,8 +107,7 @@ impl<H: HashKind> Index<H> {
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
         let mut data = rows;
         let layout = layout::Layout::read::<H, RANGES, RACY>(&mut data, body, count, version, time, nanos)?;
-        let end = body.len() - data.len();
-        let extensions = sections::read(data, body.len()).map_err(|failure| match failure {
+        let (end, extensions) = envelope::finish(body.len(), data).map_err(|failure| match failure {
             sections::Failure::Truncated => bad(),
             sections::Failure::Mandatory => Error::unsupported("mandatory index extension"),
         })?;

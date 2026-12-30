@@ -95,6 +95,7 @@ INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
 PLAIN_FIELDS = "compat/verify/fori_fields.rs"
 V4_FIELDS = "compat/verify/v4_fields.rs"
+FIELD_HANDOFF = "compat/verify/handoff.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
 INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
@@ -1605,6 +1606,12 @@ PROOFS = [
         ("read", V4_FIELDS, "let expected = flags::expected(h.bits);", "let expected = flags::expected(h.extra);", "postcondition not satisfied"),
         ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field: c.data, start, len: parts.len", "postcondition not satisfied"),
         ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field, start: c.used, len: parts.len", "postcondition not satisfied"),
+        ("scan", FIELD_HANDOFF, "if e.version == 4 {", "if e.version == 3 {", "postcondition not satisfied"),
+        ("scan", FIELD_HANDOFF, "e.body.len().saturating_mul(8)", "e.rows.len().saturating_mul(8)", "assertion failed"),
+        ("scan", FIELD_HANDOFF, "super::check(e.rows, width, e.count, j)", "super::check(e.rows, width, 0, j)", "postcondition not satisfied"),
+        ("scan", FIELD_HANDOFF, "v4_fields::check(e.rows, width, e.count, limit)", "v4_fields::check(e.rows, width, e.count, usize::MAX)", "postcondition not satisfied"),
+        ("image", FIELD_HANDOFF, "match envelope::finish(body, rest)", "match envelope::finish(body, e.rows)", "assertion failed"),
+        ("image", FIELD_HANDOFF, "match envelope::finish(body, rest)", "match envelope::finish(bytes.len(), rest)", "assertion failed"),
     ]),
     ("F79", "verus", "compat/verify/fori_envelope.rs", set(), [
         ("word", INDEX_ENVELOPE, "(s[at] as u32) * 0x1000000", "(s[at] as u32) * 0x10000", "postcondition not satisfied"),
@@ -1623,6 +1630,12 @@ PROOFS = [
         ("read", INDEX_ENVELOPE, "Ok(Envelope { body, trailer, rows, version, count })", "Ok(Envelope { body, trailer: rows, rows, version, count })", "postcondition not satisfied"),
         ("read", INDEX_ENVELOPE, "Ok(Envelope { body, trailer, rows, version, count })", "Ok(Envelope { body, trailer, rows: body, version, count })", "postcondition not satisfied"),
         ("read", INDEX_SECTIONS, "extension::payload(&mut rest, body, len as usize)", "extension::payload(&mut rest, input.len(), len as usize)", "invariant not satisfied at end of loop body"),
+        ("finish", INDEX_ENVELOPE, "let end = body - rest.len();", "let end = rest.len();", "postcondition not satisfied"),
+        ("finish", INDEX_ENVELOPE, "let end = body - rest.len();", "let end = body;", "postcondition not satisfied"),
+        ("finish", INDEX_ENVELOPE, "sections::read(rest, body)?", "sections::read(rest, rest.len())?", "postcondition not satisfied"),
+        ("finish", INDEX_ENVELOPE, "sections::read(rest, body)?", "sections::read(&[], body)?", "postcondition not satisfied"),
+        ("finish", INDEX_ENVELOPE, "sections::read(rest, body)?", "sections::read(rest, body).unwrap_or(Vec::new())", "postcondition not satisfied"),
+        ("finish", INDEX_ENVELOPE, "Ok((end, extensions))", "Ok((end, Vec::new()))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

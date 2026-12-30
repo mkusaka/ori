@@ -1,4 +1,5 @@
-//! Separate the index header and stored checksum before decoding any rows.
+//! Locate index rows and extensions inside the checksummed body.
+use super::{dispatch::Extension, sections};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -73,4 +74,22 @@ pub(super) fn read(bytes: &[u8], width: usize) -> Result<Envelope<'_>, Failure> 
     #[cfg(verus_only)]
     proof! { assert(rows@ =~= bytes@.subrange(12, end as int)); }
     Ok(Envelope { body, trailer, rows, version, count })
+}
+
+#[cfg_attr(verus_only, verus_spec(ret =>
+    requires rest@.len() <= body,
+    ensures match ret {
+        Ok((end, rows)) => {
+            &&& end == body - rest@.len()
+            &&& sections::parse(rest@, body, Seq::empty()) == Ok(rows@)
+            &&& sections::bounded(rows@, end as int, body as int)
+        },
+        Err(e) => sections::parse(rest@, body, Seq::empty()) == Err(e),
+    },
+))]
+#[inline(always)]
+pub(super) fn finish(body: usize, rest: &[u8]) -> Result<(usize, Vec<Extension>), sections::Failure> {
+    let end = body - rest.len();
+    let extensions = sections::read(rest, body)?;
+    Ok((end, extensions))
 }
