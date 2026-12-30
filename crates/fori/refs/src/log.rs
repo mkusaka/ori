@@ -189,7 +189,7 @@ impl<H: HashKind> Reflog<H> {
 impl<H: HashKind> Files<H> {
     pub(crate) fn cut_log(&self, name: RefName<'_>, cut: LogCut<H>, rewrite: bool, update: bool) -> Result<()> {
         RefName::new(name.as_bytes())?;
-        if !name.is_root() && !name.as_bytes().starts_with(b"refs/") {
+        if !name.is_root() && !name.is_branch_slot() && !name.as_bytes().starts_with(b"refs/") {
             return Err(Error::unsupported("special reflog"));
         }
         let reference = self.path(name, false)?;

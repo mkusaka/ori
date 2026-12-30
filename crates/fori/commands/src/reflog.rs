@@ -102,6 +102,48 @@ fn write<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
+// Unlike display and --all enumeration, an explicit edit requires both a live ref and a log.
+fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]) -> Result<Option<Vec<u8>>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let input = if input == b"@" { b"HEAD".as_slice() } else { input };
+    for &(prefix, suffix) in revision::REF_RULES {
+        let full = [prefix, input, suffix].concat();
+        let Ok(name) = RefName::new(&full) else { continue };
+        if matches!(name.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
+            return Err(Error::unsupported("explicit cross-worktree log selector"));
+        }
+        // Never open repository metadata as a ref or silently edit a lower-priority log instead.
+        if !name.is_root() && !full.starts_with(b"refs/") {
+            if !name.is_branch_slot() {
+                if refs.reflog_exists(name)? {
+                    return Err(Error::unsupported("ambiguous literal reflog"));
+                }
+                continue;
+            }
+            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                let (private, shared) = ctx.repo.layout.ref_dirs();
+                let dir = if name.split_scope().0 == fori_refs::Scope::Current { private } else { shared };
+                let slot = std::ffi::OsStr::from_bytes(&full);
+                crate::prune_packed::Stamp::get(&dir.join(slot))?;
+                crate::prune_packed::Stamp::get(&dir.join("logs").join(slot))?;
+            }
+        }
+        let target = refs.resolve(name)?;
+        if target.id.is_none() {
+            continue;
+        }
+        if refs.reflog_exists(name)? {
+            return Ok(Some(full));
+        }
+        if target.name != full && refs.reflog_exists(RefName::new(&target.name)?)? {
+            return Ok(Some(target.name));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
     let input = if matches!(input, b"" | b"@") { b"HEAD".as_slice() } else { input };
     for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
@@ -316,7 +358,7 @@ fn prune<H: HashKind>(
                     Some(policy) => policy.cut_with_history(ctx, &**store, key, &mut history)?,
                     None => fori_refs::LogCut::Drop,
                 };
-                work.push((&**store, name, Plan::Ready(cut)));
+                work.push((&**store, name, Plan::Ready(cut), None));
             }
         }
     }
@@ -332,30 +374,20 @@ fn prune<H: HashKind>(
             status = ExitStatus::Negative;
             continue;
         }
-        let full = match resolve(refs, name) {
-            Ok(full) => full,
-            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(s) if s.starts_with("no reflog for")) => {
-                if delete {
-                    eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
-                    status = ExitStatus::Negative;
-                    continue;
-                }
+        let Some(full) = edit_log(ctx, refs, name)? else {
+            if delete {
+                eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+            } else {
                 eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
-                if drop_log {
-                    status = ExitStatus::Negative;
-                    continue;
+                if !drop_log {
+                    return Ok(ExitStatus::Negative);
                 }
-                return Ok(ExitStatus::Negative);
             }
-            Err(e) => return Err(e),
+            status = ExitStatus::Negative;
+            continue;
         };
         let key = RefName::new(&full)?;
         if delete {
-            if !refs.reflog_exists(key)? {
-                eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
-                status = ExitStatus::Negative;
-                continue;
-            }
             last_delete.insert(full.clone(), work.len());
         }
         let cut = match (pos, before, &policy) {
@@ -363,7 +395,7 @@ fn prune<H: HashKind>(
             (None, Some(time), None) => Plan::Delete(Selection::Date(time)),
             (None, None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
             (None, None, None) if drop_log => {
-                if !refs.reflog_exists(key)? || work.iter().any(|(_, name, _)| *name == full) {
+                if work.iter().any(|(_, name, _, _)| *name == full) {
                     eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
                     status = ExitStatus::Negative;
                     continue;
@@ -375,7 +407,7 @@ fn prune<H: HashKind>(
         if matches!(key.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
             return Err(Error::unsupported("explicit cross-worktree log selector"));
         }
-        work.push((refs, full, cut));
+        work.push((refs, full, cut, Some(name)));
     }
     drop(history);
     drop(policy);
@@ -386,7 +418,14 @@ fn prune<H: HashKind>(
     // Preflight every distinct log before writing any of them. Only repeated
     // selectors need a full witness of the rows left by the preceding command.
     let mut prior = std::collections::HashMap::<Vec<u8>, Deleted<H>>::new();
-    for (step, (refs, name, plan)) in work.iter_mut().enumerate() {
+    for (step, (refs, name, plan, _)) in work.iter_mut().enumerate() {
+        // Check the files writer's namespace before an earlier edit can be published.
+        if !dry_run && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files && !name.starts_with(b"refs/") {
+            let key = RefName::new(name)?;
+            if !key.is_root() && !key.is_branch_slot() {
+                return Err(Error::unsupported("special reflog"));
+            }
+        }
         let Plan::Delete(selection) = plan else { continue };
         if prior.contains_key(name) {
             continue;
@@ -398,7 +437,7 @@ fn prune<H: HashKind>(
             prior.insert(name.clone(), Deleted::new(log, index, rewrite));
         }
     }
-    for (step, (refs, name, plan)) in work.into_iter().enumerate() {
+    for (step, (refs, name, plan, selector)) in work.into_iter().enumerate() {
         let name = RefName::new(&name)?;
         let cut = match plan {
             Plan::Ready(cut) => cut,
@@ -440,6 +479,12 @@ fn prune<H: HashKind>(
             }
         }
         if !dry_run {
+            // An earlier edit or a peer may have changed which log the shorthand selects.
+            if let Some(input) = selector
+                && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
+            {
+                return Err(Error::invalid("reflog target changed before update"));
+            }
             let result =
                 if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
             if let Err(e) = result {
