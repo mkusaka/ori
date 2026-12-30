@@ -313,12 +313,19 @@ impl Batch {
             }
             _ => None,
         };
+        let private = std::mem::take(&mut self.helper.private);
+        let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
+        let exact = mapping.filter(|spec| !spec.wildcard());
+        if exact.is_some_and(|spec| Some(spec.source) != selected.as_deref()) {
+            return Err(Error::unsupported("selection outside exact helper mapping"));
+        }
+        let import_head = exact.is_some_and(|spec| spec.source == b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.
         let mut deferred = None;
         let inferred = match (&selection, direct) {
             (Some(Snapshot::All { config, .. } | Snapshot::Single { name: None, config, .. }), Some(tip))
-                if !self.helper.private.is_empty() =>
+                if mapping.is_some() =>
             {
                 if !single && refs.iter().any(|r| r.name.starts_with(b"refs/heads/") && r.hex.is_empty()) {
                     deferred = Some((*config, tip));
@@ -333,13 +340,11 @@ impl Batch {
             _ => None,
         };
         let head = head.or(inferred);
-        let checkout = selected.as_deref().or(head).filter(|name| *name != b"HEAD");
+        let checkout = selected.as_deref().or(head).filter(|name| import_head || *name != b"HEAD");
         if checkout.is_none() && deferred.is_none() {
             return Err(Error::unsupported("remote import HEAD"));
         }
-        let private = std::mem::take(&mut self.helper.private);
-        let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
-        let tags = private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
+        let tags = exact.or(private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?);
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
@@ -347,9 +352,11 @@ impl Batch {
             // HEAD has no private mapping. Only the matching branch may supply its verified tip.
             request.extend_from_slice(b"import HEAD\n");
         }
-        for branch in refs.iter().filter(|r| r.name != b"HEAD") {
+        for branch in refs.iter().filter(|r| (r.name == b"HEAD") == import_head) {
             let skip = single && Some(branch.name.as_slice()) != checkout;
-            let spec = if branch.name.starts_with(b"refs/tags/") {
+            let spec = if import_head {
+                mapping
+            } else if branch.name.starts_with(b"refs/tags/") {
                 if skip || matches!(selection, Some(Snapshot::All { skip_tags: true, .. })) {
                     continue;
                 }
@@ -395,8 +402,8 @@ impl Batch {
         if self.operation == Operation::Clone {
             self.helper.option("cloning true", false)?;
         }
-        // Private tags and deferred selections leave the scratch HEAD unborn.
-        let initial = checkout.filter(|name| !name.starts_with(b"refs/tags/")).unwrap_or(b"refs/heads/main");
+        // Only an actual branch supplies an initial branch name for the scratch repository.
+        let initial = checkout.filter(|name| name.starts_with(b"refs/heads/")).unwrap_or(b"refs/heads/main");
         let mut source = self.helper.import(initial, &request, self.format)?;
         let mismatch = || Error::invalid("imported refs do not match helper list");
         if source.header.format != self.format
@@ -441,6 +448,11 @@ impl Batch {
         let target = target.ok_or_else(mismatch)?;
         if mapping.is_none() && current.as_ref() != Some(&target) {
             return Err(mismatch());
+        }
+        if import_head {
+            // The verified private result already became HEAD. Do not synthesize another row.
+            source.helper_refspecs = private;
+            return Ok(source);
         }
         // Let clone infer the tracking HEAD from the selected branch only, never a same-tip tag.
         let matching_head =

@@ -204,12 +204,18 @@ pub(super) fn start(
     Err(Error::invalid("too many remote helper capabilities"))
 }
 
-// Only disjoint wildcard destinations can be validated independently of mapping order.
+// Multiple destinations must be disjoint so validation never depends on mapping order.
 fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") {
         specs.swap(0, 1);
     }
     let valid = match specs.as_slice() {
+        [raw] if !raw.contains(&b'*') => {
+            let mut fields = raw.splitn(2, |&b| b == b':');
+            let source = fields.next().unwrap_or_default();
+            (source == b"HEAD" || source.starts_with(b"refs/heads/") || source.starts_with(b"refs/tags/"))
+                && fields.next().is_some_and(|dst| dst.starts_with(b"refs/private/"))
+        }
         [heads] => heads.starts_with(b"refs/heads/*:refs/private/") && heads.ends_with(b"/*"),
         [heads, tags] if heads.ends_with(b"/*") && tags.ends_with(b"/*") => {
             let head = heads.strip_prefix(b"refs/heads/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));
