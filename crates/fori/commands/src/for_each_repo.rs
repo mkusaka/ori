@@ -69,6 +69,8 @@ fn execute(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsSt
         return Err(Error::unsupported("for-each-repo requires a registered command"));
     }
     let exe = env::current_exe().map_err(|e| Error::io("resolve executable", "fori", e))?;
+    // Forward config as Git does, without exposing --config-env values in child argv or traces.
+    let parameters = fori_repo::child_parameters(overrides);
     let mut result = ExitStatus::Success;
     for repo in repos {
         let mut cmd = Command::new(&exe);
@@ -78,8 +80,8 @@ fn execute(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsSt
                 cmd.env_remove(OsStr::from_bytes(var));
             }
         }
-        for value in overrides {
-            cmd.arg("-c").arg(value);
+        if let Some(parameters) = &parameters {
+            cmd.env("GIT_CONFIG_PARAMETERS", parameters);
         }
         let status = match fori_core::child::status(cmd.args(args), "for-each-repo") {
             Ok(status) => status,

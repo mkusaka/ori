@@ -160,9 +160,12 @@ refusals, not instructions to invoke another Git client.
   The number of probes and recomputations can differ from Git.
 - The standalone CLI accepts global `--no-advice` and `--no-lazy-fetch`.
   When necessary it restarts itself before dispatch so native commands and
-  their children see `GIT_ADVICE=0` or `GIT_NO_LAZY_FETCH=1`. It refuses
-  an earlier `--config-env` reading the variable that would change. Embedded
-  callers must supply the environment themselves. Not every command honors
+  their children see `GIT_ADVICE=0` or `GIT_NO_LAZY_FETCH=1`. A preceding
+  `--config-env` keeps the value from before the switch. Restart and
+  `for-each-repo` pass resolved values through `GIT_CONFIG_PARAMETERS`, not
+  as literal command arguments. Reading that parameter list back into itself
+  is refused above 1 MiB of pending overrides. Embedded callers must supply
+  the environment themselves. Not every command honors
   the advice setting yet. Disabling hints does not suppress warnings or errors.
 - Tracing (partial): `GIT_TRACE`, `GIT_TRACE_SETUP`, `GIT_TRACE_PERFORMANCE`,
   `GIT_TRACE_PACKET` (transport and filter packets), `GIT_TRACE_REFS` (store creation,

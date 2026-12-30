@@ -124,7 +124,7 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     Ok(Some((found, !negative)))
 }
 
-fn config_env(pair: &[u8]) -> Result<OsString> {
+fn config_env(pair: &[u8], current: impl FnOnce(&[u8]) -> Result<Option<OsString>>) -> Result<OsString> {
     let mut parts = pair.rsplitn(2, |&b| b == b'=');
     let variable = parts.next().unwrap_or_default();
     let key = parts
@@ -136,7 +136,7 @@ fn config_env(pair: &[u8]) -> Result<OsString> {
             String::from_utf8_lossy(key)
         )));
     }
-    let value = env::var_os(OsStr::from_bytes(variable)).ok_or_else(|| {
+    let value = current(variable)?.or_else(|| env::var_os(OsStr::from_bytes(variable))).ok_or_else(|| {
         Error::invalid(format!(
             "missing environment variable '{}' for configuration '{}'",
             String::from_utf8_lossy(variable),
@@ -217,6 +217,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     let mut seen = Vec::new();
     let original = args;
     let mut args = args.iter();
+    let mut config_args = Vec::new();
     let mut read_advice = false;
     let mut read_lazy = false;
     let mut no_optional_locks = false;
@@ -321,6 +322,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 return Ok(ExitStatus::Success);
             }
             value if value == b"--config-env" || value.starts_with(b"--config-env=") => {
+                let separate = value == b"--config-env";
                 let Some(pair) = value.strip_prefix(b"--config-env=").or_else(|| args.next().map(|a| a.as_bytes()))
                 else {
                     eprintln!("no config key given for --config-env");
@@ -328,7 +330,34 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 };
                 read_advice |= pair.ends_with(b"=GIT_ADVICE");
                 read_lazy |= pair.ends_with(b"=GIT_NO_LAZY_FETCH");
-                overrides.push(config_env(pair)?);
+                let setting = config_env(pair, |variable| {
+                    // git.c sets these as it consumes options. Use the parsed state, not
+                    // process-wide environment mutation, and keep path spellings intact.
+                    Ok(match variable {
+                        b"GIT_OPTIONAL_LOCKS" if no_optional_locks => Some("0".into()),
+                        b"GIT_NO_REPLACE_OBJECTS" if no_replace_objects => Some("1".into()),
+                        b"GIT_LITERAL_PATHSPECS" => pathspec.literal.map(|on| if on { "1" } else { "0" }.into()),
+                        b"GIT_GLOB_PATHSPECS" if pathspec.glob => Some("1".into()),
+                        b"GIT_NOGLOB_PATHSPECS" if pathspec.noglob => Some("1".into()),
+                        b"GIT_ICASE_PATHSPECS" if pathspec.icase => Some("1".into()),
+                        b"GIT_DIR" => git_dir.clone(),
+                        b"GIT_WORK_TREE" => worktree.as_deref().map(|p: &Path| p.as_os_str().to_owned()),
+                        b"GIT_EXEC_PATH" => exec_path.clone(),
+                        b"GIT_CONFIG_PARAMETERS" if !overrides.is_empty() => {
+                            // Reading the quoted list into itself can grow exponentially.
+                            if overrides.iter().map(|arg| arg.len()).sum::<usize>() > 1 << 20 {
+                                return Err(Error::unsupported("oversized command parameter expansion"));
+                            }
+                            fori_repo::child_parameters(&overrides)
+                        }
+                        _ => None,
+                    })
+                })?;
+                if seen.is_empty() {
+                    let end = original.len() - args.len();
+                    config_args.push(end - 1 - usize::from(separate)..end);
+                }
+                overrides.push(setting);
             }
             b"-C" => {
                 let Some(dir) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -342,6 +371,10 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             }
             b"-c" => {
                 let Some(v) = args.next() else { return Ok(ExitStatus::Usage) };
+                if seen.is_empty() {
+                    let end = original.len() - args.len();
+                    config_args.push(end - 2..end);
+                }
                 overrides.push(v.clone());
             }
             b"--shallow-file" => {
@@ -386,11 +419,21 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 // Re-enter only the CLI so all native readers and children inherit the override
                 // without changing the environment of a multithreaded process.
                 if env::var_os(key).as_deref() != Some(OsStr::new(value)) {
-                    if (name == b"--no-advice" && read_advice) || (name == b"--no-lazy-fetch" && read_lazy) {
-                        return Err(Error::unsupported("earlier config-env reads an overridden variable"));
-                    }
                     let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
-                    let error = std::process::Command::new(&exe).args(original).env(key, value).exec();
+                    let mut restart = std::process::Command::new(&exe);
+                    let mut start = 0;
+                    if (name == b"--no-advice" && read_advice) || (name == b"--no-lazy-fetch" && read_lazy) {
+                        // Freeze the whole consumed config prefix in order. Never put
+                        // resolved --config-env values on argv, even temporarily.
+                        let params = fori_repo::child_parameters(&overrides)
+                            .ok_or_else(|| Error::invalid("missing command parameters"))?;
+                        restart.env("GIT_CONFIG_PARAMETERS", params);
+                        for span in config_args {
+                            restart.args(&original[start..span.start]);
+                            start = span.end;
+                        }
+                    }
+                    let error = restart.args(&original[start..]).env(key, value).exec();
                     return Err(Error::io("restart", exe, error));
                 }
             }
@@ -521,9 +564,6 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     }
     if exec_path.is_some() {
         return Err(Error::unsupported("exec-path override for builtin children"));
-    }
-    if name == b"for-each-repo" && overrides.iter().any(|arg| arg.as_bytes().contains(&0)) {
-        return Err(Error::unsupported("forwarding config keys containing equals via -c"));
     }
     let init = matches!(name, b"init" | b"init-db");
     if bare && !init && !bare_transfer {
