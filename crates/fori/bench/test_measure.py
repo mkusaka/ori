@@ -1221,6 +1221,43 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visits(*bad)
 
+    def test_boundary_direct_searches(self):
+        import hour_compare as hc
+
+        start = dict(sid='client', event='cmd_name', name='fetch')
+        events = [start]
+        for rows, hits, edges in [(0, 0, 12), (4096, 1850, 2049), (4096, 5000, 5001)]:
+            for key, n in [('boundary_direct_rows', rows), ('boundary_direct_hits', hits),
+                           ('boundary_blob_edges', edges), ('boundary_headers', min(edges, 4000)),
+                           ('closure_objects', 7)]:
+                event = dict(sid='client', event='data', category='fetch', key=key, value=str(n))
+                events.extend([dict(event, sid='client/helper'), event])
+        events.append(dict(sid='client', event='exit', code=0))
+        row = {}
+        row['closure_objects'] = bench.fetch_visits(map(json.dumps, events), row)
+        self.assertEqual(row['boundary_direct_rows'], [0, 4096, 4096])
+        self.assertEqual(row['boundary_direct_hits'], [0, 1850, 5000])
+        counts = '0/0/12 + 4096/1850/199 + 4096/5000/1'
+        self.assertIn(counts, hc.receiver(row)[0])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.phase_report([('probe', dict(row, fetch_phases_us=[['boundary_lookup', 15]]))])
+        self.assertIn(counts, out.getvalue())
+        for key in ('boundary_direct_rows', 'boundary_direct_hits', 'boundary_headers'):
+            missing = row.copy()
+            del missing[key]
+            with self.assertRaisesRegex(ValueError, 'incomplete boundary searches'):
+                hc.receiver(missing)
+        for bad in ([], None, [0], [0, 4095, 4096], [0, 4097, 4096], [0, 65536, 4096], [False, 4096, 4096]):
+            with self.assertRaisesRegex(ValueError, 'boundary searches'):
+                hc.receiver(dict(row, boundary_direct_rows=bad))
+        for bad in ([1, 0, 0], [0, -1, 0], [0, 2049, 0], [0, '1', 0], [0, True, 0]):
+            with self.assertRaisesRegex(ValueError, 'boundary searches'):
+                hc.receiver(dict(row, boundary_direct_hits=bad))
+        with self.assertRaisesRegex(ValueError, 'invalid boundary searches'):
+            hc.receiver(dict(row, boundary_headers=[12, 2049, 4097]))
+        del row['boundary_direct_rows'], row['boundary_direct_hits']
+        self.assertNotIn('direct hits', hc.receiver(row)[0])
+
     def test_fetch_verified_lookup_reuse(self):
         import hour_compare as hc
 

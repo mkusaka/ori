@@ -293,10 +293,7 @@ impl<H: HashKind> ObjectStore<H> {
             let end = pack_end(&file, index)?;
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
-            for id in rest {
-                let Some(offset) = index.find(id)? else { return Ok(None) };
-                offsets.push(offset);
-            }
+            let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
             drop(lookup);
             let sort = fori_core::trace::region("fetch", "boundary_sort");
             offsets.sort_unstable();
@@ -307,6 +304,8 @@ impl<H: HashKind> ObjectStore<H> {
             if catalog.changed() || !fs::metadata(&index.path).is_ok_and(|m| stamp == m.into()) {
                 return Ok(None);
             }
+            fori_core::trace::number("fetch", "boundary_direct_rows", rows);
+            fori_core::trace::number("fetch", "boundary_direct_hits", hits);
             fori_core::trace::number("fetch", "boundary_scan_reads", calls);
             fori_core::trace::number("fetch", "boundary_scan_bytes", bytes);
             return Ok(Some(parsed));

@@ -318,7 +318,7 @@ def profile(args, root):
                         bench.fetch_probe(cmd, stream, root, detail, ranges=ranges).check_returncode()
                     cases.check_edit(bench.git, label, cmd)
                     for key in ('closure_objects', 'closure_reused_lookups', 'boundary_headers', 'boundary_blob_edges',
-                                'boundary_scan_reads', 'boundary_scan_bytes'):
+                                'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                         if not detail.get(key) or detail[key] != row.get(key):
                             raise ValueError(f'pack probe changed {key}')
                     row['pack_overlap'] = pack_overlap(ranges, detail)

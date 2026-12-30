@@ -471,7 +471,7 @@ def fetch_visits(events, boundary=None, ranges=None):
         if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
             if key in ('closure_objects', 'closure_reused_lookups', 'boundary_blob_edges', 'boundary_headers',
-                       'boundary_scan_reads', 'boundary_scan_bytes'):
+                       'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                 value = event['value']
                 if not str(value).isdecimal():
                     raise ValueError(f'invalid {key} count')

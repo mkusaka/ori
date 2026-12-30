@@ -55,6 +55,10 @@ impl From<std::fs::Metadata> for PackStamp {
         }
     }
 }
+fn prefix(name: &[u8]) -> usize {
+    name.first_chunk::<2>().map_or(0, |word| usize::from(u16::from_be_bytes(*word)))
+}
+
 fn invalid() -> Error {
     Error::corrupt("bad pack index")
 }
@@ -87,21 +91,56 @@ impl<H: HashKind> Index<H> {
     /// Strict ordering within each exact fanout bucket proves that every
     /// name is searchable without a binary search per physical pack entry.
     pub(super) fn verify_names(&self) -> Result<()> {
-        let data = self.bytes.all()?.get(self.first..).ok_or_else(invalid)?;
+        self.visit_names(self.bytes.all()?, |_, _| {})
+    }
+    fn visit_names(&self, data: &[u8], mut visit: impl FnMut(usize, &[u8])) -> Result<()> {
+        let data = data.get(self.first..).ok_or_else(invalid)?;
         let mut rows = data.chunks_exact(self.stride);
         let mut start = 0;
         for (bucket, end) in self.fan.buckets() {
             let mut previous = None;
-            for _ in start..end {
+            for row in start..end {
                 let name = rows.next().and_then(|row| row.get(..H::LEN)).ok_or_else(invalid)?;
                 if name.first() != Some(&bucket) || previous.is_some_and(|prev| prev >= name) {
                     return Err(invalid());
                 }
+                visit(row, name);
                 previous = Some(name);
             }
             start = end;
         }
         Ok(())
+    }
+    /// Resolve the rest of a single-pack boundary batch. Return rows indexed
+    /// and exact direct hits, or None for a missing object.
+    pub(super) fn boundary_offsets(&self, ids: &[Id<H>], offsets: &mut Vec<u64>) -> Result<Option<(usize, usize)>> {
+        // A dense walk can touch most names in the pack. Build a short-lived
+        // second fanout only when it requires no I/O and at most 128 KiB.
+        let direct = if self.resident() && (4096..=65535).contains(&self.count) && ids.len() >= self.count.div_ceil(2) {
+            let mut rows = vec![u16::MAX; 1 << 16];
+            // Do not bypass lower_bound on duplicate, unsorted or misplaced
+            // names. A failed ordering proof just leaves the normal search.
+            let names = self.bytes.all()?;
+            self.visit_names(names, |row, name| rows[prefix(name)] = row as u16).ok().map(|_| (rows, names))
+        } else {
+            None
+        };
+        let mut hits = 0;
+        for id in ids {
+            if let Some((rows, names)) = &direct {
+                let row = usize::from(rows[prefix(id.as_bytes())]);
+                if row < self.count
+                    && names.get(self.first + row * self.stride..).and_then(|s| s.get(..H::LEN)) == Some(id.as_bytes())
+                {
+                    offsets.push(self.offset(row)?);
+                    hits += 1;
+                    continue;
+                }
+            }
+            let Some(offset) = self.find(id)? else { return Ok(None) };
+            offsets.push(offset);
+        }
+        Ok(Some((if direct.is_some() { self.count } else { 0 }, hits)))
     }
     /// `path` names the pack, not its index.
     pub fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
