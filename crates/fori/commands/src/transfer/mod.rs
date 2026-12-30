@@ -1,7 +1,7 @@
 pub(crate) mod config;
 pub(crate) mod diagnostics;
 mod helper;
-pub(crate) use helper::Controls;
+pub(crate) use helper::{Controls, archive as archive_helper};
 pub(crate) mod http;
 pub(crate) mod local;
 pub(crate) mod map;
