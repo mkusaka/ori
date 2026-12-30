@@ -246,24 +246,29 @@ impl Batch {
 
     pub(super) fn snapshot(mut self, selection: Option<Snapshot<'_>>) -> Result<crate::bundle::Source> {
         let refs = std::mem::take(&mut self.refs);
-        let head = refs
-            .iter()
-            .find(|r| r.name == b"HEAD")
-            .and_then(|r| r.symref.as_deref())
-            .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
+        let head = match refs.iter().find(|r| r.name == b"HEAD") {
+            Some(r) => Some(r.symref.as_deref().ok_or_else(|| Error::unsupported("remote import HEAD"))?),
+            None => None,
+        };
         let single = matches!(selection, Some(Snapshot::Single { .. }));
         if refs.len() > 2 && selection.is_none() {
             return Err(Error::unsupported("selective multi-branch import"));
         }
-        if !head.starts_with(b"refs/heads/") || !refs.iter().any(|r| r.name == head && r.symref.is_none()) {
+        if let Some(head) = head
+            && (!head.starts_with(b"refs/heads/") || !refs.iter().any(|r| r.name == head && r.symref.is_none()))
+        {
             return Err(Error::invalid("missing helper HEAD target"));
         }
         let selected = match selection {
-            Some(Snapshot::Single { name: Some(short), .. }) => Some([b"refs/heads/".as_slice(), short].concat()),
+            Some(Snapshot::Single { name: Some(short), .. }) => {
+                // Like clone's find_remote_branch, prefer a branch even if the tag was listed first.
+                let name = [b"refs/heads/".as_slice(), short].concat();
+                Some(if refs.iter().any(|r| r.name == name) { name } else { [b"refs/tags/", short].concat() })
+            }
             _ => None,
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
-        let checkout = selected.as_deref().unwrap_or(head);
+        let checkout = selected.as_deref().or(head).ok_or_else(|| Error::unsupported("remote import HEAD"))?;
         let private = std::mem::take(&mut self.helper.private);
         let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let tags = private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
@@ -275,7 +280,7 @@ impl Batch {
                 if follow && branch.hex.is_empty() {
                     return Err(Error::unsupported("unknown helper tag tip"));
                 }
-                if single || matches!(selection, Some(Snapshot::All { skip_tags: true })) {
+                if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true })) {
                     continue;
                 }
                 if tags.is_none() || branch.peeled.is_some() {
@@ -323,7 +328,9 @@ impl Batch {
         if self.operation == Operation::Clone {
             self.helper.option("cloning true", false)?;
         }
-        let mut source = self.helper.import(checkout, &request, self.format)?;
+        // A private tag checkout has no branch to initialize. Keep the scratch HEAD unborn.
+        let initial = if checkout.starts_with(b"refs/tags/") { b"refs/heads/main" } else { checkout };
+        let mut source = self.helper.import(initial, &request, self.format)?;
         let mismatch = || Error::invalid("imported refs do not match helper list");
         if source.header.format != self.format
             || source.header.refs.len() != expected.len() + usize::from(mapping.is_none())
@@ -357,18 +364,19 @@ impl Batch {
             source.header.refs.push((b"HEAD".to_vec(), target));
             source.helper_refspecs = private;
         }
-        if checkout == head {
-            source.helper_head = Some(head.to_vec());
+        if Some(checkout) == head {
+            source.helper_head = Some(checkout.to_vec());
         } else {
             // The scratch HEAD is not the remote default, even if both branches share a tip.
             source.header.refs.retain(|(name, _)| name != b"HEAD");
         }
         if follow {
             // Advertisement only: clone probes the received tag IDs, never their peeled targets.
-            source
-                .header
-                .refs
-                .extend(refs.into_iter().filter(|r| r.name.starts_with(b"refs/tags/")).map(|r| (r.name, r.hex)));
+            source.header.refs.extend(
+                refs.into_iter()
+                    .filter(|r| r.name.starts_with(b"refs/tags/") && Some(&r.name) != selected.as_ref())
+                    .map(|r| (r.name, r.hex)),
+            );
         }
         Ok(source)
     }
