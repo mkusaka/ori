@@ -22,7 +22,7 @@ struct Options {
     verbose: bool,
     quiet: bool,
     no_progress: bool,
-    filter: Option<fori_net::protocol::BlobFilter>,
+    filter: Option<(fori_net::protocol::BlobFilter, receive::Omissions)>,
     keep: bool,
     thin: bool,
     lock: bool,
@@ -59,11 +59,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 upload = Some(OsStr::from_bytes(value));
             }
             _ if let Some(value) = arg.strip_prefix(b"--filter=") => {
-                let filter = receive::blob_filter(value)?;
-                if !(value.starts_with(b"blob:") || value == b"tree:0") || opts.filter.is_some() {
-                    return Err(Error::unsupported("fetch-pack filter combination"));
-                }
-                opts.filter = Some(filter);
+                let next = receive::blob_filter(value)?;
+                let filter = match opts.filter {
+                    Some(_) if value.starts_with(b"combine:") => {
+                        return Err(Error::unsupported("nested fetch-pack filter"));
+                    }
+                    Some((previous, _)) => previous.combine(next)?,
+                    None => next,
+                };
+                opts.filter = Some((filter, receive::Omissions::parse(filter)?));
             }
             b"--diag-url" => diagnostic = true,
             b"--stdin" => stdin = true,
@@ -204,12 +208,12 @@ fn fetch<'a, H: HashKind>(
     options.connectivity = opts.connected.then(Default::default);
     options.thin(opts.thin);
     options.refetch = opts.refetch;
-    if let Some(filter) = opts.filter {
+    if let Some((filter, omissions)) = opts.filter {
         if !session.supports_filter() {
             eprintln!("warning: filtering not recognized by server, ignoring");
         } else {
             options.filter = filter;
-            options.filtered_plumbing = true;
+            options.filtered_plumbing = Some(omissions);
         }
     }
     if opts.cloning {

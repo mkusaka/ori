@@ -5,7 +5,7 @@ use std::{collections::HashSet, fs, io::ErrorKind};
 
 pub(super) enum LocalMode {
     Borrowed { filtered: bool },
-    Plumbing { omitted: Option<ObjectKind> },
+    Plumbing,
 }
 
 // index-pack's repack_local_links starts at stored edges leaving the incoming
@@ -34,10 +34,7 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
             }
             Err(e) if matches!(e.reason(), Reason::Missing(_)) => match self.mode {
                 LocalMode::Borrowed { filtered: false } => Err(Error::corrupt("missing object in unfiltered clone")),
-                LocalMode::Borrowed { filtered: true } => Err(e),
-                LocalMode::Plumbing { omitted } if omitted == Some(expected) => Ok(()),
-                // The ODB normally allows absent blobs for any promisor pack.
-                LocalMode::Plumbing { .. } => Err(Error::corrupt(format!("did not receive expected object {id}"))),
+                LocalMode::Borrowed { filtered: true } | LocalMode::Plumbing => Err(e),
             },
             Err(e) => Err(e),
         }
@@ -58,7 +55,7 @@ impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
         if self.roots.is_empty() {
             return Ok(());
         }
-        if matches!(self.mode, LocalMode::Plumbing { .. }) {
+        if matches!(self.mode, LocalMode::Plumbing) {
             let protection = crate::index_pack::protect_links(
                 store,
                 verified.ids(),

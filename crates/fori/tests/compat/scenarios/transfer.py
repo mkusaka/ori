@@ -3881,6 +3881,50 @@ def pack_promisor(r, mode):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_filter_parts(r, specs, expected, *, marked=False, checked=False, legacy=False):
+    clone_source(r)
+    r.write('dir/b', b'b\n')
+    r.write('dir/sub/c', b'sub\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'nested')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    git = r.base/'client/.git'
+    config = (git/'config').read_bytes()
+    args = ['--no-progress']
+    if marked:
+        args.append('--from-promisor')
+    if checked:
+        args.append('--check-self-contained-and-connected')
+    active = []
+    for spec in specs:
+        if spec is None:
+            active.clear()
+            args.append('--no-filter')
+        else:
+            active.append(spec)
+            args.append('--filter='+spec)
+    packets = yield from fetch_packets(r, *client, '-c', 'protocol.version='+('0' if legacy else '2'),
+                                       'fetch-pack', *args, '../repo', 'HEAD')
+    wire = ['combine:'+'+'.join(active)] if len(active) > 1 else active
+    assert [line.split(b'> filter ')[1].decode() for line in packets.splitlines() if b'> filter ' in line] == wire
+    # Check the root and both sides of each tree boundary without lazy reads.
+    names = ['HEAD', 'HEAD:', 'HEAD:a', 'HEAD:dir', 'HEAD:dir/b', 'HEAD:dir/sub', 'HEAD:dir/sub/c']
+    ids = r.setup('rev-parse', *names).splitlines()
+    present = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert ''.join('1' if oid in present else '0' for oid in ids) == expected
+    packs = git/'objects/pack'
+    if marked and present:
+        marker, = packs.glob('*.promisor')
+        assert marker.read_bytes() == b'' and marker.with_suffix('.idx').is_file()
+    else:
+        assert not list(packs.glob('pack-*'))
+    assert not list(packs.glob('*.keep')) and (git/'config').read_bytes() == config
+    assert not (git/'FETCH_HEAD').exists() and not r.setup(*client, 'for-each-ref')
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_tree_filter(r):
     clone_source(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -9691,6 +9735,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.promisor-tree': lambda r: pack_promisor(r, 'tree'),
          'fetch-pack.promisor-tree-checked': lambda r: pack_promisor(r, 'tree-checked'),
          'fetch-pack.tree-filter': pack_tree_filter,
+         'fetch-pack.tree-one': lambda r: pack_filter_parts(r, ['tree:1'], '1100000'),
+         'fetch-pack.tree-two': lambda r: pack_filter_parts(r, ['tree:2'], '1111000', marked=True),
+         'fetch-pack.tree-three': lambda r: pack_filter_parts(r, ['tree:3'], '1111110'),
+         'fetch-pack.tree-combine': lambda r: pack_filter_parts(r, ['blob:none', 'tree:2'], '1101000', marked=True),
+         'fetch-pack.tree-explicit': lambda r: pack_filter_parts(r, ['combine:tree:2+blob:none'], '1101000'),
+         'fetch-pack.tree-tighten': lambda r: pack_filter_parts(r, ['tree:2', 'tree:1'], '1100000'),
+         'fetch-pack.tree-legacy': lambda r: pack_filter_parts(r, ['tree:1', 'blob:none'], '1100000', legacy=True),
+         'fetch-pack.blob-combine': lambda r: pack_filter_parts(r, ['blob:none', 'blob:limit=1k'], '1101010'),
+         'fetch-pack.tree-reset': lambda r: pack_filter_parts(r, ['tree:0', None, 'tree:2'], '1111000'),
+         'fetch-pack.tree-clear': lambda r: pack_filter_parts(r, ['tree:1', None], '1111111', marked=True),
+         'fetch-pack.tree-loose-check': lambda r: pack_filter_parts(r, ['tree:2'], '1111000', checked=True),
+         'fetch-pack.tree-pack-check': lambda r: pack_filter_parts(r, ['tree:2'], '0000000', checked=True, marked=True),
          'fetch-pack.check-full': lambda r: pack_connectivity(r, 'full'),
          'fetch-pack.check-shallow': lambda r: pack_connectivity(r, 'depth'),
          'fetch-pack.check-loose': lambda r: pack_connectivity(r, 'loose'),

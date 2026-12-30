@@ -18,7 +18,7 @@ pub(crate) struct Options<'a, 'out> {
     receive: ReceiveOptions,
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
-    pub(crate) filtered_plumbing: bool,
+    pub(crate) filtered_plumbing: Option<Omissions>,
     pub(crate) from_promisor: bool,
     pub(crate) connectivity: Option<std::cell::Cell<bool>>,
     pub(crate) borrowed: bool,
@@ -106,7 +106,9 @@ impl<'a> Options<'a, '_> {
     }
 }
 
+mod filter;
 mod promises;
+pub(crate) use filter::Omissions;
 
 // Version zero ignores unknown extensions. Enabling version one would
 // make that same repository unreadable on the very next invocation.
@@ -188,7 +190,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         receive: options,
         algorithm: Algorithm::parse(ctx)?,
         filter: BlobFilter::OMIT,
-        filtered_plumbing: false,
+        filtered_plumbing: None,
         from_promisor: false,
         connectivity: None,
         borrowed: false,
@@ -412,7 +414,7 @@ fn receive<H: HashKind>(
     if options.from_promisor && !matches!(session, Download::Wire(_)) {
         return Err(Error::unsupported("promisor fetch-pack without a wire session"));
     }
-    if (options.filtered_plumbing || options.from_promisor)
+    if (options.filtered_plumbing.is_some() || options.from_promisor)
         && (depth.is_some() || !boundary.original.is_empty() || session.shallow())
     {
         return Err(Error::unsupported("filtered fetch-pack with shallow history"));
@@ -575,7 +577,8 @@ fn receive<H: HashKind>(
         options.keep
     };
     // --from-promisor controls pack installation, not the wire filter.
-    let filtered = (options.filtered_plumbing || options.receive.promisor.is_some() && !options.from_promisor)
+    let filtered = (options.filtered_plumbing.is_some()
+        || options.receive.promisor.is_some() && !options.from_promisor)
         && session.supports_filter();
     // Seeded tag backfills and plumbing calls have no mapped rows. Their
     // unpublished tips are not local refs for marking negative trees.
@@ -679,10 +682,8 @@ fn receive<H: HashKind>(
     } else {
         None
     };
-    let installed = if options.filtered_plumbing && filtered && !unfiltered {
-        // Only the negotiated omissions are allowed, even when unpacking loose.
-        let check = if options.filter.omits_trees() { links } else { Check::BlobFilter };
-        install(options, store, &boundary, stream, keep, &wants, check)?
+    let installed = if let Some(policy) = options.filtered_plumbing.filter(|_| filtered && !unfiltered) {
+        install(options, store, &boundary, stream, keep, &wants, Check::Plumbing(policy))?
     } else if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
         // Deepening exposes parents even when the wanted tip is an existing ref.
         if prepared.is_some() && !boundary.original.is_empty() {
@@ -751,24 +752,6 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for TreePromises<'_, C> {
     }
 }
 
-struct BlobFilterLinks<'a, C>(&'a mut C);
-impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for BlobFilterLinks<'_, C> {
-    fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
-        match self.0.check(id, expected) {
-            Err(e)
-                if expected == fori_core::ObjectKind::Blob && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
-        self.0.check_parent(commit, parent)
-    }
-}
-
 // Clone verifies and fills this commit's root tree before publishing any refs.
 struct CheckoutTree<'a, C> {
     links: &'a mut C,
@@ -806,7 +789,8 @@ fn tree_promises_only_cover_missing_tree_links() -> Result<()> {
     assert!(links.check(&id, ObjectKind::Tree).is_ok());
     assert!(links.check(&id, ObjectKind::Blob).is_err());
     assert!(links.check_parent(&id, &id).is_err());
-    let mut blobs = BlobFilterLinks(&mut Missing);
+    let mut missing = Missing;
+    let mut blobs = filter::FilterLinks::new(&mut missing, Omissions::parse(BlobFilter::OMIT)?);
     assert!(blobs.check(&id, ObjectKind::Blob).is_ok());
     assert!(blobs.check(&id, ObjectKind::Tree).is_err());
     assert!(blobs.check_parent(&id, &id).is_err());
@@ -910,7 +894,7 @@ pub(crate) fn http_fetch(ctx: &mut Context<'_>, args: &[std::ffi::OsString]) -> 
 
 enum Check<'a, 'b, H: HashKind> {
     Normal,
-    BlobFilter,
+    Plumbing(Omissions),
     Filtered { trees: bool, mapped: bool },
     Track(&'a mut super::shallow::Links<'b, H>),
 }
@@ -971,7 +955,10 @@ fn install<'a, H: HashKind>(
         let result = pack.verify(&mut &*store)?.install()?;
         options.pack_guards.borrow_mut().extend(result.guard);
     }
-    let blob_filter = matches!(check, Check::BlobFilter);
+    let plumbing = match check {
+        Check::Plumbing(policy) if !check_pack => Some(policy),
+        _ => None,
+    };
     let tree_promises = matches!(check, Check::Filtered { trees: true, .. });
     let checkout = options.checkout_commit.filter(|_| matches!(check, Check::Filtered { mapped: false, .. }));
     let mapped = matches!(check, Check::Filtered { mapped: true, .. });
@@ -998,26 +985,24 @@ fn install<'a, H: HashKind>(
     };
     let verified = if options.from_promisor || options.borrowed && receive.promisor.is_some() {
         let mode = if options.from_promisor {
-            let omitted = if blob_filter && !check_pack {
-                Some(fori_core::ObjectKind::Blob)
-            } else if tree_promises && !check_pack {
-                Some(fori_core::ObjectKind::Tree)
-            } else {
-                None
-            };
-            promises::LocalMode::Plumbing { omitted }
+            promises::LocalMode::Plumbing
         } else {
             promises::LocalMode::Borrowed { filtered }
         };
         let mut local = promises::LocalLinks::new(links, mode);
-        incoming.verify_tips(&mut local, wants).and_then(|verified| {
+        let result = if options.from_promisor {
+            plumbing.unwrap_or_default().verify(incoming, &mut local, wants)
+        } else {
+            incoming.verify_tips(&mut local, wants)
+        };
+        result.and_then(|verified| {
             local.repack(options, store, &verified)?;
             Ok(verified)
         })
     } else if options.existing_promises {
         incoming.verify_with_bases(&mut promises::Promises::new(store, &mut *links), Some(wants), recover)
-    } else if blob_filter && !check_pack {
-        incoming.verify_tips(&mut BlobFilterLinks(links), wants)
+    } else if let Some(policy) = plumbing {
+        policy.verify(incoming, links, wants)
     } else if tree_promises && !check_pack {
         incoming.verify_with_bases(&mut TreePromises(links), Some(wants), recover)
     } else if let Some(commit) = checkout {
