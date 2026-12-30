@@ -1,4 +1,4 @@
-//! Retain clean merge inputs and partially selected worktree edits during checkout.
+//! Retain clean merge inputs and local edits during path checkout.
 use super::{Change, Plan};
 use crate::FileStat;
 use crate::scan::flags;
@@ -54,7 +54,7 @@ struct Slot {
 }
 
 pub(super) struct Preimages {
-    pub(super) patch: bool,
+    pub(super) local: bool,
     directory: File,
     location: PathBuf,
     slots: BTreeMap<Vec<u8>, Slot>,
@@ -69,7 +69,7 @@ impl Preimages {
         location: PathBuf,
         plan: &Plan<'_, H>,
         proven: &[bool],
-        patch: bool,
+        local: bool,
     ) -> Self {
         let mut slots = BTreeMap::new();
         // Preserve existing output slot numbers when the merge also deletes paths.
@@ -91,7 +91,7 @@ impl Preimages {
                 slots.insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), deletion, ..Slot::default() });
             }
         }
-        Self { patch, directory, location, slots, pruned: Mutex::default(), links: Mutex::default() }
+        Self { local, directory, location, slots, pruned: Mutex::default(), links: Mutex::default() }
     }
 
     fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
@@ -114,7 +114,7 @@ impl Preimages {
             Ok(()) => (),
             // A linked worktree may be on another mount. Keep the blob-based recovery there.
             Err(e)
-                if !self.patch
+                if !self.local
                     && [Errno::XDEV, Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) =>
             {
                 // The failed move may have raced a replacement. Recheck before fallback unlink.
@@ -322,7 +322,7 @@ impl Preimages {
                 (Some(Err(e)), _) => Err(*e),
                 (_, Err(Errno::NOENT)) => continue,
                 (None, Ok(_))
-                    if (!self.patch || published)
+                    if (!self.local || published)
                         && (slot.opened.get().is_some() || (published && slot.deletion))
                         && let Some(&held) = slot.moved.get() =>
                 {
@@ -335,10 +335,10 @@ impl Preimages {
             };
             if let Err(e) = result {
                 let file = self.location.join(&slot.leaf);
-                let kind = if self.patch { "patch" } else { "merge" };
-                let action = match (self.patch, matches!(slot.restored.get(), Some(Err(_)))) {
-                    (true, true) => "restore saved patch input",
-                    (true, false) => "release saved patch input",
+                let kind = if self.local { "checkout" } else { "merge" };
+                let action = match (self.local, matches!(slot.restored.get(), Some(Err(_)))) {
+                    (true, true) => "restore saved checkout input",
+                    (true, false) => "release saved checkout input",
                     (false, true) => "restore saved merge input",
                     (false, false) => "release saved merge input",
                 };
@@ -361,7 +361,7 @@ impl Preimages {
             }
             fs::unlinkat(fs::CWD, &self.location, AtFlags::REMOVEDIR)
         };
-        let action = if self.patch { "remove patch staging directory" } else { "remove merge staging directory" };
+        let action = if self.local { "remove checkout staging directory" } else { "remove merge staging directory" };
         remove().map_err(|e| Error::io(action, self.location, e.into()))
     }
 }

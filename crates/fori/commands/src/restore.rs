@@ -12,7 +12,7 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1,
 use fori_diff::Item;
 use fori_index::{Comparison, Entry, StatData};
 use fori_repo::{Hooks, Pathspec};
-use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
+use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Plan, Trees, Worktree, plan};
 use std::{ffi::OsString, ops::Range, os::unix::ffi::OsStrExt};
 
 #[derive(Default)]
@@ -31,6 +31,20 @@ struct Options<'a> {
     quiet: bool,
     style: Option<fori_diff::text::merge::Style>,
     paths: Vec<OsString>,
+}
+
+// Retirement moves the original inode, not a clean approximation of its bytes.
+fn save_inputs<H: HashKind>(ctx: &Context<'_>, work: &mut Worktree, plan: &Plan<'_, H>) -> Result<()> {
+    let removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
+    let keep: Vec<_> = plan.edits.iter().map(|(p, _)| removed.contains(p.as_bytes())).collect();
+    if keep.iter().filter(|&&kept| kept).count() != removed.len() {
+        return Err(Error::invalid("checkout removal set changed"));
+    }
+    let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
+    let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin checkout inputs", dir.path(), e))?;
+    work.save_local_inputs(pin, dir.path(), plan, &keep);
+    dir.retain();
+    Ok(())
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -547,7 +561,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let Some(paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
         paths
     };
-    let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let mut tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let mut nested = if opts.recurse && opts.work {
         use crate::switch::nested::{Batch, Phase};
         let mut batch = Batch::new(ctx, base, Phase::Root, true)?;
@@ -743,7 +757,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         None
     };
     let mut cleanup = None;
-    let (lock, stats, status) = if let Some(tree) = &tree {
+    let (lock, stats, status) = if let Some(tree) = &mut tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
         updates.filter_ran |= prepared.has_filters();
         if nested.is_some() {
@@ -762,8 +776,16 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
-        if opts.staged || root.is_none() {
-            cleanup = Some(prepared.cleanup(base, &plan));
+        let local = nested.is_none()
+            && !opts.reverse_stash
+            && !plan.removals.is_empty()
+            && plan.expected.iter().all(|f| f.is_some_and(|f| f.mode & 0o170000 == 0o100000))
+            && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755));
+        if local {
+            save_inputs(ctx, tree, &plan)?;
+        }
+        if opts.staged || root.is_none() || local || plan.removals.is_empty() {
+            cleanup = Some(prepared.cleanup_paths(base, &plan, false, None, local));
         }
         let (stats, status) = checkout_index::materialize_paths(
             ctx,
@@ -773,9 +795,22 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             &plan,
             summary.as_deref(),
             Some(&mut filters),
-        )?;
-        if status != ExitStatus::Success && (opts.staged || opts.stage != 0 || nested.is_some()) {
-            return Ok(status);
+        )
+        .inspect_err(|_| {
+            tree.restore_unopened();
+            if let Err(error) = tree.release_inputs(false) {
+                eprintln!("error: {error}");
+            }
+        })?;
+        if status != ExitStatus::Success {
+            // A missing blob or omitted response has no output to discard.
+            tree.restore_unopened();
+            if opts.staged || opts.stage != 0 || nested.is_some() {
+                if let Err(error) = tree.release_inputs(false) {
+                    eprintln!("error: {error}");
+                }
+                return Ok(status);
+            }
         }
         if let Some(batch) = &mut nested {
             batch.apply(ctx, true)?;
@@ -798,9 +833,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         }
         (lock, Vec::new(), ExitStatus::Success)
     };
-    if opts.staged || root.is_none() {
+    let publish = opts.staged || root.is_none();
+    let union = opts.overlay && !directories.is_empty();
+    let edits = (|| {
+        if !publish {
+            return Ok(());
+        }
         updates.force_write = true;
-        let union = opts.overlay && !directories.is_empty();
         for (path, id, flags) in directories {
             updates.push(&path, Action::Stage(0, id, fori_diff::DIRECTORY, StatData::default(), flags));
         }
@@ -845,33 +884,49 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             };
             updates.push(path.as_bytes(), action);
         }
-        (|| {
-            let payload = if union {
-                let image = updates.project(ctx, &snapshot)?;
-                let plan = image.splice(&[], &Default::default())?.discard_tree();
-                Some(fori_diff::trees_for_splice(&pending, &plan)?.1)
-            } else {
-                None
-            };
-            let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
-            if let Some(rules) = recollapse {
-                checked.recollapse(ctx, rules)?;
-                checked.publish(ctx)
-            } else if let Some(payload) = payload {
-                checked.prime(ctx, &payload)?;
-                checked.publish_after(ctx, || pending.commit())
-            } else {
-                checked.publish(ctx)
+        Ok(())
+    })();
+    let result = (|| {
+        edits?;
+        if !publish {
+            // Worktree-only checkout still owns an index reservation.
+            return lock.release_submodule();
+        }
+        let payload = if union {
+            let image = updates.project(ctx, &snapshot)?;
+            let plan = image.splice(&[], &Default::default())?.discard_tree();
+            Some(fori_diff::trees_for_splice(&pending, &plan)?.1)
+        } else {
+            None
+        };
+        let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
+        if let Some(rules) = recollapse {
+            checked.recollapse(ctx, rules)?;
+            checked.publish(ctx)
+        } else if let Some(payload) = payload {
+            checked.prime(ctx, &payload)?;
+            checked.publish_after(ctx, || pending.commit())
+        } else {
+            checked.publish(ctx)
+        }
+    })()
+    .inspect_err(|_| {
+        if let (Some(cleanup), Some(tree)) = (cleanup, &tree) {
+            cleanup(ctx, tree, &stats);
+        }
+    });
+    if let Some(tree) = &mut tree
+        && let Err(error) = tree.release_inputs(result.is_ok())
+    {
+        if result.is_ok() {
+            if publish {
+                eprintln!("warning: checkout index was installed; inspect the worktree before retrying");
             }
-        })()
-        .inspect_err(|_| {
-            if let (Some(cleanup), Some(tree)) = (cleanup, &tree) {
-                cleanup(ctx, tree, &stats);
-            }
-        })?;
-    } else {
-        drop(lock);
+            return Err(error);
+        }
+        eprintln!("error: {error}");
     }
+    result?;
     let hook = crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?;
     Ok(if status == ExitStatus::Success { hook } else { status })
 }

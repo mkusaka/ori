@@ -547,9 +547,9 @@ impl Worktree {
         self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proven, false));
     }
 
-    /// Unselected hunks cannot be recovered from an index blob. Never fall
-    /// back to unlinking their only copy when a private move fails.
-    pub fn save_patch_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, keep: &[bool]) {
+    /// Local edits need not exist in any blob. Never fall back to unlinking
+    /// their only copy when a private move fails.
+    pub fn save_local_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, keep: &[bool]) {
         self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep, true));
     }
 
@@ -647,7 +647,7 @@ impl Worktree {
                 } else {
                     if removed_links != 0 {
                         if let Some(saved) = &self.preimages
-                            && saved.patch
+                            && saved.local
                         {
                             // A private rename preserves the count but advances every alias's ctime.
                             if !saved.matches_link(input)? {
@@ -1240,7 +1240,7 @@ impl Worktree {
         }
         // A peer can fill a retired patch path before exclusive create. Recover
         // the other proven outputs even when no write or close was attempted there.
-        if !failures.is_empty() && self.preimages.as_ref().is_some_and(|saved| saved.patch)
+        if !failures.is_empty() && self.preimages.as_ref().is_some_and(|saved| saved.local)
             || failures.iter().any(|error| {
                 matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. })
             })

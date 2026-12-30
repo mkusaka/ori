@@ -461,6 +461,15 @@ pub(super) fn merge_preimages<H: HashKind>(
     Ok(proven)
 }
 
+pub(super) fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u64, u64, StatData)>, Id<H>) {
+    use fori_core::FileDigest;
+    use std::os::unix::fs::MetadataExt;
+    let file = snapshot.metadata.as_ref().map(|m| (m.dev(), m.ino(), StatData::from(m)));
+    let mut digest = H::File::default();
+    digest.update(snapshot.index.original_bytes());
+    (file, digest.finish())
+}
+
 impl<H: HashKind> Prepared<H> {
     // The plan borrows the old index, which publication consumes. Keep only
     // the output names and recipes; reopen blobs only on publication failure.
@@ -469,15 +478,16 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
-        self.cleanup_for_switch(base, plan, false, None)
+        self.cleanup_paths(base, plan, false, None, false)
     }
 
-    pub(super) fn cleanup_for_switch(
+    pub(super) fn cleanup_paths(
         &self,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
         merge: Option<&[bool]>,
+        local: bool,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
         let merge = merge.map(|proof| {
             plan.edits
@@ -490,6 +500,7 @@ impl<H: HashKind> Prepared<H> {
         });
         let filtered = self.filtered.clone();
         let original = base.metadata.as_ref().map(StatData::from);
+        let image = local.then(|| index_identity(base));
         let mut names = Vec::new();
         let files: Vec<_> = plan
             .files
@@ -501,13 +512,16 @@ impl<H: HashKind> Prepared<H> {
             })
             .collect();
         move |ctx, work, stats| {
-            if stats.is_empty() && merge.is_none() {
+            if stats.is_empty() && merge.is_none() && !local {
                 return;
             }
             // A failed hook can follow a successful rename. Never undo an
             // installed index, or race a peer that has since taken the lock.
             let lock = LockedIndex::<H>::take(ctx).ok();
-            let unchanged = lock.as_ref().is_some_and(|l| l.base().metadata.as_ref().map(StatData::from) == original);
+            let unchanged = lock.as_ref().is_some_and(|l| {
+                l.base().metadata.as_ref().map(StatData::from) == original
+                    && image.is_none_or(|before| index_identity(l.base()) == before)
+            });
             let store = ctx.objects::<H>().ok();
             let mut tracked = lock
                 .as_ref()
@@ -546,7 +560,7 @@ impl<H: HashKind> Prepared<H> {
             }
             // A deletion has no written stat. Restore it only under the same
             // original-index proof, after removing any proven new outputs.
-            if unchanged && merge.is_some() {
+            if unchanged && (merge.is_some() || local) {
                 work.restore_unopened();
             }
         }

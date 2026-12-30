@@ -9,6 +9,120 @@ import writers
 from overlap import FORI, Repo, argv, build_trace, check, require_dynamic
 
 
+def path_inputs(base, trace, kind):
+    table = kind in ('linked', 'delete')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    cmd = {'work': 'restore --source=HEAD -- one two', 'linked': 'checkout -- one two',
+           'index': 'restore .', 'delete': 'restore -SW --source=HEAD^ -- dir',
+           'patch': 'checkout -p -- one two'}[kind]
+    args = argv(FORI, cmd)
+    answers = b'y\ny\n' if kind == 'patch' else b''
+    names = ('one', 'two')
+    if kind == 'delete':
+        names = ('dir/a', 'dir/b')
+        (seed.root/'dir').mkdir()
+        for name in names:
+            (seed.root/name).write_bytes(b'tracked\n')
+        seed.git('add dir')
+        seed.git('commit -qm additions')
+    if kind == 'index':
+        (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        a, b = [r.root/n for n in names]
+        r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+        a.write_bytes(b'unsaved first\n')
+        if kind == 'linked':
+            b.unlink()
+            os.link(a, b)
+        else:
+            b.write_bytes(b'unsaved second\n')
+        return r, (a, b)
+
+    control, outputs = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode and not list(control.dot.glob('.fori-stage-*')), (cmd, p.stderr))
+    if kind == 'delete':
+        check(not (control.root/'dir').exists(), cmd)
+    else:
+        ending = b'\r\n' if kind == 'index' else b'\n'
+        check([path.read_bytes() for path in outputs] == [b'one' + ending, b'two' + ending], cmd)
+    first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check((first[2], second[2]) == ('0', '1'), sites)
+    targets = [second]
+    if kind != 'delete':
+        targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
+                       for op, name in [('write', 'one'), ('close', 'two')])
+    if kind in ('work', 'patch'):
+        targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('close', 'unlink'))
+    else:
+        targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
+    for i, site in enumerate(targets):
+        r, paths = prepare(str(i))
+        before = (r.dot/'index').read_bytes()
+        original = [(path.stat(), path.read_bytes()) for path in paths]
+        full = site[0] == 'write'
+        error = errno.ENOSPC if full else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=full)
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (cmd, site, p.stderr))
+        for path, (stat, data) in zip(paths, original):
+            check(os.path.samestat(stat, path.stat()) and stat.st_nlink == path.stat().st_nlink, (cmd, site, path))
+            check(path.read_bytes() == data, (cmd, site, path))
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(r.git('ls-files -s') == control.git('ls-files -s'), (cmd, site, 'index retry'))
+        for path, output in zip(paths, outputs):
+            check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
+        r.git('fsck --strict')
+
+    if kind != 'index':
+        return
+    r, outputs = prepare('installed')
+    site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/0')
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), 'restore')
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(p.returncode == 128 and b'checkout index was installed' in p.stderr and os.fsencode(saved) in p.stderr, p.stderr)
+    check(saved.read_bytes() == b'unsaved first\n' and [x.read_bytes() for x in outputs] == [b'one\r\n', b'two\r\n'], site)
+    check(r.git('ls-files -s') == control.git('ls-files -s'), site)
+    writers.check_locks(r)
+    r.git('fsck --strict')
+
+    for case in ('editor', 'index'):
+        r, (one, two) = prepare(case)
+        index = r.dot/'index'
+        before = index.read_bytes()
+        old = one.stat(), two.stat()
+        log, hit = r.base/'events', r.base/'injected'
+        log.touch()
+        r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                       OV_IO_NTH='1', OV_IO_LEAF=str(index), OV_IO_ERR=str(errno.EIO))
+
+        def edit():
+            check(one.read_bytes() == b'one\r\n' and not two.exists(), 'missed first output')
+            if case == 'editor':
+                one.write_bytes(b'peer edit\n')
+            else:
+                peer = r.dot/'peer'
+                peer.write_bytes(before)
+                peer.replace(index)
+
+        status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                           held=['index.lock'], receipt=edit, success=(False, True))
+        check(status == (128, 0) and not r.errors and hit.is_dir(), (status, r.errors))
+        saved = sorted(r.dot.glob('.fori-stage-*/*'))
+        check(len(saved) == (1 if case == 'editor' else 2) and index.read_bytes() == before, case)
+        check(os.path.samestat(old[0], saved[0].stat()) and saved[0].read_bytes() == b'unsaved first\n', case)
+        sibling = two if case == 'editor' else saved[1]
+        check(os.path.samestat(old[1], sibling.stat()) and sibling.read_bytes() == b'unsaved second\n', case)
+        if case == 'editor':
+            check(one.read_bytes() == b'peer edit\n', case)
+        else:
+            check(one.read_bytes() == b'one\r\n' and two.read_bytes() == b'two\r\n', case)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+
 def partial_hunks(base, trace, filtered):
     seed = Repo(base/'seed', FORI, trace, False)
     names = ('one', 'two')
@@ -988,6 +1102,9 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        for kind in ('work', 'linked', 'index', 'delete', 'patch'):
+            path_inputs(root/f'paths-{kind}', trace, kind)
+        print('Path checkout restored local edits across retirement, write and publication failures')
         for filtered in (False, True):
             partial_hunks(root/f'hunks-{filtered}', trace, filtered)
         print('Partial checkout kept rejected hunks through retirement, write and close failures')
