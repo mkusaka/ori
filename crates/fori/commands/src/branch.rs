@@ -27,6 +27,7 @@ pub(crate) struct List {
     abbrev: Option<usize>,
     forked: Option<std::collections::BTreeSet<Vec<u8>>>,
     fork_warnings: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    pub(crate) warned: std::collections::BTreeSet<Vec<u8>>,
     pub(crate) columns: Option<crate::column::Mode>,
 }
 
@@ -283,6 +284,7 @@ impl<'a> Forks<'a> {
         store: &dyn RefStore<H>,
         tracking: &[for_each_ref::tracking::Tracking<'a>],
         spec: &[u8],
+        warned: Option<&mut std::collections::BTreeSet<Vec<u8>>>,
     ) -> Result<()> {
         if spec.iter().any(|b| b"*?[\\".contains(b)) {
             self.patterns.push(Pattern::new(spec, true, false));
@@ -312,6 +314,12 @@ impl<'a> Forks<'a> {
             };
             let branch = if name == b"@" { b"HEAD" } else { name };
             let short = mark_branch(store, branch)?;
+            // A selector consults its owner even if the listing later filters it out.
+            if let Some(seen) = warned
+                && let Some(row) = for_each_ref::tracking::find(tracking, &short)
+            {
+                row.warn_once(seen);
+            }
             let target = mark_target(mappings, tracking, store, &short, push)?;
             if !suffix.is_empty() {
                 return Err(invalid());
@@ -582,7 +590,7 @@ fn parse<H: HashKind>(
                     fork_refs = Some((refs, tracking));
                 }
                 if let Some((refs, tracking)) = &fork_refs {
-                    forks.add(&ctx.repo, &**refs, tracking, word)?;
+                    forks.add(&ctx.repo, &**refs, tracking, word, Some(&mut opts.warned))?;
                 }
             }
             b"all" => opts.scope = Scope::Both,

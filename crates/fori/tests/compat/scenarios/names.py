@@ -998,6 +998,99 @@ def dangling_precedence(r):
     yield step('branch', '-vv')
 
 
+def multi_upstream(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'child')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/missing')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    r.setup('config', 'branch.child.remote', '.')
+    for merge in ('refs/heads/base', 'refs/heads/link', 'loop', 'refs/heads/link'):
+        r.setup('config', '--add', 'branch.child.merge', merge)
+    r.setup('pack-refs', '--all')
+
+
+def repair_upstreams(r):
+    r.setup('branch', 'missing')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/main')
+
+
+def multi_fields(r):
+    multi_upstream(r)
+    fields = '--format=%(upstream)|%(upstream:remoteref)|%(upstream:track)|%(push:remotename)'
+    yield step('branch', '-vv')
+    yield step('branch', '-vv', '--list', 'main')
+    yield step('for-each-ref', '--sort=upstream', fields, 'refs/heads')
+    yield step('refs', 'list', '--format=%(push:remotename)', 'refs/heads/child')
+    yield step('for-each-ref', '--format=%(refname)', 'refs/heads/child')
+    yield step('-c', 'branch.child.merge=loop', 'branch', '-vv', '--list', 'child')
+    yield step('-c', 'remote...fetch=refs/heads/link:refs/heads/main', 'branch', '-vv')
+    yield step('-c', 'remote...fetch=refs/heads/base:refs/heads/main', 'branch', '-vv')
+    yield step('-c', 'branch.child.remote=origin', 'branch', '-vv')
+    r.setup('tag', 'loop')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'branch', '-vv')
+    repair_upstreams(r)
+    yield step('for-each-ref', fields, 'refs/heads/child')
+
+
+def multi_forks(r):
+    multi_upstream(r)
+    yield step('branch', '--forked=base')
+    yield step('branch', '-vv', '--forked=base')
+    yield step('branch', '--forked=main', 'main')
+    yield step('branch', '--forked=child@{u}', 'main')
+    yield step('branch', '--forked=child@{u}', '--forked=child@{u}', '-vv', 'child')
+    yield step('branch', '--dry-run', '--delete-merged=child@{u}', 'main')
+    yield step('branch', '--dry-run', '--delete-merged=*')
+    yield step('check-ref-format', '--branch', 'child@{u}')
+    yield step('branch', 'child@{u}')
+    yield step('branch', '-D', 'child@{u}', 'child@{u}')
+    repair_upstreams(r)
+    yield step('branch', '-vv')
+
+
+def multi_delete(r):
+    multi_upstream(r)
+    yield step('branch', '-d', 'child')
+    yield step('branch', '-d', 'child', 'child')
+    yield step('branch', '-d', 'absent')
+    yield step('branch', '-d', 'child@{u}', 'child')
+    yield step('config', '--get-all', 'branch.child.merge')
+    yield step('branch', '-d', 'child')
+    yield step('config', '--get-all', 'branch.child.merge')
+    repair_upstreams(r)
+    yield step('branch', '-vv')
+
+
+def cyclic_delete(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/missing')
+    for name, merge in (('short', 'loop'), ('full', 'refs/heads/loop'),
+                        ('other', 'link'), ('direct', 'refs/heads/link')):
+        r.setup('branch', name)
+        r.setup('config', f'branch.{name}.remote', '.')
+        r.setup('config', f'branch.{name}.merge', merge)
+    r.setup('pack-refs', '--all')
+    yield step('branch', '-d', 'short', 'full')
+    yield step('branch', '-qd', 'other', 'direct')
+    # The fallback still requires ancestry, even with a second usable merge.
+    ahead = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'ahead').strip().decode()
+    r.setup('branch', 'ahead', ahead)
+    r.setup('branch', 'saved', ahead)
+    r.setup('config', 'branch.ahead.remote', '.')
+    r.setup('config', 'branch.ahead.merge', 'refs/heads/loop')
+    r.setup('config', '--add', 'branch.ahead.merge', 'refs/heads/saved')
+    yield step('branch', '-d', 'ahead')
+    yield step('show-ref', '--verify', 'refs/heads/ahead')
+    yield step('branch', '-D', 'ahead')
+    yield step('branch', '-vv')
+    yield step('config', '--get-regexp', '^branch\\.')
+    repair_upstreams(r)
+    yield step('branch', '-vv')
+
+
 def display_alias_depth(r):
     seed(r)
     target = 'refs/heads/main'
@@ -4231,6 +4324,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.format-alignment': format_alignment,
          'names.display-referents': display_referents,
          'names.dangling-fields': dangling_fields, 'names.cyclic-fields': cyclic_fields,
+         'names.multi-fields': multi_fields, 'names.multi-forks': multi_forks,
+         'names.multi-delete': multi_delete, 'names.cyclic-delete': cyclic_delete,
          'names.dangling-forks': dangling_forks, 'names.dangling-precedence': dangling_precedence,
          'names.display-alias-depth': display_alias_depth,
          'names.display-worktree-alias': display_worktree_alias,

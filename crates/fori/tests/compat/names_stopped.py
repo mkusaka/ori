@@ -2843,6 +2843,9 @@ def branch_races(base, trace, table, algorithm):
         ('fork', 'branch --delete-merged=base', 'symbolic-ref refs/heads/link refs/heads/other'),
         ('shadow', 'branch --delete-merged=base', 'tag refs/heads/link'),
         ('stack', 'branch --delete-merged=base topic twin', 'symbolic-ref refs/heads/link refs/heads/topic'),
+        ('delete-cycle', 'branch -d topic twin', 'update-ref --no-deref refs/heads/link HEAD~'),
+        ('delete-short', 'branch -d topic twin', 'update-ref --no-deref refs/heads/link HEAD~'),
+        ('delete-dangling', 'branch -d topic twin', 'update-ref refs/heads/missing HEAD~'),
         ('cycle', 'branch --delete-merged=* topic twin', 'symbolic-ref refs/heads/link refs/heads/topic'),
         ('dangling', 'branch --delete-merged=* topic twin', 'symbolic-ref refs/heads/link refs/heads/topic'),
     ):
@@ -2851,12 +2854,15 @@ def branch_races(base, trace, table, algorithm):
         r.git('branch other')
         r.git('branch --track topic base')
         r.git('branch --track twin base')
-        target = {'cycle': 'link', 'dangling': 'missing'}.get(name, 'base')
+        target = {'cycle': 'link', 'dangling': 'missing', 'short': 'link'}.get(name.removeprefix('delete-'), 'base')
         r.git('symbolic-ref refs/heads/link refs/heads/' + target)
         if name in ('stack', 'cycle', 'dangling'):
             r.git('branch child')
             r.git('config branch.child.remote .')
             r.git('config branch.child.merge refs/heads/link')
+        elif name.startswith('delete-'):
+            r.git('config branch.topic.merge ' + ('link' if name == 'delete-short' else 'refs/heads/link'))
+            r.git('config --add branch.topic.merge refs/heads/main')
         else:
             r.git('config branch.topic.merge refs/heads/' + ('missing' if name == 'nested' else 'link'))
         r.git('pack-refs --all')
@@ -2870,7 +2876,7 @@ def branch_races(base, trace, table, algorithm):
         status = r.overlap(command, gate, peer, pause_candidate=True, success=(False, True),
                            receipt=lambda: saved.append(state()), expected_stdout=b'')
         check(status == (128, 0) and not r.errors and saved == [state()], (name, status, r.errors))
-        if name in ('cycle', 'dangling'):
+        if name in ('cycle', 'dangling') or name.startswith('delete-'):
             check(r.gated_stderr.count(b'warning: ignoring dangling symref refs/heads/link\n') == 1, name)
         check(not list(r.dot.rglob('*.lock')), name)
         r.git('fsck --full --strict')

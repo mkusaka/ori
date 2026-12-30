@@ -19,6 +19,7 @@ pub(crate) struct Tracking<'a> {
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
     local_fallback: bool,
+    additional: Vec<&'a [u8]>,
     pub(crate) dangling: Vec<Vec<u8>>,
 }
 
@@ -110,6 +111,7 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
 
 fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Tracking<'a>>> {
     let mut branches = BTreeMap::new();
+    let mut additional = BTreeMap::<_, Vec<_>>::new();
     for (source, full, value) in config.entries() {
         let Some(key) = full.strip_prefix(b"branch.") else { continue };
         if let Some(name) = only
@@ -130,7 +132,13 @@ fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Trac
         if let Some(branch) = key.strip_suffix(b".remote") {
             branches.entry(branch).or_insert((None, None)).0 = Some(required()?);
         } else if let Some(branch) = key.strip_suffix(b".merge") {
-            branches.entry(branch).or_insert((None, None)).1.get_or_insert(required()?);
+            let merge = required()?;
+            let first = &mut branches.entry(branch).or_insert((None, None)).1;
+            if first.is_some() {
+                additional.entry(branch).or_default().push(merge);
+            } else {
+                *first = Some(merge);
+            }
         }
     }
     let mut fetch = BTreeMap::new();
@@ -148,7 +156,11 @@ fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Trac
     for (branch, pair) in branches {
         let (Some(remote), Some(merge)) = pair else { continue };
         // The local remote falls back to DWIM only when no fetch mapping applies.
-        let mapped = fetch.get(remote).and_then(|specs| specs.lookup(merge));
+        let mapping = |name: &[u8]| fetch.get(remote).and_then(|specs| specs.lookup(name));
+        let mapped = mapping(merge);
+        // set_merge consults every entry in order, but only the first supplies the upstream.
+        let mut extra = additional.remove(branch).unwrap_or_default();
+        extra.retain(|name| remote == b"." && !name.is_empty() && mapping(name).is_none());
         let local = remote == b"." && mapped.is_none();
         let shorthand = local && !merge.starts_with(b"refs/") && !merge.is_empty();
         let target = if shorthand && merge != b"HEAD" {
@@ -165,6 +177,7 @@ fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Trac
             merge,
             target,
             local_fallback: local,
+            additional: extra,
             dangling: Vec::new(),
         });
     }
@@ -245,6 +258,21 @@ pub(crate) fn dwim_target<H: HashKind>(
     merge: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     expand_target(config, store, merge, Expansion::Strict)
+}
+
+#[derive(PartialEq)]
+pub(crate) struct LocalTarget {
+    pub name: Vec<u8>,
+    pub dangling: Vec<Vec<u8>>,
+}
+
+impl LocalTarget {
+    pub(crate) fn read<H: HashKind>(config: &Config, store: &dyn RefStore<H>, merge: &[u8]) -> Result<Self> {
+        let mut dangling = Vec::new();
+        let name =
+            expand_target(config, store, merge, Expansion::Collect(&mut dangling))?.unwrap_or_else(|| merge.to_vec());
+        Ok(Self { name, dangling })
+    }
 }
 
 enum Expansion<'a> {
@@ -374,6 +402,21 @@ impl Tracking<'_> {
         self.needs_lookup() && !self.merge.starts_with(b"refs/")
     }
 
+    pub(crate) fn warn_once(&self, seen: &mut BTreeSet<Vec<u8>>) {
+        if !self.dangling.is_empty() && seen.insert(self.owner.to_vec()) {
+            for key in &self.dangling {
+                warn_dangling(key);
+            }
+        }
+    }
+
+    pub(crate) fn warn_additional<H: HashKind>(&self, config: &Config, store: &dyn RefStore<H>) -> Result<()> {
+        for merge in &self.additional {
+            expand_target(config, store, merge, Expansion::Mark)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_mark<H: HashKind>(
         &mut self,
         config: &Config,
@@ -383,6 +426,9 @@ impl Tracking<'_> {
         if self.needs_lookup() {
             let mode = if warn { Expansion::Mark } else { Expansion::Replay };
             self.target = expand_target(config, store, self.merge, mode)?.unwrap_or_else(|| self.merge.to_vec());
+        }
+        if warn {
+            self.warn_additional(config, store)?;
         }
         Ok(())
     }
@@ -422,6 +468,9 @@ pub(super) fn resolve_local<'a, H: HashKind>(
     for record in &records {
         if record.needs_lookup() {
             targets.entry(record.merge).or_insert((None, Vec::new()));
+        }
+        for &merge in &record.additional {
+            targets.entry(merge).or_default();
         }
     }
     if targets.is_empty() {
@@ -490,6 +539,11 @@ pub(super) fn resolve_local<'a, H: HashKind>(
             if record.target != target {
                 record.target.clear();
                 record.target.extend_from_slice(target);
+            }
+        }
+        for &merge in &record.additional {
+            if let Some((_, warnings)) = targets.get(merge) {
+                record.dangling.extend_from_slice(warnings);
             }
         }
     }
@@ -568,15 +622,11 @@ impl<H: HashKind> Reader<'_, H> {
         };
         let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Ok(()) };
         let arg = atom.arg;
-        let upstream = find(self.tracking, branch).filter(|t| !t.target.is_empty());
-        if let Some(t) = upstream
-            && !t.dangling.is_empty()
-            && self.warned.insert(t.owner.to_vec())
-        {
-            for key in &t.dangling {
-                warn_dangling(key);
-            }
+        let upstream = find(self.tracking, branch);
+        if let Some(t) = upstream {
+            t.warn_once(&mut self.warned);
         }
+        let upstream = upstream.filter(|t| !t.target.is_empty());
         let pushed;
         let target = if atom.key == b"push" {
             let push = match &mut self.push {

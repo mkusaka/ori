@@ -282,12 +282,13 @@ fn deletion_name<'a, H: HashKind>(
     store: &dyn RefStore<H>,
     input: &[u8],
     prefix: &[u8],
-    warn: bool,
+    mut warned: Option<&mut std::collections::BTreeSet<Vec<u8>>>,
 ) -> Result<Option<Vec<u8>>> {
     copy_name(store, input, prefix, |branch, push| {
         let short = super::mark_branch(store, branch)?;
         let mut record = upstream::find(records, &short).cloned();
         if let Some(row) = &mut record {
+            let warn = warned.as_deref_mut().is_some_and(|seen| seen.insert(row.owner.to_vec()));
             row.resolve_mark(config, store, warn)?;
         }
         let records = record.as_slice();
@@ -389,6 +390,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let upstreams = if marks || !opts.force && !opts.remote { upstream::read(&ctx.repo.config)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
     let mut local = std::collections::BTreeMap::new();
+    let mut warned = std::collections::BTreeSet::new();
     let mut check_checkout = marks;
     let mut scratch = Vec::new();
     let mut history = None;
@@ -396,7 +398,15 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
         let full = if short.windows(2).any(|s| s == b"@{") {
-            let selected = deletion_name(&ctx.repo.config, &upstreams, mappings.as_mut(), store, short, prefix, true)?;
+            let selected = deletion_name(
+                &ctx.repo.config,
+                &upstreams,
+                mappings.as_mut(),
+                store,
+                short,
+                prefix,
+                Some(&mut warned),
+            )?;
             selectors.push(Selection::Operand(short, selected.clone()));
             let Some(full) = selected else {
                 eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
@@ -454,17 +464,32 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             }
             // Only an eligible tip needs a merge base. Cache local spellings, not
             // resolutions of every configured branch in the repository.
-            let base = match tracked {
-                Some(row) if row.needs_lookup() => {
+            let base = if let Some(row) = tracked {
+                let warn = warned.insert(row.owner.to_vec());
+                let base = if row.needs_lookup() {
                     use std::collections::btree_map::Entry;
                     let target = match local.entry(row.merge) {
                         Entry::Occupied(slot) => slot.into_mut(),
-                        Entry::Vacant(slot) => slot.insert(upstream::local_target(&ctx.repo.config, store, row.merge)?),
+                        Entry::Vacant(slot) => {
+                            slot.insert(upstream::LocalTarget::read(&ctx.repo.config, store, row.merge)?)
+                        }
                     };
-                    Some(target.as_slice())
+                    if warn {
+                        for key in &target.dangling {
+                            upstream::warn_dangling(key);
+                        }
+                    }
+                    // A dangling literal falls back to HEAD. Replay the failed lookup too.
+                    (!target.dangling.contains(&target.name)).then_some(target.name.as_slice())
+                } else {
+                    (!row.target.is_empty()).then_some(row.target.as_slice())
+                };
+                if warn {
+                    row.warn_additional(&ctx.repo.config, store)?;
                 }
-                Some(row) if !row.target.is_empty() => Some(row.target.as_slice()),
-                _ => None,
+                base
+            } else {
+                None
             };
             let upstream = base
                 .map(|target| {
@@ -552,7 +577,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         for event in selectors {
             match event {
                 Selection::Operand(input, expected) => {
-                    if deletion_name(&ctx.repo.config, &upstreams, mappings.as_mut(), store, input, prefix, false)?
+                    if deletion_name(&ctx.repo.config, &upstreams, mappings.as_mut(), store, input, prefix, None)?
                         != expected
                     {
                         return Err(Error::invalid("branch selector changed during deletion"));
@@ -569,7 +594,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             }
         }
         for (&merge, expected) in &local {
-            if upstream::local_target(&ctx.repo.config, store, merge)? != *expected {
+            if upstream::LocalTarget::read(&ctx.repo.config, store, merge)? != *expected {
                 return Err(Error::invalid("local upstream changed during branch deletion"));
             }
         }

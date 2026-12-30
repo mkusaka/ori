@@ -958,7 +958,7 @@ fn list<H: HashKind>(
             .any(|a| a.key == b"signature" && a.arg.is_empty()),
         repo: &ctx.repo,
         tracking: &tracking,
-        warned: Default::default(),
+        warned: branches.map(|list| list.warned.clone()).unwrap_or_default(),
         push: None,
         history: None,
         bases: Default::default(),

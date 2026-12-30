@@ -41,17 +41,17 @@ pub(super) fn run<H: HashKind>(
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
     let config = &ctx.repo.config;
-    let resolve = |tracking: &[for_each_ref::tracking::Tracking<'_>]| -> Result<List> {
+    let resolve = |tracking: &[for_each_ref::tracking::Tracking<'_>], warn: bool| -> Result<List> {
         let mut forks = Forks::default();
-        for spec in &opts.merged {
-            forks.add(&ctx.repo, store, tracking, spec)?;
-        }
         let mut filter = List::default();
+        for spec in &opts.merged {
+            forks.add(&ctx.repo, store, tracking, spec, warn.then_some(&mut filter.warned))?;
+        }
         filter.fork(&forks, tracking);
         Ok(filter)
     };
     let tracking = for_each_ref::tracking::branches(config, store)?;
-    let mut filter = resolve(&tracking)?;
+    let mut filter = resolve(&tracking, true)?;
     let push = for_each_ref::push::Push::read(config, &ctx.repo.layout)?;
     // Only eligible branches consult deleteMerged, and the last setting wins.
     let mut policy = BTreeMap::new();
@@ -72,9 +72,7 @@ pub(super) fn run<H: HashKind>(
         let full = [b"refs/heads/".as_slice(), row.branch].concat();
         let Some(target) = store.read(RefName::new(&full)?)? else { continue };
         // Stacked-base protection consults surviving branches even outside the name filter.
-        for key in &row.dangling {
-            for_each_ref::tracking::warn_dangling(key);
-        }
+        row.warn_once(&mut filter.warned);
         if let Some(base) = row.target.strip_prefix(b"refs/heads/") {
             bases.insert(row.branch, base);
         }
@@ -128,7 +126,7 @@ pub(super) fn run<H: HashKind>(
             {
                 return Err(Error::invalid("checkout changed during merged branch deletion"));
             }
-            let check = resolve(&current)?;
+            let check = resolve(&current, false)?;
             let occupied = Protected::read(ctx, store, None)?;
             for row in &current {
                 if let Some((name, tip, target, upstream)) = selected.get(row.branch) {
