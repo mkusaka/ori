@@ -954,21 +954,26 @@ fn push_url<H: HashKind>(
     };
     // Porcelain selects local sources before discovery. A receiver must not
     // replace a selected tip while advertising the destination refs.
-    let mut sources = Vec::with_capacity(singles.len());
-    let mut select = |plan: &mut Plan<H>| {
+    let mut sources = Vec::with_capacity(if opts.plumbing { 0 } else { singles.len() });
+    let mut select = |plan: &mut Plan<H>, advertised: Option<&HashMap<&[u8], Id<H>>>| {
         for &(spec, remap) in &singles {
             if let Some(source) = plan.source(ctx, &*refs, spec)? {
                 // A propagated refspec may not delete a child ref or resolve a revision there.
                 if opts.depth != 0 && explicit && !source.named {
                     return Err(Error::invalid("submodule push source must name a ref"));
                 }
-                sources.push((source, remap));
+                if let Some(remote) = advertised {
+                    // send-pack checks each source and destination together, in operand order.
+                    plan.expand(ctx, &*refs, remote, source, None)?;
+                } else {
+                    sources.push((source, remap));
+                }
             }
         }
         plan.select(&*refs, &patterns, opts.mirror && !mapped_mirror, follow_tags)
     };
     if !opts.plumbing {
-        select(&mut plan)?;
+        select(&mut plan, None)?;
         if !plan.errors.is_empty() {
             for message in &plan.errors {
                 eprintln!("error: {message}");
@@ -1039,7 +1044,7 @@ fn push_url<H: HashKind>(
         None
     };
     if let Some(message) = capability_error
-        && (opts.depth != 0 || opts.plumbing || matches!(&session, Download::Helper(_)))
+        && (opts.depth != 0 || matches!(&session, Download::Helper(_)))
     {
         session.finish().map_err(transfer::transport_error)?;
         return Err(Error::invalid(message));
@@ -1047,7 +1052,7 @@ fn push_url<H: HashKind>(
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if opts.plumbing {
         // send-pack reads local refs only after receiving the advertisement.
-        select(&mut plan)?;
+        select(&mut plan, Some(&advertised))?;
     }
     // Git passes the effective refspecs, not the parent's selection flags.
     // In particular, --all and an unmapped mirror give children matching ':';
@@ -1124,14 +1129,25 @@ fn push_url<H: HashKind>(
         let name = plan.name(&candidate.dest)?;
         order.insert(name, usize::MAX);
     }
+    // Only a receiver exit can be secondary to a match failure. Preserve wait errors.
+    let abort = |wire: fori_net::session::Session<H>| match wire.abort_push() {
+        Ok(()) => Ok(true),
+        Err(err) if fori_net::process::remote_status(&err).is_some() => Ok(false),
+        Err(err) => Err(transfer::transport_error(err)),
+    };
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
-        session.finish().map_err(transfer::transport_error)?;
         for message in &plan.errors {
             eprintln!("error: {message}");
         }
-        if !opts.plumbing {
-            failed_push(&opts, &transfer::anonymize(url));
+        if opts.plumbing
+            && let Download::Wire(wire) = session
+        {
+            // builtin/send-pack.c returns -1 on match failure even if the receiver also fails.
+            abort(wire)?;
+            return Ok(ExitStatus::Negative);
         }
+        session.finish().map_err(transfer::transport_error)?;
+        failed_push(&opts, &transfer::anonymize(url));
         return Ok(ExitStatus::Failure);
     }
     // An unchanged tip needs neither pack bases nor an ancestry walk. Still
@@ -1317,19 +1333,16 @@ fn push_url<H: HashKind>(
         Some(children::Plan::Ready(plan)) => Some(plan),
         None => None,
     };
-    // transport_push runs pre-push before send_pack checks capabilities.
+    // send_pack checks for an empty ref list before testing capabilities.
+    // A direct receiver sees EOF here, unlike an ordinary up-to-date flush.
+    let empty = rows.is_empty() && destinations().next().is_none();
     // A veto is recoverable even if the receiver lacks a requested feature.
-    if let Some(message) = capability_error {
+    if !empty && let Some(message) = capability_error {
         session.finish().map_err(transfer::transport_error)?;
         return Err(Error::invalid(message));
     }
-    if nonce.is_none() && opts.signed == Signing::IfAsked {
+    if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
         eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
-    }
-    if rows.is_empty() && destinations().next().is_none() {
-        session.finish().map_err(transfer::transport_error)?;
-        eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
-        return Ok(if opts.plumbing { ExitStatus::Fatal } else { ExitStatus::Failure });
     }
     if opts.atomic
         && opts.recursion != Recursion::Only
@@ -1502,6 +1515,27 @@ fn push_url<H: HashKind>(
             };
         }
         rewrites = Some(&reports.rewrites);
+    } else if empty && opts.recursion != Recursion::Only {
+        use fori_net::endpoint::Endpoint;
+        let direct = opts.plumbing
+            || config::vcs_url(config, remote.name, url)?.is_none()
+                && matches!(
+                    Endpoint::parse_user(url)?,
+                    Endpoint::Local(_) | Endpoint::File(_) | Endpoint::Ssh { .. } | Endpoint::Git(_)
+                );
+        eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
+        if direct && let Download::Wire(wire) = session {
+            if !abort(wire)? {
+                if opts.plumbing {
+                    return Ok(ExitStatus::Fatal);
+                }
+                failed_push(&opts, &transfer::anonymize(url));
+                return Ok(ExitStatus::Failure);
+            }
+        } else {
+            session.finish().map_err(transfer::transport_error)?;
+            return Ok(ExitStatus::Failure);
+        }
     } else {
         session.finish().map_err(transfer::transport_error)?;
     }

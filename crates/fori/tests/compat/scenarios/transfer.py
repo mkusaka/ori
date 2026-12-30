@@ -12378,6 +12378,98 @@ def push_nested(r):
         assert r.setup('-C', '../'+name, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
 
 
+def send_match_failure(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    r.setup('branch', 'both')
+    r.setup('tag', 'both')
+    r.setup('send-pack', peer, 'main:refs/heads/both', 'main:refs/tags/both')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    before = r.setup('-C', peer, 'for-each-ref')
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    # Record the client bytes and propagate the real receiver exit. A flush
+    # would turn the disconnect into a successful end of negotiation.
+    r.write('receiver', b'#!/bin/sh\necho call >>calls\ntee received | git receive-pack "$@"\n').chmod(0o755)
+    flags = ['--exec=./receiver', '--remote=origin']
+    if case != 'missing':
+        flags.append('--helper-status')
+    if case in ('signed', 'option', 'dry', 'atomic'):
+        flags.append({'signed': '--signed', 'option': '--push-option=abc',
+                      'dry': '--dry-run', 'atomic': '--atomic'}[case])
+    specs = {
+        'source': ['both'],
+        'destination': ['main:both'],
+        'delete': [':gone'],
+        'ambiguous-delete': [':both'],
+        'duplicate': ['main:one', 'main:refs/heads/one'],
+        'triple': ['main:one', 'main:one', 'main:one'],
+        'excluded': ['main:one', 'main:one', '^refs/heads/one'],
+        'unqualified': ['HEAD^:new'],
+        'tree': ['HEAD^{tree}:new'],
+        'mixed': [':gone', 'missing', 'main:both', 'absent'],
+        'ordered': ['main:both', 'missing', 'main:one', 'main:one', 'both'],
+        'valid-first': ['main:refs/heads/both', 'missing'],
+        'valid-last': ['missing', 'main:refs/heads/both'],
+    }.get(case, ['missing'])
+    if case == 'stdin':
+        yield step('send-pack', *flags, '--stdin', peer, ':gone', data=b'missing\nmain:both\nabsent\n')
+    else:
+        yield step('send-pack', *flags, peer, *specs)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == b''
+    assert not (r.root/'seen').exists() and not (r.root/peer/'input').exists()
+    assert before == r.setup('-C', peer, 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes/origin/')
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def empty_push_exchange(r, command, case):
+    upstream_peer(r)
+    peer = '../peer'
+    plumbing = command == 'send-pack'
+    flags = ['--exec=./receiver']
+    specs = [':']
+    if case in ('masked', 'masked-quiet', 'status'):
+        flags.append('--helper-status' if plumbing else '--porcelain')
+    if case == 'masked-quiet':
+        flags.append('--quiet')
+    if case in ('option', 'signed', 'if-asked', 'only'):
+        flags.append({'option': '--push-option=abc', 'signed': '--signed',
+                      'if-asked': '--signed=if-asked', 'only': '--recurse-submodules=only'}[case])
+    if case in ('same', 'unmatched', 'excluded'):
+        r.setup('send-pack', peer, 'main')
+        if case == 'unmatched':
+            specs = ['refs/heads/other*:refs/heads/other*']
+        elif case == 'excluded':
+            specs.append('^refs/heads/*')
+    if case == 'pattern':
+        specs = ['refs/heads/other*:refs/heads/other*']
+    if case == 'ssh':
+        ssh_script(r)
+    before = r.setup('-C', peer, 'for-each-ref')
+    hook = b'#!/bin/sh\ncat >seen\n'
+    if case == 'veto':
+        hook += b'exit 1\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    receiver = b'#!/bin/sh\necho call >>calls\ntee received | git receive-pack "$@"\n'
+    if case.startswith('masked'):
+        receiver += b'exit 0\n'
+    r.write('receiver', receiver).chmod(0o755)
+    yield step(command, *flags, 'fixture:../peer' if case == 'ssh' else peer, *specs)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    flush = case in ('same', 'unmatched', 'only', 'veto')
+    assert (r.root/'received').read_bytes() == (b'0000' if flush else b'')
+    if plumbing:
+        assert not (r.root/'seen').exists()
+    else:
+        assert (r.root/'seen').read_bytes() == b''
+    assert not (r.root/peer/'input').exists()
+    assert r.setup('-C', peer, 'for-each-ref') == before
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_selection(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
@@ -13363,6 +13455,47 @@ if test -f veto; then exit 1; fi
 cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
+         'send-pack.match-missing': lambda r: send_match_failure(r, 'missing'),
+         'send-pack.match-source': lambda r: send_match_failure(r, 'source'),
+         'send-pack.match-destination': lambda r: send_match_failure(r, 'destination'),
+         'send-pack.match-delete': lambda r: send_match_failure(r, 'delete'),
+         'send-pack.match-ambiguous-delete': lambda r: send_match_failure(r, 'ambiguous-delete'),
+         'send-pack.match-duplicate': lambda r: send_match_failure(r, 'duplicate'),
+         'send-pack.match-triple': lambda r: send_match_failure(r, 'triple'),
+         'send-pack.match-excluded': lambda r: send_match_failure(r, 'excluded'),
+         'send-pack.match-unqualified': lambda r: send_match_failure(r, 'unqualified'),
+         'send-pack.match-tree': lambda r: send_match_failure(r, 'tree'),
+         'send-pack.match-mixed': lambda r: send_match_failure(r, 'mixed'),
+         'send-pack.match-ordered': lambda r: send_match_failure(r, 'ordered'),
+         'send-pack.match-valid-first': lambda r: send_match_failure(r, 'valid-first'),
+         'send-pack.match-valid-last': lambda r: send_match_failure(r, 'valid-last'),
+         'send-pack.match-stdin': lambda r: send_match_failure(r, 'stdin'),
+         'send-pack.match-signed': lambda r: send_match_failure(r, 'signed'),
+         'send-pack.match-option': lambda r: send_match_failure(r, 'option'),
+         'send-pack.match-dry': lambda r: send_match_failure(r, 'dry'),
+         'send-pack.match-atomic': lambda r: send_match_failure(r, 'atomic'),
+         'send-pack.empty-status': lambda r: empty_push_exchange(r, 'send-pack', 'status'),
+         'send-pack.empty-ssh': lambda r: empty_push_exchange(r, 'send-pack', 'ssh'),
+         'send-pack.empty-masked': lambda r: empty_push_exchange(r, 'send-pack', 'masked'),
+         'send-pack.empty-option': lambda r: empty_push_exchange(r, 'send-pack', 'option'),
+         'send-pack.empty-signed': lambda r: empty_push_exchange(r, 'send-pack', 'signed'),
+         'send-pack.empty-if-asked': lambda r: empty_push_exchange(r, 'send-pack', 'if-asked'),
+         'send-pack.empty-pattern': lambda r: empty_push_exchange(r, 'send-pack', 'pattern'),
+         'send-pack.empty-excluded': lambda r: empty_push_exchange(r, 'send-pack', 'excluded'),
+         'send-pack.empty-same': lambda r: empty_push_exchange(r, 'send-pack', 'same'),
+         'send-pack.empty-unmatched': lambda r: empty_push_exchange(r, 'send-pack', 'unmatched'),
+         'push.empty-status': lambda r: empty_push_exchange(r, 'push', 'status'),
+         'push.empty-ssh': lambda r: empty_push_exchange(r, 'push', 'ssh'),
+         'push.empty-masked': lambda r: empty_push_exchange(r, 'push', 'masked'),
+         'push.empty-masked-quiet': lambda r: empty_push_exchange(r, 'push', 'masked-quiet'),
+         'push.empty-signed': lambda r: empty_push_exchange(r, 'push', 'signed'),
+         'push.empty-option': lambda r: empty_push_exchange(r, 'push', 'option'),
+         'push.empty-pattern': lambda r: empty_push_exchange(r, 'push', 'pattern'),
+         'push.empty-excluded': lambda r: empty_push_exchange(r, 'push', 'excluded'),
+         'push.empty-only': lambda r: empty_push_exchange(r, 'push', 'only'),
+         'push.empty-veto': lambda r: empty_push_exchange(r, 'push', 'veto'),
+         'push.empty-same': lambda r: empty_push_exchange(r, 'push', 'same'),
+         'push.empty-unmatched': lambda r: empty_push_exchange(r, 'push', 'unmatched'),
          'push.bitmaps': push_bitmaps,
          'push.reuse': push_reuse,
          'push.sparse-boundary': push_sparse_boundary,

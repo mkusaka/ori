@@ -130,6 +130,11 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
 }
 
 impl<H: HashKind> Session<H> {
+    /// Close a direct receive connection before the command list, without a flush packet.
+    pub fn abort_push(self) -> io::Result<()> {
+        self.upload.finish()
+    }
+
     /// Validate the peer before running a possibly effectful pre-push hook.
     pub fn check_push(&self, atomic: bool, deleting: bool) -> io::Result<()> {
         if !self.legacy || !(self.caps.report || self.caps.report_v2) {
