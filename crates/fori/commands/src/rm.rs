@@ -6,7 +6,8 @@ use crate::{
     working,
 };
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256, hash_object};
-use fori_work::{Cleaner, Untracked};
+use fori_repo::{PathMatch, Pathspec};
+use fori_work::Untracked;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 #[derive(Default)]
@@ -18,13 +19,7 @@ struct Options {
     recursive: bool,
     sparse: bool,
     ignore: bool,
-    specs: Vec<Spec>,
     whole_directory: Option<Vec<u8>>,
-}
-
-enum Spec {
-    Literal { path: Vec<u8>, directory: bool },
-    Pattern(fori_repo::Pathspec),
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -89,58 +84,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             if !opts.recursive && wildcard && word.split(|&b| b == b'/').any(|part| part == b"..") {
                 return Err(Error::unsupported("rm pattern with literal policy or parent traversal"));
             }
-            let arg = std::ffi::OsStr::from_bytes(word).to_owned();
-            let pattern = ctx.repo.config.pathspec(prefix, &[arg])?;
-            if pattern.only_negative() || pattern.needs_attributes() {
-                return Err(Error::unsupported("rm exclusion or attribute pathspec"));
-            }
-            opts.specs.push(Spec::Pattern(pattern));
         } else {
-            opts.specs.push(Spec::Literal { path: add::normalize(prefix, word)?, directory: word.ends_with(b"/") });
+            add::normalize(prefix, word)?;
         }
     }
-    if opts.specs.is_empty() {
+    if words.is_empty() {
         return Err(Error::invalid("No pathspec was given. Which files should I remove?"));
     }
+    let mut args: Vec<_> = words.iter().map(|w| std::ffi::OsStr::from_bytes(w).to_owned()).collect();
+    let prefix = &ctx.repo.layout.prefix;
+    let mut spec = ctx.repo.config.pathspec(prefix, &args)?;
+    if spec.only_negative() {
+        // PATHSPEC_PREFER_CWD: implicit inclusion is relative to the caller,
+        // never the entire repository when invoked below the root.
+        words.push(b".");
+        args.push(".".into());
+        spec = ctx.repo.config.pathspec(prefix, &args)?;
+    }
+    if spec.needs_attributes()
+        && (std::env::var_os("GIT_ATTR_SOURCE").is_some() || ctx.repo.config.raw("attr.tree").is_some())
+    {
+        return Err(Error::unsupported("rm alternate attribute source"));
+    }
     match ctx.repo.layout.format {
-        Format::Sha1 => remove::<Sha1>(ctx, &opts, &words),
-        Format::Sha256 => remove::<Sha256>(ctx, &opts, &words),
+        Format::Sha1 => remove::<Sha1>(ctx, &opts, &words, &spec),
+        Format::Sha256 => remove::<Sha256>(ctx, &opts, &words, &spec),
     }
 }
 
 // A pattern matching an entire sparse directory can use its physical
 // row. A prefix inside it, or a wildcard that could select only some
 // descendants, needs the logical rows even without --sparse.
-fn needs_expansion<H: HashKind>(base: &Snapshot<H>, specs: &[Spec]) -> Result<bool> {
+fn needs_expansion<H: HashKind>(base: &Snapshot<H>, spec: &Pathspec) -> Result<bool> {
     if !base.index.has_sparse_directories() {
         return Ok(false);
     }
     for slot in base.index.slots() {
         let entry = base.index.entry(slot)?;
-        if entry.mode != 0o040000 {
-            continue;
-        }
-        for spec in specs {
-            match spec {
-                Spec::Literal { path, .. } if path.starts_with(entry.path) => return Ok(true),
-                Spec::Pattern(pattern) => {
-                    for text in pattern.patterns() {
-                        let fixed = text.split(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).next().unwrap_or_default();
-                        if fixed.len() > entry.path.len() && fixed.starts_with(entry.path)
-                            || entry.path.starts_with(fixed) && !pattern.matches(entry.path, None)?
-                        {
-                            return Ok(true);
-                        }
-                    }
-                }
-                _ => (),
-            }
+        if entry.mode == 0o040000 && spec.needs_expansion(entry.path) {
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -> Result<ExitStatus> {
+fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], spec: &Pathspec) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
     if let Some(dir) = &opts.whole_directory
         && ctx.repo.config.boolean("index.sparse", false)?
@@ -168,7 +156,12 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         }
     }
     let mut base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let recollapse = base.sparse_rules(ctx, needs_expansion(&base, &opts.specs)?)?;
+    if (spec.needs_attributes() || spec.has_exclusions())
+        && (base.index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)?)
+    {
+        return Err(Error::unsupported("rm sparse attribute or exclusion pathspec"));
+    }
+    let recollapse = base.sparse_rules(ctx, needs_expansion(&base, spec)?)?;
     let rebuild = recollapse.is_some() && base.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
     if recollapse.is_some() {
         base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
@@ -182,52 +175,33 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     let policy = working::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+    let mut source = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, buf| {
+        objects.read(id, buf).map(|_| ())
+    })?;
     let mut files: Vec<(fori_index::Entry<'_, H>, Option<fori_work::FileStat>, bool)> = Vec::new();
-    let mut seen = vec![false; opts.specs.len()];
-    let mut skipped = vec![false; opts.specs.len()];
+    let mut seen = vec![None; words.len()];
+    let mut skipped = vec![None; words.len()];
+    let mut collapsed = false;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
-        let mut selected = false;
         // Materializing an excluded file can clear its skip-worktree bit.
         let excluded = !opts.sparse
             && (entry.flags.skip_worktree
                 || rules.is_some_and(|r| !r.includes_entry(entry.path, entry.mode == 0o160000)));
         let matches = if excluded { &mut skipped } else { &mut seen };
-        for (spec, matched) in opts.specs.iter().zip(matches) {
-            match spec {
-                Spec::Literal { path, directory } => {
-                    // Normalization drops the trailing slash. Never let that turn
-                    // a directory-only request into an unlink of a regular file.
-                    if *directory && path == entry.path && entry.mode != 0o160000 || !add::matches(path, entry.path) {
-                        continue;
-                    }
-                    if !excluded && !opts.recursive && path != entry.path {
-                        return Err(Error::invalid(format!(
-                            "not removing '{}' recursively without -r",
-                            String::from_utf8_lossy(path)
-                        )));
-                    }
-                }
-                Spec::Pattern(pattern) if !pattern.matches(entry.path, None)? => continue,
-                Spec::Pattern(pattern) => {
-                    if !opts.recursive
-                        && let Some(path) = pattern.patterns().next()
-                        && (path.len() < entry.path.len() || path.ends_with(b"/"))
-                        && !pattern.has_wildcards()
-                    {
-                        return Err(Error::invalid("not removing directory recursively without -r"));
-                    }
-                }
-            }
-            *matched = true;
-            selected = true;
-        }
-        if !selected || excluded {
+        let attrs = if spec.needs_attributes() {
+            let mode = source.mode_for_entry(spec, entry.path, entry.mode == 0o160000)?;
+            Some(source.cleaner.attributes(entry.path, false)?.with_object_mode(mode))
+        } else {
+            None
+        };
+        if !spec.match_index(entry.path, entry.mode == 0o160000, attrs.as_ref(), matches)? || excluded {
             continue;
         }
         if entry.mode == 0o040000 {
-            return Err(Error::unsupported("rm mixed sparse directory pathspec"));
+            // Check the argument's -r requirement before refusing a mixed plan.
+            collapsed = true;
+            continue;
         }
         let link = entry.mode == 0o160000 && !opts.cached;
         let forced_file = opts.force
@@ -253,17 +227,21 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             continue;
         }
         if !opts.force && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
-            cleaner.preflight(entry.path)?;
+            source.cleaner.preflight(entry.path)?;
         }
         files.push((entry, *actual, false));
     }
-    if !opts.ignore && seen.contains(&false) {
-        let mut refused = Vec::new();
-        for ((matched, excluded), word) in seen.iter().zip(skipped).zip(words) {
-            if *matched {
-                continue;
-            }
-            if !excluded {
+    let mut cleaner = source.cleaner;
+    let mut refused = Vec::new();
+    for ((matched, excluded), word) in seen.into_iter().zip(skipped).zip(words) {
+        if matched == Some(PathMatch::Recursive) && !opts.recursive {
+            return Err(Error::invalid(format!(
+                "not removing '{}' recursively without -r",
+                String::from_utf8_lossy(word)
+            )));
+        }
+        if matched.is_none() && !opts.ignore {
+            if excluded.is_none() {
                 return Err(Error::invalid(format!(
                     "pathspec '{}' did not match any files",
                     String::from_utf8_lossy(word)
@@ -274,8 +252,13 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             }
             refused.extend_from_slice(word);
         }
+    }
+    if !refused.is_empty() {
         crate::sparse_checkout::rejected(ctx, &refused)?;
         return Ok(ExitStatus::Failure);
+    }
+    if collapsed {
+        return Err(Error::unsupported("rm mixed sparse directory pathspec"));
     }
     if files.is_empty() {
         return Ok(ExitStatus::Success);
@@ -291,14 +274,26 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             Ok(())
         })?;
     }
-    // A populated submodule whose recorded tip differs from HEAD needs
-    // a child repository check before dropping that staged tip.
-    if !opts.force
-        && files.iter().any(|(entry, actual, staged)| {
-            entry.mode == 0o160000 && *staged && actual.is_some() && (opts.cached || entry.stage == 0)
-        })
-    {
-        return Err(Error::unsupported("rm staged populated submodule"));
+    let mut both = Vec::new();
+    if !opts.force {
+        for (entry, actual, staged) in &files {
+            if entry.mode != 0o160000 || !*staged || actual.is_none() || !opts.cached && entry.stage != 0 {
+                continue;
+            }
+            // bad_to_remove_submodule rejects an embedded git directory
+            // without running child status. Never discard its staged tip.
+            if opts.cached
+                && root
+                    .join(std::ffi::OsStr::from_bytes(entry.path))
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir())
+            {
+                both.push(entry.path);
+            } else {
+                return Err(Error::unsupported("rm staged populated submodule"));
+            }
+        }
     }
     let mut updates = working::Updates::for_image(&base);
     let mut local = Vec::new();
@@ -328,7 +323,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     };
     working::preflight_racy(&base, &mut cleaner)?;
     let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
-    let (mut both, mut cached) = (Vec::new(), Vec::new());
+    let mut cached = Vec::new();
     let gitfile = root.join(".git");
     let linked = opts.cached
         && gitfile.is_file()

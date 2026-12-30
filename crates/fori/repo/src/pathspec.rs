@@ -181,7 +181,12 @@ impl Item {
         }
         // A final separator requires a descendant, not a file of the
         // same name. Preserve it for wildcard matching as well.
-        if !text.is_empty() && (raw.ends_with(b"/") || raw.ends_with(b"/.") || raw.ends_with(b"/..")) {
+        if !text.is_empty()
+            && (matches!(raw, b"" | b"." | b"..")
+                || raw.ends_with(b"/")
+                || raw.ends_with(b"/.")
+                || raw.ends_with(b"/.."))
+        {
             text.push(b'/')
         }
         if let Some(n) = magic.prefix {
@@ -222,25 +227,44 @@ impl Item {
         Ok(self.magic.requirements.iter().all(|r| r.matches(attrs)))
     }
     fn matches(&self, path: &[u8]) -> bool {
+        self.match_kind(path, false).is_some()
+    }
+    fn match_kind(&self, path: &[u8], directory: bool) -> Option<PathMatch> {
         if self.text.is_empty() {
-            return true;
+            return Some(PathMatch::Recursive);
         }
-        let Some((head, rest)) = path.split_at_checked(self.exact) else { return false };
+        let (head, rest) = path.split_at_checked(self.exact)?;
         if !self.text.starts_with(head) {
-            return false;
+            return None;
         }
+        let equal = |a: &[u8], b: &[u8]| a == b || self.magic.icase && a.eq_ignore_ascii_case(b);
         if let Some((candidate, after)) = path.split_at_checked(self.text.len())
-            && (candidate == self.text || self.magic.icase && candidate.eq_ignore_ascii_case(&self.text))
-            && (after.is_empty() || after.starts_with(b"/") || self.text.ends_with(b"/"))
+            && equal(candidate, &self.text)
         {
-            return true;
+            if after.is_empty() {
+                return Some(PathMatch::Exact);
+            }
+            if after.starts_with(b"/") || self.text.ends_with(b"/") {
+                return Some(PathMatch::Recursive);
+            }
+        } else if directory && self.text.strip_suffix(b"/").is_some_and(|name| equal(name, path)) {
+            return Some(PathMatch::Exact);
         }
-        let Some((n, pattern)) = &self.pattern else { return false };
-        let Some((fixed, candidate)) = rest.split_at_checked(*n) else { return false };
-        let Some(prefix) = self.text.get(self.exact..).and_then(|s| s.get(..*n)) else { return false };
-        (fixed == prefix || self.magic.icase && fixed.eq_ignore_ascii_case(prefix)) && pattern.matches(candidate)
+        let (n, pattern) = self.pattern.as_ref()?;
+        let (fixed, candidate) = rest.split_at_checked(*n)?;
+        let prefix = self.text.get(self.exact..)?.get(..*n)?;
+        (equal(fixed, prefix) && pattern.matches(candidate)).then_some(PathMatch::Wildcard)
     }
 }
+#[test]
+fn collapsed_directory_prefix() -> Result<()> {
+    for (arg, expand) in [("folder", false), ("folder1", false), ("folder1/a", true), ("folder*/a", true)] {
+        let spec = Pathspec::parse(b"", &[arg.into()])?;
+        assert_eq!(spec.needs_expansion(b"folder1/"), expand, "{arg}");
+    }
+    Ok(())
+}
+
 #[test]
 fn directory_vs_gitlink() -> Result<()> {
     let slash = Pathspec::parse(b"", &[OsString::from("sub/")])?;
@@ -278,6 +302,15 @@ fn double_star_at_start_of_wildcard_part() -> Result<()> {
         assert!(!item.matches(b"DIR/foo/bba/arr"));
     }
     Ok(())
+}
+
+/// Strongest match per argument, in Git's MATCHED_* order. Only a purely
+/// recursive match needs explicit permission to remove a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathMatch {
+    Recursive,
+    Wildcard,
+    Exact,
 }
 
 /// Compiled for one invocation. Paths are repository relative, even below cwd.
@@ -414,7 +447,7 @@ impl Pathspec {
     pub fn has_object_mode(&self) -> bool {
         self.object_mode_items().next().is_some()
     }
-    pub fn needs_object_mode(&self, path: &[u8]) -> bool {
+    pub fn needs_object_mode(&self, path: &[u8], directory: bool) -> bool {
         let mut negative = false;
         for item in self.object_mode_items() {
             if !item.magic.exclude {
@@ -427,7 +460,7 @@ impl Pathspec {
         negative
             && (self.only_negative
                 || path.ends_with(b"/")
-                || self.items.iter().any(|item| !item.magic.exclude && item.matches(path)))
+                || self.items.iter().any(|item| !item.magic.exclude && item.match_kind(path, directory).is_some()))
     }
     /// Git dir.c:dir_match tests attributes on untracked directories before
     /// descending, even when the pathspec itself names a file further down.
@@ -457,6 +490,9 @@ impl Pathspec {
         let item = self.items.get(index)?;
         (item.text.is_empty() || !(item.magic.glob || item.magic.icase)).then_some(&item.text)
     }
+    pub fn has_exclusions(&self) -> bool {
+        self.items.iter().any(|item| item.magic.exclude)
+    }
     pub fn exclusions(&self) -> Vec<bool> {
         self.items.iter().map(|item| item.magic.exclude).collect()
     }
@@ -468,6 +504,48 @@ impl Pathspec {
             }
         }
         Ok(())
+    }
+    /// Like ce_path_match: record positives even if an exclusion wins. An
+    /// exclusion becomes optional only once a positive candidate was seen.
+    pub fn match_index(
+        &self,
+        path: &[u8],
+        directory: bool,
+        attrs: Option<&Resolved<'_>>,
+        seen: &mut [Option<PathMatch>],
+    ) -> Result<bool> {
+        if seen.len() != self.items.len() {
+            return Err(invalid());
+        }
+        let mut selected = self.only_negative;
+        for (item, hit) in self.items.iter().zip(seen.iter_mut()) {
+            if !item.magic.exclude
+                && let Some(kind) = item.match_kind(path, directory)
+                && item.attributes_match(attrs)?
+            {
+                *hit = (*hit).max(Some(kind));
+                selected = true;
+            }
+        }
+        if selected {
+            for (item, hit) in self.items.iter().zip(seen) {
+                if item.magic.exclude {
+                    *hit = Some(PathMatch::Wildcard);
+                    if item.match_kind(path, directory).is_some() && item.attributes_match(attrs)? {
+                        selected = false;
+                    }
+                }
+            }
+        }
+        Ok(selected)
+    }
+    /// A partial selection below a collapsed row needs its logical entries.
+    pub fn needs_expansion(&self, dir: &[u8]) -> bool {
+        self.items.iter().any(|item| {
+            let fixed = item.fixed();
+            fixed.len() > dir.len() && fixed.starts_with(dir)
+                || item.pattern.is_some() && dir.starts_with(fixed) && !item.matches(dir)
+        })
     }
     /// `dir.c:simplify_away` tests only the fixed prefix before ignore rules.
     /// An ignored directory skips the subsequent exclusion pathspec check.
