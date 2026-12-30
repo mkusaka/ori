@@ -6,7 +6,110 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from upkeep_expiry import check_logs, check_passes, compare, log_rows, record, stack, visible_before_retry
+from upkeep_faults import private_stamp
+from upkeep_expiry import (check_logs, check_passes, check_publication, compare, log_rows,
+                           publication_plan, ranges, record, stack, visible_before_retry)
+
+
+class PublicationTests(unittest.TestCase):
+    root = '.git/reftable/'
+
+    def setUp(self):
+        self.seed = (0o644, [(0o644, {'range': (1, 2), ('log', b'HEAD', 1): b'old',
+                                    ('log', b'refs/heads/main', 2): b'old'})])
+        self.clean = self.image((3, 4))
+        self.events = [('write', 1, '.git/gc.pid.lock')]
+        for i, (start, end) in enumerate([(3, 3), (4, 4), (3, 4)], 1):
+            self.events.extend([('close', i, self.root + 'tmp'),
+                                ('link', i, self.root + f'0x{start:012x}-0x{end:012x}-#.ref'),
+                                ('write', i + 1, self.root + 'tables.list.lock'),
+                                ('rename', i, self.root + 'tables.list')])
+        self.events.append(('write', 5, '.git/objects/info/commit-graph.lock'))
+
+    def image(self, *extra):
+        return 0o644, self.seed[1] + [(0o644, {'range': bounds}) for bounds in extra]
+
+    def plan(self):
+        return publication_plan(self.seed, self.events, self.clean, publication=True)
+
+    def test_install_is_not_a_publication(self):
+        before, history, sites = self.plan()
+        self.assertEqual(len(sites), 9)
+        self.assertEqual(history, [((1, 2), (3, 3)), ((1, 2), (3, 3), (4, 4)), ((1, 2), (3, 4))])
+        for i, event in enumerate(self.events):
+            self.assertEqual(before[event], ([ranges(self.seed)] + history)[max(0, i - 1) // 4])
+
+    def test_git_rename_and_native_link_have_the_same_publications(self):
+        git = [('rename' if op == 'link' else op, nth, path) for op, nth, path in self.events if op != 'close']
+        _, history, sites = publication_plan(self.seed, git, self.clean)
+        self.assertEqual(history, self.plan()[1])
+        self.assertEqual(sites, [])
+
+    def test_failed_list_move_cannot_advance_to_a_valid_later_prefix(self):
+        before, _, _ = self.plan()
+        event = self.events[4]
+        with self.assertRaisesRegex(AssertionError, 'wrong stack at expiry fault'):
+            check_publication(before[event], self.image((3, 3)), event, {}, self.seed)
+
+    def test_cannot_roll_back_an_earlier_successful_cut(self):
+        before, _, _ = self.plan()
+        event = self.events[5]
+        with self.assertRaisesRegex(AssertionError, 'wrong stack at expiry fault'):
+            check_publication(before[event], self.seed, event, {}, self.seed)
+
+    def test_same_log_markers_do_not_prove_compaction_was_published(self):
+        before, _, _ = self.plan()
+        split = self.image((3, 3), (4, 4))
+        for event, wrong in [(self.events[-2], self.clean), (self.events[-1], split)]:
+            with self.assertRaisesRegex(AssertionError, 'wrong stack at expiry fault'):
+                check_publication(before[event], wrong, event, {}, self.seed)
+
+    def test_same_bytes_cannot_replace_seed_generation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ('tables.list', 'base.ref'):
+                path = root / name
+                path.write_bytes(b'original')
+                original = {path: private_stamp(path)}
+                peer = root / 'peer'
+                peer.write_bytes(path.read_bytes())
+                peer.replace(path)
+                with self.assertRaisesRegex(AssertionError, 'changed seed generation'):
+                    check_publication(ranges(self.seed), self.seed, self.events[1], original, self.seed)
+                if name == 'tables.list':
+                    check_publication(ranges(self.clean), self.clean, self.events[-1], original, self.seed)
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'changed seed generation'):
+                        check_publication(ranges(self.clean), self.clean, self.events[-1], original, self.seed)
+
+    def test_each_publication_needs_all_three_boundaries(self):
+        original = self.events
+        for i in (1, 2, 4, 5, 6, 8, 9, 10, 12):
+            with self.subTest(site=i), self.assertRaises(AssertionError):
+                self.events = original[:i] + original[i + 1:]
+                self.plan()
+
+    def test_invalid_or_noncontiguous_table_name_is_not_a_cut(self):
+        for name in ('invalid.ref', '0x0004-0x0004-#.ref'):
+            self.events[2] = ('link', 1, self.root + name)
+            with self.assertRaises(AssertionError):
+                self.plan()
+
+    def test_compaction_must_replace_whole_active_layers(self):
+        self.events[10] = ('link', 3, self.root + '0x0002-0x0004-#.ref')
+        with self.assertRaisesRegex(AssertionError, 'invalid expiry compaction'):
+            self.plan()
+
+    def test_missing_final_compaction_is_not_a_shorter_trial(self):
+        del self.events[9:13]
+        self.clean = self.image((3, 3), (4, 4))
+        with self.assertRaisesRegex(AssertionError, 'missing expiry compaction'):
+            self.plan()
+
+    def test_clean_image_must_match_final_publication(self):
+        self.clean = self.image((3, 3), (4, 4))
+        with self.assertRaisesRegex(AssertionError, 'incomplete expiry publication trace'):
+            self.plan()
 
 
 class PassTests(unittest.TestCase):
@@ -78,10 +181,12 @@ class PassTests(unittest.TestCase):
         stream = io.StringIO()
         self.cut['log', b'HEAD', 3] = (*self.marker[:-1], b'\n')
         record(stream, 'sha1-reftable', 'interrupted', self.image(self.base, self.cut),
-               {'git': b'\xff', 'candidate': b''}, site=('write', 8, 'tmp', 28), full=True)
+               {'git': b'\xff', 'candidate': b''}, site=('write', 8, 'tmp', 28), full=True,
+               expected_ranges=((1, 2),))
         row = json.loads(stream.getvalue())
         self.assertEqual(row['site'], ['write', 8, 'tmp', 28])
         self.assertTrue(row['persistent'])
+        self.assertEqual(row['expected_ranges'], [[1, 2]])
         self.assertEqual(row['visible'], {'git': {'hex': 'ff'}, 'candidate': {'hex': ''}})
         self.assertEqual([dict((k, v) for k, v in items if isinstance(k, str))['range']
                           for _, items in row['layers']], [[1, 2], [3, 3]])

@@ -3,13 +3,14 @@ import argparse
 from contextlib import nullcontext
 import errno
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import io_errors
 import writers
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
-from upkeep_faults import locks, private_stamp, receipts, table_inventory, verify
+from upkeep_faults import locks, original_tables, private_stamp, receipts, table_inventory, verify
 
 
 WRITER = 'gc-full'
@@ -94,6 +95,72 @@ def check_passes(seed, snapshot, expired, *, retry=False):
     check(end == last + len(steps), ('missing expiry transactions', end, steps))
 
 
+def ranges(snapshot):
+    return tuple(layer['range'] for _, layer in snapshot[1])
+
+
+def publication_plan(seed, events, clean, *, publication=False):
+    # A table becomes visible at tables.list replacement, not when installed.
+    # Bind every fault to the last *preceding* publication in the clean trace.
+    layers = ranges(seed)
+    pending = None
+    draft = None
+    before = {}
+    history = []
+    boundaries = []
+    for event in events:
+        op, _, path = event
+        if op == 'write':
+            check(event not in before, ('duplicate write site', event))
+            before[event] = layers
+        if not path.startswith('.git/reftable/'):
+            continue
+        leaf = path.removeprefix('.git/reftable/')
+        if op == 'close' and leaf == 'tmp' and publication:
+            check(draft is None and pending is None, 'overlapping expiry drafts')
+            draft = event
+            boundaries.append(event)
+            before[event] = layers
+        elif op in ('link', 'rename') and leaf.endswith('.ref'):
+            match = re.fullmatch(r'0x([0-9a-f]+)-0x([0-9a-f]+)-#\.ref', leaf)
+            check(match and pending is None, ('unexpected expiry install', event))
+            pending = tuple(int(value, 16) for value in match.groups())
+            if publication:
+                check(op == 'link' and draft is not None, ('missing native draft close', event))
+                boundaries.append(event)
+                before[event] = layers
+        elif op == 'rename' and leaf == 'tables.list':
+            check(pending is not None, 'list publication without an installed table')
+            if publication:
+                boundaries.append(event)
+                before[event] = layers
+            start, stop = pending
+            if start == stop:
+                check(start == layers[-1][1] + 1, ('skipped expiry update', pending))
+                layers += (pending,)
+            else:
+                # This fixture compacts a suffix of two or more active tables.
+                keep = tuple(layer for layer in layers if layer[0] < start)
+                check(len(keep) + 2 <= len(layers) and layers[len(keep)][0] == start and layers[-1][1] == stop,
+                      ('invalid expiry compaction', layers, pending))
+                layers = keep + (pending,)
+            history.append(layers)
+            pending = draft = None
+    check(pending is None and draft is None and layers == ranges(clean), 'incomplete expiry publication trace')
+    check(len(history) > len(log_rows(seed)), 'missing expiry compaction')
+    return before, history, boundaries
+
+
+def check_publication(expected, snapshot, site, original, seed):
+    actual = ranges(snapshot)
+    check(actual == expected, ('wrong stack at expiry fault', site, expected, actual))
+    # The single seed table is immutable until a compaction absorbs it.
+    if actual[0] == ranges(seed)[0]:
+        for path, stamp in original.items():
+            if path.name != 'tables.list' or actual == ranges(seed):
+                check(private_stamp(path, optional=True) == stamp, ('changed seed generation', site, path.name))
+
+
 def visible_before_retry(initial, expired):
     removed = {name for name, _ in expired}
     # read_complete_reflog resolves an empty symbolic HEAD to main but keeps
@@ -103,7 +170,7 @@ def visible_before_retry(initial, expired):
     return b''.join(row for row in initial.splitlines(keepends=True) if row.partition(b'@{')[0] not in removed)
 
 
-def record(stream, kind, phase, snapshot, visible, *, site=None, full=False):
+def record(stream, kind, phase, snapshot, visible, *, site=None, full=False, expected_ranges=None):
     if stream is None:
         return
     # Tuple keys cannot be JSON object keys. Keep layer boundaries, modes,
@@ -111,6 +178,8 @@ def record(stream, kind, phase, snapshot, visible, *, site=None, full=False):
     mode, layers = snapshot
     row = dict(kind=kind, phase=phase, site=site, persistent=full, visible=visible,
                listing_mode=mode, layers=[(bits, list(layer.items())) for bits, layer in layers])
+    if expected_ranges is not None:
+        row['expected_ranges'] = expected_ranges
     print(json.dumps(row, default=lambda value: {'hex': value.hex()}, separators=(',', ':')), file=stream, flush=True)
 
 
@@ -151,7 +220,7 @@ def inspect(repo, held, initial, names, original, *, complete):
     return physical, expired, visible
 
 
-def replay(base, kind, selected, evidence=None):
+def replay(base, kind, selected, evidence=None, *, publication=False):
     algo = kind.split('-')[0]
     trace = build_trace(base, io_errors=True)
     require_dynamic(FORI, trace, base)
@@ -180,6 +249,18 @@ def replay(base, kind, selected, evidence=None):
     record(evidence, kind, 'clean', clean_stack, visible)
     check_passes(seed_stack, clean_stack, cuts)
     baseline = writers.retry_state(clean, algo)
+    before, history, boundaries = publication_plan(seed_stack, events, clean_stack, publication=publication)
+    control = Repo(base / 'git-clean', GIT, {}, True, seed=seed)
+    control_lock = private_stamp(peer(control))
+    proc, git_events = io_errors.run(trace, control.base, control.root, argv(GIT, command), control.env,
+                                     data, None, WRITER)
+    check(not proc.returncode, ('failed Git baseline', proc.returncode))
+    reference, _, visible = inspect(control, control_lock, initial, names, original, complete=True)
+    record(evidence, kind, 'git-clean', reference, visible)
+    check(reference == clean_stack, 'clean expiry stack differs from Git')
+    _, git_history, _ = publication_plan(seed_stack, git_events, reference)
+    check(history == git_history, ('different expiry publications', history, git_history))
+    print('PASS clean expiry publications', kind, history, flush=True)
     writes = {n: (op, n, path) for op, n, path in events if op == 'write'}
     paths = {event[2] for event in writes.values()}
     check({'.git/reftable/tables.list.lock', '.git/objects/info/commit-graph.lock'} <= paths,
@@ -187,18 +268,23 @@ def replay(base, kind, selected, evidence=None):
     check(not selected or set(selected) <= writes.keys(), ('unknown write', selected, writes))
     passed = 0
     reader_failures = []
-    for number in selected or writes:
-        for error, full in [(errno.ENOSPC, True), (errno.ENOSPC, False), (errno.EIO, False)]:
-            site = (*writes[number], error)
+    write_faults = [(errno.ENOSPC, True), (errno.ENOSPC, False), (errno.EIO, False)]
+    for event in [writes[number] for number in selected or writes] + boundaries:
+        faults = write_faults if event[0] == 'write' else [(errno.EIO, False)]
+        for error, full in faults:
+            site = (*event, error)
             print('inject', kind, site, 'persistent' if full else 'once', flush=True)
             with TemporaryDirectory(dir=base) as tmp:
                 repo = Repo(Path(tmp) / 'candidate', FORI, {}, True, seed=seed)
                 held = private_stamp(peer(repo))
+                original_files = original_tables(repo)
                 proc, _ = io_errors.run(trace, repo.base, repo.root, argv(FORI, command), repo.env,
                                         data, site, WRITER, full=full)
-                check(proc.returncode == 128, ('expected failed GC write', site, proc.returncode, proc.stderr))
+                check(proc.returncode == 128, ('expected failed GC operation', site, proc.returncode, proc.stderr))
                 prior, expired, visible = inspect(repo, held, initial, names, original, complete=False)
-                record(evidence, kind, 'interrupted', prior, visible, site=site, full=full)
+                record(evidence, kind, 'interrupted', prior, visible, site=site, full=full,
+                       expected_ranges=before[event])
+                check_publication(before[event], prior, site, original_files, seed_stack)
                 check_passes(seed_stack, prior, expired)
                 # Preserve both retry comparisons even if a reader disagrees on
                 # the interrupted view. The run must still fail in that case.
@@ -227,7 +313,8 @@ def replay(base, kind, selected, evidence=None):
                 if mismatch:
                     print('Matched saved retry only', kind, site, 'same clean stack', actual == clean_stack, flush=True)
                     continue
-                print('PASS saved GC retry', kind, number, 'initial', proc.returncode, 'expired', expired,
+                label = event[1] if event[0] == 'write' else f'{event[0]}-{event[1]}'
+                print('PASS saved GC retry', kind, label, 'initial', proc.returncode, 'expired', expired,
                       'markers', markers, 'same clean stack', actual == clean_stack, flush=True)
                 passed += 1
     check(not reader_failures, ('wrong interrupted log views', reader_failures))
@@ -238,7 +325,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', required=True, choices=['sha1-reftable', 'sha256-reftable'])
     parser.add_argument('--write', action='append', type=int)
+    parser.add_argument('--publication', action='store_true', help='also fault native table closes, links and list renames')
     parser.add_argument('--evidence', type=Path, help='create a JSONL file of decoded stacks and visible log bytes')
     args = parser.parse_args()
     with TemporaryDirectory() as temp, (args.evidence.open('x') if args.evidence else nullcontext()) as output:
-        replay(Path(temp).resolve(), args.kind, args.write, output)
+        replay(Path(temp).resolve(), args.kind, args.write, output, publication=args.publication)
