@@ -179,9 +179,18 @@ def check(root, client, fmt):
     if fmt == 'sha256':
         result, calls = invoke(client, 'decline')
         assert result.returncode and b'export' not in calls, calls
-    for flags, extra in ((('--atomic',), ()), ((), ('main:refs/heads/second',))):
+    for flags, extra in ((('--atomic',), ()), ((), ('main:refs/heads/new/child',))):
         result, calls = invoke(client, 'fallback', *flags, extra=extra)
         assert result.returncode and b'list' in calls and b'export' not in calls and not stream.exists(), (flags, calls)
+    # The helper acknowledges only the first name, even though both commands share one tip.
+    result, calls = invoke(client, 'fallback', extra=('main:refs/heads/second',))
+    assert result.returncode and calls.count(b'export') == 1 and stream.exists(), calls
+    assert b'invalid helper export status' in result.stderr, result.stderr[:180]
+    run('init', '--bare', '-q', '--object-format='+fmt, 'shared')
+    run('-C', 'shared', 'fast-import', '--quiet', '--done', data=stream.read_bytes())
+    assert run('-C', 'shared', 'for-each-ref', '--format=%(refname)') == b'refs/heads/new\nrefs/heads/second\n'
+    for name in ('new', 'second'):
+        assert run('-C', 'shared', 'rev-parse', 'refs/heads/'+name) == tip
     result, calls = invoke(client, 'fallback', '--dry-run')
     assert result.returncode == 0 and b'export' not in calls and not stream.exists(), (result.stderr, calls)
     result, calls = invoke(client, 'batch')

@@ -54,8 +54,18 @@ def serve(mode):
                 rows = [b'ok '+name for name in DEST]
                 if mode == 'partial':
                     rows[0] = b'error '+DEST[0]+b' declined'
-                if mode in ('reverse', 'partial'):
+                if mode == 'middle':
+                    rows[1] = b'error '+DEST[1]+b' declined'
+                    rows = rows[1:]+rows[:1]
+                if mode == 'ends':
+                    for i in (0, 2):
+                        rows[i] = b'error '+DEST[i]+b' declined'
+                if mode in ('reverse', 'partial', 'ends'):
                     rows.reverse()
+                if mode == 'contradict':
+                    rows.append(b'error '+DEST[0]+b' declined')
+                if mode == 'source':
+                    rows[1] = b'ok refs/heads/alias'
                 if mode == 'missing':
                     rows.pop()
                 if mode == 'duplicate':
@@ -163,7 +173,7 @@ def check(root, client, fmt):
     print(fmt, 'six failed reports without tracking or replay', flush=True)
     for mode, sources, flags, dest in (
             ('occupied', names, [], DEST), ('plain', names, ['--atomic'], DEST),
-            ('plain', ['main', 'last', 'side'], [], DEST),
+            ('plain', ['main', 'last', 'side'], [], [DEST[0], b'refs/notes/second', DEST[2]]),
             ('plain', names, [], [*DEST[:2], b'refs/tags/tag']),
             ('plain', names, [], [*DEST[:2], DEST[1]+b'/child'])):
         result, calls, tracked = invoke(client, mode, sources, flags, dest)

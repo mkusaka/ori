@@ -272,14 +272,10 @@ impl<H: HashKind> Session<H> {
             if !shallow.is_empty() || changes.len() > 256 {
                 return Err(unsupported("helper export requires complete history and at most 256 branches"));
             }
-            let mut tips = std::collections::HashSet::new();
             let mut branches = Vec::with_capacity(changes.len());
             for change in changes {
                 if !change.old.is_null() || change.new.is_null() || !change.name.starts_with(b"refs/heads/") {
                     return Err(unsupported("helper export requires new branches"));
-                }
-                if !tips.insert(change.new) {
-                    return Err(unsupported("helper export with shared tips"));
                 }
                 super::check_name(change.name)?;
                 branches.push((change.name, change.new.hex()));
