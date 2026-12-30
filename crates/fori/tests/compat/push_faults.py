@@ -14,12 +14,15 @@ LOCK = '.git/reftable/tables.list.lock'
 
 
 def phases(events, tables, compacting):
-    # The receiver can close its maintenance lock on either side of tracking.
-    # Keep it in the global ordinal counts, never in the local transaction.
     moves = [i for i, event in enumerate(events) if event[::2] == RECEIVED]
     local = [(i, event) for i, event in enumerate(events) if event[2].startswith('.git/')]
     if len(moves) != 1 or not local or moves[0] >= local[0][0]:
         raise RuntimeError('missing receiver publication before tracking')
+    # The fixture waits for maintenance without disabling its fault sites.
+    maintenance = [(i, n) for i, (op, n, path) in enumerate(events)
+                   if op == 'close' and path == '../source/.git/objects/maintenance.lock']
+    if len(maintenance) != 1 or maintenance[0][1] != 1 or not moves[0] < maintenance[0][0] < local[0][0]:
+        raise RuntimeError(('expected receiver maintenance before tracking', maintenance))
     if tables:
         expected = retry_tables.push_append()
         labels = ['append']*len(expected)

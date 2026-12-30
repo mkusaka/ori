@@ -1,6 +1,7 @@
 """A local tracking error cannot undo or repeat an acknowledged remote update."""
 from contextlib import ExitStack
 import errno
+import json
 import os
 from pathlib import Path
 import stat
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import overlap
 import push_faults as push
 import retry_tables
 import writers
@@ -165,19 +167,52 @@ class Push(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'idle guard failure'):
                 push.acknowledged(None, None, self.initial, self.clean, 'sha1', 'guard', lock, self.error, self.tip)
 
+    def test_receiver_waits_for_maintenance_even_on_rejection(self):
+        # A fast detached child can finish before check_locks. Check its actual launch too.
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, False)
+            with writers.fixture(r, 'push') as (cmd, data):
+                peer = r.base/'source'
+                r.git('config core.filesRefLockTimeout 0', cwd=peer)
+                lock = peer/'.git/refs/heads/published.lock'
+                lock.write_bytes(b'held')
+                for expected in (1, 0):
+                    trace = r.base/f'receiver-{expected}.json'
+                    r.env['GIT_TRACE2_EVENT'] = str(trace)
+                    result = r.run(cmd, data)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    events = map(json.loads, trace.read_bytes().splitlines())
+                    runs = [e['argv'] for e in events if e['event'] == 'child_start'
+                            and e['argv'][1:3] == ['maintenance', 'run']]
+                    self.assertEqual(len(runs), 1, runs)
+                    self.assertIn('--auto', runs[0])
+                    self.assertIn('--no-detach', runs[0])
+                    if expected:
+                        self.assertIn(b'[remote rejected]', result.stderr)
+                        self.assertFalse(r.git('for-each-ref refs/heads/published', cwd=peer))
+                        self.assertEqual(lock.read_bytes(), b'held')
+                        lock.unlink()
+                    writers.check_locks(r)
+                writers.check_peer(r, 'push', r.oid(), False)
+
     def test_receiver_order_and_path_local_closes(self):
         move = ('rename', 1, push.RECEIVED[1])
         maintenance = ('close', 1, '../source/.git/objects/maintenance.lock')
         local = [('write', 1, push.TRACK+'.lock'), ('write', 2, push.TRACK+'.lock'), self.site[:3],
                  ('close', 1, push.LOG+'.lock'), ('write', 3, push.LOG), ('close', 1, push.LOG),
                  ('rename', 2, push.TRACK)]
-        for i in range(len(local)+1):
-            trace = [move, *local[:i], maintenance, *local[i:]]
-            self.assertEqual(list(push.phases(trace, False, set()).values()), ['ref']*3+['log']*4)
+        self.assertEqual(list(push.phases([move, maintenance]+local, False, set()).values()), ['ref']*3+['log']*4)
+        for prefix in ([move], [maintenance, move], [move, maintenance, maintenance],
+                       [move, ('close', 2, maintenance[2])], [move, ('close', 1, maintenance[2]+'.wrong')]):
+            with self.assertRaisesRegex(RuntimeError, 'receiver maintenance'):
+                push.phases(prefix+local, False, set())
+        for i in range(1, len(local)+1):
+            with self.assertRaisesRegex(RuntimeError, 'receiver maintenance'):
+                push.phases([move, *local[:i], maintenance, *local[i:]], False, set())
         for bad in (local, local+[move], [move, move]+local):
             with self.assertRaisesRegex(RuntimeError, 'receiver publication'):
                 push.phases(bad, False, set())
         for i, (op, n, path) in enumerate(local):
             for damage in ([], [(op, n+1, path)], [local[i]]*2, [(op, n, path+'.wrong')]):
                 with self.assertRaises(RuntimeError):
-                    push.phases([move]+local[:i]+damage+local[i+1:], False, set())
+                    push.phases([move, maintenance]+local[:i]+damage+local[i+1:], False, set())

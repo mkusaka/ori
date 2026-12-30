@@ -1211,6 +1211,8 @@ def transfer(r, name):
     r.git('clone --no-local -q . ../source')
     r.git('remote add origin ../source')
     if name in ('push', 'send-pack'):
+        # Wait for receiver maintenance to release its lock before inspecting the peer.
+        r.git('config maintenance.autoDetach false', cwd=source)
         r.commit('three')
     elif name in ('pull', 'fetch-pack', 'fetch'):
         (source / 'three').write_text('three\n')
