@@ -1358,6 +1358,60 @@ def tip_alias_peer(r):
     r.git('multi-pack-index verify')
 
 
+@case('tip-split-before')
+@case('tip-split-after')
+@case('tip-split-marker')
+def tip_split(r):
+    for i in range(3):
+        (r.root / 'large').write_bytes(hashlib.shake_256(bytes([i])).digest(360000))
+        r.git('add large')
+        r.git(f'commit -qm large{i}')
+        r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n' if not i else b'HEAD\n^HEAD^\n')
+    r.git('prune-packed')
+    r.git('multi-pack-index write --incremental --bitmap')
+    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
+    prior = chain.read_bytes()
+    sources = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.glob('pack-*')}
+    cmd = ('-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --max-pack-size=1m '
+           '--write-midx=incremental --write-bitmap-index')
+    native = r.exe != GIT
+    before = native and r.name == 'tip-split-before'
+    saved = []
+
+    def peer():
+        check((chain.read_bytes() == prior) == before, 'wrong publication boundary')
+        fresh = sorted(set(r.packs.glob('*.idx')) - sources.keys())
+        check(len(fresh) >= 2, 'expected multiple new indexes')
+        check(all(p.exists() for p in sources), 'early retirement')
+        if not before:
+            r.git('multi-pack-index verify')
+            r.git('rev-list --test-bitmap HEAD')
+        if native:
+            check(all(p.with_suffix('.keep').exists() for p in fresh), 'unprotected split output')
+            path = fresh[-1]
+            if r.name == 'tip-split-marker':
+                path = path.with_suffix('.promisor')
+                path.write_bytes(b'peer\n')
+            else:
+                replacement = r.base / 'peer-index'
+                shutil.copyfile(path, replacement)
+                replacement.replace(path)
+            saved.append((path, path.stat().st_ino, path.read_bytes()))
+            r.refusal = r.snapshot()
+
+    point = 'after-link midx' if before else 'after-rename multi-pack-index-chain'
+    r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
+              success=(not native, True), expected_status=128 if native else 0)
+    if native:
+        path, ino, data = saved[0]
+        check((path.stat().st_ino, path.read_bytes()) == (ino, data), 'lost peer replacement')
+        check(all((p.stat().st_ino, p.read_bytes()) == old for p, old in sources.items()), 'lost donor')
+        check((chain.read_bytes() == prior) == before, 'unexpected chain change')
+    check(not list(r.packs.glob('*.keep')), 'leaked split pin')
+    r.git('multi-pack-index verify')
+    r.git('fsck --strict --full')
+
+
 @case('tip-rollup')
 @case('tip-chain')
 @case('tip-layer')

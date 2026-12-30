@@ -4470,6 +4470,169 @@ def check_append_bitmap(repo, tool):
         candidate(repo, tool, 'multi-pack-index', 'verify')
 
 
+def check_rollup_reuse(repo, tool, bitmap):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    for i in range(3):
+        oid = git('hash-object', '-w', '--stdin', data=hashlib.shake_256(bytes([i])).digest(1 << 19))
+        git('update-ref', f'refs/tags/t{i}', oid.strip().decode())
+        git('pack-objects', '.git/objects/pack/pack', data=oid)
+    git('prune-packed')
+    git('multi-pack-index', 'write', '--incremental', *(['--bitmap'] if bitmap else []))
+    args = ['-c', 'repack.midxNewLayerThreshold=2', 'repack', '-dn', '--geometric=2',
+            '--write-midx=incremental', '--max-pack-size=1m']
+    if bitmap:
+        args.append('--write-bitmap-index')
+    expected = objects(repo)
+    for _ in range(3):
+        candidate(repo, tool, *args)
+        name, = chain.read_text().splitlines()
+        active = layers / f'multi-pack-index-{name}.midx'
+        raw = active.read_bytes()
+        assert active.with_suffix('.bitmap').is_file() == bitmap
+        assert int.from_bytes(raw[8:12], 'big') == 3
+        indexes = list(directory.glob('*.idx'))
+        assert len(indexes) == 3 and not list(directory.glob('*.keep'))
+        for idx in indexes:
+            assert idx.name.encode() + b'\0' in raw
+            git('verify-pack', str(idx))
+            assert len(git('show-index', data=idx.read_bytes()).splitlines()) == 1
+        git('multi-pack-index', 'verify')
+        assert objects(repo) == expected
+        git('fsck', '--strict', '--full')
+    if bitmap and tool != repo.git:
+        # A valid checksum alone cannot authorize reuse of an active bitmap.
+        sidecar = active.with_suffix('.bitmap')
+        original = sidecar.read_bytes()
+        body = bytearray(original[:-hashlib.new(repo.algo).digest_size])
+        body[-1] ^= 1
+        peer = repo.root / 'peer'
+        peer.write_bytes(body + hashlib.new(repo.algo, body).digest())
+        peer.replace(sidecar)
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+        code, out, _ = repo.call(tool, args)
+        assert (code, out) == (128, b'')
+        assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+        peer.write_bytes(original)
+        peer.replace(sidecar)
+        candidate(repo, tool, *args)
+        git('multi-pack-index', 'verify')
+        git('fsck', '--strict', '--full')
+
+
+def check_rollup_limit(repo, tool, case):
+    git = repo.setup
+    mode = case.removeprefix('rollup-limit-')
+    bitmap = mode.endswith('-bitmap')
+    mode = mode.removesuffix('-bitmap')
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    flat = directory / 'multi-pack-index'
+    flags = ['--bitmap'] if bitmap else []
+    write = ['multi-pack-index', 'write', '--incremental', *flags]
+    append = mode in ('initial', 'append')
+    layered = mode not in ('plain', 'loose', 'flat', 'kept', 'additive')
+    preserved = {}
+    if mode in ('append', 'base', 'ordered', 'kept'):
+        seed(repo)
+        git('repack', '-adn')
+        base, = directory.glob('*.pack')
+        if mode == 'kept':
+            base.with_suffix('.keep').write_bytes(b'peer\n')
+        else:
+            git(*write, *(['--bitmap'] if mode == 'ordered' else []))
+        preserved = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.glob(base.stem + '.*')}
+    for i in range(3):
+        repo.write('large', hashlib.shake_256(bytes([i])).digest(360000))
+        git('add', 'large')
+        git('commit', '-qm', f'large {i}')
+        if not append and mode != 'loose':
+            revs = b'HEAD\n' if i == 0 and not preserved else b'HEAD\n^HEAD^\n'
+            git('pack-objects', '--revs', '.git/objects/pack/pack', data=revs)
+    if not append and mode != 'loose':
+        git('prune-packed')
+        if layered:
+            git(*write)
+    prior = chain.read_bytes() if chain.exists() else b''
+    expected = objects(repo)
+    donors = set(directory.glob('*.idx')) - preserved.keys()
+    if mode == 'additive':
+        preserved = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.glob('pack-*')}
+    args = ['-c', 'repack.midxNewLayerThreshold=2', 'repack', '-n']
+    if not append:
+        args.append('--geometric=2')
+        if mode != 'additive':
+            args.append('-d')
+    if layered:
+        args.append('--write-midx=incremental')
+    elif mode in ('flat', 'kept'):
+        args.append('--write-midx')
+    if bitmap:
+        args.append('--write-bitmap-index')
+    if mode == 'config':
+        git('config', 'pack.packSizeLimit', '1m')
+    else:
+        args.append('--max-pack-size=2m' if mode == 'fit' else '--max-pack-size=1m')
+    if mode == 'base' and not bitmap:
+        # Without reverse order Git cannot identify the preferred base pack.
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+        code, out, err = repo.call(tool, args)
+        assert (code, out) == (255, b'') and b'preferred pack' in err, (case, code, out, err)
+        assert all((p.stat().st_ino, p.read_bytes()) == row for p, row in before.items())
+        extra = {p for p in directory.rglob('*') if p.is_file()} - before.keys()
+        if tool == repo.git:
+            # Git has already installed its new packs; native checks before publication.
+            new = [p for p in extra if p.suffix == '.idx']
+            assert len(new) > 1 and all(p.suffix in ('.idx', '.pack', '.rev') for p in extra)
+            for idx in new:
+                git('verify-pack', str(idx))
+        else:
+            assert not extra, extra
+        git('multi-pack-index', 'verify')
+        assert objects(repo) == expected
+        git('fsck', '--strict', '--full')
+        return
+    code, out, err = repo.call(tool, args)
+    assert (code, out) == (0, b''), (case, code, out, err)
+    assert all((p.stat().st_ino, p.read_bytes()) == row for p, row in preserved.items())
+    indexes = set(directory.glob('*.idx'))
+    assert set(directory.glob('*.pack')) == {p.with_suffix('.pack') for p in indexes}
+    assert not list(directory.rglob('*.lock')) and not list(directory.glob('tmp*'))
+    assert set(directory.glob('*.keep')) == {p for p in preserved if p.suffix == '.keep'}
+    rows = []
+    for idx in indexes:
+        git('verify-pack', str(idx))
+        if mode == 'additive' and idx in donors:
+            continue
+        ids = [row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()]
+        assert ids and idx.with_suffix('.pack').stat().st_size <= (2 if mode == 'fit' else 1) << 20
+        rows.extend(ids)
+    assert sorted(rows) == sorted(expected), (case, rows)
+    assert (len(indexes - preserved.keys()) > 1) == (mode != 'fit')
+    if layered or flat.exists():
+        git('multi-pack-index', 'verify')
+        if layered:
+            names = chain.read_text().splitlines()
+            assert len(names) == (2 if mode == 'append' else 1), names
+            if mode == 'append':
+                assert chain.read_bytes().startswith(prior)
+            files = [layers / f'multi-pack-index-{name}.midx' for name in names]
+        else:
+            files = [flat]
+        data = [p.read_bytes() for p in files]
+        assert sum(int.from_bytes(raw[8:12], 'big') for raw in data) == len(indexes)
+        assert all(sum(idx.name.encode() + b'\0' in raw for raw in data) == 1 for idx in indexes)
+    assert flat.exists() == (mode in ('flat', 'kept'))
+    assert chain.exists() == layered
+    if bitmap:
+        git('rev-list', '--test-bitmap', 'HEAD')
+    assert objects(repo) == expected
+    git('fsck', '--strict', '--full')
+
+
 def check_repack_append(repo, tool):
     seed(repo)
     pack = repo.root / '.git/objects/pack'
@@ -7942,6 +8105,27 @@ def main():
                   'kept-layer',
                   'cruft-layer',
                   'append-bitmap',
+                  'rollup-reuse',
+                  'rollup-reuse-bitmap',
+                  'rollup-limit-plain',
+                  'rollup-limit-loose',
+                  'rollup-limit-additive',
+                  'rollup-limit-flat',
+                  'rollup-limit-flat-bitmap',
+                  'rollup-limit-kept',
+                  'rollup-limit-kept-bitmap',
+                  'rollup-limit-initial',
+                  'rollup-limit-initial-bitmap',
+                  'rollup-limit-append',
+                  'rollup-limit-append-bitmap',
+                  'rollup-limit-tip',
+                  'rollup-limit-tip-bitmap',
+                  'rollup-limit-base',
+                  'rollup-limit-base-bitmap',
+                  'rollup-limit-ordered',
+                  'rollup-limit-config',
+                  'rollup-limit-config-bitmap',
+                  'rollup-limit-fit',
                   'repack-append',
                   'standalone-index',
                   'pack-v3',
@@ -8258,6 +8442,10 @@ def main():
                 check_existing_bitmap(repo, args.fori.resolve(), case)
             elif case == 'append-bitmap':
                 check_append_bitmap(repo, args.fori.resolve())
+            elif case in ('rollup-reuse', 'rollup-reuse-bitmap'):
+                check_rollup_reuse(repo, args.fori.resolve(), case.endswith('-bitmap'))
+            elif case.startswith('rollup-limit-'):
+                check_rollup_limit(repo, args.fori.resolve(), case)
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
             elif case.startswith('layer-incomplete-'):

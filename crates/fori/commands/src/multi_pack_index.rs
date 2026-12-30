@@ -346,17 +346,26 @@ fn write_layer<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-fn check_chunks(path: &Path, stamp: Stamp, bitmap: bool) -> Result<()> {
+pub(super) fn layer_chunks(path: &Path, stamp: Stamp) -> Result<Vec<[u8; 4]>> {
     let mut data = Vec::new();
     open_layer_file(path, stamp)?.take(12 + 256 * 12).read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
     let count = *data.get(6).ok_or_else(|| Error::corrupt("truncated MIDX"))?;
+    let mut chunks = Vec::with_capacity(usize::from(count));
     for i in 0..usize::from(count) {
         let at = 12 + i * 12;
-        let id = data.get(at..at + 4);
-        if bitmap && matches!(id, Some(b"RIDX" | b"BTMP")) {
+        chunks.push(
+            *data.get(at..).and_then(|row| row.first_chunk::<4>()).ok_or_else(|| Error::corrupt("truncated MIDX"))?,
+        );
+    }
+    Ok(chunks)
+}
+
+fn check_chunks(path: &Path, stamp: Stamp, bitmap: bool) -> Result<()> {
+    for id in &layer_chunks(path, stamp)? {
+        if bitmap && matches!(id, b"RIDX" | b"BTMP") {
             continue;
         }
-        if !matches!(id, Some(b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF")) {
+        if !matches!(id, b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF") {
             return Err(Error::unsupported("MIDX with extra chunks"));
         }
     }
@@ -394,7 +403,7 @@ fn check_files(files: &[(PathBuf, Option<Stamp>)]) -> Result<()> {
     Ok(())
 }
 
-fn layer_bitmap<H: HashKind>(
+pub(super) fn layer_bitmap<H: HashKind>(
     dir: &Path,
     sum: fori_core::Id<H>,
     maps: Option<Bitmaps>,

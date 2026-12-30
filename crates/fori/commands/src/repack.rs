@@ -290,11 +290,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if cruft && opts.cruft_limit == 0 {
         opts.cruft_limit = opts.pack_limit.unwrap_or_default();
     }
-    if opts.pack_limit.unwrap_or_default() != 0
-        && !dropping
-        && external.is_none()
-        && (incremental || geometry.is_some() || crate::fsck::has_promisor(ctx)?)
-    {
+    if opts.pack_limit.unwrap_or_default() != 0 && !dropping && external.is_none() && crate::fsck::has_promisor(ctx)? {
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
@@ -485,7 +481,12 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     let chain = layers.join("multi-pack-index-chain");
     if opts.rollup && (!bitmap || Stamp::get(&chain)?.is_some()) {
         opts.bitmap = bitmap;
-        return prepare::<H>(ctx, opts)?.run(ctx, None);
+        let prepared = prepare::<H>(ctx, opts)?;
+        if prepared.plan.tip.as_ref().is_some_and(|tip| tip.missing_preference) {
+            eprintln!("error: could not find preferred pack for MIDX base");
+            return Ok(ExitStatus::Code(255));
+        }
+        return prepared.run(ctx, None);
     }
     if ctx.storage()?.shared_repository != 0 || Stamp::get(&dir.join("multi-pack-index"))?.is_some() {
         return Err(Error::unsupported("shared or monolithic MIDX conversion"));

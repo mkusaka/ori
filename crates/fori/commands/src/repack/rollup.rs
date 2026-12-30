@@ -13,6 +13,7 @@ pub(super) struct Tip<H: HashKind> {
     chain: PathBuf,
     prior: Stamp,
     base: Option<(PathBuf, usize)>,
+    pub(super) missing_preference: bool,
     members: Vec<Pack<H>>,
     maps: Option<bitmap::Bitmaps>,
     version: u8,
@@ -90,13 +91,18 @@ impl<H: HashKind> Tip<H> {
         let bytes = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         let mut proof = Published { stamp: prior, files: Vec::new(), obsolete: Vec::new() };
         let mut names = Vec::new();
+        let mut missing_preference = false;
         for line in bytes.split_inclusive(|&b| b == b'\n') {
             let sum = Id::<H>::parse(line.strip_suffix(b"\n").ok_or_else(changed)?)?;
             names.push(sum);
             let path = layers.join(format!("multi-pack-index-{sum}.midx"));
-            proof.pin(path.clone())?.ok_or_else(changed)?;
+            let stamp = proof.pin(path.clone())?.ok_or_else(changed)?;
             let bitmap = proof.pin(path.with_extension("bitmap"))?;
             let reverse = proof.pin(path.with_extension("rev"))?;
+            // Absorbing a base needs its preferred pack, even without output bitmaps.
+            if names.len() == 1 && bytes.len() > line.len() && reverse.is_none() {
+                missing_preference = !crate::multi_pack_index::layer_chunks(&path, stamp)?.contains(b"RIDX");
+            }
             if bitmap.is_none() && reverse.is_none() {
                 proof.obsolete.push(path);
             }
@@ -145,7 +151,7 @@ impl<H: HashKind> Tip<H> {
                 store.visit_multi_pack_prefix_paths(root, names.first().copied(), Some(&mut order), |_, _| {})?;
             }
         }
-        Ok(Self { chain, prior, base, members, version: version as u8, maps: None, proof })
+        Ok(Self { chain, prior, base, missing_preference, members, version: version as u8, maps: None, proof })
     }
 
     pub(super) fn plan(
@@ -190,14 +196,22 @@ impl<H: HashKind> Tip<H> {
     }
 
     pub(super) fn publish(mut self, ctx: &Context<'_>, old: &[Old<H>], packs: &[Pack<H>]) -> Result<Published> {
-        let [new] = packs else { return Err(changed()) };
+        let first = packs.first().ok_or_else(changed)?;
+        let expected = self.members.len() + packs.len();
+        for pack in packs {
+            for ext in ["mtimes", "promisor"] {
+                if self.proof.pin(pack.path.with_extension(ext))?.is_some() {
+                    return Err(changed());
+                }
+            }
+        }
         let root = &ctx.repo.layout.objects_dir;
         let flat = root.join("pack/multi-pack-index");
         let preferred = self
             .members
             .iter()
             .max_by_key(|p| (Some(p.path.as_path()) == self.base(), p.catalog.count()))
-            .unwrap_or(new);
+            .unwrap_or(first);
         let indexes = self.members.iter().chain(packs).map(|p| &p.catalog);
         let (bytes, order) = if self.maps.is_some() {
             let name = preferred.path.file_stem().ok_or_else(changed)?.as_bytes();
@@ -207,16 +221,19 @@ impl<H: HashKind> Tip<H> {
         };
         let sum = Id::<H>::from_bytes(&bytes[bytes.len() - H::LEN..]).ok_or_else(changed)?;
         let layer = self.chain.with_file_name(format!("multi-pack-index-{sum}.midx"));
-        let maps = self.maps.map(|m| m.encode(sum, order.into_iter())).transpose()?;
+        let maps = if self.maps.is_some() && Stamp::get(&layer.with_extension("bitmap"))?.is_some() {
+            crate::multi_pack_index::layer_bitmap(layer.parent().ok_or_else(changed)?, sum, self.maps, &order, true)?
+        } else {
+            self.maps.map(|m| m.encode(sum, order.into_iter())).transpose()?
+        };
         let sync = ctx.storage()?.fsync_pack_metadata.then_some(ctx.storage()?.fsync_method);
         let mut lock = Lock::take(&self.chain, FileMode::Normal)?;
         let _flat = Lock::take(&flat, FileMode::Normal)?.close()?;
         let check = || -> Result<()> {
             if !self.prior.matches(&self.chain)
                 || Stamp::get(&flat)?.is_some()
-                || !new.verified_unchanged()
-                || Stamp::get(&new.path.with_extension("mtimes"))?.is_some()
-                || prune_packed::midx_catalogs::<H>(&root.join("pack"))?.len() != old.len() + self.members.len() + 1
+                || packs.iter().any(|p| !p.verified_unchanged())
+                || prune_packed::midx_catalogs::<H>(&root.join("pack"))?.len() != old.len() + expected
             {
                 return Err(changed());
             }
@@ -234,7 +251,10 @@ impl<H: HashKind> Tip<H> {
         };
         check()?;
         self.proof.check()?;
-        if self.proof.obsolete.contains(&layer) || self.proof.pin(layer.with_extension("rev"))?.is_some() {
+        // A split may reproduce every input pack. Verify the active layer
+        // byte-for-byte below, but never retire it as a superseded generation.
+        self.proof.obsolete.retain(|path| path != &layer);
+        if self.proof.pin(layer.with_extension("rev"))?.is_some() {
             return Err(changed());
         }
         for (path, data) in [(layer.clone(), Some(bytes)), (layer.with_extension("bitmap"), maps)] {
@@ -261,7 +281,7 @@ impl<H: HashKind> Tip<H> {
         self.proof.stamp = Stamp::get(&self.chain)?.filter(|s| s.published_from(&staged)).ok_or_else(changed)?;
         let actual = ctx.objects::<H>()?.visit_multi_pack_paths(root, |_, _| {})?;
         let names = actual.iter().map(|p| pack_name(p)).collect::<HashSet<_>>();
-        if actual.len() != self.members.len() + 1
+        if actual.len() != expected
             || names.len() != actual.len()
             || !self.members.iter().chain(packs).all(|p| names.contains(pack_name(&p.path)))
         {
