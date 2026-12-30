@@ -2391,6 +2391,26 @@ def worktree_selection_negate(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_destination_reuse(r):
+    seed(r)
+    folder = r.base / 'folder'
+    target = folder / 'linked'
+    target.mkdir(parents=True)
+    initial = target.stat().st_ino
+    yield step('worktree', 'add', '-q', '--detach', '../folder/linked')
+    assert target.stat().st_ino == initial
+    (target / 'pending').write_bytes(b'staged\n')
+    r.setup('-C', '../folder/linked', 'add', 'pending')
+    r.setup('worktree', 'add', '-q', '--detach', '../next/linked')
+    (r.base / 'next/linked').rename(r.base / 'offline')
+    (r.base / 'next/linked').mkdir()
+    yield step('worktree', 'move', '--force', '../folder/linked', '../next')
+    assert not target.exists()
+    assert (r.base / 'next/linked').stat().st_ino == initial
+    assert r.setup('-C', '../next/linked', 'show', ':pending') == b'staged\n'
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_move_destination(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
@@ -4929,6 +4949,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.move-prefix': worktree_move_prefix,
          'worktree.selection-end': worktree_selection_end, 'worktree.selection-help': worktree_selection_help,
          'worktree.selection-negate': worktree_selection_negate,
+         'worktree.destination-reuse': worktree_destination_reuse,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.literal-suffix': worktree_literal_suffix,
          'worktree.folded-suffix': worktree_folded_suffix,

@@ -124,7 +124,7 @@ struct Parent {
     id: (u64, u64),
 }
 
-fn open_parent(path: &Path) -> io::Result<File> {
+pub fn open_parent(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     // Creating and removing a name requires search permission, not a directory listing.
     #[cfg(target_os = "macos")]

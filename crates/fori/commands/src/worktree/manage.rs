@@ -1,6 +1,7 @@
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
 use crate::effects::registration::{
-    LinkedRoot, OwnedRegistration, Repair, Retirement, canonical, link_data, linked_dir, ownership, pin,
+    LinkedRoot, OwnedRegistration, Repair, Reserved, Retirement, canonical, link_data, linked_dir, ownership, pin,
+    unchanged,
 };
 use crate::stage::Snapshot;
 use std::{
@@ -102,7 +103,10 @@ fn misplaced_link<H: HashKind>(ctx: &Context<'_>, root: &Path, dir: &Path, other
 // Both add and move must check the final destination, not just whether a
 // directory exists on disk. A missing worktree still owns its registration.
 pub(super) struct Candidate<'a> {
-    existing: Option<fs::Metadata>,
+    path: &'a Path,
+    root: PathBuf,
+    parent: fs::File,
+    existing: Option<fs::File>,
     stale: Option<Retirement<'a>>,
     force: u8,
 }
@@ -111,23 +115,34 @@ impl<'a> Candidate<'a> {
     pub(super) fn check(
         ctx: &Context<'_>,
         trees: &'a [Registration],
-        path: &Path,
+        path: &'a Path,
         force: u8,
         command: &str,
         display: &Path,
     ) -> Result<Self> {
+        let directory =
+            |path: &Path| fori_core::open_parent(path).map_err(|e| Error::io("pin worktree directory", path, e));
         let existing = match path.symlink_metadata() {
-            Ok(meta)
-                if meta.is_dir()
-                    && fs::read_dir(path).map_err(|e| Error::io("inspect worktree", path, e))?.next().is_none() =>
-            {
-                Some(meta)
+            Ok(meta) if meta.is_dir() => {
+                let file = directory(path)?;
+                if !unchanged(path, &file) || !empty(path)? {
+                    return Err(Error::invalid(format!("'{}' already exists", display.display())));
+                }
+                Some(file)
             }
             Ok(_) => return Err(Error::invalid(format!("'{}' already exists", display.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io("inspect worktree", path, e)),
         };
-        let root = super::resolve_root(path)?;
+        // Add can create missing parents. Pin the nearest existing ancestor.
+        let (base, tail) =
+            super::resolve_prefix(path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?)?;
+        let parent = directory(&base)?;
+        let root = if existing.is_some() {
+            canonical(path)?
+        } else {
+            base.join(tail).join(path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?)
+        };
         let mut matches = trees.iter().filter(|wt| wt.root == root);
         let stale = if let Some(wt) = matches.next() {
             if wt.main || matches.next().is_some() {
@@ -151,14 +166,32 @@ impl<'a> Candidate<'a> {
         } else {
             None
         };
-        Ok(Self { existing, stale, force })
+        Ok(Self { path, root, parent, existing, stale, force })
     }
 
-    pub(super) fn clear(self) -> Result<Option<fs::Metadata>> {
-        let Some(stale) = self.stale else { return Ok(self.existing) };
-        stale.reserve(self.force)?.erase()?;
-        Ok(self.existing)
+    pub(super) fn reserve(&mut self) -> Result<Option<Reserved<'a>>> {
+        self.stale.take().map(|plan| plan.reserve(self.force)).transpose()
     }
+
+    pub(super) fn verify(&self) -> Result<Option<fs::Metadata>> {
+        let changed = || Error::invalid("worktree destination changed");
+        let (base, tail) = super::resolve_prefix(self.path.parent().ok_or_else(changed)?)?;
+        if !unchanged(&base, &self.parent) || self.root.parent() != Some(base.join(tail).as_path()) {
+            return Err(changed());
+        }
+        match &self.existing {
+            Some(file) if unchanged(self.path, file) && empty(self.path)? => {
+                file.metadata().map(Some).map_err(|e| Error::io("inspect worktree", self.path, e))
+            }
+            None if self.path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+            _ => Err(changed()),
+        }
+    }
+}
+
+fn empty(path: &Path) -> Result<bool> {
+    let inspect = |e| Error::io("inspect worktree", path, e);
+    Ok(fs::read_dir(path).map_err(inspect)?.next().transpose().map_err(inspect)?.is_none())
 }
 
 // Only the presence of porcelain output matters. Status must still finish
@@ -481,12 +514,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             ctx,
             relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?),
         )?;
-        let candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
-        let target = super::resolve_root(&target)?;
+        let mut candidate = Candidate::check(ctx, &trees, &target, force, "move", &label)?;
         let source = OwnedRegistration::take(wt, registration, force)?;
+        let stale = candidate.reserve()?;
         pins.check(wt)?;
-        let (backlink, link) = super::add::links(ctx, format, &target, &wt.dir)?;
-        let moved = source.relocate(pins, &target, &backlink, || candidate.clear().map(drop))?;
+        candidate.verify()?;
+        let target = &candidate.root;
+        let (backlink, link) = super::add::links(ctx, format, target, &wt.dir)?;
+        let moved = source.relocate(pins, target, &backlink, stale, || candidate.verify())?;
         moved.publish(&link).map_err(|e| {
             Error::invalid(format!(
                 "could not finish worktree move from '{}' to '{}': {e}",

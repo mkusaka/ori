@@ -26,7 +26,7 @@ pub(crate) fn pin(path: &Path) -> Result<fs::File> {
     fs::File::open(path).map_err(|e| Error::io("open worktree metadata", path, e))
 }
 
-pub(super) fn unchanged(path: &Path, file: &fs::File) -> bool {
+pub(crate) fn unchanged(path: &Path, file: &fs::File) -> bool {
     ownership::same(&path.symlink_metadata(), &file.metadata(), |meta| (meta.dev(), meta.ino()))
 }
 
@@ -437,6 +437,10 @@ impl Reserved<'_> {
     }
 
     pub(crate) fn erase(self) -> Result<()> {
+        self.erase_if(|| Ok(()))
+    }
+
+    pub(crate) fn erase_if(self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         self.source.disconnected()?;
         let dir = &self.source.wt.dir;
         // Never expose a half-deleted reftable stack to readers of worktrees/.
@@ -446,6 +450,7 @@ impl Reserved<'_> {
         self.check()?;
         self.source.disconnected()?;
         let guard = self.source.pointer.close()?;
+        check()?;
         // Check the closed locks and expiry input again after the directory walk.
         for lock in self.locks.iter().chain([&guard]) {
             self.expected.check_file(dir, lock.path())?;
@@ -564,16 +569,27 @@ impl<'a> OwnedRegistration<'a> {
         pins: LinkedRoot,
         target: &Path,
         backlink: &[u8],
-        clear: impl FnOnce() -> Result<()>,
+        stale: Option<Reserved<'_>>,
+        destination: impl Fn() -> Result<Option<fs::Metadata>>,
     ) -> Result<MovedRoot<'a>> {
         let wt = self.wt;
         self.pointer
             .write_all(&[backlink, b"\n"].concat())
             .map_err(|e| Error::io("write worktree link", &wt.dir, e))?;
-        clear()?;
-        self.check()?;
-        pins.check(wt)?;
-        fs::rename(&wt.root, target).map_err(|e| Error::io("move worktree", target, e))?;
+        let validate = || {
+            self.check()?;
+            pins.check(wt)?;
+            destination()
+        };
+        if let Some(stale) = stale {
+            stale.erase_if(|| validate().map(drop))?;
+        }
+        let moved = if validate()?.is_some() {
+            fs::rename(&wt.root, target)
+        } else {
+            super::claim::move_new(&wt.root, target).map_err(Into::into)
+        };
+        moved.map_err(|e| Error::io("move worktree", target, e))?;
         Ok(MovedRoot { source: self, target: target.to_owned(), pins })
     }
 }
