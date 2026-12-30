@@ -83,6 +83,45 @@ impl Repo {
 }
 
 #[test]
+fn oidset_rows_match_negotiated_ack_output() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("ack-order")?;
+        let tree = Id::<H>::parse(repo.git(&["mktree"], &[]).trim_ascii())?;
+        // Independent roots fit in one negotiation round. Distinct dates
+        // give a known newest-first ACK stream without relying on ref order.
+        let mut ids = Vec::new();
+        for i in 0..16 {
+            let ident = format!("x <x@example.org> {} +0000", 1_700_000_000 + i);
+            let body = format!("tree {tree}\nauthor {ident}\ncommitter {ident}\n\nx\n");
+            let name = repo.git(&["hash-object", "-w", "-t", "commit", "--stdin"], body.as_bytes());
+            let id = Id::<H>::parse(name.trim_ascii())?;
+            repo.git(&["update-ref", &format!("refs/heads/t{i}"), &id.to_string()], &[]);
+            ids.push(id);
+            // Exercise both sides of each of the first three resizes.
+            if !matches!(ids.len(), 3 | 4 | 6 | 7 | 12 | 13 | 16) {
+                continue;
+            }
+            let output = repo.git(
+                &["-c", "protocol.version=2", "fetch", "--negotiate-only", "--negotiation-tip=refs/heads/*", "."],
+                &[],
+            );
+            let mut order = fori_odb::OidSetOrder::default();
+            for (row, id) in ids.iter().enumerate().rev() {
+                order = order.insert(row, id.as_bytes()).ok_or("ACK layout unavailable")?;
+            }
+            let mut expected = Vec::new();
+            for row in order.rows() {
+                writeln!(expected, "{}", ids[row])?;
+            }
+            assert_eq!(output, expected, "{} tips", ids.len());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn alternate_boundary_does_not_require_a_readable_seventh_link() -> Test {
     let repo = Repo::new::<Sha1>("alternate-boundary")?;
     let root = repo.objects().canonicalize()?;
