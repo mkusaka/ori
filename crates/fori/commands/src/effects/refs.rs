@@ -454,7 +454,17 @@ pub(crate) fn publish_named<H: HashKind>(
     edit: Edit<'_, H>,
     log: bool,
 ) -> Result<()> {
-    publish(ctx,refs,&[edit],log).map_err(|error| {
+    publish_named_with(ctx, refs, edit, log, || Ok(()))
+}
+
+pub(crate) fn publish_named_with<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edit: Edit<'_, H>,
+    log: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    publish_with(ctx,refs,&[edit],log,check).map_err(|error| {
         let fori_core::Reason::Locked(path)=error.reason() else {return error};
         if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {return Error::invalid("cannot lock references");}
         // Git lockfile.c:unable_to_lock_message, with files-backend.c's context.

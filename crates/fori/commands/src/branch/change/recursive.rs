@@ -100,9 +100,19 @@ pub(super) fn publish<H: HashKind>(children: &mut Vec<Child<H>>, name: RefName<'
     let store = refs::store::<H>(&child)?;
     let action = if entry.old.is_some() { "Reset to" } else { "Created from" };
     let message = format!("branch: {action} {}", entry.target);
-    let update = refs::Update::Observed { target: entry.target, expected: entry.old };
-    let edit = update.edit(name, Follow::NoDeref, message.as_bytes());
-    refs::publish_with(&child, &*store, &[edit], log, || publish(children, name, log))?;
+    let edit = fori_refs::Edit {
+        name,
+        change: fori_refs::Change::Set(entry.target),
+        expected: entry.old.map_or(fori_refs::Expected::Missing, fori_refs::Expected::Direct),
+        follow: Follow::NoDeref,
+        message: message.as_bytes(),
+    };
+    refs::publish_with(&child, &*store, &[edit], log, || {
+        if in_use(&child, &*store, name.as_bytes())?.is_some() {
+            return Err(Error::invalid("submodule branch became occupied during creation"));
+        }
+        publish(children, name, log)
+    })?;
     entry.repo = child.repo;
     children.push(entry);
     Ok(())

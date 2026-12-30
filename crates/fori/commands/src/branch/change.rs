@@ -189,23 +189,50 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+fn upstream_mark(input: &[u8]) -> Option<&[u8]> {
+    let (branch, selector) = input.split_at(input.iter().rposition(|&b| b == b'@')?);
+    (selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}")).then_some(branch)
+}
+
+fn selected_name<H: HashKind>(
+    records: &[upstream::Tracking<'_>],
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+    prefix: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let head;
+    let short = if matches!(branch, b"" | b"HEAD") {
+        head = store.resolve(RefName::new(b"HEAD")?)?;
+        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
+    } else {
+        branch
+    };
+    let record = upstream::find(records, short).ok_or_else(|| {
+        Error::invalid(format!("no upstream configured for branch '{}'", String::from_utf8_lossy(short)))
+    })?;
+    let target = record.target.as_slice();
+    if target.is_empty() {
+        return Err(Error::invalid(format!(
+            "upstream branch '{}' not stored as a remote-tracking branch",
+            String::from_utf8_lossy(record.merge)
+        )));
+    }
+    if !target.starts_with(prefix) {
+        return Ok(None);
+    }
+    // Branch marks expand to a short spelling, then the command adds its namespace.
+    let name = upstream::short_name(store, target)?;
+    let full = [prefix, name].concat();
+    RefName::new(&full)?;
+    Ok(Some(full))
+}
+
 fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
-    if let Some(pos) = input.iter().rposition(|&b| b == b'@') {
-        let (branch, selector) = input.split_at(pos);
-        if selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}") {
-            let full = match branch {
-                b"" | b"HEAD" => store.resolve(RefName::new(b"HEAD")?)?.name,
-                _ => branch_name(ctx, branch)?,
-            };
-            if let Some(short) = full.strip_prefix(b"refs/heads/")
-                && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-                    .into_iter()
-                    .find(|r| r.branch == short && r.target.starts_with(b"refs/heads/"))
-            {
-                RefName::new(&record.target)?;
-                return Ok(record.target);
-            }
-        }
+    if let Some(branch) = upstream_mark(input)
+        && let Some(full) =
+            selected_name(&upstream::read_with(&ctx.repo.config, store)?, store, branch, b"refs/heads/")?
+    {
+        return Ok(full);
     }
     branch_name(ctx, input)
 }
@@ -267,17 +294,13 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     }
     let full = local_name(ctx, &*store, short)?;
     let name = RefName::new(&full)?;
-    let existing = store.read(name)?.is_some();
-    if existing && !opts.force {
-        return Err(Error::invalid("a branch with that name already exists"));
-    }
-    if existing && let Some((path, _)) = in_use(ctx, &*store, &full)? {
-        return Err(Error::invalid(format!(
-            "cannot force update the branch '{}' used by worktree at '{}'",
-            String::from_utf8_lossy(short),
-            path.display()
-        )));
-    }
+    let before = match store.read(name)? {
+        Some(_) if !opts.force => return Err(Error::invalid("a branch with that name already exists")),
+        Some(first) => Some(protected::Reset::read(ctx, &*store, name, first)?),
+        None => None,
+    };
+    let existing = before.is_some();
+    let input = *short;
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
     let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
@@ -306,7 +329,20 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         refs::Update::Observed { target: id, expected: None }
     };
     let message = [prefix, start].concat();
-    let edit = update.edit(name, Follow::Dereference, &message);
+    let edit = update.edit(name, if existing { Follow::Dereference } else { Follow::NoDeref }, &message);
+    let check = || {
+        if input.windows(2).any(|s| s == b"@{") && local_name(ctx, &*store, input)? != full {
+            return Err(Error::invalid("branch selector changed during creation"));
+        }
+        if let Some(expected) = before {
+            let changed = || Error::invalid("branch changed during force update");
+            let first = store.read(name)?.ok_or_else(changed)?;
+            if protected::Reset::read(ctx, &*store, name, first)? != expected {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    };
     if recurse {
         let mut children = Vec::new();
         let upstream = if opts.track == Mode::None || start.windows(3).any(|part| part == b"...") {
@@ -315,7 +351,10 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
             revision::resolve::<H>(ctx, start)?.name
         };
         recursive::plan(ctx, id, opts, short, upstream.as_deref(), &mut children, 0)?;
-        refs::publish_with(ctx, &*store, &[edit], opts.log, || recursive::publish(&mut children, name, opts.log))?;
+        refs::publish_with(ctx, &*store, &[edit], opts.log, || {
+            check()?;
+            recursive::publish(&mut children, name, opts.log)
+        })?;
         if let Some(plan) = tracking {
             let status = plan.install_branch(ctx, short, opts.quiet)?;
             if status != ExitStatus::Success {
@@ -324,7 +363,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         }
         return recursive::finish(ctx, children, short, opts.quiet);
     }
-    refs::publish_named(ctx, &*store, edit, opts.log)?;
+    refs::publish_named_with(ctx, &*store, edit, opts.log, check)?;
     if let Some(plan) = tracking {
         return plan.install_branch(ctx, short, opts.quiet);
     }
@@ -338,54 +377,40 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut result = ExitStatus::Success;
     let mut names = Vec::new();
     let mut observed = Vec::new();
+    let mut selectors = Vec::new();
     let mut messages = Vec::new();
     let mut sections = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
+    let marks = opts.names.iter().any(|name| upstream_mark(name).is_some());
     let upstreams =
-        if !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
+        if marks || !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
     let mut local = std::collections::BTreeMap::new();
     let mut history = None;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
-        // Expand only a local tracking name. Resolving the revision here would
-        // follow a symbolic branch and could delete its referent instead.
-        let full = if opts.remote && short.windows(2).any(|s| s == b"@{") {
-            // A previous checkout names a local branch, never a remote-tracking branch.
-            if short.starts_with(b"@{-") && short.ends_with(b"}") {
+        let full = if short.windows(2).any(|s| s == b"@{") {
+            let expanded = if let Some(branch) = upstream_mark(short) {
+                selected_name(&upstreams, store, branch, prefix)?
+            } else if !opts.remote {
+                Some(branch_name(ctx, short)?)
+            } else if short.starts_with(b"@{-") && short.ends_with(b"}") {
+                None
+            } else {
+                return Err(Error::unsupported("remote branch selector"));
+            };
+            let Some(full) = expanded else {
                 eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
                 result = ExitStatus::Failure;
                 continue;
-            }
-            let Some(pos) = short.iter().rposition(|&b| b == b'@') else { return Ok(ExitStatus::Usage) };
-            let (branch, selector) = short.split_at(pos);
-            if !selector.eq_ignore_ascii_case(b"@{u}") && !selector.eq_ignore_ascii_case(b"@{upstream}") {
-                return Err(Error::unsupported("remote branch selector"));
-            }
-            let branch = if matches!(branch, b"" | b"HEAD") {
-                head.name.strip_prefix(b"refs/heads/").unwrap_or_default()
-            } else {
-                branch
             };
-            let record = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-                .into_iter()
-                .find(|r| r.branch == branch)
-                .ok_or_else(|| Error::invalid("no upstream configured"))?;
-            let Some(remote) = record.target.strip_prefix(prefix) else {
-                return Err(Error::unsupported("non-remote upstream deletion"));
-            };
-            for other in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/"] {
-                if store.read(RefName::new(&[other, remote].concat())?)?.is_some() {
-                    return Err(Error::unsupported("ambiguous remote branch selector"));
-                }
-            }
-            record.target
-        } else if short.windows(2).any(|s| s == b"@{") {
-            local_name(ctx, store, short)?
+            full
         } else {
             [prefix, short].concat()
         };
+        let input = short;
+        let short = full.strip_prefix(prefix).ok_or_else(|| Error::invalid("invalid branch"))?;
         let name = RefName::for_deletion(&full)?;
         if let Some((path, bisect)) = protected.get(&full)? {
             let reason = if bisect { " for bisect" } else { "" };
@@ -405,7 +430,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 continue;
             }
         };
-        let short = full.strip_prefix(prefix).ok_or_else(|| Error::invalid("invalid branch"))?;
         let broken = RefName::new(&full).is_err();
         if let Target::Direct(id, _) = target
             && !broken
@@ -478,6 +502,9 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         if ctx.repo.config.entries().any(|(_, k, _)| k.rsplitn(2, |&c| c == b'.').nth(1) == Some(&section)) {
             sections.push(section);
         }
+        if input.windows(2).any(|s| s == b"@{") {
+            selectors.push((input, full.clone()));
+        }
         names.push(refs::UnconditionalDelete(full));
         observed.push(target);
     }
@@ -485,6 +512,16 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     if !refs::delete_names(ctx, store, &names, || {
         let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
         let occupied = in_use_batch(ctx, store, &keys)?;
+        let fresh = if marks { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
+        for (input, expected) in selectors {
+            let current = match upstream_mark(input) {
+                Some(branch) => selected_name(&fresh, store, branch, prefix)?,
+                None => Some(branch_name(ctx, input)?),
+            };
+            if current != Some(expected) {
+                return Err(Error::invalid("branch selector changed during deletion"));
+            }
+        }
         for (&merge, expected) in &local {
             if upstream::local_target(&ctx.repo.config, store, merge)? != *expected {
                 return Err(Error::invalid("local upstream changed during branch deletion"));

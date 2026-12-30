@@ -179,11 +179,23 @@ pub(crate) fn dwim_target<H: HashKind>(
 
 // A missing or ambiguous shorthand is a display label, not a path to read inside the repository.
 pub(crate) fn target_id<H: HashKind>(store: &dyn RefStore<H>, target: &[u8]) -> Result<Option<Id<H>>> {
-    let Ok(name) = RefName::new(target) else { return Ok(None) };
-    if !name.is_root() && !target.starts_with(b"refs/") {
-        return Ok(None);
-    }
+    let Some(name) = crate::revision::ref_candidate(target) else { return Ok(None) };
     Ok(store.resolve(name)?.id)
+}
+
+// Non-strict shortening: only higher-priority spellings can shadow this one.
+pub(crate) fn short_name<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
+    use crate::revision::REF_RULES;
+    'rules: for (i, &(prefix, suffix)) in REF_RULES.iter().enumerate().rev() {
+        let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
+        for &(before, after) in &REF_RULES[..i] {
+            if target_id(refs, &[before, short, after].concat())?.is_some() {
+                continue 'rules;
+            }
+        }
+        return Ok(short);
+    }
+    Ok(target)
 }
 
 pub(crate) fn branch_target<H: HashKind>(

@@ -898,6 +898,77 @@ def local_tracking_status(r):
         yield step('status')
 
 
+def branch_mark(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('tag', 'topic', 'HEAD~')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'topic')
+    yield step('branch', '-f', 'main@{u}', 'HEAD~')
+    yield step('branch', '-D', '@{upstream}')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    yield step('branch', '-D', 'main@{u}')
+    yield step('branch', '-f', 'main@{u}', 'HEAD~')
+    yield step('show-ref', '--verify', 'refs/heads/heads/topic', 'refs/heads/topic')
+    yield step('branch', '-D', 'HEAD@{upstream}')
+    r.setup('config', 'branch.main.merge', 'heads/topic')
+    r.setup('tag', '-d', 'topic')
+    yield step('branch', '-f', 'main@{u}', 'HEAD~')
+    yield step('branch', '-D', 'main@{u}')
+    yield step('branch', '-f', 'main@{u}', 'HEAD')
+
+
+def remote_mark(r):
+    seed(r)
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    r.setup('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('tag', 'origin/topic')
+    yield step('branch', '-D', 'main@{u}')
+    yield step('branch', '-rd', 'main@{upstream}')
+    yield step('show-ref', '--verify', 'refs/remotes/origin/topic')
+    r.setup('tag', '-d', 'origin/topic')
+    yield step('branch', '-rd', '@{u}')
+
+
+def short_metadata(r):
+    seed(r)
+    for label in ('config', 'index', 'packed-refs'):
+        r.setup('branch', label)
+        r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/' + label)
+        yield step('symbolic-ref', '--short', 'refs/heads/link')
+        r.setup('tag', label)
+        yield step('symbolic-ref', '--short', 'refs/heads/link')
+
+
+def reset_hooks(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('tag', '--create-reflog', 'label')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('branch', '-f', 'topic', 'HEAD')
+    yield step('tag', '-f', 'label', 'HEAD')
+    yield step('tag', '-d', 'label')
+    yield step('hash-object', 'trace')
+    yield step('reflog', 'show', '--format=%H:%gs', 'topic')
+
+
+def reset_alias(r):
+    seed(r)
+    r.setup('branch', 'dest')
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/dest')
+    r.setup('symbolic-ref', 'refs/heads/topic', 'refs/heads/mid')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('branch', '-f', 'topic', 'HEAD')
+    yield step('symbolic-ref', '--no-recurse', 'refs/heads/topic')
+    yield step('show-ref', '--verify', 'refs/heads/dest')
+
+
 def first_local_upstream(r):
     seed(r)
     r.setup('tag', 'topic')
@@ -1793,6 +1864,11 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tracking-status': tracking_status,
          'names.local-tracking-status': local_tracking_status,
          'names.first-local-upstream': first_local_upstream,
+         'names.branch-mark': branch_mark,
+         'names.remote-mark': remote_mark,
+         'names.reset-hooks': reset_hooks,
+         'names.short-metadata': short_metadata,
+         'names.reset-alias': reset_alias,
          'names.fork-patterns': fork_patterns,
          'names.fork-literal': fork_literal,
          'names.merged-stack': merged_stack,

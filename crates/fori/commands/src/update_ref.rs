@@ -252,31 +252,4 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     }
 }
 
-// Non-strict shortening checks only names that would win DWIM resolution.
-pub(crate) fn shorten<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
-    let rules: [(&[u8], &[u8]); 6] = [
-        (b"", b""),
-        (b"refs/", b""),
-        (b"refs/tags/", b""),
-        (b"refs/heads/", b""),
-        (b"refs/remotes/", b""),
-        (b"refs/remotes/", b"/HEAD"),
-    ];
-    for (i, &(prefix, suffix)) in rules.iter().enumerate().rev() {
-        let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
-        let mut ambiguous = false;
-        for &(earlier, end) in rules.iter().take(i) {
-            let candidate = [earlier, short, end].concat();
-            if let Ok(name) = RefName::new(&candidate)
-                && refs.resolve(name)?.id.is_some()
-            {
-                ambiguous = true;
-                break;
-            }
-        }
-        if !ambiguous {
-            return Ok(short);
-        }
-    }
-    Ok(target)
-}
+pub(crate) use crate::for_each_ref::tracking::short_name as shorten;

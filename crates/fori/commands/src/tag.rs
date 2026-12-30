@@ -374,6 +374,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     let objects = ctx.objects::<H>()?;
     let mut status = ExitStatus::Success;
     let mut deletes = Vec::new();
+    let mut observed = Vec::new();
     let mut output = Vec::new();
     if !opt.delete && opt.names.len() > 2 {
         return Ok(ExitStatus::Usage);
@@ -393,11 +394,12 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             None => None,
         };
         let (new, action) = if opt.delete {
-            if old.is_none() {
+            let Some(id) = old else {
                 eprintln!("error: tag '{}' not found.", String::from_utf8_lossy(tag));
                 status = ExitStatus::Failure;
                 continue;
-            }
+            };
+            observed.push(id);
             deletes.push(refs::UnconditionalDelete(full));
             (None, b"Deleted tag '".as_slice())
         } else {
@@ -425,7 +427,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             }
             let edit = Edit {
                 name,
-                expected: old.map_or(Expected::Missing, Expected::Id),
+                expected: old.map_or(Expected::Missing, Expected::Direct),
                 change: Change::Set(new),
                 follow: Follow::NoDeref,
                 message: &log,
@@ -447,7 +449,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             break;
         }
     }
-    if !refs::delete_names(ctx, &*store, &deletes, || Ok(()))? {
+    // Keep the deletion hook's null old ID, but compare every raw tag under lock.
+    if !refs::delete_names(ctx, &*store, &deletes, || {
+        for (name, expected) in deletes.iter().zip(observed) {
+            if !matches!(store.read(RefName::new(&name.0)?)?, Some(Target::Direct(id, _)) if id == expected) {
+                return Err(Error::invalid("tag changed during deletion"));
+            }
+        }
+        Ok(())
+    })? {
         return Ok(ExitStatus::Failure);
     }
     for message in output {
