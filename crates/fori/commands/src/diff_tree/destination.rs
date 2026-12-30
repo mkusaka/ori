@@ -2,6 +2,7 @@
 use super::{Context, Options};
 use crate::prune_packed::Stamp;
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, RepoPath, Result, Sha256, TempFile};
+use fori_repo::Repository;
 use rustix::fs::OFlags;
 use std::{
     borrow::Cow,
@@ -65,10 +66,10 @@ fn fingerprint(path: &Path, meta: &Metadata) -> Result<Id<Sha256>> {
     Ok(digest.finish())
 }
 
-fn protect(ctx: Option<&Context<'_>>, path: &Path) -> Result<()> {
+fn protect(repo: Option<&Repository>, path: &Path) -> Result<()> {
     RepoPath::new(path.as_os_str().as_bytes().strip_prefix(b"/").unwrap_or_default())?;
-    if let Some(ctx) = ctx {
-        let layout = &ctx.repo.layout;
+    if let Some(repo) = repo {
+        let layout = &repo.layout;
         let (refs, shared) = layout.ref_dirs();
         if path.starts_with(&layout.index_file)
             || [layout.git_dir.as_path(), &layout.common_dir, &layout.objects_dir, refs, shared]
@@ -91,6 +92,10 @@ pub(crate) struct OutputDirectory {
 
 impl OutputDirectory {
     pub(crate) fn prepare(ctx: &Context<'_>, path: &Path) -> Result<Self> {
+        Self::bind(Some(&ctx.repo), path)
+    }
+
+    pub(crate) fn bind(repo: Option<&Repository>, path: &Path) -> Result<Self> {
         let mut requested = path;
         while !requested.try_exists().map_err(|e| Error::io("stat output directory", requested, e))? {
             requested = requested.parent().ok_or_else(|| Error::invalid("missing output ancestor"))?;
@@ -99,7 +104,7 @@ impl OutputDirectory {
         let parent = directory(&root)?;
         let tail = path.strip_prefix(requested).map_err(|_| Error::invalid("invalid output directory"))?;
         if !tail.as_os_str().is_empty() {
-            protect(Some(ctx), &root.join(tail))?;
+            protect(repo, &root.join(tail))?;
         }
         Ok(Self { requested: requested.to_owned(), root, parent, tail: tail.to_owned() })
     }
@@ -108,10 +113,21 @@ impl OutputDirectory {
         !self.tail.as_os_str().is_empty()
     }
 
-    pub(crate) fn create(&mut self) -> Result<()> {
+    pub(crate) fn checked_root(&self) -> Result<&Path> {
         if directory(&self.root)? != self.parent || directory(&self.requested)? != self.parent {
             return Err(Error::invalid("output directory changed"));
         }
+        Ok(&self.root)
+    }
+
+    pub(crate) fn numbered(&self, repo: Option<&Repository>, name: &str) -> Result<PathBuf> {
+        let target = self.checked_root()?.join(name);
+        protect(repo, &target)?;
+        Ok(target)
+    }
+
+    pub(crate) fn create(&mut self) -> Result<()> {
+        self.checked_root()?;
         if !self.initially_missing() {
             return Ok(());
         }
@@ -169,6 +185,10 @@ impl Destination {
     }
 
     pub(crate) fn prepare(ctx: Option<&Context<'_>>, cwd: &Path, name: &[u8]) -> Result<Self> {
+        Self::for_repo(ctx.map(|ctx| &ctx.repo), cwd, name)
+    }
+
+    pub(crate) fn for_repo(repo: Option<&Repository>, cwd: &Path, name: &[u8]) -> Result<Self> {
         if name.is_empty() || name.ends_with(b"/") || name.ends_with(b"/.") {
             return Err(Error::invalid("expected output filename"));
         }
@@ -177,7 +197,7 @@ impl Destination {
         let requested_dir = requested.parent().ok_or_else(|| Error::invalid("missing output directory"))?;
         let dir = requested_dir.canonicalize().map_err(|e| Error::io("resolve output directory", requested_dir, e))?;
         let path = dir.join(leaf);
-        protect(ctx, &path)?;
+        protect(repo, &path)?;
         let parent = directory(&dir)?;
         let original = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 => {
@@ -189,6 +209,16 @@ impl Destination {
             Err(e) => return Err(Error::io("stat output", &path, e)),
         };
         Ok(Self { path, requested_dir: requested_dir.to_owned(), parent, original })
+    }
+
+    pub(crate) fn distinct(&self, other: &Self) -> Result<()> {
+        if self.path == other.path
+            || matches!((&self.original, &other.original),
+            (Some((a, _)), Some((b, _))) if identity(a) == identity(b))
+        {
+            return Err(Error::invalid("output files must be distinct"));
+        }
+        Ok(())
     }
 
     pub(super) fn check_input(&self, input: &Path) -> Result<()> {
@@ -222,7 +252,7 @@ impl Destination {
         Ok(dir)
     }
 
-    fn stage(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
+    fn stage(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<(TempFile, Stamp)> {
         let dir = self.check()?;
         let mode = if self.original.is_some() { FileMode::Private } else { FileMode::Normal };
         let mut temp = TempFile::new(dir, mode)?;
@@ -236,32 +266,48 @@ impl Destination {
         {
             return Err(Error::invalid("output contents changed during comparison"));
         }
-        self.checked_dir()?;
-        if written.nlink() != 1 || !Stamp::from_metadata(&written).matches(temp.path()) {
+        if written.nlink() != 1 {
+            temp.into_closed_path()?;
+            return Err(Error::invalid("shared staged output"));
+        }
+        Ok((temp, Stamp::from_metadata(&written)))
+    }
+
+    fn install(&self, (temp, written): (TempFile, Stamp)) -> Result<()> {
+        if !written.matches(temp.path()) {
             temp.into_closed_path()?;
             return Err(Error::invalid("staged output changed"));
         }
-        if let Some((meta, _)) = &self.original {
-            if !Stamp::from_metadata(meta).matches(&self.path) {
-                return Err(Error::invalid("output changed before publication"));
-            }
-            temp.persist(&self.path)
-        } else {
-            temp.persist_new(&self.path)
-        }
+        self.check()?;
+        if self.original.is_some() { temp.persist(&self.path) } else { temp.persist_new(&self.path) }
+    }
+
+    fn draft(&self, bytes: &[u8]) -> Result<(TempFile, Stamp)> {
+        self.stage(|file| file.write_all(bytes).map_err(|e| Error::io("write output", &self.path, e)))
     }
 
     pub(crate) fn publish(&self, bytes: &[u8]) -> Result<()> {
-        self.stage(|file| file.write_all(bytes).map_err(|e| Error::io("write output", &self.path, e)))
+        self.install(self.draft(bytes)?)
+    }
+
+    pub(crate) fn publish_pair(&self, bytes: &[u8], other: &Self, second: &[u8]) -> Result<()> {
+        // A known conflict or failed write on either side must not expose the first file.
+        other.check()?;
+        let first = self.draft(bytes)?;
+        let last = other.draft(second)?;
+        other.check()?;
+        self.install(first)?;
+        other.install(last)
     }
 
     pub(super) fn diff(&self, opts: &Options, raw: &[u8], patch: &[u8]) -> Result<()> {
         if opts.line_prefix.is_empty() && patch.is_empty() {
             return self.publish(raw);
         }
-        self.stage(|file| {
+        let draft = self.stage(|file| {
             opts.write_output(file, raw)?;
             opts.write_output(file, patch)
-        })
+        })?;
+        self.install(draft)
     }
 }

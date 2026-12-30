@@ -1,11 +1,11 @@
-use crate::{ExitStatus, output_error};
-use fori_core::{Error, Result};
+use crate::{ExitStatus, diff_tree::OutputDirectory, output_error, prune_packed::Stamp};
+use fori_core::{Error, FileMode, Result, TempFile};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) fn messages(input: &[u8], cr: bool, rd: bool, maildir: bool) -> impl Iterator<Item = Vec<u8>> {
@@ -71,14 +71,13 @@ impl Rules {
         path: &Path,
         maildir: bool,
         mut create: impl FnMut() -> Result<W>,
-        close: impl Fn(W) -> io::Result<()>,
+        close: impl Fn(W) -> Result<()>,
     ) -> Result<bool> {
         let mut input = input;
         let mut buf = Vec::new();
         let mut current: Option<BufWriter<W>> = None;
-        let finish = |dest: BufWriter<W>| {
-            close(dest.into_inner().map_err(|e| output_error(e.into_error()))?).map_err(output_error)
-        };
+        let write_error = |e| Error::io("write message from", path, e);
+        let finish = |dest: BufWriter<W>| close(dest.into_inner().map_err(|e| write_error(e.into_error()))?);
         let mut bare = false;
         loop {
             buf.clear();
@@ -113,15 +112,18 @@ impl Rules {
             if !self.cr
                 && let Some(content) = line.strip_suffix(b"\r\n")
             {
-                dest.write_all(content).and_then(|_| dest.write_all(b"\n")).map_err(output_error)?;
+                dest.write_all(content).and_then(|_| dest.write_all(b"\n")).map_err(write_error)?;
             } else {
-                dest.write_all(line).map_err(output_error)?;
+                dest.write_all(line).map_err(write_error)?;
             }
         }
         if let Some(dest) = current {
             finish(dest)?;
         } else if path != Path::new("-") {
             eprintln!("error: empty mbox: '{}'", path.display());
+            if !maildir {
+                eprintln!("error: cannot split patches from {}", path.display());
+            }
             return Ok(false);
         }
         Ok(true)
@@ -175,7 +177,55 @@ pub(crate) fn maildir_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
 fn bad() -> Error {
     Error::invalid("invalid mailsplit arguments")
 }
-pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+// Keep one draft per active message. A blocked reader must never expose a
+// partial numbered file or resume writing into a draft changed by a peer.
+struct Message {
+    target: PathBuf,
+    file: Option<TempFile>,
+    stamp: Stamp,
+}
+
+impl Message {
+    fn check(&mut self) -> io::Result<()> {
+        if let Some(file) = &self.file
+            && self.stamp.matches(file.path())
+        {
+            return Ok(());
+        }
+        if let Some(file) = self.file.take() {
+            file.into_closed_path().map_err(io::Error::other)?;
+        }
+        Err(io::Error::other("staged message changed"))
+    }
+
+    fn finish(mut self, dir: &OutputDirectory) -> Result<()> {
+        self.check().map_err(|e| Error::io("check message", &self.target, e))?;
+        let file = self.file.ok_or_else(|| Error::invalid("missing staged message"))?;
+        dir.checked_root()?;
+        file.persist_new(&self.target)
+    }
+}
+
+impl Write for Message {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("missing staged message"))?;
+        let n = file.write(bytes)?;
+        self.stamp = Stamp::from_metadata(&file.file().metadata()?);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()
+    }
+}
+
+pub(super) fn run(
+    repo: Option<&fori_repo::Repository>,
+    cwd: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+) -> Result<ExitStatus> {
     let mut rules = Rules::default();
     let mut width = 4;
     let mut start = 0usize;
@@ -192,10 +242,13 @@ pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<
             b"--mboxrd" => rules.rd = true,
             [b'-', b'o', name @ ..] if !name.is_empty() => dir = Some(OsStr::from_bytes(name)),
             [b'-', b'd', n @ ..] => {
-                width = crate::revision::number(n)?;
-                if !(3..10).contains(&width) {
-                    return Err(bad());
-                }
+                let n = n.trim_ascii_start();
+                let n = n.strip_prefix(b"+").unwrap_or(n);
+                let end = n.iter().position(|b| !b.is_ascii_digit()).unwrap_or(n.len());
+                let Ok(value @ 3..=9) = crate::revision::number(&n[..end]) else {
+                    return crate::help::usage_error(b"mailsplit");
+                };
+                width = value;
             }
             [b'-', b'f', n @ ..] => {
                 start = crate::revision::number(n)?;
@@ -203,41 +256,62 @@ pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<
                     return Err(bad());
                 }
             }
-            [b'-', ..] => return Err(Error::unsupported("mailsplit option")),
+            [b'-', ..] => return Err(Error::invalid(format!("unknown option: {}", arg.to_string_lossy()))),
             _ => break,
         }
         files = rest;
     }
     let dir = if let Some(d) = dir {
-        cwd.join(d)
+        Path::new(d)
     } else {
-        let (d, rest) = files.split_last().ok_or_else(bad)?;
-        if rest.len() > 1 {
-            return Err(bad());
-        }
+        let Some((d, rest)) = files.split_last().filter(|(_, rest)| rest.len() <= 1) else {
+            return crate::help::usage_error(b"mailsplit");
+        };
         files = rest;
-        cwd.join(d)
+        Path::new(d)
     };
+    let folder = OutputDirectory::bind(repo, &cwd.join(dir))?;
     let mut next = start;
     let mut create = || {
         next = next.checked_add(1).ok_or_else(bad)?;
-        let name = dir.join(format!("{next:0width$}"));
-        File::create_new(&name).map_err(|e| Error::io("create message", name, e))
+        let name = format!("{next:0width$}");
+        let failure = |reason: &str| Error::invalid(format!("unable to create '{}/{}': {reason}", dir.display(), name));
+        if folder.initially_missing() {
+            return Err(failure("No such file or directory"));
+        }
+        let target = folder.numbered(repo, &name)?;
+        match target.symlink_metadata() {
+            Ok(_) => return Err(failure("File exists")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("stat message", target, e)),
+        }
+        let file = TempFile::new(folder.checked_root()?, FileMode::Normal)?;
+        let stamp = Stamp::from_metadata(&file.file().metadata().map_err(|e| Error::io("stat message", &target, e))?);
+        Ok(Message { target, file: Some(file), stamp })
     };
+    let finish = |message: Message| message.finish(&folder);
     let stdin = [OsString::from("-")];
     for name in if files.is_empty() { &stdin[..] } else { files } {
         let path = cwd.join(name);
         if name == "-" {
-            if !rules.read(io::stdin().lock(), Path::new("-"), false, &mut create, fori_core::close)? {
+            if !rules.read(io::stdin().lock(), Path::new("-"), false, &mut create, finish)? {
                 return Ok(ExitStatus::Failure);
             }
             continue;
         }
-        let maildir = path.is_dir();
+        let maildir = match path.metadata() {
+            Ok(meta) => meta.is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                eprintln!("error: cannot stat {}: No such file or directory", name.to_string_lossy());
+                return Ok(ExitStatus::Failure);
+            }
+            Err(e) => return Err(Error::io("stat mailbox", name, e)),
+        };
         let paths = if maildir { maildir_paths(&path)? } else { vec![path] };
         for file in paths {
             let input = File::open(&file).map_err(|e| Error::io("open mbox", &file, e))?;
-            if !rules.read(BufReader::new(input), &file, maildir, &mut create, fori_core::close)? {
+            let display = if maildir { file.strip_prefix(cwd).unwrap_or(&file) } else { Path::new(name) };
+            if !rules.read(BufReader::new(input), display, maildir, &mut create, finish)? {
                 return Ok(ExitStatus::Failure);
             }
         }

@@ -197,6 +197,104 @@ def output_guard(repo, client):
     repo.setup('fsck', '--full', '--strict')
 
 
+LETTER = b'From abc Mon Sep 17 00:00:00 2001\nSubject: new\n\nbody\n---\n+new\n'
+
+
+def mailinfo_peers(repo, client):
+    for leaf in ('message', 'patch'):
+        for action in ('edit', 'replace', 'remove', 'create', 'link', 'symlink', 'parent'):
+            folder = repo.root / f'{leaf}-{action}'
+            folder.mkdir()
+            path = folder / leaf
+            for name in ('message', 'patch'):
+                if name != leaf or action != 'create':
+                    (folder / name).write_bytes(b'old bytes')
+            read, write = os.pipe()
+            with os.fdopen(read, 'rb') as reader, subprocess.Popen(
+                [client, 'mailinfo', folder / 'message', folder / 'patch'], cwd=repo.root, env=repo.env,
+                stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as child, os.fdopen(write, 'wb') as writer:
+                writer.write(LETTER)
+                writer.flush()
+                consumed(reader, child)
+                if action == 'parent':
+                    folder.rename(repo.root / (folder.name + '-old'))
+                    folder.mkdir()
+                if action in ('remove', 'replace', 'symlink'):
+                    path.unlink()
+                if action == 'link':
+                    os.link(path, folder / 'alias')
+                elif action == 'symlink':
+                    (folder / 'peer').write_bytes(b'peer bytes')
+                    path.symlink_to('peer')
+                elif action != 'remove':
+                    path.write_bytes(b'peer edit')
+                before = repo.state(raw=True)
+                writer.close()
+                out, err = child.communicate(timeout=10)
+                assert child.returncode == 128 and not out and err and b'not supported' not in err, (leaf, action, err)
+                assert before == repo.state(raw=True), (leaf, action)
+    repo.write('old', b'keep')
+    (repo.root / 'alias').symlink_to('old')
+    for first, second in [('old', './old'), ('old', 'alias'), ('old', 'missing/patch'),
+                          ('old', '.git/HEAD'), ('.git/index', 'old'), ('new', './new')]:
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['mailinfo', first, second], LETTER)
+        assert code == 128 and not out and err and before == repo.state(raw=True), (first, second, err)
+
+
+def split_peers(repo, client):
+    for action in ('create', 'parent', 'edit-draft', 'replace-draft', 'link-draft', 'kill', 'finish'):
+        folder = repo.root / action
+        folder.mkdir()
+        path = folder / '0002'
+        read, write = os.pipe()
+        with os.fdopen(read, 'rb') as reader, subprocess.Popen(
+            [client, 'mailsplit', '-o' + action], cwd=repo.root, env=repo.env,
+            stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child, os.fdopen(write, 'wb') as writer:
+            # The next read proves the second envelope was processed, not just buffered.
+            writer.write(LETTER * 2 + b'x' * 16384 + b'\n')
+            writer.flush()
+            consumed(reader, child)
+            writer.write(b'end\n')
+            writer.flush()
+            consumed(reader, child)
+            assert (folder / '0001').read_bytes() == LETTER and not path.exists(), action
+            if action == 'kill':
+                child.kill()
+            elif action == 'parent':
+                folder.rename(repo.root / 'moved')
+                folder.mkdir()
+                path.write_bytes(b'peer')
+            elif action == 'create':
+                path.write_bytes(b'peer')
+            elif action.endswith('-draft'):
+                draft, = folder.glob('tmp_fori_*')
+                if action == 'replace-draft':
+                    draft.unlink()
+                if action == 'link-draft':
+                    os.link(draft, folder / 'alias')
+                else:
+                    draft.write_bytes(b'peer')
+                prior = draft.read_bytes()
+            writer.close()
+            out, err = child.communicate(timeout=10)
+            if action == 'finish':
+                assert (child.returncode, out, err) == (0, b'2\n', b'')
+                assert path.read_bytes() == LETTER + b'x' * 16384 + b'\nend\n'
+            elif action == 'kill':
+                assert child.returncode < 0 and not out and not path.exists()
+            else:
+                assert child.returncode == 128 and not out and err, (action, out, err)
+                if action.endswith('-draft'):
+                    assert not path.exists() and draft.read_bytes() == prior, action
+                else:
+                    assert path.read_bytes() == b'peer', action
+        if action in ('create', 'finish'):
+            assert not list(folder.glob('tmp_fori_*'))
+
+
 def empty_markers(repo, client):
     from scenarios.patches import option_changes
     option_changes(repo)
@@ -439,6 +537,8 @@ if __name__ == '__main__':
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        mailinfo_peers(Repo(Path(directory) / 'info', args.upstream, 'sha1-files'), client)
+        split_peers(Repo(Path(directory) / 'split', args.upstream, 'sha256-reftable'), client)
         for kind in ('sha1-files', 'sha256-reftable'):
             empty_markers(Repo(Path(directory) / f'markers-{kind}', args.upstream, kind), client)
         for trailing in (False, True):
