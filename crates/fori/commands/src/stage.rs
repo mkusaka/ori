@@ -60,9 +60,67 @@ pub(super) fn needs_merge<H: HashKind>(out: &mut dyn std::io::Write, index: &Ima
     Ok(())
 }
 
+// Git follows index symlinks. Do not wait for a writer if a peer substitutes a FIFO.
+fn open_index(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    Ok(File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?))
+}
+
 fn read_shared<H: HashKind>(index: &Path, id: Id<H>) -> Result<Vec<u8>> {
     let path = index.with_file_name(format!("sharedindex.{id}"));
-    std::fs::read(&path).map_err(|e| Error::io("read shared index", path, e))
+    let err = |e| Error::io("read shared index", &path, e);
+    let file = open_index(&path).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err(Error::invalid("shared index is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(meta.len()).read_to_end(&mut bytes).map_err(err)?;
+    Ok(bytes)
+}
+
+/// Keep the physical input alive even when a plan replaces its logical image.
+pub(crate) struct IndexBase(Option<(File, Metadata)>);
+
+impl IndexBase {
+    pub(crate) fn verify(path: &Path, before: &Metadata, original: &[u8]) -> Result<Self> {
+        let err = |e| Error::io("verify index", path, e);
+        let changed = || Error::invalid("index changed during preflight");
+        if !before.is_file() || before.len() != original.len() as u64 {
+            return Err(changed());
+        }
+        let mut file = open_index(path).map_err(err)?;
+        if !same(before, &file.metadata().map_err(err)?) {
+            return Err(changed());
+        }
+        // Revalidate every byte under the lock, but do not issue hundreds
+        // of small reads for a large index. Keep the scratch off the stack.
+        let mut buf = vec![0; original.len().clamp(1, 256 * 1024)];
+        for chunk in original.chunks(buf.len()) {
+            let out = buf.get_mut(..chunk.len()).ok_or_else(changed)?;
+            file.read_exact(out).map_err(err)?;
+            if out != chunk {
+                return Err(changed());
+            }
+        }
+        if !same(before, &file.metadata().map_err(err)?) || !same(before, &path.metadata().map_err(err)?) {
+            return Err(changed());
+        }
+        Ok(Self(Some((file, before.clone()))))
+    }
+
+    pub(crate) fn check(&self, target: &Path) -> Result<()> {
+        match (&self.0, target.symlink_metadata()) {
+            (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            (Some(pin), Ok(m)) if m.is_file() && same(&pin.1, &m) => Ok(()),
+            (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("inspect index", target, e)),
+            _ => Err(Error::invalid("index changed while locked")),
+        }
+    }
+
+    pub(crate) fn absent(&self) -> bool {
+        self.0.is_none()
+    }
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {
@@ -116,28 +174,14 @@ impl<H: HashKind> Snapshot<H> {
         Ok(Some(rules))
     }
     pub(super) fn unchanged(&self, path: &Path) -> bool {
+        self.pin(path).is_some()
+    }
+
+    pub(crate) fn pin(&self, path: &Path) -> Option<IndexBase> {
         let Some(before) = &self.metadata else {
-            return matches!(path.try_exists(), Ok(false));
+            return matches!(path.try_exists(), Ok(false)).then_some(IndexBase(None));
         };
-        let Ok(mut file) = File::open(path) else {
-            return false;
-        };
-        if !file.metadata().is_ok_and(|m| same(before, &m)) {
-            return false;
-        }
-        // Revalidate every byte under the lock, but do not issue hundreds
-        // of small reads for a large index. Keep the scratch off the stack.
-        let original = self.index.original_bytes();
-        let mut buf = vec![0; original.len().clamp(1, 256 * 1024)];
-        for chunk in original.chunks(buf.len()) {
-            let Some(out) = buf.get_mut(..chunk.len()) else {
-                return false;
-            };
-            if file.read_exact(out).is_err() || out != chunk {
-                return false;
-            }
-        }
-        file.metadata().is_ok_and(|m| same(before, &m)) && path.metadata().is_ok_and(|m| same(before, &m))
+        IndexBase::verify(path, before, self.index.original_bytes()).ok()
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
@@ -189,7 +233,7 @@ impl<H: HashKind> Snapshot<H> {
         let _region = fori_core::trace::region_path("index", "do_read_index", Some(path));
         let err = |e| Error::io("read index", path, e);
         for _ in 0..3 {
-            let mut file = match File::open(path) {
+            let mut file = match open_index(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Ok(Self {

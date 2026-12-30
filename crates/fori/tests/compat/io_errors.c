@@ -69,6 +69,7 @@ static int event(const char *op, const char *path) {
     return 0;
 }
 
+static void gate(const char *, const char *);
 static int descriptor(const char *op, int fd) {
     int saved = errno;
     struct stat st;
@@ -93,6 +94,7 @@ static int descriptor(const char *op, int fd) {
     if (n < 0 || n == sizeof path) _exit(125);
     path[n] = 0;
 #endif
+    if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;

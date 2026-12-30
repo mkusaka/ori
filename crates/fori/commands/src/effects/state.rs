@@ -193,15 +193,29 @@ pub(crate) fn commit<H: HashKind>(
     state: CommitState<'_, H>,
 ) -> Result<()> {
     state.before_move(store)?;
+    // The prepared hook can still veto. Only the post-commit callback consumes the index.
+    let candidate = std::cell::RefCell::new(candidate);
+    let check_index = || {
+        if let Some(index) = candidate.borrow().as_ref() {
+            index.check(ctx)?;
+        }
+        Ok(())
+    };
+    check_index()?;
     let edits = [edit];
     let proposal = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
     proposal.apply(
         store,
-        || state.before_move(store),
         || {
+            state.before_move(store)?;
+            check_index()
+        },
+        || {
+            check_index()?;
+            let candidate = candidate.take();
             state.finish(ctx, store, committer, candidate.is_some())?;
             if let Some(index) = candidate {
-                index.publish()?;
+                index.publish(ctx)?;
             }
             Ok(())
         },
