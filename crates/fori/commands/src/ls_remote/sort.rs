@@ -1,12 +1,12 @@
-//! Sort advertised fields without reading object bodies. Resolve local display policy before comparing.
+//! Sort advertisements locally. Only dereferenced keys need tag bodies.
 use super::Row;
 use crate::revision;
-use fori_core::{Error, Format, HashKind, Id, Reason, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_refs::{Next, Query, RefName, RefPage};
 use fori_repo::{Config, Layout};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 #[derive(PartialEq)]
@@ -24,6 +24,7 @@ enum Field {
 
 pub(super) struct Key {
     field: Field,
+    deref: bool,
     reverse: bool,
     version: bool,
     right: bool,
@@ -113,7 +114,8 @@ impl Key {
             _ if object => return Err(Error::unsupported("ls-remote sort key")),
             _ => return Err(Error::invalid(format!("unknown field name: {}", String::from_utf8_lossy(field)))),
         };
-        if field.starts_with(b"*") {
+        let deref = field.starts_with(b"*");
+        if deref && !repository {
             return Err(Error::unsupported("ls-remote sort key"));
         }
         let arg = if matches!(kind, Field::Size | Field::Disk) { &[][..] } else { arg };
@@ -159,11 +161,11 @@ impl Key {
         } else {
             return Err(Error::invalid(format!(
                 "unrecognized %({}) argument: {}",
-                String::from_utf8_lossy(atom),
+                String::from_utf8_lossy(&field[..atom.len() + usize::from(deref)]),
                 String::from_utf8_lossy(arg)
             )));
         };
-        Ok(Self { field: kind, reverse: raw.starts_with(b"-"), version: version.is_some(), right, strip, short })
+        Ok(Self { field: kind, deref, reverse: raw.starts_with(b"-"), version: version.is_some(), right, strip, short })
     }
 
     fn name<'a, H: HashKind>(&self, row: &Row<H>, arena: &'a [u8], local: &Local<'a>) -> &'a [u8] {
@@ -274,7 +276,7 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
         0
     };
     let mut minimum = H::LEN * 2;
-    for key in keys {
+    for key in keys.iter_mut() {
         if matches!(key.field, Field::Object)
             && let Some(width) = &mut key.short
         {
@@ -286,6 +288,9 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
         }
     }
     let Some(store) = store else { return Ok(()) };
+    if !keys.iter().any(|k| k.field == Field::Object && !k.deref && k.short.is_some()) {
+        return Ok(());
+    }
     let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
     let mut widths = vec![0; ids.len()];
     store.abbreviations(&ids, minimum, &mut widths)?;
@@ -296,10 +301,85 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
 }
 
 struct Metadata<H: HashKind> {
-    kind: &'static [u8],
+    kind: Option<ObjectKind>,
     size: u64,
     disk: u64,
     base: Id<H>,
+    peeled: Option<Id<H>>,
+    width: usize,
+}
+
+struct Objects<H: HashKind> {
+    store: fori_odb::ObjectStore<H>,
+    replacements: fori_history::Overrides<H>,
+    header: bool,
+    storage: bool,
+    deref: bool,
+    scratch: Vec<u8>,
+    cache: HashMap<Id<H>, Metadata<H>>,
+}
+
+impl<H: HashKind> Objects<H> {
+    // Unlike a physical peel, every link can have a local replacement. Keep
+    // logical IDs for *objectname and verify declared types even on cache hits.
+    fn load(&mut self, id: Id<H>, depth: usize) -> Result<()> {
+        if self.cache.contains_key(&id) {
+            return Ok(());
+        }
+        if depth == 64 {
+            return Err(Error::invalid("bad tag"));
+        }
+        let physical = self.replacements.resolve(id)?;
+        let (kind, size) = if self.header {
+            let (kind, size) = self.store.header(&physical)?;
+            (Some(kind), size)
+        } else {
+            (None, 0)
+        };
+        let peeled = if self.deref && kind == Some(ObjectKind::Tag) {
+            if self.store.read(&physical, &mut self.scratch)? != ObjectKind::Tag {
+                return Err(Error::invalid("bad tag"));
+            }
+            let tag = fori_history::Tag::<H>::parse(&self.scratch)?;
+            let (next, declared) = (tag.target, tag.kind);
+            self.load(next, depth + 1).map_err(|e| match e.reason() {
+                Reason::Missing(_) => Error::invalid("bad tag"),
+                _ => e,
+            })?;
+            let target = &self.cache[&next];
+            if target.kind != Some(declared) {
+                return Err(Error::invalid("bad tag"));
+            }
+            Some(target.peeled.unwrap_or(next))
+        } else {
+            None
+        };
+        let (disk, base) = if self.storage { self.store.storage(&physical)? } else { (0, Id::null()) };
+        self.cache.insert(id, Metadata { kind, size, disk, base, peeled, width: 0 });
+        Ok(())
+    }
+}
+
+// A batch of abbreviated targets needs all IDs before sorting. Visit leaves
+// in merge comparison order: in a triple the right pair is compared first.
+fn visit_pairs<T>(rows: &[T], visit: &mut impl FnMut(&T) -> Result<()>) -> Result<()> {
+    match rows {
+        [a, b, c] => {
+            visit(b)?;
+            visit(c)?;
+            visit(a)
+        }
+        [a, b] => {
+            visit(a)?;
+            visit(b)
+        }
+        [] | [_] => Ok(()),
+        _ => {
+            let (left, right) = rows.split_at(rows.len() / 2);
+            visit_pairs(left, visit)?;
+            visit_pairs(right, visit)
+        }
+    }
 }
 
 // ref-filter populates all requested atoms on first comparison, even secondary keys.
@@ -310,41 +390,43 @@ fn sort_objects<H: HashKind>(
     arena: &[u8],
     mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>) -> Ordering,
 ) -> Result<()> {
-    let header = keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size));
-    let storage = keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base));
-    let local = if ctx.repo.layout.format == H::FORMAT {
-        Some((ctx.objects::<H>()?, crate::ranges::display_overrides::<H>(ctx)?))
-    } else {
-        None
+    let deref = keys.iter().any(|k| k.deref);
+    let missing = |row: &Row<H>| {
+        Error::invalid(format!("missing object {} for {}", row.id, String::from_utf8_lossy(&arena[row.name.clone()])))
     };
-    let read = |row: &Row<H>| -> Result<Metadata<H>> {
-        let missing = || {
-            Error::invalid(format!(
-                "missing object {} for {}",
-                row.id,
-                String::from_utf8_lossy(&arena[row.name.clone()])
-            ))
-        };
-        let Some((store, replacements)) = &local else { return Err(missing()) };
-        let id = replacements.resolve(row.id)?;
-        let diagnose = |e: Error| if matches!(e.reason(), Reason::Missing(_)) { missing() } else { e };
-        let (kind, size) = if header {
-            let (kind, size) = store.header(&id).map_err(diagnose)?;
-            (kind.name().as_bytes(), size)
-        } else {
-            (&[][..], 0)
-        };
-        let (disk, base) = if storage { store.storage(&id).map_err(diagnose)? } else { (0, Id::null()) };
-        Ok(Metadata { kind, size, disk, base })
+    if ctx.repo.layout.format != H::FORMAT {
+        return visit_pairs(rows, &mut |row| Err(missing(row)));
+    }
+    let mut objects = Objects {
+        store: ctx.objects::<H>()?,
+        replacements: crate::ranges::display_overrides(ctx)?,
+        header: deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
+        storage: keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base)),
+        deref,
+        scratch: Vec::new(),
+        cache: HashMap::new(),
     };
-    let mut cache = HashMap::new();
-    merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
-        for row in [a, b] {
-            if let Entry::Vacant(entry) = cache.entry(row.id) {
-                entry.insert(read(row)?);
+    let read = |objects: &mut Objects<H>, row: &Row<H>| -> Result<()> {
+        objects.load(row.id, 0).map_err(|e| match e.reason() {
+            Reason::Missing(_) => missing(row),
+            _ => e,
+        })
+    };
+    if let Some(min) = keys.iter().filter(|k| k.deref && k.field == Field::Object).filter_map(|k| k.short).min() {
+        visit_pairs(rows, &mut |row| read(&mut objects, row))?;
+        let ids: Vec<_> = objects.cache.values().filter_map(|v| v.peeled).collect();
+        let mut widths = vec![0; ids.len()];
+        objects.store.abbreviations(&ids, min, &mut widths)?;
+        for (id, width) in ids.into_iter().zip(widths) {
+            if let Some(target) = objects.cache.get_mut(&id) {
+                target.width = width;
             }
         }
-        Ok(compare(a, b, &cache))
+    }
+    merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
+        read(&mut objects, a)?;
+        read(&mut objects, b)?;
+        Ok(compare(a, b, &objects.cache))
     })
 }
 
@@ -386,6 +468,7 @@ pub(super) fn apply<H: HashKind>(
         }
     }
     let mut suffixes = None;
+    let mut suffixed = (Vec::new(), Vec::new());
     let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
         for key in keys.iter().rev() {
@@ -397,22 +480,48 @@ pub(super) fn apply<H: HashKind>(
                     left.cmp(right)
                 }
             };
+            let target = |row: &Row<H>| if key.deref { cache[&row.id].peeled } else { Some(row.id) };
+            let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
-                Field::Kind => bytes(cache[&a.id].kind, cache[&b.id].kind),
+                Field::Kind => {
+                    let kind = |row| metadata(row).and_then(|m| m.kind).map_or(&[][..], |k| k.name().as_bytes());
+                    bytes(kind(a), kind(b))
+                }
                 Field::Size | Field::Disk => {
-                    let size = |m: &Metadata<H>| if key.field == Field::Disk { m.disk } else { m.size };
-                    let (x, y) = (size(&cache[&a.id]), size(&cache[&b.id]));
-                    if key.version { bytes(x.to_string().as_bytes(), y.to_string().as_bytes()) } else { x.cmp(&y) }
+                    let size = |row| metadata(row).map(|m| if key.field == Field::Disk { m.disk } else { m.size });
+                    let (x, y) = (size(a), size(b));
+                    // Missing numeric atoms compare as zero, but render as empty strings.
+                    if key.version {
+                        let text = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_default();
+                        bytes(text(x).as_bytes(), text(y).as_bytes())
+                    } else {
+                        x.unwrap_or(0).cmp(&y.unwrap_or(0))
+                    }
                 }
                 Field::Object | Field::Base => {
-                    let id = |r: &Row<H>| if key.field == Field::Base { cache[&r.id].base } else { r.id };
+                    let id = |row| if key.field == Field::Base { metadata(row).map(|m| m.base) } else { target(row) };
                     let (x, y) = (id(a), id(b));
                     if key.short.is_none() && !key.version {
                         x.cmp(&y)
                     } else {
                         let min = key.short.unwrap_or(H::LEN * 2);
-                        bytes(&x.hex().as_bytes()[..min.max(a.width)], &y.hex().as_bytes()[..min.max(b.width)])
+                        let width = |row: &Row<H>| {
+                            min.max(if key.deref { metadata(row).map_or(0, |m| m.width) } else { row.width })
+                        };
+                        let (x, y) = (x.map(|id| id.hex()), y.map(|id| id.hex()));
+                        bytes(
+                            x.as_ref().map_or(&[], |h| &h.as_bytes()[..width(a)]),
+                            y.as_ref().map_or(&[], |h| &h.as_bytes()[..width(b)]),
+                        )
                     }
+                }
+                Field::Name | Field::Symref if key.deref => {
+                    for (buf, row) in [(&mut suffixed.0, a), (&mut suffixed.1, b)] {
+                        buf.clear();
+                        buf.extend_from_slice(key.name(row, arena, &local));
+                        buf.extend_from_slice(b"^{}");
+                    }
+                    bytes(&suffixed.0, &suffixed.1)
                 }
                 _ => bytes(key.name(a, arena, &local), key.name(b, arena, &local)),
             };
@@ -423,7 +532,7 @@ pub(super) fn apply<H: HashKind>(
         arena[a.name.clone()].cmp(&arena[b.name.clone()])
     };
     if let Some(ctx) = ctx
-        && keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base))
+        && keys.iter().any(|k| k.deref || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base))
     {
         return sort_objects(ctx, keys, rows, arena, compare);
     }

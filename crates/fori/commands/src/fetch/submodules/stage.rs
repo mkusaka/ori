@@ -3,7 +3,7 @@ use super::{
     fetch_head, receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
-    map::{Entry, Listing},
+    map::{Entry, Listing, Tags},
     updates::{Action, Decided, Publication, RemoteHead},
 };
 use effects::claim::Claimed;
@@ -116,7 +116,7 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_, H>,
-    peer: transfer::source::Peer,
+    mut peer: transfer::source::Peer,
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
@@ -143,6 +143,17 @@ pub(super) fn prepare<H: HashKind>(
     scratch.packs()?;
     let store = staged_store::<H>(ctx, &scratch)?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
+    if specs.is_empty() && !remote.merge.is_empty() {
+        transfer::server::fetch_prefixes::<H>(
+            &mut peer,
+            &specs,
+            &configured,
+            &remote.merge,
+            opts.tags != Tags::None,
+            follow.is_some(),
+        )
+        .map_err(transfer::transport_error)?;
+    }
     let (list, session) = Listing::<H>::read(peer)?;
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));

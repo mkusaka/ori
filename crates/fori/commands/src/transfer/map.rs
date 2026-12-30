@@ -323,10 +323,9 @@ fn excluded(specs: &[Spec<'_>], name: &[u8]) -> bool {
 
 // Git refs.c: ref_rev_parse_rules. Advertisement order is not precedence.
 fn precedence(name: &[u8], src: &[u8]) -> Option<usize> {
-    [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"]
+    crate::revision::REF_RULES
         .iter()
-        .position(|p| name.strip_prefix(*p) == Some(src))
-        .or_else(|| (name.strip_prefix(b"refs/remotes/")?.strip_suffix(b"/HEAD")? == src).then_some(5))
+        .position(|&(prefix, suffix)| name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) == Some(src))
 }
 
 impl<'a, H: HashKind> Plan<'a, H> {
@@ -416,21 +415,31 @@ impl<'a, H: HashKind> Plan<'a, H> {
     ) -> Result<Self> {
         let mut plan = Self::default();
         let specs = if explicit.is_empty() { configured } else { explicit };
-        // Git builtin/fetch.c:add_merge_config resolves each branch.merge,
-        // including short names in multi-head (octopus) configurations.
-        let merges: Vec<_> = remote.merge.iter().filter_map(|name| list.resolve(name)).collect();
+        // add_merge_config matches the first configured row before applying
+        // exclusions. Only unmatched merge names use advertisement precedence.
+        let mut pending: HashSet<_> = remote.merge.iter().copied().collect();
+        let mut merge_entry = |name: &[u8], first: bool| {
+            if !explicit.is_empty() || (first && !remote.has_merge) {
+                return Entry::Merge;
+            }
+            let before = pending.len();
+            if before != 0 {
+                for &(prefix, suffix) in crate::revision::REF_RULES {
+                    if let Some(short) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) {
+                        pending.remove(short);
+                    }
+                }
+            }
+            if pending.len() != before { Entry::Merge } else { Entry::Other }
+        };
         for (i, &spec) in specs.iter().enumerate() {
             if spec.mode == Mode::Exclude {
                 continue;
             }
             if let Some(id) = Id::<H>::from_hex(spec.source) {
+                let entry = merge_entry(spec.source, i == 0);
                 if !excluded(specs, spec.source) {
-                    plan.add(
-                        spec,
-                        spec.source,
-                        id,
-                        if !explicit.is_empty() || i == 0 { Entry::Merge } else { Entry::Other },
-                    )?;
+                    plan.add(spec, spec.source, id, entry)?;
                 }
                 continue;
             }
@@ -449,11 +458,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {
                     continue;
                 }
-                let merge = !explicit.is_empty()
-                    || merges.iter().any(|target| target.name == tip.name)
-                    || (i == 0 && !spec.wildcard() && !remote.has_merge);
+                let entry = merge_entry(tip.name, i == 0 && !spec.wildcard());
                 if !excluded(specs, tip.name) {
-                    plan.add(spec, tip.name, tip.id, if merge { Entry::Merge } else { Entry::Other })?;
+                    plan.add(spec, tip.name, tip.id, entry)?;
                 }
                 if !spec.wildcard() {
                     break;
@@ -461,8 +468,12 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
         }
         if explicit.is_empty() {
-            for tip in merges {
-                if !plan.rows.iter().any(|row| row.source == tip.name) && !excluded(specs, tip.name) {
+            for &name in &remote.merge {
+                if pending.remove(name)
+                    && let Some(tip) = list.resolve(name)
+                    && !plan.rows.iter().any(|row| row.source == tip.name)
+                    && !excluded(specs, tip.name)
+                {
                     plan.add(Spec::fetch(tip.name)?, tip.name, tip.id, Entry::Merge)?;
                 }
             }
