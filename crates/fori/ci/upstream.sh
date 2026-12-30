@@ -7,6 +7,9 @@ export ORI_WORK="$HOME/fori-work" ORI_GIT_SRC="$RUNNER_TEMP/git-src"
 FORI_GIT=$ORI_WORK/upstream-install/bin/git
 verify() {
   local helpers version
+  if [[ $OSTYPE == darwin* ]]; then
+    python3 -B compat/upstream/mac_libraries.py "$FORI_GIT"
+  fi
   "$FORI_GIT" version --build-options
   version=$("$FORI_GIT" version)
   if [[ $version != "git version ${tag#v}" ]]; then
@@ -28,8 +31,8 @@ if [[ ${1:-} == --verify ]]; then
   exit
 fi
 if [[ $OSTYPE == darwin* ]]; then
-  # Git prefers this libiconv to the transliterating one of the system.
-  for dep in gettext libiconv pcre2 openssl@3; do
+  # Only the build needs PCRE2; the TLS test fixtures use the OpenSSL command.
+  for dep in pcre2 openssl@3; do
     brew list --versions "$dep" || brew install "$dep"
   done
 else

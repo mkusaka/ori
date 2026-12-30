@@ -82,6 +82,9 @@ fi
 if [[ $1 == pack* ]]; then
   if [[ $1 == *-bench* ]]; then
     tar -cf "$archive" -C crates/fori "${files[@]}"
+    if [[ $RUNNER_OS == macOS ]]; then
+      python3 -B "$(dirname "$0")/../../../compat/upstream/mac_libraries.py" --archive "$archive"
+    fi
     echo "digest=$digest" >> "$GITHUB_OUTPUT"
   else
     bash "$(dirname "$0")/archive.sh" pack "$archive" client -C crates/fori "${files[@]}"

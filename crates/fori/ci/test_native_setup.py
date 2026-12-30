@@ -38,6 +38,7 @@ PATH=$HOME
 OSTYPE=$PLATFORM
 sudo() { echo "$*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
 brew() { echo "brew $*"; }
+python3() { echo "python3 $*"; }
 . crates/fori/ci/upstream.sh
 '''
             command = ['bash', '-c', script, 'setup']
@@ -65,11 +66,44 @@ brew() { echo "brew $*"; }
 
     def test_macos_and_verify_do_not_run_linux_setup(self):
         for flag in ('', 'true'):
-            self.assertEqual(self.setup_git(flag, platform='darwin')[:4],
-                             ['brew list --versions ' + dep for dep in ('gettext', 'libiconv', 'pcre2', 'openssl@3')])
+            mac = self.setup_git(flag, platform='darwin')
+            self.assertEqual(mac[:2], ['brew list --versions pcre2', 'brew list --versions openssl@3'])
+            self.assertTrue(mac[2].startswith('python3 -B compat/upstream/mac_libraries.py '))
+            self.assertTrue(mac[2].endswith('/upstream-install/bin/git'))
+            self.assertTrue(self.setup_git(flag, platform='darwin', verify=True)[0].startswith('python3 -B '))
             out = self.setup_git(flag, verify=True)
             self.assertTrue(out[0].startswith('git version '))
             self.assertFalse(any('apt-get' in line or 'brew' in line for line in out))
+
+    def test_macos_producer_checks_the_oracle_and_every_archived_binary(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / 'otool'
+            tool.write_text('''#!/bin/bash
+set -eu
+test "$1" = -L
+echo "$2:"
+printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n'
+printf '\\t/System/Library/Frameworks/CoreFoundation (compatibility version 1.0.0)\\n'
+if LC_ALL=C grep -aq bad "$2"; then printf '\\t%s (compatibility version 1.0.0)\\n' "$BAD"; fi
+''')
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], RUNNER_OS='macOS',
+                       GITHUB_OUTPUT=str(root / 'output'))
+            git, sibling = root / 'git', root / 'fori-http'
+            git.write_bytes(b'\xcf\xfa\xed\xfeok')
+            sibling.write_bytes(b'\xca\xfe\xba\xbebad')
+            (root / 'script').write_text('#!/bin/sh\nexit 0\n')
+            for bad in ('/opt/local/libiconv.dylib', '@rpath/lib.dylib', '/usr/lib/../local/lib.dylib',
+                        '/Systematic/lib.dylib'):
+                result = subprocess.run(['bash', ROOT / 'crates/fori/ci/archive.sh', 'pack', root / 'test.tar',
+                                         'client', '-C', tmp, 'git', 'script', 'fori-http'],
+                                        env={**env, 'BAD': bad}, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('fori-http: non-system dependency ' + bad, result.stderr)
+                self.assertFalse((root / 'output').exists())
+                (root / 'test.tar').unlink()
+            subprocess.run(['python3', '-B', ROOT / 'compat/upstream/mac_libraries.py', git], env=env, check=True)
 
     def test_oracle_mode_keeps_pinned_git_without_a_second_rust_install_or_cache(self):
         action = (ROOT / 'crates/fori/ci/action.yml').read_text()

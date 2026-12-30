@@ -11,6 +11,9 @@ case $mode in
     [[ ! -e $archive && ! -L $archive ]] || exit 1
     set -o noclobber
     tar -cf - "$@" > "$archive"
+    if [[ ${RUNNER_OS:-} == macOS ]]; then
+      python3 -B "$(dirname "$0")/../../../compat/upstream/mac_libraries.py" --archive "$archive"
+    fi
     ;;
   verify) ;;
   *) exit 2 ;;
