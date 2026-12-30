@@ -51,7 +51,9 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             // These spellings are parsed solely to reject the request.
             if matches!(
                 (name, flag),
-                ("fetch" | "pull", "--noshallow") | ("pull", "--no-porcelain") | ("send-pack", "--stateless-rpc")
+                ("fetch" | "pull", "--noshallow")
+                    | ("pull", "--no-porcelain" | "--no-stdin")
+                    | ("send-pack", "--stateless-rpc")
             ) {
                 assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");
             } else if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {

@@ -385,8 +385,9 @@ fn receive<H: HashKind>(
     // into the very history whose completeness we must establish.
     if negotiate && depth.is_none() {
         haves.extend_from_slice(seeds);
-        if matches!(options.source, Source::Fetch | Source::UpdateShallow) {
-            // A detached HEAD need not be reachable from a branch.
+        // rev-list --exclude-hidden=fetch --all filters HEAD by its own name,
+        // independently of the branch it may resolve to.
+        if matches!(options.source, Source::Fetch | Source::UpdateShallow) && !excluded.excludes(b"HEAD") {
             haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
         }
         for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {

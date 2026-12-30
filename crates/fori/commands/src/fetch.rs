@@ -66,6 +66,7 @@ struct Options {
     prefetch: bool,
     set_upstream: bool,
     refmap: bool,
+    empty_refmap: bool,
     porcelain: bool,
     compact: bool,
     quiet: bool,
@@ -256,7 +257,7 @@ fn execute_for<H: HashKind>(
             b"--prune-tags" | b"-P" => opts.prune_tags = Some(true),
             b"--no-prune-tags" => opts.prune_tags = Some(false),
             b"--atomic" => opts.atomic = true,
-            b"--stdin" => stdin = true,
+            b"--stdin" | b"--no-stdin" => stdin = opt == b"--stdin",
             b"--dry-run" => opts.dry_run = true,
             b"--no-tags" | b"-n" => opts.tags = Tags::None,
             b"--negotiate-only" => probe = true,
@@ -352,6 +353,8 @@ fn execute_for<H: HashKind>(
                             | b"--all"
                             | b"--no-all"
                             | b"--multiple"
+                            | b"--stdin"
+                            | b"--no-stdin"
                             | b"--atomic"
                             | b"--verbose"
                             | b"-v"
@@ -412,12 +415,15 @@ fn execute_for<H: HashKind>(
         return Err(Error::unsupported("custom upload-pack with multiple remotes"));
     }
     opts.refmap = !refmap.is_empty();
-    if opts.refmap && (all || many) {
-        return Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"));
-    }
+    opts.empty_refmap = opts.refmap && refmap.iter().all(|raw| raw.is_empty());
+    let multiple_stdin = || Error::invalid("--stdin can only be used when fetching from one remote");
     if all || many && !positional.is_empty() {
-        if all && !positional.is_empty() || stdin {
-            return Err(Error::invalid("fetch --all does not take a repository or refspecs"));
+        if all && !positional.is_empty() {
+            return Err(Error::invalid(if positional.len() == 1 {
+                "fetch --all does not take a repository argument"
+            } else {
+                "fetch --all does not make sense with refspecs"
+            }));
         }
         let mut selected = if all {
             config::ordered_names(config).collect::<Vec<_>>()
@@ -472,6 +478,10 @@ fn execute_for<H: HashKind>(
         } else if probe {
             // A probe never dispatches fetch_multiple or clears its shared receipt.
             return Err(missing_probe_remote());
+        } else if stdin {
+            return Err(multiple_stdin());
+        } else if opts.refmap {
+            return Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"));
         } else {
             let names: Vec<OsString> =
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
@@ -496,6 +506,9 @@ fn execute_for<H: HashKind>(
     forced_updates(config, &mut opts, show_forced)?;
     let mut rest = positional.into_iter();
     let Some(remote) = config::optional_remote(config, Some(layout), rest.next())? else {
+        if stdin {
+            return Err(multiple_stdin());
+        }
         // Git dispatches an empty fetch_multiple when remote_get(NULL)
         // finds no default, e.g. detached HEAD with no origin or sole peer.
         return multiple(ctx, &opts, &[], inherited.then_some(action));
@@ -512,9 +525,9 @@ fn execute_for<H: HashKind>(
                 std::borrow::Cow::Borrowed(arg)
             });
         }
-        expanded.iter().map(|s| Spec::fetch(s)).collect::<Result<Vec<_>>>()?
+        expanded.iter().map(|s| explicit_spec(s)).collect::<Result<Vec<_>>>()?
     } else {
-        rest.map(Spec::fetch).collect::<Result<Vec<_>>>()?
+        rest.map(explicit_spec).collect::<Result<Vec<_>>>()?
     };
     let mut input = Vec::new();
     if stdin {
@@ -523,18 +536,20 @@ fn execute_for<H: HashKind>(
         if input.len() as u64 > LIMIT {
             return Err(Error::unsupported("fetch refspec input over 64 MiB"));
         }
-        for line in input.split(|&c| c == b'\n').filter(|line| !line.is_empty()) {
-            specs.push(Spec::fetch(line.strip_suffix(b"\r").unwrap_or(line))?);
+        // fetch_one uses strbuf_getline_lf: a blank record selects HEAD, whereas
+        // no records can enable the remote's configured mappings and pruning.
+        for line in input.split_inclusive(|&c| c == b'\n') {
+            specs.push(explicit_spec(line.strip_suffix(b"\n").unwrap_or(line))?);
         }
     }
     let mut configured = if refmap.is_empty() {
         remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
     } else {
-        refmap.into_iter().filter(|s| !s.is_empty()).map(Spec::fetch).collect::<Result<Vec<_>>>()?
+        refmap.into_iter().map(explicit_spec).collect::<Result<Vec<_>>>()?
     };
     if specs.is_empty() && opts.prune_tags == Some(true) {
         let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
-        if configured.is_empty() {
+        if configured.is_empty() || opts.refmap && !config::names(config).contains(remote.name) {
             specs.push(tag);
         } else {
             configured.push(tag);
@@ -624,6 +639,14 @@ impl Options {
         }
         Ok(())
     }
+}
+
+fn explicit_spec(raw: &[u8]) -> Result<Spec<'_>> {
+    Spec::fetch(raw).map_err(|_| {
+        let text: String =
+            String::from_utf8_lossy(raw).chars().map(|c| if c.is_ascii_control() { '?' } else { c }).collect();
+        Error::invalid(format!("invalid refspec '{text}'"))
+    })
 }
 
 fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> Result<()> {
@@ -903,7 +926,10 @@ fn fetch<H: HashKind>(
     out: &mut Vec<u8>,
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
-    if submodules::needed::<H>(ctx, &request.opts)? {
+    // An override without explicit sources is a map error, never a default
+    // fetch (or prune) in a staged submodule transaction.
+    let missing_sources = request.opts.refmap && request.specs.is_empty();
+    if !missing_sources && submodules::needed::<H>(ctx, &request.opts)? {
         return submodules::fetch::<H>(ctx, request, peer, out, deferred);
     }
     let Request { action, opts, remote, specs, configured, observed } = request;
@@ -981,7 +1007,7 @@ fn fetch<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    let selection = if opts.refmap && specs.is_empty() {
+    let selection = if missing_sources {
         Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"))
     } else {
         Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))
@@ -1441,8 +1467,8 @@ fn stale_refs<H: HashKind>(
         return Ok(Vec::new());
     }
     let scope = transfer::map::Prune::Fetch {
-        explicit: !specs.is_empty() && configured.is_empty(),
-        empty_refmap: opts.refmap && configured.is_empty(),
+        explicit: !specs.is_empty() && (configured.is_empty() || opts.empty_refmap),
+        empty_refmap: opts.empty_refmap,
     };
     let stale = list.stale(refs, if specs.is_empty() { configured } else { specs }, scope)?;
     updates::check_prune(ctx, refs, stale.iter().map(|(name, _)| name.as_slice()))?;

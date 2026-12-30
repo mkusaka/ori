@@ -507,7 +507,23 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
         }
         if !explicit.is_empty() {
-            for &spec in configured.iter().filter(|s| s.mode != Mode::Exclude && s.destination.is_some()) {
+            for &spec in configured.iter().filter(|s| s.mode != Mode::Exclude) {
+                // Even a destinationless refmap (including an empty one for HEAD)
+                // reports its first match, without appending a second receipt.
+                if spec.destination.is_none() {
+                    if let Some(row) = plan
+                        .rows
+                        .iter()
+                        .take(primary)
+                        .filter_map(|row| Some((precedence(row.source, spec.source)?, row)))
+                        .min_by_key(|&(rank, _)| rank)
+                        .map(|(_, row)| row)
+                        && !excluded(configured, row.source)
+                    {
+                        plan.add(spec, row.source, row.id, Entry::Tracking)?;
+                    }
+                    continue;
+                }
                 for i in 0..primary {
                     let row = plan.rows.get(i).ok_or_else(|| Error::invalid("missing primary mapping"))?;
                     if spec.matches(row.source) && !excluded(configured, row.source) {

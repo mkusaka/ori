@@ -1,5 +1,5 @@
 --all --no-all -m --multiple --no-multiple|select one or more remotes
---stdin|read refspecs from standard input
+--stdin --no-stdin|read refspecs from standard input
 --refmap=<refspec>|override tracking mappings
 --set-upstream|record the fetched branch as upstream
 -a --append --no-append|append to FETCH_HEAD
