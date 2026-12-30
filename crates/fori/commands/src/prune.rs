@@ -319,8 +319,8 @@ fn zoned_expiry(value: &[u8]) -> Result<u64> {
     // Git falls back to approximate dates outside its calendar range. Never
     // let a wider parser authorize deletion or infer the local time zone.
     if !matches!(clock, [_, _, _, _, b'-', _, _, b'-', _, _, b'T' | b' ', _, _, b':', _, _, b':', _, _])
-        || &clock[..4] < b"1970"
-        || &clock[..4] > b"2099"
+        || &clock[..4] < b"1970".as_slice()
+        || &clock[..4] > b"2099".as_slice()
         || &clock[17..] == b"60"
     {
         return Err(unsupported());
@@ -330,7 +330,7 @@ fn zoned_expiry(value: &[u8]) -> Result<u64> {
     match zone {
         b"-0001" | b"-00:01" => return Err(unsupported()),
         b"Z" => (),
-        [b'+' | b'-', _, _, _, _] | [b'+' | b'-', _, _, b':', _, _] if &zone[1..3] < b"24" => (),
+        [b'+' | b'-', _, _, _, _] | [b'+' | b'-', _, _, b':', _, _] if &zone[1..3] < b"24".as_slice() => (),
         _ => return Err(unsupported()),
     }
     let text = |s| std::str::from_utf8(s).map_err(|_| unsupported());
