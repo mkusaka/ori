@@ -406,15 +406,21 @@ impl Pathspec {
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }
+    fn object_mode_items(&self) -> impl Iterator<Item = &Item> {
+        self.items
+            .iter()
+            .filter(|item| item.magic.requirements.iter().any(|r| r.name.as_ref() == b"builtin_objectmode"))
+    }
+    pub fn has_object_mode(&self) -> bool {
+        self.object_mode_items().next().is_some()
+    }
     pub fn needs_object_mode(&self, path: &[u8]) -> bool {
         let mut negative = false;
-        for item in &self.items {
-            if item.magic.requirements.iter().any(|r| r.name.as_ref() == b"builtin_objectmode") {
-                if !item.magic.exclude {
-                    return true;
-                }
-                negative = true;
+        for item in self.object_mode_items() {
+            if !item.magic.exclude {
+                return true;
             }
+            negative = true;
         }
         // Git evaluates exclusions only after a positive match. In particular
         // a missing, unrelated file must not cause a fatal lstat error.

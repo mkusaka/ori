@@ -2149,6 +2149,101 @@ def pickaxe_filter(r):
         yield step('diff', '--no-index', '-Gother', '--diff-filter=M*', *extra, 'left', 'right')
 
 
+def attr_changes(r):
+    r.write('.gitattributes', b'*.txt group=old\n')
+    r.write('dir/.gitattributes', b'*.txt group=nested\n')
+    for path in ('a.txt', 'b.txt', 'dir/c.txt', 'dir/d.bin', 'z.txt'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('rm', '-q', 'a.txt', 'z.txt')
+    r.write('.gitattributes', b'*.txt group=index\n')
+    for path in ('b.txt', 'dir/c.txt', 'dir/d.bin'):
+        r.write(path, b'staged\n')
+    r.setup('add', '.')
+    r.write('.gitattributes', b'*.txt group=work\n*.bin -group\n')
+    r.write('b.txt', b'work\n')
+    r.write('dir/d.bin', b'work\n')
+
+
+def diff_attr_staged(r):
+    attr_changes(r)
+    yield step('diff', '--cached', '--name-status', '--', ':(attr:group=work)')
+    yield step('diff-index', '--cached', 'HEAD', '--', ':(attr:group=nested)')
+    yield step('diff', '--staged', '--stat', '--', ':(exclude,attr:group=work)')
+
+
+def diff_attr_missing(r):
+    attr_changes(r)
+    (r.root / '.gitattributes').unlink()
+    (r.root / 'dir/.gitattributes').unlink()
+    yield step('diff', '--cached', '--', ':(attr:group=index)')
+    yield step('diff-index', '--cached', '--name-only', 'HEAD', '--', ':(attr:group=nested)')
+
+
+def diff_attr_delta(r):
+    attr_changes(r)
+    # Deleted paths on both sides of the remaining index slots.
+    yield step('diff', 'HEAD', '--', ':(attr:group=work)')
+    yield step('diff-index', '-R', '--name-status', 'HEAD', '--', ':(attr:group=work)')
+    yield step('diff-index', '--name-only', 'HEAD', '--', ':(attr:-group)')
+
+
+def diff_attr_files(r):
+    attr_changes(r)
+    yield step('diff-files', '--name-status', '--', ':(attr:-group)')
+    yield step('diff-files', '-p', '--', ':(attr:group=work)', ':(attr:!group)')
+    yield step('diff-files', '--name-only', '--', ':(exclude,attr:-group)')
+
+
+def diff_attr_unmerged(r):
+    attr_changes(r)
+    ours = r.setup('rev-parse', 'HEAD:b.txt').strip()
+    theirs = r.setup('rev-parse', ':b.txt').strip()
+    r.setup('update-index', '--index-info', data=b''.join(
+        b'0 ' + b'0' * len(ours) + b'\t' + name + b'\n100644 ' + ours + b' 2\t' + name +
+        b'\n100644 ' + theirs + b' 3\t' + name + b'\n' for name in (b'b.txt', b'dir/d.bin')))
+    yield step('diff-files', '-2', '--name-status', '--', ':(attr:group=work)')
+    yield step('diff-files', '-3', '--', ':(attr:-group)')
+    yield step('diff-index', '--cached', '--diff-filter=U', 'HEAD', '--', ':(attr:-group)')
+
+
+def diff_attr_history(r):
+    attr_changes(r)
+    r.setup('commit', '-qm', 'next')
+    yield step('diff-tree', '-r', '--name-only', 'HEAD', '--', ':(attr:group=work)')
+    yield step('diff-tree', '-r', 'HEAD^', 'HEAD', '--', ':(attr:group=nested)dir')
+    yield step('diff', '--name-status', 'HEAD^..HEAD', '--', ':(attr:-group)')
+    yield step('diff', '--name-only', 'HEAD^!', '--', ':(attr:group=work)')
+
+
+def attr_sources(r):
+    r.write('.gitattributes', b'*.txt selected\na.txt -selected\n')
+    for path in ('a.txt', 'b.txt'):
+        r.write(path, b'source\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sources')
+    r.write('copy.txt', b'source\n')
+    r.setup('add', 'copy.txt')
+
+
+def diff_attr_copies(r):
+    attr_sources(r)
+    for flags in (('--cached',), ('HEAD',)):
+        yield step('diff', '-C', '-C', '--name-status', *flags, '--', ':(attr:selected)')
+        yield step('diff', '-C', '-C', '--name-status', *flags, '--', ':(attr:selected)copy.txt')
+    r.setup('commit', '-qm', 'copy')
+    yield step('diff-tree', '-r', '-C', '-C', '--name-status', 'HEAD^', 'HEAD', '--', ':(attr:selected)')
+    yield step('diff', '-R', '-C', '-C', '--name-status', 'HEAD', 'HEAD^', '--', ':(attr:selected)')
+
+
+def diff_attr_reverse(r):
+    attr_sources(r)
+    (r.root / 'copy.txt').unlink()
+    yield step('diff-files', '-R', '-C', '-C', '--name-status', '--', ':(attr:selected)')
+    yield step('diff', '-R', '--find-copies-harder', '--name-status', '--', ':(attr:selected)copy.txt')
+
+
 def diff_selection(r):
     r.write('.gitattributes', b'*.txt diff=code\n')
     r.write('a.txt', b'SECTION\n' + b'old\n' * 160)
@@ -2557,6 +2652,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.patch-encoding': patch_encoding,
          'patches.am-no-utf8': am_no_utf8,
          'patches.mail-latin1': mail_latin1,
+         'patches.diff-attr-staged': diff_attr_staged,
+         'patches.diff-attr-missing': diff_attr_missing,
+         'patches.diff-attr-delta': diff_attr_delta,
+         'patches.diff-attr-files': diff_attr_files,
+         'patches.diff-attr-unmerged': diff_attr_unmerged,
+         'patches.diff-attr-history': diff_attr_history,
+         'patches.diff-attr-copies': diff_attr_copies,
+         'patches.diff-attr-reverse': diff_attr_reverse,
          'patches.diff-selection': diff_selection,
          'patches.pickaxe-filter': pickaxe_filter,
          'patches.rename-size': rename_size,

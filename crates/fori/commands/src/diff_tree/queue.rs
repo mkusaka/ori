@@ -132,13 +132,13 @@ impl<H: HashKind> Queue<H> {
         &mut self,
         store: &ObjectStore<H>,
         tree: Option<Id<H>>,
-        paths: &fori_repo::Pathspec,
+        includes: impl FnMut(&[u8]) -> Result<bool>,
         opts: &super::Options,
     ) -> Result<()> {
         if !opts.harder || opts.detection != Detection::Copies {
             return Ok(());
         }
-        self.copy_sources(&stage::Store(store), tree, |path| paths.matches(path, None), opts.max_depth)
+        self.copy_sources(&stage::Store(store), tree, includes, opts.max_depth)
     }
 
     pub(super) fn copy_source(&mut self, path: &[u8], item: Item<H>) {
@@ -160,7 +160,7 @@ impl<H: HashKind> Queue<H> {
         &mut self,
         trees: &impl fori_diff::ReadTrees<H>,
         tree: Option<Id<H>>,
-        includes: impl Fn(&[u8]) -> Result<bool>,
+        mut includes: impl FnMut(&[u8]) -> Result<bool>,
         max_depth: usize,
     ) -> Result<()> {
         if tree.is_none() || !self.pairs.iter().any(|p| p.status == b'A') {
