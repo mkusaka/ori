@@ -20,4 +20,4 @@
 -n --dry-run --no-dry-run|preview without updating refs
 --porcelain --no-porcelain|print machine-readable results
 --progress --no-progress|control pack progress
--q --quiet -v --verbose|adjust reporting detail
+-q --quiet -v --verbose --no-quiet --no-verbose|adjust or reset reporting detail

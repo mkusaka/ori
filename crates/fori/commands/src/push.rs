@@ -17,6 +17,7 @@ use fori_net::session::push::{Rewrite, Status, Update};
 use fori_odb::{ObjectStore, PackOptions};
 use fori_refs::{Change, Edit, Follow, RefName};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::{OsStr, OsString},
     io::{self, Write},
@@ -94,28 +95,31 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     let mut repo = None;
     let mut positional = Vec::new();
-    let mut options = true;
-    let mut args = args.iter().map(|a| a.as_bytes());
-    while let Some(arg) = args.next() {
-        if !options || !arg.starts_with(b"-") {
-            positional.push(arg);
-            continue;
-        }
+    let mut verbosity = 0i32;
+    use crate::options::{Argument, Flags};
+    let mut args = Flags::with_dash_operand(args);
+    while let Some(item) = args.next() {
+        let arg = match item {
+            Argument::Operand(value) => {
+                positional.push(value.as_bytes());
+                continue;
+            }
+            Argument::Flag(arg) => arg,
+        };
         match arg {
-            b"--" => options = false,
             b"--repo" if !plumbing => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
                 repo = Some(value);
             }
             _ if !plumbing && let Some(value) = arg.strip_prefix(b"--repo=") => repo = Some(value),
             b"--no-repo" if !plumbing => repo = None,
             b"--all" | b"--no-all" => opts.all = arg == b"--all",
             b"--branches" | b"--no-branches" if !plumbing => opts.all = arg == b"--branches",
-            b"-u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
+            b"u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
             b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
             b"--mirror" | b"--no-mirror" => opts.mirror = arg == b"--mirror",
             b"--receive-pack" | b"--exec" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             _ if let Some(value) = arg.strip_prefix(b"--receive-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
@@ -131,7 +135,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             }
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
-            b"--force" | b"-f" => opts.force = true,
+            b"--force" | b"f" => opts.force = true,
             b"--no-force" => opts.force = false,
             b"--force-with-lease" => opts.lease_all = true,
             b"--no-force-with-lease" => {
@@ -140,36 +144,29 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             }
             b"--force-if-includes" => opts.includes = Some(true),
             b"--no-force-if-includes" => opts.includes = Some(false),
-            b"--dry-run" | b"-n" => opts.dry = true,
+            b"--dry-run" | b"n" => opts.dry = true,
             b"--no-dry-run" => opts.dry = false,
             b"--tags" | b"--no-tags" if !plumbing => opts.tags = arg == b"--tags",
             b"--follow-tags" | b"--no-follow-tags" if !plumbing => opts.follow_tags = Some(arg == b"--follow-tags"),
             b"--prune" | b"--no-prune" if !plumbing => opts.prune = arg == b"--prune",
             b"--progress" | b"--no-progress" => opts.progress = Some(arg == b"--progress"),
-            b"--delete" | b"-d" | b"--no-delete" if !plumbing => opts.delete = arg != b"--no-delete",
+            b"--delete" | b"d" | b"--no-delete" if !plumbing => opts.delete = arg != b"--no-delete",
             b"--porcelain" | b"--no-porcelain" if !plumbing => opts.porcelain = arg == b"--porcelain",
-            b"--quiet" | b"-q" => {
-                opts.quiet = true;
-                opts.verbosity = 0;
-            }
-            b"--verbose" | b"-v" | b"-vv" => {
-                opts.quiet = false;
-                opts.verbosity = opts.verbosity.saturating_add(if arg == b"-vv" { 2 } else { 1 });
-            }
+            b"--quiet" | b"q" => verbosity = verbosity.min(0) - 1,
+            b"--verbose" | b"v" => verbosity = verbosity.max(0) + 1,
+            b"--no-quiet" | b"--no-verbose" => verbosity = 0,
             b"--no-verify" | b"--verify" if !plumbing => opts.no_verify = arg == b"--no-verify",
             b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
-            b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.next())?,
+            b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.value())?,
             _ if !plumbing && let Some(value) = arg.strip_prefix(b"--recurse-submodules=") => {
                 recurse = push_recursion(Some(value))?;
             }
             b"--no-push-option" => opts.push_options = None,
-            b"--push-option" | b"-o" if !plumbing || arg == b"--push-option" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+            b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
+                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
                 opts.push_options.get_or_insert_default().push(value);
             }
-            _ if let Some(value) =
-                arg.strip_prefix(b"--push-option=").or_else(|| arg.strip_prefix(b"-o").filter(|_| !plumbing)) =>
-            {
+            _ if let Some(value) = arg.strip_prefix(b"--push-option=") => {
                 opts.push_options.get_or_insert_default().push(value);
             }
             _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
@@ -178,8 +175,15 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
                     return crate::help::usage_error(b"send-pack");
                 }
             }
-            _ => return Err(Error::unsupported("push option")),
+            _ => return crate::help::usage_error(b"push"),
         }
+    }
+    // send-pack takes a one-bit verbose field; porcelain uses signed transport verbosity.
+    if plumbing {
+        opts.verbosity = u8::from(verbosity & 1 != 0);
+    } else {
+        opts.quiet = verbosity < 0;
+        opts.verbosity = u8::try_from(verbosity.clamp(0, 3)).unwrap_or_default();
     }
     if opts.signed != Signing::Off && recurse != Recursion::No {
         return Err(Error::unsupported("recursive signed push"));
@@ -195,7 +199,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     if plumbing {
         for spec in &specs {
-            plumbing::validate(spec)?;
+            validate(spec)?;
         }
     }
     if opts.stdin {
@@ -208,7 +212,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         }
         for line in lines.split_inclusive(|&b| b == b'\n') {
             let spec = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-            plumbing::validate(spec)?;
+            validate(spec)?;
             specs.push(spec);
         }
     }
@@ -249,6 +253,32 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     // A later local error must not discard the receiver's porcelain rows.
     ctx.out.write_all(&receipts.output).map_err(crate::output_error)?;
     status
+}
+
+// Expand porcelain shorthand before classifying patterns or starting a receiver.
+fn selections<'a>(specs: &[&'a [u8]], delete: bool) -> Result<Vec<Cow<'a, [u8]>>> {
+    let mut result = Vec::with_capacity(specs.len());
+    let mut args = specs.iter().copied();
+    while let Some(spec) = args.next() {
+        result.push(if spec == b"tag" {
+            let name = args.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
+            let prefix = if delete { b":refs/tags/".as_slice() } else { b"refs/tags/" };
+            Cow::Owned([prefix, name].concat())
+        } else if delete {
+            if spec.is_empty() || spec.contains(&b':') {
+                return Err(Error::invalid("--delete only accepts plain target ref names"));
+            }
+            Cow::Owned([b":", spec].concat())
+        } else {
+            Cow::Borrowed(spec)
+        });
+    }
+    Ok(result)
+}
+
+fn validate(spec: &[u8]) -> Result<()> {
+    transfer::refspec::check_push(spec)
+        .map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(spec))))
 }
 
 fn signing(value: Option<&[u8]>) -> Result<Signing> {
@@ -608,40 +638,40 @@ fn push_url<H: HashKind>(
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = send::colour(ctx, "advice")?;
-    if opts.verbosity > 0 && !opts.preview {
+    if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
     let mut patterns = send::Patterns::default();
     if opts.tags {
-        patterns.parse::<H>(b"refs/tags/*", false)?;
+        patterns.parse::<H>(b"refs/tags/*")?;
     }
+    let expanded = if explicit { selections(&specs, opts.delete)? } else { Vec::new() };
     let mut singles = Vec::new();
-    let mut args = specs.iter().copied();
-    while let Some(spec) = args.next() {
-        if explicit && spec == b"tag" {
-            singles.push(spec);
-            singles.push(args.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?);
-        } else if !patterns.parse::<H>(spec, opts.delete)? {
-            singles.push(spec);
+    if explicit {
+        for spec in &expanded {
+            if !patterns.parse::<H>(spec)? {
+                validate(spec)?;
+                // Only ordinary source operands participate in configured remapping.
+                let remap = matches!(spec, Cow::Borrowed(_)) && !spec.contains(&b':') && !spec.starts_with(b"+");
+                singles.push((spec.as_ref(), remap));
+            }
+        }
+    } else {
+        for &spec in &specs {
+            if !patterns.parse::<H>(spec)? {
+                singles.push((spec, false));
+            }
         }
     }
     if opts.prune {
         patterns.check_prune()?;
     }
     // A custom receiver may have effects even before it advertises refs.
-    if receive.is_some() && !opts.delete && !opts.plumbing {
+    if receive.is_some() && !opts.plumbing {
         let mut plan = Plan::default();
-        let mut sources = singles.iter().copied();
-        while let Some(spec) = sources.next() {
-            let tag;
-            let src = if explicit && spec == b"tag" {
-                let name = sources.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
-                tag = [b"refs/tags/".as_slice(), name].concat();
-                tag.as_slice()
-            } else {
-                let raw = spec.strip_prefix(b"+").unwrap_or(spec);
-                raw.iter().rposition(|&b| b == b':').map_or(raw, |at| &raw[..at])
-            };
+        for &(spec, _) in &singles {
+            let raw = spec.strip_prefix(b"+").unwrap_or(spec);
+            let src = raw.iter().rposition(|&b| b == b':').map_or(raw, |at| &raw[..at]);
             if !src.is_empty() && !src.contains(&b'*') {
                 plan.source(ctx, &*refs, src)?;
             }
@@ -725,6 +755,7 @@ fn push_url<H: HashKind>(
             }
             _ => return Err(Error::unsupported("push default or missing upstream")),
         };
+        validate(spec)?;
         Some(spec)
     } else {
         None
@@ -784,22 +815,15 @@ fn push_url<H: HashKind>(
     if opts.mirror {
         plan.mirror(&*refs, &advertised)?;
     } else if let Some(spec) = default_spec
-        && !patterns.parse::<H>(spec, false)?
+        && !patterns.parse::<H>(spec)?
     {
-        plan.expand(ctx, &*refs, &advertised, spec, false)?;
+        plan.expand(ctx, &*refs, &advertised, spec)?;
     }
     let child_specs = (opts.recursion != Recursion::No).then_some(specs);
-    let mut specs = singles.into_iter();
-    while let Some(spec) = specs.next() {
-        if explicit && spec == b"tag" {
-            let name = specs.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
-            let full = [b"refs/tags/".as_slice(), name].concat();
-            plan.expand(ctx, &*refs, &advertised, &full, opts.delete)?;
-            continue;
-        }
+    for (spec, remap) in singles {
         let index = plan.rows.len();
-        plan.expand(ctx, &*refs, &advertised, spec, opts.delete)?;
-        if explicit && !opts.delete && !spec.contains(&b':') && !spec.starts_with(b"+") {
+        plan.expand(ctx, &*refs, &advertised, spec)?;
+        if remap {
             plan.remap(index, &configured, ctx)?;
         }
     }
@@ -1193,6 +1217,9 @@ fn push_url<H: HashKind>(
         receipts.output.extend_from_slice(b"Done\n");
     }
     if opts.plumbing {
+        if result == ExitStatus::Success && rows.iter().all(|row| row.decision == Decision::Same) {
+            eprintln!("Everything up-to-date");
+        }
         return Ok(result);
     }
     let rejected = rows
@@ -1339,9 +1366,6 @@ fn helper_status<'a, H: HashKind>(
             emit(row.change.name, Some(row));
         }
     }
-    if !failure && rows.iter().all(|row| row.decision == Decision::Same) {
-        eprintln!("Everything up-to-date");
-    }
     if failure { ExitStatus::Failure } else { ExitStatus::Success }
 }
 
@@ -1370,7 +1394,7 @@ fn report<H: HashKind>(
     let failed = |row: &Row<'_, H>| row.refusal.is_some() || matches!(row.decision, Decision::Reject(_));
     let rejected = rows.iter().any(failed);
     let failure = exit_failed || rejected;
-    let quiet = opts.quiet && !opts.plumbing && !rejected;
+    let quiet = opts.quiet && !rejected;
     let width = 2 * minimum.min(2 * H::LEN) + 3;
     let mut header = false;
     let mut data = Vec::new();
@@ -1383,11 +1407,7 @@ fn report<H: HashKind>(
             } else {
                 1
             };
-            if quiet
-                || group != category
-                || !opts.porcelain
-                    && (category == 0 && opts.verbosity == 0 || opts.plumbing && opts.quiet && category == 1)
-            {
+            if quiet || group != category || !opts.porcelain && category == 0 && opts.verbosity == 0 {
                 continue;
             }
             if !header {
@@ -1483,7 +1503,7 @@ fn report<H: HashKind>(
     if opts.porcelain {
         out.extend_from_slice(&data);
     } else {
-        if !header && !opts.quiet {
+        if !header && !opts.quiet && !opts.plumbing {
             data.extend_from_slice(b"Everything up-to-date\n");
         }
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;

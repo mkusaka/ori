@@ -3,14 +3,10 @@ use super::{Options, config, transfer};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Layout};
 
-pub(super) fn option<'a>(
-    opts: &mut Options<'a>,
-    arg: &'a [u8],
-    args: &mut impl Iterator<Item = &'a [u8]>,
-) -> Result<bool> {
+pub(super) fn option<'a>(opts: &mut Options<'a>, arg: &'a [u8], args: &mut crate::options::Flags<'a>) -> Result<bool> {
     match arg {
         b"--remote" => {
-            let Some(value) = args.next() else { return Ok(false) };
+            let Some(value) = args.value() else { return Ok(false) };
             opts.tracking_remote = Some(value);
         }
         _ if let Some(value) = arg.strip_prefix(b"--remote=") => opts.tracking_remote = Some(value),
@@ -21,11 +17,6 @@ pub(super) fn option<'a>(
         _ => return Ok(false),
     }
     Ok(true)
-}
-
-pub(super) fn validate(spec: &[u8]) -> Result<()> {
-    transfer::refspec::check_push(spec)
-        .map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(spec))))
 }
 
 /// The name authorizes tracking via a fetch URL, never redirection to a push URL.

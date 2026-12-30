@@ -19,11 +19,16 @@ pub(super) struct Flags<'a> {
     args: std::slice::Iter<'a, OsString>,
     cluster: &'a [u8],
     literal: bool,
+    keep_dash: bool,
 }
 
 impl<'a> Flags<'a> {
     pub(super) fn new(args: &'a [OsString]) -> Self {
-        Self { args: args.iter(), cluster: &[], literal: false }
+        Self { args: args.iter(), cluster: &[], literal: false, keep_dash: false }
+    }
+
+    pub(super) fn with_dash_operand(args: &'a [OsString]) -> Self {
+        Self { keep_dash: true, ..Self::new(args) }
     }
 
     pub(super) fn value(&mut self) -> Option<&'a [u8]> {
@@ -43,6 +48,7 @@ impl<'a> Flags<'a> {
             let arg = self.args.next()?;
             match arg.as_bytes() {
                 b"--" if !self.literal => self.literal = true,
+                b"-" if self.keep_dash => return Some(Argument::Operand(arg)),
                 long @ [b'-', b'-', ..] if !self.literal => return Some(Argument::Flag(long)),
                 [b'-', short @ ..] if !self.literal => self.cluster = short,
                 _ => return Some(Argument::Operand(arg)),
