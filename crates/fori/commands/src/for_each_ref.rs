@@ -282,32 +282,18 @@ impl<H: HashKind> Reader<'_, H> {
         }
         let rendered = match arg {
             b"" => name,
-            b"short" => {
-                let mut short = name.strip_prefix(b"refs/").unwrap_or(name);
-                if let Some(candidate) = [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/"]
-                    .iter()
-                    .find_map(|prefix| name.strip_prefix(*prefix))
-                {
-                    let candidate = if name.starts_with(b"refs/remotes/") {
-                        candidate.strip_suffix(b"/HEAD").unwrap_or(candidate)
-                    } else {
-                        candidate
-                    };
-                    let conflict = [b"refs/".as_slice(), b"refs/tags/", b"refs/heads/", b"refs/remotes/"]
-                        .iter()
-                        .take_while(|&&p| self.strict || !name.starts_with(p) || p == b"refs/")
-                        .any(|prefix| {
-                            self.scratch.clear();
-                            self.scratch.extend_from_slice(prefix);
-                            self.scratch.extend_from_slice(candidate);
-                            self.scratch != name && self.refs.binary_search_by(|r| r.name.cmp(&self.scratch)).is_ok()
-                        });
-                    if !conflict {
-                        short = candidate;
+            b"short" => tracking::shorten(name, self.strict, &mut self.scratch, |candidate| {
+                if candidate.starts_with(b"refs/") {
+                    Ok(self.refs.binary_search_by(|r| r.name.cmp(candidate)).is_ok())
+                } else {
+                    // Only resolvable literals shadow a display name (refs_ref_exists).
+                    match tracking::target_id(self.store, candidate) {
+                        Ok(id) => Ok(id.is_some()),
+                        Err(e) if e.is_not_found() || matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(false),
+                        Err(e) => Err(e),
                     }
                 }
-                short
-            }
+            })?,
             _ => {
                 let Some(value) = arg.splitn(2, |&b| b == b'=').nth(1) else {
                     return Err(Error::unsupported("reference name argument"));

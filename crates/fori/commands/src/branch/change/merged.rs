@@ -55,13 +55,14 @@ pub(super) fn run<H: HashKind>(
     }
     let mut filter = List::default();
     let config = &ctx.repo.config;
-    let tracking = for_each_ref::tracking::read_with(config, store)?;
+    let tracking = for_each_ref::tracking::branches(config, store)?;
     filter.fork(config, store, &opts.merged, &tracking)?;
     filter.patterns = opts.names.iter().map(|n| Pattern::new(n, false, false)).collect();
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let mut history = ranges::history(ctx, &objects)?;
     let occupied = Protected::read(ctx, store, None)?;
+    let mut scratch = Vec::new();
     let mut selected = BTreeMap::new();
     let mut bases = BTreeMap::new();
     for row in &tracking {
@@ -75,7 +76,18 @@ pub(super) fn run<H: HashKind>(
             continue;
         }
         let Some(upstream) = for_each_ref::tracking::target_id(store, &row.target)? else { continue };
-        if published(config, row.branch, &full, &row.target)? || !history.is_ancestor(tip, upstream)? {
+        let owner;
+        let source = if row.branch == row.owner {
+            &full
+        } else {
+            owner = [b"refs/heads/".as_slice(), row.owner].concat();
+            &owner
+        };
+        if published(config, row.owner, source, &row.target)? {
+            continue;
+        }
+        let Some(base) = ranges::peel(&objects, upstream, &mut scratch)? else { continue };
+        if !history.is_ancestor(tip, base)? {
             continue;
         }
         if let Some(value) = config.branch_values(row.branch, b".deletemerged").next_back()
@@ -97,7 +109,12 @@ pub(super) fn run<H: HashKind>(
     if !opts.dry && !selected.is_empty() {
         let names: Vec<_> = selected.values().map(|(name, ..)| refs::UnconditionalDelete(name.clone())).collect();
         if !super::deletion::publish(ctx, store, &names, opts, || {
-            let current = for_each_ref::tracking::read_with(config, store)?;
+            let current = for_each_ref::tracking::branches(config, store)?;
+            if for_each_ref::tracking::find(&current, b"HEAD").map(|r| r.owner)
+                != for_each_ref::tracking::find(&tracking, b"HEAD").map(|r| r.owner)
+            {
+                return Err(Error::invalid("checkout changed during merged branch deletion"));
+            }
             let mut check = List::default();
             check.fork(config, store, &opts.merged, &current)?;
             let occupied = Protected::read(ctx, store, None)?;
