@@ -47,6 +47,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review message and receiver writes
+
+`trailers-in-place` edits two messages with `interpret-trailers --in-place`. Native traces must have four input closes before publishing either message, then a draft write, input close, draft close and rename per message. Require 26 `verified site` receipts, including both persistent writes. `checked trailer prefix` must report `empty` 17 times and `first` nine times. Each fresh invocation must match the clean image: the default neighbor policy does not repeat the added trailer. This does not imply that arbitrary trailer commands are safe to retry. Git self-comparison has its own six-site trace and 14 trials.
+
+On macOS a successful local `send-pack` trace must include both socket events and receiver links for the new commit, tree and blob at each quarantine level and in the final object directory. Check the `optional in both` lines for actual paired paths and errors; a missing receiver trace is not evidence of a successful fallback.
+
 ## Review hard reset publication
 
 `reset --hard HEAD` keeps the same tip. Its publication receipt is one new HEAD log entry, an unchanged branch log and the original tip in ORIG_HEAD. Check the index and worktree too. For `faults.py --io-errors --effects reset-hard`, expect 37 ordinary trials with files and 86 with reftable, including persistent failures at every write. Require `verified site` for each trial.

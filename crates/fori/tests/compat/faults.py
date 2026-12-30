@@ -23,6 +23,7 @@ import module_guard
 import module_retirement
 import reset_faults
 import retry_tables
+import trailer_faults
 import writers
 from mixed_checks import check, controls
 from run import Repo, KINDS, binary
@@ -507,6 +508,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if writer in ('pull', 'merge-one-file'):
             refresh('one', 'two')  # Before installing an unmerged stage.
         cmd, data = stack.enter_context(writers.fixture(r, writer))
+        if writer == trailer_faults.WRITER:
+            out = r.root/'out'
+            originals = [stack.enter_context((out/name).open('rb')) for name, *_ in trailer_faults.MESSAGES]
         if writer == 'sparse-set':
             refresh('one', 'two', 'outside/file')
         elif writer == 'am-apply':
@@ -592,14 +596,17 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 env.update(GIT_EXEC_PATH=str(base), PATH=helpers + os.pathsep + env['PATH'], OV_PARENT_ONLY='1')
             shell = writer in ('difftool', 'difftool-writeback', 'merge-driver', 'smudge', 'mergetool')
             if sys.platform == 'darwin' and (editor or writer == 'external-diff' or (shell and not oracle)
-                                              or (writer in ('clone-claimed', 'push') and git_writer)):
+                                              or (writer in ('clone-claimed', 'push', 'send-pack') and git_writer)):
                 # Keep system shell tools uninstrumented. io_errors.run reinjects the editor.
                 env['OV_PARENT_ONLY'] = '1'
-            if git_writer and writer == 'push' and sys.platform == 'darwin':
+            if git_writer and writer in ('push', 'send-pack') and sys.platform == 'darwin':
                 # Skip the system shell, then trace both receive-pack and its object writers.
                 receiver = shlex.join(['env', '-u', 'OV_PARENT_ONLY', *(f'{k}={v}' for k, v in opts.trace_env.items()),
                                        'git-receive-pack'])
-                args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
+                if writer == 'send-pack':
+                    args.insert(2, '--receive-pack=' + receiver)
+                else:
+                    args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
             if writer in ('difftool', 'difftool-writeback', 'merge-driver') and volume is None:
                 # macOS system shells strip loader variables; pass them to the checked child explicitly.
                 tool = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), str(opts.io_editor)])
@@ -647,6 +654,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                if writer == 'send-pack' and not io_site and not p.returncode and sys.platform == 'darwin':
+                    io_errors.check_receiver(events, (tip, r.oid('HEAD^{tree}'), r.oid('HEAD:three')))
+                if writer == trailer_faults.WRITER:
+                    if io_site:
+                        trailer_faults.failure(out, originals, p, io_site, git_writer, events)
+                    else:
+                        trailer_faults.inventory(events, io_errors.records(base/'io.log', r.root), git_writer)
+                        trailer_faults.success(out, originals, p)
                 if staged_mail:
                     import mail_faults
                     mail_faults.before_retry(r.root, writer, io_site, p)
@@ -913,6 +928,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if writer == trailer_faults.WRITER:
+                        trailer_faults.success(out, originals, retry)
                     if removal:
                         removal.retried(retry)
                         # The retry must not reclaim the failed invocation's pinned directory.
