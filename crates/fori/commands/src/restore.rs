@@ -277,6 +277,8 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             b"--quiet" if checkout => (opts.quiet, opts.count) = (true, false),
+            b"--no-quiet" if checkout => (opts.quiet, opts.count) = (false, count),
+            flag if checkout && crate::switch::guess_option(flag).is_some() => (),
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
             b"--no-recurse-submodules" => opts.recurse = false,

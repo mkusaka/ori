@@ -43,6 +43,7 @@ struct Options<'a> {
     create_log: bool,
     track: tracking::Mode,
     guess: Option<bool>,
+    branch_only: bool,
     quiet: bool,
     checkout: bool,
     plain_create: bool,
@@ -120,10 +121,12 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                 }
                 style_value = *arg == "--conflict";
                 style_value
+                    || guess_option(arg.as_bytes()).is_some()
                     || crate::restore::overlay_option(arg.as_bytes()).is_some()
                     || matches!(
                         arg.as_bytes(),
                         b"--quiet"
+                            | b"--no-quiet"
                             | b"--no-progress"
                             | b"--ours"
                             | b"--theirs"
@@ -162,16 +165,11 @@ fn implicit<H: HashKind>(
         Ok(_) if paths.len() > 1 => {
             // A lone branch wins over a file. With implicit paths the
             // source must be unambiguous in the caller's directory.
-            let path = ctx.cwd.join(OsStr::from_bytes(name));
-            match path.symlink_metadata() {
-                Ok(_) => {
-                    return Err(Error::invalid(format!(
-                        "ambiguous argument '{}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                        String::from_utf8_lossy(name)
-                    )));
-                }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-                Err(e) => return Err(Error::io("inspect checkout source", path, e)),
+            if filename(ctx, name)? {
+                return Err(Error::invalid(format!(
+                    "ambiguous argument '{}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+                    String::from_utf8_lossy(name)
+                )));
             }
             let (source, rest) = args.split_at(before.len() + 1);
             crate::restore::checkout_selected(ctx, source, rest, true)
@@ -182,17 +180,36 @@ fn implicit<H: HashKind>(
                     return parse(ctx, args, true);
                 }
                 let store = refs::store::<H>(ctx)?;
-                let opts = Options { name: Some(name), checkout: true, ..Default::default() };
+                let opts = Options {
+                    name: Some(name),
+                    checkout: true,
+                    guess: before.iter().rev().find_map(|arg| guess_option(arg.as_bytes())),
+                    ..Default::default()
+                };
                 if guess(ctx, &*store, &opts)?.is_some() {
-                    if ctx.cwd.join(OsStr::from_bytes(name)).symlink_metadata().is_ok() {
-                        return Err(Error::invalid("ambiguous file and remote tracking branch"));
-                    }
                     return parse(ctx, args, true);
                 }
             }
             crate::restore::checkout_selected(ctx, before, paths, true)
         }
         _ => parse(ctx, args, true),
+    }
+}
+
+fn filename(ctx: &Context<'_>, name: &[u8]) -> Result<bool> {
+    let path = ctx.cwd.join(OsStr::from_bytes(name));
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(Error::io("inspect checkout source", path, e)),
+    }
+}
+
+pub(super) fn guess_option(arg: &[u8]) -> Option<bool> {
+    match arg {
+        b"--guess" => Some(true),
+        b"--no-guess" => Some(false),
+        _ => None,
     }
 }
 
@@ -241,15 +258,17 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" if args.len() == 0 => break,
+            b"--" if args.len() == 0 => {
+                opts.branch_only = true;
+                break;
+            }
             b"--quiet" => opts.quiet = true,
             b"--no-quiet" => opts.quiet = false,
             // No progress meter. Branch messages are controlled separately.
             b"--no-progress" if checkout => (),
             b"--ignore-other-worktrees" => opts.ignore_other_worktrees = true,
             b"--no-ignore-other-worktrees" => opts.ignore_other_worktrees = false,
-            b"--guess" => opts.guess = Some(true),
-            b"--no-guess" => opts.guess = Some(false),
+            flag if let Some(guess) = guess_option(flag) => opts.guess = Some(guess),
             b"--no-recurse-submodules" => recurse = false,
             b"--recurse-submodules" => recurse = true,
             b"--track" | b"--track=direct" => opts.track = tracking::Mode::Direct,
@@ -510,10 +529,10 @@ fn resolve<H: HashKind>(
         (None, Some(id)) => id,
         _ if start.windows(3).any(|w| w == b"...") => checkout_base::<H>(ctx, &start)?,
         _ => match revision::strict_in(ctx, &start, objects) {
-            Err(e)
-                if opts.create.is_some()
-                    && matches!(e.reason(), fori_core::Reason::Invalid(m) if m == "Needed a single revision") =>
-            {
+            Err(e) if opts.create.is_none() && opts.branch_only && revision::is_missing(&e) => {
+                return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&start))));
+            }
+            Err(e) if opts.create.is_some() && revision::is_missing(&e) => {
                 return Err(Error::invalid(format!(
                     "'{}' is not a commit and a branch '{}' cannot be created from it",
                     String::from_utf8_lossy(&start),
@@ -546,14 +565,26 @@ pub(super) fn checkout_base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Resu
 fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<Option<Vec<u8>>> {
     let Some(short) = opts.name else { return Ok(None) };
     if opts.create.is_some()
-        || opts.detach
         || matches!(short, b"HEAD" | b"-")
         || opts.track != tracking::Mode::Auto
         || !opts.guess.unwrap_or(ctx.repo.config.boolean("checkout.guess", true)?)
     {
         return Ok(None);
     }
-    remote_candidate(ctx, store, short, Some(if opts.checkout { "checkout" } else { "switch" }))
+    let remote = remote_candidate(ctx, store, short, Some(if opts.checkout { "checkout" } else { "switch" }))?;
+    if remote.is_some() {
+        // Force and late options can bypass the implicit-path parser, but not this ambiguity check.
+        if opts.checkout && !opts.branch_only && filename(ctx, short)? {
+            return Err(Error::invalid(format!(
+                "'{}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate",
+                String::from_utf8_lossy(short)
+            )));
+        }
+        if opts.detach {
+            return Err(Error::invalid("'--detach' cannot be used with '-b/-B/--orphan'"));
+        }
+    }
+    Ok(remote)
 }
 
 pub(super) fn remote_for<H: HashKind>(
@@ -575,32 +606,57 @@ fn remote_candidate<H: HashKind>(
     if store.resolve(name)?.id.is_some() {
         return Ok(None);
     }
-    let mut found = None;
-    let mut matches = 0;
+    // Resolve the first mapping per remote before looking for its local ref. A missing
+    // destination does not authorize switching to a later mapping of the same source.
+    let mut maps = std::collections::BTreeMap::new();
+    let mut remotes = Vec::new();
     for (remote, value) in ctx.repo.config.remote_fields(b".fetch") {
-        let spec = crate::transfer::refspec::Spec::fetch(value.unwrap_or_default())?;
-        let Some(dest) = spec.mapped(&full)? else { continue };
+        maps.entry(remote)
+            .or_insert_with(|| {
+                remotes.push(remote);
+                crate::for_each_ref::tracking::FetchMap::new(false)
+            })
+            .add(value)?;
+    }
+    let mut found = None;
+    let mut matches = Vec::new();
+    for remote in remotes {
+        let Some(dest) = maps.get(remote).and_then(|map| map.lookup(&full)) else { continue };
         if store.resolve(RefName::new(&dest)?)?.id.is_none() {
             continue;
         }
-        if revision::resolve::<H>(ctx, short).is_ok() {
-            return Ok(None);
+        if found.is_none() {
+            match revision::resolve::<H>(ctx, short) {
+                Ok(_) => return Ok(None),
+                Err(e) if revision::is_missing(&e) => (),
+                Err(e) => return Err(e),
+            }
         }
         if ctx.repo.config.get("checkout.defaultremote") == Some(remote) {
             return Ok(Some(dest));
         }
-        matches += 1;
+        matches.push(remote);
         found = Some(dest);
     }
-    if matches > 1 {
+    if matches.len() > 1 {
+        let branch = String::from_utf8_lossy(short);
         if let Some(cmd) = command
-            && ctx.repo.config.boolean("advice.checkoutambiguousremotebranchname", true)?
+            && crate::advice(&ctx.repo.config, "advice.checkoutambiguousremotebranchname")?
         {
-            eprintln!("hint: git {cmd} --track <remote>/{}", String::from_utf8_lossy(short));
+            eprintln!("hint: Branch name '{branch}' appears in multiple remotes:");
+            for name in &matches {
+                eprintln!("hint:   {}", String::from_utf8_lossy(name));
+            }
+            eprintln!("hint: If you meant to check out a remote tracking branch on <remote>,");
+            eprintln!("hint: you can do so by fully qualifying the name with the --track option:");
+            eprintln!("hint:\nhint:     git {cmd} --track <remote>/{branch}\nhint:");
+            eprintln!("hint: If you'd like to always have checkouts of an ambiguous name prefer");
+            eprintln!("hint: one remote, e.g. the 'origin' remote, consider setting");
+            eprintln!("hint: checkout.defaultRemote=origin in your config.");
         }
         return Err(Error::invalid(format!(
-            "'{}' matched multiple ({matches}) remote tracking branches",
-            String::from_utf8_lossy(short)
+            "'{branch}' matched multiple ({}) remote tracking branches",
+            matches.len()
         )));
     }
     Ok(found)

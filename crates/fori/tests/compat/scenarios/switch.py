@@ -2246,6 +2246,135 @@ def remote(r):
     yield step('switch', '-c', 'second', '--track', 'origin/topic')
 
 
+REMOTE_SELECTION = {
+    'plain': ('file', 'checkout topic', False),
+    'force': ('file', 'checkout -f topic', False),
+    'late-force': ('file', 'checkout topic -f', False),
+    'cluster': ('file', 'checkout -qf topic', False),
+    'guess': ('file', 'checkout --guess -f topic', False),
+    'resume': ('file', 'checkout --no-guess --guess -f topic', False),
+    'config': ('disabled', 'checkout --guess -f topic', False),
+    'detach': ('file', 'checkout --detach -f topic', False),
+    'detach-absent': ('absent', 'checkout --detach -f topic', False),
+    'other-worktrees': ('file', 'checkout --ignore-other-worktrees -f topic', False),
+    'directory': ('directory', 'checkout -f topic', False),
+    'dangling': ('link', 'checkout -qf topic', False),
+    'subdir': ('subdir', '-C sub checkout -f topic', False),
+    'outside': ('outside', '-C sub checkout -f topic', True),
+    'explicit': ('file', 'checkout -f topic --', True),
+    'explicit-guess': ('file', 'checkout --guess -f topic --', True),
+    'explicit-disabled': ('file', 'checkout --no-guess -f topic --', False),
+    'switch': ('file', 'switch -f topic', True),
+    'switch-detach': ('absent', 'switch -df topic', False),
+    'switch-disabled': ('disabled', 'switch -f topic', False),
+    'switch-guess': ('disabled', 'switch -f --guess topic', True),
+    'local': ('local', 'checkout -f topic', True),
+    'preferred': ('preferred', 'checkout -f topic', False),
+    'preferred-explicit': ('preferred', 'checkout -f topic --', True),
+    'preferred-switch': ('preferred', 'switch -f topic', True),
+    'multiple': ('multi', 'checkout -f topic', False),
+    'multiple-explicit': ('multi', 'checkout -f topic --', False),
+    'multiple-switch': ('multi', 'switch -f topic', False),
+    'no-advice': ('multi', '-c advice.checkoutAmbiguousRemoteBranchName=false checkout -f topic', False),
+    'duplicate': ('duplicate', 'checkout -f topic', True),
+    'duplicate-switch': ('duplicate', 'switch -f topic', True),
+    'duplicate-collision': ('duplicate-file', 'checkout -f topic', False),
+    'first-missing': ('shadow', 'checkout -f topic --', False),
+    'first-missing-switch': ('shadow', 'switch -f topic', False),
+    'first-present': ('first', 'checkout -f topic', True),
+    'first-present-switch': ('first', 'switch -f topic', True),
+}
+
+
+def branch_state(r):
+    return ((r.root/'.git/index').read_bytes(), (r.root/'.git/config').read_bytes(),
+            r.setup('for-each-ref', '--format=%(refname):%(objectname)'),
+            r.setup('symbolic-ref', 'HEAD'), r.setup('reflog', '--format=%H:%gs', 'HEAD'))
+
+
+def remote_selection(mode, command, move):
+    @pin_replaced
+    def scenario(r):
+        patch_seed(r)
+        r.setup('remote', 'add', 'origin', 'nowhere')
+        r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+        r.write('a', b'main version\n')
+        r.write('b', b'only in main\n')
+        r.setup('add', 'a', 'b')
+        r.setup('commit', '-qm', 'main changes')
+        if mode == 'local':
+            r.setup('branch', '--no-track', 'topic', 'HEAD~')
+        if mode in ('multi', 'preferred'):
+            r.setup('remote', 'add', 'peer', 'nowhere')
+            r.setup('update-ref', 'refs/remotes/peer/topic', 'HEAD')
+            if mode == 'preferred':
+                r.setup('config', 'checkout.defaultRemote', 'origin')
+        if mode == 'disabled':
+            r.setup('config', 'checkout.guess', 'false')
+        if mode.startswith('duplicate'):
+            r.setup('config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+        if mode in ('shadow', 'first'):
+            r.setup('config', 'remote.origin.fetch', '+refs/heads/topic:refs/remotes/first/topic')
+            r.setup('config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+            if mode == 'first':
+                r.setup('update-ref', 'refs/remotes/first/topic', 'HEAD~')
+        if mode in ('subdir', 'outside'):
+            (r.root/'sub').mkdir()
+        if mode == 'directory':
+            (r.root/'topic').mkdir()
+        elif mode == 'link':
+            (r.root/'topic').symlink_to('absent')
+        elif mode not in ('absent', 'duplicate', 'shadow', 'first'):
+            r.write('sub/topic' if mode == 'subdir' else 'topic', b'local collision\n')
+        edits = {name: r.write(name, b'not in the index\n').stat() for name in ('a', 'b')}
+        before = branch_state(r)
+        with (r.root/'b').open('rb'):
+            yield step(*command.split())
+            if move:
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'main~')
+                assert (r.root/'a').read_bytes() == b'first\n' and not (r.root/'b').exists()
+                if mode != 'local':
+                    assert r.setup('config', 'branch.topic.remote') == b'origin\n'
+                    assert r.setup('config', 'branch.topic.merge') == b'refs/heads/topic\n'
+            else:
+                assert branch_state(r) == before
+                for name, old in edits.items():
+                    path = r.root/name
+                    assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'not in the index\n'
+            assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
+def remote_path(r, case):
+    patch_seed(r)
+    path = r.write('topic', b'indexed\n')
+    os.utime(path, (1577880010,) * 2)
+    r.setup('add', 'topic')
+    r.setup('commit', '-qm', 'local path')
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD~')
+    path.write_bytes(b'unsaved changes\n')
+    old = path.stat()
+    before = branch_state(r)
+    args = {
+        'explicit': ['--', 'topic'],
+        'disabled': ['--no-guess', 'topic'],
+        'cancel': ['--guess', '--no-guess', 'topic'],
+        'quiet': ['-q', '--no-guess', 'topic'],
+        'resume': ['--no-guess', '--guess', 'topic'],
+        'force': ['-f', 'topic'],
+    }[case]
+    with path.open('rb'):
+        yield step('checkout', *args)
+        if case in ('resume', 'force'):
+            assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+            assert branch_state(r) == before
+        else:
+            assert path.read_bytes() == b'indexed\n' and branch_state(r)[1:] == before[1:]
+            assert r.setup('show', ':topic') == b'indexed\n'
+
+
 def checkout_locked_tracking(r):
     seed(r)
     r.setup('remote', 'add', 'origin', 'nowhere')
@@ -2509,11 +2638,7 @@ def branch_tracking(cmd, case, flags):
         r.setup('add', 'a', 'b')
         r.setup('commit', '-qm', 'second')
         original = {name: r.write(name, b'private changes\n').stat() for name in ('a', 'b')}
-        def state():
-            return ((r.root/'.git/index').read_bytes(), (r.root/'.git/config').read_bytes(),
-                    r.setup('for-each-ref', '--format=%(refname):%(objectname)'),
-                    r.setup('symbolic-ref', 'HEAD'), r.setup('reflog', '--format=%H:%gs', 'HEAD'))
-        before = state()
+        before = branch_state(r)
         with (r.root/'b').open('rb'):
             yield step(cmd, *flags.split())
             if case.startswith('create'):
@@ -2523,7 +2648,7 @@ def branch_tracking(cmd, case, flags):
                 upstream = r.setup('for-each-ref', '--format=%(upstream)', 'refs/heads/feature')
                 assert upstream == (b'refs/heads/team/feature\n' if case == 'create' else b'\n')
             else:
-                assert state() == before
+                assert branch_state(r) == before
                 for name, old in original.items():
                     path = r.root/name
                     assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'private changes\n'
@@ -7403,6 +7528,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'read-tree.update-sparse-three': read_update('sparse-three'),
          'checkout.head': checkout_head, 'checkout.unborn': unborn,
          'checkout.orphan': orphan, 'switch.remote': remote,
+         **{f'checkout.remote-selection-{case}': remote_selection(*params)
+            for case, params in REMOTE_SELECTION.items()},
+         **{f'checkout.remote-path-{case}': lambda r, case=case: remote_path(r, case)
+            for case in ('explicit', 'disabled', 'cancel', 'quiet', 'resume', 'force')},
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,
          'checkout.names': checkout_names,
          'checkout.advice': checkout_advice,
