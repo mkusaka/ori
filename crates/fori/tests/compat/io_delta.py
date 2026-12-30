@@ -26,12 +26,15 @@ def read_log(lines, kind):
     sites = {}
     extra = []
     summary = None
-    failures = 0
+    failures = retirements = 0
     for line in lines:
         if summary is not None:
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
+            continue
+        if line.startswith(('verified retirement ', 'verified merge cleanup without replay ')):
+            retirements += 1
             continue
         if line.startswith('site trials '):
             _, _, writer, count = line.split()
@@ -84,16 +87,14 @@ def read_log(lines, kind):
         if expected.keys() != baselines or Counter(key[0] for key in sites) != expected:
             raise ValueError('missing or extra ordinary site receipts')
     if (not count or count != len(baselines) + len(refused) or baselines & refused
-            or failures != failed or planned < passed or passed < successes or planned - passed > failures
+            or failures != failed or planned < passed or passed < successes + retirements or planned - passed > failures
             or planned - passed < failures - len(extra)):
         raise ValueError(f'inconsistent totals: {summary[0]}')
     return baselines, sites, extra
 
 
-def load(directory):
-    selected = set()
-    outcomes = {}
-    other = []
+def logs(directory):
+    """Stream one writer log at a time, keeping platforms and formats separate."""
     for path in sorted(directory.glob('writer-errors-*.zip')):
         archive = ARCHIVE.fullmatch(path.name)
         if path.name.endswith('-volume.zip'):  # Separate kernel probes, not interposed sites.
@@ -111,22 +112,29 @@ def load(directory):
                     raise ValueError(f'{path.name}: unknown log {name}')
                 kind = name[:-4]
                 # Linux x64 and ARM are different machines, not matching repetitions.
-                platform = archive[1], kind
                 with z.open(name) as stream:
-                    try:
-                        writers, sites, extra = read_log((line.decode().rstrip('\r\n') for line in stream), kind)
-                    except ValueError as exc:
-                        # A failed control can truncate just one format. Keep its sibling's
-                        # receipts, but never use any evidence from the incomplete log.
-                        other.append((path.name, kind, f'invalid log: {exc}'))
-                        continue
-                for writer in writers:
-                    key = (*platform, writer)
-                    if key in selected:
-                        raise ValueError(f'duplicate selection {key}')
-                    selected.add(key)
-                outcomes.update({(*platform, *key): result for key, result in sites.items()})
-                other.extend((path.name, kind, line) for line in extra)
+                    yield path.name, archive[1], kind, (line.decode().rstrip('\r\n') for line in stream)
+
+
+def load(directory):
+    selected = set()
+    outcomes = {}
+    other = []
+    for name, system, kind, lines in logs(directory):
+        try:
+            writers, sites, extra = read_log(lines, kind)
+        except ValueError as exc:
+            # A failed control can truncate just one format. Keep its sibling's
+            # receipts, but never use any evidence from the incomplete log.
+            other.append((name, kind, f'invalid log: {exc}'))
+            continue
+        for writer in writers:
+            key = (system, kind, writer)
+            if key in selected:
+                raise ValueError(f'duplicate selection {key}')
+            selected.add(key)
+        outcomes.update({(system, kind, *key): result for key, result in sites.items()})
+        other.extend((name, kind, line) for line in extra)
     if not selected and not other:
         raise ValueError(f'{directory}: no writer evidence')
     return selected, outcomes, other

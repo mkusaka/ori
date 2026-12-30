@@ -6,6 +6,8 @@ For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_resul
 
 Compare saved writer-error archives with `python3 -B crates/fori/tests/compat/io_delta.py BEFORE AFTER`. Match each directory to its tested revision and verify all expected shards independently. A vanished failure without an exact positive site receipt is not a confirmed repair.
 
+For native mixed-I/O runs, check [retirement receipts](tests/compat/README.md#review-retirement-probes) per platform. Run `python3 -B crates/fori/tests/compat/retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat with `macos-26`. Keep missing probes separate from failed ordinary retries.
+
 For upkeep recovery, run `python3 -B crates/fori/tests/compat/recovery_results.py RUN_DIRECTORY FULL_COMMIT` with the [saved jobs and logs](tests/compat/README.md#review-upkeep-recovery). Check the separate late GC and expiry steps even when all twenty command comparisons pass.
 
 ## Build and smoke test
