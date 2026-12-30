@@ -55,4 +55,25 @@ fn order() {
         }
         assert_eq!(String::from_utf8(out.stderr).unwrap(), expected, "{tail}")
     }
+    tracking_job_limit().unwrap();
+}
+
+// Reuse the isolated repository; no child processes need to run these hooks.
+fn tracking_job_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = vec!["core.hooksPath=hooks".into(), "hook.reference-transaction.jobs=33".into()];
+    for i in 0..32 {
+        settings.push(format!("hook.reader{i}.event=reference-transaction").into());
+        settings.push(format!("hook.reader{i}.command=true").into());
+        settings.push(format!("hook.reader{i}.parallel=true").into());
+    }
+    let repo = Repository::discover(Path::new("."), &settings)?;
+    Hooks::check_tracking_jobs(&repo)?;
+    fs::copy("hooks/pre-commit", "hooks/reference-transaction")?;
+    assert!(Hooks::check_tracking_jobs(&repo).is_err());
+    settings.push("hook.reader0.enabled=false".into());
+    let repo = Repository::discover(Path::new("."), &settings)?;
+    Hooks::check_tracking_jobs(&repo)?;
+    let hooks = Hooks::new(&repo)?;
+    assert_eq!(hooks.parallel_plan("reference-transaction", 33)?.1, 32);
+    Ok(())
 }

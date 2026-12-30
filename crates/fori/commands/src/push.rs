@@ -840,10 +840,13 @@ fn push_url<H: HashKind>(
     if setup {
         upstream::check_destination(config, remote.name)?;
     }
+    let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
+    if !opts.dry && !tracking.is_empty() {
+        fori_repo::Hooks::check_tracking_jobs(&ctx.repo)?;
+    }
     if opts.preview && receive.is_some() {
         return Ok(ExitStatus::Success);
     }
-    let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
     let observed = if tracking.is_empty() || opts.dry && !leases.uses_tracking() {
         HashMap::new()
     } else {
