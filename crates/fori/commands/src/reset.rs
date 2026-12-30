@@ -75,6 +75,15 @@ pub(super) fn has_path_file(args: &[OsString]) -> bool {
     args.iter().take_while(|arg| *arg != "--").any(|arg| path_input(arg) || arg == "--no-pathspec-file-nul")
 }
 
+// Shared by reset and checkout, but not restore.
+pub(super) fn auto_advance(flag: &[u8]) -> Option<bool> {
+    match flag {
+        b"--auto-advance" => Some(true),
+        b"--no-auto-advance" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn patch_option(flag: &[u8]) -> Result<bool> {
     match flag {
         b"--hard" | b"--mixed" | b"--soft" | b"--merge" | b"--keep" => {
@@ -91,9 +100,7 @@ pub(super) fn patch_option(flag: &[u8]) -> Result<bool> {
         | b"--no-refresh"
         | b"--recurse-submodules"
         | b"--no-recurse-submodules"
-        | b"--auto-advance"
         | b"--no-pathspec-file-nul" => Ok(true),
-        b"--no-auto-advance" => Err(Error::unsupported("manual interactive reset")),
         _ => Ok(false),
     }
 }

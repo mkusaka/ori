@@ -20,11 +20,12 @@ def path_inputs(base, trace, kind):
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
+           'patch-manual': 'checkout -p one --no-auto-advance two',
            'hard': 'reset --hard HEAD'}[kind]
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
-               'restore-list': b'two\r\n"\\157ne"\n',
+               'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     names = ('one', 'two')
     if kind == 'delete':
@@ -36,7 +37,9 @@ def path_inputs(base, trace, kind):
         seed.git('commit -qm additions')
     if kind in ('index', 'hard'):
         (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
-    extra = '-U1' if kind == 'patch-options' else 'added' if kind.startswith('overlay-') else None
+    extra = {'patch-options': '-U1', 'patch-manual': '--no-auto-advance'}.get(kind)
+    if kind.startswith('overlay-'):
+        extra = 'added'
     if extra:
         (seed.root/extra).write_bytes(b'staged addition\n')
         seed.git(f'add -- {extra}')
@@ -72,7 +75,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', 'one'), ('close', 'two')])
-    if kind in ('patch', 'patch-options'):
+    if kind in ('patch', 'patch-options', 'patch-manual'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -187,7 +190,7 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
-def reset_patch_inputs(base, trace, table):
+def reset_patch_inputs(base, trace, table, manual=False):
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two', '-U1', '--hard', '--no-auto-advance')
     for name in names:
@@ -196,18 +199,23 @@ def reset_patch_inputs(base, trace, table):
     for name in names:
         (seed.root/name).write_bytes(b'local edits\n')
     before = (seed.dot/'index').read_bytes()
-    p = seed.run('reset -p one --no-auto-advance', b'y\ny\n', exe=FORI)
-    check(p.returncode == 128 and b'manual interactive reset' in p.stderr, p.stderr)
-    check((seed.dot/'index').read_bytes() == before, 'manual option changed index')
+    p = seed.run('reset -p one --no-auto-advance --hard', b'y\ny\n', exe=FORI)
+    check(p.returncode == 128 and b'cannot be used together' in p.stderr and not p.stdout, p.stderr)
+    check((seed.dot/'index').read_bytes() == before, 'conflicting manual option changed index')
     writers.check_locks(seed)
-    cmd = 'reset -p one -U1 two'
-    answers = b'y\ny\ny\n'
+    p = seed.run('reset -p one --no-auto-advance', b'y\nn\nq\n', exe=FORI)
+    check(p.returncode == 0 and p.stdout.count(b'Unstage this hunk') == 3, (p.stdout, p.stderr))
+    check((seed.dot/'index').read_bytes() == before, 'retracted answer changed index')
+    writers.check_locks(seed)
+    cmd = 'reset -p one --no-auto-advance two' if manual else 'reset -p one -U1 two'
+    answers = b'n\n>\ny\n<\ny\nq\n' if manual else b'y\ny\ny\n'
     args = argv(FORI, cmd)
     control = Repo(base/'control', FORI, trace, table, seed=seed)
     p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
     check(p.returncode == 0, p.stderr)
     check(control.git('show :one') == b'one' and control.git('show :two') == b'two', 'wrong patch selection')
-    check(control.git('show :-U1') == control.git('show :--hard') == b'staged', 'option selected a file')
+    check(control.git('show :-U1') == control.git('show :--hard') == control.git('show :--no-auto-advance')
+          == b'staged', 'option selected a file')
     for op, leaf in [('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')]:
         site = next(s for s in sites if s[0] == op and s[2] == leaf)
         r = Repo(base/op, FORI, trace, table, seed=seed)
@@ -2268,9 +2276,10 @@ if __name__ == '__main__':
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
+            reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
-                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options'):
+                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-manual'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
         path_inputs(root/'paths-hard', trace, 'hard')

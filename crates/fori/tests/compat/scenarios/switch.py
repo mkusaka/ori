@@ -195,6 +195,86 @@ def pin_replaced(fn, *, name='a'):
     return run
 
 
+def manual_patch(command, case):
+    @pin_replaced
+    def scenario(r):
+        names = ('a', 'b', '--no-auto-advance')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        for name in names:
+            os.utime(r.write(name, b'local edits\n'), (1577880010,) * 2)
+        if command == 'reset':
+            r.setup('add', '.')
+        originals = {name: (r.root / name).stat() for name in names}
+        manual = ('-p', '--no-auto-advance')
+        both = (*manual, '--', 'a', 'b')
+        single = (*manual, '--', 'a')
+        args, answers, selected = {
+            'revisit': (both, 'y>y<nq', ('b',)),
+            'wrap': (both, '<y>YQ', ('a', 'b')),
+            'retract': (both, 'y>n<nq', ()),
+            'eof': (both, 'n>y', ('b',)),
+            'quit': (both, 'q', ()),
+            'single': (single, 'ynq', ()),
+            'help': (single, '?y?q', ('a',)),
+            'before': (('--no-auto-advance', '-p', 'a'), 'nyq', ('a',)),
+            'late': (('-p', 'a', '--no-auto-advance'), 'ynq', ()),
+            'cancel': ((*manual, '--auto-advance', 'a', 'b'), 'ny', ('b',)),
+            'enable': (('-p', '--auto-advance', '--no-auto-advance', 'a'), 'ynq', ()),
+            'literal': ((*manual, '--', '--no-auto-advance'), 'nyq', ('--no-auto-advance',)),
+        }[case]
+        yield step(command, *args, data=b''.join(c.encode() + b'\n' for c in answers))
+        for name in names:
+            path = r.root / name
+            if command == 'checkout' and name in selected:
+                assert path.read_bytes() == b'base\n'
+            else:
+                assert os.path.samestat(originals[name], path.stat()) and path.read_bytes() == b'local edits\n'
+            expected = b'local edits\n' if command == 'reset' and name not in selected else b'base\n'
+            assert r.setup('show', ':' + name) == expected
+    return scenario
+
+
+def manual_hunks(r, command):
+    base = b''.join(b'%02d\n' % n for n in range(24))
+    os.utime(r.write('a', base), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    dirty = base.replace(b'03', b'first').replace(b'19', b'second')
+    path = r.write('a', dirty)
+    if command == 'reset':
+        r.setup('add', 'a')
+    yield step(command, '-p', '--no-auto-advance', '--', 'a', data=b'y\ny\nn\nq\n')
+    partial = base.replace(b'03', b'first')
+    assert path.read_bytes() == (dirty if command == 'reset' else partial)
+    assert r.setup('show', ':a') == (partial if command == 'reset' else base)
+
+
+def manual_source_help(r, command):
+    seed(r)
+    os.utime(r.write('a', b'next\n'), (1577880000,) * 2)
+    r.setup('commit', '-qam', 'next')
+    yield step(command, '-p', '--no-auto-advance', 'HEAD^', '--', 'a', data=b'?\nn\nq\n')
+    assert (r.root / 'a').read_bytes() == r.setup('show', ':a') == b'next\n'
+
+
+def manual_empty(r, command):
+    seed(r)
+    r.write('empty', b'')
+    r.setup('add', 'empty')
+    r.setup('commit', '-qm', 'empty')
+    r.setup('tag', 'addition')
+    r.setup('reset', '--hard', 'HEAD^')
+    args = (command, '-p', '--no-auto-advance', 'addition', '--', 'empty')
+    yield step(*args, data=b'y\nn\nq\ny\n')
+    assert not r.setup('ls-files', 'empty') and not (r.root / 'empty').exists()
+    yield step(*args, data=b'n\ny\nq\nn\n')
+    assert r.setup('ls-files', 'empty') == b'empty\n' and r.setup('show', ':empty') == b''
+    assert (r.root / 'empty').exists() == (command == 'checkout')
+
+
 def patch_options(command, case):
     @pin_replaced
     def scenario(r):
@@ -5841,6 +5921,16 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         **{f'{cmd}.manual-{case}': manual_patch(cmd, case)
+            for cmd in ('checkout', 'reset')
+            for case in ('revisit', 'wrap', 'retract', 'eof', 'quit', 'single', 'help', 'before', 'late',
+                         'cancel', 'enable', 'literal')},
+         'checkout.manual-hunks': pin_replaced(lambda r: manual_hunks(r, 'checkout')),
+         'reset.manual-hunks': pin_replaced(lambda r: manual_hunks(r, 'reset')),
+         'checkout.manual-source-help': lambda r: manual_source_help(r, 'checkout'),
+         'reset.manual-source-help': lambda r: manual_source_help(r, 'reset'),
+         'checkout.manual-empty': lambda r: manual_empty(r, 'checkout'),
+         'reset.manual-empty': lambda r: manual_empty(r, 'reset'),
          **{f'restore.patch-options-{case}': patch_options('restore', case)
             for case in ('mixed', 'stage', 'cluster-stage', 'attached', 'both')},
          'checkout.patch-parent': lambda r: patch_missing_parent(r, 'checkout'),

@@ -460,6 +460,56 @@ def read_tree_publication(base, trace):
             r.git('fsck --strict')
 
 
+def manual_patch_peers(base, trace):
+    for command in ('checkout', 'reset'):
+        for case in ('index', 'control', 'worktree'):
+            if case == 'worktree' and command == 'reset':
+                continue
+            reset = command == 'reset'
+            r = Repo(base/command/case, FORI, trace, reset, algorithm='sha256' if reset else 'sha1')
+            index = r.dot/'index'
+            one, two = r.root/'one', r.root/'two'
+            clean = index.read_bytes()
+            for path in (one, two):
+                path.write_bytes(b'edited\n')
+            r.git('add one two')
+            staged = index.read_bytes()
+            if not reset:
+                r.git('reset -q -- one two')
+            before = index.read_bytes()
+            original = one.stat(), two.stat()
+            receipt = []
+
+            def edit():
+                check(index.read_bytes() == before and one.read_bytes() == two.read_bytes() == b'edited\n', case)
+                if case == 'index':
+                    peer = r.dot/'replacement'
+                    peer.write_bytes(clean if reset else staged)
+                    peer.replace(index)
+                if case == 'worktree':
+                    two.write_bytes(b'peer edits\n')
+                receipt.append((index.stat(), index.read_bytes(), two.stat()))
+
+            # Initially accept both files, then retract the first selection.
+            r.overlap(f'{command} -p --no-auto-advance -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\n>\ny\n<\nn\nq\n', pause_candidate=True, held=['index.lock'],
+                      receipt=edit, success=(case == 'control', True))
+            check(not r.errors and len(receipt) == 1, (command, case, r.errors))
+            stat, data, second = receipt[0]
+            check(os.path.samestat(one.stat(), original[0]) and one.read_bytes() == b'edited\n', case)
+            if case != 'control':
+                check(os.path.samestat(index.stat(), stat) and index.read_bytes() == data, case)
+                check(os.path.samestat(two.stat(), second), case)
+                check(two.read_bytes() == (b'peer edits\n' if case == 'worktree' else b'edited\n'), case)
+            elif reset:
+                check(r.git('show :one') == b'edited' and r.git('show :two') == b'two', case)
+                check(os.path.samestat(two.stat(), original[1]) and two.read_bytes() == b'edited\n', case)
+            else:
+                check(two.read_bytes() == b'two\n' and r.git('show :one') == b'one', case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+
+
 def patch_filters(base, trace):
     for case in ('rules', 'new-rule', 'failure', 'peer', 'index', 'process'):
         r = Repo(base/case, FORI, trace, False)
@@ -906,6 +956,8 @@ def main():
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        manual_patch_peers(root/'manual-patch', trace)
+        print('Manual checkout and reset preserved disputed files and indexes after revisiting hunks')
         patch_filters(root/'patch-filters', trace)
         print('Interactive conversion refused stale rules and preserved peer edits before removal')
         path_editor(root/'paths', trace)

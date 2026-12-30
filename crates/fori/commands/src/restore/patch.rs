@@ -273,6 +273,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     let mut unified = crate::add::patch::configured(ctx)?;
     let mut positional = None;
     let mut overlay = false;
+    let mut manual = false;
     let mut source = None;
     let mut staged = false;
     let mut worktree = false;
@@ -295,6 +296,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
         };
         match flag {
             b"p" | b"--patch" => patch = true,
+            flag if target != Target::Restore
+                && let Some(advance) = crate::reset::auto_advance(flag) =>
+            {
+                manual = !advance
+            }
             flag if target == Target::Reset && crate::reset::patch_option(flag)? => (),
             flag if target != Target::Reset
                 && let Some(value) = super::overlay_option(flag) =>
@@ -371,8 +377,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
         _ => target,
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => parse::<Sha1>(ctx, target, positional, paths, unified, source),
-        Format::Sha256 => parse::<Sha256>(ctx, target, positional, paths, unified, source),
+        Format::Sha1 => parse::<Sha1>(ctx, target, positional, paths, unified, source, manual),
+        Format::Sha256 => parse::<Sha256>(ctx, target, positional, paths, unified, source, manual),
     }
 }
 
@@ -383,6 +389,7 @@ fn parse<'a, H: HashKind>(
     paths: &[OsString],
     unified: Unified<'_>,
     mut source: Option<&'a [u8]>,
+    manual: bool,
 ) -> Result<ExitStatus> {
     let mut paths = paths;
     let mut by_path = Vec::new();
@@ -443,7 +450,7 @@ fn parse<'a, H: HashKind>(
         (Target::Restore, Some(name)) if !matches!(name, b"HEAD" | b"@") => Destination::ApplyWork,
         _ => Destination::Work,
     };
-    select::<H>(ctx, destination, spec, unified, tree)
+    select::<H>(ctx, destination, spec, unified, tree, manual)
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Destination {
@@ -502,6 +509,7 @@ fn select<H: HashKind>(
     spec: Pathspec,
     unified: Unified<'_>,
     tree: Option<Id<H>>,
+    manual: bool,
 ) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -550,7 +558,7 @@ fn select<H: HashKind>(
         ctx.line(b"No changes.")?;
         return Ok(ExitStatus::Success);
     }
-    let choices = interact(ctx, &objects, files, destination, unified, false).map_err(after_input)?;
+    let choices = interact(ctx, &objects, files, destination, unified, manual).map_err(after_input)?;
     if expand
         && !choices.is_empty()
         && let Some(rules) = &rules
@@ -927,12 +935,21 @@ fn interact<H: HashKind>(
             None => prepare(&file)?,
         };
         if empty {
-            ctx.out.write_all(&header).map_err(output_error)?;
-            let prompt = format!("(1/1) {} [y,n,q,a,d,?]? ", destination.prompt(true, false));
-            let answer = crate::add::patch::answer(ctx.out, &mut input, prompt.as_bytes())?;
-            ctx.line(b"")?;
-            match answer {
-                b'y' | b'a' => choices.push(Replacement {
+            let selected = if manual {
+                // The empty addition already received its decision during navigation.
+                pieces.any_selected()
+            } else {
+                ctx.out.write_all(&header).map_err(output_error)?;
+                let prompt = format!("(1/1) {} [y,n,q,a,d,?]? ", destination.prompt(true, false));
+                let answer = crate::add::patch::answer(ctx.out, &mut input, prompt.as_bytes())?;
+                ctx.line(b"")?;
+                if answer == b'q' {
+                    break;
+                }
+                matches!(answer, b'y' | b'a')
+            };
+            if selected {
+                choices.push(Replacement {
                     name: file.name,
                     before: None,
                     recipe: file.recipe,
@@ -941,9 +958,7 @@ fn interact<H: HashKind>(
                     saved: None,
                     work_only: false,
                     index_data: None,
-                }),
-                b'q' => break,
-                _ => (),
+                });
             }
             continue;
         }

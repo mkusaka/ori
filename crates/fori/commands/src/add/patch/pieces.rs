@@ -194,7 +194,7 @@ impl Pieces {
             Some(0)
         })
     }
-    pub(super) fn any_selected(&self) -> bool {
+    pub(crate) fn any_selected(&self) -> bool {
         self.hunks.iter().any(|p| p.answer == Some(true))
     }
     pub(crate) fn mode_selected(&self) -> bool {
@@ -358,8 +358,14 @@ impl Pieces {
             if !mode && self.editable {
                 options.push_str("e,");
             }
-            if self.manual_files > 1 {
-                options.push_str(">,<,");
+            // A header-only addition has a decision but no hunk to print.
+            let empty_addition =
+                self.manual_files != 0 && piece.text.is_empty() && self.prompt.starts_with("Apply addition");
+            if !empty_addition {
+                if self.manual_files > 1 {
+                    options.push_str(">,<,");
+                }
+                options.push_str("p,P,");
             }
             let prompt = if mode { "Stage mode change" } else { self.prompt };
             let was = match piece.answer {
@@ -379,7 +385,7 @@ impl Pieces {
             }
             let colours = &self.paint.interactive;
             out.write_all(colours.slot("prompt", b"\x1b[1;34m")).map_err(output_error)?;
-            write!(out, "({ordinal}/{n}) {prompt}{was} [{options}p,P,?]? ").map_err(output_error)?;
+            write!(out, "({ordinal}/{n}) {prompt}{was} [{options}?]? ").map_err(output_error)?;
             out.write_all(colours.reset()).map_err(output_error)?;
             let Some(line) = read(out, input)? else { return Ok(Step::Quit) };
             print = true;
@@ -476,7 +482,14 @@ impl Pieces {
                 b'p' | b'P' => (),
                 b'?' => {
                     let action = self.prompt.split_whitespace().next().unwrap_or("accept").to_ascii_lowercase();
-                    write!(out, "y - {action} this hunk\nn - do not {action} this hunk\nq - quit; do not {action} this hunk or any of the remaining ones\na - {action} this hunk and all later hunks in the file\nd - do not {action} this hunk or any of the later hunks in the file\n").map_err(output_error)?;
+                    let destination = match action.as_str() {
+                        "apply" => self.prompt.find(" to "),
+                        "discard" => self.prompt.find(" from "),
+                        _ => None,
+                    }
+                    .and_then(|start| self.prompt.get(start..))
+                    .unwrap_or_default();
+                    write!(out, "y - {action} this hunk{destination}\nn - do not {action} this hunk{destination}\nq - quit; do not {action} this hunk or any of the remaining ones\na - {action} this hunk and all later hunks in the file\nd - do not {action} this hunk or any of the later hunks in the file\n").map_err(output_error)?;
                     for (option, text) in [
                         ('j', "go to the next undecided hunk, roll over at the bottom"),
                         ('J', "go to the next hunk, roll over at the bottom"),
