@@ -353,9 +353,7 @@ impl<H: HashKind> Session<H> {
                     self.upload.request(&have)?;
                 }
             }
-            let mut reader = Reader::new(&mut self.upload);
-            final_ack(&mut reader, haves, mode)?;
-            return self.into_pack();
+            return self.legacy_pack(haves, &[], mode);
         }
         let header = self.caps.header(super::Command::Fetch)?;
         let request = protocol::fetch_with(header, wants, haves, Round::Done, (shallow, depth), filter, &self.pack)?;
@@ -463,6 +461,7 @@ impl<H: HashKind> Session<H> {
         for _ in 0..haves.len() + 2 {
             let row = line(&mut reader)?.ok_or_else(|| invalid("missing negotiation reply"))?;
             if row == b"NAK" {
+                self.sent_haves = true;
                 return Ok(ready);
             }
             let (id, status) = detailed_ack::<H>(row)?;
@@ -477,11 +476,33 @@ impl<H: HashKind> Session<H> {
         Err(invalid("too many acknowledgments"))
     }
 
-    pub fn stateful_done(mut self, common: &[Id<H>]) -> io::Result<Pack> {
-        self.upload.request(b"0009done\n")?;
-        let mut reader = Reader::new(&mut self.upload);
-        ack(line(&mut reader)?.ok_or_else(|| invalid("missing final acknowledgment"))?, common)?;
-        self.into_pack()
+    pub fn stateful_done(self, common: &[Id<H>]) -> io::Result<Pack> {
+        self.stateful_finish(&[], common)
+    }
+
+    /// Finish after `stateful_batch` with fewer than 32 remaining offers and no intervening flush.
+    /// Pass the common IDs accumulated by previous batches, not all earlier offers.
+    pub fn stateful_finish(mut self, haves: &[Id<H>], common: &[Id<H>]) -> io::Result<Pack> {
+        // Git's PIPESAFE_FLUSH: a full batch needs its own reply before done.
+        if !self.stateful_rounds() || !self.sent_haves || haves.len() >= 32 {
+            return Err(invalid("invalid stateful negotiation tail"));
+        }
+        if haves.is_empty() {
+            self.upload.request(b"0009done\n")?;
+        } else {
+            let mut request = Vec::new();
+            legacy_haves(&mut request, haves, Round::Done)?;
+            self.upload.request(&request)?;
+        }
+        self.legacy_pack(haves, common, AckMode::Detailed)
+    }
+
+    fn legacy_pack(mut self, haves: &[Id<H>], common: &[Id<H>], mode: AckMode) -> io::Result<Pack> {
+        let nak = final_ack(&mut Reader::new(&mut self.upload), haves, common, mode)?;
+        let no_common = nak && (self.sent_haves || !haves.is_empty());
+        let mut pack = self.into_pack()?;
+        pack.no_common = no_common;
+        Ok(pack)
     }
 
     pub fn supports_rounds(&self) -> bool {
@@ -688,7 +709,7 @@ fn ready_pack<H: HashKind>(
             if last == b"NAK" {
                 return Err(invalid("expected final ACK"));
             }
-            ack(last, haves)?;
+            ack(last, haves, &[])?;
             for (id, add) in boundary {
                 change(id, add)?;
             }
@@ -720,15 +741,21 @@ fn detailed_ack<H: HashKind>(row: &[u8]) -> io::Result<(Id<H>, &[u8])> {
 }
 
 // A `done` request has no have-flush: at most one status per offer,
-// then a bare ACK (or NAK without common history), then the pack.
-fn final_ack<H: HashKind>(reader: &mut Reader<impl Read>, haves: &[Id<H>], mode: AckMode) -> io::Result<()> {
+// then a bare ACK (or NAK without common history), then the pack. Return true only for a terminal NAK.
+fn final_ack<H: HashKind>(
+    reader: &mut Reader<impl Read>,
+    haves: &[Id<H>],
+    common: &[Id<H>],
+    mode: AckMode,
+) -> io::Result<bool> {
     for count in 0..=haves.len() {
         let row = line(reader)?.ok_or_else(|| invalid("missing fetch response"))?;
         if mode == AckMode::Single || row == b"NAK" || row.len() == 4 + H::LEN * 2 {
-            if count != 0 && row == b"NAK" {
+            if (count != 0 || !common.is_empty()) && row == b"NAK" {
                 return Err(invalid("expected final ACK"));
             }
-            return ack(row, haves);
+            ack(row, haves, common)?;
+            return Ok(row == b"NAK");
         }
         let id = if mode == AckMode::Multi {
             row.strip_prefix(b"ACK ")
@@ -738,16 +765,19 @@ fn final_ack<H: HashKind>(reader: &mut Reader<impl Read>, haves: &[Id<H>], mode:
         } else {
             detailed_ack::<H>(row)?.0
         };
-        if !haves.contains(&id) {
+        if !haves.contains(&id) && !common.contains(&id) {
             return Err(invalid("acknowledgment of unknown offer"));
         }
     }
     Err(invalid("too many acknowledgments"))
 }
 
-fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
+fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>], common: &[Id<H>]) -> io::Result<()> {
     if response != b"NAK"
-        && !response.strip_prefix(b"ACK ").and_then(Id::<H>::from_hex).is_some_and(|id| haves.contains(&id))
+        && !response
+            .strip_prefix(b"ACK ")
+            .and_then(Id::<H>::from_hex)
+            .is_some_and(|id| haves.contains(&id) || common.contains(&id))
     {
         return Err(invalid("unexpected upload-pack acknowledgment"));
     }
@@ -755,6 +785,7 @@ fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
 }
 
 pub struct Pack {
+    no_common: bool,
     pub local_progress: bool,
     pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     upload: Channel,
@@ -769,6 +800,11 @@ pub struct Pack {
 }
 
 impl Pack {
+    /// True only when a legacy peer ended negotiation with NAK after at least one have.
+    pub fn no_common(&self) -> bool {
+        self.no_common
+    }
+
     pub fn wanted(&self, name: &[u8]) -> Option<&[u8]> {
         self.wanted.get(name).map(Vec::as_slice)
     }
@@ -779,6 +815,7 @@ impl Pack {
         let mut pack = Self {
             diagnostics: Default::default(),
             local_progress: false,
+            no_common: false,
             wanted: Default::default(),
             uris: Vec::new(),
             upload: upload.streaming_pack(),
@@ -890,6 +927,9 @@ impl Read for Pack {
 }
 
 #[cfg(test)]
+mod stateful;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fori_core::{Sha1, Sha256};
@@ -928,7 +968,7 @@ mod tests {
             let pack = Packet::Data(b"\x01PACK");
             pack.encode(&mut input)?;
             let mut reader = Reader::new(input.as_slice());
-            assert_eq!(final_ack(&mut reader, &[tip, base], mode).is_ok(), valid, "{mode:?} {rows:?}");
+            assert_eq!(final_ack(&mut reader, &[tip, base], &[], mode).is_ok(), valid, "{mode:?} {rows:?}");
             if valid {
                 assert_eq!(reader.read()?, pack);
             }

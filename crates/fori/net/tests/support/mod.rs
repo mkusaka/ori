@@ -207,6 +207,7 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
             assert_eq!(err.to_string(), "server does not support wait-for-done");
         }
         let mut incoming = session.fetch(&[tip], &[])?;
+        assert!(!incoming.no_common());
         let mut file = fs::File::create(repo.0.join("received.pack"))?;
         io::copy(&mut incoming, &mut file)?;
         incoming.finish()?;
@@ -256,7 +257,70 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
         repo.run(&["branch", name, &id.to_string()]).await?;
         boundaries.push(id);
     }
+    stateful_tails(&repo, tip, boundaries[0])?;
     depth_rounds(&repo, tip, &boundaries)
+}
+
+fn stateful_tails<H: HashKind>(repo: &Repo, parent: Id<H>, tip: Id<H>) -> io::Result<()> {
+    use fori_net::{process::Version, session::Negotiated};
+    let unknown: Vec<_> =
+        (1..=18).map(|i| Id::<H>::from_hex(format!("{i:0width$x}", width = H::LEN * 2).as_bytes()).unwrap()).collect();
+    for (name, version, shared, count) in [
+        ("tail", Version::V0, Some(17), 18),
+        ("prior", Version::V1, Some(15), 18),
+        ("unrelated", Version::V0, None, 18),
+        ("empty-tail", Version::V1, None, 16),
+    ] {
+        let trace = repo.0.join(format!("stateful-{name}.trace"));
+        let mut helper = repo.command();
+        helper.env("GIT_TRACE_PACKET", &trace).arg("upload-pack");
+        let mut session = Negotiated::start(Upload::local_version(helper, &repo.0, version)?)?.list::<H>(|_| Ok(()))?;
+        let mut offers = unknown[..count].to_vec();
+        if let Some(index) = shared {
+            offers[index] = parent;
+        }
+        let (batch, tail) = offers.split_at(16);
+        let mut common = Vec::new();
+        session.stateful_batch(&[tip], batch, &mut common)?;
+        assert_eq!(common.as_slice(), if shared == Some(15) { std::slice::from_ref(&parent) } else { &[] });
+        let mut pack =
+            if tail.is_empty() { session.stateful_done(&common)? } else { session.stateful_finish(tail, &common)? };
+        assert_eq!(pack.no_common(), shared.is_none());
+        let mut header = [0; 12];
+        io::Read::read_exact(&mut pack, &mut header)?;
+        assert_eq!(&header[..4], b"PACK");
+        if shared.is_some() {
+            assert_eq!(&header[8..], &1u32.to_be_bytes());
+        }
+        io::copy(&mut pack, &mut io::sink())?;
+        pack.finish()?;
+        let trace = fs::read_to_string(trace)?;
+        let rows: Vec<_> = trace.lines().filter_map(|row| row.split_once("upload-pack< ").map(|(_, v)| v)).collect();
+        assert!(rows[0].starts_with(&format!("want {tip} multi_ack_detailed ")));
+        let mut expected = vec!["0000".to_owned()];
+        expected.extend(batch.iter().map(|id| format!("have {id}")));
+        expected.push("0000".to_owned());
+        expected.extend(tail.iter().map(|id| format!("have {id}")));
+        expected.push("done".to_owned());
+        assert_eq!(rows[1..], expected);
+    }
+    for (version, have, no_common) in
+        [(Version::V0, parent, false), (Version::V1, unknown[0], true), (Version::V2, unknown[0], false)]
+    {
+        let mut helper = repo.command();
+        helper.arg("upload-pack");
+        let session = Negotiated::start(Upload::local_version(helper, &repo.0, version)?)?.list::<H>(|_| Ok(()))?;
+        let mut pack = if matches!(version, Version::V1) {
+            // Only the local shallow boundary is offered, not a shared ancestor behind it.
+            session.fetch_with(&[tip], &[have], &[have], None, None, |_, _| panic!("unexpected depth change"))?
+        } else {
+            session.fetch(&[tip], &[have])?
+        };
+        assert_eq!(pack.no_common(), no_common);
+        io::copy(&mut pack, &mut io::sink())?;
+        pack.finish()?;
+    }
+    Ok(())
 }
 
 fn depth_rounds<H: HashKind>(repo: &Repo, parent: Id<H>, tips: &[Id<H>]) -> io::Result<()> {
