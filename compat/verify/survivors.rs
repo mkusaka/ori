@@ -81,7 +81,7 @@ pub(super) open spec fn distinct(base: Seq<Survivor>, start: usize, len: usize) 
         #[trigger] compare(base[j], i) is Ok
 }
 
-proof fn extend(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize, old: usize, end: usize)
+pub(super) proof fn extend(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize, old: usize, end: usize)
     requires monotone(base, start, len), layout(base, cuts, start, len), cuts.len() < base.len(),
         old == (if cuts.len() == 0 { start } else { cuts.last() }), start <= old <= end <= len,
         forall|i: usize| old <= i < end ==> #[trigger] compare(base[cuts.len() as int], i) == Ok(true),
@@ -98,7 +98,7 @@ proof fn extend(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize,
     assert(cut(base[j], start, end, len));
 }
 
-proof fn complete(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize)
+pub(super) proof fn complete(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize)
     requires layout(base, cuts, start, len), cuts.len() == base.len(),
     ensures distinct(base, start, len),
 {

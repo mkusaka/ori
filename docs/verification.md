@@ -2675,6 +2675,32 @@ and allocation assumptions are F104's. This verifies the driver with a
 checked adapter, not the enclosing `Layout::read` closure (which captures
 its arena), native prefix copying, full directory ranges or extensions.
 
+### F107 — named additions inside the split base walk (F64 root)
+
+`compat/verify/streaming.rs` calls production `split/base.rs::scan` with
+an adapter that runs F64's `step` inside each surviving slot callback.
+That calls `split/additions.rs::drain` and `split/merge.rs::addition_first`.
+The adapter passes the same pending addition from one callback to the
+next. It checks replacement names with `bitmap/slot.rs::inherited` and
+compares against the replacement stage, not the original one. Deleted
+slots consume neither replacements nor additions.
+
+`trace` relates every successful callback prefix to F92's original slot
+and dense replacement ordinals. The cut recorded for each survivor is
+the first unconsumed delta ordinal. Under F91's monotonicity conditions,
+every earlier named addition sorts before that survivor and every later
+one, including the cut itself if present, sorts after it. The final drain
+completes the named suffix exactly once in ordinal order. Success is
+equivalent to no cross-stream tie. An error identifies the first tied
+addition at the first conflicting survivor, not a generic scan failure.
+
+This assumes disjoint marks over the base, an exact replacement count
+within the delta, anonymous replacements, successful ordinal reads and
+allocation, and supplied path comparisons satisfying the stated order
+conditions. The proof records sources and cuts instead of writing bytes.
+It does not verify the capturing closure in `Index::expand_at`, actual
+path comparisons, row serialization, or acceptance by the final parser.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

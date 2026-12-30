@@ -3,7 +3,7 @@ use super::{Key, base, read, slot, survivors::{self, Survivor}};
 use vstd::prelude::*;
 verus! {
 
-type Origin = (usize, Option<usize>);
+pub(super) type Origin = (usize, Option<usize>);
 type Sources = Vec<Origin>;
 
 fn record(rows: Sources, i: usize, k: Option<usize>) -> (r: Result<Sources, usize>)
@@ -14,12 +14,12 @@ fn record(rows: Sources, i: usize, k: Option<usize>) -> (r: Result<Sources, usiz
     Ok(out)
 }
 
-spec fn clean(d: Seq<u64>, w: Seq<u64>, n: usize) -> bool {
+pub(super) open spec fn clean(d: Seq<u64>, w: Seq<u64>, n: usize) -> bool {
     forall|i: usize| i < n ==> !(#[trigger] slot::present(d, i) && slot::present(w, i))
 }
 
 // Original ordinals in the left projection, dense replacement ordinals in the right.
-spec fn selected(d: Seq<u64>, w: Seq<u64>, n: usize) -> Seq<Origin>
+pub(super) open spec fn selected(d: Seq<u64>, w: Seq<u64>, n: usize) -> Seq<Origin>
     decreases n,
 {
     if n == 0 { Seq::empty() } else {
@@ -84,16 +84,16 @@ fn select(d: &[u64], w: &[u64], n: usize) -> (r: Option<(Sources, usize)>)
     result.unwrap()
 }
 
-struct Entry<'a> { path: &'a [u8], stage: u8 }
-struct Original<'a> { entry: Entry<'a>, comparisons: &'a [Key] }
+pub(super) struct Entry<'a> { pub(super) path: &'a [u8], pub(super) stage: u8 }
+pub(super) struct Original<'a> { pub(super) entry: Entry<'a>, pub(super) comparisons: &'a [Key] }
 
-spec fn effective<'a>(original: Seq<Original<'a>>, delta: Seq<Entry>, o: Origin) -> Survivor<'a> {
+pub(super) open spec fn effective<'a>(original: Seq<Original<'a>>, delta: Seq<Entry>, o: Origin) -> Survivor<'a> {
     let b = original[o.0 as int];
     let stage = match o.1 { Some(k) => delta[k as int].stage, None => b.entry.stage };
     Survivor { keys: b.comparisons, stage }
 }
 
-spec fn projected<'a>(original: Seq<Original<'a>>, delta: Seq<Entry>, rows: Seq<Origin>) -> Seq<Survivor<'a>> {
+pub(super) open spec fn projected<'a>(original: Seq<Original<'a>>, delta: Seq<Entry>, rows: Seq<Origin>) -> Seq<Survivor<'a>> {
     Seq::new(rows.len(), |j: int| effective(original, delta, rows[j]))
 }
 

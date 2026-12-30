@@ -9,6 +9,7 @@ mod slot;
 #[path = "../../crates/fori/index/src/split/base.rs"]
 mod base;
 mod origins;
+mod streaming;
 mod survivors;
 use std::cmp::Ordering;
 use vstd::prelude::*;

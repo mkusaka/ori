@@ -144,6 +144,7 @@ REPARSED = "compat/verify/reparsed.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 SURVIVORS = "compat/verify/survivors.rs"
 SPLIT_ORIGINS = "compat/verify/origins.rs"
+SPLIT_STREAM = "compat/verify/streaming.rs"
 ADDITION_PROOF = "compat/verify/fori_additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
@@ -1531,6 +1532,21 @@ PROOFS = [
         ("locate", SPLIT_ORIGINS, "Source::Base(rows[j])", "Source::Base(rows[0])", "postcondition not satisfied"),
         ("locate", SPLIT_ORIGINS, "let i = added[q-j];", "let i = added[0];", "assertion failed"),
         ("locate", SPLIT_ORIGINS, "Source::Addition(i)\n}", "Source::Addition(start)\n}", "postcondition not satisfied"),
+        ("scan", INDEX_BASE, "match read(pos)", "match read(changes)", "assertion failed"),
+        ("scan", INDEX_BASE, "let index = changes;", "let index = pos;", "assertion failed"),
+        ("scan", INDEX_BASE, "step(state, row, replacement)", "step(state, row, None)", "assertion failed"),
+        ("scan", INDEX_BASE, "pos += 1;\n                continue;", "changes += 1; pos += 1;\n                continue;", "loop invariant not satisfied"),
+        ("scan", INDEX_BASE, "Ok(Some((state, changes)))", "Ok(Some((state, pos)))", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "let change = &s.delta[j];", "let change = &s.delta[0];", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "            change.stage", "            b.entry.stage", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "s.cuts.push(s.pending.pos);", "s.cuts.push(len);", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "s.sources.push((i, k));", "s.sources.push((i, None));", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "&mut s.pending, s.sent)?", "&mut s.pending, Vec::new())?", "postcondition not satisfied"),
+        ("emit", SPLIT_STREAM, "None => if s.pending.pos != len", "None => if s.pending.pos == len", "postcondition not satisfied"),
+        ("check", SPLIT_STREAM, "additions::load(start, delta.len(), read)", "additions::load(0, delta.len(), read)", "assertion failed"),
+        ("check", SPLIT_STREAM, "return Err(e);", "return Err(delta.len());", "postcondition not satisfied"),
+        ("check", SPLIT_STREAM, "let sent = finish(out.pending, delta.len(), out.sent);", "let sent = out.sent;", "assertion failed"),
+        ("check", SPLIT_STREAM, "Ok((sent, out.cuts, out.sources))", "Ok((out.cuts, sent, out.sources))", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

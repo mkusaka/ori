@@ -1249,6 +1249,35 @@ fn split_pending_addition_crosses_survivors_before_a_late_stage_tie() -> Result<
 }
 
 #[test]
+fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion() -> Result<()> {
+    let base = Index::<Sha1>::parse(encoded(4, &[(b"a", 0), (b"d", 1), (b"d", 2), (b"f", 0), (b"z", 0)])?)?;
+    let mut link = base.checksum().as_bytes().to_vec();
+    bitmap::write(&mut link, &[0b10001])?;
+    bitmap::write(&mut link, &[0b01100])?;
+    let expand = |stage| -> Result<Index<Sha1>> {
+        // Both replacements inherit their names. The pending d:2 must pass d:1
+        // and precede d:3, even though it tied the original second d slot.
+        let mut bytes = encoded(4, &[(b"", 3), (b"", 2), (b"b", 0), (b"d", stage), (b"f", 1), (b"y", 0)])?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(b"link");
+        bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::<Sha1>::parse(bytes)?.expand_split(&base)
+    };
+    let merged = expand(2)?;
+    let expected = [(b"b", 0), (b"d", 1), (b"d", 2), (b"d", 3), (b"f", 1), (b"f", 2), (b"y", 0)];
+    assert_eq!(merged.len(), expected.len());
+    for (i, (path, stage)) in expected.into_iter().enumerate() {
+        let row = merged.row(i)?;
+        assert_eq!((row.path, row.stage), (path.as_slice(), stage));
+    }
+    assert!(expand(1).is_err());
+    assert!(expand(3).is_err());
+    Ok(())
+}
+
+#[test]
 fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()> {
     let base = two_word_image()?;
     let mut link = base.checksum().as_bytes().to_vec();
