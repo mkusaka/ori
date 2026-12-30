@@ -5,6 +5,7 @@ mod eoie;
 pub(super) mod raw;
 mod records;
 mod table;
+pub(super) mod walk;
 use super::{Index, decode::bad};
 use fori_core::{FileDigest, HashKind, Result};
 

@@ -1368,6 +1368,30 @@ the entry end relative to the image start and the supplied digest bytes.
 The caller chooses the image boundaries and digest width. This is a
 framing proof, not extension admission, checksum validation or publication.
 
+### F52 — raw splice run traversal
+
+`compat/verify/fori_runs.rs` imports the production loop in
+`index/src/offsets/walk.rs`. `Splice::emit` uses it for each raw piece,
+including pieces converted between plain and compressed index versions.
+The loop supplies the source position, corresponding output ordinal and
+remaining source length to the emitter. The emitter returns the run length
+or an error. The recursive `path` contract describes contiguous steps over
+both intervals. `coverage` proves that success reaches the exclusive end;
+on failure the error belongs to a permitted step at the terminal cursor.
+Every preceding source row is covered at the corresponding output position.
+
+The proof requires an ordered range, a representable output endpoint and a
+callback permitted at each position whose successful lengths are positive
+and fit the remaining range. The plan's checked count provides the endpoint.
+`progress` combines F45's old-boundary clipping and F50's output-block
+writer to establish the length bound given a valid partition index with
+its next start strictly beyond the cursor. With no old boundary the same
+argument uses an empty slice.
+
+The proof concerns the cursor and callback contracts, not a trace of side
+effects. It does not verify the caller's partition search, that the closure
+writes the promised rows, byte copying, rollback or the outer piece loop.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
