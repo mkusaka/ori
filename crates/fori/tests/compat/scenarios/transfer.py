@@ -2711,6 +2711,111 @@ def clone_bad_revision(r, rev, *flags):
     assert not (r.base/'bad').exists()
 
 
+def clone_literal(r, mode):
+    clone_source(r)
+    first = r.setup('rev-parse', 'HEAD')
+    r.setup('clone', '-q', '.', '../other')
+    r.setup('commit', '-qm', 'later', '--allow-empty')
+    latest = r.setup('rev-parse', 'HEAD')
+    assert first != latest
+    r.cwd = r.base
+    source, expected, recorded = 'repo', latest, str(r.root)
+    other = str(r.base/'other')
+    rules = []
+    if mode == 'nickname':
+        rules = ['remote.repo.url=other']
+    elif mode == 'relative':
+        rules = ['url.other.insteadOf=repo']
+    elif mode == 'absolute':
+        rules = ['url.' + other + '.insteadOf=' + recorded]
+        expected = first
+    elif mode == 'file':
+        rules = ['url.' + (r.base/'other').as_uri() + '.insteadOf=' + recorded]
+        expected = first
+    elif mode == 'denied':
+        rules = ['url.fixture:other.insteadOf=' + recorded, 'protocol.ssh.allow=never']
+        expected = None
+    elif mode == 'single':
+        rules = ['url.' + other + '.insteadOf=' + recorded, 'url.' + recorded + '.insteadOf=' + other]
+        expected = first
+    elif mode == 'longest':
+        source = recorded = 'fixture:sub/repo'
+        rules = ['url.' + str(r.root) + '/.insteadOf=fixture:', 'url.' + other + '.insteadOf=' + source,
+                 'remote.fixture:sub/repo.url=repo']
+        expected = first
+    elif mode == 'colon':
+        source = 'host:repo'
+        recorded = str(r.base/source)
+        (r.base/(source + '.git')).symlink_to('repo', target_is_directory=True)
+    elif mode == 'gitfile':
+        source = 'host:link'
+        recorded = str(r.base/source)
+        (r.base/source).write_bytes(b'gitdir: repo/.git\n')
+    elif mode in ('missing', 'missing-rule', 'directory'):
+        source = 'absent'
+        if mode == 'directory':
+            (r.base/source).mkdir()
+        rules = ['url.other.insteadOf=absent' if mode == 'missing-rule' else 'remote.absent.url=other']
+        expected = None
+    # Accidentally treating a local colon name as scp must never reach the network.
+    r.env['GIT_SSH_COMMAND'] = 'false'
+    config = [arg for rule in rules for arg in ('-c', rule)]
+    yield step(*config, 'clone', '-q', source, 'copy')
+    if expected is None:
+        assert not (r.base/'copy').exists()
+        return
+    assert r.setup('-C', 'copy', 'rev-parse', 'HEAD') == expected
+    assert r.setup('-C', 'copy', 'config', '--local', 'remote.origin.url') == recorded.encode() + b'\n'
+    assert r.setup('-C', 'copy', 'reflog', '-1', '--format=%gs') == b'clone: from ' + recorded.encode() + b'\n'
+    r.setup('-C', 'copy', 'fsck', '--strict')
+
+
+def clone_source_name(r, mode):
+    clone_source(r)
+    first = r.setup('rev-parse', 'HEAD')
+    name, dest = 'archive', 'copy'
+    if mode == 'colon':
+        name = 'host:archive'
+    elif mode == 'suffix':
+        name, dest = 'archive.git.bundle', 'archive.git'
+    elif mode in ('noise', 'blocked'):
+        name = 'snapshot'
+    elif mode == 'spaces':
+        name, dest = '  spaced   name.bundle', 'spaced name'
+    elif mode == 'worktree':
+        name, dest = '  spaced   source.git', 'spaced source'
+    if mode == 'worktree':
+        (r.base/name).symlink_to('repo', target_is_directory=True)
+    else:
+        archive = name if mode in ('suffix', 'spaces', 'colon', 'blocked') else name + '.bundle'
+        r.setup('bundle', 'create', '../' + archive, '--all')
+    if mode == 'noise':
+        r.write('../snapshot', b'ordinary file\n')
+    elif mode == 'blocked':
+        r.write('../snapshot.bundle', b'not a bundle\n')
+        yield step('clone', '-q', '../snapshot', 'copy')
+        assert not (r.cwd/'copy').exists()
+        return
+    expected = first
+    if mode in ('precedence', 'repository'):
+        r.setup('commit', '-qm', 'newer', '--allow-empty')
+        if mode == 'precedence':
+            r.setup('bundle', 'create', '../' + name, '--all')
+        else:
+            (r.base/(name + '.git')).symlink_to('repo', target_is_directory=True)
+            expected = r.setup('rev-parse', 'HEAD')
+    r.env['GIT_SSH_COMMAND'] = 'false'
+    source = '../' + name if mode != 'colon' else name
+    if mode == 'colon':
+        r.cwd = r.base
+    args = [dest] if dest == 'copy' else []
+    yield step('clone', '-q', source, *args)
+    assert r.setup('-C', dest, 'rev-parse', 'HEAD') == expected
+    recorded = str(r.cwd) + '/' + source
+    assert r.setup('-C', dest, 'config', '--local', 'remote.origin.url') == recorded.encode() + b'\n'
+    r.setup('-C', dest, 'fsck', '--strict')
+
+
 def clone_implicit_suffix(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
@@ -5994,6 +6099,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.revision-conflict': lambda r: clone_bad_revision(r, 'HEAD', '--branch=main'),
          'clone.revision-mirror': lambda r: clone_bad_revision(r, 'HEAD', '--mirror'),
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
+         'clone.literal-nickname': lambda r: clone_literal(r, 'nickname'),
+         'clone.literal-relative': lambda r: clone_literal(r, 'relative'),
+         'clone.literal-absolute': lambda r: clone_literal(r, 'absolute'),
+         'clone.literal-file': lambda r: clone_literal(r, 'file'),
+         'clone.literal-denied': lambda r: clone_literal(r, 'denied'),
+         'clone.literal-single': lambda r: clone_literal(r, 'single'),
+         'clone.literal-longest': lambda r: clone_literal(r, 'longest'),
+         'clone.literal-colon': lambda r: clone_literal(r, 'colon'),
+         'clone.literal-gitfile': lambda r: clone_literal(r, 'gitfile'),
+         'clone.literal-missing': lambda r: clone_literal(r, 'missing'),
+         'clone.literal-missing-rule': lambda r: clone_literal(r, 'missing-rule'),
+         'clone.literal-directory': lambda r: clone_literal(r, 'directory'),
+         'clone.source-implicit': lambda r: clone_source_name(r, 'implicit'),
+         'clone.source-noise': lambda r: clone_source_name(r, 'noise'),
+         'clone.source-blocked': lambda r: clone_source_name(r, 'blocked'),
+         'clone.source-precedence': lambda r: clone_source_name(r, 'precedence'),
+         'clone.source-repository': lambda r: clone_source_name(r, 'repository'),
+         'clone.source-colon': lambda r: clone_source_name(r, 'colon'),
+         'clone.source-suffix': lambda r: clone_source_name(r, 'suffix'),
+         'clone.source-spaces': lambda r: clone_source_name(r, 'spaces'),
+         'clone.source-worktree': lambda r: clone_source_name(r, 'worktree'),
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filter-promisor': filter_promisor,
          'fetch.lazy-default': lazy_default,
