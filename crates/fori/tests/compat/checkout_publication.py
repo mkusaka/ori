@@ -349,6 +349,52 @@ def empty_patch_inputs(base, trace, intent=None):
         restored(r)
 
 
+def patch_display_inputs(base, trace):
+    for command in ('checkout', 'restore', 'reset'):
+        for case in ('clean', 'legacy', 'binary', 'file', 'index', 'failed'):
+            if command == 'reset' and case == 'file':
+                continue
+            r = Repo(base/command/case, FORI, trace, command == 'reset',
+                     algorithm='sha256' if command == 'reset' else 'sha1')
+            index = r.dot/'index'
+            peer = index.read_bytes()
+            one, two = r.root/'one', r.root/'two'
+            if case != 'clean':
+                one.write_bytes(b'local edits\n')
+                two.write_bytes(b'new\0bytes' if case == 'binary' else b'other edits\n')
+            if command == 'reset' and case != 'clean':
+                r.git('add .')
+            original = [(p, p.stat(), p.read_bytes()) for p in (one, two)]
+            before = index.read_bytes()
+            (r.dot/'peer').write_bytes(peer)
+            script = 'printf hit >>.git/runs; cat'
+            if case == 'file':
+                script += '; printf peer >two'
+            if case == 'index':
+                script += '; mv .git/peer .git/index'
+            if case == 'failed':
+                script += '; exit 1'
+            paint = 'diff.color=always' if case == 'legacy' else 'color.ui=always'
+            args = ['-c', paint, '-c', 'interactive.diffFilter=' + script, command, '-p', '--', 'one', 'two']
+            p = r.run(args, b'y\ny\n', exe=FORI)
+            receipt = r.dot/'runs'
+            if case in ('clean', 'legacy', 'binary'):
+                check(not receipt.exists(), (case, p))
+                check(p.returncode == (0 if case == 'clean' else 128), (case, p))
+            else:
+                check(receipt.read_bytes() == b'hit', (case, p))
+                check(p.returncode == (1 if case == 'failed' else 128), (case, p))
+            if case in ('legacy', 'binary', 'failed'):
+                check(not p.stdout and p.stderr, (case, p))
+            check(index.read_bytes() == (peer if case == 'index' else before), (case, p))
+            for path, stat, data in original:
+                check(os.path.samestat(path.stat(), stat), (case, path))
+                check(path.read_bytes() == (b'peer' if case == 'file' and path == two else data), case)
+            check(not list(r.dot.glob('.fori-stage-*')), case)
+            writers.check_locks(r)
+            r.git('fsck --strict')
+
+
 def patch_name_preflight(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         r = Repo(base/command, FORI, trace, False)
@@ -2293,8 +2339,11 @@ def transition_faults(trace, cmd, kind, prepare, verify, output=None):
 
 def folded_transition(base, trace, reverse):
     seed = Repo(base/'seed', FORI, trace, reverse, algorithm='sha256' if reverse else 'sha1')
+    direction = 'sha256-reftable file-to-directory' if reverse else 'sha1-files directory-to-file'
     if not (seed.root/'One').exists():
-        return  # Case-sensitive volumes do not displace the same directory.
+        print('folded transition', direction, 'SKIP distinct names', flush=True)
+        return
+    check((seed.root/'One').samefile(seed.root/'one'), direction)
     if not reverse:
         seed.git('branch -m target')
     seed.git('switch -qc target' if reverse else 'switch -qc main')
@@ -2320,6 +2369,7 @@ def folded_transition(base, trace, reverse):
         r.git('fsck --strict')
 
     transition_faults(trace, 'switch target' if reverse else 'checkout target', 'folded', prepare, verify, output)
+    print('folded transition', direction, 'PASS recovery and retry', flush=True)
 
 
 def forced_transition(base, trace, cmd, kind):
@@ -2550,6 +2600,7 @@ if __name__ == '__main__':
         print('Interactive intent-to-add edits retained preflight guards and recovered mixed changes')
         empty_patch_inputs(root/'empty-patch', trace)
         print('Mixed empty patch changes recovered across worktree and index failures')
+        patch_display_inputs(root/'patch-display', trace)
         patch_name_preflight(root/'patch-names-preflight', trace)
         binary_patch_inputs(root/'binary-patch', trace)
         print('Interactive checkout, restore and reset preserved binary inputs and applied forced text')

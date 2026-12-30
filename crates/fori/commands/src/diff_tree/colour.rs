@@ -143,18 +143,18 @@ fn highlighted(palette: &Palette, style: Style, sign: &[u8], text: &[u8], color:
 fn interactive_label_tabs() {
     let palette = Palette::default().force(true);
     let mut out = Vec::new();
-    render(&palette, b"--- \"a/a space\\ttab\"\t\n+++ b/a space\t\n", &mut out, true);
+    render(&palette, b"--- \"a/a space\\ttab\"\t\n+++ b/a space\t\n", &mut out, true, Style::default());
     assert_eq!(out, b"\x1b[1m--- \"a/a space\\ttab\"\x1b[m\t\n\x1b[1m+++ b/a space\x1b[m\t\n");
 }
 
 // Structural lines precede the first hunk. Inside a hunk, a line starting
 // with +++ or --- is content, never a filename.
 pub(super) fn patch(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>) {
-    render(palette, bytes, out, false);
+    render(palette, bytes, out, false, Style::default());
 }
 
-pub(crate) fn render(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, highlight_old: bool) {
-    paint(palette, bytes, out, if highlight_old { 9 } else { 1 }, Style::default(), usize::MAX);
+pub(crate) fn render(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, highlight_old: bool, style: Style) {
+    paint(palette, bytes, out, if highlight_old { 3 } else { 1 }, style, usize::MAX);
 }
 
 fn paint(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, mask: u8, style: Style, threshold: usize) {

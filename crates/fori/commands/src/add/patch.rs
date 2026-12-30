@@ -1,7 +1,7 @@
 //! Select changes against the exact bytes used to generate each hunk. Do
 //! not hold an index lock while waiting for a user or an external editor.
 mod manual;
-mod paint;
+pub(crate) mod paint;
 pub(crate) mod pieces;
 use super::{Context, ExitStatus, Snapshot, working};
 use crate::{output_error, revision};

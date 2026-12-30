@@ -1,6 +1,6 @@
 //! Coloured/filtered bytes are display-only. Pair lines by count so a
 //! filter cannot change the data staged or the editor's input.
-use crate::{Context, colour::Palette, diff_tree::colour, output_error};
+use crate::{Context, apply::space::Style, colour::Palette, diff_tree::colour, output_error};
 use fori_core::{Error, Result, child};
 use std::{
     ffi::{OsStr, OsString},
@@ -10,14 +10,15 @@ use std::{
 };
 
 #[derive(Default, Clone)]
-pub(super) struct Paint {
+pub(crate) struct Paint {
     pub(super) interactive: Palette,
     diff: Palette,
     highlight_old: bool,
+    style: Style,
     filter: Option<OsString>,
 }
 impl Paint {
-    pub(super) fn new(ctx: &Context<'_>) -> Result<Self> {
+    pub(crate) fn new(ctx: &Context<'_>) -> Result<Self> {
         let interactive = ctx.colour("interactive")?;
         let diff = ctx.colour("diff")?;
         let highlight_old = ctx
@@ -31,11 +32,14 @@ impl Paint {
             .get("interactive.difffilter")
             .filter(|s| !s.is_empty() && diff.enabled())
             .map(|s| OsStr::from_bytes(s).to_owned());
-        Ok(Self { interactive, diff, highlight_old, filter })
+        Ok(Self { interactive, diff, highlight_old, filter, style: Style::default() })
+    }
+    pub(crate) fn set_style(&mut self, style: Style) {
+        self.style = style;
     }
     pub(super) fn render(&self, text: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        colour::render(&self.diff, text, &mut out, self.highlight_old);
+        colour::render(&self.diff, text, &mut out, self.highlight_old, self.style);
         out
     }
     // Git recolours edited lines as units instead of colouring the '+' separately.
@@ -64,7 +68,10 @@ impl Paint {
     pub(super) fn enabled(&self) -> bool {
         self.diff.enabled()
     }
-    pub(super) fn filter(&self, ctx: &Context<'_>, out: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+    pub(crate) fn filter(&self, ctx: &Context<'_>, out: Vec<u8>) -> Result<Vec<u8>> {
         let Some(script) = &self.filter else { return Ok(out) };
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(script).current_dir(ctx.root()?);

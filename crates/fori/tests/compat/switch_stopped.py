@@ -725,8 +725,12 @@ def folded_interruption(base, trace):
         file = r.root/'outer/Fold'
         file.parent.mkdir()
         file.write_bytes(b'file\n')
+        direction = 'sha256-reftable file-to-directory' if reverse else 'sha1-files directory-to-file'
+        case = 'obstruction' if obstruct else 'SIGKILL'
         if not (r.root/'outer/fold').exists():
-            return  # Case-sensitive volumes have two independent paths.
+            print('folded interruption', direction, case, 'SKIP distinct names', flush=True)
+            continue
+        check((r.root/'outer/fold').samefile(file), direction)
         r.git('add .')
         r.git('commit -qm file')
         r.git('switch -qc directory')
@@ -775,6 +779,7 @@ def folded_interruption(base, trace):
         check(os.path.samestat(before, original.stat()) and original.read_bytes() == body, cmd)
         check(r.oid() == head and (r.dot/'index').read_bytes() == index, cmd)
         r.git('fsck --strict')
+        print('folded interruption', direction, case, 'PASS original preserved', flush=True)
 
 
 def retirement_editor(r, cmd, edit, link, directory=None):

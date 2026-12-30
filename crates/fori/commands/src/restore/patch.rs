@@ -4,11 +4,12 @@ use super::{
     Trees, Updates, Worktree, hash_object, plan,
 };
 use super::{Format, Leaves, OsStrExt, OsString, Pathspec, Sha1, Sha256, Store, revision};
+use crate::apply::space::Style;
 use crate::checkout_index::{self, Recipe};
 use crate::stage::Snapshot;
 use crate::{
     ExitStatus,
-    add::patch::{Edit, patch_labels, patch_name, pieces::Pieces},
+    add::patch::{Edit, paint::Paint, patch_labels, patch_name, pieces::Pieces},
     output_error, working,
 };
 use fori_core::Id;
@@ -499,6 +500,7 @@ struct File<H: HashKind> {
     stat: Option<FileStat>,
     recipe: Recipe,
     index: Option<Vec<u8>>,
+    whitespace: Option<Style>,
     before: Vec<u8>,
     after: Vec<u8>,
 }
@@ -558,7 +560,20 @@ fn select<H: HashKind>(
         ctx.line(if files.is_empty() { b"No changes." } else { b"Only binary files changed." })?;
         return Ok(ExitStatus::Success);
     }
-    let choices = interact(ctx, &objects, files, destination, unified, manual).map_err(after_input)?;
+    let paint = Paint::new(ctx)?;
+    if paint.has_filter() {
+        // add-patch consults color.diff and color.ui, not the legacy diff.color alias.
+        if ctx.repo.config.raw("color.diff").is_none() && ctx.repo.config.raw("diff.color").is_some() {
+            return Err(Error::unsupported("interactive diff filter with legacy diff color"));
+        }
+        if files.iter().any(Option::is_none) {
+            return Err(Error::unsupported("interactive diff filter with binary changes"));
+        }
+    }
+    let Some(choices) = interact(ctx, &objects, files, destination, unified, manual, paint).map_err(after_input)?
+    else {
+        return Ok(ExitStatus::Failure);
+    };
     if expand
         && !choices.is_empty()
         && let Some(rules) = &rules
@@ -628,7 +643,11 @@ pub(crate) fn stash<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let choices = interact(ctx, objects, files, Destination::Stash, unified, manual).map_err(after_input)?;
+    let Some(choices) =
+        interact(ctx, objects, files, Destination::Stash, unified, manual, Paint::default()).map_err(after_input)?
+    else {
+        return Ok(ExitStatus::Failure);
+    };
     let reservation = LockedIndex::reserve(ctx, &snapshot).map_err(after_input)?;
     let mut edits = std::collections::BTreeMap::new();
     let mut cursor = snapshot.index.cursor();
@@ -766,6 +785,9 @@ fn collect<H: HashKind>(
     let mut current = cursor.advance()?;
     let mut pos = 0usize;
     let mut base = leaves.get(pos)?;
+    let style = (destination != Destination::Stash)
+        .then(|| Style::parse(ctx.repo.config.get("core.whitespace").unwrap_or_default()))
+        .transpose()?;
     let mut files = Vec::new();
     while let Some(name) = base.map(|i| i.0).into_iter().chain(current.map(|e| e.path)).min() {
         let e = current.filter(|v| v.path == name);
@@ -883,10 +905,12 @@ fn collect<H: HashKind>(
             objects.read(&new.id, &mut after)?;
         }
         let structural = old.is_none() != new.is_none();
-        let binary = if destination == Destination::Stash {
-            is_binary(&before) || is_binary(&after)
+        let (binary, whitespace) = if destination == Destination::Stash {
+            (is_binary(&before) || is_binary(&after), None)
         } else {
-            binary_change(ctx, cleaner.indexed_attributes(name)?.get(b"diff"), &before, &after)?
+            let attrs = cleaner.indexed_attributes(name)?;
+            let binary = binary_change(ctx, attrs.get(b"diff"), &before, &after)?;
+            (binary, style.map(|s| s.resolve(attrs.get(b"whitespace"))).transpose()?)
         };
         if binary && destination != Destination::Stash && old.is_some() && new.is_some() {
             files.push(None);
@@ -909,9 +933,44 @@ fn collect<H: HashKind>(
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, before, after }));
+        files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, whitespace, before, after }));
     }
     Ok((files, updates))
+}
+
+// Apply reports positions in the selected plain patch, not in the filtered display.
+fn warn_whitespace(style: Style, header: &[u8], hunks: &[u8], forward: bool, both: bool) -> Result<()> {
+    let added = if forward { b'+' } else { b'-' };
+    let mut count = 0;
+    let mut warnings = Vec::new();
+    for (i, line) in hunks.split_inclusive(|&b| b == b'\n').enumerate() {
+        let Some(text) = line.strip_prefix(&[added]) else { continue };
+        let message = style.describe(text, false);
+        if message.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count <= 5 {
+            let number = header.iter().filter(|&&b| b == b'\n').count() + i + 1;
+            writeln!(warnings, "<stdin>:{number}: {message}.").map_err(output_error)?;
+            warnings.extend_from_slice(text);
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if count > 5 {
+        let plural = if count == 6 { "" } else { "s" };
+        writeln!(warnings, "warning: squelched {} whitespace error{plural}", count - 5).map_err(output_error)?;
+    }
+    let action = if count == 1 { "line adds" } else { "lines add" };
+    writeln!(warnings, "warning: {count} {action} whitespace errors.").map_err(output_error)?;
+    let mut err = io::stderr().lock();
+    err.write_all(&warnings).map_err(output_error)?;
+    if both {
+        err.write_all(&warnings).map_err(output_error)?;
+    }
+    Ok(())
 }
 
 fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
@@ -937,7 +996,8 @@ fn interact<H: HashKind>(
     destination: Destination,
     mut unified: Unified<'_>,
     manual: bool,
-) -> Result<Vec<Replacement<H>>> {
+    mut paint: Paint,
+) -> Result<Option<Vec<Replacement<H>>>> {
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut input = io::stdin().lock();
@@ -945,7 +1005,9 @@ fn interact<H: HashKind>(
     let mut choices = Vec::new();
     // Collection already applied diff attributes, which can force text even with NULs.
     unified.force_text = true;
-    let mut prepare = |file: &File<H>| -> Result<_> {
+    let warn = matches!(ctx.repo.config.get("apply.whitespace"), None | Some(b"warn"));
+    let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
+        paint.set_style(file.whitespace.unwrap_or_default());
         let mut patch = Vec::new();
         workspace.unified(&file.before, &file.after, unified, &mut patch)?;
         let path = &file.name;
@@ -973,15 +1035,57 @@ fn interact<H: HashKind>(
         if !empty {
             patch_labels(&mut header, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
         }
-        let pieces =
+        let mut pieces =
             Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
+        if !paint.has_filter() {
+            pieces.decorate(ctx, paint, &mut header)?;
+        }
         Ok((header, pieces, empty))
     };
     // Manual navigation can revisit any file. Assemble the saved and reversed
     // patches only after the final visit, from the same observed file images.
     let mut pending = Vec::new();
+    if manual || paint.has_filter() {
+        let mut rendered = Vec::new();
+        for file in &files {
+            let mut slot = file.as_ref().map(|file| prepare(ctx, file, &mut paint)).transpose()?;
+            if paint.has_filter()
+                && let Some((header, pieces, _)) = &mut slot
+            {
+                pieces.render(&paint, header, &mut rendered);
+                if rendered.len() > 128 * 1024 * 1024 {
+                    return Err(Error::invalid("interactive diff too large"));
+                }
+            }
+            pending.push(slot);
+        }
+        // A stateful filter sees the entire diff once, even if the user quits at the first prompt.
+        if paint.has_filter() {
+            let count = rendered.iter().filter(|&&b| b == b'\n').count();
+            let mut filtered = match paint.filter(ctx, rendered) {
+                Ok(bytes) => bytes,
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                    eprintln!("error: {e}");
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            if !filtered.ends_with(b"\n") {
+                filtered.push(b'\n');
+            }
+            if filtered.iter().filter(|&&b| b == b'\n').count() != count {
+                eprintln!("error: mismatched output from interactive.diffFilter");
+                eprintln!("hint: Your filter must maintain a one-to-one correspondence");
+                eprintln!("hint: between its input and output lines.");
+                return Ok(None);
+            }
+            let mut lines = filtered.split_inclusive(|&b| b == b'\n');
+            for (header, pieces, _) in pending.iter_mut().flatten() {
+                pieces.accept_display(header, &mut lines)?;
+            }
+        }
+    }
     if manual {
-        pending = files.iter().map(|file| file.as_ref().map(&mut prepare).transpose()).collect::<Result<Vec<_>>>()?;
         let mut pos = 0;
         while let Some(slot) = files.get(pos) {
             let Some(file) = slot else {
@@ -1004,7 +1108,7 @@ fn interact<H: HashKind>(
         let path = &file.name;
         let (header, mut pieces, empty) = match pending.next() {
             Some(prepared) => prepared,
-            None => prepare(&file)?,
+            None => prepare(ctx, &file, &mut paint)?,
         };
         let quit = if manual {
             false
@@ -1080,6 +1184,10 @@ fn interact<H: HashKind>(
                     work_only = mode == 0 || data != index;
                 }
             }
+            if warn && let Some(style) = file.whitespace {
+                let both = !work_only && matches!(destination, Destination::Both | Destination::ApplyBoth);
+                warn_whitespace(style, &header, &hunks, forward, both)?;
+            }
             let before = file.stat.zip(if forward { file.old } else { file.new });
             choices.push(Replacement {
                 name: file.name,
@@ -1099,5 +1207,5 @@ fn interact<H: HashKind>(
             break;
         }
     }
-    Ok(choices)
+    Ok(Some(choices))
 }

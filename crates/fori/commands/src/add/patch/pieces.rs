@@ -145,10 +145,18 @@ impl Pieces {
             backwards: false,
         }
     }
-    pub(super) fn decorate(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
-        self.paint = paint.clone();
+    pub(crate) fn decorate(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
         if paint.enabled() {
-            self.colour(ctx, paint, header)?;
+            let mut rendered = Vec::new();
+            self.render(paint, header, &mut rendered);
+            let filtered = paint.filter(ctx, rendered)?;
+            let mut lines = filtered.split_inclusive(|&b| b == b'\n');
+            self.accept_display(header, &mut lines)?;
+            if lines.next().is_some() {
+                return Err(Error::invalid("mismatched output from interactive.diffFilter"));
+            }
+        } else {
+            self.paint = paint.clone();
         }
         // Reprinting a deletion includes the file metadata, not the diff --git line.
         if self.prompt == "Stage deletion"
@@ -161,13 +169,18 @@ impl Pieces {
         }
         Ok(())
     }
-    fn colour(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
-        let mut rendered = paint.render(header);
+    pub(crate) fn render(&mut self, paint: &Paint, header: &[u8], rendered: &mut Vec<u8>) {
+        self.paint = paint.clone();
+        rendered.extend_from_slice(&paint.render(header));
         for hunk in &self.hunks {
             rendered.extend_from_slice(&paint.render(&hunk.text));
         }
-        let filtered = paint.filter(ctx, rendered)?;
-        let mut lines = filtered.split_inclusive(|&b| b == b'\n');
+    }
+    pub(crate) fn accept_display<'a>(
+        &mut self,
+        header: &mut Vec<u8>,
+        lines: &mut impl Iterator<Item = &'a [u8]>,
+    ) -> Result<()> {
         let mismatch = || Error::invalid("mismatched output from interactive.diffFilter");
         let mut take = |text: &[u8]| -> Result<Vec<u8>> {
             let mut display = Vec::new();
@@ -179,9 +192,6 @@ impl Pieces {
         *header = take(header)?;
         for hunk in &mut self.hunks {
             hunk.display = Some(take(&hunk.text)?);
-        }
-        if lines.next().is_some() {
-            return Err(mismatch());
         }
         Ok(())
     }

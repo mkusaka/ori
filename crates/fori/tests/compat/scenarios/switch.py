@@ -250,6 +250,129 @@ def patch_names(command, case):
     return scenario
 
 
+def painted_patch(command, case):
+    def scenario(r):
+        r.setup('config', 'color.ui', 'always')
+        if case == 'prompt':
+            r.setup('config', 'color.diff', 'never')
+            r.setup('config', 'color.interactive.prompt', 'magenta')
+        if case == 'diff':
+            r.setup('config', 'color.interactive', 'never')
+            r.setup('config', 'color.diff.meta', 'red')
+            r.setup('config', 'color.diff.new', 'cyan')
+        if case == 'whitespace':
+            r.setup('config', 'diff.wsErrorHighlight', 'all')
+        if case in ('prompt', 'diff', 'whitespace'):
+            name = 'a space\ttab'
+            os.utime(r.write(name, b'before \n'), (1577880000,) * 2)
+            r.setup('add', '.')
+            r.setup('commit', '-qm', 'original')
+            os.utime(r.write(name, b'after \n'), (1577880010,) * 2)
+            if command == 'reset':
+                r.setup('add', '.')
+            yield step(command, '-p', '--', name, data=b'y\n')
+            assert r.setup('show', ':' + name) == b'before \n'
+            assert (r.root / name).read_bytes() == (b'after \n' if command == 'reset' else b'before \n')
+        else:
+            yield from patch_names(command, case)(r)
+    return scenario
+
+
+def patch_whitespace(r, case):
+    base = b''.join(b'line %d \n' % i for i in range(7))
+    path = r.write('a', base)
+    os.utime(path, (1577880000,) * 2)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    os.utime(r.write('a', b'edited \n'), (1577880010,) * 2)
+    if case == 'both':
+        r.setup('add', 'a')
+    if case == 'attribute':
+        r.write('.git/info/attributes', b'a -whitespace\n')
+    if case == 'ignore':
+        r.setup('config', 'apply.whitespace', 'nowarn')
+    args = {'forward': ('restore', '-p', '--source=HEAD^'), 'both': ('checkout', '-p', 'HEAD'),
+            'stage': ('add', '-p')}.get(case, ('restore', '-p'))
+    yield step('-c', 'color.ui=always', '-c', 'diff.wsErrorHighlight=all', *args, '--', 'a',
+               data=b'n\n' if case == 'stage' else b'y\n')
+    assert path.read_bytes() == (b'edited \n' if case == 'stage' else base)
+    assert r.setup('show', ':a') == base
+
+
+def patch_style_switch(r, filtered):
+    for name in ('a', 'b', 'c'):
+        os.utime(r.write(name, b'old \n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('.git/info/attributes', b'b -whitespace\n')
+    for name in ('a', 'b', 'c'):
+        os.utime(r.write(name, b'new text \n'), (1577880010,) * 2)
+    args = ['-c', 'color.ui=always', '-c', 'diff.wsErrorHighlight=all']
+    if filtered:
+        args.extend(('-c', 'interactive.diffFilter=tee .git/display-input'))
+    yield step(*args, 'restore', '-p', '--', 'a', 'b', 'c', data=b'y\ny\ny\n')
+    if filtered:
+        parts = (r.root / '.git/display-input').read_bytes().split(b'diff --git ')[1:]
+        assert [part.count(b'\x1b[41m') for part in parts] == [2, 0, 2]
+    for name in ('a', 'b', 'c'):
+        assert (r.root / name).read_bytes() == b'old \n'
+
+
+def patch_display_filter(command, case):
+    def scenario(r):
+        names = ('a space\ttab', 'b')
+        for name in names:
+            os.utime(r.write(name, b'original\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'original')
+        for name in names:
+            os.utime(r.write(name, b'local\n'), (1577880010,) * 2)
+        if command == 'reset':
+            r.setup('add', '.')
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        original = [(r.root / name).stat() for name in names]
+        # The helper must see one complete diff, not one invocation per file or visit.
+        script = "printf 'hit\\n' >>.git/display-runs; tee .git/display-input | "
+        script += {'short': 'sed 1d', 'long': "sed '$p'", 'failed': 'cat >/dev/null; exit 1'}.get(
+            case, "sed 's/original/display-only/g; s/local/preview/g'")
+        args = ['-c', 'color.ui=always', '-c', 'interactive.diffFilter=' + script]
+        if case == 'off':
+            args += ['-c', 'color.diff=never']
+        args += [command, '-p']
+        answers = b'y\nn\n'
+        if case == 'manual':
+            args.append('--no-auto-advance')
+            answers = b'n\n>\nn\n<\ny\nq\n'
+        if case == 'quit':
+            answers = b'q\n'
+        yield step(*args, '--', *names, data=answers)
+        receipt = r.root / '.git/display-runs'
+        payload = r.root / '.git/display-input'
+        if case == 'off':
+            assert not receipt.exists() and not payload.exists()
+        else:
+            assert receipt.read_bytes() == b'hit\n'
+            data = payload.read_bytes()
+            assert data.count(b'diff --git ') == 2 and data.count(b'original') == 2
+            assert b'\\ttab"\x1b[m\t\n' in data
+        applied = case in ('replace', 'manual', 'off')
+        if not applied:
+            assert index.read_bytes() == before
+        for i, name in enumerate(names):
+            selected = applied and i == 0
+            path = r.root / name
+            if not selected or command == 'reset':
+                assert os.path.samestat(path.stat(), original[i]) and path.read_bytes() == b'local\n'
+            else:
+                assert path.read_bytes() == b'original\n'
+            staged = command == 'reset' and not selected
+            assert r.setup('show', ':' + name) == (b'local\n' if staged else b'original\n')
+        assert not (r.root / '.git/index.lock').exists()
+    return scenario
+
+
 def patch_named_addition(r, command, empty):
     seed(r)
     name = 'extra\n file'
@@ -443,9 +566,25 @@ def patch_fallback(command, kind, decision):
     return scenario
 
 
+def patch_seed(r):
+    # Restoring the staged size must still force a refresh with second-resolution stat checks.
+    os.utime(r.write('a', b'first\n'), (1577880000,) * 2)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'first')
+    assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', 'a')
+
+
+def check_patch_stat(r):
+    current = (r.root / 'a').stat()
+    debug = r.setup('ls-files', '--debug', 'a')
+    assert b'ctime: %d:%d' % divmod(current.st_ctime_ns, 10**9) in debug
+    assert b'mtime: %d:%d' % divmod(current.st_mtime_ns, 10**9) in debug
+
+
 def patch_intent(destination, case):
+    @pin_replaced
     def scenario(r):
-        seed(r)
+        patch_seed(r)
         command, *options = {
             'work': ('checkout', '-p'), 'restore': ('restore', '-p'),
             'reset': ('reset', '-p'), 'staged': ('restore', '-Sp'),
@@ -491,6 +630,8 @@ def patch_intent(destination, case):
         if case in ('outside', 'mixed'):
             assert r.setup('show', ':a') == b'first\n'
             assert (r.root / 'a').read_bytes() == (b'longer edit\n' if index_only else b'first\n')
+            if not index_only:
+                check_patch_stat(r)
     return scenario
 
 
@@ -2889,10 +3030,7 @@ def overlay_list_errors(r, command):
 
 
 def overlay_patch(r, command):
-    # The accepted hunk restores the staged size. Make the old mtime unambiguously different.
-    os.utime(r.write('a', b'first\n'), (1577880000,) * 2)
-    r.setup('add', 'a')
-    r.setup('commit', '-qm', 'first')
+    patch_seed(r)
     a = r.write('a', b'local edits\n')
     index = r.root / '.git/index'
     before = index.read_bytes()
@@ -2902,9 +3040,7 @@ def overlay_patch(r, command):
     with a.open('rb'):
         yield step(command, '-p', '--overlay', '--no-overlay', '--', 'a', data=b'y\n')
     assert a.read_bytes() == b'first\n'
-    debug = r.setup('ls-files', '--debug', 'a')
-    assert b'ctime: %d:%d' % divmod(a.stat().st_ctime_ns, 10**9) in debug
-    assert b'mtime: %d:%d' % divmod(a.stat().st_mtime_ns, 10**9) in debug
+    check_patch_stat(r)
 
 
 @pin_replaced
@@ -6340,6 +6476,17 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         'restore.patch-whitespace-style': lambda r: patch_style_switch(r, False),
+         'restore.patch-whitespace-filter': lambda r: patch_style_switch(r, True),
+         **{f'checkout.patch-whitespace-{case}': (lambda r, case=case: patch_whitespace(r, case))
+            for case in ('stage', 'forward', 'both', 'attribute', 'ignore')},
+         **{f'{cmd}.patch-paint-{case}': painted_patch(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('quoted', 'high', 'raw', 'controls', 'delete', 'source', 'prompt', 'diff', 'whitespace')},
+         **{f'{cmd}.patch-display-{case}': patch_display_filter(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('replace', 'off', 'short', 'long', 'failed', 'quit')},
+         **{f'{cmd}.patch-display-manual': patch_display_filter(cmd, 'manual') for cmd in ('checkout', 'reset')},
          **{f'{cmd}.patch-names-{case}': patch_names(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('space', 'quoted', 'controls', 'high', 'raw', 'prefix', 'delete', 'source')},
