@@ -532,10 +532,94 @@ def prune_index(base, trace):
     print('PASS prune preserved concurrent index updates and reserved retirement', flush=True)
 
 
+def registered_pin(base, trace):
+    for case in ('changed', 'unchanged'):
+        r = Repo(base/case, FORI, trace, False)
+        r.git('clone -q . ../origin')
+        url = (r.base/'origin').as_uri()
+        r.git('config -f .gitmodules submodule.sub.path sub')
+        r.git('config -f .gitmodules submodule.sub.url ' + url)
+        r.git('add .gitmodules')
+        r.git('update-index --add --cacheinfo 160000,' + r.b + ',sub')
+        r.git('commit -qm register')
+        update = '-c protocol.file.allow=always submodule update --init'
+        changed = case == 'changed'
+        peer = 'update-index --cacheinfo 160000,' + r.a + ',sub' if changed else 'rev-parse :sub'
+        result = r.overlap(update, 'rename /config', peer, pause_candidate=True, success=(not changed, True))
+        check(result == (128 if changed else 0, 0) and not r.errors, (case, result, r.errors))
+        check(r.git('config submodule.sub.url').decode() == url, 'missing registration')
+        if changed:
+            check(r.git('rev-parse :sub').decode() == r.a, 'lost staged pin')
+            check(not (r.root/'sub/.git').exists() and not (r.dot/'modules/sub').exists(),
+                  'published a clone from a stale pin')
+        else:
+            check(r.git('-C sub rev-parse HEAD').decode() == r.b, 'initial checkout incomplete')
+    print('PASS submodule registration preserved concurrent pin change')
+
+
+def local_siblings(base, trace, table):
+    backend = 'reftable' if table else 'files'
+    cases = ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged')
+    for case in cases:
+        r = Repo(base/case, FORI, trace, table)
+        r.env['GIT_DEFAULT_REF_FORMAT'] = backend
+        r.git('clone -q . ../origin')
+        for name in ('first', 'second'):
+            r.git('-c protocol.file.allow=always submodule add -q ../origin ' + name)
+            r.git('-C ' + name + ' switch -q --detach HEAD^')
+        r.git('commit -qm register')
+        check(r.git('-C second rev-parse --show-ref-format') == backend.encode(), backend)
+        old = r.git('-C second rev-parse HEAD')
+        target = r.git('rev-parse :second')
+        check(old != target, 'local sibling already at target')
+        child = r.root/'second'
+        admin = r.dot/'modules/second'
+        saved = []
+
+        def receipt():
+            paths = (r.dot/'index', r.root/'.gitmodules', r.dot/'config', admin/'index',
+                     admin/'config', child/'.git', child/'one')
+            return ([(p.stat().st_ino, p.read_bytes()) for p in paths],
+                    r.git('-C second rev-parse HEAD'), r.run('-C second symbolic-ref -q HEAD').stdout)
+
+        def edit():
+            if case == 'stage':
+                (child/'one').write_bytes(b'peer edit\n')
+                r.git('-C second add one')
+                check(r.git('-C second show :one') == b'peer edit', case)
+            elif case == 'attach':
+                r.git('-C second switch -qc peer')
+                check(r.git('-C second rev-parse HEAD') == old, case)
+            elif case == 'config':
+                r.git('-C second config test.value peer')
+            elif case == 'index':
+                r.git('update-index --cacheinfo 160000,' + old.decode() + ',second')
+            elif case == 'manifest':
+                r.git('config -f .gitmodules submodule.second.update none')
+            elif case == 'policy':
+                r.git('config submodule.second.update none')
+            saved.append(receipt())
+
+        ok = case == 'unchanged'
+        result = r.overlap('submodule update --force', 'rename modules/first/index',
+                           '-C second rev-parse HEAD', receipt=edit, pause_candidate=True,
+                           success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+        check(r.git('-C first rev-parse HEAD') == target, (case, 'first checkout incomplete'))
+        if ok:
+            check(r.git('-C second rev-parse HEAD') == target, 'second checkout incomplete')
+        else:
+            check([receipt()] == saved, (case, 'changed peer or parent inputs'))
+            check(not (child/'two').exists(), (case, 'unexpected second checkout'))
+        r.git('-C second fsck --full --strict')
+    print('PASS local submodule siblings preserved peer and parent changes', backend, len(cases))
+
+
 def fetched_checkout(base, trace, table):
     backend = 'reftable' if table else 'files'
     point = 'rename modules/sub/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
     peers = {'stage': 'rev-parse HEAD', 'pinned': 'rev-parse HEAD', 'config': 'config test.value peer',
+             'parent': 'rev-parse HEAD',
              'directory': 'rev-parse HEAD', 'unchanged': 'rev-parse HEAD'}
     if not table:
         # A reftable writer already holds the entire list at this gate.
@@ -554,7 +638,7 @@ def fetched_checkout(base, trace, table):
             r.git('config submodule.sub.branch main')
         r.git('-C ../origin commit --allow-empty -qm remote')
         tip = r.git('-C ../origin rev-parse HEAD')
-        if case == 'pinned':
+        if case in ('pinned', 'parent'):
             r.git('update-index --cacheinfo 160000,' + tip.decode() + ',sub')
         root = r.root/'sub'
         admin = r.dot/'modules/sub'
@@ -571,6 +655,8 @@ def fetched_checkout(base, trace, table):
                 (root/'one').write_bytes(b'staged by peer\n')
                 r.git('-C sub add one')
                 check(r.git('-C sub show :one') == b'staged by peer', case)
+            if case == 'parent':
+                r.git('update-index --cacheinfo 160000,' + r.b + ',sub')
             if case == 'directory':
                 old = r.root/'old'
                 root.rename(old)
@@ -580,7 +666,7 @@ def fetched_checkout(base, trace, table):
             saved.append(state())
 
         force = '' if case in ('attach', 'current') else ' --force'
-        remote = '' if case == 'pinned' else ' --remote'
+        remote = '' if case in ('pinned', 'parent') else ' --remote'
         update = '-c protocol.file.allow=always submodule update' + remote + force + ' sub'
         ok = case == 'unchanged'
         gate = point.replace('origin/main', 'origin/side') if case == 'current' else point
@@ -589,6 +675,8 @@ def fetched_checkout(base, trace, table):
         check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
         tracking = 'origin/side' if case == 'current' else 'origin/main'
         check(r.git('-C sub rev-parse ' + tracking) == tip, (case, 'fetch not published'))
+        if case == 'parent':
+            check(r.git('rev-parse :sub').decode() == r.b, 'lost updated parent pin')
         if ok:
             check(r.git('-C sub rev-parse HEAD') == tip, (case, 'checkout not advanced'))
         else:
@@ -730,10 +818,12 @@ def main():
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
             prune_index(base/'prune', trace)
+            registered_pin(base/'registered-pin', trace)
             fetched_sibling(base/'fetched-sibling', trace)
             for backend in ('files', 'reftable'):
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
+                local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):
             require_dynamic(left, trace, base)

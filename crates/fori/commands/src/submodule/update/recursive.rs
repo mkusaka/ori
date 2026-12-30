@@ -106,11 +106,12 @@ pub(super) fn plan<H: HashKind>(
                 Ok(())
             },
         )?;
-        let head =
-            revision::head::<H>(&leaf.repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
+        let resolved = revision::head::<H>(&leaf.repo.layout)?;
+        let head = resolved.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
         if head != *target {
             // Batch preparation records local obstructions without aborting later siblings.
             populated.push(super::Move {
+                checkout: super::batch::Checkout::capture(&leaf.repo, resolved.name)?,
                 repo: leaf.repo,
                 display: crate::rev_parse::relative(top, &dir),
                 dir,

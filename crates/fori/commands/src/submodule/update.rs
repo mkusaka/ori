@@ -46,12 +46,13 @@ struct Options {
 }
 enum Destination<H: HashKind> {
     Local(Id<H>),
-    Fetch(UpdateTarget<H>, Box<batch::Checkout>),
+    Fetch(UpdateTarget<H>),
 }
 struct Move<H: HashKind, T = Destination<H>> {
     repo: Repository,
     dir: PathBuf,
     head: Option<Id<H>>,
+    checkout: batch::Checkout,
     target: T,
     display: Vec<u8>,
 }
@@ -213,10 +214,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         for nested in plan.nested {
             // A private fetch or an earlier checkout hook can change the outer pins.
             initial.check_inputs(ctx)?;
-            parent.check(ctx)?;
+            parent.check(&ctx.repo)?;
             let repo = nested.reopen(ctx)?;
             let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
-            if !nested.initial.install(&mut child, &plan.opts, &[])? {
+            let mut inputs = Parent::capture(&child)?;
+            if !nested.initial.install(&mut child, &plan.opts, &[], &mut inputs)? {
                 return Ok(ExitStatus::Failure);
             }
         }
@@ -233,8 +235,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         let retained = initial.clones.pop().ok_or_else(|| Error::invalid("missing retained submodule"))?;
         let (repo, dir, target) = retained.reconnect_command(ctx)?;
         let display = rev_parse::relative(&ctx.cwd, &dir);
-        let head = revision::head::<H>(&repo.layout)?.id;
-        plan.schedule(Move { repo, dir, head, target: Destination::Local(target), display })?;
+        let resolved = revision::head::<H>(&repo.layout)?;
+        let checkout = batch::Checkout::capture(&repo, resolved.name)?;
+        plan.schedule(Move { repo, dir, head: resolved.id, checkout, target: Destination::Local(target), display })?;
     }
     // Never follow an arbitrary command with a planned write. A leading merge
     // or rebase may precede disjoint, preflighted ordinary checkouts.
@@ -246,30 +249,29 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
     let references = &plan.opts.references;
-    let staged = initial.check_references(ctx, &plan.opts, &fresh)?;
-    let parent = (staged != 0).then(|| Parent::capture(ctx)).transpose()?;
+    initial.check_references(ctx, &plan.opts, &fresh)?;
+    if plan.changes.is_empty() && !initial.needed() {
+        io::stderr().write_all(&plan.warnings).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    let mut parent = Parent::capture(ctx)?;
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
     for child in &mut fresh {
         child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch)?;
     }
     initial.stage(ctx, &plan.opts)?;
-    if let Some(parent) = parent {
-        parent.check(ctx)?;
-    }
-    if !initial.install(ctx, &plan.opts, paths)? {
+    parent.check(&ctx.repo)?;
+    if !initial.install(ctx, &plan.opts, paths, &mut parent)? {
         return Ok(ExitStatus::Failure);
     }
     let top = ctx.cwd.clone();
     let mut result = ExitStatus::Success;
     for change in changes {
-        let Move { repo, dir, head, target, display } = change;
-        if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&repo.layout.git_dir)
-            || revision::head::<H>(&repo.layout)?.id != head
-        {
-            return Err(Error::invalid("submodule changed during update"));
-        }
+        let Move { repo, dir, head, checkout, target, display } = change;
+        parent.check(&ctx.repo)?;
         let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
         child.optional_locks = ctx.optional_locks;
+        checkout.check(&child, head)?;
         let target = match target {
             batch::Prepared::Blocked(id) => {
                 eprintln!("fatal: Unable to checkout '{id}' in submodule path '{}'", String::from_utf8_lossy(&display));
@@ -280,11 +282,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 continue;
             }
             batch::Prepared::Local(id) => id,
-            batch::Prepared::Fetch(pending, checkout) => {
+            batch::Prepared::Fetch(pending) => {
                 let id = pending.target();
-                checkout.check(&child, head)?;
                 pending.publish(&mut child)?;
                 // Publishing remote refs can overlap a local commit, switch or add.
+                parent.check(&ctx.repo)?;
                 checkout.check(&child, head)?;
                 if !plan.opts.force && head == Some(id) {
                     continue;
@@ -443,12 +445,13 @@ impl<H: HashKind> Initial<H> {
         Ok(())
     }
 
-    fn install(self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString]) -> Result<bool> {
+    fn install(self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString], parent: &mut Parent) -> Result<bool> {
         if self.register {
             let mut listing = super::status::Listing { quiet: opts.quiet, ..Default::default() };
             if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
                 return Ok(false);
             }
+            parent.registered(ctx)?;
         }
         let top = ctx.cwd.clone();
         Fresh::install_all(self.clones, ctx, opts.quiet, &top, opts.clone, &opts.references)?;
@@ -647,8 +650,8 @@ impl<H: HashKind> Plan<H> {
                         return Err(Error::unsupported("multiple or recursive submodule transitions"));
                     }
                     let request = UpdateTarget::Remote { remote: remote.to_vec(), branch: branch.to_vec() };
-                    let target = Destination::Fetch(request, batch::Checkout::capture(&repo, resolved.name)?);
-                    self.schedule(Move { repo, dir, head, target, display })?;
+                    let checkout = batch::Checkout::capture(&repo, resolved.name)?;
+                    self.schedule(Move { repo, dir, head, checkout, target: Destination::Fetch(request), display })?;
                     continue;
                 }
                 let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
@@ -681,13 +684,11 @@ impl<H: HashKind> Plan<H> {
                         if self.opts.no_fetch || self.strategy.is_some() {
                             return Err(Error::unsupported("submodule update requires fetch"));
                         }
-                        Destination::Fetch(
-                            UpdateTarget::Pinned(target),
-                            batch::Checkout::capture(&child.repo, resolved.name)?,
-                        )
+                        Destination::Fetch(UpdateTarget::Pinned(target))
                     }
                     Err(e) => return Err(e),
                 };
+                let checkout = batch::Checkout::capture(&child.repo, resolved.name)?;
                 if self.opts.recursive && self.strategy.is_some() {
                     // Inspect descendants before running a configured command. A
                     // second transition invalidates this plan even if disjoint.
@@ -699,7 +700,7 @@ impl<H: HashKind> Plan<H> {
                     if pending.needed() {
                         return Err(Error::unsupported("nested initialization before a custom update"));
                     }
-                    self.schedule(Move { repo: nested.repo, dir, head, target, display })?;
+                    self.schedule(Move { repo: nested.repo, dir, head, checkout, target, display })?;
                     continue;
                 }
                 if self.opts.recursive {
@@ -713,7 +714,7 @@ impl<H: HashKind> Plan<H> {
                         return Err(Error::unsupported("multiple changing submodule trees"));
                     }
                 }
-                self.schedule(Move { repo: child.repo, dir, head, target, display })?;
+                self.schedule(Move { repo: child.repo, dir, head, checkout, target, display })?;
             } else if self.opts.recursive {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
