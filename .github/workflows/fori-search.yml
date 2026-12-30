@@ -14,6 +14,8 @@ env:
   PCRE2_SYS_STATIC: '1'
 jobs:
   random:
+    permissions:
+      contents: read
     if: ${{ !startsWith(github.ref_name, 'fori-ci/search-exact-') }}
     runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     # One release, but keep both panels' previous watchdog budgets.
@@ -23,7 +25,7 @@ jobs:
       BLAME_REPORT: random-blame/run.json
     steps:
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - &plain
@@ -34,7 +36,7 @@ jobs:
         shell: bash
         run: &grep python3 crates/fori/ci/search.py grep --json "$GREP_REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: *built
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: random-grep
           path: ${{ env.GREP_REPORT }}
@@ -44,12 +46,14 @@ jobs:
         shell: bash
         run: &blame python3 crates/fori/ci/search.py blame --json "$BLAME_REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: *built
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: random-blame
           path: ${{ env.BLAME_REPORT }}
           if-no-files-found: error
   middle:
+    permissions:
+      contents: read
     if: ${{ !startsWith(github.ref_name, 'fori-ci/search-exact-') }}
     timeout-minutes: 25
     # Hosted macOS does not expose the retired-instruction counter.
@@ -79,11 +83,13 @@ jobs:
                         'inflated', inflated, 'control', arm.get('control_bytes_inflated'))
           PY
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: search-middle
           path: counts.json
   startup:
+    permissions:
+      contents: read
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -115,7 +121,7 @@ jobs:
         run: python3 crates/fori/ci/search.py all --json run.json | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: search-compat-${{ matrix.os }}
           if-no-files-found: error
@@ -135,7 +141,7 @@ jobs:
             python3 crates/fori/bench/join.py "$panel.json" >> "$GITHUB_STEP_SUMMARY"
           done
       - if: ${{ !startsWith(github.ref_name, 'fori-ci/search-exact-') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: startup-${{ matrix.os }}
           path: |

@@ -305,11 +305,10 @@ class RestoredChecks(unittest.TestCase):
                 self.assertIn("if: ${{ !cancelled() && steps.parents.outcome == 'success' && "
                               + panel + ".id != '' }}", trial)
                 self.assertIn('run: *measure-counts', trial)
-                self.assertIn('uses: *upload-counts', publish)
             else:
                 self.assertNotIn('if:', trial)
                 self.assertIn('run: &measure-counts |', trial)
-                self.assertIn('uses: &upload-counts actions/upload-artifact@', publish)
+            self.assertIn('uses: actions/upload-artifact@', publish)
             report = 'steps.' + step + '.outputs.report'
             self.assertIn("if: ${{ !cancelled() && " + report + " != '' }}", publish)
             self.assertIn('path: ${{ ' + report + ' }}', publish)

@@ -32,6 +32,8 @@ env:
   SUITE: crates/fori/tests/compat
 jobs:
   plan:
+    permissions:
+      contents: read
     runs-on: &linux ${{ vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 29
     outputs:
@@ -54,7 +56,7 @@ jobs:
       series_arm: ${{ steps.plan.outputs.series_arm }}
     steps:
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check shard coverage and runner selection before fan-out
@@ -79,12 +81,14 @@ jobs:
           cli=$(realpath "$FORI")
           bash crates/fori/ci/transfer.sh pack release.tar -C "${cli%/*}" fori fori-http fori-tls
       - if: *effects
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: effects-tools
           path: release.tar
           if-no-files-found: error
   writer-x64-tools:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.races_x64 != '' || needs.plan.outputs.kills_x64 != ''
     runs-on: &x64 ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
@@ -100,12 +104,14 @@ jobs:
         run: |
           cp -L crates/fori/target/release/fori "$HOME/fori-work/fori"
           bash crates/fori/ci/transfer.sh pack writers.tar fori
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: writer-tools-${{ runner.os }}-${{ runner.arch }}
           path: writers.tar
           if-no-files-found: error
   writer-arm-tools:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.races_arm != '' || needs.plan.outputs.kills_arm != ''
     runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
@@ -113,6 +119,8 @@ jobs:
     outputs: *transfer-output
     steps: *writer-build
   writer-macos-tools:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.races_macos != '' || needs.plan.outputs.kills_macos != ''
     runs-on: &macos ${{ vars.FORI_MACOS || 'macos-26' }}
@@ -122,6 +130,8 @@ jobs:
   # Only stopped stash needs an interposable Linux client. Build it beside
   # the regular release so kills need not wait for both compilations.
   stopped-x64-tools:
+    permissions:
+      contents: read
     needs: plan
     if: contains(needs.plan.outputs.races_x64, 'sha256-reftable')
     runs-on: *x64
@@ -142,12 +152,14 @@ jobs:
           [[ -n $host && -f $FORI && -x $FORI && ! -L $FORI ]] || exit 1
           test "$FORI" -ef "crates/fori/target-dynamic/$host/release/fori"
           bash crates/fori/ci/archive.sh pack stopped.tar client -C "${FORI%/*}" fori
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
           path: stopped.tar
           if-no-files-found: error
   stopped-arm-tools:
+    permissions:
+      contents: read
     needs: plan
     if: contains(needs.plan.outputs.races_arm, 'sha256-reftable')
     runs-on: *arm
@@ -155,6 +167,8 @@ jobs:
     outputs: *stopped-output
     steps: *stopped-build
   races:
+    permissions:
+      contents: read
     needs: [plan, writer-x64-tools, stopped-x64-tools]
     # The optional producer can be skipped. A missing artifact fails the one
     # row that requires it, not unrelated kinds or the interruption matrix.
@@ -173,7 +187,7 @@ jobs:
     steps: &race-steps
       - *checkout
       - &download-writers
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: writer-tools-${{ runner.os }}-${{ runner.arch }}
       - &restore-writers
@@ -198,7 +212,7 @@ jobs:
           # Never upload a pre-existing directory if setup failed or was skipped.
           printf 'packed=2002/\nordinary=2001/\n' >> "$GITHUB_OUTPUT"
       - if: runner.os == 'Linux' && matrix.kind == 'sha256-reftable'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
       - if: matrix.kind == 'sha256-reftable'
@@ -236,7 +250,7 @@ jobs:
       - if: ${{ !cancelled() }}
         name: Publish concurrent seed 2002
         timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2002
@@ -252,12 +266,14 @@ jobs:
           python3 -B "$SUITE/mixed_receipts.py" 2001 '${{ matrix.kind }}' 2001
       - if: ${{ !cancelled() && hashFiles('2001/run.log') != '' }}
         name: Publish concurrent seed 2001
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2001
           path: ${{ steps.prepared.outputs.ordinary }}
   races-arm:
+    permissions:
+      contents: read
     needs: [plan, writer-arm-tools, stopped-arm-tools]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.writer-arm-tools.result == 'success' && needs.plan.outputs.races_arm != '' }}
     name: *race-name
@@ -269,6 +285,8 @@ jobs:
     runs-on: *platform
     steps: *race-steps
   races-macos:
+    permissions:
+      contents: read
     needs: [plan, writer-macos-tools]
     if: needs.plan.outputs.races_macos != ''
     name: *race-name
@@ -280,6 +298,8 @@ jobs:
     runs-on: *platform
     steps: *race-steps
   sequence-tools:
+    permissions:
+      contents: read
     needs: plan
     outputs: *transfer-output
     if: needs.plan.outputs.sequence != ''
@@ -300,11 +320,13 @@ jobs:
           cargo build --locked -p fori
           cp "target/$(rustc -vV | awk '/^host:/ {print $2}')/debug/fori" "$HOME/fori-work/fori"
           bash ci/transfer.sh pack "$GITHUB_WORKSPACE/clients.tar" fori
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sequence-tools
           path: clients.tar
   sequence:
+    permissions:
+      contents: read
     needs: [plan, sequence-tools]
     name: sequence shard ${{ matrix.shard }}
     runs-on: *linux
@@ -316,7 +338,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.sequence) }}
     steps:
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sequence-tools
       - id: clients
@@ -395,6 +417,8 @@ jobs:
           case: ${{ matrix.pairs[3].case }}
           producer: FG
   kills:
+    permissions:
+      contents: read
     needs: [plan, writer-x64-tools]
     if: needs.plan.outputs.kills_x64 != ''
     name: &kill-name interrupted ${{ matrix.os }} ${{ matrix.kind }} seed 3001
@@ -414,12 +438,14 @@ jobs:
         run: bash crates/fori/ci/mixed_trial.sh kills '${{ matrix.kind }}'
       - name: Publish interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
         if: &mixed-results ${{ !cancelled() && steps.trial.outputs.dir != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
           name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
           path: &mixed-log ${{ steps.trial.outputs.dir }}/run.log
   kills-arm:
+    permissions:
+      contents: read
     needs: [plan, writer-arm-tools]
     if: needs.plan.outputs.kills_arm != ''
     name: *kill-name
@@ -431,6 +457,8 @@ jobs:
     runs-on: *platform
     steps: *kill-steps
   kills-macos:
+    permissions:
+      contents: read
     needs: [plan, writer-macos-tools]
     if: needs.plan.outputs.kills_macos != ''
     name: *kill-name
@@ -442,6 +470,8 @@ jobs:
     runs-on: *platform
     steps: *kill-steps
   effects:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.effects != ''
     name: writer sites ${{ matrix.shard }}
@@ -453,7 +483,7 @@ jobs:
     runs-on: *linux
     steps:
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: effects-tools
       - &restore-release
@@ -473,12 +503,14 @@ jobs:
         run: bash crates/fori/ci/mixed_trial.sh effects
       - name: Publish writer-sites-${{ matrix.shard }}
         if: *mixed-results
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: writer-sites-${{ matrix.shard }}
           path: *mixed-log
           if-no-files-found: error
   io-linux-tools:
+    permissions:
+      contents: read
     needs: plan
     if: &has-linux-io needs.plan.outputs.io_linux != ''
     runs-on: *linux
@@ -517,12 +549,14 @@ jobs:
         id: package
         run: |
           bash crates/fori/ci/transfer.sh pack io.tar -C "${FORI%/*}" fori fori-http
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: io-tools-${{ runner.os }}-${{ runner.arch }}
           path: io.tar
           if-no-files-found: error
   io-macos-tools:
+    permissions:
+      contents: read
     needs: plan
     if: &has-macos-io needs.plan.outputs.io_macos != ''
     runs-on: *macos
@@ -530,6 +564,8 @@ jobs:
     outputs: *transfer-output
     steps: *io-tools
   io:
+    permissions:
+      contents: read
     needs: [plan, io-linux-tools]
     if: *has-linux-io
     name: &io-name writer errors ${{ matrix.os }} ${{ matrix.shard }}
@@ -542,7 +578,7 @@ jobs:
     runs-on: *platform
     steps: &io-shard
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: io-tools-${{ runner.os }}-${{ runner.arch }}
       - name: Restore interposable clients and install runtime dependencies
@@ -617,7 +653,7 @@ jobs:
           exit "$result"
       - name: &io-publication Publish writer-errors-${{ matrix.os }}-${{ matrix.shard }}
         if: ${{ !cancelled() && (steps.primary.outputs.dir != '' || steps.volume.outputs.dir != '') }}
-        uses: &io-upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: &io-artifact writer-errors-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ steps.primary.outputs.dir || steps.volume.outputs.dir }}/*.log
@@ -633,12 +669,14 @@ jobs:
         run: *writer-trials
       - name: Publish writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}
         if: ${{ !cancelled() && steps.peer.outputs.dir != '' }}
-        uses: *io-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}
           path: ${{ steps.peer.outputs.dir }}/*.log
           if-no-files-found: error
   io-after-volume:
+    permissions:
+      contents: read
     needs: [plan, io-linux-tools, io-volume]
     # Reuse the x64 volume slot even if that test failed. Only the ARM build supplies clients.
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.io-linux-tools.result == 'success' && needs.plan.outputs.io_after_volume != '' }}
@@ -651,6 +689,8 @@ jobs:
     runs-on: *platform
     steps: *io-shard
   io-macos:
+    permissions:
+      contents: read
     needs: [plan, io-macos-tools]
     if: *has-macos-io
     name: writer errors ${{ matrix.os }} ${{ matrix.shard }} and ${{ matrix.peer.shard }}
@@ -663,6 +703,8 @@ jobs:
     runs-on: *platform
     steps: *io-shard
   io-volume:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.io_volume != ''
     name: *io-name
@@ -682,12 +724,14 @@ jobs:
       - *volume-stash
       - name: *io-publication
         if: ${{ !cancelled() && steps.volume.outputs.dir != '' }}
-        uses: *io-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: *io-artifact
           path: ${{ steps.volume.outputs.dir }}/*.log
           if-no-files-found: error
   series-x64-tools:
+    permissions:
+      contents: read
     needs: plan
     if: &has-x64-series needs.plan.outputs.series_x64 != ''
     runs-on: *x64
@@ -701,12 +745,14 @@ jobs:
           http: true
       - id: package
         run: *pack-release
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: series-tools-${{ runner.arch }}
           path: release.tar
           if-no-files-found: error
   series-arm-tools:
+    permissions:
+      contents: read
     needs: plan
     if: &has-arm-series needs.plan.outputs.series_arm != ''
     runs-on: *arm
@@ -714,6 +760,8 @@ jobs:
     outputs: *transfer-output
     steps: *series-build
   sequences:
+    permissions:
+      contents: read
     needs: plan
     if: needs.plan.outputs.series != ''
     name: series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
@@ -733,7 +781,7 @@ jobs:
       - &series-results
         name: Publish series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
         if: *mixed-results
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
           if-no-files-found: error
@@ -742,6 +790,8 @@ jobs:
             ${{ steps.trial.outputs.dir }}/series-*.log
             ${{ steps.trial.outputs.dir }}/mixed-failures/
   series-x64:
+    permissions:
+      contents: read
     needs: [plan, series-x64-tools]
     if: *has-x64-series
     name: &series-name series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
@@ -753,13 +803,15 @@ jobs:
     runs-on: *platform
     steps: &series-shard
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: series-tools-${{ runner.arch }}
       - *restore-release
       - *run-series
       - *series-results
   series-arm:
+    permissions:
+      contents: read
     needs: [plan, series-arm-tools]
     if: *has-arm-series
     name: *series-name
