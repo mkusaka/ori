@@ -1435,6 +1435,27 @@ This checks the loop and error propagation, not the writer's side effects.
 Row lookup, offset recording, encoded bytes, the caller's choice of run
 boundaries and rollback of the complete candidate are outside this proof.
 
+### F55 — splice piece construction and logical row lookup
+
+`compat/verify/fori_plan.rs` imports `index/src/splice/plan.rs`, used by
+`Splice::compile`, `raw` and `entry`. `advance` skips a late stat smudge
+when its original row was already consumed, but keeps ordinary edits at
+the same position (including multiple conflict stages). Accepted cuts
+move the source cursor to the greater of its old position and the cut end.
+
+`push` extends a contiguous partition of output ordinals by one changed
+row or a nonempty raw range. It leaves both count and pieces unchanged on
+`usize` overflow. The harness proves strictly increasing starts, so the
+production `before` predicate is partitioned. Given the standard library's
+partition point for an in-range ordinal, `select` finds the unique covering
+piece. `entry` returns the changed row without needing a source lookup, or
+passes through the lookup result at the corresponding original ordinal.
+The harness instantiates this contract with a bounded source slice.
+
+This assumes ordered range endpoints, nonempty raw pieces and source bounds.
+It does not verify cut generation or sorting, the entire compile or emission
+loop, the separate on-disk row count limit, allocation or index decoding.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

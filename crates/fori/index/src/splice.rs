@@ -3,21 +3,17 @@ use crate::{CacheTree, Edit, Entry, Index, decode::bad, merge::Cut};
 use fori_core::{Error, HashKind, Result};
 use std::ops::Range;
 
-pub(super) enum Source<'a, H: HashKind> {
-    Raw(Range<usize>),
-    Changed(Entry<'a, H>),
-}
-pub(super) struct Piece<'a, H: HashKind> {
-    pub first: usize,
-    pub source: Source<'a, H>,
-}
+mod plan;
+use plan::Piece;
+pub(super) use plan::Source;
+
 /// Borrowed, validated plan bound to one physical index and its sorted edits.
 pub struct Splice<'a, H: HashKind> {
     pub(super) index: &'a Index<H>,
     pub(super) edits: &'a [Edit<'a, H>],
     pub(super) untracked: Option<Option<&'a [u8]>>,
     pub(super) monitor: Option<&'a crate::bitmap::Monitor>,
-    pub(super) pieces: Vec<Piece<'a, H>>,
+    pub(super) pieces: Vec<Piece<Entry<'a, H>>>,
     pub(super) undo: Option<Vec<usize>>,
     pub(super) consume_undo: bool,
     pub(super) skip_hash: bool,
@@ -61,19 +57,18 @@ impl<'a, H: HashKind> Splice<'a, H> {
         };
         let mut next = 0;
         for cut in cuts {
-            if cut.smudge && cut.range.start < next {
+            let Some(after) = plan::advance(next, cut.range.start, cut.range.end, cut.smudge) else {
                 continue;
-            }
+            };
             if next < cut.range.start {
                 plan.raw(next..cut.range.start)?;
             }
-            next = next.max(cut.range.end);
+            next = after;
             if let Some(e) = cut.entry {
                 if e.flags.skip_worktree || e.flags.intent_to_add {
                     plan.plain_version = 3;
                 }
-                plan.pieces.push(Piece { first: plan.count, source: Source::Changed(e) });
-                plan.count = plan.count.checked_add(1).ok_or_else(bad)?;
+                plan::push(&mut plan.pieces, &mut plan.count, Source::Changed(e)).ok_or_else(bad)?;
             }
         }
         if next < index.len() {
@@ -92,10 +87,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
                 self.plain_version = 3;
             }
         }
-        let first = self.count;
-        self.count = first.checked_add(range.len()).ok_or_else(bad)?;
-        self.pieces.push(Piece { first, source: Source::Raw(range) });
-        Ok(())
+        plan::push(&mut self.pieces, &mut self.count, Source::Raw(range)).ok_or_else(bad)
     }
     /// Git chooses between 2 and 3 from the flags present in the result;
     /// only version 4 requests a different encoding of the names.
@@ -159,12 +151,9 @@ impl<'a, H: HashKind> Splice<'a, H> {
         if n >= self.count {
             return Err(Error::invalid("splice ordinal"));
         }
-        let i = self.pieces.partition_point(|p| p.first <= n).checked_sub(1).ok_or_else(bad)?;
-        let piece = self.pieces.get(i).ok_or_else(bad)?;
-        match &piece.source {
-            Source::Raw(range) => self.index.row(range.start + (n - piece.first)),
-            Source::Changed(e) => Ok(*e),
-        }
+        let split = self.pieces.partition_point(|p| plan::before(p.first, n));
+        let piece = plan::select(&self.pieces, split).ok_or_else(bad)?;
+        plan::entry(piece, n, |i| self.index.row(i))
     }
     /// Confirm the two boundaries of an untouched cached directory without
     /// walking its children. The caller is at the first row of the directory.
