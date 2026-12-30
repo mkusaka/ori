@@ -4845,6 +4845,119 @@ def legacy_push_peers(r, urls):
     r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1 $2" >>seen\ncat >/dev/null\n').chmod(0o755)
 
 
+def push_series(r, urls=('first', 'missing', 'second')):
+    legacy_push_peers(r, ())
+    r.setup('remote', 'add', 'pair', '../first')
+    for peer in urls:
+        r.setup('config', '--add', 'remote.pair.pushurl', '../'+peer)
+
+
+def push_urls_fatal_first(r):
+    push_series(r, ('missing', 'first', 'second'))
+    config = (r.root / '.git/config').read_bytes()
+    yield step('push', '--porcelain', '-u', 'pair', 'main:out')
+    assert not (r.root / 'seen').exists()
+    assert config == (r.root / '.git/config').read_bytes()
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def push_urls_fatal_middle(r):
+    push_series(r)
+    yield step('push', '--porcelain', '-u', 'pair', 'main:out')
+    assert (r.root / 'seen').read_bytes() == b'pair ../first\n'
+    assert r.setup('rev-parse', 'pair/out') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('config', 'branch.main.remote') == b'pair\n'
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/out\n'
+    assert r.setup('-C', '../first', 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../second', 'for-each-ref')
+
+
+def push_urls_dry_failure(r):
+    push_series(r)
+    yield step('push', '--dry-run', '--porcelain', '--atomic', 'pair', 'main')
+    assert (r.root / 'seen').read_bytes() == b'pair ../first\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def push_legacy_fatal(r):
+    legacy_push_peers(r, ('../first', '../missing', '../second'))
+    yield step('push', '--porcelain', '-q', 'nick')
+    assert (r.root / 'seen').read_bytes() == b'nick ../first\n'
+    assert r.setup('rev-parse', 'nick/published') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../first', 'rev-parse', 'published') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../second', 'for-each-ref')
+
+
+def push_group_url_failure(r):
+    push_series(r)
+    r.setup('remote', 'add', 'last', '../publish')
+    r.setup('config', 'remotes.all', 'pair last')
+    yield step('push', '--porcelain', 'all', 'main:out')
+    assert (r.root / 'seen').read_bytes() == b'pair ../first\nlast ../publish\n'
+    assert not r.setup('-C', '../second', 'for-each-ref')
+    for peer, remote in [('first', 'pair'), ('publish', 'last')]:
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
+        assert r.setup('rev-parse', remote+'/out') == r.setup('rev-parse', 'HEAD')
+
+
+def push_group_nested_failure(r):
+    push_series(r, ('missing', 'first'))
+    r.setup('remote', 'add', 'next', '../second')
+    r.setup('remote', 'add', 'last', '../publish')
+    r.setup('config', 'remotes.inner', 'pair next')
+    r.setup('config', 'remotes.outer', 'inner last')
+    yield step('push', '--porcelain', 'outer', 'main')
+    assert (r.root / 'seen').read_bytes() == b'next ../second\nlast ../publish\n'
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes/pair')
+    for peer in ('second', 'publish'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_urls_option(r, veto=False):
+    push_series(r, ('first', 'second', 'publish'))
+    for peer in ('first', 'publish'):
+        r.setup('-C', '../'+peer, 'config', 'receive.advertisePushOptions', 'true')
+    if veto:
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1 $2" >>seen\ntest "$2" != ../second\n').chmod(0o755)
+    yield step('push', '--porcelain', '-o', 'example', 'pair', 'main')
+    seen = b'pair ../first\npair ../second\n'
+    if veto:
+        seen += b'pair ../publish\n'
+        assert r.setup('-C', '../publish', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    else:
+        assert not r.setup('-C', '../publish', 'for-each-ref')
+    assert (r.root / 'seen').read_bytes() == seen
+    assert r.setup('-C', '../first', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../second', 'for-each-ref')
+
+
+def push_child_url_failure(r):
+    from .nested import recursive_push
+    # Stop after setup, before the fixture's first push.
+    next(recursive_push(r))
+    for url in ('../../missing', '../../child.git'):
+        r.setup('-C', 'sub', 'config', '--add', 'remote.origin.pushurl', url)
+    yield step('push', '--porcelain', '--recurse-submodules=on-demand', 'origin', 'HEAD:main')
+    for src, dest in [('.', '../parent.git'), ('sub', '../child.git')]:
+        before = r.setup('-C', src, 'rev-parse', 'HEAD^')
+        assert r.setup('-C', src, 'rev-parse', 'origin/main') == before
+        assert r.setup('-C', dest, 'rev-parse', 'main') == before
+
+
+def push_urls_signed(r):
+    push_series(r, ('first', 'second'))
+    yield step('push', '--porcelain', '--signed=yes', 'pair', 'main')
+    assert (r.root / 'seen').read_bytes() == b'pair ../first\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
 def push_legacy_partial_alias(r):
     legacy_push_peers(r, ('../first', '../second'))
     r.setup('config', 'url.../publish.pushInsteadOf', '../first')
@@ -6476,6 +6589,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
          'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,
+         'push.urls-fatal-first': push_urls_fatal_first,
+         'push.urls-fatal-middle': push_urls_fatal_middle,
+         'push.urls-dry-failure': push_urls_dry_failure,
+         'push.legacy-fatal': push_legacy_fatal,
+         'push.group-url-failure': push_group_url_failure,
+         'push.group-nested-failure': push_group_nested_failure,
+         'push.urls-option': push_urls_option,
+         'push.urls-option-veto': lambda r: push_urls_option(r, veto=True),
+         'push.urls-signed': push_urls_signed,
+         'push.child-url-failure': push_child_url_failure,
          'push.legacy-partial-alias': push_legacy_partial_alias,
          'push.legacy-alias-order': push_legacy_alias_order,
          'push.legacy-reset': push_legacy_reset,

@@ -246,9 +246,12 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         return Err(Error::unsupported("mirror push with other selections or recursion"));
     }
     let mut receipts = Receipts::default();
+    let mut checks = Vec::new();
     let status = match ctx.repo.layout.format {
-        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new()),
-        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new()),
+        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks),
+        Format::Sha256 => {
+            push_targets::<Sha256>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks)
+        }
     };
     // A later local error must not discard the receiver's porcelain rows.
     ctx.out.write_all(&receipts.output).map_err(crate::output_error)?;
@@ -311,6 +314,7 @@ fn push_targets<'a, H: HashKind>(
     specs: Vec<&[u8]>,
     out: &mut Receipts,
     groups: &mut Vec<&'a [u8]>,
+    checks: &mut Vec<Check>,
 ) -> Result<ExitStatus> {
     let mut targets = Vec::new();
     if !opts.plumbing
@@ -354,7 +358,7 @@ fn push_targets<'a, H: HashKind>(
         )));
     }
     if targets.len() <= 1 {
-        return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, &[]);
+        return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, &[], checks);
     }
     if opts.atomic {
         return Err(Error::invalid("--atomic can only be used when pushing to one remote"));
@@ -367,54 +371,109 @@ fn push_targets<'a, H: HashKind>(
         return Err(Error::unsupported("cyclic or excessively nested push group"));
     }
     groups.push(group);
-    let status = push_many(opts, targets, out, true, |name, opts, out| {
-        push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups)
+    let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, opts, out, nested| {
+        push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups, nested)
     });
     groups.pop();
     status
 }
 
-// Preflight every destination before publishing any. A disconnected or
-// rejecting peer fails the operation, but does not prevent the other pushes.
+// Keep nested previews: re-running them after an earlier push could retry a
+// failed receiver or authorize a different URL from a changed legacy file.
+struct Check {
+    name: Vec<u8>,
+    status: Result<ExitStatus>,
+    nested: Vec<Check>,
+}
+
 fn push_many<'a, 'b>(
     opts: Options<'a>,
-    targets: impl IntoIterator<Item = &'b [u8]>,
+    targets: impl Iterator<Item = &'b [u8]> + Clone,
     out: &mut Receipts,
+    checks: &mut Vec<Check>,
     group: bool,
-    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Receipts) -> Result<ExitStatus>,
+    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Receipts, &mut Vec<Check>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
-    let mut ready = Vec::new();
-    for name in targets {
-        let check = send(name, Options { preview: true, ..opts.clone() }, out);
-        if let Err(e) = &check
-            && matches!(e.reason(), fori_core::Reason::Unsupported(_))
-        {
-            return check;
+    if opts.preview || !opts.multiple {
+        for name in targets.clone() {
+            let mut nested = Vec::new();
+            let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
+            if let Err(e) = &status
+                && matches!(e.reason(), fori_core::Reason::Unsupported(_))
+            {
+                return status;
+            }
+            if opts.preview && opts.depth != 0 && !matches!(status, Ok(ExitStatus::Success)) {
+                return status;
+            }
+            let stop = !group && status.is_err();
+            checks.push(Check { name: name.to_vec(), status, nested });
+            if stop {
+                break;
+            }
         }
-        ready.push((name, check));
     }
     if opts.preview {
         return Ok(ExitStatus::Success);
     }
+    // Check the entire reachable list before its first publication. A fatal
+    // URL truncates that list; its successors must never be contacted.
+    if opts.multiple {
+        let truncated = !group && checks.last().is_some_and(|check| check.status.is_err());
+        let limit = if truncated { checks.len() } else { usize::MAX };
+        if targets.clone().take(limit).ne(checks.iter().map(|check| check.name.as_slice())) {
+            return Err(Error::invalid("push destination changed after preflight"));
+        }
+    }
     let mut result = ExitStatus::Success;
-    for (name, check) in ready {
+    for (target, Check { status, mut nested, .. }) in targets.zip(checks.drain(..)) {
         if group && !opts.quiet {
             out.output.extend_from_slice(b"Pushing to ");
-            out.output.extend_from_slice(&transfer::anonymize(name));
+            out.output.extend_from_slice(&transfer::anonymize(target));
             out.output.push(b'\n');
         }
-        let status = match check {
-            Ok(ExitStatus::Success) => send(name, Options { multiple: true, ..opts.clone() }, out),
+        let status = match status {
+            Ok(ExitStatus::Success) => send(target, Options { multiple: true, ..opts.clone() }, out, &mut nested),
             other => other,
         };
+        // Git's do_push runs URLs in one process. Only push_multiple
+        // isolates a fatal error so the next group member can run.
         match status {
             Ok(ExitStatus::Success) => continue,
-            Err(e) => eprintln!("error: {e}"),
+            Err(e) if !group => return Err(e),
+            Err(e) => eprintln!("fatal: {e}"),
             Ok(_) => (),
+        }
+        if group {
+            eprintln!("error: could not push to {}", String::from_utf8_lossy(&transfer::anonymize(target)));
         }
         result = ExitStatus::Failure;
     }
     Ok(result)
+}
+
+#[test]
+fn changed_url_list_stops_before_the_first_send() -> Result<()> {
+    let mut receipts = Receipts::default();
+    let mut checks = Vec::new();
+    let opts = Options { multiple: true, ..Options::default() };
+    let first = b"first".as_slice();
+    push_many(
+        Options { preview: true, ..opts.clone() },
+        [first].into_iter(),
+        &mut receipts,
+        &mut checks,
+        false,
+        |_, _, _, _| Ok(ExitStatus::Success),
+    )?;
+    let mut sent = false;
+    let result = push_many(opts, [first, b"added"].into_iter(), &mut receipts, &mut checks, false, |_, _, _, _| {
+        sent = true;
+        Ok(ExitStatus::Success)
+    });
+    assert!(result.is_err());
+    assert!(!sent);
+    Ok(())
 }
 
 struct Row<'a, H: HashKind> {
@@ -497,6 +556,7 @@ fn push<'a, H: HashKind>(
     specs: Vec<&'a [u8]>,
     out: &mut Receipts,
     required: &[Id<H>],
+    checks: &mut Vec<Check>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -527,14 +587,16 @@ fn push<'a, H: HashKind>(
     let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
         .ok_or_else(|| Error::invalid("no remote configured"))?;
     let urls = remote.push_urls(config)?;
-    if let [url] = urls.as_slice() {
+    if let [url] = urls.as_slice()
+        && !opts.multiple
+    {
         return push_url(ctx, opts, (&remote, url), &head, specs, out, required);
     }
     if urls.is_empty() || opts.receive.is_some() {
         return Err(Error::unsupported("multiple push URLs with custom receiver"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
-    push_many(opts, urls.iter().map(Vec::as_slice), out, false, |url, opts, out| {
+    push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, _| {
         push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, required)
     })
 }
@@ -786,30 +848,25 @@ fn push_url<H: HashKind>(
         let Download::Wire(wire) = &session else {
             return Err(Error::unsupported("signed push via transport helper"));
         };
-        match wire.push_nonce() {
-            Some(nonce) => Some(certificate::nonce(nonce)?.to_vec()),
-            None if opts.signed == Signing::Required => {
-                session.finish().map_err(transfer::transport_error)?;
-                return Err(Error::invalid("the receiving end does not support --signed push"));
-            }
-            None => {
-                if !opts.preview {
-                    eprintln!(
-                        "warning: not sending a push certificate since the receiving end does not support --signed push"
-                    );
-                }
-                None
-            }
-        }
+        wire.push_nonce().map(certificate::nonce).transpose()?.map(<[u8]>::to_vec)
     } else {
         None
     };
     if matches!(&session, Download::Helper(_)) && !shallow.is_empty() {
         return Err(Error::unsupported("shallow helper push"));
     }
-    if !push_options.is_empty() && !matches!(&session,Download::Wire(wire) if wire.supports_push_options()) {
+    let capability_error = if nonce.is_none() && opts.signed == Signing::Required {
+        Some("the receiving end does not support --signed push")
+    } else if !push_options.is_empty() && !matches!(&session,Download::Wire(wire) if wire.supports_push_options()) {
+        Some("the receiving end does not support push options")
+    } else {
+        None
+    };
+    if let Some(message) = capability_error
+        && (opts.depth != 0 || opts.plumbing || matches!(&session, Download::Helper(_)))
+    {
         session.finish().map_err(transfer::transport_error)?;
-        return Err(Error::invalid("the receiving end does not support push options"));
+        return Err(Error::invalid(message));
     }
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if opts.mirror {
@@ -1001,6 +1058,15 @@ fn push_url<H: HashKind>(
             failed_push(&opts, &transfer::anonymize(url));
             return Ok(ExitStatus::Failure);
         }
+    }
+    // transport_push runs pre-push before send_pack checks capabilities.
+    // A veto is recoverable even if the receiver lacks a requested feature.
+    if let Some(message) = capability_error {
+        session.finish().map_err(transfer::transport_error)?;
+        return Err(Error::invalid(message));
+    }
+    if nonce.is_none() && opts.signed == Signing::IfAsked {
+        eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
     }
     if rows.is_empty() && destinations().next().is_none() {
         session.finish().map_err(transfer::transport_error)?;
