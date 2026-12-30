@@ -27,6 +27,37 @@ fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn closing_nested_directories_keeps_only_shared_ancestors() -> Result<()> {
+    let image = entries(
+        4,
+        &[
+            (b"a/b/c/f", 1),
+            (b"a/b/c/f", 3),
+            (b"a/b/d/f", 0),
+            (b"a/e/c/f", 0),
+            (b"a/e/c/g", 0),
+            (b"a0/b/f", 0),
+            (b"z/f", 0),
+        ],
+    )?;
+    // Closing c and d leaves holes between the active table indexes for a and e.
+    for (dir, expected) in [
+        ("a", 0..5),
+        ("a/b", 0..3),
+        ("a/b/c", 0..2),
+        ("a/b/d", 2..3),
+        ("a/e", 3..5),
+        ("a/e/c", 3..5),
+        ("a0", 5..6),
+        ("a0/b", 5..6),
+        ("z", 6..7),
+    ] {
+        assert_eq!(image.directory(dir.as_bytes()), expected, "{dir}");
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_and_full_layouts_agree_at_shared_component_limits() -> Result<()> {
     let parent = "x/".repeat(128);
     let first = format!("{parent}!");

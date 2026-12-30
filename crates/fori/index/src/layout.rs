@@ -8,7 +8,9 @@ use std::ops::Range;
 
 pub(super) mod bounds;
 mod name;
+mod stack;
 mod validate;
+use stack::Directory;
 
 fn component_error(failure: validate::Failure) -> Error {
     match failure {
@@ -60,11 +62,6 @@ impl Span {
     }
 }
 
-struct Directory {
-    first: u32,
-    end: u32,
-    len: u32,
-}
 #[derive(Default)]
 pub(super) struct Layout {
     pub owner: u32,
@@ -111,25 +108,14 @@ fn directories(
     pos: u32,
     count: u32,
 ) -> Result<()> {
-    let mut start = 0;
-    while let Some(&i) = active.last() {
-        let d = dirs.get_mut(i).ok_or_else(bad)?;
-        let n = d.len as usize;
-        if path.get(..n) == prev.get(..n) {
-            start = n;
-            break;
-        }
-        d.end = pos;
-        active.pop();
-    }
+    let start = stack::close(dirs, active, pos, |n| path.get(..n) == prev.get(..n)).ok_or_else(bad)?;
     let tail = path.get(start..).ok_or_else(bad)?;
     // The common prefix has already been checked for embedded NULs.
     let mut component = start;
     for (i, &byte) in tail.iter().enumerate() {
         if matches!(byte, 0 | b'/') {
             component = validate::separator(component, start + i, byte, active.len()).map_err(component_error)?;
-            active.push(dirs.len());
-            dirs.push(Directory { first: pos, end: count, len: component as u32 });
+            stack::open(dirs, active, pos, count, component as u32);
         }
     }
     Ok(())
