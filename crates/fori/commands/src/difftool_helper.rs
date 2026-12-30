@@ -1,6 +1,6 @@
 //! External-diff protocol (git-difftool--helper.sh). Resolve the launcher
 //! before prompting or starting any tools. Paths are arguments, never code.
-use crate::{Context, ExitStatus, output_error};
+use crate::{Context, ExitStatus, difftool::Options, output_error};
 use fori_core::{Error, Result, child};
 use fori_repo::Config;
 use std::{
@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::fd::AsFd,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     process::Command,
 };
 
@@ -17,11 +17,12 @@ struct Session<'a> {
     repo: Option<&'a fori_repo::Repository>,
     cwd: &'a std::path::Path,
     direct: bool,
+    pair: Option<[std::fs::Metadata; 2]>,
     out: &'a mut dyn Write,
 }
 impl<'a> From<&'a mut Context<'_>> for Session<'a> {
     fn from(ctx: &'a mut Context<'_>) -> Self {
-        Self { config: &ctx.repo.config, repo: Some(&ctx.repo), cwd: &ctx.cwd, direct: false, out: ctx.out }
+        Self { config: &ctx.repo.config, repo: Some(&ctx.repo), cwd: &ctx.cwd, direct: false, pair: None, out: ctx.out }
     }
 }
 
@@ -29,6 +30,7 @@ enum Launcher {
     Custom(OsString),
     External,
     Binary(OsString),
+    Unknown,
 }
 pub(crate) struct Tool {
     name: OsString,
@@ -129,7 +131,7 @@ impl Tool {
             };
             Launcher::Binary(setting(config, name, b".path").filter(|s| !s.is_empty()).unwrap_or(default).to_owned())
         } else if explicit_tool && !name.to_str().is_some_and(crate::mergetool::known_tool) {
-            return Err(Error::invalid(format!("Unknown merge tool {}", name.as_bytes().escape_ascii())));
+            Launcher::Unknown
         } else {
             return Err(Error::refused(format_args!(
                 "difftool.{}.cmd is not configured",
@@ -206,6 +208,14 @@ impl Tool {
             }
         }
         let mut cmd = match &self.launch {
+            Launcher::Unknown => {
+                let name = self.name.as_bytes().escape_ascii().to_string();
+                if merged.is_none() {
+                    return Err(Error::invalid(format!("Unknown merge tool {name}")));
+                }
+                eprintln!("error: difftool.{name}.cmd not set for tool '{name}'");
+                return Ok(128);
+            }
             Launcher::Binary(path) => {
                 let mut c = Command::new(path);
                 if self.name.as_bytes().ends_with(b"vimdiff") {
@@ -255,7 +265,9 @@ impl Tool {
         if ctx.direct {
             if let Some(repo) = ctx.repo {
                 repo.child_env(&mut cmd);
-                cmd.env("GIT_DIR", &repo.layout.git_dir).env("GIT_WORK_TREE", ".");
+                if ctx.pair.is_none() {
+                    cmd.env("GIT_DIR", &repo.layout.git_dir).env("GIT_WORK_TREE", ".");
+                }
             }
             cmd.env("GIT_EXTERNAL_DIFF", "git-difftool--helper")
                 .env("GIT_PAGER", "")
@@ -281,9 +293,16 @@ impl Tool {
                 cmd.env("BASE", path);
             }
         } else {
-            cmd.env("GIT_PREFIX", ".");
+            let prefix =
+                ctx.repo.filter(|_| ctx.pair.is_some()).map(|repo| repo.layout.prefix.as_slice()).unwrap_or_default();
+            cmd.env("GIT_PREFIX", if prefix.is_empty() { OsStr::new(".") } else { OsStr::from_bytes(prefix) });
         }
         ctx.out.flush().map_err(output_error)?;
+        if let Some(pair) = &ctx.pair {
+            for (name, before) in [local, remote].into_iter().zip(pair) {
+                check_file(&ctx.cwd.join(name), before)?;
+            }
+        }
         let code = match fori_core::child::status(&mut cmd, "difftool") {
             Ok(status) => u8::try_from(child::exit_code(status)).unwrap_or(128),
             Err(e) if e.kind() == io::ErrorKind::NotFound => 127,
@@ -293,6 +312,14 @@ impl Tool {
         Ok(code)
     }
 
+    pub(super) fn failed(&self, code: u8, path: &OsStr) -> bool {
+        if self.reported(code) == ExitStatus::Success {
+            return false;
+        }
+        eprintln!("fatal: external diff died, stopping at {}", path.to_string_lossy());
+        true
+    }
+
     // Trust controls reporting, not whether a directory draft is safe to publish.
     pub(super) fn reported(&self, code: u8) -> ExitStatus {
         if code >= 126 || code != 0 && self.trust { ExitStatus::Code(code) } else { ExitStatus::Success }
@@ -300,34 +327,53 @@ impl Tool {
 }
 
 pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some(result) = crate::difftool::early(ctx.out, args) {
+    let mut options = Options::new(&ctx.config)?;
+    if let Some(result) = options.parse(ctx.out, args) {
         return result;
     }
-    files(Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out }, args)
+    if !options.no_index {
+        return Err(Error::invalid("difftool requires worktree or --no-index"));
+    }
+    options.validate()?;
+    files(Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, pair: None, out: ctx.out }, &options)
 }
 
-pub(super) fn repository_files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    files(Session { direct: true, ..Session::from(ctx) }, args)
+pub(super) fn repository_files(ctx: &mut Context<'_>, options: &Options<'_>) -> Result<ExitStatus> {
+    files(Session { direct: true, ..Session::from(ctx) }, options)
 }
 
-fn files(mut ctx: Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut prompt = None;
-    let mut no_index = false;
-    let mut args = args.iter().peekable();
-    while let Some(arg) = args.next_if(|arg| arg.as_bytes().starts_with(b"-")) {
+fn check_file(path: &std::path::Path, before: &std::fs::Metadata) -> Result<()> {
+    let now = path.symlink_metadata().map_err(|e| Error::io("stat", path, e))?;
+    let image = |m: &std::fs::Metadata| {
+        (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    };
+    if !now.is_file() || image(&now) != image(before) {
+        return Err(Error::invalid("difftool input changed before launch"));
+    }
+    Ok(())
+}
+
+fn files(mut ctx: Session<'_>, options: &Options<'_>) -> Result<ExitStatus> {
+    use rustix::fs::{Mode, OFlags, open};
+    if options.directory || options.tool_help {
+        return Err(Error::refused("difftool --no-index needs file mode"));
+    }
+    let mut reverse = false;
+    let mut literal = false;
+    let mut paths = Vec::new();
+    for &arg in &options.diff {
         match arg.as_bytes() {
-            b"--no-index" => no_index = true,
-            b"--no-prompt" | b"-y" => prompt = Some(false),
-            b"--prompt" => prompt = Some(true),
-            b"--" => break,
-            _ => return Err(Error::refused_option("difftool", arg.as_bytes())),
+            b"--" | b"--end-of-options" if !literal => literal = true,
+            b"-R" if !literal => reverse = true,
+            v if !literal && v.starts_with(b"-") => return Err(Error::refused_option("difftool", v)),
+            _ => paths.push(arg),
         }
     }
-    let (Some(left), Some(right), None) = (args.next(), args.next(), args.next()) else {
+    let &[left, right] = paths.as_slice() else {
         return Err(Error::refused("difftool --no-index needs exactly two files"));
     };
-    if !no_index || left == "-" || right == "-" {
+    let (left, right) = if reverse { (right, left) } else { (left, right) };
+    if left == "-" || right == "-" {
         return Err(Error::refused("difftool outside a repository needs --no-index and two files, not stdin"));
     }
     let open = |name: &OsStr| {
@@ -336,13 +382,19 @@ fn files(mut ctx: Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
         if !meta.is_file() {
             return Err(Error::refused("difftool --no-index: nonregular file"));
         }
-        let file = std::fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
-        Ok((file, meta.len(), meta.permissions().mode() & 0o100))
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let file =
+            std::fs::File::from(open(&path, flags, Mode::empty()).map_err(|e| Error::io("open", &path, e.into()))?);
+        let opened = file.metadata().map_err(|e| Error::io("stat", &path, e))?;
+        if !opened.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return Err(Error::invalid("difftool input changed during open"));
+        }
+        Ok((file, opened))
     };
-    let (mut a, len, mode) = open(left)?;
-    let (mut b, size, other_mode) = open(right)?;
-    if len == size && mode == other_mode {
-        let mut remaining = len;
+    let (mut a, a_meta) = open(left)?;
+    let (mut b, b_meta) = open(right)?;
+    if a_meta.len() == b_meta.len() && (a_meta.mode() ^ b_meta.mode()) & 0o100 == 0 {
+        let mut remaining = a_meta.len();
         let mut first = [0; 8192];
         let mut second = [0; 8192];
         while remaining != 0 {
@@ -355,23 +407,26 @@ fn files(mut ctx: Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
             remaining -= n as u64;
         }
         if remaining == 0 {
+            check_file(&ctx.cwd.join(left), &a_meta)?;
+            check_file(&ctx.cwd.join(right), &b_meta)?;
             return Ok(ExitStatus::Success);
         }
     }
-    let trust = ctx.config.boolean("difftool.trustexitcode", false)?;
-    let tool = Tool::prepare(ctx.config, None, None, None, prompt, trust)?.ok_or_else(Tool::unconfigured)?;
+    ctx.pair = Some([a_meta, b_meta]);
+    let tool = options.prepare(ctx.config)?.ok_or_else(Tool::unconfigured)?;
     let one = OsStr::new("1");
-    match tool.reported(tool.invoke(&mut ctx, Some(left), left, right, one, one)?) {
-        ExitStatus::Success => Ok(ExitStatus::Failure),
-        status => Ok(status),
-    }
+    let code = tool.invoke(&mut ctx, Some(left), left, right, one, one)?;
+    Ok(if tool.failed(code, left) { ExitStatus::Fatal } else { ExitStatus::Failure })
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(&mut Session::from(ctx), args)
 }
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(&mut Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: false, out: ctx.out }, args)
+    dispatch(
+        &mut Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: false, pair: None, out: ctx.out },
+        args,
+    )
 }
 fn dispatch(ctx: &mut Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let dir = variable("GIT_DIFFTOOL_DIRDIFF").is_some();

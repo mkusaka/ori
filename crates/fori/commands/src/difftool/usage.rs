@@ -1,6 +1,10 @@
 use crate::{ExitStatus, output_error};
 use fori_core::Result;
-use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+};
 
 pub(crate) fn usage(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
     crate::help::usage(out, b"difftool")?;
@@ -34,70 +38,100 @@ pub(crate) fn usage(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
 }
 
 // Difftool consumes its options before forwarding unknown words to diff.
-// Resolve help before either execution path can select or start a tool.
-pub(crate) fn early(out: &mut dyn Write, args: &[OsString]) -> Option<Result<ExitStatus>> {
-    if let [arg] = args
-        && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
-    {
-        let hidden = if arg == "--git-completion-helper-all" { " --prompt" } else { "" };
-        return Some(writeln!(out, "--gui --dir-diff --no-prompt{hidden} --symlinks --tool= --tool-help --trust-exit-code --extcmd= --no-index --index -- --no-gui --no-dir-diff --no-symlinks --no-tool --no-tool-help --no-trust-exit-code --no-extcmd")
+// Bind tool values before choosing the repository or no-index execution path.
+impl<'a> super::Options<'a> {
+    pub(crate) fn parse(&mut self, out: &mut dyn Write, args: &'a [OsString]) -> Option<Result<ExitStatus>> {
+        if let [arg] = args
+            && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
+        {
+            let hidden = if arg == "--git-completion-helper-all" { " --prompt" } else { "" };
+            return Some(writeln!(out, "--gui --dir-diff --no-prompt{hidden} --symlinks --tool= --tool-help --trust-exit-code --extcmd= --no-index --index -- --no-gui --no-dir-diff --no-symlinks --no-tool --no-tool-help --no-trust-exit-code --no-extcmd")
             .map(|()| ExitStatus::Success).map_err(output_error));
-    }
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let Some(word) = arg.as_bytes().strip_prefix(b"-") else { continue };
-        if let Some(long) = word.strip_prefix(b"-") {
-            match long {
-                b"" | b"end-of-options" => break,
-                b"help" | b"help-all" => return Some(usage(out, long == b"help-all")),
-                b"tool" | b"extcmd" => {
-                    if args.next().is_none() {
-                        eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(long));
-                        return Some(Ok(ExitStatus::Usage));
+        }
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let Some(word) = arg.as_bytes().strip_prefix(b"-").filter(|w| !w.is_empty()) else {
+                self.diff.push(arg);
+                continue;
+            };
+            if let Some(long) = word.strip_prefix(b"-") {
+                match long {
+                    b"" | b"end-of-options" => {
+                        self.diff.push(arg);
+                        self.diff.extend(args.map(OsString::as_os_str));
+                        break;
                     }
+                    b"help" | b"help-all" => return Some(usage(out, long == b"help-all")),
+                    _ => (),
                 }
-                _ => {
-                    let Some(end) = memchr::memchr(b'=', long) else { continue };
-                    let key = &long[..end];
-                    match key {
-                        b"index" => return Some(crate::options::no_value(b"no-index", false)),
-                        b"gui"
-                        | b"no-gui"
-                        | b"dir-diff"
-                        | b"no-dir-diff"
-                        | b"prompt"
-                        | b"no-prompt"
-                        | b"symlinks"
-                        | b"no-symlinks"
-                        | b"tool-help"
-                        | b"no-tool-help"
-                        | b"trust-exit-code"
-                        | b"no-trust-exit-code"
-                        | b"no-tool"
-                        | b"no-extcmd"
-                        | b"no-index" => {
-                            return Some(crate::options::no_value(key, true));
+                let mut parts = long.splitn(2, |&b| b == b'=');
+                let key = parts.next().unwrap_or_default();
+                let value = parts.next().map(OsStr::from_bytes);
+                match key {
+                    b"tool" | b"extcmd" => {
+                        let Some(value) = value.or_else(|| args.next().map(OsString::as_os_str)) else {
+                            eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(key));
+                            return Some(Ok(ExitStatus::Usage));
+                        };
+                        if key == b"tool" {
+                            self.name = Some(value);
+                        } else {
+                            self.extcmd = Some(value);
                         }
-                        _ => (),
+                        continue;
+                    }
+                    b"gui" | b"no-gui" => self.gui = Some(key == b"gui"),
+                    b"dir-diff" | b"no-dir-diff" => self.directory = key == b"dir-diff",
+                    b"prompt" | b"no-prompt" => self.prompt = Some(key == b"prompt"),
+                    b"symlinks" | b"no-symlinks" => self.no_links = key == b"no-symlinks",
+                    b"tool-help" | b"no-tool-help" => self.tool_help = key == b"tool-help",
+                    b"trust-exit-code" | b"no-trust-exit-code" => self.trust = key == b"trust-exit-code",
+                    b"no-tool" => self.name = None,
+                    b"no-extcmd" => self.extcmd = None,
+                    b"index" | b"no-index" => self.no_index = key == b"no-index",
+                    _ => {
+                        self.diff.push(arg);
+                        continue;
+                    }
+                }
+                if value.is_some() {
+                    return Some(if key == b"index" {
+                        crate::options::no_value(b"no-index", false)
+                    } else {
+                        crate::options::no_value(key, true)
+                    });
+                }
+                continue;
+            }
+            for (i, &key) in word.iter().enumerate() {
+                match key {
+                    b'g' => self.gui = Some(true),
+                    b'd' => self.directory = true,
+                    b'y' => self.prompt = Some(false),
+                    b'h' => return Some(usage(out, false)),
+                    b't' | b'x' => {
+                        let value = if i + 1 < word.len() {
+                            OsStr::from_bytes(&word[i + 1..])
+                        } else if let Some(value) = args.next() {
+                            value.as_os_str()
+                        } else {
+                            eprintln!("error: switch `{}' requires a value", char::from(key));
+                            return Some(Ok(ExitStatus::Usage));
+                        };
+                        if key == b't' {
+                            self.name = Some(value);
+                        } else {
+                            self.extcmd = Some(value);
+                        }
+                        break;
+                    }
+                    _ => {
+                        self.diff.push(arg);
+                        break;
                     }
                 }
             }
-            continue;
         }
-        for (i, &key) in word.iter().enumerate() {
-            match key {
-                b'g' | b'd' | b'y' => (),
-                b'h' => return Some(usage(out, false)),
-                b't' | b'x' => {
-                    if i + 1 == word.len() && args.next().is_none() {
-                        eprintln!("error: switch `{}' requires a value", char::from(key));
-                        return Some(Ok(ExitStatus::Usage));
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
+        None
     }
-    None
 }

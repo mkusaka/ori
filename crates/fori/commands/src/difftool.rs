@@ -15,7 +15,52 @@ use std::{
 
 mod directory;
 mod usage;
-pub(crate) use usage::{early, usage};
+pub(crate) use usage::usage;
+
+#[derive(Default)]
+pub(super) struct Options<'a> {
+    pub(super) diff: Vec<&'a OsStr>,
+    pub(super) no_index: bool,
+    pub(super) directory: bool,
+    pub(super) tool_help: bool,
+    no_links: bool,
+    name: Option<&'a OsStr>,
+    extcmd: Option<&'a OsStr>,
+    gui: Option<bool>,
+    prompt: Option<bool>,
+    trust: bool,
+}
+
+impl Options<'_> {
+    pub(super) fn new(config: &fori_repo::Config) -> Result<Self> {
+        Ok(Self { trust: config.boolean("difftool.trustexitcode", false)?, ..Self::default() })
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        let mut chosen =
+            [("--gui", self.gui == Some(true)), ("--tool", self.name.is_some()), ("--extcmd", self.extcmd.is_some())]
+                .into_iter()
+                .filter_map(|(key, on)| on.then_some(key));
+        if let (Some(a), Some(b)) = (chosen.next(), chosen.next()) {
+            let names = match chosen.next() {
+                Some(c) => format!("'{a}', '{b}', and '{c}'"),
+                None => format!("'{a}' and '{b}'"),
+            };
+            return Err(Error::invalid(format!("options {names} cannot be used together")));
+        }
+        if self.name.is_some_and(OsStr::is_empty) {
+            return Err(Error::invalid("no <tool> given for --tool=<tool>"));
+        }
+        if self.extcmd.is_some_and(OsStr::is_empty) {
+            return Err(Error::invalid("no <cmd> given for --extcmd=<cmd>"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare(&self, config: &fori_repo::Config) -> Result<Option<Tool>> {
+        Tool::prepare(config, self.name, self.extcmd, self.gui, self.prompt, self.trust)
+    }
+}
 
 enum Start<'a> {
     Rotate(&'a [u8]),
@@ -23,38 +68,32 @@ enum Start<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some(result) = early(ctx.out, args) {
+    let mut options = Options::new(&ctx.repo.config)?;
+    if let Some(result) = options.parse(ctx.out, args) {
         return result;
     }
-    let original = args;
+    if options.tool_help {
+        return crate::mergetool::help(ctx, "difftool");
+    }
+    options.validate()?;
+    if options.no_index {
+        return crate::difftool_helper::repository_files(ctx, &options);
+    }
     let mut start = None;
-    let mut directory = false;
-    let mut links = true;
-    let mut gui = None;
-    let mut name = None;
-    let mut extcmd = None;
-    let mut prompt = None;
-    let mut trust = ctx.repo.config.boolean("difftool.trustexitcode", false)?;
     let mut diff = vec![
         OsString::from("--raw"),
         OsString::from("--no-abbrev"),
         OsString::from("-z"),
         OsString::from("--no-ext-diff"),
     ];
-    let mut args = args.iter();
+    let mut args = options.diff.iter().copied();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--" => {
-                diff.push(arg.clone());
-                diff.extend(args.cloned());
+                diff.push(arg.to_owned());
+                diff.extend(args.map(OsStr::to_owned));
                 break;
             }
-            b"--tool-help" => return crate::mergetool::help(ctx, "difftool"),
-            b"--no-index" => return crate::difftool_helper::repository_files(ctx, original),
-            b"-d" | b"--dir-diff" => directory = true,
-            b"--no-dir-diff" => directory = false,
-            b"--symlinks" => links = true,
-            b"--no-symlinks" => links = false,
             key @ (b"--rotate-to" | b"--skip-to") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 start = Some(if key == b"--rotate-to" {
@@ -65,48 +104,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             v if v.starts_with(b"--rotate-to=") => start = v.strip_prefix(b"--rotate-to=").map(Start::Rotate),
             v if v.starts_with(b"--skip-to=") => start = v.strip_prefix(b"--skip-to=").map(Start::Skip),
-            b"-y" | b"--no-prompt" => prompt = Some(false),
-            b"--prompt" => prompt = Some(true),
-            b"-g" | b"--gui" => gui = Some(true),
-            b"--no-gui" => gui = Some(false),
-            b"--trust-exit-code" => trust = true,
-            b"--no-trust-exit-code" => trust = false,
-            b"-t" | b"--tool" => name = Some(args.next().ok_or_else(|| Error::invalid("missing tool"))?.as_os_str()),
-            b"-x" | b"--extcmd" => {
-                extcmd = Some(args.next().ok_or_else(|| Error::invalid("missing command"))?.as_os_str())
-            }
-            v if v.starts_with(b"--tool=") || v.starts_with(b"-t") => {
-                name = v.strip_prefix(b"--tool=").or_else(|| v.strip_prefix(b"-t")).map(OsStr::from_bytes)
-            }
-            v if v.starts_with(b"--extcmd=") || v.starts_with(b"-x") => {
-                extcmd = v.strip_prefix(b"--extcmd=").or_else(|| v.strip_prefix(b"-x")).map(OsStr::from_bytes)
-            }
             b"--cached" | b"--staged" | b"--no-renames" | b"-M" | b"-C" | b"-R" | b"--find-renames" => {
-                diff.push(arg.clone())
+                diff.push(arg.to_owned())
             }
             v if v.starts_with(b"-") => return Err(Error::refused_option("difftool", v)),
-            _ => diff.push(arg.clone()),
+            _ => diff.push(arg.to_owned()),
         }
-    }
-    if name.is_some_and(OsStr::is_empty) {
-        return Err(Error::invalid("no <tool> given for --tool=<tool>"));
-    }
-    if extcmd.is_some_and(OsStr::is_empty) {
-        return Err(Error::invalid("no <cmd> given for --extcmd=<cmd>"));
-    }
-    let mut chosen = [("--gui", gui == Some(true)), ("--tool", name.is_some()), ("--extcmd", extcmd.is_some())]
-        .into_iter()
-        .filter_map(|(k, on)| on.then_some(k));
-    if let (Some(a), Some(b)) = (chosen.next(), chosen.next()) {
-        return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
     }
     let mut raw = Vec::new();
     let status = diff_tree::capture_diff(ctx, &diff, &mut raw)?;
     if status != ExitStatus::Success || raw.is_empty() {
         return Ok(status);
     }
-    let tool = Tool::prepare(&ctx.repo.config, name, extcmd, gui, prompt, trust);
-    let directory = directory.then_some(links);
+    let tool = options.prepare(&ctx.repo.config);
+    let directory = options.directory.then_some(!options.no_links);
     match ctx.repo.layout.format {
         Format::Sha1 => launch::<Sha1>(ctx, &raw, tool, start, directory),
         Format::Sha256 => launch::<Sha256>(ctx, &raw, tool, start, directory),
@@ -272,8 +283,7 @@ fn launch<H: HashKind>(
         let local = old.materialize(&objects, &mut data, &mut left)?;
         let remote = new.materialize(&objects, &mut data, &mut right)?;
         let code = tool.launch(ctx, Some(path), local, remote, OsStr::new(&number.to_string()), &count)?;
-        if tool.reported(code) != ExitStatus::Success {
-            eprintln!("fatal: external diff died, stopping at {}", path.to_string_lossy());
+        if tool.failed(code, path) {
             return Ok(ExitStatus::Fatal);
         }
     }

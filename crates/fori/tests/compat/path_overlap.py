@@ -923,6 +923,49 @@ esac
     print('PASS hunk reader accepted regular save and refused symlink and pipe', flush=True)
 
 
+def difftool_inputs(base):
+    import select
+    r = Repo(base, FORI, {}, False)
+    r.git(['config', 'difftool.probe.cmd', 'echo invoked >seen'])
+    command = 'difftool --prompt --no-index -t probe left right'
+    index = (r.dot/'index').read_bytes()
+    for name in ('left', 'right'):
+        path = r.root/name
+        for kind in ('replace', 'edit', 'symlink', 'fifo'):
+            (r.root/'left').write_bytes(b'left')
+            (r.root/'right').write_bytes(b'pair')
+            with subprocess.Popen(argv(FORI, command), cwd=r.root, env=r.env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    prompt = b''
+                    while not prompt.endswith(b'[Y/n]? '):
+                        check(select.select([proc.stdout], [], [], TIMEOUT)[0], 'missing difftool prompt')
+                        chunk = os.read(proc.stdout.fileno(), 256)
+                        check(chunk and len(prompt) < 256, ('unexpected prompt', prompt))
+                        prompt += chunk
+                    if kind == 'edit':
+                        path.write_bytes(b'peer edit')
+                    elif kind == 'replace':
+                        draft = r.root/'draft'
+                        draft.write_bytes(path.read_bytes())
+                        draft.replace(path)
+                    else:
+                        path.unlink()
+                        if kind == 'symlink':
+                            path.symlink_to('one')
+                        else:
+                            os.mkfifo(path)
+                    peer = path.lstat()
+                    _, err = proc.communicate(b'y\n', timeout=TIMEOUT)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            check(proc.returncode == 128 and b'input changed' in err, (name, kind, proc.returncode, err))
+            check(not (r.root/'seen').exists() and path.lstat() == peer, ('launched or lost peer', name, kind))
+            check((r.dot/'index').read_bytes() == index, 'difftool changed index')
+            path.unlink()
+
+
 def failed_difftool(base):
     r = Repo(base, FORI, {}, False)
     r.env['TMPDIR'] = str(base)
@@ -945,6 +988,7 @@ def failed_difftool(base):
         right = Path(os.fsdecode(draft.rstrip(b'\n')))
         check(sep and right.is_relative_to(base) and (right/'one').read_bytes() == b'draft\n'
               and (right/'two').read_bytes() == b'', ('missing recovery files', result.stderr))
+    difftool_inputs(base/'inputs')
     print('PASS failed directory tool preserved worktree and named edits', flush=True)
 
 
