@@ -3946,6 +3946,68 @@ exec git-upload-pack .
     get('fsck', '--strict')
 
 
+def clone_long(r, mode):
+    refs = clone_source(r)
+    r.setup('branch', 'release=next')
+    r.setup('branch', 'ranch')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    source = r.cwd.as_uri()
+    dest = '../long'
+    branch = 'main'
+    if mode == 'values':
+        branch = 'release=next'
+        yield step('clone', '--q', '--jo=1', source, '--br=' + branch, '--or', 'upstream',
+                   dest, '--co=demo.key=a=b', '--up', 'git-upload-pack')
+        assert r.setup('-C', dest, 'config', 'demo.key') == b'a=b\n'
+        assert r.setup('-C', dest, 'remote') == b'upstream\n'
+    elif mode == 'aliases':
+        # Both recursive spellings and both ref-format spellings share a destination.
+        yield step('clone', '--q', '--rec', '--no-rec', '--ref-=' + refs, source, dest)
+    elif mode == 'exact':
+        r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+        yield step('clone', '--quiet', '--recursive', '--no-recursive', '--ref-format=' + refs,
+                   '--no-checkout', '--checkout', '--no-reference', source, dest)
+    elif mode == 'negative':
+        yield step('clone', '--q', '--na', '--no-n', '--no-ch', '--che', '--sin', '--no-sin',
+                   '--br=missing', '--no-br', '--co=demo.bad=value', '--no-co', source, dest)
+        assert r.setup('-C', dest, 'rev-parse', 'origin/ranch') == r.setup('rev-parse', 'ranch')
+    elif mode == 'double':
+        yield step('clone', '--q', '--no-ch', '--no-no-c', '--no-ha', '--no-no-h', '.', dest)
+        oid = r.setup('rev-parse', 'HEAD').strip().decode()
+        obj = '.git/objects/' + oid[:2] + '/' + oid[2:]
+        assert (r.cwd/dest/obj).samefile(r.root/obj)
+    elif mode == 'stop':
+        dest = '--git-completion-helper'
+        yield step('clone', '--q', '--end-of-options', source, dest)
+    elif mode == 'short':
+        # A value-taking short switch owns the suffix, even if it resembles a long name.
+        branch = 'ranch'
+        yield step('clone', '-q', '-branch', '-origin', source, dest)
+        assert r.setup('-C', dest, 'remote') == b'rigin\n'
+    elif mode == 'server':
+        packets = yield from fetch_packets(r, '-c', 'protocol.version=2', 'clone', '--q', '--ser=discard',
+                                           '--no-ser', '--ser=a=b', '--ser', 'second', source, dest)
+        sent = [line.split(b'> server-option=')[1] for line in packets.splitlines() if b'> server-option=' in line]
+        assert sent == [b'a=b', b'second', b'a=b', b'second'], sent
+    else:
+        raise AssertionError(mode)
+    assert r.setup('-C', dest, 'symbolic-ref', 'HEAD') == b'refs/heads/' + branch.encode() + b'\n'
+    assert r.setup('-C', dest, 'rev-parse', 'HEAD') == r.setup('rev-parse', branch)
+    assert r.setup('-C', dest, 'rev-parse', '--show-ref-format').strip() == refs.encode()
+    assert (r.cwd/dest/'a').read_bytes() == b'first\n'
+    r.setup('-C', dest, 'fsck', '--strict')
+
+
+def clone_completion(r):
+    for flag in ('--git-completion-helper', '--git-completion-helper-all'):
+        yield step('clone', flag)
+
+
+def clone_strict_prefix(r, flag):
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    yield from clone_usage(r, flag)
+
+
 def clone_usage(r, *flags):
     clone_source(r)
     ssh_script(r)
@@ -8424,6 +8486,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.reset-seed': lambda r: clone_resets(r, ['--bundle-uri=missing', '--no-bundle-uri', '--server-option=test', '--no-server-option']),
          'clone.reset-service': lambda r: clone_resets(r, ['--upload-pack=unused', '--no-upload-pack', '--jobs=2', '--no-jobs']),
          'clone.reset-config': clone_reset_config,
+         'clone.long-values': lambda r: clone_long(r, 'values'),
+         'clone.long-aliases': lambda r: clone_long(r, 'aliases'),
+         'clone.long-exact': lambda r: clone_long(r, 'exact'),
+         'clone.long-negative': lambda r: clone_long(r, 'negative'),
+         'clone.long-double': lambda r: clone_long(r, 'double'),
+         'clone.long-stop': lambda r: clone_long(r, 'stop'),
+         'clone.long-short': lambda r: clone_long(r, 'short'),
+         'clone.long-server': lambda r: clone_long(r, 'server'),
+         'clone.long-completion': clone_completion,
+         'clone.long-ambiguous': lambda r: clone_usage(r, '--shallow-s=1'),
+         'clone.long-reference': lambda r: clone_usage(r, '--ref=unused'),
+         'clone.long-negative-ambiguous': lambda r: clone_usage(r, '--no-b'),
+         'clone.long-nonnegatable': lambda r: clone_usage(r, '--no-ip'),
+         'clone.long-strict': lambda r: clone_strict_prefix(r, '--br=main'),
+         'clone.long-strict-ambiguous': lambda r: clone_strict_prefix(r, '--re'),
+         'clone.long-typo-local': lambda r: clone_usage(r, '-local'),
+         'clone.long-typo-prefix': lambda r: clone_usage(r, '-loc'),
+         'clone.long-typo-negative': lambda r: clone_usage(r, '-no-local'),
+         'clone.long-mixed-completion': lambda r: clone_usage(r, '--git-completion-helper'),
          'clone.cluster-attached': lambda r: clone_cluster(r, 'attached'),
          'clone.cluster-separate': lambda r: clone_cluster(r, 'separate'),
          'clone.cluster-shared': lambda r: clone_cluster(r, 'shared'),

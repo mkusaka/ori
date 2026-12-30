@@ -1,38 +1,42 @@
--b --branch <name> --no-branch|select a branch or tag or restore the default
---revision <rev> --no-revision|select or clear a single revision for detached checkout
--o --origin <name> --no-origin|name the new remote or restore the default
+-v --verbose --no-verbose|adjust output detail
+-q --quiet --no-quiet|suppress output
+--progress --no-progress|force or suppress transfer progress
+--reject-shallow --no-reject-shallow|control shallow source acceptance
 -n --no-checkout --checkout --no-no-checkout|control the initial checkout
---bare --no-bare --naked --no-naked|control bare repository mode
+--bare --no-bare|control bare repository mode
+--naked --no-naked|alias for bare mode
 --mirror --no-mirror|control mirror mode
 -l --local --no-local|control local object copying
 --no-hardlinks --hardlinks --no-no-hardlinks|control local hardlink use
 -s --shared --no-shared|borrow objects from the source
---reference <repo> --reference-if-able <repo>|borrow objects from another repository
---no-reference --no-reference-if-able|clear required or optional references independently
+--recurse-submodules --no-recurse-submodules|initialize or skip child repositories
+--recursive --no-recursive|alias for recursive checkout
+-j --jobs=<n> --no-jobs|set or clear the parallel child limit
+--template=<dir> --no-template|select or reset the repository template
+--reference=<repo> --no-reference|borrow objects from another repository
+--reference-if-able=<repo> --no-reference-if-able|borrow objects if the repository is usable
 --dissociate --no-dissociate|copy borrowed objects after cloning
+-o --origin=<name> --no-origin|name the new remote or restore the default
+-b --branch=<name> --no-branch|select a branch or tag or restore the default
+--revision=<rev> --no-revision|select or clear a single revision for detached checkout
+-u --upload-pack=<program> --no-upload-pack|select or reset the upload service
+--depth=<n> --no-depth|set or clear the history depth
+--shallow-since=<date> --no-shallow-since|set or clear the history date boundary
+--shallow-exclude=<ref> --no-shallow-exclude|add or clear history exclusions
 --single-branch --no-single-branch|limit history to one branch
---no-tags --tags|control automatic tag following
---depth <n> --no-depth|set or clear the history depth
---shallow-since <date> --shallow-exclude <ref>|combine a date with repeated history exclusions
---no-shallow-since --no-shallow-exclude|clear shallow history boundaries
---reject-shallow --no-reject-shallow|control shallow source acceptance
+--tags --no-tags|control automatic tag following
+--shallow-submodules --no-shallow-submodules|request depth one for child clones
+--separate-git-dir=<dir> --no-separate-git-dir|set or reset the metadata directory
+--ref-storage-format=<type> --no-ref-storage-format|select or reset the ref backend
+--object-storage-format=<type> --no-object-storage-format|select or reset object storage format
+--ref-format=<type> --no-ref-format|alias for ref storage format
+-c --config=<key=value> --no-config|set or clear local clone settings
+--server-option=<value> --no-server-option|pass or clear protocol options
+-4 --ipv4|use IPv4 addresses only
+-6 --ipv6|use IPv6 addresses only
 --filter=<spec> --no-filter|set or clear partial clone filters
---sparse --no-sparse|start with a sparse worktree
---recurse-submodules --recursive|initialize child repositories
---no-recurse-submodules --no-recursive|skip child repositories
 --also-filter-submodules --no-also-filter-submodules|apply the filter to children
 --remote-submodules --no-remote-submodules|select child remote tips
---shallow-submodules --no-shallow-submodules|request depth one for child clones
--j --jobs <n> --no-jobs|set or clear the parallel child limit
+--sparse --no-sparse|start with a sparse worktree
 --bundle-uri=<uri> --no-bundle-uri|set or clear a bundle seed
---separate-git-dir <dir> --no-separate-git-dir|set or reset the metadata directory
---ref-format=<type> --ref-storage-format=<type>|select the ref backend
---no-ref-format --no-ref-storage-format|restore the default ref backend
---object-storage-format=<type> --no-object-storage-format|select or reset object storage format
---template=<dir> --no-template|select or reset the repository template
--c --config <key=value> --no-config|set or clear local clone settings
--u --upload-pack <program> --no-upload-pack|select or reset the upload service
---server-option=<value> --no-server-option|pass or clear protocol options
--4 --ipv4 -6 --ipv6|select an address family
--q --quiet --no-quiet -v --verbose --no-verbose|adjust output detail
---progress --no-progress|force or suppress transfer progress
+--end-of-options|treat remaining arguments as operands
