@@ -59,6 +59,7 @@ on:
       - 'crates/fori/index/src/offsets/table.rs'
       - 'crates/fori/index/src/offsets/raw.rs'
       - 'crates/fori/index/src/offsets/records.rs'
+      - 'crates/fori/index/src/offsets/eoie.rs'
       - 'crates/fori/index/src/plain.rs'
       - 'crates/fori/index/src/fixed.rs'
       - 'crates/fori/index/src/stat.rs'
