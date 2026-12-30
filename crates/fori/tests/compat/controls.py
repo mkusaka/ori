@@ -213,7 +213,7 @@ def result_controls(git):
     import json
     import zipfile
     from results import load, review
-    from run import Repo
+    from run import Repo, files_only_gap
     from scenarios import step
 
     def broken(repo):
@@ -233,7 +233,7 @@ def result_controls(git):
     call = Repo.call
 
     def interrupted(repo, tool, args, data=b''):
-        if args[0] == 'fsck' and repo.base.name == 'upstream':
+        if args[0] == 'fsck' and repo.base.name == 'client-a':
             raise TimeoutError('observer timeout')
         if args[0] == 'version':
             return -15, b'', b''
@@ -252,12 +252,18 @@ def result_controls(git):
         killed = trial(lambda repo: iter([step('version')]))
     assert killed['result'] == 'failed' and killed['detail'].count('fsck terminated by signal 9') == 2
     kind = 'sha1-reftable'
+    assert files_only_gap(kind, 'names.pack-missing-tip')
+    assert not files_only_gap('sha1-files', 'names.pack-missing-tip')
+    assert not files_only_gap(kind, 'names.pack-missing-tip-extra')
     gap = trial(cases['checkout.null-head'], kind)
     assert gap['result'] == 'not exercised' and not gap['steps']
     gap['scenario'] = 'checkout.null-head'
     assert review([gap], kind, r'^checkout\.null-head$', self_test=True) == 0
 
-    good = trial(lambda repo: iter([step('version')]))
+    def path_length(repo):
+        yield step('hash-object', '--stdin', data=str(len(repo.base.as_uri())).encode())
+
+    good = trial(path_length)
     assert good['result'] == 'equal' and good['steps'] == 1
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'compat.zip'

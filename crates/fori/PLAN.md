@@ -6,6 +6,8 @@ Repeat the macOS packaging check from [job 162856264670](https://github.com/mkus
 
 Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](https://github.com/mkusaka/ori/actions/runs/52617250460) at `894fe338`, eight skip trials still returned 0 for fori and 1 for Git. Check the peer lock and remaining picks with both clients as producers. Verify Git helpers and templates on runners that download the tools.
 
+In the next mixed run, separate attempted writers from acknowledged changes and count overlapping `add` calls. Verify actual publication order with stopped writers: overlapping call intervals alone cannot show that two writes reached the same lock. For `am`, stage an unrelated file while the mail pipe remains open and require refusal with the original HEAD and the peer's exact index bytes.
+
 Stop checkout after it creates the index lock and edit a destination. Replace the packed reference file or its lock during publication. Check the exact peer bytes, not just the exit status. After injected push failures compare both the remote tip and local reflogs with an uninterrupted run.
 
 ## Now
