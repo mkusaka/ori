@@ -56,6 +56,10 @@ impl Pages {
         }
     }
 
+    pub(super) fn record_limit(start: usize) -> usize {
+        PAGE + OVERLAP - start % PAGE
+    }
+
     pub(super) fn get(&self, range: Range<usize>) -> Option<&[u8]> {
         let len = self.len();
         if range.end > len || range.start > range.end {
@@ -67,7 +71,7 @@ impl Pages {
         let page = range.start / PAGE;
         let offset = range.start % PAGE;
         let end = offset.checked_add(range.len())?;
-        if end > PAGE + OVERLAP {
+        if range.len() > Self::record_limit(range.start) {
             return None;
         }
         // Keep the same record limit for optional Bloom filters and extra

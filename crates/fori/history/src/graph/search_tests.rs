@@ -14,6 +14,17 @@ fn name<H: HashKind>(suffix: u32) -> Id<H> {
     Id::from_bytes(bytes.as_ref()).expect("object name")
 }
 
+mod edges;
+
+fn image(data: Vec<u8>, paged: bool) -> Test<Image> {
+    if !paged {
+        return Ok(Image::Full(data));
+    }
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    file.file().write_all_at(&data, 0)?;
+    Ok(Image::Paged(Pages::open(file.path()).ok_or("open pages")?))
+}
+
 fn layer<H: HashKind>(offset: usize, names: &[u32], paged: bool) -> Test<Layer<H>> {
     let count = names.len();
     let mut data = (count as u32).to_be_bytes().repeat(256);
@@ -31,15 +42,8 @@ fn layer<H: HashKind>(offset: usize, names: &[u32], paged: bool) -> Test<Layer<H
     data.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 10]);
     data.extend((0..count).map(|i| i as u8));
     let filters = start..data.len();
-    let bytes = if paged {
-        let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
-        file.file().write_all_at(&data, 0)?;
-        Image::Paged(Pages::open(file.path()).ok_or("open pages")?)
-    } else {
-        Image::Full(data)
-    };
     Ok(Layer {
-        bytes,
+        bytes: image(data, paged)?,
         chunks: Chunks { fanout: 0..1024, ids, index, filters, ..Default::default() },
         checksum: Id::null(),
         start: 0,

@@ -410,33 +410,39 @@ impl<H: HashKind> Layer<H> {
         Some((time, generation))
     }
 
+    fn extra_parents(&self, index: usize) -> Option<&[u8]> {
+        let chunk = &self.chunks.extra;
+        let start = chunk.start.checked_add(index.checked_mul(4)?)?;
+        // One record must come from one pinned page, including its overlap.
+        // Exhausting that view before the chunk is a fallback, not corruption.
+        let remaining = chunk.end.saturating_sub(start) / 4;
+        let available = match &self.bytes {
+            Image::Full(_) => remaining,
+            Image::Paged(_) => remaining.min(pages::Pages::record_limit(start) / 4),
+        };
+        if available != 0 {
+            let edges = self.bytes.get(start..start + available * 4)?;
+            for (i, word) in edges.as_chunks::<4>().0.iter().enumerate() {
+                #[cfg(test)]
+                EDGE_WORDS.set(EDGE_WORDS.get() + 1);
+                if u32::from_be_bytes(*word) >= HIGH {
+                    return edges.get(..(i + 1) * 4);
+                }
+            }
+        }
+        if available == remaining {
+            self.bad_edges.call_once(|| (self.warn)("error: commit-graph extra-edges pointer out of bounds"));
+        }
+        None
+    }
+
     fn entry(&self, local: usize, corrected: bool) -> Option<Entry<'_, H>> {
         let c = &self.chunks;
         let data = self.bytes.row(&c.data, local, H::LEN + 16)?;
         let (tree, data) = data.split_at_checked(H::LEN)?;
         let (time, generation) = self.dates(local, data, corrected)?;
         let second = word(data, 1)?;
-        let extra = if second >= HIGH {
-            let start = c.extra.start.checked_add(((second & !HIGH) as usize).checked_mul(4)?)?;
-            let mut end = start;
-            loop {
-                end = end.checked_add(4)?;
-                if end > c.extra.end {
-                    // A walk may retry the same damaged row for generation
-                    // and parent lookups before falling back to the object.
-                    self.bad_edges.call_once(|| (self.warn)("error: commit-graph extra-edges pointer out of bounds"));
-                    return None;
-                }
-                #[cfg(test)]
-                EDGE_WORDS.set(EDGE_WORDS.get() + 1);
-                let edges = self.bytes.get(start..end)?;
-                if u32::from_be_bytes(*edges.last_chunk()?) >= HIGH {
-                    break edges;
-                }
-            }
-        } else {
-            &[]
-        };
+        let extra = if second >= HIGH { self.extra_parents((second & !HIGH) as usize)? } else { &[] };
         let entry = Entry { tree: Id::from_bytes(tree)?, time, generation, first: word(data, 0)?, second, extra };
         if matches!(self.bytes, Image::Paged(_))
             && (entry.first > NONE
