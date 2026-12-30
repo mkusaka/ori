@@ -153,19 +153,25 @@ proof fn increasing(keys: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: us
 
 pub(super) enum Source { Base(Origin), Addition(usize) }
 
+pub(super) open spec fn at(slots: Seq<Origin>, cuts: Seq<usize>, start: usize, q: usize, src: Source) -> bool {
+    match src {
+        Source::Base(o) => exists|j: int| 0 <= j < slots.len() &&
+            #[trigger] position(cuts, start, j) == q && slots[j] == o,
+        Source::Addition(k) => exists|n: int| 0 <= n <= slots.len() && k == start + q - n &&
+            (n > 0 ==> position(cuts, start, n-1) < q) &&
+            (n < slots.len() ==> #[trigger] position(cuts, start, n) > q),
+    }
+}
+
 pub(super) fn locate(keys: &[Survivor], rows: &[Origin], cuts: &[usize], added: &[usize],
     start: usize, len: usize, q: usize) -> (source: Source)
     requires start <= len, keys.len() == rows.len() == cuts.len(),
         survivors::layout(keys@, cuts@, start, len), added@ == super::range(start, len),
         q < rows.len() + len - start <= usize::MAX,
-    ensures match source {
-        Source::Base(o) => exists|j: int| 0 <= j < rows.len() &&
-            #[trigger] position(cuts@, start, j) == q && rows@[j] == o,
+    ensures at(rows@, cuts@, start, q, source), match source {
+        Source::Base(_) => true,
         Source::Addition(i) => {
             &&& start <= i < len
-            &&& exists|n: int| 0 <= n <= rows.len() && i == start + q - n &&
-                (n > 0 ==> position(cuts@, start, n-1) < q) &&
-                (n < rows.len() ==> #[trigger] position(cuts@, start, n) > q)
             &&& forall|j: int| 0 <= j < rows.len() ==> {
                 let p = #[trigger] position(cuts@, start, j);
                 &&& p != q

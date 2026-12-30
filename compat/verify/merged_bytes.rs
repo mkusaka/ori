@@ -1,5 +1,6 @@
 //! F108: serialize the sources at F107's cuts with the production writer.
-use super::{Flags, StatData, expand, origins, range, row, slot, streaming, survivors};
+use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, forward, origins, range, row,
+    sections, slot, stat_words, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
@@ -84,18 +85,16 @@ fn materialize<'a>(x: &Inputs<'a>, src: Source) -> (e: Disk<'a>)
     }
 }
 
-spec fn at(slots: Seq<Origin>, cuts: Seq<usize>, start: usize, q: int, src: Source) -> bool {
-    match src {
-        Source::Base(o) => exists|j: int| 0 <= j < slots.len() &&
-            #[trigger] position(cuts, start, j) == q && slots[j] == o,
-        Source::Addition(k) => exists|n: int| 0 <= n <= slots.len() && k == start + q - n &&
-            (n > 0 ==> position(cuts, start, n-1) < q) &&
-            (n < slots.len() ==> #[trigger] position(cuts, start, n) > q),
-    }
+spec fn from(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, q: int, e: Disk) -> bool {
+    0 <= q <= usize::MAX && exists|src: Source| #[trigger] origins::at(slots, cuts, x.start, q as usize, src) &&
+        available(x, src) && matches(x, src, e)
 }
 
-spec fn from(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, q: int, e: Disk) -> bool {
-    exists|src: Source| #[trigger] at(slots, cuts, x.start, q, src) && available(x, src) && matches(x, src, e)
+proof fn witness(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, q: usize, src: Source, e: Disk)
+    requires origins::at(slots, cuts, x.start, q, src), available(x, src), matches(x, src, e),
+    ensures from(x, slots, cuts, q as int, e),
+{
+    assert(origins::at(slots, cuts, x.start, (q as int) as usize, src));
 }
 
 fn pick<'a>(x: &Inputs<'a>, keys: &[Survivor], slots: &[Origin], cuts: &[usize], added: &[usize], q: usize)
@@ -111,17 +110,11 @@ fn pick<'a>(x: &Inputs<'a>, keys: &[Survivor], slots: &[Origin], cuts: &[usize],
             let j = choose|j: int| 0 <= j < slots.len() &&
                 #[trigger] position(cuts@, x.start, j) == q && slots@[j] == src->Base_0;
             assert(slots@[j].0 < x.original.len());
-            assert(position(cuts@, x.start, j) == q);
-        } else {
-            let n = choose|n: int| 0 <= n <= slots.len() && src->Addition_0 == x.start + q - n &&
-                (n > 0 ==> position(cuts@, x.start, n-1) < q) &&
-                (n < slots.len() ==> #[trigger] position(cuts@, x.start, n) > q);
-            assert(n < slots.len() ==> position(cuts@, x.start, n) > q);
         }
-        assert(at(slots@, cuts@, x.start, q as int, src));
+        assert(origins::at(slots@, cuts@, x.start, q, src));
     }
     let e = materialize(x, src);
-    assert(matches(*x, src, e));
+    proof { witness(*x, slots@, cuts@, q, src, e); }
     e
 }
 
@@ -160,12 +153,70 @@ proof fn advance(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, v: u32, n: int
     reveal_with_fuel(history, 2);
 }
 
+proof fn unchanged(before: Seq<u8>, old: Seq<u8>, new: Seq<u8>, e: Disk, prior: &[u8], v: u32)
+    requires 12 <= before.len(), written(before, old, e, prior, v),
+        old.len() == new.len(), new.take(4) == old.take(4), new.skip(12) == old.skip(12),
+    ensures ({
+        let prefix = new.take(before.len() as int);
+        &&& prefix.len() == before.len() && prefix.take(4) == before.take(4)
+        &&& prefix.skip(12) == before.skip(12) && written(prefix, new, e, prior, v)
+    }),
+{
+    let end = before.len() as int;
+    let prefix = new.take(end);
+    assert(prefix.take(4) =~= before.take(4));
+    assert(prefix.skip(12) =~= new.skip(12).take(end-12));
+    assert(before.skip(12) =~= old.skip(12).take(end-12));
+    let name = end + row::width(e.data.id@, e.data.flags);
+    assert(new.subrange(end, name) =~= new.skip(12).subrange(end-12, name-12));
+    assert(old.subrange(end, name) =~= old.skip(12).subrange(end-12, name-12));
+    assert(new.skip(name) =~= new.skip(12).skip(name-12));
+    assert(old.skip(name) =~= old.skip(12).skip(name-12));
+}
+
+// Unlike the running writer, the finished image starts with patched header words.
+// Replacing those words must preserve the entire chain, not just the final row.
+proof fn patch(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, v: u32,
+    n: int, old: Seq<u8>, prev: &[u8], new: Seq<u8>)
+    requires 0 <= n, history(x, slots, cuts, v, n, old, prev),
+        12 <= old.len() == new.len(), new.take(4) == old.take(4), new.skip(12) == old.skip(12),
+    ensures history(x, slots, cuts, v, n, new, prev),
+    decreases n,
+{
+    reveal_with_fuel(history, 2);
+    if n == 0 { return; }
+    let (before, prior, e) = choose|before: Seq<u8>, prior: &[u8], e: Disk|
+        history(x, slots, cuts, v, n-1, before, prior) &&
+        from(x, slots, cuts, n-1, e) && prev == e.path && #[trigger] written(before, old, e, prior, v);
+    header(x, slots, cuts, v, n-1, before, prior);
+    unchanged(before, old, new, e, prior, v);
+    let prefix = new.take(before.len() as int);
+    patch(x, slots, cuts, v, n-1, before, prior, prefix);
+    advance(x, slots, cuts, v, n-1, prefix, prior, e, new);
+}
+
+proof fn header(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, v: u32,
+    n: int, bytes: Seq<u8>, prev: &[u8])
+    requires 0 <= n, history(x, slots, cuts, v, n, bytes, prev),
+    ensures bytes.len() >= 12, bytes.take(4) == seq![b'D', b'I', b'R', b'C'],
+    decreases n,
+{
+    reveal_with_fuel(history, 2);
+    if n == 0 { return; }
+    let (before, prior, e) = choose|before: Seq<u8>, prior: &[u8], e: Disk|
+        history(x, slots, cuts, v, n-1, before, prior) &&
+        from(x, slots, cuts, n-1, e) && prev == e.path && #[trigger] written(before, bytes, e, prior, v);
+    header(x, slots, cuts, v, n-1, before, prior);
+    assert(bytes.take(4) =~= before.take(4));
+}
+
 fn write<'a>(x: &Inputs<'a>, keys: &[Survivor], slots: &[Origin], cuts: &[usize], added: &[usize], v: u32)
     -> (out: expand::Plain<'a>)
     requires valid(*x), bounded(slots@, x.original.len(), x.start as int), 2 <= v <= 4,
         keys.len() == slots.len() == cuts.len(), layout(keys@, cuts@, x.start, x.delta.len()),
         added@ == range(x.start, x.delta.len()), slots.len() + added.len() <= u32::MAX,
     ensures out.count == slots.len() + added.len(), out.version == 4 <==> v == 4,
+        v <= out.version <= 4, v != 2 ==> out.version == v,
         history(*x, slots@, cuts@, v, out.count as int, out.bytes@, out.previous),
 {
     let mut out = expand::start(v);
@@ -177,6 +228,7 @@ fn write<'a>(x: &Inputs<'a>, keys: &[Survivor], slots: &[Origin], cuts: &[usize]
             keys.len() == slots.len() == cuts.len(), layout(keys@, cuts@, x.start, x.delta.len()),
             added@ == range(x.start, x.delta.len()), total == slots.len() + added.len() <= u32::MAX,
             q == out.count <= total, (out.version == 4 <==> v == 4),
+            v <= out.version <= 4, v != 2 ==> out.version == v,
             history(*x, slots@, cuts@, v, q as int, out.bytes@, out.previous),
         decreases total - q,
     {
@@ -191,8 +243,44 @@ fn write<'a>(x: &Inputs<'a>, keys: &[Survivor], slots: &[Origin], cuts: &[usize]
     out
 }
 
-fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32)
-    requires valid(x), 2 <= v <= 4, origins::clean(d@, w@, x.original.len()),
+spec fn framed(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, v: u32,
+    body: Seq<u8>, stop: usize, prev: &[u8], version: u32, ext: Seq<Extension>, source: Seq<u8>) -> bool {
+    let n = slots.len() + x.delta.len() - x.start;
+    &&& 12 <= stop <= body.len()
+    &&& history(x, slots, cuts, v, n, body.take(stop as int), prev)
+    &&& stat_words::be(body, 4) == version && stat_words::be(body, 8) == n
+    &&& body.skip(stop as int) == forward::kept(ext, source, ext.len() as int, true)
+}
+
+fn finish(x: &Inputs, slots: &[Origin], cuts: &[usize], v: u32, out: &mut expand::Plain,
+    count: usize, ext: &[Extension], source: &[u8]) -> (stop: usize)
+    requires count == x.start, old(out).count == slots.len() + x.delta.len() - x.start,
+        history(*x, slots@, cuts@, v, old(out).count as int, old(out).bytes@, old(out).previous),
+        forall|i: int| 0 <= i < ext.len() ==> {
+            let r = #[trigger] ext@[i];
+            8 <= r.payload.start <= r.payload.end <= source.len()
+        },
+    ensures stop == old(out).bytes.len(), final(out).previous == old(out).previous,
+        final(out).count == old(out).count, final(out).version == old(out).version,
+        framed(*x, slots@, cuts@, v, final(out).bytes@, stop, final(out).previous,
+            final(out).version, ext@, source@),
+{
+    let stop = out.bytes.len();
+    let ghost before = out.bytes@;
+    proof { header(*x, slots@, cuts@, v, out.count as int, before, out.previous); }
+    let done = expand::finish(out, count, x.start, ext, source);
+    assert(done is Some);
+    proof {
+        let patched = out.bytes@.take(stop as int);
+        assert(patched.take(4) =~= before.take(4));
+        assert(patched.skip(12) =~= before.skip(12));
+        patch(*x, slots@, cuts@, v, out.count as int, before, out.previous, patched);
+    }
+    stop
+}
+
+fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32, source: &[u8], start: usize, end: usize, trailer: &[u8])
+    requires start <= end <= source.len(), valid(x), 2 <= v <= 4, origins::clean(d@, w@, x.original.len()),
         x.start == super::base::rank(w@, x.original.len()),
         monotone(projected(x.original@, x.delta@, selected(d@, w@, x.original.len())), x.start, x.delta.len()),
 {
@@ -216,5 +304,28 @@ fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32)
     let out = write(&x, &keys, &slots, &cuts, &added, v);
     assert(out.count == selected(d@, w@, n).len() + x.delta.len() - x.start);
     assert(history(x, selected(d@, w@, n), cuts@, v, total as int, out.bytes@, out.previous));
+    seal(x, &slots, &cuts, v, out, count, total, source, start, end, trailer);
+}
+
+fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Plain,
+    count: usize, total: usize, source: &[u8], start: usize, end: usize, trailer: &[u8])
+    requires start <= end <= source.len(), count == x.start,
+        total == out.count == slots.len() + x.delta.len() - x.start,
+        2 <= out.version <= 4, out.version == 4 <==> v == 4,
+        history(x, slots@, cuts@, v, total as int, out.bytes@, out.previous),
+{
+    let Ok(ext) = sections::read(&source[start..end], end) else { return; };
+    let stop = finish(&x, slots, cuts, v, &mut out, count, &ext, source);
+    proof {
+        header(x, slots@, cuts@, v, total as int, out.bytes@.take(stop as int), out.previous);
+        assert(out.bytes@.take(4) =~= out.bytes@.take(stop as int).take(4));
+    }
+    let decoded = expanded_envelope::recover_body(&mut out.bytes, trailer, out.version, total);
+    assert(decoded.count == slots.len() + x.delta.len() - x.start);
+    assert(decoded.version == 4 <==> v == 4);
+    assert(history(x, slots@, cuts@, v, decoded.count as int,
+        decoded.body@.take(stop as int), out.previous));
+    assert(decoded.rows@.skip(stop - 12) =~= decoded.body@.skip(stop as int));
+    assert(decoded.rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true));
 }
 }

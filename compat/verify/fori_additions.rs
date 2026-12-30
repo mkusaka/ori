@@ -11,6 +11,7 @@ mod base;
 mod origins;
 mod streaming;
 mod merged_bytes;
+mod expanded_envelope;
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
 #[path = "../../crates/fori/index/src/stat_words.rs"]
@@ -29,6 +30,12 @@ mod plain;
 mod row;
 #[path = "../../crates/fori/index/src/dispatch.rs"]
 mod dispatch;
+#[path = "../../crates/fori/index/src/extension.rs"]
+mod extension;
+#[path = "../../crates/fori/index/src/sections.rs"]
+mod sections;
+#[path = "../../crates/fori/index/src/envelope.rs"]
+mod envelope;
 #[path = "../../crates/fori/index/src/split/forward.rs"]
 mod forward;
 #[path = "../../crates/fori/index/src/split/expand.rs"]

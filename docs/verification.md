@@ -2724,6 +2724,32 @@ a proof-only replay, not the capturing `Index::expand_at` closure. The
 result precedes the header patch, extensions and checksum. F94–96 cover
 separate finishing and recovery steps under their own assumptions.
 
+### F109 — preserve split source history through the header patch (F64 root)
+
+`compat/verify/merged_bytes.rs` now passes the F108 builder to production
+`split/expand.rs::finish` after `sections.rs::read` accepts a supplied
+extension interval. `header` derives the DIRC signature and minimum size
+from the empty history and every subsequent append. `patch` works back
+through the selected rows. For each one, `unchanged` separates the patched
+header from the row prefix, fixed fields and name. Rebuilding the history
+with those same sources preserves even the previous path used at each v4
+boundary. This also covers an empty result with the cut at byte twelve.
+
+The expected replacement count is the named suffix's starting ordinal.
+The count written to the header is instead the number of surviving slots
+plus named additions. Version 2 may become 3; versions 3 and 4 stay fixed.
+The suffix beginning at the pre-finish length is exactly `forward::kept`
+in expansion mode, excluding `link`, `IEOT` and `EOIE`. F64 and F70 share
+`expanded_envelope.rs::recover_body`, which appends an arbitrary trailer
+and calls `envelope.rs::read`. The decoded row region contains the same
+patched history after accounting for the twelve-byte header, followed
+by that suffix and no trailer bytes.
+
+F108's input and replay assumptions still apply. The extension interval
+is supplied, not derived from the source row decoder. This composition
+does not verify the checksum, reparse the destination extension payloads
+or prove the capturing expansion closure.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

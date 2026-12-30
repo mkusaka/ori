@@ -1090,6 +1090,49 @@ fn split_expansion_patches_the_merged_count_before_forwarding_extensions() -> Re
 }
 
 #[test]
+fn split_header_and_extension_cut_follow_only_surviving_extended_rows() -> Result<()> {
+    let mut wire = b"DIRC\0\0\0\x03\0\0\0\x01".to_vec();
+    let entry = Entry::<Sha1> {
+        path: b"dir/file",
+        stage: 0,
+        mode: 0o100644,
+        id: Id::from_bytes(&[7; 20]).ok_or_else(bad)?,
+        flags: Flags { skip_worktree: true, ..Default::default() },
+        stat: StatData::default(),
+    };
+    encode::entry(&mut wire, entry, false, b"")?;
+    encode::finish::<Sha1>(&mut wire, 0, false)?;
+    let base = Index::<Sha1>::parse(wire)?;
+    let kept = b"REUC\0\0\0\x04linkTREE\0\0\0\0";
+    for deleted in [false, true] {
+        let mut link = base.checksum().as_bytes().to_vec();
+        bitmap::write(&mut link, &[u64::from(deleted)])?;
+        bitmap::write(&mut link, &[])?;
+        let mut delta = b"DIRC\0\0\0\x02\0\0\0\0IEOT\0\0\0\0link".to_vec();
+        delta.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        delta.extend_from_slice(&link);
+        delta.extend_from_slice(kept);
+        delta.extend_from_slice(b"EOIE\0\0\0\0");
+        encode::finish::<Sha1>(&mut delta, 0, false)?;
+        let expanded = Index::<Sha1>::parse(delta)?.expand_split(&base)?;
+        let mut expected = if deleted {
+            b"DIRC\0\0\0\x02\0\0\0\0".to_vec()
+        } else {
+            base.as_bytes()[..base.as_bytes().len() - Sha1::LEN].to_vec()
+        };
+        let cut = expected.len();
+        expected.extend_from_slice(kept);
+        encode::finish::<Sha1>(&mut expected, 0, false)?;
+        assert_eq!(expanded.as_bytes(), expected);
+        assert_eq!(expanded.offset(expanded.len())?, cut);
+        assert_eq!(expanded.extensions[0].payload, cut + 8..cut + 12);
+        assert_eq!(expanded.extensions[1].payload, cut + 20..cut + 20);
+        expanded.verify_checksum()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn expanded_split_rows_stop_before_extensions_after_saturated_stage_names() -> Result<()> {
     let long = [b'x'; 4096];
     let path = &long[..4095];

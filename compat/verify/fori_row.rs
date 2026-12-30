@@ -40,6 +40,7 @@ mod envelope;
 #[path = "../../crates/fori/index/src/split/forward.rs"]
 mod forward;
 mod expanded_rows;
+mod expanded_envelope;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;
