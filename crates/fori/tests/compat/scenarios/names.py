@@ -798,6 +798,54 @@ def ref_languages(r):
     yield step('branch', '--list', '--ignore-case', '--omit-empty', '--format=%(refname)', 'MA*')
 
 
+def branch_display_options(r):
+    seed(r)
+    r.setup('branch', '--track', 'side', 'main')
+    r.setup('config', 'core.abbrev', '11')
+    for n in ('+6', '-2', ' 8', '010', '0', '3', '100', '4294967296', '9999999999999999999999',
+              '', '2k', '0x8', '+', '8 ', 'bad'):
+        yield step('branch', '-v', '--abbrev=' + n)
+    for args in [('--no-abbrev', '--abbrev'), ('--abbrev=6', '--no-abbrev'),
+                 ('--abbrev=6', '--format=%(objectname:short)'), ('--no-verbose',),
+                 ('--no-verbose', '--verbose'), ('--no-verbose', '--column=never'),
+                 ('--format=%(unknown)', '--no-format'), ('--no-format', '--format=%(refname)'),
+                 ('--format=%(refname)', '--no-format', '--no-verbose')]:
+        yield step('branch', '-vv', *args)
+    for value in ('ALWAYS', 'Auto', 'nEvEr', '', 'true', 'bad'):
+        yield step('branch', '--color=' + value)
+    yield step('branch', '--color=Always', '--no-color')
+    yield step('branch', '--quiet', '--no-quiet', '--no-force', '--no-create-reflog')
+
+
+def branch_filter_resets(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    r.setup('pack-refs', '--all')
+    for args in [('--with=HEAD',), ('--without=HEAD',), ('--with', 'base'), ('--without', 'HEAD', 'b*'),
+                 ('--with', '-D'), ('--without', '--list'), ('--with=',), ('--with',),
+                 ('--no-with',), ('--no-without',), ('--no-forked',), ('--no-points-at',),
+                 ('--points-at=base', '--no-points-at'), ('--points-at=base', '--no-points-at', '--points-at=HEAD'),
+                 ('--contains=HEAD', '--no-list'), ('--points-at=HEAD', '--no-list', 'main'),
+                 ('--no-contains=HEAD', '--no-points-at'), ('--points-at=bad', '--no-points-at')]:
+        yield step('branch', *args)
+    for args in [('--no-show-current',), ('--list', '--no-list'), ('--points-at=base', '--no-points-at'),
+                 ('--points-at=bad', '--no-points-at'), ('--with=HEAD', '--no-list'), ('--without=bad',),
+                 ('--sort=bad', '--format=%(unknown)'), ('--list', '--no-show-current', 'b*')]:
+        yield step('branch', '--show-current', *args)
+    yield step('show-ref', '--branches')
+
+
+def branch_switch_values(r):
+    seed(r)
+    for option in ('verbose', 'quiet', 'list', 'show-current', 'ignore-case', 'omit-empty', 'force', 'create-reflog'):
+        for prefix in ('--', '--no-'):
+            yield step('branch', prefix + option + '=1')
+    for option in ('all', 'remotes', 'no-abbrev', 'no-color', 'no-column', 'no-format', 'no-sort',
+                   'no-points-at', 'no-track', 'no-with', 'no-without'):
+        yield step('branch', '--' + option + '=x')
+
+
 def branch_tracking_switches(r):
     seed(r)
     r.setup('branch', '--track', 'side', 'main')
@@ -2461,6 +2509,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.numeric-sort': numeric_sort,
          'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
          'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
+         'names.branch-display-options': branch_display_options,
+         'names.branch-filter-resets': branch_filter_resets,
+         'names.branch-switch-values': branch_switch_values,
          'names.branch-tracking-switches': branch_tracking_switches,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,

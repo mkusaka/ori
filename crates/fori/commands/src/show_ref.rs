@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Default)]
-enum Abbrev {
+pub(super) enum Abbrev {
     #[default]
     Full,
     Configured,
@@ -17,7 +17,7 @@ enum Abbrev {
 }
 
 impl Abbrev {
-    fn parse(raw: &[u8]) -> Option<Self> {
+    pub(super) fn parse(raw: &[u8]) -> Option<Self> {
         // parse_opt_abbrev_cb reads a decimal long into an int before clamping.
         let decimal = std::str::from_utf8(raw.trim_ascii_start()).ok()?;
         if !decimal.strip_prefix(['+', '-']).unwrap_or(decimal).bytes().all(|b| b.is_ascii_digit()) {
@@ -32,6 +32,14 @@ impl Abbrev {
             },
         } as i32;
         Some(if n == 0 { Self::Full } else { Self::Digits(n.max(4) as usize) })
+    }
+
+    pub(super) fn minimum(&self) -> Option<usize> {
+        match self {
+            Self::Full => Some(usize::MAX),
+            Self::Configured => None,
+            Self::Digits(n) => Some(*n),
+        }
     }
 }
 
@@ -226,10 +234,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         });
     }
     let objects = ctx.objects::<H>()?;
-    let width = match opts.abbrev {
-        Abbrev::Full => usize::MAX,
-        Abbrev::Configured => revision::minimum(&ctx.repo.config, &objects)?,
-        Abbrev::Digits(n) => n,
+    let width = match opts.abbrev.minimum() {
+        Some(width) => width,
+        None => revision::minimum(&ctx.repo.config, &objects)?,
     };
     let mut printer = Printer { objects, out: ctx.out, opts, width, scratch: Vec::new(), found: false };
     if opts.verify {

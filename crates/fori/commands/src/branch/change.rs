@@ -40,7 +40,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
             }
             // A listing argument can itself spell a mutation switch.
             b"--format" | b"--sort" | b"--forked" | b"--points-at" | b"--contains" | b"--no-contains" | b"--merged"
-            | b"--no-merged" => {
+            | b"--no-merged" | b"--with" | b"--without" => {
                 args.next();
                 list = true;
             }
@@ -129,6 +129,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 arg.split(|&b| b == b'=').next(),
                 Some(
                     b"--list"
+                        | b"--with"
+                        | b"--without"
                         | b"--show-current"
                         | b"--contains"
                         | b"--no-contains"

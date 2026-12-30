@@ -107,11 +107,14 @@ impl<H: HashKind> Files<H> {
         };
         let mut names = Vec::new();
         let mut rows = Vec::new();
+        let mut unresolved = false;
         let mut add = |name: &[u8], value| {
             if after.is_none_or(|a| name > a) {
                 let start = names.len();
                 names.extend_from_slice(name);
-                rows.push((start..names.len(), self.pending(value)));
+                let target = self.pending(value);
+                unresolved |= matches!(target, Ok(Pending::Alias { value: None, .. }));
+                rows.push((start..names.len(), target));
             }
         };
         if prefix.is_empty() && after.is_none_or(|last| last < b"refs/".as_slice()) {
@@ -136,7 +139,14 @@ impl<H: HashKind> Files<H> {
         }
         rows.sort_unstable_by(|a, b| names.get(a.0.clone()).cmp(&names.get(b.0.clone())));
         let data = packed_image()?;
-        let records = PackedRefs::<H>::parse_in(&data, Some(&self.common))?;
+        // An unresolved loose alias can point outside the prefix or behind the cursor.
+        let records = if unresolved || (after.is_none() && matches!(prefix, b"" | b"refs/")) {
+            PackedRefs::<H>::parse_in(&data, Some(&self.common))?
+        } else {
+            PackedRefs::<H>::select(&data, Some(&self.common), |name| {
+                name.as_bytes().starts_with(prefix) && after.is_none_or(|a| name.as_bytes() > a)
+            })?
+        };
         let mut packed = records
             .scan(prefix)
             .filter(|r| {

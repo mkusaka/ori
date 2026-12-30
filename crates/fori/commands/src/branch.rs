@@ -19,6 +19,8 @@ enum Scope {
 pub(crate) struct List {
     pub(crate) colour: crate::colour::Palette,
     scope: Scope,
+    list: bool,
+    current: bool,
     patterns: Vec<Pattern>,
     verbose: u8,
     custom: bool,
@@ -28,6 +30,29 @@ pub(crate) struct List {
 }
 
 impl List {
+    // Check after filter resolution: --no-points-at clears selection, not earlier errors.
+    pub(super) fn check_action<H: HashKind>(
+        &self,
+        ctx: &mut Context<'_>,
+        filtered: bool,
+    ) -> Result<Option<ExitStatus>> {
+        let list = self.list || filtered || self.forked.is_some();
+        if self.current {
+            if list {
+                return usage_error().map(Some);
+            }
+            let name = revision::head::<H>(&ctx.repo.layout)?.name;
+            if let Some(branch) = name.strip_prefix(b"refs/heads/") {
+                ctx.line(branch)?;
+            }
+            return Ok(Some(ExitStatus::Success));
+        }
+        if !self.patterns.is_empty() && !list {
+            return Err(Error::unsupported("branch creation"));
+        }
+        Ok(None)
+    }
+
     /// The built-in non-verbose format never asks for an ambiguous short
     /// refname, so it need not enumerate unrelated tags or remote branches.
     pub(crate) fn plain_prefix(&self) -> &'static [u8] {
@@ -241,8 +266,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
     let mut columns = None;
-    let mut list = false;
-    let mut current = false;
     let mut forks = Vec::new();
     let mut forwarded = Vec::new();
     let mut patterns = Vec::new();
@@ -260,74 +283,141 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             patterns.push(bytes);
             continue;
         }
+        let mut parts = bytes.splitn(2, |&b| b == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        if value.is_some()
+            && matches!(
+                key,
+                b"--all"
+                    | b"--remotes"
+                    | b"--list"
+                    | b"--no-list"
+                    | b"--show-current"
+                    | b"--no-show-current"
+                    | b"--verbose"
+                    | b"--no-verbose"
+                    | b"--quiet"
+                    | b"--no-quiet"
+                    | b"--ignore-case"
+                    | b"--no-ignore-case"
+                    | b"--omit-empty"
+                    | b"--no-omit-empty"
+                    | b"--no-format"
+                    | b"--no-sort"
+                    | b"--no-points-at"
+                    | b"--no-color"
+                    | b"--no-abbrev"
+                    | b"--no-column"
+                    | b"--no-track"
+                    | b"--force"
+                    | b"--no-force"
+                    | b"--create-reflog"
+                    | b"--no-create-reflog"
+            )
+        {
+            eprintln!(
+                "error: option `{}' takes no value",
+                String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key))
+            );
+            return Ok(ExitStatus::Usage);
+        }
         match bytes {
             b"--" | b"--end-of-options" => options = false,
             b"-h" => return usage(ctx.out),
-            b"--show-current" => current = true,
-            b"--list" => list = true,
-            b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
+            b"--show-current" | b"--no-show-current" => opts.current = bytes == b"--show-current",
+            b"--list" | b"--no-list" => opts.list = bytes == b"--list",
+            b"--no-sort" | b"--no-points-at" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
+            b"--no-format" => {
+                opts.custom = false;
+                forwarded.push(arg.clone());
+            }
             b"--ignore-case" | b"--no-ignore-case" => ignore_case = bytes == b"--ignore-case",
-            b"--no-all" | b"--no-remotes" | b"--man" | b"--html" | b"--info" => {
+            _ if matches!(
+                key.strip_prefix(b"--"),
+                Some(
+                    b"no-with" | b"no-without" | b"no-forked" | b"no-all" | b"no-remotes" | b"man" | b"html" | b"info"
+                )
+            ) =>
+            {
                 eprintln!(
                     "error: unknown option `{}'",
                     String::from_utf8_lossy(bytes.strip_prefix(b"--").unwrap_or(bytes))
                 );
                 return usage_error();
             }
-            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" | b"--force"
-            | b"--create-reflog" | b"--set-upstream" => (),
+            b"--quiet"
+            | b"--track"
+            | b"--no-track"
+            | b"--track=direct"
+            | b"--track=inherit"
+            | b"--force"
+            | b"--create-reflog"
+            | b"--set-upstream"
+            | b"--no-quiet"
+            | b"--no-force"
+            | b"--no-create-reflog" => (),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
             b"--column" => columns = Some(b"always".as_slice()),
             b"--no-column" => columns = Some(b"never".as_slice()),
-            _ if bytes.starts_with(b"--column=") => columns = bytes.strip_prefix(b"--column="),
-            _ if bytes.starts_with(b"--abbrev=") => {
-                let n = revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?;
-                opts.abbrev = Some(if n == 0 { usize::MAX } else { n.clamp(4, 64) });
+            _ if key == b"--column" => columns = value,
+            _ if key == b"--abbrev" => {
+                let Some(width) = crate::show_ref::Abbrev::parse(value.unwrap_or_default()) else {
+                    eprintln!("error: option `abbrev' expects a numerical value");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.abbrev = width.minimum();
             }
-            _ if bytes == b"--forked" || bytes.starts_with(b"--forked=") => {
-                let Some(value) = bytes.strip_prefix(b"--forked=").or_else(|| args.next().map(|a| a.as_bytes())) else {
+            _ if key == b"--forked" => {
+                let Some(value) = value.or_else(|| args.next().map(|a| a.as_bytes())) else {
                     eprintln!("error: option `forked' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
                 forks.push(value);
-                list = true;
             }
             b"--all" => opts.scope = Scope::Both,
             b"--remotes" => opts.scope = Scope::Remote,
             b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
-            b"--no-color" | b"--color=never" => opts.colour = opts.colour.force(false),
-            b"--color" | b"--color=always" => opts.colour = opts.colour.force(true),
-            b"--color=auto" => opts.colour = opts.colour.auto(),
+            b"--no-verbose" => opts.verbose = 0,
+            b"--no-color" => opts.colour = opts.colour.force(false),
+            _ if key == b"--color" => {
+                opts.colour = match for_each_ref::colour_option(opts.colour, value.unwrap_or(b"always")) {
+                    Ok(colour) => colour,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return Ok(ExitStatus::Usage);
+                    }
+                };
+            }
             _ if bytes.starts_with(b"--") => {
-                let key = bytes.split(|&b| b == b'=').next().unwrap_or_default();
+                let key = match key {
+                    b"--with" => b"--contains".as_slice(),
+                    b"--without" => b"--no-contains",
+                    _ => key,
+                };
                 let required = match key {
                     b"--format" => {
                         opts.custom = true;
                         true
                     }
-                    b"--sort" => true,
-                    b"--points-at" | b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
-                        list = true;
-                        key == b"--points-at"
-                    }
+                    b"--sort" | b"--points-at" => true,
+                    b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => false,
                     _ => return Err(Error::unsupported("branch option")),
                 };
-                forwarded.push(arg.clone());
-                if key == bytes {
-                    if let Some(value) = args.next() {
-                        forwarded.push(value.clone());
-                    } else if required {
+                let value = match value.or_else(|| args.next().map(|a| a.as_bytes())) {
+                    Some(value) => value,
+                    None if !required => b"HEAD",
+                    None => {
                         eprintln!(
                             "error: option `{}' requires a value",
                             String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key))
                         );
                         return Ok(ExitStatus::Usage);
-                    } else {
-                        // Bind the default before appending synthesized options such as --ignore-case.
-                        forwarded.push(OsString::from("HEAD"));
                     }
-                }
+                };
+                forwarded.push(std::ffi::OsStr::from_bytes(key).to_owned());
+                forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             [b'-', flags @ ..] if !flags.is_empty() => {
                 let mut flags = flags.iter();
@@ -343,7 +433,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'a' => opts.scope = Scope::Both,
                         b'r' => opts.scope = Scope::Remote,
                         b'v' => opts.verbose = opts.verbose.saturating_add(1),
-                        b'l' => list = true,
+                        b'l' => opts.list = true,
                         b'i' => ignore_case = true,
                         b'q' | b'f' => (),
                         _ => return Err(Error::unsupported("branch option")),
@@ -352,9 +442,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ => return Err(Error::unsupported("branch operation")),
         }
-    }
-    if current && list {
-        return usage_error();
     }
     if !forks.is_empty() {
         fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut List, forks: &[&[u8]]) -> Result<()> {
@@ -371,18 +458,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         forwarded.push(OsString::from("--ignore-case"));
     }
     opts.patterns = patterns.into_iter().map(|p| Pattern::new(p, false, ignore_case)).collect();
-    if !opts.patterns.is_empty() && !list && !current {
-        return Err(Error::unsupported("branch creation"));
-    }
-    if current {
-        let name = match ctx.repo.layout.format {
-            Format::Sha1 => revision::head::<Sha1>(&ctx.repo.layout)?.name,
-            Format::Sha256 => revision::head::<Sha256>(&ctx.repo.layout)?.name,
-        };
-        if let Some(branch) = name.strip_prefix(b"refs/heads/") {
-            ctx.line(branch)?;
-        }
-        return Ok(ExitStatus::Success);
+    if opts.current {
+        // Current-branch display validates filter targets, but never renders or sorts rows.
+        forwarded.extend([OsString::from("--no-sort"), OsString::from("--no-format")]);
     }
     opts.columns = crate::column::Mode::listing(&ctx.repo.config, b"branch", columns)?;
     if opts.verbose != 0 {

@@ -1,5 +1,41 @@
-use crate::{Files, RefName, RefStore};
+use crate::{Files, Query, RefName, RefPage, RefStore};
 use std::fs;
+
+#[test]
+fn prefix_keeps_alias_targets_and_checks_skipped_records() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-ref-prefix-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    fs::create_dir_all(root.join("refs/heads"))?;
+    let store = Files::<fori_core::Sha1>::new(&root, &root);
+    let mut page = RefPage::default();
+    let query = Query::Prefix { prefix: b"refs/heads/", after: Some(b"refs/heads/b") };
+    let id = "ab".repeat(20);
+    let header = "# pack-refs with: sorted\n";
+    let a = format!("{id} refs/heads/a\n");
+    let b = format!("{id} refs/heads/b\n");
+    let tag = format!("{id} refs/tags/v1\n");
+    let image = format!("{header}{a}{b}{tag}");
+    store.observe(query, &mut page, || Ok(image.as_bytes()))?;
+    assert_eq!(page.rows().count(), 0);
+    for bad in [
+        format!("{header}{a}{a}"),
+        format!("{header}{b}{a}"),
+        format!("{header}{tag}^bad\n"),
+        format!("{header}{tag}bad\n"),
+        format!("{tag}{a}{tag}"),
+    ] {
+        assert!(store.observe(query, &mut page, || Ok(bad.as_bytes())).is_err());
+    }
+    fs::write(root.join("refs/heads/c"), b"ref: refs/heads/a\n")?;
+    fs::write(root.join("refs/heads/d"), b"ref: refs/tags/v1\n")?;
+    store.observe(query, &mut page, || Ok(image.as_bytes()))?;
+    assert_eq!(
+        page.rows().map(|r| (r.name, r.packed)).collect::<Vec<_>>(),
+        [(b"refs/heads/c".as_slice(), true), (b"refs/heads/d".as_slice(), true)]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
 
 #[test]
 fn raw_presence_survives_packing_and_keeps_dangling_aliases() -> Result<(), Box<dyn std::error::Error>> {

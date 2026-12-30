@@ -1,26 +1,27 @@
--l --list|list branches matching patterns
---show-current|print the current branch name
+-l --list --no-list|list branches matching patterns
+--show-current --no-show-current|print the current branch name
 -r --remotes -a --all|include remote-tracking branches
 -d --delete -D|delete a branch, optionally by force
 --delete-merged[=<pattern>] --dry-run|select merged branches or preview deletion
 -m --move -M|rename a branch
 -c --copy -C|copy a branch and its configuration
--f --force|replace an existing branch
---create-reflog|enable reflog recording
+-f --force --no-force|control forced replacement
+--create-reflog --no-create-reflog|control reflog recording
 --edit-description|edit the branch description
 -t --track[=<mode>] --no-track|control upstream tracking
 -u --set-upstream-to=<ref> --unset-upstream|change or remove the upstream
 --recurse-submodules --no-recurse-submodules|control child branch creation
 --contains [<commit>] --no-contains [<commit>]|filter by ancestor
+--with [<commit>] --without [<commit>]|aliases for containment filters
 --merged [<commit>] --no-merged [<commit>]|filter by reachability
---points-at <object>|match a specific tip
+--points-at <object> --no-points-at|select or reset tip filters
 --forked=<branch>|select branches by fork point
 -i --ignore-case --no-ignore-case|control case folding
 --sort=<key> --no-sort|set or reset ordering
---format=<format>|format each branch
+--format=<format> --no-format|set or reset the branch format
 --omit-empty --no-omit-empty|control empty output lines
 --column[=<style>] --no-column|arrange names in columns
 --color[=<when>] --no-color|control colors
 --abbrev[=<n>] --no-abbrev|set object name length
--q --quiet -v --verbose|adjust reporting detail
+-q --quiet --no-quiet -v --verbose --no-verbose|adjust reporting detail
 --end-of-options|treat remaining arguments as names or patterns

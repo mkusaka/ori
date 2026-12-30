@@ -115,6 +115,18 @@ fn parse_count(value: &[u8]) -> std::result::Result<i32, ParseError> {
     })
 }
 
+pub(super) fn colour_option(
+    colour: crate::colour::Palette,
+    value: &[u8],
+) -> std::result::Result<crate::colour::Palette, &'static str> {
+    match value {
+        v if v.eq_ignore_ascii_case(b"always") => Ok(colour.force(true)),
+        v if v.eq_ignore_ascii_case(b"never") => Ok(colour.force(false)),
+        v if v.eq_ignore_ascii_case(b"auto") => Ok(colour.auto()),
+        _ => Err("option `color' expects \"always\", \"auto\", or \"never\""),
+    }
+}
+
 impl<'a, H: HashKind> Query<'a, H> {
     fn parse(
         args: &'a [OsString],
@@ -204,16 +216,8 @@ impl<'a, H: HashKind> Query<'a, H> {
             match key {
                 b"format" => template = if enabled { required()? } else { default },
                 b"color" if enabled => {
-                    colour = match value.unwrap_or(b"always") {
-                        v if v.eq_ignore_ascii_case(b"always") => colour.force(true),
-                        v if v.eq_ignore_ascii_case(b"never") => colour.force(false),
-                        v if v.eq_ignore_ascii_case(b"auto") => colour.auto(),
-                        _ => {
-                            return Err(ParseError::Option(
-                                "option `color' expects \"always\", \"auto\", or \"never\"".into(),
-                            ));
-                        }
-                    };
+                    colour = colour_option(colour, value.unwrap_or(b"always"))
+                        .map_err(|msg| ParseError::Option(msg.into()))?;
                 }
                 b"color" => colour = colour.force(false),
                 b"stdin" => stdin = enabled,
@@ -438,6 +442,9 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
         Listing::Refs(_) => (),
         Listing::Tags(tags) => query.tags = Some(tags),
         Listing::Branches(opts) => {
+            if let Some(status) = opts.check_action::<H>(ctx, !query.points.is_empty() || !query.tests.is_empty())? {
+                return Ok(status);
+            }
             branches = Some(opts);
             if let Some(template) = opts.template() {
                 query.format =
