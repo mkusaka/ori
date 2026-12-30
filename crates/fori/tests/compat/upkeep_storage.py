@@ -1437,6 +1437,98 @@ def check_empty_protection(repo, tool, case):
         assert path.read_bytes() == empty and path.with_suffix('.promisor').read_bytes() == b''
 
 
+def check_protection_collision(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    size = hashlib.new(repo.algo).digest_size
+    blob = git('hash-object', '-w', '--stdin', data=b'payload' * 32).strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    tip = git('commit-tree', tree.decode(), '-m', 'tip').strip()
+    git('tag', '-a', 'test', '-m', 'tag', blob.decode())
+    tag = git('rev-parse', 'test').strip()
+    if 'tree' in case:
+        protected, incoming = [tree, blob], [tip]
+    else:
+        protected = [blob]
+        incoming = [tag] if 'external' in case else [blob, tag]
+    data = git('pack-objects', '--stdout', data=b'\n'.join(incoming) + b'\n')
+    digest = data[-size:].hex()
+    primary = directory / f'pack-{digest}.pack'
+    level = '0' if 'stored' in case else '9' if 'dense' in case else '6'
+    raw = git('pack-objects', '--stdout', '--compression=' + level, data=b'\n'.join(protected) + b'\n')
+    peers = []
+    for version in (2, 3):
+        body = raw[:4] + version.to_bytes(4, 'big') + raw[8:-size]
+        checksum = hashlib.new(repo.algo, body).digest()
+        flags = ['--keep=peer'] if 'keep' in case else []
+        git('index-pack', '--stdin', *flags, data=body + checksum)
+        peer = directory / f'pack-{checksum.hex()}.pack'
+        os.utime(peer, (1500000000 + version,) * 2)
+        peers.append(peer)
+    git('prune-packed')
+    if 'midx' in case:
+        git('multi-pack-index', 'write')
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+    args = ['index-pack', '--stdin', '--promisor=original']
+    if 'pending' in case:
+        index = peers[1].with_suffix('.idx')
+        pending = repo.root / 'pending-index'
+        index.rename(pending)
+        saved = inventory()
+        code, out, err = repo.call(tool, args, data)
+        if tool == repo.git:
+            assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+            assert peers[0].with_suffix('.promisor').read_bytes() == b''
+        else:
+            assert (code, out) == (128, b''), (code, out, err)
+            assert inventory() == saved
+        pending.rename(index)
+    saved = inventory()
+    for attempt in range(3):
+        code, out, err = repo.call(tool, args, data)
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert primary.read_bytes() == data
+        assert primary.with_suffix('.promisor').read_bytes() == b'original\n'
+        marker, = set(directory.glob('*.promisor')) - {primary.with_suffix('.promisor')}
+        assert marker.read_bytes() == b''
+        if tool == repo.git:
+            # An internal blob can be reused from the default-compressed primary.
+            if case in ('index-collision-stored', 'index-collision-dense'):
+                assert marker.with_suffix('.pack') not in peers
+            else:
+                assert marker.with_suffix('.pack') == peers[0]
+        else:
+            # Do not turn either ordinary donor into a promise. Use a new
+            # encoding, and reuse the exact protection group on later calls.
+            assert marker.with_suffix('.pack') not in peers
+            current = inventory()
+            assert all(current.get(p) == image for p, image in saved.items())
+            if attempt:
+                assert current == saved
+            saved = current
+        packs = set(peers) | {primary, marker.with_suffix('.pack')}
+        assert set(directory.glob('*.pack')) == packs
+        assert set(directory.glob('*.idx')) == {p.with_suffix('.idx') for p in packs}
+        assert all(p.name == 'multi-pack-index' or p.with_suffix('.pack') in packs
+                   and p.suffix in ('.idx', '.rev', '.pack', '.keep', '.promisor') for p in directory.iterdir())
+        for pack in packs:
+            git('verify-pack', str(pack))
+            rows = git('show-index', data=pack.with_suffix('.idx').read_bytes()).splitlines()
+            expected = incoming if pack == primary else protected
+            assert sorted(row.split()[1] for row in rows) == sorted(expected)
+            keep = pack.with_suffix('.keep')
+            if 'keep' in case and pack in peers:
+                assert keep.read_bytes() == b'peer\n'
+            else:
+                assert not keep.exists()
+        if 'midx' in case:
+            git('multi-pack-index', 'verify')
+        git('fsck', '--strict', '--full')
+
+
 def check_zero_blocked(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -6989,6 +7081,20 @@ def main():
                   'index-cut-override',
                   'index-cut-ignore',
                   'index-cut-invalid',
+                  'index-collision-internal',
+                  'index-collision-external',
+                  'index-collision-keep',
+                  'index-collision-stored',
+                  'index-collision-dense',
+                  'index-collision-external-dense',
+                  'index-collision-tree',
+                  'index-collision-tree-keep',
+                  'index-collision-tree-stored',
+                  'index-collision-tree-dense',
+                  'index-collision-midx',
+                  'index-collision-tree-midx',
+                  'index-collision-pending-keep',
+                  'index-collision-tree-pending',
                   'index-zero-blocked',
                   'index-zero-both',
                   'index-zero-loose',
@@ -7203,6 +7309,8 @@ def main():
                 check_index_outside(repo, args.fori.resolve(), case)
             elif case.startswith('index-cut-'):
                 check_shallow_protection(repo, args.fori.resolve(), case)
+            elif case.startswith('index-collision-'):
+                check_protection_collision(repo, args.fori.resolve(), case)
             elif case in ('index-zero-blocked', 'index-zero-both'):
                 check_zero_blocked(repo, args.fori.resolve(), case)
             elif case in ('index-zero-ordinary', 'index-zero-kept', 'index-zero-prior', 'index-zero-second'):

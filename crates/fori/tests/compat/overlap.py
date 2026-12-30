@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-collision-before')
+@case('index-collision-after')
 @case('index-fresh-before')
 @case('index-fresh-after')
 @case('index-empty-before')
@@ -2043,7 +2045,23 @@ def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
     donors = {}
-    if r.name.startswith('index-fresh-'):
+    collision = r.name.startswith('index-collision-')
+    if collision:
+        blob = r.git('hash-object -w --stdin', b'payload' * 32)
+        tree = r.git('mktree', b'100644 blob ' + blob + b'\tf\n')
+        tip = r.git(['commit-tree', tree.decode(), '-m', 'tip'])
+        data = r.run('pack-objects --stdout', tip + b'\n')
+        protected = {tree, blob}
+        width = len(blob) // 2
+        raw = r.run('pack-objects --stdout', tree + b'\n' + blob + b'\n').stdout
+        for version in (2, 3):
+            body = raw[:4] + version.to_bytes(4, 'big') + raw[8:-width]
+            digest = hashlib.new('sha1' if width == 20 else 'sha256', body).digest()
+            r.git('index-pack --stdin', body + digest)
+            os.utime(r.packs / f'pack-{digest.hex()}.pack', (1500000000 + version,) * 2)
+        r.git('prune-packed')
+        donors = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+    elif r.name.startswith('index-fresh-'):
         # The local tree points back into the unpublished incoming pack.
         # Do not make its new leaf loose to construct the dependency pack.
         blob = r.git('hash-object -w --stdin', b'only incoming')
@@ -2149,6 +2167,11 @@ def index_duplicate(r):
     check(list(r.packs.glob('*.keep')) == [pin], 'extra protection pin')
     check(primary.with_suffix('.promisor').read_bytes() == b'original\n', 'lost incoming marker')
     check(primary.exists() and primary.with_suffix('.pack').read_bytes() == data.stdout, 'wrong incoming pack')
+    if collision and r.exe == GIT:
+        # Git writes its marker beside the first donor, not a new index.
+        marked, = set(r.packs.glob('*.promisor')) - {primary.with_suffix('.promisor')}
+        check(marked.with_suffix('.idx') in donors, 'wrong collision donor')
+        donors = {p: image for p, image in donors.items() if p.stem != marked.stem}
     if donors:
         for path, saved_donor in donors.items():
             check((path.stat().st_ino, path.read_bytes()) == saved_donor, 'protection donor changed')
@@ -2164,16 +2187,16 @@ def index_duplicate(r):
         r.git(['verify-pack', extra])
         primary_rows = r.git('show-index', primary.read_bytes()).splitlines()
         check({row.split()[1] for row in primary_rows} == {tip, blob}, 'local tree in incoming pack')
-    if r.name.startswith('index-empty-'):
+    if collision or r.name.startswith('index-empty-'):
         r.git(['verify-pack', extra])
         # After a failed first attempt, the replacement pin may still own
         # the original destination. Reuse the successful retry, not that pin.
         if r.exe != GIT:
             inventory = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
             again = r.run(cmd, data.stdout, r.exe)
-            check(not again.returncode and again.stdout == receipt, 'singleton replay failed')
+            check(not again.returncode and again.stdout == receipt, 'protection replay failed')
             check(inventory == {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()},
-                  'singleton replay changed the pack inventory')
+                  'protection replay changed the pack inventory')
     if r.name.startswith('index-zero-'):
         r.git(['verify-pack', extra])
         body = extra.with_suffix('.pack').read_bytes()

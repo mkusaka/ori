@@ -601,7 +601,9 @@ impl<H: HashKind> ObjectStore<H> {
             resolved.reuse_objects = false;
             resolved.reuse_deltas = false;
         }
-        if let Some(Input::Received(source, selected)) = input {
+        if let Some(Input::Received(source, selected)) = input
+            && !selected.is_empty()
+        {
             // Re-encode each endpoint whole: its delta base need not be selected.
             let mut z = Deflate::new(options.compression, true, 15);
             let mut compressed = Vec::new();
