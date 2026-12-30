@@ -1714,6 +1714,78 @@ def mail_output_numbered(r):
     yield step('format-patch', '--numbered-files', '--cover-letter', '--output-directory=sent', '--quiet', '-2')
 
 
+def mail_cover_serial(r):
+    output_series(r)
+    yield step('format-patch', '--stdout', '--cover-letter', '--start-number=9', '-2')
+    yield step('format-patch', '-o', 'named', '--start-number', '10000', '--cover-letter', '-2',
+               '--attach=boundary', '-v3', '--suffix=.mail')
+    yield step('format-patch', '-o', 'numbers', '--cover-letter', '--numbered-files', '--start-number=9', '-N', '-2')
+    yield step('format-patch', '--output=series', '--commit-list-format=modern', '--start-number=9', '-2')
+
+
+def mail_zero_serial(r):
+    output_series(r)
+    yield step('format-patch', '--stdout', '--start-number=0', '-n', '-1')
+    yield step('format-patch', '--stdout', '--cover-letter', '--start-number=0', '--inline=boundary', '-2')
+    yield step('format-patch', '--start-number=0', '--cover-letter', '-o', 'named', '-2')
+    yield step('format-patch', '--numbered-files', '--start-number=7', '--no-start-number', '-o', 'numbers', '-2')
+
+
+def mail_integer_options(r):
+    output_series(r)
+    for value in ('-3', '+9', '010', '0x10', '1k'):
+        yield step('format-patch', '--stdout', '--start-number', value, '-2')
+    yield step('format-patch', '-o', 'short', '--filename-max-length=-3', '-2')
+    yield step('format-patch', '-o', 'long', '--filename-max-length', '1k', '-2')
+    yield step('-c', 'format.filenameMaxLength=0x10', 'format-patch', '-o', 'configured', '-2')
+
+
+def mail_integer_errors(r):
+    output_series(r)
+    for flag in ('--start-number', '--filename-max-length'):
+        for value in ('', '09', '2g', '-2147483649'):
+            yield step('format-patch', '-o', 'absent', '-1', f'{flag}={value}')
+        yield step('format-patch', '-o', 'absent', '-1', flag)
+
+
+def mail_serial_resets(r):
+    output_series(r)
+    yield step('format-patch', '-o', 'names', '--numbered-files', '--no-numbered-files', '-v2', '--no-reroll-count', '-2')
+    yield step('-c', 'format.suffix=.mail', 'format-patch', '-o', 'short', '--suffix=.txt', '--no-suffix',
+               '--filename-max-length=25', '--no-filename-max-length', '-2')
+    yield step('format-patch', '--stdout', '--subject-prefix=[', '-2')
+    yield step('format-patch', '--stdout', '--numbered', '--keep-subject', '-1')
+
+
+def mail_auto_number(r):
+    output_series(r)
+    for count in ('-1', '-2'):
+        yield step('-c', 'format.numbered=Auto', '-c', 'format.coverLetter=AUTO', 'format-patch', '--stdout', count)
+        yield step('-c', 'format.numbered=true', '-c', 'format.numbered=auto', 'format-patch', '--stdout', count)
+        yield step('-c', 'format.numbered=false', '-c', 'format.numbered=auto', 'format-patch', '--stdout', count)
+    yield step('-c', 'format.numbered=true', 'format-patch', '--stdout', '-k', '-2')
+
+
+def mail_cover_list_reset(r):
+    output_series(r)
+    yield step('format-patch', '--stdout', '--commit-list-format', 'modern', '--no-commit-list-format', '-2')
+    yield step('-c', 'format.commitListFormat=modern', 'format-patch', '--stdout', '--cover-letter',
+               '--commit-list-format=shortlog', '--no-commit-list-format', '-2')
+    yield step('-c', 'format.coverLetter=false', 'format-patch', '--stdout', '--commit-list-format=modern', '-1')
+    yield step('format-patch', '--stdout', '--no-cover-letter', '--commit-list-format=modern', '-2')
+
+
+def mail_output_options(r):
+    output_series(r)
+    yield step('format-patch', '--stdout', '--no-stdout', '-oout', '--quiet', '--no-quiet',
+               '--zero-commit', '--no-zero-commit', '--cover-letter', '-2')
+    yield step('format-patch', '-o', 'one', '--output-directory=two', '-1')
+    yield step('format-patch', '--output-directory', 'one', '-oone', '-1')
+    yield step('format-patch', '--stdout', '-o', 'one', '-1')
+    yield step('format-patch', '-1', '-o')
+    yield step('format-patch', '-1', '--output-directory')
+
+
 def mail_output_nested(r):
     output_series(r)
     yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
@@ -3678,6 +3750,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-outputs': mail_outputs,
          'patches.mail-output-replace': mail_output_replace,
          'patches.mail-output-numbered': mail_output_numbered,
+         'patches.mail-cover-serial': mail_cover_serial,
+         'patches.mail-zero-serial': mail_zero_serial,
+         'patches.mail-integer-options': mail_integer_options,
+         'patches.mail-integer-errors': mail_integer_errors,
+         'patches.mail-serial-resets': mail_serial_resets,
+         'patches.mail-auto-number': mail_auto_number,
+         'patches.mail-cover-list-reset': mail_cover_list_reset,
+         'patches.mail-output-options': mail_output_options,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,

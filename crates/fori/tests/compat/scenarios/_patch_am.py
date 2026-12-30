@@ -637,6 +637,13 @@ def patch_outputs(repo, client):
                 assert child.returncode == 128 and not out and b'output' in err and b'not supported' not in err, (
                     layout, action, child.returncode, out, err)
                 assert repo.state(raw=True) == before, (layout, action)
+    # Zero is a valid patch serial but cannot share a file with the cover.
+    repo.write('numbered/0', b'keep cover')
+    for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--cover-letter', '--start-number=0', '-2', *args])
+        assert code == 128 and not out and b'duplicate patch filename' in err, (args, code, out, err)
+        assert repo.state(raw=True) == before, args
     repo.write('files/1', b'keep first')
     repo.write('target', b'keep target')
     (repo.root / 'files/2').symlink_to('../target')
@@ -650,6 +657,12 @@ def patch_outputs(repo, client):
                             env=dict(repo.env, GIT_INDEX_FILE='alternate'), capture_output=True, timeout=10)
     assert result.returncode == 128 and not result.stdout and b'metadata' in result.stderr, result
     assert not (repo.root / 'alternate').exists()
+    repo.write('p', b'long subject\n')
+    repo.setup('commit', '-qam', 'a' * 250)
+    before = repo.state(raw=True)
+    code, out, err = repo.call(client, ['format-patch', '-2', '--filename-max-length=1k', '-o', 'long'])
+    assert code == 128 and not out and b'patch filename length' in err, (code, out, err)
+    assert repo.state(raw=True) == before
 
 
 def ancestor_guard(repo, client):

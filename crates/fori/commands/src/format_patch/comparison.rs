@@ -53,13 +53,18 @@ impl<'a> Comparison<'a> {
                     self.list = Some(value.ok_or_else(|| Error::invalid("missing commit list format"))?.to_vec())
                 }
                 b"format.numbered" => {
-                    self.numbered = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) };
+                    if value.is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) {
+                        // Auto enables numbering for series without clearing a previous true.
+                        self.numbered = self.numbered.filter(|&n| n);
+                    } else {
+                        self.numbered = Some(fori_repo::config_boolean(value)?);
+                    }
                 }
                 b"format.coverfromdescription" => {
                     self.description = super::cover::Mode::parse(value.unwrap_or_default())?
                 }
                 b"format.coverletter" => {
-                    self.auto_cover = value == Some(b"auto");
+                    self.auto_cover = value.is_some_and(|v| v.eq_ignore_ascii_case(b"auto"));
                     self.cover = if self.auto_cover { None } else { Some(fori_repo::config_boolean(value)?) }
                 }
                 b"format.notes" => match fori_repo::config_boolean(value) {
@@ -85,10 +90,8 @@ impl<'a> Comparison<'a> {
                 self.thread = super::headers::Thread::parse(Some(style))?
             }
             _ if let Some(id) = arg.strip_prefix(b"--in-reply-to=") => self.reply = Some(super::headers::reply_id(id)?),
-            _ if let Some(fmt) = arg.strip_prefix(b"--commit-list-format=") => {
-                self.cover.get_or_insert(true);
-                self.list = Some(fmt.to_vec());
-            }
+            b"--no-commit-list-format" => self.list = None,
+            _ if let Some(fmt) = arg.strip_prefix(b"--commit-list-format=") => self.list = Some(fmt.to_vec()),
             _ if let Some(value) = arg.strip_prefix(b"--cover-from-description=") => {
                 self.description = super::cover::Mode::parse(value)?
             }

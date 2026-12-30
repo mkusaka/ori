@@ -81,6 +81,25 @@ pub(crate) fn rebase_mail<H: HashKind>(ctx: &mut Context<'_>, id: fori_core::Id<
     Ok(mail)
 }
 
+fn integer_option(name: &str, value: Option<&[u8]>) -> Option<i32> {
+    let Some(value) = value else {
+        eprintln!("error: option `{name}' requires a value");
+        return None;
+    };
+    match fori_repo::config_integer(value) {
+        Ok(n) => match i32::try_from(n) {
+            Ok(n) => return Some(n),
+            Err(_) => eprintln!(
+                "error: value {} for option `{name}' not in range [-2147483648,2147483647]",
+                String::from_utf8_lossy(value)
+            ),
+        },
+        Err(_) if value.is_empty() => eprintln!("error: option `{name}' expects a numerical value"),
+        Err(_) => eprintln!("error: option `{name}' expects an integer value with an optional k/m/g suffix"),
+    }
+    None
+}
+
 fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>>) -> Result<ExitStatus> {
     let prefix = ctx.repo.config.get("format.subjectprefix").unwrap_or(b"PATCH").to_vec();
     let signature = ctx.repo.config.get("format.signature").unwrap_or(b"2.98.0").to_vec();
@@ -122,7 +141,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             .map(|boundary| Multipart { disposition: Disposition::Attachment, boundary }),
         numbered_files: false,
         suffix: &suffix,
-        filename_max: ctx.repo.config.get("format.filenamemaxlength").map(revision::number).transpose()?.unwrap_or(64),
+        filename_max: i32::try_from(ctx.repo.config.integer("format.filenamemaxlength", 64)?)
+            .map_err(|_| Error::invalid("format.filenameMaxLength out of range"))?
+            .max(0) as usize,
         stdout: false,
         output: None,
         quiet: false,
@@ -149,6 +170,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     };
     opts.comparison.configure(ctx, &mut opts.headers)?;
     let configured_cover = opts.comparison.cover.take();
+    let configured_list = opts.comparison.list.take();
     let prefix_mode = match ctx.repo.config.boolean("format.noprefix", false) {
         Ok(true) => "--no-prefix",
         Ok(false) => "--default-prefix",
@@ -164,7 +186,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
-            b"--stdout" => opts.stdout = true,
+            b"--stdout" | b"--no-stdout" => opts.stdout = arg == "--stdout",
             b"--output" => {
                 opts.output = Some(iter.next().ok_or_else(|| Error::invalid("missing output path"))?.as_bytes())
             }
@@ -190,7 +212,6 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             }
             b"--commit-list-format" => {
                 let value = iter.next().ok_or_else(|| Error::invalid("missing commit list format"))?;
-                opts.comparison.cover.get_or_insert(true);
                 opts.comparison.list = Some(value.as_bytes().to_vec());
             }
             b"--right-only" => opts.right_only = true,
@@ -246,15 +267,18 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 opts.multipart = Some(Multipart { disposition: Disposition::Inline, boundary });
             }
             b"--no-attach" | b"--no-inline" => opts.multipart = None,
-            b"--numbered-files" => opts.numbered_files = true,
+            b"--numbered-files" | b"--no-numbered-files" => opts.numbered_files = arg == "--numbered-files",
+            b"--no-reroll-count" => opts.comparison.version = None,
+            b"--no-suffix" => opts.suffix = &suffix,
             b"-v" | b"--reroll-count" => {
                 opts.comparison.reroll(iter.next().ok_or_else(|| Error::invalid("missing reroll count"))?.as_bytes())?
             }
-            b"--filename-max-length" => {
-                opts.filename_max =
-                    revision::number(iter.next().ok_or_else(|| Error::invalid("missing filename length"))?.as_bytes())?
+            b"--no-filename-max-length" => opts.filename_max = 0,
+            v if v == b"--filename-max-length" || v.starts_with(b"--filename-max-length=") => {
+                let value = v.strip_prefix(b"--filename-max-length=").or_else(|| iter.next().map(|v| v.as_bytes()));
+                let Some(n) = integer_option("filename-max-length", value) else { return Ok(ExitStatus::Usage) };
+                opts.filename_max = n.max(0) as usize;
             }
-            v if let Some(n) = v.strip_prefix(b"--filename-max-length=") => opts.filename_max = revision::number(n)?,
             b"--suffix" => opts.suffix = iter.next().ok_or_else(|| Error::invalid("missing suffix"))?.as_bytes(),
             v if let Some(suffix) = v.strip_prefix(b"--suffix=") => opts.suffix = suffix,
             b"--range-diff-notes" => {
@@ -281,15 +305,16 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     Some(iter.next().ok_or_else(|| Error::invalid("missing description file"))?.as_bytes())
             }
             v if opts.comparison.option(v)? => (),
-            b"-q" | b"--quiet" => opts.quiet = true,
+            b"-q" | b"--quiet" | b"--no-quiet" => opts.quiet = arg != "--no-quiet",
             b"--root" => opts.root = true,
-            b"--zero-commit" => opts.zero = true,
+            b"--zero-commit" | b"--no-zero-commit" => opts.zero = arg == "--zero-commit",
             b"--numbered" | b"-n" => opts.number = Some(true),
-            b"--start-number" => {
-                opts.start =
-                    revision::number(iter.next().ok_or_else(|| Error::invalid("missing start number"))?.as_bytes())?;
+            b"--no-start-number" => opts.start = 0,
+            v if v == b"--start-number" || v.starts_with(b"--start-number=") => {
+                let value = v.strip_prefix(b"--start-number=").or_else(|| iter.next().map(|v| v.as_bytes()));
+                let Some(n) = integer_option("start-number", value) else { return Ok(ExitStatus::Usage) };
+                opts.start = usize::try_from(n).unwrap_or(1);
             }
-            v if let Some(start) = v.strip_prefix(b"--start-number=") => opts.start = revision::number(start)?,
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
             b"--no-signature" => {
@@ -322,11 +347,23 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     opts.diff.push(iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.clone());
                 }
             }
-            b"-o" | b"--output-directory" => {
-                opts.dir = Some(iter.next().ok_or_else(|| Error::invalid("missing output directory"))?.as_bytes())
+            v if v.starts_with(b"-o") || v == b"--output-directory" || v.starts_with(b"--output-directory=") => {
+                let name = match v {
+                    b"-o" | b"--output-directory" => {
+                        let Some(value) = iter.next() else {
+                            let label = if v == b"-o" { "switch `o'" } else { "option `output-directory'" };
+                            eprintln!("error: {label} requires a value");
+                            return Ok(ExitStatus::Usage);
+                        };
+                        value.as_bytes()
+                    }
+                    [b'-', b'o', name @ ..] => name,
+                    _ => v.strip_prefix(b"--output-directory=").unwrap_or_default(),
+                };
+                if opts.dir.replace(name).is_some() {
+                    return Err(Error::invalid("two output directories?"));
+                }
             }
-            [b'-', b'o', name @ ..] => opts.dir = Some(name),
-            v if let Some(name) = v.strip_prefix(b"--output-directory=") => opts.dir = Some(name),
             v if let Some(prefix) = v.strip_prefix(b"--subject-prefix=") => {
                 explicit_prefix = true;
                 opts.prefix = prefix;
@@ -355,6 +392,12 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             v => opts.revs.push(v),
         }
     }
+    // Only a surviving command-line list implies a cover, not a configured list.
+    if opts.comparison.list.is_some() {
+        opts.comparison.cover.get_or_insert(true);
+    } else {
+        opts.comparison.list = configured_list;
+    }
     opts.comparison.cover = opts.comparison.cover.or(configured_cover);
     if opts.comparison.factor.is_some() && opts.comparison.previous.is_none() {
         return Err(Error::invalid("the option '--creation-factor' requires '--range-diff'"));
@@ -368,11 +411,11 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         }
         opts.stdout = true;
     }
-    if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
-        return Ok(ExitStatus::Usage);
+    if opts.stdout && opts.dir.is_some() {
+        return Err(Error::invalid("options '--stdout' and '--output-directory' cannot be used together"));
     }
-    if opts.start == 0 || opts.start > i32::MAX as usize {
-        return Err(Error::unsupported("format-patch start number outside positive range"));
+    if opts.keep && opts.number == Some(true) {
+        return Err(Error::invalid("options '-n' and '-k' cannot be used together"));
     }
     if !opts.stdout && capture.is_none() {
         opts.dir = opts.dir.or(configured_dir.as_deref());
@@ -699,8 +742,8 @@ fn series<H: HashKind>(
     let count = series.len();
     let last = opts
         .start
-        .saturating_sub(1)
         .checked_add(count)
+        .map(|end| end.saturating_sub(1))
         .filter(|&n| n <= i32::MAX as usize)
         .ok_or_else(|| Error::invalid("patch number overflow"))?;
     let digits = last.to_string().len();
@@ -711,8 +754,7 @@ fn series<H: HashKind>(
     }
     if !opts.numbered_files
         && (!opts.stdout || opts.multipart.is_some())
-        && (opts.filename_max < reroll.len().saturating_add(digits.max(4))
-            || opts.filename_max.saturating_add(opts.suffix.len()) > 255)
+        && opts.filename_max < reroll.len().saturating_add(digits.max(4))
     {
         return Err(Error::unsupported("patch filename length or truncated serial number"));
     }
@@ -731,12 +773,16 @@ fn series<H: HashKind>(
     }
     // Bind every generated name before a signature file can block. The same
     // names are used in MIME headers and for publication.
-    let first = opts.start.saturating_sub(usize::from(cover));
-    let mut names = Vec::new();
+    // The cover always has serial zero, independent of the first patch.
+    let serial = |index: usize| match index.checked_sub(usize::from(cover)) {
+        None => 0,
+        Some(patch) => opts.start + patch,
+    };
+    let mut names: Vec<Vec<u8>> = Vec::new();
     let mut destinations = Vec::new();
     if !opts.stdout || opts.multipart.is_some() {
         for (index, (_, title, _)) in series.iter().enumerate().rev() {
-            let n = first + names.len();
+            let n = serial(names.len());
             let name = if opts.numbered_files {
                 n.to_string().into_bytes()
             } else {
@@ -751,7 +797,14 @@ fn series<H: HashKind>(
                 name.extend_from_slice(opts.suffix);
                 name
             };
+            if name.len() > 255 {
+                return Err(Error::unsupported("patch filename length"));
+            }
             if let Some(folder) = &folder {
+                // A zero start can give the first patch the cover's filename.
+                if n == 0 && names.first().is_some_and(|cover| cover.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::unsupported("duplicate patch filename"));
+                }
                 budget.charge(directory.as_os_str().len().saturating_add(name.len()))?;
                 if !folder.initially_missing() {
                     destinations.push(Destination::prepare(Some(ctx), &directory, &name)?);
@@ -831,13 +884,13 @@ fn series<H: HashKind>(
     } else {
         b"  "
     };
-    let numbered = opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
+    let numbered = last > 0 && opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
     let mut files = Vec::new();
     let mut rendered = crate::bounded::Budget::new(SERIES_BYTES);
     let mut stream = Vec::new();
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
         let is_cover = cover && index == 0;
-        let n = first + index;
+        let n = serial(index);
         header.extend_from_slice(b"\nSubject: ");
         if !opts.keep && (numbered || !opts.prefix.is_empty() || opts.comparison.version.is_some()) {
             header.push(b'[');
@@ -847,7 +900,7 @@ fn series<H: HashKind>(
                 header.extend_from_slice(v);
             }
             if numbered {
-                if !header.ends_with(b"[") {
+                if !opts.prefix.is_empty() || opts.comparison.version.is_some() {
                     header.push(b' ');
                 }
                 write!(header, "{n:0digits$}/{last}").map_err(output_error)?;
