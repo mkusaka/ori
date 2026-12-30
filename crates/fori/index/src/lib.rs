@@ -9,6 +9,7 @@ mod cursor;
 mod decode;
 mod emit;
 mod encode;
+mod extension;
 mod image;
 pub use image::{Image, MonitorView, Slot};
 mod layout;
@@ -116,33 +117,28 @@ impl<H: HashKind> Index<H> {
         while !data.is_empty() {
             let tag: [u8; 4] = take(&mut data, 4)?.try_into().map_err(|_| bad())?;
             let len = word(&mut data)? as usize;
-            let start = body.len() - data.len();
-            take(&mut data, len)?;
+            let payload = extension::payload(&mut data, body.len(), len).ok_or_else(bad)?;
             match &tag {
                 b"TREE" | b"REUC" | b"UNTR" | b"FSMN" | b"EOIE" | b"IEOT" | b"link" | b"sdir" => {
-                    extensions.push(Extension { tag, payload: start..body.len() - data.len() })
+                    extensions.push(Extension { tag, payload })
                 }
                 [b'A'..=b'Z', ..] => (),
                 _ => return Err(Error::unsupported("mandatory index extension")),
             }
         }
         let mut index = Self { bytes, version, end, checksum, layout, extensions, monitor: None };
-        if index.layout.unnamed && index.extension(b"link").is_none()
-            || index.layout.sparse && index.extension(b"sdir").is_none()
-        {
-            return Err(bad());
-        }
-        if index.extension(b"sdir").is_some_and(|payload| !payload.is_empty()) {
-            return Err(Error::unsupported("sparse directory extension payload"));
-        }
-        if let Some(link) = index.extension(b"link")
-            && link.len() < H::LEN
-        {
-            return Err(bad());
-        }
-        if index.extension(b"link").is_none()
-            && let Some(data) = index.extension(b"FSMN")
-        {
+        let plain = extension::admit(
+            index.layout.unnamed,
+            index.layout.sparse,
+            index.extension(b"link"),
+            index.extension(b"sdir"),
+            H::LEN,
+        )
+        .map_err(|failure| match failure {
+            extension::Failure::Invalid => bad(),
+            extension::Failure::SparsePayload => Error::unsupported("sparse directory extension payload"),
+        })?;
+        if plain && let Some(data) = index.extension(b"FSMN") {
             index.monitor = Some(bitmap::Monitor::parse(data, count)?);
         }
         Ok(index)

@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
@@ -717,6 +718,23 @@ PROOFS = [
         ("overlap", INDEX_PREFIX, "&& starts()", "&& !starts()", "postcondition not satisfied"),
         ("overlap", INDEX_PREFIX, "&& starts()", "&& false", "postcondition not satisfied"),
         ("overlap", INDEX_PREFIX, "&& starts()", "&& true", "postcondition not satisfied"),
+    ]),
+    ("F29", "verus", "compat/verify/fori_extension.rs", set(), [
+        ("payload", INDEX_EXTENSION, "let start = body - data.len();", "let start = data.len();", "postcondition not satisfied"),
+        ("payload", INDEX_EXTENSION, "data.split_at_checked(len)?", "data.split_at_checked(0)?", "postcondition not satisfied"),
+        ("payload", INDEX_EXTENSION, "let (_, rest) = data.split_at_checked", "let (rest, _) = data.split_at_checked", "postcondition not satisfied"),
+        ("payload", INDEX_EXTENSION, "*data = rest;", "", "postcondition not satisfied"),
+        ("payload", INDEX_EXTENSION, "Some(start..body - rest.len())", "Some(start..body)", "postcondition not satisfied"),
+        ("payload", INDEX_EXTENSION, "Some(start..body - rest.len())", "Some(start..rest.len())", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "if unnamed && link.is_none() || sparse", "if sparse", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "|| sparse && sdir.is_none()", "", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "if unnamed && link.is_none()", "if unnamed && sdir.is_none()", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "if !data.is_empty()", "if data.is_empty()", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "return Err(Failure::SparsePayload);", "return Err(Failure::Invalid);", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "data.len() < width", "data.len() <= width", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "data.len() < width", "data.len() < 20", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "Some(_) => Ok(false)", "Some(_) => Ok(true)", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "None => Ok(true)", "None => Ok(false)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

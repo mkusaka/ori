@@ -869,6 +869,27 @@ The contracts assume correct native prefix answers. Composition assumes a valid
 saved state, correct sparse flag accumulation and lexicographic order; it does
 not verify the entire scan, `sdir` extension validation or sparse expansion.
 
+### F29 — index extension ranges and monitor deferral
+
+`compat/verify/fori_extension.rs` imports `crates/fori/index/src/extension.rs`.
+`Index::decode` calls `payload` after reading the tag and length. Given a suffix
+of the body without its checksum, success consumes exactly the declared bytes
+and gives their absolute half-open range. Truncation leaves the suffix unchanged.
+The harness checks the returned slice against the body and composes two payloads
+separated by an eight-byte header, including empty payloads.
+
+`admit` requires `link` for unnamed rows and `sdir` for collapsed directories.
+A missing required extension is malformed. Otherwise a nonempty `sdir` is
+unsupported, even with a short `link`. A link needs at least one full object ID;
+any remaining bytes are left for split-index decoding. Only an admitted plain
+index can parse its monitor immediately. A split index must wait for merged row
+ordinals. Controls change the offset, consumed slice, required markers, error
+class, hash width and monitor permission.
+
+This assumes correct header decoding, body boundary, layout flags and first
+matching extension lookup. It does not verify tag dispatch, duplicate handling,
+checksum computation, base identity, bitmap contents or the expansion loop.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
