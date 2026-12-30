@@ -1,6 +1,8 @@
 """Compare GC retries from the same interrupted reftable stack, not just the same seed."""
 import argparse
+from contextlib import nullcontext
 import errno
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -52,6 +54,66 @@ def check_logs(original, snapshot, *, complete):
     return expired
 
 
+def check_passes(seed, snapshot, expired, *, retry=False):
+    # The fixture starts with one compacted stack. Each named cut writes one
+    # update; a retry starts at HEAD again without erasing earlier placeholders.
+    (_, base), = seed[1]
+    original = log_rows(seed)
+    names = sorted(original)
+    prefix = [name for name, _ in expired]
+    check(prefix == names[:len(prefix)], ('not an expiry prefix', prefix))
+    steps = prefix + (names if retry else [])
+    first, last = base['range']
+    end = first - 1
+    seen = set()
+    for _, layer in snapshot[1]:
+        start, stop = layer['range']
+        check(start == end + 1 and max(start, last) <= stop <= last + len(steps),
+              ('unexpected expiry range', start, stop, end, steps))
+        check((layer['version'], layer['width']) == (base['version'], base['width']), 'changed table format')
+        expected = {k: v for k, v in base.items() if isinstance(k, tuple)} if start == first else {}
+        for index in range(max(last + 1, start), stop + 1):
+            name = steps[index - last - 1]
+            if name not in seen:
+                # Compaction into the base elides tombstones. In a later layer
+                # every old row must still have its exact deletion key.
+                for seq in original[name]:
+                    key = ('log', name, seq)
+                    if start == first:
+                        del expected[key]
+                    else:
+                        expected[key] = None
+                seen.add(name)
+            marker = ('log', name, index)
+            check(layer.get(marker) is not None, ('missing expiry marker', marker))
+            # check_logs validates the full marker value, including empty identity.
+            expected[marker] = layer[marker]
+        actual = {k: v for k, v in layer.items() if isinstance(k, tuple)}
+        check(actual == expected, ('unexpected expiry records', start, stop, expected, actual))
+        end = stop
+    check(end == last + len(steps), ('missing expiry transactions', end, steps))
+
+
+def visible_before_retry(initial, expired):
+    removed = {name for name, _ in expired}
+    # read_complete_reflog resolves an empty symbolic HEAD to main but keeps
+    # the HEAD label. This fixture starts with identical HEAD and main rows.
+    if b'refs/heads/main' not in removed:
+        removed.discard(b'HEAD')
+    return b''.join(row for row in initial.splitlines(keepends=True) if row.partition(b'@{')[0] not in removed)
+
+
+def record(stream, kind, phase, snapshot, visible, *, site=None, full=False):
+    if stream is None:
+        return
+    # Tuple keys cannot be JSON object keys. Keep layer boundaries, modes,
+    # tombstones and raw byte strings, without recording temporary path salts.
+    mode, layers = snapshot
+    row = dict(kind=kind, phase=phase, site=site, persistent=full, visible=visible,
+               listing_mode=mode, layers=[(bits, list(layer.items())) for bits, layer in layers])
+    print(json.dumps(row, default=lambda value: {'hex': value.hex()}, separators=(',', ':')), file=stream, flush=True)
+
+
 def non_tables(image):
     return {key: value for key, value in image.items() if not key.startswith(ROOT)}
 
@@ -72,7 +134,8 @@ def inspect(repo, held, initial, names, original, *, complete):
     check(locks(repo) == {peer(repo): held} and not (repo.dot / 'gc.pid').exists(), 'unexpected lock or changed peer')
     physical = stack(repo)
     expired = check_logs(original, physical, complete=complete)
-    for tool in (GIT, FORI):
+    visible = {'expected': b'' if complete else visible_before_retry(initial[2], expired)}
+    for role, tool in [('git', GIT), ('candidate', FORI)]:
         result = repo.run('reflog list', exe=tool)
         check(not result.returncode and result.stdout.splitlines() == sorted(original),
               ('changed reflog inventory', tool.name, result.stdout, result.stderr))
@@ -80,14 +143,15 @@ def inspect(repo, held, initial, names, original, *, complete):
         check((head, refs, objects) == (initial[0], initial[1], initial[3]), ('lost receipt', tool.name))
         if complete:
             check(not logs, ('expired log still visible', tool.name, logs))
+        visible[role] = logs
     repo.git('fsck --full --strict')
     if complete:
         check((repo.dot / 'objects/info/commit-graph').is_file(), 'missing graph after GC')
         repo.git('commit-graph verify')
-    return physical, expired
+    return physical, expired, visible
 
 
-def replay(base, kind, selected):
+def replay(base, kind, selected, evidence=None):
     algo = kind.split('-')[0]
     trace = build_trace(base, io_errors=True)
     require_dynamic(FORI, trace, base)
@@ -102,13 +166,19 @@ def replay(base, kind, selected):
     initial = receipts(seed, GIT, names)
     check(names.strip() and initial[2] and b' missing\n' not in initial[3], 'empty seed receipts')
     verify(seed, names, initial)
-    original = log_rows(stack(seed))
+    seed_stack = stack(seed)
+    record(evidence, kind, 'seed', seed_stack, dict.fromkeys(('expected', 'git', 'candidate'), initial[2]))
+    original = log_rows(seed_stack)
     check(set(original) == {b'HEAD', b'refs/heads/keep-tip', b'refs/heads/main'}, 'incomplete seed logs')
+    check(original[b'HEAD'] == original[b'refs/heads/main'] and initial[0] == b'refs/heads/main\n',
+          'unexpected symbolic HEAD history')
     clean = Repo(base / 'clean', FORI, {}, True, seed=seed)
     held = private_stamp(peer(clean))
     proc, events = io_errors.run(trace, clean.base, clean.root, argv(FORI, command), clean.env, data, None, WRITER)
     check(not proc.returncode, ('failed baseline', proc.stderr))
-    clean_stack, _ = inspect(clean, held, initial, names, original, complete=True)
+    clean_stack, cuts, visible = inspect(clean, held, initial, names, original, complete=True)
+    record(evidence, kind, 'clean', clean_stack, visible)
+    check_passes(seed_stack, clean_stack, cuts)
     baseline = writers.retry_state(clean, algo)
     writes = {n: (op, n, path) for op, n, path in events if op == 'write'}
     paths = {event[2] for event in writes.values()}
@@ -116,6 +186,7 @@ def replay(base, kind, selected):
           ('missing publication boundary', paths))
     check(not selected or set(selected) <= writes.keys(), ('unknown write', selected, writes))
     passed = 0
+    reader_failures = []
     for number in selected or writes:
         for error, full in [(errno.ENOSPC, True), (errno.ENOSPC, False), (errno.EIO, False)]:
             site = (*writes[number], error)
@@ -126,7 +197,15 @@ def replay(base, kind, selected):
                 proc, _ = io_errors.run(trace, repo.base, repo.root, argv(FORI, command), repo.env,
                                         data, site, WRITER, full=full)
                 check(proc.returncode == 128, ('expected failed GC write', site, proc.returncode, proc.stderr))
-                prior, expired = inspect(repo, held, initial, names, original, complete=False)
+                prior, expired, visible = inspect(repo, held, initial, names, original, complete=False)
+                record(evidence, kind, 'interrupted', prior, visible, site=site, full=full)
+                check_passes(seed_stack, prior, expired)
+                # Preserve both retry comparisons even if a reader disagrees on
+                # the interrupted view. The run must still fail in that case.
+                mismatch = [role for role in ('git', 'candidate') if visible[role] != visible['expected']]
+                if mismatch:
+                    reader_failures.append((site, full, mismatch))
+                    print('FAIL interrupted visible logs', kind, site, full, mismatch, flush=True)
                 # Copy after the verified hit, before either client can repair the stack.
                 oracle = Repo(Path(tmp) / 'control', GIT, {}, True, seed=repo)
                 control_lock = private_stamp(peer(oracle))
@@ -136,14 +215,22 @@ def replay(base, kind, selected):
                 check(stack(oracle) == prior and writers.retry_state(oracle, algo) == interrupted,
                       'interrupted state changed during copy')
                 oracle.git(command, data)
-                reference, _ = inspect(oracle, control_lock, initial, names, original, complete=True)
+                reference, _, visible = inspect(oracle, control_lock, initial, names, original, complete=True)
+                record(evidence, kind, 'git-retry', reference, visible, site=site, full=full)
+                check_passes(seed_stack, reference, expired, retry=True)
                 retry = repo.run(command, data, exe=FORI)
                 check(not retry.returncode, ('failed retry', retry.returncode, retry.stderr))
-                actual, markers = inspect(repo, held, initial, names, original, complete=True)
+                actual, markers, visible = inspect(repo, held, initial, names, original, complete=True)
+                record(evidence, kind, 'candidate-retry', actual, visible, site=site, full=full)
+                check_passes(seed_stack, actual, expired, retry=True)
                 compare(baseline, writers.retry_state(repo, algo), reference, actual)
+                if mismatch:
+                    print('Matched saved retry only', kind, site, 'same clean stack', actual == clean_stack, flush=True)
+                    continue
                 print('PASS saved GC retry', kind, number, 'initial', proc.returncode, 'expired', expired,
                       'markers', markers, 'same clean stack', actual == clean_stack, flush=True)
                 passed += 1
+    check(not reader_failures, ('wrong interrupted log views', reader_failures))
     print('PASS', kind, passed, 'paired GC expiry retries')
 
 
@@ -151,6 +238,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', required=True, choices=['sha1-reftable', 'sha256-reftable'])
     parser.add_argument('--write', action='append', type=int)
+    parser.add_argument('--evidence', type=Path, help='create a JSONL file of decoded stacks and visible log bytes')
     args = parser.parse_args()
-    with TemporaryDirectory() as temp:
-        replay(Path(temp).resolve(), args.kind, args.write)
+    with TemporaryDirectory() as temp, (args.evidence.open('x') if args.evidence else nullcontext()) as output:
+        replay(Path(temp).resolve(), args.kind, args.write, output)
