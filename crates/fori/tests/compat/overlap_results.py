@@ -6,7 +6,10 @@ import re
 import zipfile
 import zlib
 
+from names_pairs import PAIRS
 from overlap import CASES, check
+
+MAX_LOG_BYTES = 8 << 20
 
 
 def pairs(lines):
@@ -19,6 +22,49 @@ def pairs(lines):
     check(re.fullmatch(rf'{len(CASES)} pairs, 0 failures, [0-9]+\.[0-9]s', lines[-1]),
           'missing or unsuccessful pair summary')
     return f'{len(CASES)} pairs'
+
+
+def reference_pairs(lines):
+    check(len(lines) == len(PAIRS), f'expected {len(PAIRS)} reference pairs, got {len(lines)}')
+    # names_pairs.run permits a held lock, an existing fetch ref or a failed preflight.
+    result = r'\((?:0, (?:0|1|128)|128, 0)\)'
+    orders = re.compile(rf'\[{result}(?:, {result}){{3}}\]')
+    for number, ((first, second), line) in enumerate(zip(PAIRS, lines), 1):
+        label = f'{number} {first} {second} '
+        check(line.startswith(label) and orders.fullmatch(line[len(label):]),
+              f'expected four results for reference pair {label.strip()}, got {line[:150]}')
+        # The last invocation pauses native rebase against Git pull or merge.
+        if second == 'rebase' and first in ('pull', 'merge'):
+            check(line.endswith(', (0, 1)]'), f'wrong rebase receipt for reference pair {number}')
+    return f'{len(PAIRS)} reference pairs, {4 * len(PAIRS)} orders'
+
+
+def stopped_branches(lines):
+    expected = [f'linked draft controls {algorithm} damage 16 replacement 8 obstruction 3'
+                for algorithm in ('sha1', 'sha256')]
+    expected.append('Stopped branch changes passed in all four formats')
+    check(lines == expected, 'missing or unexpected stopped branch controls')
+    return 'linked draft controls for both hashes, stopped branches in four formats'
+
+
+def trace_controls(lines):
+    # Other suites share this log. Keep their diagnostics out of these receipts.
+    prefixes = ('PASS rejected damaged rebase receipts', 'PASS rejected damaged object directory receipts',
+                'PASS Git removal baseline', 'injected unlink tmp ', 'injected rmdir tmp_objdir ')
+    events = iter(line for line in lines if line.startswith(prefixes))
+    for kind in ('sha1 files', 'sha256 reftable'):
+        check(next(events, '') == f'PASS rejected damaged rebase receipts {kind} 14',
+              f'missing damaged rebase controls for {kind}')
+    for writer in ('module-rm-populated', 'module-rm-embedded'):
+        for site in ('unlink tmp', 'rmdir tmp_objdir'):
+            for error in ('ENOSPC', 'EIO'):
+                if site == 'rmdir tmp_objdir' and error == 'EIO':
+                    check(next(events, '') == f'PASS rejected damaged object directory receipts {writer} 5',
+                          f'missing damaged directory controls for {writer}')
+                expected = f'injected {site} exit 128 {writer} {error} peer preserved, retry 0'
+                check(next(events, '') == expected, f'missing retirement receipt: {expected}')
+    check(next(events, None) is None, 'unexpected trace control')
+    return '28 damaged rebase controls, 10 damaged directory controls, 8 removal retries'
 
 
 def path_controls(events):
@@ -64,6 +110,13 @@ def path_controls(events):
         # Only a loose private ref can bypass the late HEAD reservation.
         outcome = 'retained' if backend == 'files' else 'blocked'
         passed(f'retirement peer {backend} {prune} rename retired {private} {outcome}')
+        for command in ('add', 'move'):
+            changes = ['create', 'create-file', 'replace', 'populate', 'parent']
+            if command == 'move':
+                changes.extend(('lock', 'source-lock', 'last-rename'))
+            for change in changes:
+                expected = f'Verified destination peer {backend} {command} {change}'
+                check(next(events, '') == expected, f'missing path control: {expected}')
         passed(f'worktree retirement preserved private refs and logs {backend}')
         peers = ['stage', 'pinned', 'config', 'parent', 'directory', 'unchanged']
         if backend == 'files':
@@ -78,7 +131,8 @@ def path_controls(events):
 
 def paths(lines):
     # Diagnostic lines from the removal baseline are not checkpoint receipts.
-    events = iter(line for line in lines if line.startswith(("('", 'PASS ', 'Planned stops ', 'FAIL ', 'Traceback ')))
+    receipts = ("('", 'PASS ', 'Verified destination peer', 'Planned stops ', 'FAIL ', 'Traceback ')
+    events = iter(line for line in lines if line.startswith(receipts))
     path_controls(events)
     trials = stops = 0
     for client in ('fori', 'git'):
@@ -141,18 +195,23 @@ def interruptions(lines):
 
 
 def audit(path):
-    reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths}
+    reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
+               'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
+               'trace-gates.txt': trace_controls}
     failures = []
     with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
             try:
                 if archive is None:
-                    data = (path / name).read_bytes()
+                    stream = (path / name).open('rb')
                 else:
                     check(archive.namelist().count(name) == 1, f'expected one {name}')
-                    data = archive.read(name)
+                    stream = archive.open(name)
+                with stream:
+                    data = stream.read(MAX_LOG_BYTES + 1)
+                    check(len(data) <= MAX_LOG_BYTES, 'oversized overlap log')
                 print(name, review(data.decode().splitlines()))
-            except (OSError, AssertionError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
+            except (OSError, AssertionError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
                 failures.append(f'{name}: {exc}')
     check(not failures, '; '.join(failures))
 

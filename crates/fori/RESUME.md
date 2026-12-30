@@ -2,7 +2,7 @@
 
 Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
-For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers or transport interruptions. For new path logs, compare each schedule with its announced stop count and require the individual peer receipts and final cleanup verdict. Earlier archives lack some of these records.
+For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers, transport interruptions, stopped branches, reference pairs or trace controls. Require all six logs, including `trace-gates.txt`. Compare each path schedule with its announced stop count and require the individual destination changes before the worktree retirement summaries. Earlier archives lack some of these records.
 
 For [sequence interruptions](tests/compat/README.md#mixed-schedules), compare complete runs with `python3 -B crates/fori/tests/compat/sequence_results.py RUN_ID --before OLD_RUN_ID`. Add `--details` to distinguish successful recoveries from matching refusals at the same write. Use `--require-guards` when the current producer emits native guard receipts. Review both producer steps for every case and format, including all four native detach trials. A successful stash test does not cover the rebase redirect check.
 

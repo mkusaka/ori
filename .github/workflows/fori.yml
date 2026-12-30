@@ -365,6 +365,7 @@ jobs:
             path-overlap.txt
             names-pairs.txt
             names-stopped.txt
+            trace-gates.txt
             damaged.txt
             damaged.jsonl
         run: |
@@ -439,7 +440,8 @@ jobs:
       - name: Check path and collector stops with and without error injection
         if: *checkpoints
         timeout-minutes: 5
-        run: python3 -Bu crates/fori/tests/compat/trace_gates.py
+        shell: bash
+        run: python3 -Bu crates/fori/tests/compat/trace_gates.py 2>&1 | tee trace-gates.txt
       - name: Recover autostash during pull and rebase
         if: *checkpoints
         timeout-minutes: 8
@@ -480,11 +482,6 @@ jobs:
             done
             exit "$result"
           ) 2>&1 | tee interrupt.txt
-      - name: Verify overlap schedules and transport checkpoints
-        if: *checkpoints
-        run: |
-          python3 -B crates/fori/tests/compat/test_overlap_results.py
-          python3 -B crates/fori/tests/compat/overlap_results.py .
       - name: Read foreign reftables and interrupt compaction
         if: *checkpoints
         timeout-minutes: 10
@@ -495,6 +492,11 @@ jobs:
         # --shard only covers pairs 181 through 340.
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/names_pairs.py 2>&1 | tee names-pairs.txt
+      - name: Verify overlap schedules and transport checkpoints
+        if: *checkpoints
+        run: |
+          python3 -B crates/fori/tests/compat/test_overlap_results.py
+          python3 -B crates/fori/tests/compat/overlap_results.py .
       - name: Damaged repositories end in errors, not in crashes
         if: &release-ready ${{ !cancelled() && steps.release.outcome == 'success' }}
         shell: bash

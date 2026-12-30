@@ -7,7 +7,8 @@ from unittest.mock import patch
 import zipfile
 
 from overlap import Repo, compare
-from overlap_results import CASES, audit, interruptions, pairs, paths
+from names_pairs import PAIRS
+from overlap_results import CASES, audit, interruptions, pairs, paths, reference_pairs, stopped_branches, trace_controls
 from path_overlap import replay_stops
 
 
@@ -74,6 +75,10 @@ worktree prune --expire 2.days.ago rename retired update-ref HEAD HEAD^ blocked'
         late = 'retained' if store == 'files' else 'blocked'
         rows.append(f'PASS retirement peer {store} worktree prune --expire 2.days.ago rename retired '
                     f'update-ref refs/worktree/peer HEAD^ {late}')
+        for event in ('add create', 'add create-file', 'add replace', 'add populate', 'add parent',
+                      'move create', 'move create-file', 'move replace', 'move populate', 'move parent',
+                      'move lock', 'move source-lock', 'move last-rename'):
+            rows.append(f'Verified destination peer {store} {event}')
         rows.append(f'PASS worktree retirement preserved private refs and logs {store}')
         count = 9 if store == 'files' else 6
         for case in 'stage pinned config parent directory unchanged commit attach current'.split()[:count]:
@@ -107,7 +112,99 @@ def registry():
             *(f'PASS {name}  ' for name in CASES), f'{len(CASES)} pairs, 0 failures, 1.0s']
 
 
+def references():
+    rows = []
+    for n, (first, second) in enumerate(PAIRS, 1):
+        results = [(0, 0), (0, 128), (128, 0), (0, 0)]
+        if n in (138, 260):
+            results = [(0, 128), (0, 128), (0, 1), (0, 1)]
+        rows.append(f'{n} {first} {second} {results}')
+    return rows
+
+
+def stopped():
+    return ['linked draft controls sha1 damage 16 replacement 8 obstruction 3',
+            'linked draft controls sha256 damage 16 replacement 8 obstruction 3',
+            'Stopped branch changes passed in all four formats']
+
+
+def gates():
+    lines = ['PASS rejected damaged rebase receipts sha1 files 14',
+             'PASS rejected damaged rebase receipts sha256 reftable 14']
+    for writer in ('module-rm-populated', 'module-rm-embedded'):
+        lines.extend((f'injected unlink tmp exit 128 {writer} ENOSPC peer preserved, retry 0',
+                      f'injected unlink tmp exit 128 {writer} EIO peer preserved, retry 0',
+                      f'injected rmdir tmp_objdir exit 128 {writer} ENOSPC peer preserved, retry 0',
+                      f'PASS rejected damaged object directory receipts {writer} 5',
+                      f'injected rmdir tmp_objdir exit 128 {writer} EIO peer preserved, retry 0'))
+    return lines
+
+
 class Evidence(unittest.TestCase):
+    def test_trace_receipts_are_independent(self):
+        rows = gates()
+        self.assertEqual(trace_controls(['PASS git mv-batch IO_ERRORS False'] + rows + ['injected unlink one exit 1']),
+                         '28 damaged rebase controls, 10 damaged directory controls, 8 removal retries')
+        for i, row in enumerate(rows):
+            for replacement in ([], [row, row]):
+                with self.subTest(row=row), self.assertRaises(AssertionError):
+                    trace_controls(rows[:i] + replacement + rows[i+1:])
+        for old, new in [('sha256 reftable', 'sha1 files'), ('14', '13'), ('5', '4'), ('EIO', 'ENOSPC'),
+                         ('exit 128', 'exit 0'), ('retry 0', 'retry 128'), ('peer preserved', 'peer lost'),
+                         ('embedded', 'populated'), ('tmp_objdir', 'tmp')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                trace_controls([line.replace(old, new) for line in rows])
+        with self.assertRaises(AssertionError):
+            trace_controls(rows[:2] + ['PASS Git removal baseline module-rm-populated'] + rows[2:])
+
+    def test_reference_schedule(self):
+        rows = references()
+        self.assertEqual(reference_pairs(rows), '340 reference pairs, 1360 orders')
+        for bad in ([], rows[:-1], rows[180:], rows + rows[:1], rows[1::-1] + rows[2:],
+                    [rows[1]] + rows[1:], [rows[0].replace('status add', 'add status')] + rows[1:]):
+            with self.assertRaises(AssertionError):
+                reference_pairs(bad)
+
+    def test_four_complete_reference_results(self):
+        rows = references()
+        for old, new in [('(0, 0)', '(1, 1)'), ('(128, 0)', '(128, 1)'), ('(0, 128)', '(0, -9)'),
+                         ('(0, 128)', '(0, 129)'), ('(0, 128), ', ''), (']', ', (0, 0)]'), (']', '] error')]:
+            with self.subTest(new=new), self.assertRaisesRegex(AssertionError, 'reference pair 1 '):
+                reference_pairs([rows[0].replace(old, new)] + rows[1:])
+
+    def test_paused_rebase_requires_failed_peer(self):
+        for n, peer in ((138, 'pull'), (260, 'merge')):
+            self.assertEqual(PAIRS[n-1], (peer, 'rebase'))
+            for wrong in ('(128, 0)', '(0, 128)', '(0, 0)'):
+                rows = references()
+                rows[n-1] = rows[n-1].removesuffix('(0, 1)]') + wrong + ']'
+                with self.assertRaisesRegex(AssertionError, f'wrong rebase receipt for reference pair {n}'):
+                    reference_pairs(rows)
+
+    def test_stopped_branch_controls(self):
+        rows = stopped()
+        stopped_branches(rows)
+        for bad in ([], rows[1:], rows[:-1], [rows[1], *rows[1:]], rows[:2][::-1] + rows[2:],
+                    rows + ['cleanup failed'], rows + rows[-1:]):
+            with self.assertRaises(AssertionError):
+                stopped_branches(bad)
+        for text in ('damage 16', 'replacement 8', 'obstruction 3'):
+            with self.assertRaises(AssertionError):
+                stopped_branches([rows[0].replace(text, 'Git baselines 2'), *rows[1:]])
+
+    def test_destination_peers_before_retirement(self):
+        rows = schedules()
+        positions = [i for i, line in enumerate(rows) if line.startswith('Verified destination peer')]
+        self.assertEqual(len(positions), 26)
+        for i in positions:
+            for replacement in ([], [rows[i]] * 2, [rows[i-1]]):
+                with self.subTest(receipt=rows[i]), self.assertRaises(AssertionError):
+                    paths(rows[:i] + replacement + rows[i+1:])
+        for old, new in [('files move lock', 'files move source-lock'), ('files add create', 'reftable add create'),
+                         ('reftable move last-rename', 'reftable add last-rename')]:
+            with self.assertRaises(AssertionError):
+                paths([line.replace(old, new) for line in rows])
+
     def test_trace_requires_both_apple_arm_slices(self):
         from overlap import TRACE, build_trace
 
@@ -246,13 +343,21 @@ class Evidence(unittest.TestCase):
     def test_archive(self, _print):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data = {'overlap.txt': registry(), 'path-overlap.txt': schedules(), 'interrupt.txt': transport()}
+            data = {'overlap.txt': registry(), 'path-overlap.txt': schedules(), 'interrupt.txt': transport(),
+                    'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
                     archive.write(root/name, name)
             audit(root)
             audit(root/'results.zip')
+            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt'):
+                with patch.object(zipfile.ZipFile, 'namelist', return_value=[*data, name]):
+                    with self.assertRaisesRegex(AssertionError, f'expected one {name}'):
+                        audit(root/'results.zip')
+                (root/name).unlink()
+            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*names-pairs.txt: .*trace-gates.txt:'):
+                audit(root)
             (root/'interrupt.txt').unlink()
             (root/'overlap.txt').write_text('')
             with self.assertRaisesRegex(AssertionError, 'overlap.txt: .*interrupt.txt:'):
@@ -261,6 +366,18 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, 'expected one interrupt.txt'):
                     audit(root/'results.zip')
 
+
+    @patch('overlap_results.MAX_LOG_BYTES', 32768)
+    @patch('overlap_results.print')
+    def test_oversized_log_does_not_hide_siblings(self, output):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'results.zip'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('names-stopped.txt', b'x' * 32769)
+                archive.writestr('names-pairs.txt', '\n'.join(references()))
+            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: oversized overlap log'):
+                audit(path)
+            output.assert_called_once_with('names-pairs.txt', '340 reference pairs, 1360 orders')
 
     @patch('overlap_results.print')
     def test_broken_member_does_not_hide_other_failures(self, output):

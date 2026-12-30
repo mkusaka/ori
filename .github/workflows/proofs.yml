@@ -75,6 +75,8 @@ on:
       - 'crates/fori/index/src/bitmap/expand.rs'
       - 'crates/fori/index/src/bitmap/stream.rs'
       - 'crates/fori/index/src/bitmap/encode.rs'
+      - 'crates/fori/index/src/bitmap/decode.rs'
+      - 'crates/fori/index/src/bitmap/fsmn.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
