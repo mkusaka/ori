@@ -69,6 +69,39 @@ def cleanup_close(writer, events, git):
     return tail[-1]
 
 
+MESSAGE = '.git/COMMIT_EDITMSG'
+COMMIT_PREFIX = [(op, n, path if op == 'rename' else path+'.lock')
+                 for n, path in enumerate(('.git/index', MESSAGE), 1) for op in ('write', 'close', 'rename')]
+
+
+def commit_prefix(events):
+    if events[:6] != COMMIT_PREFIX or any(e[2].startswith(MESSAGE) for e in events[6:]):
+        raise RuntimeError(('unexpected commit message publication', events))
+
+
+def message_retry(events):
+    if events != [('close', 1, '.git/index.lock'), ('write', 1, MESSAGE+'.lock'),
+                  ('close', 2, MESSAGE+'.lock'), ('rename', 1, MESSAGE)]:
+        raise RuntimeError(('wrong staged message retry', events))
+
+
+def message_failure(root, original, events, site, result):
+    from io_errors import file_error, physical_tree
+    op, _, path, code = site
+    expected = [e for e in COMMIT_PREFIX if e[0] == op]
+    action = b'rename to' if op == 'rename' else op.encode()
+    target = path if op == 'close' else MESSAGE
+    error = b'fatal: '+file_error(action, root/target, code)+b'\n'
+    if (events != expected or expected[-1] != site[:3] or result.returncode != 128
+            or result.stdout or result.stderr != error):
+        raise RuntimeError(('wrong commit message failure', site, events, result.stderr[:200]))
+    # A successful index refresh precedes the message. No other publication is allowed.
+    current = physical_tree(root)
+    index = Path('.git/index')
+    if current[index][3] != 1 or current != original | {index: current[index]}:
+        raise RuntimeError(('changed files on commit message failure', site))
+
+
 def staged_closes(events, git):
     # The commit appends update 9 without compacting. Only the native client
     # takes a list guard to discover that there is no compaction work.
@@ -81,6 +114,7 @@ def staged_closes(events, git):
         append = [('write', draft)]*3 + [('close', draft), install, ('write', LOCK), close]
         tail = [('write', cleanup)]*2 + [('close', cleanup), close]
     else:
+        commit_prefix(events)
         append = [('write', draft)] + [('write', LOCK)]*3 + [close, ('close', draft), install]
         tail = [close, close]
     stack = [e for e in events if e[2].startswith(ROOT)]
@@ -89,7 +123,7 @@ def staged_closes(events, git):
     closes = [e for e in events if e[0] == 'close']
     selected = stack[-1:] if git else stack[-2:]
     paths = ['.git/index.lock'] + ([draft, LOCK, cleanup, LOCK] if git else
-                                  ['.git/COMMIT_EDITMSG', LOCK, draft, LOCK, LOCK])
+                                  [MESSAGE+'.lock', LOCK, draft, LOCK, LOCK])
     # The native temporary close is numbered by leaf but contributes to
     # the global ordinal of the following list guards.
     expected = [('close', 1 if path == ROOT+'tmp' else n, path) for n, path in enumerate(paths, 1)]
@@ -117,10 +151,21 @@ def staged_guard(root, events, prefix, site, result, *, git=False, idle=None):
         raise RuntimeError(('unexpected staged commit diagnostic', site, result.stderr[:320]))
 
 
-def staged_publication(root, original):
+def installed_message(original, image, receipt):
+    path = Path(MESSAGE)
+    old, new = original[path], image[path]
+    if (old[:2] == new[:2] or new[2:] != old[2:] or new[3:] != (1, b'three\n')
+            or receipt.read_bytes() != f'{new[0]}:{new[1]}'.encode()):
+        raise RuntimeError('wrong staged message generation')
+    return original | {path: new}
+
+
+def staged_publication(root, original, receipt=None):
     import io_errors
     from state import TABLE
     image = io_errors.physical_tree(root)
+    if receipt is not None:
+        original = installed_message(original, image, receipt)
     manifest = Path(LIST)
     index = Path('.git/index')
     if manifest not in image or index not in image or not image[manifest][-1]:
@@ -137,9 +182,12 @@ def staged_publication(root, original):
     return image
 
 
-def staged_unchanged(root, original):
+def staged_unchanged(root, original, receipt=None):
     import io_errors
-    if io_errors.physical_tree(root) != original:
+    image = io_errors.physical_tree(root)
+    if receipt is not None:
+        original = installed_message(original, image, receipt)
+    if image != original:
         raise RuntimeError('changed staged commit generation')
 
 

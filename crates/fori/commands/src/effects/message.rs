@@ -86,15 +86,6 @@ impl Message {
         Self::new(ctx, "MERGE_MSG").read()
     }
 
-    pub(crate) fn commit(ctx: &Context<'_>, text: &[u8]) -> Result<Self> {
-        Self::budget().charge(text.len())?;
-        let draft = Self::new(ctx, "COMMIT_EDITMSG");
-        let mut file = std::fs::File::create(&draft.path).map_err(|e| Error::io("create", &draft.path, e))?;
-        file.write_all(text).map_err(|e| Error::io("write", &draft.path, e))?;
-        fori_core::close(file).map_err(|e| Error::io("close", &draft.path, e))?;
-        Ok(draft)
-    }
-
     pub(crate) fn replay_checked(
         ctx: &Context<'_>,
         text: &[u8],

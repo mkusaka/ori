@@ -173,11 +173,29 @@ pub(crate) fn save_failed_message(
     prior: Option<crate::prune_packed::Stamp>,
 ) -> Result<()> {
     super::message::Message::budget().charge(data.len())?;
-    let dir = &ctx.repo.layout.git_dir;
-    let lock = draft(dir, "COMMIT_EDITMSG", data)?;
+    use std::os::unix::fs::MetadataExt;
+    let path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+    let changed = || Error::invalid("commit message changed before saving draft");
+    // Replacing a private draft must not expose it through a more permissive lock.
+    let mode = if let Some(stamp) = prior {
+        let meta = path.symlink_metadata().map_err(|e| Error::io("inspect", &path, e))?;
+        if !meta.is_file() || crate::prune_packed::Stamp::from_metadata(&meta) != stamp {
+            return Err(changed());
+        }
+        rustix::fs::access(&path, rustix::fs::Access::WRITE_OK)
+            .map_err(|e| Error::io("write commit message", &path, e.into()))?;
+        meta.mode() & 0o666
+    } else {
+        0o666
+    };
+    let mut file = fori_core::Lock::take(&path, mode)?;
+    file.protect_empty()?;
+    let written = file.write_all(data);
+    let (lock, _) = super::seal_draft(file, data, "inspect commit message")?;
+    written.map_err(|e| Error::io("write", &path, e))?;
     let Some(stamp) = prior else { return lock.commit_new() };
-    if !stamp.matches(&dir.join("COMMIT_EDITMSG")) {
-        return Err(Error::invalid("commit message changed before saving draft"));
+    if !stamp.matches(&path) {
+        return Err(changed());
     }
     lock.commit()
 }

@@ -376,6 +376,9 @@ fn record<H: HashKind>(
     if !opts.trailers.is_empty() {
         crate::mail::record_trailers(&ctx.repo.config, Some(ctx.root()?), &opts.trailers, None)?;
     }
+    let draft_path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+    crate::sequence::check_locks([draft_path.with_extension("lock")])?;
+    let prior_draft = crate::prune_packed::Stamp::get(&draft_path)?;
     let rerere = crate::rerere::enabled(ctx)?;
     if rerere {
         crate::rerere::preflight_commit::<H>(ctx)?;
@@ -530,7 +533,6 @@ fn record<H: HashKind>(
     } else {
         template_path(ctx)?
     };
-    let from_template = reused.is_none() && template.is_some();
     if let Some(rev) = &opts.reuse {
         let spec = [rev.as_bytes(), b"^{commit}"].concat();
         let source = revision::resolve::<H>(ctx, &spec)?;
@@ -668,11 +670,6 @@ fn record<H: HashKind>(
         .map(Private::editable_path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
-    let prior_draft = if automatic || from_template {
-        crate::prune_packed::Stamp::get(&layout.git_dir.join("COMMIT_EDITMSG"))?
-    } else {
-        None
-    };
     let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
@@ -711,11 +708,7 @@ fn record<H: HashKind>(
     {
         editor.append_status(&mut message, opts, draft, has_cut);
     }
-    let draft = if from_template {
-        crate::effects::message::Message::replay_checked(ctx, &message, prior_draft)?
-    } else {
-        crate::effects::message::Message::commit(ctx, &message)?
-    };
+    let draft = crate::effects::message::Message::replay_checked(ctx, &message, prior_draft)?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
     let compare = if pre == Outcome::Passed && !opts.amend && !opts.allow_empty {

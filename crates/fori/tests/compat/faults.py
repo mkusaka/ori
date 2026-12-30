@@ -555,8 +555,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
         cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull', 'commit-staged'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
+        message_receipt = None
         if staged_close:
             staged_input = io_errors.physical_tree(r.root)
+            if not oracle:
+                message_dir = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+                message_receipt = message_dir/'initial'
         if filter_phase:
             filter_source = io_errors.physical_tree(r.root)
         if receiver_close or filter_phase or push_phase:
@@ -704,7 +708,18 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if gc_pack is not None or (git_writer and git_pack is not None):
                     unwind = gc_pack is not None and gc_faults.draft_unwind(io_site)
                     env = dict(env, OV_IO_GC_DRAFTS='close' if unwind else '1')
-                p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                commit = not git_writer and writer in ('commit-staged', 'commit-amend')
+                message_cut = commit and io_site and io_site[2].startswith(late_retry.MESSAGE)
+                if message_cut:
+                    prior = io_errors.physical_tree(r.root)
+                trace = opts.trace_env
+                if message_receipt:
+                    trace = dict(trace, OV_IO_MESSAGE=str(message_receipt))
+                p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
+                if message_cut:
+                    late_retry.message_failure(r.root, prior, events, io_site, p)
+                elif commit and not io_site and not p.returncode:
+                    late_retry.commit_prefix(events)
                 if gc_pack is not None and io_site:
                     gc_faults.check_drafts(r, events, gc_pack, io_site)
                 if git_writer and git_pack is not None and (io_site or not p.returncode):
@@ -788,7 +803,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             prefix, peer_prefix = staged_close
             idle = (tip, r.published) if not oracle and not late else None
             late_retry.staged_guard(r.root, events, prefix, io_site, p, git=oracle, idle=idle)
-            staged_files = late_retry.staged_publication(r.root, staged_input)
+            staged_files = late_retry.staged_publication(r.root, staged_input, message_receipt)
         if counterpart:
             algorithm = opts.kind.split('-')[0]
             if not io_site:
@@ -1041,7 +1056,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('changed filter input before retry')
                     if volume is not None and transition and io_errors.physical_tree(r.root) != volume_files:
                         raise RuntimeError(('changed volume input before retry', writer))
-                    retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
+                    if message_receipt:
+                        retry_trace = dict(opts.trace_env, OV_IO_MESSAGE=str(message_dir/'retry'))
+                        retry, retry_events = io_errors.run(retry_trace, message_dir, r.root, args, env, data, None, writer)
+                        late_retry.message_retry(retry_events)
+                    else:
+                        retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if volume is not None and transition and not retry.returncode:
                         writers.volume_recovered(r, writer, tip, volume_input, retry)
@@ -1128,7 +1148,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     late_retry.check_refusal(retry, r.root/'three', addition)
                 if staged_close:
                     late_retry.staged_refusal(retry)
-                    late_retry.staged_unchanged(r.root, staged_files)
+                    late_retry.staged_unchanged(r.root, staged_files, message_dir/'retry')
                 elif (late or receiver_close) and retry_error and not refused_merge:
                     raise RuntimeError(('failed late retry', writer, io_site, retry_error))
                 if baseline is not None and (not retry_error or refused_merge or staged_close):

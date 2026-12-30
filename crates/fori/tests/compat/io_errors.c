@@ -212,6 +212,16 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
         return event_size(op,path,bytes);
     }
     if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);
+    /* A staged commit installs a fresh message even when the bytes match. */
+    const char *receipt = getenv("OV_IO_MESSAGE");
+    if (receipt && !strcmp(op,"close") && strstr(path,"/.git/COMMIT_EDITMSG.lock")) {
+        char identity[64];
+        int len = snprintf(identity,sizeof identity,"%llu:%llu",(unsigned long long)st.st_dev,
+                           (unsigned long long)st.st_ino);
+        int out = REAL(open)(receipt,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+        if (out < 0 || st.st_nlink != 1 || len <= 0 || len >= sizeof identity ||
+            REAL(write)(out,identity,len) != len || REAL(close)(out)) _exit(125);
+    }
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;
