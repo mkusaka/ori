@@ -6,6 +6,66 @@ use std::{fs, io::Write, os::unix::process::ExitStatusExt, process::Command};
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn directory_visits_preserve_raw_names_across_buffer_refills() -> Test {
+    use fori_core::{Directory, directory_names};
+    use std::borrow::Cow;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = guard.path().with_extension("entries");
+    fs::create_dir(&dir)?;
+    let raw = if cfg!(target_os = "macos") { b"raw-\n.idx" } else { b"raw-\xff.idx" };
+    let mut expected = vec![OsString::from(".hidden"), OsString::from_vec(raw.to_vec())];
+    for i in 0..48 {
+        expected.push(format!("pack-{i}-{}.idx", "a".repeat(180)).into());
+    }
+    for name in &expected {
+        fs::write(dir.join(name), [])?;
+    }
+    let mut visited = Vec::new();
+    Directory::open(&dir)?.visit(|name| {
+        assert_eq!(matches!(name, Cow::Borrowed(_)), cfg!(target_os = "linux"));
+        visited.push(name.into_owned());
+    })?;
+    let mut collected = directory_names(&dir)?;
+    expected.sort();
+    visited.sort();
+    collected.sort();
+    assert_eq!(visited, expected);
+    assert_eq!(collected, expected);
+    assert!(Directory::open(&dir.join(".hidden")).is_err());
+    fs::remove_dir_all(&dir)?;
+    assert!(matches!(Directory::open(&dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+    Ok(())
+}
+
+#[test]
+fn directory_visit_reads_the_opened_generation_after_replacement() -> Test {
+    use fori_core::{Directory, directory_names};
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = guard.path().with_extension("original");
+    let moved = guard.path().with_extension("moved");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("before"), [])?;
+    // A symlinked pack directory is followed on open, not on each name.
+    let alias = guard.path().with_extension("alias");
+    std::os::unix::fs::symlink(&dir, &alias)?;
+    let opened = Directory::open(&alias)?;
+    fs::rename(&dir, &moved)?;
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("after"), [])?;
+    let mut names = Vec::new();
+    opened.visit(|name| names.push(name.into_owned()))?;
+    assert_eq!(names, ["before"]);
+    assert_eq!(directory_names(&alias)?, ["after"]);
+    fs::remove_file(alias)?;
+    fs::remove_dir_all(dir)?;
+    fs::remove_dir_all(moved)?;
+    Ok(())
+}
+
+#[test]
 fn verify_closed_generation_and_contents() -> Test {
     use fori_core::verify_file;
     use std::fs::FileTimes;

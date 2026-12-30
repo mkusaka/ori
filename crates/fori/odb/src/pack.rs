@@ -497,20 +497,21 @@ impl<H: HashKind> ObjectStore<H> {
             let path = dir.join("pack");
             let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
             let path = directories.push_mut((path, stamp)).0.as_path();
-            let entries = match fs::read_dir(path) {
+            let entries = match fori_core::Directory::open(path) {
                 Ok(e) => e,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(Error::io("list", path, e)),
             };
-            for entry in entries {
-                let entry = entry.map_err(|e| Error::io("list", path, e))?;
-                let Some(pack) = indexed_pack(path, &entry.file_name()) else { continue };
-                if let Ok(meta) = pack.metadata()
-                    && meta.is_file()
-                {
-                    local.push((meta.modified().ok(), pack));
-                }
-            }
+            entries
+                .visit(|name| {
+                    if let Some(pack) = indexed_pack(path, &name)
+                        && let Ok(meta) = pack.metadata()
+                        && meta.is_file()
+                    {
+                        local.push((meta.modified().ok(), pack));
+                    }
+                })
+                .map_err(|e| Error::io("list", path, e))?;
             // Prefer fresh packs within each directory, never ahead of a local store.
             local.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
             indexes.extend(local.drain(..).map(|(_, path)| Slot::new(path)));

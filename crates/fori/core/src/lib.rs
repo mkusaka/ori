@@ -12,8 +12,8 @@ pub mod trace;
 pub mod watch;
 
 pub use files::{
-    ClosedLock, FileMode, Guard as ClosedTemp, Lock, TempFile, broken_pipe, check_interrupt, directory_names,
-    open_parent, open_parent_nofollow, open_regular, pin_verified_file, verify_file,
+    ClosedLock, Directory, FileMode, Guard as ClosedTemp, Lock, TempFile, broken_pipe, check_interrupt,
+    directory_names, open_parent, open_parent_nofollow, open_regular, pin_verified_file, verify_file,
 };
 pub use path::{RepoPath, hfs_alias, ntfs_alias, unquote_into};
 pub use sync::{FsyncMethod, fsync_with};

@@ -60,6 +60,49 @@ fn pack_name_scratch_reuses_space_and_preserves_exact_diagnostic_paths() {
 }
 
 #[test]
+fn failed_alternate_listing_never_installs_a_partial_catalog() -> Test {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("inventory");
+    fs::create_dir(&root)?;
+    let root = root.canonicalize()?;
+    let other = root.join("other");
+    let local = root.join("pack");
+    fs::create_dir(&other)?;
+    fs::create_dir(&local)?;
+    let options = crate::StoreOptions { alternates: vec![other.clone()], ..Default::default() };
+    let store = ObjectStore::<Sha1>::open(&root, &options)?;
+    let add = |dir: &Path, name: &OsStr| -> Test {
+        let path = dir.join(name);
+        fs::write(&path, [])?;
+        fs::write(path.with_extension("pack"), [])?;
+        Ok(())
+    };
+    add(&local, OsStr::new("first.idx"))?;
+    let before = store.catalog(false)?;
+    assert_eq!(before.indexes.len(), 1);
+    // The next refresh sees another local pair before the alternate fails.
+    add(&local, OsStr::new("second.idx"))?;
+    let alternate = other.join("pack");
+    fs::write(&alternate, [])?;
+    let Err(error) = store.catalog(true) else { panic!("accepted a regular file as a pack directory") };
+    assert!(error.to_string().contains("list"));
+    assert!(Arc::ptr_eq(&before, &store.catalog(false)?));
+    assert_eq!(before.indexes.len(), 1);
+
+    fs::remove_file(&alternate)?;
+    fs::create_dir(&alternate)?;
+    let raw = OsStr::from_bytes(if cfg!(target_os = "macos") { b"odd-\n.idx" } else { b"odd-\xff.idx" });
+    add(&alternate, raw)?;
+    let after = store.catalog(true)?;
+    assert_eq!(after.indexes.len(), 3);
+    assert_eq!(after.indexes.last().ok_or("missing alternate")?.path, alternate.join(raw).with_extension("pack"));
+    assert!(after.indexes.iter().take(2).all(|slot| slot.path.starts_with(&local)));
+    assert!(after.indexes.iter().all(|slot| slot.index.get().is_none()));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn catalog_keeps_store_order_and_observes_missing_pack_directories() -> Test {
     fn check<H: HashKind>() -> Test {
         let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

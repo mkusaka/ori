@@ -62,31 +62,60 @@ pub fn pin_verified_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> 
     Ok(file)
 }
 
-/// Finish the directory read before a migration can publish its next step.
-/// On Linux, ReadDir's destructor asserts on closedir EIO instead of returning it.
-#[cfg(target_os = "linux")]
-pub fn directory_names(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
-    use rustix::fs::{Mode, OFlags, RawDir, open};
-    use std::os::unix::ffi::OsStrExt;
-
-    let file = File::from(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
-    let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
-    let mut entries = RawDir::new(&file, &mut buffer);
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next() {
-        let entry = entry?;
-        let bytes = entry.file_name().to_bytes();
-        if !matches!(bytes, b"." | b"..") {
-            names.push(std::ffi::OsStr::from_bytes(bytes).to_owned());
-        }
-    }
-    crate::close(file)?;
-    Ok(names)
+/// Separate opening from enumeration so only an absent directory at open
+/// can be treated as empty. Discard partial results if visiting fails.
+pub struct Directory {
+    #[cfg(target_os = "linux")]
+    file: File,
+    #[cfg(not(target_os = "linux"))]
+    entries: fs::ReadDir,
 }
 
-#[cfg(not(target_os = "linux"))]
+impl Directory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            Ok(Self { file: open(path, flags, Mode::empty())?.into() })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self { entries: fs::read_dir(path)? })
+    }
+
+    /// Linux names borrow the directory buffer. Other platforms already
+    /// own each name, so a collector can keep it without a second copy.
+    pub fn visit(self, mut emit: impl FnMut(std::borrow::Cow<'_, std::ffi::OsStr>)) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
+            let mut entries = rustix::fs::RawDir::new(&self.file, &mut buffer);
+            while let Some(entry) = entries.next() {
+                let entry = entry?;
+                let bytes = entry.file_name().to_bytes();
+                if !matches!(bytes, b"." | b"..") {
+                    emit(std::borrow::Cow::Borrowed(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+            // ReadDir's destructor asserts on closedir EIO instead of returning it.
+            crate::close(self.file)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for entry in self.entries {
+                emit(std::borrow::Cow::Owned(entry?.file_name()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Finish the directory read before a migration can publish its next step.
 pub fn directory_names(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
-    fs::read_dir(path)?.map(|entry| entry.map(|e| e.file_name())).collect()
+    let mut names = Vec::new();
+    Directory::open(path)?.visit(|name| names.push(name.into_owned()))?;
+    Ok(names)
 }
 
 #[derive(Debug, Clone, Copy)]
