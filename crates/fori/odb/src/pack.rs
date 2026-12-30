@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod header_tests;
 mod headers;
 mod offsets;
 mod ordered;
@@ -21,6 +23,7 @@ fn trace_ranges() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("FORI_TRACE_PACK_RANGES").is_some())
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Entry<H: HashKind> {
     Whole(ObjectKind),
     Ofs(u64),
@@ -34,6 +37,29 @@ fn byte(input: &mut impl Read) -> Result<u8> {
     input.read_exact(&mut b).map_err(|_| invalid())?;
     Ok(b[0])
 }
+// A size takes at most ten bytes. A REF name is longer than any OFS
+// distance. Leave short spans to the streaming parser, including split IDs.
+const SIZE_BYTES: usize = 10;
+
+pub(super) fn buffered_header<H: HashKind>(input: &mut impl BufRead, offset: u64) -> Result<(Entry<H>, u64)> {
+    let mut bytes = loop {
+        match input.fill_buf() {
+            Ok([]) => return Err(invalid()),
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(invalid()),
+        }
+    };
+    if bytes.len() < SIZE_BYTES + H::LEN {
+        return header(input, offset);
+    }
+    let available = bytes.len();
+    let result = header(&mut bytes, offset);
+    let consumed = available - bytes.len();
+    input.consume(consumed);
+    result
+}
+
 pub(super) fn header<H: HashKind>(input: &mut impl Read, offset: u64) -> Result<(Entry<H>, u64)> {
     let first = byte(input)?;
     let mut size = u64::from(first & 15);
@@ -79,6 +105,27 @@ pub(super) struct Region<'a> {
     pub file: &'a File,
     pub pos: u64,
     pub end: u64,
+}
+impl Region<'_> {
+    /// Read an offset or size without pulling a body page for every delta hop.
+    pub(super) fn header<H: HashKind>(&mut self) -> Result<(Entry<H>, u64)> {
+        let offset = self.pos;
+        let mut buf = [0; SIZE_BYTES + 32];
+        let n = loop {
+            match self.read(&mut buf) {
+                Ok(0) => return Err(invalid()),
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(invalid()),
+            }
+        };
+        // Continue a short pread at its exact end. Only advance the caller
+        // past the parsed bytes, not into the compressed stream.
+        let mut prefix = &buf[..n];
+        let result = header(&mut (&mut prefix).chain(&mut *self), offset);
+        self.pos -= prefix.len() as u64;
+        result
+    }
 }
 impl Read for Region<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -505,7 +552,7 @@ fn boundary_entry<H: HashKind>(
     requested: bool,
     state: &mut Option<zlib_rs::Inflate>,
 ) -> Result<Entry<H>> {
-    let (entry, size) = header::<H>(&mut input, pos)?;
+    let (entry, size) = buffered_header::<H>(&mut input, pos)?;
     // A forward REF can reach a later target before its ordered turn.
     if requested && !matches!(entry, Entry::Whole(_)) {
         delta_size(input, size, state)?;
@@ -820,7 +867,7 @@ impl<H: HashKind> ObjectStore<H> {
                 _ => (),
             }
             let mut input = window.cursor(idx.checksum, Region { file, pos, end });
-            let (entry, size) = header(&mut input, pos)?;
+            let (entry, size) = buffered_header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
                     if output.is_none() {

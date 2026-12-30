@@ -310,9 +310,7 @@ impl<H: HashKind> OpenPack<'_, H> {
     }
     /// Queries must not inflate a large whole blob just to announce its size.
     pub fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
-        let mut region = self.region(id)?;
-        let offset = region.pos;
-        let (entry, size) = pack::header::<H>(&mut region, offset)?;
+        let (entry, size) = self.region(id)?.header::<H>()?;
         if let Entry::Whole(kind) = entry {
             return Ok((kind, size));
         }
@@ -326,8 +324,7 @@ impl<H: HashKind> OpenPack<'_, H> {
     fn decode(mut region: Region<'_>, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
         let mut chain = Vec::new();
         let kind = loop {
-            let offset = region.pos;
-            let (entry, size) = pack::header::<H>(&mut region, offset)?;
+            let (entry, size) = region.header::<H>()?;
             match entry {
                 Entry::Whole(kind) => {
                     pack::inflate(&mut region, size, out)?;
@@ -355,11 +352,11 @@ impl<H: HashKind> OpenPack<'_, H> {
     }
     /// Stream whole entries directly; only bounded window objects can be deltas.
     pub fn copy_blob(&mut self, id: &Id<H>, out: &mut impl Write) -> Result<u64> {
-        let mut region = self.region(id)?;
-        let offset = region.pos;
-        let (entry, size) = pack::header::<H>(&mut region, offset)?;
+        let mut input = BufReader::new(self.region(id)?);
+        let offset = input.get_ref().pos;
+        let (entry, size) = pack::buffered_header::<H>(&mut input, offset)?;
         if matches!(entry, Entry::Whole(ObjectKind::Blob)) {
-            let n = io::copy(&mut Decoder::new(BufReader::new(region)).take(size), out).map_err(failure)?;
+            let n = io::copy(&mut Decoder::new(input).take(size), out).map_err(failure)?;
             if n != size {
                 return Err(invalid());
             }
@@ -396,16 +393,17 @@ impl<H: HashKind> OpenPack<'_, H> {
                 std::mem::replace(&mut loose, self.store.transaction()).commit()?;
                 staged = 0;
             }
-            let mut region = Region { file, pos, end: self.out.pos };
-            let (entry, size) = pack::header::<H>(&mut region, pos)?;
+            let mut input = BufReader::new(Region { file, pos, end: self.out.pos });
+            let (entry, size) = pack::buffered_header::<H>(&mut input, pos)?;
             if let Entry::Whole(kind) = entry {
-                let mut decoder = Decoder::new(BufReader::new(region));
+                let mut decoder = Decoder::new(input);
                 loose.write_stream(kind, size, &mut decoder, Some(id))?;
                 // Reading exactly the advertised size need not consume the zlib trailer.
                 if decoder.read(&mut [0]).map_err(failure)? != 0 {
                     return Err(invalid());
                 }
             } else {
+                let mut region = input.into_inner();
                 region.pos = pos;
                 let kind = Self::decode(region, &id, &mut data)?;
                 if loose.write(kind, &data)? != id {

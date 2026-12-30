@@ -1,10 +1,10 @@
 use super::{
     ObjectStore, loose_path,
-    pack::{self, Entry, Region},
+    pack::{Entry, Region},
 };
 use fori_core::{Error, HashKind, Id, Reason, Result};
 use std::fs::{self, File};
-use std::io::{self, BufReader};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 
 impl<H: HashKind> ObjectStore<H> {
@@ -66,7 +66,7 @@ impl<H: HashKind> ObjectStore<H> {
                         .checked_sub(H::LEN as u64)
                         .ok_or_else(bad)?,
                 };
-                let (entry, _) = pack::header(&mut BufReader::new(Region { file: &file, pos, end }), pos)?;
+                let (entry, _) = Region { file: &file, pos, end }.header::<H>()?;
                 let base = match entry {
                     Entry::Whole(_) => Id::null(),
                     Entry::Ref(id) => id,
