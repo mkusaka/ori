@@ -5,11 +5,11 @@
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
 --pathspec-from-file=<file> --no-pathspec-from-file|read pathspecs from file or stdin
 --pathspec-file-nul --no-pathspec-file-nul|read NUL-separated pathspecs
--m --message <text>|append a message paragraph
--F --file <file>|read the commit message
+-m --message <text> --no-message|append or clear message paragraphs
+-F --file <file> --no-file|read the commit message
 -C --reuse-message <commit>|reuse message and authorship
 -c --reedit-message <commit>|reuse and edit a message
--t --template <file>|start with a message template
+-t --template <file> --no-template|start with a message template
 -e --edit --no-edit|control the message editor
 --amend|replace the current tip
 --fixup=<commit> --squash=<commit>|prepare an autosquash commit

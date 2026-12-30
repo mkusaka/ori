@@ -48,7 +48,7 @@ pub(super) struct Options {
     pub(super) include_status: bool,
     pub(super) verbose: u8,
     pub(super) cleanup: Cleanup,
-    pub(super) template: Option<OsString>,
+    pub(super) template: Option<PathBuf>,
     pub(super) supplied: bool,
     pub(super) paths: Vec<OsString>,
     pub(super) include: bool,
@@ -83,6 +83,33 @@ pub(super) enum Signing {
 }
 
 impl Options {
+    fn filename(&mut self, ctx: &Context<'_>, template: bool, raw: &[u8]) -> Result<()> {
+        let optional = raw.strip_prefix(b":(optional)");
+        let name = OsStr::from_bytes(optional.unwrap_or(raw));
+        if name.is_empty() {
+            if optional.is_some() {
+                return Err(Error::invalid("empty optional commit filename"));
+            }
+            if template {
+                // Explicitly cleared, not a request to use commit.template.
+                self.template = Some(PathBuf::new());
+            } else {
+                self.file = None;
+            }
+            return Ok(());
+        }
+        let path = if name == "-" { ctx.root()? } else { &ctx.cwd }.join(name);
+        if optional.is_some() && !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            return Ok(());
+        }
+        if template {
+            self.template = Some(path);
+        } else {
+            self.file = Some(if name == "-" { "-".into() } else { path });
+        }
+        Ok(())
+    }
+
     pub(super) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
         let mut path_file = crate::add::PathFile::default();
         let mut opts =
@@ -102,7 +129,8 @@ impl Options {
                 option if opts.patch_settings.option(option, &mut iter)? => (),
                 b"--pathspec-file-nul" | b"--no-pathspec-file-nul" => path_file.nul = flag == b"--pathspec-file-nul",
                 // Negating OPTION_FILENAME keeps a previous source; an empty value clears it.
-                b"--no-pathspec-from-file" => (),
+                b"--no-pathspec-from-file" | b"--no-file" | b"--no-template" => (),
+                b"--no-message" => opts.message = None,
                 b"--pathspec-from-file" => {
                     let Some(value) = iter.next() else {
                         eprintln!("error: option `pathspec-from-file' requires a value");
@@ -118,7 +146,12 @@ impl Options {
                         && let Some(end) = name.iter().position(|&b| b == b'=')
                         && matches!(
                             &name[..end],
-                            b"pathspec-file-nul" | b"no-pathspec-file-nul" | b"no-pathspec-from-file"
+                            b"pathspec-file-nul"
+                                | b"no-pathspec-file-nul"
+                                | b"no-pathspec-from-file"
+                                | b"no-file"
+                                | b"no-template"
+                                | b"no-message"
                         ) =>
                 {
                     crate::options::no_value(&name[..end], true)?;
@@ -152,7 +185,9 @@ impl Options {
                             | b"--date"
                             | b"--reuse-message"
                             | b"--reedit-message"
+                            | b"--file"
                             | b"--template"
+                            | b"--message"
                             | b"--fixup"
                             | b"--squash"
                             | b"--trailer"
@@ -164,11 +199,16 @@ impl Options {
                     let value = match parts.next() {
                         Some(value) => OsStr::from_bytes(value).to_owned(),
                         None => {
-                            let Some(value) = iter.next() else { return Ok(None) };
+                            let Some(value) = iter.next() else {
+                                eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(&key[2..]));
+                                return Ok(None);
+                            };
                             value.clone()
                         }
                     };
                     match key {
+                        b"--message" => opts.append(value.as_bytes()),
+                        b"--file" | b"--template" => opts.filename(ctx, key == b"--template", value.as_bytes())?,
                         b"--author" => opts.author = Some(value),
                         b"--date" => opts.date = Some(value),
                         b"--fixup" | b"--squash" => {
@@ -194,7 +234,6 @@ impl Options {
                             }
                             opts.trailers.push(value.as_bytes().to_vec());
                         }
-                        b"--template" => opts.template = Some(value),
                         _ => {
                             reedit = key == b"--reedit-message";
                             opts.reuse = Some(value);
@@ -208,12 +247,6 @@ impl Options {
                 arg if arg.starts_with(b"--gpg-sign=") => {
                     opts.signing = Signing::Key(arg.strip_prefix(b"--gpg-sign=").unwrap_or_default().to_vec());
                 }
-                arg if arg.starts_with(b"--message=") => {
-                    opts.append(arg.strip_prefix(b"--message=").unwrap_or_default())
-                }
-                arg if arg.starts_with(b"--file=") => {
-                    opts.file = Some(OsStr::from_bytes(arg.strip_prefix(b"--file=").unwrap_or_default()).into());
-                }
                 b"--amend" => opts.amend = true,
                 b"--no-post-rewrite" => opts.skip_rewrite_hook = true,
                 b"--post-rewrite" => opts.skip_rewrite_hook = false,
@@ -221,10 +254,6 @@ impl Options {
                 b"--quiet" => opts.quiet = true,
                 b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),
                 b"--no-verbose" => verbose = Some(0),
-                b"--message" => {
-                    opts.append(iter.next().ok_or_else(|| Error::invalid("missing commit message"))?.as_bytes())
-                }
-                b"--file" => opts.file = Some(iter.next().ok_or_else(|| Error::invalid("missing file"))?.into()),
                 b"--" => {
                     opts.paths.extend(iter.cloned());
                     break;
@@ -251,7 +280,10 @@ impl Options {
                             b'e' => editing = Some(true),
                             b'm' | b'F' | b'C' | b'c' | b't' => {
                                 let value = if tail.is_empty() {
-                                    let Some(value) = iter.next() else { return Ok(None) };
+                                    let Some(value) = iter.next() else {
+                                        eprintln!("error: switch `{}' requires a value", char::from(opt));
+                                        return Ok(None);
+                                    };
                                     value.as_bytes()
                                 } else {
                                     tail
@@ -262,8 +294,7 @@ impl Options {
                                         reedit = opt == b'c';
                                         opts.reuse = Some(OsStr::from_bytes(value).to_owned());
                                     }
-                                    b't' => opts.template = Some(OsStr::from_bytes(value).to_owned()),
-                                    _ => opts.file = Some(OsStr::from_bytes(value).into()),
+                                    _ => opts.filename(ctx, opt == b't', value)?,
                                 }
                                 break;
                             }
@@ -487,15 +518,14 @@ impl Options {
         Ok(Some(text))
     }
 
-    pub(super) fn read(&self, ctx: &Context<'_>) -> Result<Vec<u8>> {
+    pub(super) fn read(&self) -> Result<Vec<u8>> {
         let mut bytes = if let Some(file) = &self.file {
             if file == std::path::Path::new("-") {
                 let mut bytes = Vec::new();
                 io::stdin().lock().read_to_end(&mut bytes).map_err(|e| Error::io("read", "stdin", e))?;
                 bytes
             } else {
-                let path = ctx.cwd.join(file);
-                fs::read(&path).map_err(|e| Error::io("read", path, e))?
+                fs::read(file).map_err(|e| Error::io("read", file, e))?
             }
         } else {
             self.message.clone().unwrap_or_default()

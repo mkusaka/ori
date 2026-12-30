@@ -85,7 +85,7 @@ pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<
         std::path::PathBuf::from(std::env::var_os("HOME").ok_or_else(|| Error::invalid("missing home directory"))?)
             .join(OsStr::from_bytes(rest))
     } else {
-        ctx.cwd.join(OsStr::from_bytes(name))
+        ctx.root()?.join(OsStr::from_bytes(name))
     };
     match crate::effects::message::Message::budget().file(&path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -159,8 +159,7 @@ pub(crate) fn untouched(message: &[u8], template: &[u8], comment: Option<&[u8]>)
 
 pub(super) struct Editor {
     program: OsString,
-    prefix: Vec<u8>,
-    pub(super) template: Option<Vec<u8>>,
+    pub(super) prefix: Vec<u8>,
 }
 impl Editor {
     pub(super) fn prepare(ctx: &Context<'_>, opts: &Options) -> Result<Option<Self>> {
@@ -169,15 +168,7 @@ impl Editor {
         }
         let program =
             crate::var::editor(&ctx.repo.config).ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
-        let mut template = None;
-        if !opts.supplied
-            && opts.reuse.is_none()
-            && let Some(raw) =
-                opts.template.as_deref().map(OsStr::as_bytes).or_else(|| ctx.repo.config.get("commit.template"))
-        {
-            template = read_template(ctx, raw)?;
-        }
-        Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec(), template }))
+        Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec() }))
     }
     pub(super) fn set_prefix(&mut self, ch: u8, status: &mut [u8]) {
         if self.prefix == [ch] {
@@ -319,18 +310,5 @@ impl Editor {
         let status = fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?;
         fori_core::child::report_signal(&self.program, status);
         Ok(status.success())
-    }
-    pub(super) fn cleanup(&self, message: &mut Vec<u8>, opts: &Options) -> bool {
-        let mode = opts.cleanup;
-        if mode == Cleanup::Scissors || opts.verbose > 0 {
-            message.truncate(cut_at(message, &self.prefix));
-        }
-        if mode == Cleanup::Verbatim {
-            return false;
-        }
-        let comment = (mode == Cleanup::Strip).then_some(self.prefix.as_slice());
-        let draft = std::mem::take(message);
-        strip(&draft, comment, message);
-        self.template.as_ref().is_some_and(|template| untouched(message, template, comment))
     }
 }

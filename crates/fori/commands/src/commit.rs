@@ -511,11 +511,16 @@ fn record<H: HashKind>(
     if merge_message && !squash {
         reused = Some(crate::effects::message::Message::merge_text(ctx)?);
     }
-    if reused.is_some()
-        && let Some(editor) = &mut editor
-    {
-        editor.template = None;
-    }
+    // A template supplies the draft and hook source even with --no-edit.
+    let template = if reused.is_some() || opts.supplied || opts.reuse.is_some() {
+        None
+    } else if let Some(path) = &opts.template {
+        if path.as_os_str().is_empty() { None } else { Some(crate::effects::message::Message::budget().file(path)?) }
+    } else if let Some(raw) = ctx.repo.config.get("commit.template") {
+        read_template(ctx, raw)?
+    } else {
+        None
+    };
     if let Some(rev) = &opts.reuse {
         let spec = [rev.as_bytes(), b"^{commit}"].concat();
         let source = revision::resolve::<H>(ctx, &spec)?;
@@ -596,8 +601,8 @@ fn record<H: HashKind>(
         current.as_ref().map(|c| c.tree)
     };
     let author_env = author_environment(&author)?;
-    if automatic && reused.is_none() && editor.as_ref().is_some_and(|e| e.template.is_none()) {
-        reused = Some(opts.read(ctx)?);
+    if automatic && reused.is_none() && editor.is_some() && template.is_none() {
+        reused = Some(opts.read()?);
     }
     // Prepare optional status text before reserving either index: unsupported
     // display modes must not be discovered after a hook or object write.
@@ -661,9 +666,9 @@ fn record<H: HashKind>(
     }
     let mut message = match reused {
         Some(text) => text,
-        None => match editor.as_ref().and_then(|e| e.template.as_ref()) {
+        None => match &template {
             Some(template) => template.clone(),
-            None => opts.read(ctx)?,
+            None => opts.read()?,
         },
     };
     if !prefix.is_empty() {
@@ -728,7 +733,7 @@ fn record<H: HashKind>(
         None if opts.supplied => Hook::PrepareMessage(index, message_arg),
         None if squash => Hook::SquashMessage(index, message_arg),
         None if merge_message => Hook::ResolutionMessage(index, message_arg),
-        None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
+        None => Hook::Draft(index, message_arg, template.is_some()),
     };
     if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {
         return Ok(ExitStatus::Failure);
@@ -746,19 +751,28 @@ fn record<H: HashKind>(
         lock.seal_edit()?;
     }
     let mut message = draft.read()?;
-    if let Some(editor) = &editor
-        && editor.cleanup(&mut message, opts)
-        && !opts.allow_empty_message
-    {
-        let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
-        return Ok(ExitStatus::Failure);
+    if let Some(editor) = editor {
+        if opts.cleanup == message::Cleanup::Scissors || opts.verbose > 0 {
+            message.truncate(cut_at(&message, &editor.prefix));
+        }
+        if opts.cleanup == message::Cleanup::Strip {
+            strip_prefix = Some(editor.prefix);
+        }
     }
     if message.contains(&0) {
         return Err(Error::invalid("NUL in commit message"));
     }
-    if editor.is_none() && opts.cleanup != message::Cleanup::Verbatim {
+    if opts.cleanup != message::Cleanup::Verbatim {
         let raw = std::mem::take(&mut message);
         crate::config::editor::strip(&raw, strip_prefix.as_deref(), &mut message);
+        if !opts.allow_empty_message
+            && let Some(initial) = &template
+            && !initial.is_empty()
+            && untouched(&message, initial, strip_prefix.as_deref())
+        {
+            let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
+            return Ok(ExitStatus::Failure);
+        }
     }
     if !opts.allow_empty_message
         && (message.is_empty() || opts.cleanup != message::Cleanup::Verbatim)

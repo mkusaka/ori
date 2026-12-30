@@ -606,6 +606,107 @@ def replay_gitlink(action, advice):
     return run
 
 
+def commit_draft_setup(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.setup('config', 'commit.template', 'config')
+    r.setup('config', 'commit.status', 'false')
+    for name in ('config', 'message', 'draft', 'sub/config', 'sub/draft', 'sub/message', '~/literal'):
+        r.write(name, name.encode()+b'\n')
+    r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+printf '%s\\n' "$2" >.git/origin
+cp "$1" .git/initial
+''').chmod(0o755)
+    r.env['GIT_EDITOR'] = '''sh -c 'echo edited >>"$1"' -'''
+
+
+def commit_filename(mode):
+    def run(r):
+        commit_draft_setup(r)
+        missing = ':(optional)missing'
+        present = ':(optional)message'
+        if mode.startswith('sub-'):
+            r.cwd = r.root/'sub'
+        if mode in ('stdin-present', 'literal-dash', 'sub-dash'):
+            (r.root/'-').write_bytes(b'literal\n')
+        if mode == 'sub-dash':
+            r.write('-', b'wrong\n')
+        args, source, initial, edit = {
+            'missing': (['-F', missing], 'template', 'config', True),
+            'attached': (['-F'+present], 'message', 'message', False),
+            'long': (['--file='+present], 'message', 'message', False),
+            'repeat': (['--file', 'message', '-F', missing], 'message', 'message', False),
+            'negate': (['-Fmessage', '--no-file'], 'message', 'message', False),
+            'clear': (['-Fmessage', '--file='], 'template', 'config', True),
+            'clear-text': (['-Fmessage', '--file=', '-m', 'chosen'], 'message', 'chosen', False),
+            'reset': (['-mold', '-msecond', '--no-message'], 'template', 'config', True),
+            'reset-text': (['--message=old', '--no-message', '-mnew', '--message', 'more'],
+                           'message', 'new\n\nmore', False),
+            'reset-file': (['-mold', '--no-message', '-Fmessage'], 'message', 'message', False),
+            'optional-text': (['--file='+missing, '-mchosen'], 'message', 'chosen', False),
+            'edited-file': (['-eF'+present], 'message', 'message', True),
+            'template-config': (['-t', missing], 'template', 'config', True),
+            'template-repeat': (['-tdraft', '--template='+missing], 'template', 'draft', True),
+            'template-negate': (['-tdraft', '--no-template'], 'template', 'draft', True),
+            'template-clear': (['-tdraft', '--template='], '', '', True),
+            'template-override': (['--template', present], 'template', 'message', True),
+            'template-literal': (['-t', '~/literal'], 'template', '~/literal', True),
+            'template-ignored': (['-t', 'missing', '-mchosen'], 'message', 'chosen', False),
+            'stdin-present': (['-F:(optional)-'], 'message', 'stdin', False),
+            'stdin-absent': (['-F:(optional)-'], 'template', 'config', True),
+            'literal-dash': (['-F', './-'], 'message', 'literal', False),
+            'sub-config': (['--no-template'], 'template', 'config', True),
+            'sub-dash': (['-t', '-'], 'template', 'literal', True),
+            'sub-file': (['--file', present], 'message', 'sub/message', False),
+            'sub-template': (['-t', 'draft'], 'template', 'sub/draft', True),
+            'sub-fallback': (['--template='+missing], 'template', 'config', True),
+        }[mode]
+        yield step('commit', '--allow-empty', *args, data=b'stdin\n')
+        draft = (initial+'\n').encode() if initial else b''
+        assert (r.root/'.git/origin').read_bytes() == source.encode()+b'\n'
+        assert (r.root/'.git/initial').read_bytes() == draft
+        assert r.setup('log', '-1', '--format=%B') == draft+(b'edited\n' if edit else b'')+b'\n'
+    return run
+
+
+def commit_unedited_template(mode):
+    def run(r):
+        commit_draft_setup(r)
+        r.env['GIT_EDITOR'] = 'false'
+        original = b'title  \n' if mode == 'signoff-only' else b'title  \n\n# note\n'
+        r.write('draft', original)
+        args = {'unchanged': [], 'allow': ['--allow-empty-message'], 'verbatim': ['--cleanup=verbatim'],
+                'strip': ['--cleanup=strip'], 'hook': [], 'signoff': ['-s'], 'signoff-only': ['-s']}[mode]
+        if mode == 'hook':
+            r.write('.git/hooks/commit-msg', b'#!/bin/sh\necho added >>"$1"\n').chmod(0o755)
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('commit', '--allow-empty', '--no-edit', '-t', 'draft', *args)
+        assert (r.root/'.git/origin').read_bytes() == b'template\n'
+        initial = original
+        if mode.startswith('signoff'):
+            initial = b'title  \n\nSigned-off-by: Test <test@example.org>\n'
+            if mode == 'signoff':
+                initial += b'\n# note\n'
+        assert (r.root/'.git/initial').read_bytes() == initial
+        if mode in ('allow', 'verbatim', 'hook', 'signoff'):
+            expected = initial if mode == 'verbatim' else initial.replace(b'title  ', b'title')
+            assert r.setup('log', '-1', '--format=%B') == expected+(b'added\n' if mode == 'hook' else b'')+b'\n'
+        else:
+            assert r.setup('rev-parse', 'HEAD') == before
+    return run
+
+
+def commit_filename_errors(r):
+    commit_draft_setup(r)
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    before = r.state(raw=True)
+    for flag in ('--file', '--template', '--message', '-m', '-t', '-F', '--no-file=x', '--no-template=x', '--no-message=x'):
+        yield step('commit', '--allow-empty', flag)
+        assert r.state(raw=True) == before
+    for flag in ('--no-file', '--file=:(optional)missing'):
+        yield step('commit', '--allow-empty', '-Fmessage', flag, '-mconflict')
+        assert r.state(raw=True) == before
+
+
 def commit_scope(r):
     import os
     # Keep the original stat entries older than the index on both sides.
@@ -6248,6 +6349,14 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
              'negated', 'present', 'separate', 'retain', 'retain-negated', 'replace', 'nul', 'cancel-nul', 'explicit',
              'include', 'cancel-include', 'cancel-only', 'all', 'cancel-all', 'amend', 'allow-empty', 'stdin', 'optional-stdin')},
          'sequence.commit-source-errors': commit_source_errors,
+         **{'sequence.commit-filename-'+k: commit_filename(k) for k in ('missing', 'attached', 'long', 'repeat',
+             'negate', 'clear', 'clear-text', 'reset', 'reset-text', 'reset-file', 'optional-text', 'edited-file',
+             'template-config', 'template-repeat', 'template-negate', 'template-clear', 'template-override',
+             'template-literal', 'template-ignored', 'stdin-present', 'stdin-absent', 'literal-dash', 'sub-config',
+             'sub-dash', 'sub-file', 'sub-template', 'sub-fallback')},
+         **{'sequence.commit-noedit-'+k: commit_unedited_template(k) for k in ('unchanged', 'allow', 'verbatim',
+             'strip', 'hook', 'signoff', 'signoff-only')},
+         'sequence.commit-filename-errors': commit_filename_errors,
          **{'sequence.commit-source-preview-'+k: commit_source_preview(k) for k in ('only', 'staged', 'selected', 'cleared')},
          'sequence.commit-partial-merge': commit_partial_pending('merge'),
          'sequence.commit-partial-pick': commit_partial_pending('cherry-pick'),
