@@ -7,6 +7,7 @@ mod dirty;
 mod encode;
 pub(super) mod evidence;
 mod expand;
+mod extension;
 mod frame;
 mod fsmn;
 pub(super) mod marker;
@@ -77,22 +78,7 @@ impl Monitor {
         dirty::copy(&self.dirty, words, src, dst, len);
     }
     pub(super) fn write(&self, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
-        out.extend_from_slice(b"FSMN");
-        let size = out.len();
-        out.extend_from_slice(&[0; 4]);
-        let payload = out.len();
-        out.extend_from_slice(&2u32.to_be_bytes());
-        out.extend_from_slice(&self.token);
-        out.push(0);
-        let bitmap = out.len();
-        out.extend_from_slice(&[0; 4]);
-        let start = out.len();
-        write(out, dirty)?;
-        for (at, from) in [(bitmap, start), (size, payload)] {
-            let len = u32::try_from(out.len() - from).map_err(|_| bad())?;
-            out.get_mut(at..from).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
-        }
-        Ok(())
+        extension::write(out, &self.token, dirty, u32::to_be_bytes, u64::to_be_bytes).ok_or_else(bad)
     }
 }
 
@@ -302,6 +288,32 @@ mod tests {
                 assert_eq!(set(&output, i), expected, "src={src} dst={dst} len={len} i={i}");
             }
             assert_ne!(output.last(), Some(&0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_writer_counts_only_its_payload_and_uses_relocated_dirty_bits() -> Result<()> {
+        let mut legacy = 1u32.to_be_bytes().to_vec();
+        legacy.extend_from_slice(&1234u64.to_be_bytes());
+        legacy.extend_from_slice(&20u32.to_be_bytes());
+        write(&mut legacy, &[])?;
+        for monitor in [Monitor::parse(&legacy, 0)?, Monitor::baseline(b"", 0)?, Monitor::baseline(b"\xffnew", 0)?] {
+            let mut out = b"odd".to_vec();
+            monitor.write(&mut out, &[0, 2, 0])?;
+            let mut expected = b"oddFSMN".to_vec();
+            // A zero run and one literal share a marker: 12 framing bytes + 16 bytes.
+            expected.extend_from_slice(&(37 + monitor.token.len() as u32).to_be_bytes());
+            expected.extend_from_slice(&2u32.to_be_bytes());
+            expected.extend_from_slice(&monitor.token);
+            expected.push(0);
+            expected.extend_from_slice(&28u32.to_be_bytes());
+            write(&mut expected, &[0, 2])?;
+            assert_eq!(out, expected);
+            let parsed = Monitor::parse(&out[11..], 66)?;
+            assert_eq!(parsed.version, 2);
+            assert_eq!(parsed.token, monitor.token);
+            assert_eq!(parsed.dirty, [0, 2]);
         }
         Ok(())
     }

@@ -222,10 +222,12 @@ fn finish(out: &mut Vec<u8>, size: usize, start: usize, length: [u8; 4], trailer
         forall|n: u32| #[trigger] field.requires((n,)),
         forall|n: u32, b: [u8; 4]| #[trigger] field.ensures((n,), b) ==> be(b@, 0) == n,
     ensures ret is None ==> final(out)@ == old(out)@,
+        final(out)@.len() >= old(out)@.len(),
         ret is Some ==> final(out)@.take(old(out)@.len() as int) == old(out)@,
         exists|w: Seq<u64>| #[trigger] stream::trimmed(input@, w) &&
             (ret is Some <==> stream::bits(w) <= u32::MAX) &&
-            (ret is Some ==> frame(final(out)@.skip(old(out)@.len() as int), w)),
+            (ret is Some ==> frame(final(out)@.skip(old(out)@.len() as int), w) &&
+                final(out)@.len() - old(out)@.len() <= 20 + 16 * w.len()),
 ))]
 #[inline]
 pub(super) fn write(

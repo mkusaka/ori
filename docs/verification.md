@@ -1608,6 +1608,26 @@ conversions and successful allocation. It does not check timestamp decimal
 formatting, the source of the entry count, the outer extension directory,
 or whether a monitor's token is current.
 
+### F63 — file monitor writer and payload round trip (F60 runner)
+
+`compat/verify/fori_ewah.rs` also imports `index/src/bitmap/{extension,fsmn}.rs`.
+`Monitor::write` calls `extension::write` with the current token and the
+relocated dirty words. The writer appends `FSMN`, the payload size, version 2,
+the exact token, a NUL, the bitmap size and the F60 frame. The outer size
+excludes the tag and its own field; the inner size counts the frame in bytes.
+Both are checked before conversion. Success preserves any existing prefix;
+on failure the writer restores the original byte sequence.
+
+F60 now exposes its size bound: at most 20 bytes plus 16 per trimmed word.
+For NUL-free tokens within the 65,535-byte baseline limit and a trimmed bit
+count fitting both `u32` and the supplied entry limit, the harness proves the
+writer succeeds. It passes the appended payload to F62's production parser
+and checks recovery of the exact opaque token and trimmed dirty words.
+The size cap is a sufficient condition for this proof, not a new restriction
+on tokens read from disk. F60 and F62's conversion, search and allocation
+assumptions still apply. This does not establish the origin of the dirty
+bits, outer index publication or rollback of filesystem writes.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

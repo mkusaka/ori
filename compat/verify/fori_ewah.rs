@@ -1,4 +1,4 @@
-//! F60–61: serialization and exact recovery of split and monitor bitmaps.
+//! F60–61 and F63: exact recovery of split and monitor bitmaps and FSMN extensions.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/bitmap/marker.rs"]
 mod marker;
@@ -12,6 +12,10 @@ mod expand;
 mod encode;
 #[path = "../../crates/fori/index/src/bitmap/decode.rs"]
 mod decode;
+#[path = "../../crates/fori/index/src/bitmap/fsmn.rs"]
+mod fsmn;
+#[path = "../../crates/fori/index/src/bitmap/extension.rs"]
+mod extension;
 use vstd::prelude::*;
 verus! {
 // Walk the writer's groups in the same direction as the independent reader.
@@ -167,5 +171,95 @@ fn round_trip(input: &[u64], suffix: &[u8], limit: usize,
     assert(result is Some <==> bits <= limit);
     assert(result is Some ==> (result->Some_0)@ == words@);
     result
+}
+
+proof fn payload(s: Seq<u8>, token: Seq<u8>, words: Seq<u64>, count: usize)
+    requires extension::wire(s, token, words),
+        forall|i: int| 0 <= i < token.len() ==> #[trigger] token[i] != 0,
+        stream::bits(words) <= count, words.len() == (stream::bits(words) + 63) / 64,
+        stream::bits(words) % 64 == 0 || words.last() >> (stream::bits(words) % 64) == 0,
+    ensures ({
+        let at = 5 + token.len() as int;
+        let p = s.skip(8);
+        let body = p.skip(at + 4);
+        &&& frame::be(p, 0) == 2
+        &&& fsmn::valid(p, at, count)
+        &&& p.subrange(4, at-1) == token
+        &&& decode::unpack(body.subrange(8, decode::end(body))) == words
+    }),
+{
+    let at = 5 + token.len() as int;
+    let p = s.skip(8);
+    let body = p.skip(at + 4);
+    assert(frame::be(p, 0) == frame::be(s, 8));
+    assert(p.subrange(4, at-1) =~= token);
+    assert(p.skip(4)[at-5] == 0);
+    assert forall|i: int| 0 <= i < token.len() implies #[trigger] p.skip(4)[i] != 0 by {
+        assert(p.skip(4)[i] == p.subrange(4, at-1)[i]);
+    }
+    assert(frame::be(p, at) == frame::be(s, at+8));
+    assert(body =~= s.skip(at + 12));
+    followed_by(body, Seq::empty(), words, count);
+    assert(body + Seq::empty() =~= body);
+}
+
+fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
+    find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
+    read: impl Fn(&[u8]) -> Option<u64>)
+    requires fsmn::valid(data@, 5 + token.len() as int, count),
+        data@.subrange(4, 4 + token.len() as int) == token@,
+        frame::be(data@, 0) == 2,
+        ({ let b = data@.skip(9 + token.len() as int);
+           decode::unpack(b.subrange(8, decode::end(b))) == words@ }),
+        forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
+        forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
+        forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
+{
+    let result = fsmn::parse(data, count, find, trailer, read);
+    assert(result is Ok);
+    let (t, decoded) = result.ok().unwrap();
+    assert(decoded@ == words@);
+    assert(match t { fsmn::Token::Opaque(b) => b@ == token@, _ => false });
+}
+
+// Exercise the production writer and reader for any baseline token and
+// representable dirty bitmap, with an arbitrary pre-existing output prefix.
+fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize,
+    field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
+    find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
+    read: impl Fn(&[u8]) -> Option<u64>)
+    requires token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
+        forall|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) ==>
+            stream::bits(w) <= u32::MAX && stream::bits(w) <= count,
+        forall|w: u64| #[trigger] bytes.requires((w,)),
+        forall|w: u64, b: [u8; 8]| #[trigger] bytes.ensures((w,), b) ==> expand::value(b@) == w,
+        forall|n: u32| #[trigger] field.requires((n,)),
+        forall|n: u32, b: [u8; 4]| #[trigger] field.ensures((n,), b) ==> frame::be(b@, 0) == n,
+        forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
+        forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
+        forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
+{
+    let words = stream::trim(dirty);
+    let bits = stream::length(words).unwrap();
+    let base = out.len();
+    let written = extension::write(&mut out, token, dirty, field, bytes);
+    proof {
+        let s = out@.skip(base as int);
+        let w = choose|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) &&
+            (written is Some ==> extension::wire(s, token@, w)) &&
+            (written is None ==> extension::oversized(token@, w));
+        unique(dirty@, w, words@);
+        if bits % 64 != 0 { assert(bits % 64 == bits - (words.len() - 1) * 64); }
+        assert(w.len() == (bits + 63) / 64);
+        assert(!extension::oversized(token@, w));
+        assert(written is Some);
+        payload(s, token@, w, count);
+    }
+    let end = out.len();
+    assert(base + 8 <= end);
+    let (_, data) = out.as_slice().split_at(base + 8);
+    assert(data@ =~= out@.skip(base as int).skip(8));
+    assert(fsmn::valid(data@, 5 + token.len() as int, count));
+    recover(data, token, words, count, find, trailer, read);
 }
 }

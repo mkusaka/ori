@@ -109,6 +109,7 @@ MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
+INDEX_FSMN_WRITE = "crates/fori/index/src/bitmap/extension.rs"
 INDEX_EWAH_READ = "crates/fori/index/src/bitmap/decode.rs"
 INDEX_EWAH = "crates/fori/index/src/bitmap/encode.rs"
 INDEX_STREAM = "crates/fori/index/src/bitmap/stream.rs"
@@ -1332,6 +1333,21 @@ PROOFS = [
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    *data = &[]; Some(out)", "postcondition not satisfied"),
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; v.push(0); Some(v)", "postcondition not satisfied"),
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; if v.len() > 1 { v[1] = v[0]; } Some(v)", "postcondition not satisfied"),
+        # F63: FSMN header, version, nested byte lengths and rollback.
+        ("header", INDEX_FSMN_WRITE, "let fixed = [b'F'", "let fixed = [b'M'", "assertion failed"),
+        ("header", INDEX_FSMN_WRITE, "0, 0, 0, 2];", "0, 0, 0, 1];", "assertion failed"),
+        ("header", INDEX_FSMN_WRITE, "let tail = [0; 5];", "let tail = [0; 4];", "assertion failed"),
+        ("header", INDEX_FSMN_WRITE, "out.extend_from_slice(token);", "", "postcondition not satisfied"),
+        ("header", INDEX_FSMN_WRITE, "out.extend_from_slice(&tail);", "out.extend_from_slice(&tail); out.push(0);", "postcondition not satisfied"),
+        ("patch", INDEX_FSMN_WRITE, "u32::try_from(out.len() - start).ok()?", "(out.len() - start) as u32", "postcondition not satisfied"),
+        ("patch", INDEX_FSMN_WRITE, "let b = field(len);", "let b = field(len / 8);", "postcondition not satisfied"),
+        ("patch", INDEX_FSMN_WRITE, "out.get_mut(start - 4..start)", "out.get_mut(0..4)", "assertion failed"),
+        ("finish", INDEX_FSMN_WRITE, "patch(out, base + 8, field)?;", "patch(out, 8, field)?;", "postcondition not satisfied"),
+        ("finish", INDEX_FSMN_WRITE, "patch(out, start, field)?;", "patch(out, base + 8, field)?;", "postcondition not satisfied"),
+        ("write", INDEX_FSMN_WRITE, "header(out, token);", "header(out, &[]);", "assertion failed"),
+        ("write", INDEX_FSMN_WRITE, "let start = out.len();", "let start = base;", "assertion failed"),
+        ("write", INDEX_FSMN_WRITE, "out.truncate(base);", "out.truncate(0);", "postcondition not satisfied"),
+        ("write", INDEX_FSMN_WRITE, "out.truncate(base);", "out.truncate(start);", "postcondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),
