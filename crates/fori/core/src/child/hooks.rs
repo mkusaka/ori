@@ -23,7 +23,7 @@ pub fn hook_exec_error(path: &Path, source: &io::Error) {
 #[derive(Clone, Copy)]
 pub enum HookInput<'a> {
     File(Option<&'a Path>),
-    PrePush(&'a [u8]),
+    Updates(&'a [u8]),
 }
 
 type Feed<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
@@ -46,7 +46,7 @@ fn start<'a>(
     let stdin = match input {
         HookInput::File(Some(path)) => File::open(path).map_err(|e| Error::io("open", path, e))?.into(),
         HookInput::File(None) => Stdio::null(),
-        HookInput::PrePush(bytes) => {
+        HookInput::Updates(bytes) => {
             // Each reader advances independently over the same immutable ref list.
             let (reader, writer) = super::socket_input().map_err(error)?;
             feed = Some(Box::pin(super::feed(Async::new(writer.0).map_err(error)?, bytes)));
@@ -185,6 +185,6 @@ fn pre_push_readers_advance_independently() -> Result<()> {
         command.args(["-c", script]);
         (command, OsStr::new("sh"), false)
     });
-    assert_eq!(parallel_hooks("pre-push", 2, commands, HookInput::PrePush(&bytes))?, 6);
+    assert_eq!(parallel_hooks("pre-push", 2, commands, HookInput::Updates(&bytes))?, 6);
     Ok(())
 }

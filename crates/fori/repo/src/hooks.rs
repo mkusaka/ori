@@ -179,6 +179,43 @@ impl<'a> Hooks<'a> {
     pub fn jobs(&self, event: &str) -> usize {
         self.jobs.get(event.as_bytes()).or_else(|| self.jobs.get(b"".as_slice())).copied().unwrap_or(1)
     }
+    /// Count enabled commands and the actual executable, not disabled entries.
+    pub fn parallel_plan(&self, event: &str, jobs: usize) -> Result<(Option<PathBuf>, usize)> {
+        let traditional = self.find(event);
+        let count = self.explicit_commands(event).count() + usize::from(traditional.is_some());
+        if count.min(jobs) > Self::MAX_ACTIVE {
+            return Err(Error::unsupported("more than 32 concurrent hooks"));
+        }
+        Ok((traditional, count))
+    }
+
+    const MAX_ACTIVE: usize = 32;
+
+    /// A tracking update can happen after the receiver has accepted a push.
+    /// Reject excessive fan-out before contact, not just at hook dispatch.
+    pub fn check_tracking_jobs(repo: &'a Repository) -> Result<()> {
+        let config = &repo.config;
+        if config.raw("hook.jobs").is_none() && config.raw("hook.reference-transaction.jobs").is_none() {
+            return Ok(());
+        }
+        // One traditional executable can join the configured commands.
+        if config
+            .entries()
+            .filter(|(_, key, value)| {
+                key.starts_with(b"hook.") && key.ends_with(b".event") && *value == Some(b"reference-transaction")
+            })
+            .nth(Self::MAX_ACTIVE - 1)
+            .is_some()
+        {
+            let hooks = Self::new(repo)?;
+            let jobs = hooks.jobs("reference-transaction");
+            if jobs > Self::MAX_ACTIVE {
+                hooks.parallel_plan("reference-transaction", jobs)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run these in order before the traditional executable, passing the same arguments and stdin.
     pub fn configured<'s>(&'s self, event: &'s str) -> Result<impl Iterator<Item = &'a OsStr> + 's> {
         // Git's run_commit_hook forces these calls to run serially regardless

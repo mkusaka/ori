@@ -165,7 +165,7 @@ impl Dispatch<'_> {
         };
         let hook_input = match event {
             Hook::Explicit(_, _, file) => Some(child::HookInput::File(file)),
-            Hook::PrePush(_, _, data) => Some(child::HookInput::PrePush(data)),
+            Hook::PrePush(_, _, data) | Hook::Reference(_, data) => Some(child::HookInput::Updates(data)),
             _ => None,
         };
         let prepare_command = |mut cmd: Command| {
@@ -176,11 +176,7 @@ impl Dispatch<'_> {
         if jobs > 1
             && let Some(input) = hook_input
         {
-            let traditional = hooks.find(name);
-            let count = hooks.explicit_commands(name).count() + usize::from(traditional.is_some());
-            if count.min(jobs) > 32 {
-                return Err(fori_core::Error::unsupported("more than 32 concurrent hooks"));
-            }
+            let (traditional, count) = hooks.parallel_plan(name, jobs)?;
             if count == 0 {
                 let outcome =
                     if matches!(event, Hook::Explicit(..)) { explicit_missing(&hooks, name) } else { Outcome::Absent };
@@ -194,7 +190,7 @@ impl Dispatch<'_> {
             });
             let _region = fori_core::trace::region_detail("hook", name, Some(fori_core::trace::Detail::Number(jobs)));
             let status = child::parallel_hooks(name, jobs, commands, input)?;
-            return Ok((if status == 0 { Outcome::Passed } else { Outcome::Veto }, status));
+            return Ok((if veto && status != 0 { Outcome::Veto } else { Outcome::Passed }, status));
         }
         let mut outcome = Outcome::Absent;
         let mut status = 0u8;
@@ -224,12 +220,15 @@ impl Dispatch<'_> {
                 }
                 Err(e) if hook_input.is_some() => {
                     let fori_core::Reason::Io { action, path, source } = e.reason() else { return Err(e) };
-                    if !matches!((&event, *action), (Hook::Explicit(..), "run") | (Hook::PrePush(..), "start")) {
+                    if !matches!(
+                        (&event, *action),
+                        (Hook::Explicit(..), "run") | (Hook::PrePush(..) | Hook::Reference(..), "start")
+                    ) {
                         return Err(e);
                     }
                     child::hook_exec_error(path, source);
                     status |= 1;
-                    outcome = Outcome::Veto;
+                    outcome = if veto { Outcome::Veto } else { Outcome::Passed };
                     return Ok(false);
                 }
                 Err(e) => return Err(e),

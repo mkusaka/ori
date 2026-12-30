@@ -6206,6 +6206,139 @@ def push_upstream_receipts(r):
     assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
 
 
+def transaction_command(r, name, command, parallel=True):
+    r.setup('config', f'hook.{name}.event', 'reference-transaction')
+    r.setup('config', f'hook.{name}.command', command)
+    if parallel:
+        r.setup('config', f'hook.{name}.parallel', 'true')
+
+
+def transaction_reader(r, name, after=':', parallel=True, traditional=False):
+    path = '.git/hooks/reference-transaction' if traditional else 'read-'+name
+    body = (f'#!/bin/sh\necho "$1" >>{name}.phases\n'
+            f'cat >>{name}."$1" || exit 1\n{after}\n')
+    r.write(path, body.encode()).chmod(0o755)
+    if not traditional:
+        transaction_command(r, name, './'+path, parallel)
+
+
+def transaction_rows(r, names, phases, rows):
+    for name in names:
+        assert (r.root / (name+'.phases')).read_text().splitlines() == phases
+        for phase in phases:
+            assert (r.root / (name+'.'+phase)).read_bytes() == rows
+
+
+def push_reference_parallel(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '1')
+    r.setup('config', 'hook.reference-transaction.jobs', '2')
+    # The traditional hook must start in the slot left by the early reader.
+    transaction_reader(r, 'first', '''i=0
+while ! test -f "ready-$1" && test "$i" -lt 200; do
+    sleep 0.02
+    i=$((i+1))
+done
+test -f "ready-$1" || exit 1
+echo "checked $1"''')
+    transaction_command(r, 'early', 'true')
+    transaction_reader(r, 'last', 'touch "ready-$1"', traditional=True)
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    row = b'0'*len(tip)+b' '+tip+b' refs/remotes/origin/topic\n'
+    transaction_rows(r, ('first', 'last'), ['preparing', 'prepared', 'committed'], row)
+    assert r.setup('rev-parse', 'origin/topic').strip() == tip
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic').strip() == tip
+
+
+def push_reference_phase(r, phase):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    transaction_reader(r, 'left', f'test "$1" != {phase} || exit 3')
+    transaction_reader(r, 'right', 'test "$1" != aborted || exit 7')
+    transaction_reader(r, 'tail')
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic').strip() == tip
+    phases = ['preparing']
+    if phase != 'preparing':
+        phases.append('prepared')
+    if phase == 'committed':
+        phases.append('committed')
+        assert r.setup('rev-parse', 'origin/topic').strip() == tip
+    else:
+        phases.append('aborted')
+        assert not r.setup('for-each-ref', 'refs/remotes')
+    row = b'0'*len(tip)+b' '+tip+b' refs/remotes/origin/topic\n'
+    transaction_rows(r, ('left', 'right', 'tail'), phases, row)
+
+
+def push_reference_missing(r, jobs):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', str(jobs))
+    transaction_reader(r, 'first')
+    transaction_command(r, 'missing', './missing-hook')
+    transaction_reader(r, 'skipped')
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    row = b'0'*len(tip)+b' '+tip+b' refs/remotes/origin/topic\n'
+    transaction_rows(r, ('first',), ['preparing', 'aborted'], row)
+    assert not (r.root / 'skipped.phases').exists()
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic').strip() == tip
+
+
+def push_reference_serial(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    transaction_reader(r, 'left', 'echo "left $1" >>order')
+    transaction_reader(r, 'right', 'echo "right $1" >>order', parallel=False)
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    phases = ['preparing', 'prepared', 'committed']
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    row = b'0'*len(tip)+b' '+tip+b' refs/remotes/origin/topic\n'
+    transaction_rows(r, ('left', 'right'), phases, row)
+    assert (r.root / 'order').read_text().splitlines() == [
+        name+' '+phase for phase in phases for name in ('left', 'right')]
+
+
+def push_reference_send(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    transaction_reader(r, 'first')
+    transaction_reader(r, 'disabled', 'exit 9')
+    r.setup('config', 'hook.disabled.enabled', 'false')
+    transaction_reader(r, 'last')
+    yield step('send-pack', '--helper-status', '--remote=origin', '../peer', 'main:topic')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    row = b'0'*len(tip)+b' '+tip+b' refs/remotes/origin/topic\n'
+    transaction_rows(r, ('first', 'last'), ['preparing', 'prepared', 'committed'], row)
+    assert not (r.root / 'disabled.phases').exists()
+    assert r.setup('rev-parse', 'origin/topic').strip() == tip
+
+
+def hook_reference_transaction(r, end):
+    seed(r)
+    r.setup('config', 'hook.jobs', '2')
+    transaction_reader(r, 'first')
+    transaction_reader(r, 'last')
+    commands = b'start\n'
+    rows = b''
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    if end != 'empty':
+        for branch in (b'left', b'right'):
+            commands += b'create refs/heads/'+branch+b' HEAD\n'
+            rows += b'0'*len(tip)+b' '+tip+b' refs/heads/'+branch+b'\n'
+    abort = end == 'abort'
+    commands += b'prepare\n'+(b'abort\n' if abort else b'commit\n')
+    yield step('update-ref', '--stdin', data=commands)
+    phases = ['preparing', 'prepared', 'aborted' if abort else 'committed']
+    transaction_rows(r, ('first', 'last'), phases, rows)
+    for branch in ('left', 'right'):
+        actual = r.setup('for-each-ref', '--format=%(objectname)', 'refs/heads/'+branch)
+        assert actual == (tip+b'\n' if end == 'commit' else b'')
+
+
 def push_tracking_veto(r):
     upstream_peer(r)
     hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntest "$1" != prepared\n')
@@ -7128,6 +7261,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.upstream-receipts': push_upstream_receipts,
          'push.quiet-receipts': push_quiet_receipts,
          'push.tracking-veto': push_tracking_veto,
+         'push.reference-parallel': push_reference_parallel,
+         'push.reference-preparing': lambda r: push_reference_phase(r, 'preparing'),
+         'push.reference-prepared': lambda r: push_reference_phase(r, 'prepared'),
+         'push.reference-committed': lambda r: push_reference_phase(r, 'committed'),
+         'push.reference-missing': lambda r: push_reference_missing(r, 2),
+         'push.reference-serial-missing': lambda r: push_reference_missing(r, 1),
+         'push.reference-serial': push_reference_serial,
+         'push.reference-send': push_reference_send,
+         'hook.reference-commit': lambda r: hook_reference_transaction(r, 'commit'),
+         'hook.reference-abort': lambda r: hook_reference_transaction(r, 'abort'),
+         'hook.reference-empty': lambda r: hook_reference_transaction(r, 'empty'),
          'push.upstream-partial': push_upstream_partial,
          'push.upstream-rebase': push_upstream_rebase,
          'push.invalid-rebase': push_invalid_rebase,
