@@ -39,12 +39,13 @@ impl<H: HashKind> Window<H> {
             self.bytes.clear();
             self.previous = None;
         }
-        Cursor { window: self, region }
+        Cursor { window: self, region, refills: None }
     }
 }
 pub(super) struct Cursor<'a, H: HashKind> {
     window: &'a mut Window<H>,
     pub(super) region: Region<'a>,
+    pub(super) refills: Option<&'a mut super::decode_work::Refills>,
 }
 impl<H: HashKind> Cursor<'_, H> {
     // Limit hits to this cursor's region without changing either span.
@@ -118,6 +119,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             pos
         };
         let mut capacity = if scan { SCAN } else { PAGE };
+        let mut retained = 0;
         let distant_scan = scan
             && w.previous
                 .as_ref()
@@ -136,8 +138,32 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             capacity = self.region.end as usize - SCAN;
             w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
         } else if scan && !keep_scan && !keep_jump {
-            // Advancing one stream need not evict a distant second stream.
-            if !distant_scan {
+            // A continuation may run into the other stream. Stop at the
+            // join only if the whole remaining read is already resident.
+            let stop = start.saturating_add(SCAN as u64).min(self.region.end);
+            if sequential
+                && let Some((other, bytes)) = &w.previous
+                && start < *other
+                && *other < stop
+                && stop - *other <= bytes.len() as u64
+            {
+                capacity = (*other - start) as usize;
+            } else if sequential
+                && used == SCAN
+                && start == w.start + SCAN as u64
+                && let Some((other, bytes)) = &mut w.previous
+                && !bytes.is_empty()
+                && bytes.len() < SCAN
+                && bytes.capacity() >= SCAN
+                && other.checked_add(bytes.len() as u64) == Some(w.start)
+            {
+                // A body continued beyond the joined spans. Compact once into
+                // the lower slot's spare room instead of evicting both spans.
+                retained = bytes.len();
+                let move_up_to = SCAN - retained;
+                bytes.extend_from_slice(&w.bytes[..move_up_to]);
+                w.bytes.copy_within(move_up_to.., 0);
+            } else if !distant_scan {
                 w.previous = None;
             }
         } else if keep_scan
@@ -153,28 +179,35 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             std::mem::swap(old_start, &mut w.start);
         }
         loop {
-            if w.bytes.capacity() > capacity {
+            let clock = self.refills.as_ref().map(|_| std::time::Instant::now());
+            if retained != 0 || w.bytes.capacity() > capacity {
                 // spare_capacity would read the full allocation, even for one random header.
                 w.bytes.resize(capacity, 0);
-                let n =
-                    rustix::io::pread(self.region.file, &mut w.bytes[..], start).inspect_err(|_| w.bytes.clear())?;
-                w.bytes.truncate(n);
+                let n = rustix::io::pread(self.region.file, &mut w.bytes[retained..], start)
+                    .inspect_err(|_| w.bytes.clear())?;
+                w.bytes.truncate(retained + n);
             } else {
                 w.bytes.clear();
                 w.bytes.reserve_exact(capacity);
                 rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
             }
             // Never expose trailer bytes or growth past the pinned end.
-            w.bytes.truncate(usize::try_from(self.region.end - start).unwrap_or(usize::MAX));
+            w.start = start - retained as u64;
+            w.bytes.truncate(usize::try_from(self.region.end - w.start).unwrap_or(usize::MAX));
+            let loaded = w.bytes.len() - retained;
+            if let (Some(work), Some(clock)) = (&mut self.refills, clock) {
+                work.calls += 1;
+                work.bytes += loaded as u64;
+                work.elapsed += clock.elapsed();
+            }
             if super::trace_ranges()
                 && let Some(pack) = w.pack
             {
-                fori_core::trace::number("odb", "pack_window", format_args!("{pack} {start} {}", w.bytes.len()));
+                fori_core::trace::number("odb", "pack_window", format_args!("{pack} {start} {loaded}"));
             }
-            w.start = start;
             let offset = (pos - start) as usize;
-            if offset == 0 || offset < w.bytes.len() {
-                return Ok(&w.bytes[offset..]);
+            if offset == 0 || offset < loaded {
+                return Ok(&w.bytes[retained + offset..]);
             }
             // A short pread of the page prefix says nothing about the target.
             start = pos;
@@ -403,6 +436,121 @@ fn nearby_disjoint_scans_do_not_reload_each_other() -> io::Result<()> {
                 assert_eq!((window.start, window.bytes.len()), (active, 65536));
                 assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((other, 65536)));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn advancing_into_a_resident_scan_reads_only_the_gap() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 500_000;
+    let left = 80_000;
+    let next = left + 65536;
+    for gap in [4096, 32_768, 65_535] {
+        let right = next + gap;
+        for skip in [0, 4095] {
+            let mut window = Window::<Sha1>::default();
+            for pos in [left - 4096, left, right, left + 1, next + skip] {
+                window.cursor(Id::null(), Region { file: &file, pos, end }).fill_buf()?;
+            }
+            assert_eq!((window.start, window.bytes.len() as u64), (next + skip, gap - skip));
+            assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((right, 65536)));
+            // Continue a body across the join, then alternate between both ends.
+            let mut reads = super::decode_work::Refills::default();
+            for pos in [right - 1, right + 65536 - 64, next + skip, right + 5] {
+                let mut expected = [0; 64];
+                let mut actual = [0; 64];
+                file.read_exact_at(&mut expected, pos)?;
+                let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+                cursor.refills = Some(&mut reads);
+                cursor.read_exact(&mut actual)?;
+                assert_eq!(actual, expected);
+                assert_eq!((reads.calls, reads.bytes), (0, 0));
+                assert_eq!(
+                    window.previous.as_ref().map(|(_, b)| window.bytes.len() + b.len()),
+                    Some((65536 + gap - skip) as usize)
+                );
+            }
+            let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: right + 65535, end: right + 65544 });
+            cursor.refills = Some(&mut reads);
+            cursor.read_exact(&mut [0; 9])?;
+            assert_eq!((reads.calls, reads.bytes), (if gap - skip > 65536 - 8 { 2 } else { 1 }, 8));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn crossing_the_upper_scan_preserves_both_sides_of_the_join() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 500_000;
+    let left = 80_000;
+    let next = left + 65536;
+    for gap in [4124, 32992, 63922] {
+        let right = next + gap;
+        let mut window = Window::<Sha1>::default();
+        let mut reads = super::decode_work::Refills::default();
+        for pos in [
+            left - 4096,
+            left,
+            right,
+            left + 1,
+            next,
+            right + 65536 - 1614,
+            next + 2062,
+            right + 2062,
+            next,
+            right + 65536 - 1614,
+        ] {
+            let mut expected = [0; 2062];
+            let mut actual = [0; 2062];
+            file.read_exact_at(&mut expected, pos)?;
+            let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+            cursor.refills = Some(&mut reads);
+            cursor.read_exact(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!((reads.calls, reads.bytes), (5, 4096 + 3 * 65536));
+        assert_eq!(window.bytes.len() + window.previous.as_ref().map_or(0, |(_, b)| b.len()), 2 * 65536);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clipped_second_span_must_cover_the_entire_planned_suffix() -> io::Result<()> {
+    use fori_core::Sha256;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let left = 90_000;
+    let next = left + 65536;
+    let right = next + 16_384;
+    for suffix in [1, 4096, 49_151, 49_152] {
+        let clipped = right + suffix;
+        for end in [clipped, clipped + 1, right + 65536] {
+            let mut window = Window::<Sha256>::default();
+            for pos in [left - 4096, left, right, left] {
+                window.cursor(Id::null(), Region { file: &file, pos, end: clipped }).fill_buf()?;
+            }
+            // A single missing byte needs a normal read, unless it falls
+            // beyond the requested scan. Allocation size is not coverage.
+            let covered = clipped >= end.min(next + 65536);
+            let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: next, end });
+            let expected_len = if covered { right - next } else { (end - next).min(65536) };
+            assert_eq!(cursor.fill_buf()?.len() as u64, expected_len);
+            let mut expected = vec![0; (end - next) as usize];
+            file.read_exact_at(&mut expected, next)?;
+            let mut actual = Vec::new();
+            cursor.read_to_end(&mut actual)?;
+            assert_eq!(actual, expected);
+            assert!(cursor.fill_buf()?.is_empty());
         }
     }
     Ok(())

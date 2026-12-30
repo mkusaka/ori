@@ -103,7 +103,8 @@ def check_walk(work, visits, blob_edges=()):
     fields = {*bench.WALK_FIELDS, 'walk_us', 'buffered', 'buffered_bytes', 'below_260'}
     nested = fields.union(bench.TREE_FIELDS)
     witness = nested.union(bench.WITNESS_FIELDS)
-    if (not isinstance(work, dict) or set(work) not in (fields, nested, witness, witness.union(bench.STREAM_FIELDS))
+    streams = witness.union(bench.STREAM_FIELDS)
+    if (not isinstance(work, dict) or set(work) not in (fields, nested, witness, streams, streams.union(bench.REFILL_FIELDS))
             or len(visits) != 1
             or any(type(n) is not int or n < 0 for n in work.values())):
         raise ValueError('invalid walk work')
@@ -136,6 +137,12 @@ def check_walk(work, visits, blob_edges=()):
             if (compressed < 8 * count or size > count * (32 << 20) or not count and (compressed or elapsed)
                     or kind == 'stored' and (size > 65535 * count or compressed != size + 11 * count)):
                 raise ValueError(f'impossible {kind} tree stream')
+    if 'tree_refilled' in work:
+        trees, calls, size, elapsed = (work[k] for k in bench.REFILL_FIELDS)
+        if (trees > work['tree_split_count'] or trees > calls or bool(trees) != bool(calls)
+                or not calls <= size <= calls * 65536 or elapsed > work['tree_split_decode_ns']
+                or not calls and elapsed):
+            raise ValueError('inconsistent tree refill work')
     # The enclosing Trace2 duration is rounded to microseconds.
     if sum(work[k] for k in fields if k.endswith('_ns')) > (work['walk_us'] + 1) * 1000:
         raise ValueError('walk timers exceed enclosing phase')

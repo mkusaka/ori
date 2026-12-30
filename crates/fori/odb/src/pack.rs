@@ -953,6 +953,8 @@ impl<H: HashKind> ObjectStore<H> {
                         let start = input.region.pos;
                         let timing = scratch.tree_work.as_mut().filter(|_| VERIFY && kind == ObjectKind::Tree);
                         let sample = timing.map(|work| (work, decode_work::Prefix::new(input.current_span())));
+                        let mut refills = sample.as_ref().map(|_| decode_work::Refills::default());
+                        input.refills = refills.as_mut();
                         let mut decoder = match scratch.state.take() {
                             Some(z) => Decoder::reuse(input, z),
                             None => Decoder::new(input),
@@ -978,8 +980,8 @@ impl<H: HashKind> ObjectStore<H> {
                             let state = scratch.state.insert(decoder.state());
                             prefix(sink, kind, size)?;
                             sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
-                            if let (Some((work, prefix)), Some(start), Some(decoded), Some(verified)) =
-                                (sample, start, decoded, verified)
+                            if let (Some((work, prefix)), Some(start), Some(decoded), Some(verified), Some(reads)) =
+                                (sample, start, decoded, verified, refills)
                             {
                                 work.output += verified.elapsed();
                                 work.decode += decoded - start;
@@ -988,6 +990,7 @@ impl<H: HashKind> ObjectStore<H> {
                                 work.bytes = work.bytes.saturating_add(size);
                                 work.compressed = work.compressed.saturating_add(state.total_in());
                                 work.streams.record(prefix, size, state.total_in(), decoded - start);
+                                work.streams.add_refills(reads);
                             }
                             if VERIFY && kind == ObjectKind::Tree && trace_ranges() {
                                 fori_core::trace::number("odb", "buffered_tree_bytes", size);

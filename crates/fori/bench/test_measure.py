@@ -497,6 +497,11 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['parse_work'] = sample['parse_work']
+            hour_compare.load(None, 'transfer')
+            sample['walk_work'] = dict(sample['walk_work'], **dict.fromkeys(bench.REFILL_FIELDS, 0))
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['walk_work'] = sample['walk_work']
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -507,6 +512,8 @@ class Measurement(unittest.TestCase):
                 self.assertIn('requested OFS rows 1/2–8/9+/unrequested 0/0/0/0', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
                 self.assertIn('fixed 1/29/25', out.getvalue())
+                self.assertIn('split trees without/with reads 0/0, refill calls/B 0/0', out.getvalue())
+                self.assertEqual('refill/remaining split ns' in out.getvalue(), not counts_only)
                 self.assertEqual('fixed 1/29/25/6011' in out.getvalue(), not counts_only)
                 self.assertIn('witness seeds/child edges/inherited trees 2/0/0', out.getvalue())
                 self.assertIn('walk repeats B immediate/alternating/older 0/0/0', out.getvalue())
@@ -1158,8 +1165,8 @@ class Measurement(unittest.TestCase):
             with patch.object(delta_headers, 'batches', wraps=delta_headers.batches) as run, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 delta_headers.check_streams(root, None, bench.A, True)
-            self.assertEqual(out.getvalue().count('requests equal'), 12)
-            ordered, reverse, mixed, shuffled, linear, alternating = [call.args[-1] for call in run.call_args_list]
+            self.assertEqual(out.getvalue().count('requests equal'), 26)
+            ordered, reverse, mixed, shuffled, linear, alternating, *gaps = [call.args[-1] for call in run.call_args_list]
             self.assertEqual(len(set(linear)), 15)
             self.assertEqual(alternating[:1] + alternating[1::2] + alternating[2::2], linear)
             self.assertEqual(len(set(ordered)), 64)
@@ -1176,6 +1183,24 @@ class Measurement(unittest.TestCase):
                 self.assertEqual(offsets[right[0]] - offsets[left[0]], 98976)
             for left, right in zip(mixed[::2], mixed[1::2]):
                 self.assertGreater(offsets[right[0]] - offsets[left[0]], 2 * 65536)
+            self.assertEqual([call.args[-2] for call in run.call_args_list[6:]],
+                             ['gap-narrow', 'overrun-narrow', 'gap-middle', 'overrun-middle',
+                              'gap-wide', 'overrun-wide', 'gap-cross'])
+            for requests, overrun, gap in zip(gaps[:-1:2], gaps[1::2], (4124, 32992, 63922), strict=True):
+                positions = [offsets[oid] for oid, _ in requests]
+                _, left, right, back, advance, last, again, high, *repeat = positions
+                self.assertTrue(left < back < left + 65536 <= advance < left + 65536 + 4096)
+                self.assertEqual(right - advance, gap)
+                self.assertTrue(advance < again < right <= high < last)
+                self.assertLessEqual(last + 2062, right + 65536)
+                self.assertGreater(last + 2062, advance + 65536)
+                self.assertEqual(repeat, [advance, last])
+                expected = [pos + 2062 if pos == last else pos for pos in positions]
+                self.assertEqual([offsets[oid] for oid, _ in overrun], expected)
+                self.assertEqual(expected[-1] + 2062 - (right + 65536), 448)
+            _, left, right, *linear = [offsets[oid] for oid, _ in gaps[-1]]
+            self.assertEqual(linear, list(range(left + 2062, right + 32 * 2062, 2062)))
+            self.assertTrue(linear[-1] < right + 65536 < linear[-1] + 2062)
 
     def test_fetch_walk_work(self):
         import transfer_profile as tp
@@ -1206,7 +1231,9 @@ class Measurement(unittest.TestCase):
                        tree_stored_decode_ns=1000, tree_split_count=1, tree_split_bytes=260,
                        tree_split_compressed=129, tree_split_decode_ns=8000)
         stream_events = [dict(root, event='data', category='fetch', key=k, value=str(v)) for k, v in streams.items()]
-        events = [start, enter, leave, *clocks, *nested, *witness, *stream_events,
+        refills = [dict(root, event='data', category='fetch', key=k, value=str(v))
+                   for k, v in zip(bench.REFILL_FIELDS, [1, 2, 65537, 2010])]
+        events = [start, enter, leave, *clocks, *nested, *witness, *stream_events, *refills,
                   dict(stream_events[0], thread='worker'), dict(stream_events[1], sid='root/server'),
                   dict(clocks[0], thread='worker'),
                   dict(witness[0], thread='worker'), dict(witness[1], sid='root/server'),
@@ -1231,7 +1258,14 @@ class Measurement(unittest.TestCase):
                       dict(tree_multi_bytes=1, tree_split_bytes=259)]:
             with self.assertRaisesRegex(ValueError, 'impossible'):
                 tp.check_walk(dict(work, **wrong), [4])
-        for field in (*bench.TREE_FIELDS, *bench.WITNESS_FIELDS, *bench.STREAM_FIELDS):
+        self.assertEqual(tuple(work[k] for k in bench.REFILL_FIELDS), (1, 2, 65537, 2010))
+        tp.check_walk(dict(work, **dict.fromkeys(bench.REFILL_FIELDS, 0)), [4])  # Resident split.
+        for wrong in (dict(tree_refilled=2), dict(tree_refilled=0), dict(tree_refill_calls=0),
+                      dict(tree_refill_bytes=1), dict(tree_refill_bytes=131073), dict(tree_refill_ns=8001),
+                      dict(tree_refilled=0, tree_refill_calls=0, tree_refill_bytes=0)):
+            with self.assertRaisesRegex(ValueError, 'refill work'):
+                tp.check_walk(dict(work, **wrong), [4])
+        for field in (*bench.TREE_FIELDS, *bench.WITNESS_FIELDS, *bench.STREAM_FIELDS, *bench.REFILL_FIELDS):
             partial = work.copy()
             del partial[field]
             with self.assertRaises(ValueError):

@@ -438,6 +438,22 @@ attributing a large time share to a block type. `hour_compare.py --by-cpu`
 shows only counts and bytes across unmatched CPUs. Older panels without the
 whole partition remain readable; a partial or inconsistent split is invalid.
 
+To tell a window switch from a read, `tree_refilled` counts verified
+buffered trees that actually needed a positional read during decode.
+Subtract it from `tree_split_count` for splits served entirely from
+resident bytes. `tree_refill_calls` counts these refills, including
+multiple reads in one tree. `tree_refill_bytes` counts the bytes retained
+after clipping to the pack region, not consumed zlib input. A read can
+bring in later objects. Neither a read nor a split proves a disk miss.
+
+`tree_refill_ns` is inside `tree_split_decode_ns`. It includes buffer
+resizing, the read and clipping, but not the earlier header lookup.
+The comparison reports the remainder separately; it includes window
+switches, compaction and clock overhead, not just inflation. A large split time alone
+is not evidence of wasted reads: compare the share of output bytes too.
+The four counters must appear together. Archived profiles without them
+still show split totals, not an assumed zero refill cost.
+
 The clocked fetch also records `parse_work` for the `boundary_parse`
 region **after** the walk. Use its own `parse_us`, not the duration of
 another restored fetch. It separates two potentially overlapping costs:
@@ -1006,6 +1022,27 @@ Compare the `.pack` calls, bytes and repeats between orders, separately
 for headers and bodies. Alternating should not reread each group on every
 switch. The distant and shuffled controls above still matter: retaining a
 nearby span must not displace a distant stream or widen isolated reads.
+
+`gap-narrow`, `gap-middle` and `gap-wide` revisit the lower span and
+advance to an object 448 bytes beyond it. There are 4,124, 32,992 or
+63,922 bytes left before the upper span. When that span covers the rest
+of the planned read, only the gap needs filling. Each order then revisits
+both ends, including the last whole object in the upper span. Compare
+`.pack` calls and repeated bytes against the same order before the change,
+not against the total number of requested IDs.
+
+The matching `overrun-*` orders move only that last object one row
+higher. Its header still fits, but its body needs 448 bytes beyond the
+upper span before both sides are revisited. Evicting the joined spans
+on that refill can undo the savings. When the lower slot has room,
+the reader moves data between the existing buffers once to make space
+for the continuation. The move is not a file read. If little room is
+left, a second refill may still be needed.
+
+The `gap-cross` control walks through both joins and reads a body
+extending past the upper span;
+that last refill is necessary. `--batch-check` stops at the header.
+The ordinary output check runs for both clients before tracing.
 
 `shallow-{512,2000}-{count,log,path}-*` records work counts without CPU
 sampling on a 2,500-blob snapshot plus 128 commits in another pack. With

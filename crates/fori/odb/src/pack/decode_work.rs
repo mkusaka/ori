@@ -22,7 +22,16 @@ struct Group {
 }
 
 #[derive(Default)]
+pub(super) struct Refills {
+    pub(super) calls: u64,
+    pub(super) bytes: u64,
+    pub(super) elapsed: Duration,
+}
+
+#[derive(Default)]
 pub(super) struct Streams {
+    refilled: usize,
+    refills: Refills,
     stored: Group,
     fixed: Group,
     dynamic: Group,
@@ -47,7 +56,18 @@ impl Streams {
         group.decode += elapsed;
     }
 
+    pub(super) fn add_refills(&mut self, reads: Refills) {
+        self.refilled += usize::from(reads.calls != 0);
+        self.refills.calls += reads.calls;
+        self.refills.bytes += reads.bytes;
+        self.refills.elapsed += reads.elapsed;
+    }
+
     pub(super) fn emit(&self) {
+        fori_core::trace::number("fetch", "tree_refilled", self.refilled);
+        fori_core::trace::number("fetch", "tree_refill_calls", self.refills.calls);
+        fori_core::trace::number("fetch", "tree_refill_bytes", self.refills.bytes);
+        fori_core::trace::number("fetch", "tree_refill_ns", self.refills.elapsed.as_nanos());
         for (label, group) in [
             ("stored", &self.stored),
             ("fixed", &self.fixed),

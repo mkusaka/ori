@@ -178,6 +178,16 @@ def check_streams(root, out, binary, check):
     batches(root, out, binary, check, 'near-linear', objects[:1] + first + second)
     batches(root, out, binary, check, 'near-alternating', objects[:1] + alternating)
 
+    # Return to the lower span before advancing into the gap. The last
+    # complete object in the upper span must still be there afterwards.
+    for label, high in [('narrow', 36), ('middle', 50), ('wide', 65)]:
+        for prefix, last in [('gap-', high + 30), ('overrun-', high + 31)]:
+            rows = [0, 2, high, 3, 34, last, 35, high + 1, 34, last]
+            batches(root, out, binary, check, prefix + label, [objects[i] for i in rows])
+    # A continuous body stream crosses both joins. One more object at the
+    # far end forces a real continuation instead of ending inside the cache.
+    batches(root, out, binary, check, 'gap-cross', objects[:1] + [objects[2], objects[50]] + objects[3:82])
+
 
 def check_batches(root, out, binary, check):
     requests = fixture(2, 6, 12) if check else fixture(32, 16, 128)

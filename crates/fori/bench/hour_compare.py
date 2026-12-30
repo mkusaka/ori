@@ -547,7 +547,8 @@ def transfer(root):
                 overlaps.add(('parse_work' in row, 'pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
                               'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {}),
-                              'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {})))
+                              'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {}),
+                              'tree_refilled' in row.get('walk_work', {})))
             elif 'pack_overlap' in row or 'walk_work' in row or 'parse_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -734,6 +735,11 @@ def compare_transfer(before, after, *, counts_only=False):
                         groups.append(f'{kind} {values}')
                     print('  tree streams count/B/compressed B' + ('' if counts_only else '/decode ns')
                           + ': ' + ', '.join(groups))
+                if 'tree_refilled' in w:
+                    refilled, calls, size, elapsed = (w[k] for k in bench.REFILL_FIELDS)
+                    cached = w['tree_split_count'] - refilled
+                    clocks = '' if counts_only else f", refill/remaining split ns {elapsed}/{w['tree_split_decode_ns'] - elapsed}"
+                    print(f'  split trees without/with reads {cached}/{refilled}, refill calls/B {calls}/{size}{clocks}')
                 if not counts_only:
                     print(f"  separate walk µs {w['walk_us']}, header/body/links ns "
                           f"{w['walk_header_ns']}/{w['walk_body_ns']}/{w['walk_links_ns']}")
