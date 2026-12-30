@@ -80,7 +80,63 @@ fn storage_error(kind: &str, value: &[u8], error: Error) -> Error {
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
-fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
+enum LocalSource {
+    Repository { git: PathBuf, worktree: Option<PathBuf> },
+    Bundle(PathBuf),
+}
+
+// builtin/clone.c:get_repo_path_1: repositories precede bundles, and the
+// optional suffix is for discovery only, not part of the stored origin URL.
+fn local_source(cwd: &Path, dir: &Path) -> Result<Option<LocalSource>> {
+    let suffixed = |suffix: &str| {
+        let mut name = dir.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    use std::io::{ErrorKind, Read};
+    let mut file = false;
+    for root in [dir, &suffixed(".git")] {
+        let meta = match root.metadata() {
+            Ok(meta) => meta,
+            Err(e)
+                if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(Error::io("stat", root, e)),
+        };
+        if meta.is_dir() {
+            if let Some(git) = Repository::resolve_git_dir(cwd, &root.join(".git"))? {
+                return Ok(Some(LocalSource::Repository { git, worktree: Some(root.to_owned()) }));
+            }
+        } else if meta.is_file() {
+            // An unrelated file must not shadow a suffixed repository or bundle.
+            file |= root == dir;
+            let mut prefix = [0; 8];
+            if meta.len() <= 8 {
+                continue;
+            }
+            fs::File::open(root)
+                .and_then(|mut f| f.read_exact(&mut prefix))
+                .map_err(|e| Error::io("read gitfile signature", root, e))?;
+            if &prefix != b"gitdir: " {
+                continue;
+            }
+        } else {
+            return Err(Error::invalid("not a regular clone source"));
+        }
+        if let Some(git) = Repository::resolve_git_dir(cwd, root)? {
+            return Ok(Some(LocalSource::Repository { git, worktree: None }));
+        }
+    }
+    let archive = suffixed(".bundle");
+    if archive.is_file() {
+        return Ok(Some(LocalSource::Bundle(archive)));
+    }
+    Ok(file.then(|| LocalSource::Bundle(dir.to_owned())))
+}
+
+fn guess(url: &[u8], bare: bool, bundle: bool) -> Result<PathBuf> {
     // Git dir.c:git_url_basename strips userinfo only in the authority.
     let mut url = url.windows(3).position(|v| v == b"://").and_then(|i| url.get(i + 3..)).unwrap_or(url);
     let authority = url.split(|&b| b == b'/').next().unwrap_or_default();
@@ -108,15 +164,28 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
         url = host;
     }
     let name = url.rsplit(|&b| b == b'/' || b == b':').next().unwrap_or_default();
-    let name = name.strip_suffix(b".git").unwrap_or(name);
-    if matches!(name, b"" | b"." | b"..") {
+    let suffix = if bundle { b".bundle".as_slice() } else { b".git" };
+    let name = name.strip_suffix(suffix).unwrap_or(name);
+    if name.is_empty() {
         return Err(Error::invalid("cannot guess clone directory"));
     }
-    let mut dir = OsString::from(OsStr::from_bytes(name));
-    if bare {
-        dir.push(".git");
+    let mut dir = Vec::new();
+    let mut space = false;
+    for &byte in name.iter().chain(if bare { b".git".as_slice() } else { b"" }) {
+        if byte <= b' ' {
+            space = !dir.is_empty();
+        } else {
+            if space {
+                dir.push(b' ');
+                space = false;
+            }
+            dir.push(byte);
+        }
     }
-    Ok(dir.into())
+    if matches!(dir.as_slice(), b"" | b"." | b"..") {
+        return Err(Error::invalid("cannot guess clone directory"));
+    }
+    Ok(path(&dir).to_owned())
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -371,11 +440,12 @@ fn prepare<'a>(
     {
         return Err(Error::unsupported("combined alternate reference clone"));
     }
-    let bundle = transfer::source::is_bundle(&cwd.join(path(raw)));
+    let candidate = cwd.join(path(raw));
+    let source =
+        if raw.is_empty() || raw.windows(3).any(|w| w == b"://") { None } else { local_source(cwd, &candidate)? };
     let display = match args.next() {
         Some(value) => path(value).to_owned(),
-        None if bundle => guess(raw.strip_suffix(b".bundle").unwrap_or(raw), opts.init.bare)?,
-        None => guess(raw, opts.init.bare)?,
+        None => guess(raw, opts.init.bare, matches!(source, Some(LocalSource::Bundle(_))))?,
     };
     let dest = cwd.join(&display);
     if args.next().is_some() {
@@ -494,21 +564,19 @@ fn prepare<'a>(
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
 
     crate::remote::validate(name)?;
-    // An existing repository named `foo:bar` is local, not scp syntax.
-    let candidate = cwd.join(path(raw));
-    let scheme = raw.windows(3).any(|w| w == b"://");
-    let scp = raw.split(|&b| b == b'/').next().is_some_and(|part| part.contains(&b':')) && !scheme;
-    let local_name =
-        raw.contains(&b':') && !scheme && (candidate.join(".git").exists() || candidate.join("HEAD").is_file());
-    let mut url = if local_name {
-        candidate.as_os_str().as_bytes().to_vec()
-    } else {
-        transfer::config::fetch_url(config, None, Some(raw))?
-    };
+    // Clone takes a repository, never a remote nickname. Apply insteadOf to
+    // the spelling that will be recorded, not to a relative filesystem path.
+    let original = if source.is_some() { candidate.as_os_str().as_bytes() } else { raw };
+    if source.is_none() && !raw.contains(&b':') && transfer::config::vcs_url(config, name, raw)?.is_none() {
+        return Err(Error::invalid(format!("repository '{}' does not exist", String::from_utf8_lossy(raw))));
+    }
+    let rewritten = transfer::config::rewrite(config, original, b".insteadof")?;
+    let mut url = rewritten.as_deref().unwrap_or(original).to_vec();
     let mut local = None;
     let mut ignored_depth = false;
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
+    let mut bundle = None;
     let vcs = transfer::config::vcs_url(config, name, &url)?;
     let transport = vcs.as_deref().unwrap_or(&url);
     let endpoint = Endpoint::parse_user(transport)?;
@@ -539,8 +607,14 @@ fn prepare<'a>(
     }
     if let Endpoint::Local(dir) = endpoint {
         let dir = cwd.join(dir);
+        let source = if rewritten.is_some() { local_source(cwd, &dir)? } else { source };
         url = dir.as_os_str().as_bytes().to_vec();
-        if opts.local != Some(false) && !raw.starts_with(b"file://") && !bundle && !transfer::source::is_bundle(&dir) {
+        if let Some(LocalSource::Bundle(archive)) = source {
+            transfer::check_url(config, &url)?;
+            bundle = Some(archive);
+        } else if opts.local != Some(false)
+            && let Some(LocalSource::Repository { git: source, worktree }) = source
+        {
             if opts.auto_filter {
                 return Err(Error::invalid("--filter=auto requires a negotiated promisor; use --no-local"));
             }
@@ -555,20 +629,8 @@ fn prepare<'a>(
             {
                 return Err(Error::unsupported("separate clone with repository path overrides"));
             }
-            let probe = |dir: &Path| match Repository::resolve_git_dir(cwd, &dir.join(".git"))? {
-                Some(git) => Ok(Some((git, inherited.then(|| dir.to_owned())))),
-                None => Repository::resolve_git_dir(cwd, dir).map(|found| found.map(|git| (git, None))),
-            };
-            let (source, worktree) = match probe(&dir)? {
-                Some(git) => git,
-                None => {
-                    let mut suffixed = dir.into_os_string();
-                    suffixed.push(".git");
-                    probe(Path::new(&suffixed))?.ok_or_else(|| Error::invalid("not a local repository"))?
-                }
-            };
             let source_args = reference::protected(cwd, config, overrides);
-            let repo = if let Some(root) = worktree {
+            let repo = if let Some(root) = worktree.filter(|_| inherited) {
                 // A submodule helper's GIT_DIR describes the caller, not the clone source.
                 Repository::discover_child(&root, &source_args)?
             } else if opts.init.ref_uri.is_some() {
@@ -685,6 +747,10 @@ fn prepare<'a>(
     }
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
+    } else if let Some(path) = bundle {
+        // Never fall through to upload-pack if the chosen bundle is invalid or replaced.
+        let peer = Peer::Bundle(crate::bundle::Source::open(&path)?);
+        (peer.format(), Source::Remote(Box::new(peer)))
     } else {
         let mut peer = transfer::contact(
             config,
@@ -745,7 +811,7 @@ fn prepare<'a>(
     }
     // An insteadOf rule selects the transport, not the URL recorded in
     // the new repository. A local path still needs its absolute spelling.
-    let original = (scheme || scp && !local_name).then_some(raw);
+    let original = (original != remote.url).then(|| original.to_vec());
     let request = Request { cwd, config, dest, local, opts, remote, original, overrides, seed };
     Ok(Some((format, request, peer)))
 }
@@ -758,7 +824,7 @@ struct Request<'a> {
     local: Option<PathBuf>,
     opts: Options<'a>,
     remote: Remote<'a>,
-    original: Option<&'a [u8]>,
+    original: Option<Vec<u8>>,
     overrides: &'a [OsString],
 }
 
@@ -979,7 +1045,7 @@ fn download<'a, H: HashKind>(
             seed = Some(Box::new(bundles::advertised(config, cwd, &remote.url, &dest, &lines)?));
         }
     }
-    let recorded_url = original.unwrap_or(&remote.url);
+    let recorded_url = original.as_deref().unwrap_or(&remote.url);
     let bare = opts.init.bare;
     let empty = listing.advertised().next().is_none();
     let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));

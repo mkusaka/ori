@@ -20,7 +20,7 @@ pub(crate) fn ordered_names(config: &Config) -> impl Iterator<Item = &[u8]> {
         .filter(move |name| seen.insert(*name))
 }
 
-fn rewrite(config: &Config, url: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn rewrite(config: &Config, url: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut best = None;
     for (_, key, value) in config.entries() {
         let Some(base) = key.strip_prefix(b"url.").and_then(|k| k.strip_suffix(suffix)) else { continue };
