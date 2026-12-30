@@ -228,8 +228,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     /// Like checkout_attributes, but callers with a loaded index also consult
     /// tracked rules beneath directories missing from the worktree.
     pub fn indexed_attributes(&mut self, name: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        self.indexed_path_attributes(name, false)
+    }
+    /// `name` excludes the trailing slash, even for a directory query.
+    pub fn indexed_path_attributes(&mut self, name: &[u8], directory: bool) -> Result<fori_repo::Resolved<'_>> {
         self.indexed_parents(name)?;
-        Ok(self.attrs.query(name, false))
+        Ok(self.attrs.query(name, directory))
     }
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {
         crate::encoding::Encoding::select(&self.attributes(name, false)?).map(|_| ())

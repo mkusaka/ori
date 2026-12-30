@@ -787,7 +787,7 @@ impl AttrWalk {
                 .then(|| self.rules(&mut source.cleaner, path))
                 .transpose()?;
             if paths.diff_needs_object_mode(path, !matches!(self, Self::Index), rules.as_ref())? {
-                source.mode(paths, path)?
+                Some(source.work_mode(path)?)
             } else {
                 None
             }

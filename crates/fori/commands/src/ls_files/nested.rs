@@ -43,7 +43,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
                     continue;
                 }
             }
-            if self.selected(path)? {
+            if self.selected(path, super::Candidate::Tracked)? {
                 let tag = if entry.stage != 0 {
                     b'M'
                 } else if entry.flags.skip_worktree {
