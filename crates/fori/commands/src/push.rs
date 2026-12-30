@@ -429,6 +429,13 @@ struct Check<H: HashKind> {
     nested: Preflight<H>,
 }
 
+impl<H: HashKind> Check<H> {
+    // Deferring a refusal for the hook must not extend the authorized URL list.
+    fn stops_urls(&self) -> bool {
+        self.status.is_err() || self.nested.url.as_ref().is_some_and(|saved| saved.atomic_error.is_some())
+    }
+}
+
 struct Preflight<H: HashKind> {
     targets: Vec<Check<H>>,
     // Keep each URL's selection and deferred refusal with its own result.
@@ -446,21 +453,21 @@ fn push_many<'a, 'b, H: HashKind>(
     if opts.preview || !opts.multiple {
         let mut remaining = targets.clone().peekable();
         while let Some(name) = remaining.next() {
-            // A veto at the last URL cannot expose an unpreviewed successor.
-            // --no-verify skips the parent hook, not a child's dry run.
-            let terminal = opts.atomic
-                && remaining.peek().is_none()
+            let defer_atomic = opts.atomic
                 && match opts.recursion {
-                    Recursion::No | Recursion::Check => !opts.no_verify,
-                    Recursion::Demand => opts.dry,
+                    Recursion::No => !opts.no_verify,
+                    Recursion::Check => true,
+                    // Don't discover additional child receivers on a failed intermediate URL.
+                    Recursion::Demand => opts.dry && remaining.peek().is_none(),
                     Recursion::Only => false,
                 };
             let mut nested = Preflight {
                 targets: Vec::new(),
-                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || terminal)).then(Box::default),
+                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || defer_atomic))
+                    .then(Box::default),
             };
             if let Some(saved) = &mut nested.url {
-                saved.defer_atomic = terminal;
+                saved.defer_atomic = defer_atomic;
             }
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
@@ -471,8 +478,9 @@ fn push_many<'a, 'b, H: HashKind>(
             if opts.preview && opts.depth != 0 && !matches!(status, Ok(ExitStatus::Success)) {
                 return status;
             }
-            let stop = !group && status.is_err();
-            checks.push(Check { name: name.to_vec(), status, nested });
+            let check = Check { name: name.to_vec(), status, nested };
+            let stop = !group && check.stops_urls();
+            checks.push(check);
             if stop {
                 break;
             }
@@ -484,14 +492,15 @@ fn push_many<'a, 'b, H: HashKind>(
     // Check the entire reachable list before its first publication. A fatal
     // URL truncates that list; its successors must never be contacted.
     if opts.multiple {
-        let truncated = !group && checks.last().is_some_and(|check| check.status.is_err());
+        let truncated = !group && checks.last().is_some_and(Check::stops_urls);
         let limit = if truncated { checks.len() } else { usize::MAX };
         if targets.clone().take(limit).ne(checks.iter().map(|check| check.name.as_slice())) {
             return Err(Error::invalid("push destination changed after preflight"));
         }
     }
     let mut result = ExitStatus::Success;
-    for (target, Check { status, mut nested, .. }) in targets.zip(checks.drain(..)) {
+    let mut targets = targets;
+    for (Check { status, mut nested, .. }, target) in checks.drain(..).zip(&mut targets) {
         if group && !opts.quiet {
             out.output.extend_from_slice(b"Pushing to ");
             out.output.extend_from_slice(&transfer::anonymize(target));
@@ -513,6 +522,11 @@ fn push_many<'a, 'b, H: HashKind>(
             eprintln!("error: could not push to {}", String::from_utf8_lossy(&transfer::anonymize(target)));
         }
         result = ExitStatus::Failure;
+    }
+    if targets.next().is_some() {
+        // A veto can mask the fatal error, but cannot authorize the unchecked suffix.
+        eprintln!("error: skipping remaining push URLs after failed preflight");
+        return Ok(ExitStatus::Failure);
     }
     Ok(result)
 }
@@ -545,6 +559,33 @@ fn fatal_receiver_exit_stops_urls_but_not_independent_remotes() -> Result<()> {
             assert_eq!(sent, [b"one"]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn atomic_refusal_bounds_both_passes_even_when_a_hook_vetoes() -> Result<()> {
+    let mut visits = Vec::new();
+    let status = push_many(
+        Options::<Sha1> { atomic: true, ..Options::default() },
+        [b"first".as_slice(), b"denied", b"unchecked"].into_iter(),
+        &mut Receipts::default(),
+        &mut Vec::new(),
+        false,
+        |target, opts, _, nested| {
+            visits.push((target, opts.preview));
+            if target == b"denied" {
+                let Some(saved) = &mut nested.url else { return Err(Error::invalid("missing preview")) };
+                if !opts.preview {
+                    assert!(saved.atomic_error.is_some());
+                    return Ok(ExitStatus::Failure);
+                }
+                saved.atomic_error = Some(Error::invalid("atomic refused"));
+            }
+            Ok(ExitStatus::Success)
+        },
+    )?;
+    assert_eq!(status, ExitStatus::Failure);
+    assert_eq!(visits, [(b"first".as_slice(), true), (b"denied", true), (b"first", false), (b"denied", false)]);
     Ok(())
 }
 
@@ -1326,14 +1367,14 @@ fn push_url<H: HashKind>(
     // will be sent. An empty list and a child-only parent never reach that check.
     let empty = rows.is_empty() && destinations().next().is_none();
     let child_only = opts.recursion == Recursion::Only && matches!(&session, Download::Wire(_)) && direct()?;
-    let terminal = preview.as_deref().is_some_and(|saved| saved.defer_atomic);
+    let defer_atomic = preview.as_deref().is_some_and(|saved| saved.defer_atomic);
     let mut atomic_error = None;
     if let Download::Wire(wire) = &session {
         let atomic = opts.atomic && !child_only;
         let direct_atomic = atomic && !empty && direct()?;
         if direct_atomic || rows.iter().any(|r| r.decision.send()) {
             let deleting = rows.iter().any(|r| r.decision.send() && r.change.new.is_null());
-            if direct_atomic && (!opts.preview || terminal) {
+            if direct_atomic && (!opts.preview || defer_atomic) {
                 // Only the atomic refusal can yield to a veto, never protocol or deletion checks.
                 wire.check_push(false, deleting).map_err(transfer::transport_error)?;
                 atomic_error = wire.check_push(true, false).err().map(transfer::transport_error);
@@ -1343,7 +1384,7 @@ fn push_url<H: HashKind>(
             }
         }
     }
-    if terminal && let Some(saved) = preview.as_deref_mut() {
+    if defer_atomic && let Some(saved) = preview.as_deref_mut() {
         if opts.preview {
             saved.atomic_error = atomic_error.take();
         }

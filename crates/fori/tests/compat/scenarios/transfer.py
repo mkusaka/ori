@@ -13419,6 +13419,84 @@ def atomic_urls(r, position, case):
         r.setup('-C', target, 'fsck', '--strict')
 
 
+def atomic_boundary(r, case):
+    recursive = case.startswith('check-')
+    remote = 'origin' if recursive else 'pair'
+    sequence = check_atomic_last(r, case[6:]) if recursive else atomic_last_url(r, case)
+    for command in sequence:
+        # A receiver after the refusal must not be contacted, even by discovery.
+        ssh_script(r)
+        r.env['REQUEST_LOG'] = str(r.root/'requested')
+        r.setup('init', '--bare', '-qb', 'main', '../suffix')
+        r.setup('config', '--add', 'remote.'+remote+'.pushurl', 'fixture:../suffix')
+        yield command
+    assert not (r.root/'requested').exists()
+    assert not r.setup('-C', '../suffix', 'for-each-ref')
+    r.setup('-C', '../suffix', 'fsck', '--strict')
+
+
+def atomic_uncovered(r, flags):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    ssh_script(r)
+    r.env['REQUEST_LOG'] = str(r.root/'requested')
+    parent = '../parent.git'
+    r.setup('-C', parent, 'config', 'receive.advertiseAtomic', 'false')
+    r.setup('config', '--add', 'remote.origin.pushurl', parent)
+    r.setup('config', '--add', 'remote.origin.pushurl', 'fixture:../child.git')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$2" >>seen\ncat >feed\n').chmod(0o755)
+    yield step('push', '--recurse-submodules=check', '--atomic', *flags, 'origin', 'main')
+    assert not (r.root/'requested').exists()
+    if '--no-verify' in flags:
+        assert not (r.root/'seen').exists() and not (r.root/'feed').exists()
+    else:
+        assert (r.root/'seen').read_bytes() == b'../parent.git\n'
+        assert (r.root/'feed').read_bytes().split()[1] == r.setup('rev-parse', 'main').strip()
+    for repo, peer in (('.', parent), ('sub', '../child.git')):
+        old = r.setup('-C', repo, 'rev-parse', 'HEAD^')
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main') == old
+        assert r.setup('-C', peer, 'rev-parse', 'main') == old
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
+def atomic_first(r, case):
+    push_series(r, ('first', 'second', 'publish'))
+    first = '../first'
+    r.setup('-C', first, 'config', 'receive.advertiseAtomic', 'false')
+    if case in ('same', 'reject', 'delete'):
+        if case == 'reject':
+            r.setup('commit', '--allow-empty', '-qm', 'ahead')
+        r.setup('send-pack', first, 'main')
+        if case == 'reject':
+            r.setup('reset', '--hard', 'HEAD^')
+    before = r.setup('-C', first, 'for-each-ref')
+    hook = b'#!/bin/sh\necho "$1 $2" >>seen\ncat >feed\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    flags = ['--atomic', '--porcelain']
+    if case == 'dry':
+        flags.append('--dry-run')
+    if case == 'check':
+        flags.append('--recurse-submodules=check')
+    if case == 'optional':
+        flags.append('--signed=if-asked')
+    yield step('push', *flags, 'pair', ':main' if case == 'delete' else 'main')
+    assert (r.root/'seen').read_bytes() == b'pair ../first\n'
+    tip = r.setup('rev-parse', 'main').strip()
+    zero = b'0'*len(tip)
+    expected = [b'refs/heads/main', tip, b'refs/heads/main', zero]
+    if case in ('same', 'reject'):
+        expected = []
+    elif case == 'delete':
+        expected = [b'(delete)', zero, b'refs/heads/main', tip]
+    assert (r.root/'feed').read_bytes().split() == expected
+    assert r.setup('-C', first, 'for-each-ref') == before
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+    for peer in ('../second', '../publish'):
+        assert not r.setup('-C', peer, 'for-each-ref')
+    for peer in (first, '../second', '../publish'):
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def atomic_last_url(r, case):
     urls = ('first', 'publish', 'second') if case in ('three', 'three-veto') else ('first', 'second')
     push_series(r, urls)
@@ -15019,6 +15097,31 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.atomic-reject': lambda r: atomic_selection(r, 'push', 'reject'),
          'push.atomic-mixed': lambda r: atomic_selection(r, 'push', 'mixed'),
          'push.atomic-delete': lambda r: atomic_selection(r, 'push', 'delete'),
+         'push.atomic-uncovered-first': lambda r: atomic_uncovered(r, []),
+         'push.atomic-uncovered-skip': lambda r: atomic_uncovered(r, ['--no-verify']),
+         'push.atomic-uncovered-dry': lambda r: atomic_uncovered(r, ['--dry-run', '--no-verify']),
+         'push.atomic-first-new': lambda r: atomic_first(r, 'new'),
+         'push.atomic-first-dry': lambda r: atomic_first(r, 'dry'),
+         'push.atomic-first-reject': lambda r: atomic_first(r, 'reject'),
+         'push.atomic-first-same': lambda r: atomic_first(r, 'same'),
+         'push.atomic-first-delete': lambda r: atomic_first(r, 'delete'),
+         'push.atomic-first-check': lambda r: atomic_first(r, 'check'),
+         'push.atomic-first-optional': lambda r: atomic_first(r, 'optional'),
+         'push.atomic-boundary-new': lambda r: atomic_boundary(r, 'new'),
+         'push.atomic-boundary-same': lambda r: atomic_boundary(r, 'same'),
+         'push.atomic-boundary-reject': lambda r: atomic_boundary(r, 'reject'),
+         'push.atomic-boundary-mixed': lambda r: atomic_boundary(r, 'mixed'),
+         'push.atomic-boundary-dry': lambda r: atomic_boundary(r, 'dry'),
+         'push.atomic-boundary-three': lambda r: atomic_boundary(r, 'three'),
+         'push.atomic-boundary-upstream': lambda r: atomic_boundary(r, 'upstream'),
+         'push.atomic-boundary-lease': lambda r: atomic_boundary(r, 'lease'),
+         'push.atomic-boundary-quiet': lambda r: atomic_boundary(r, 'quiet'),
+         'push.atomic-boundary-verbose': lambda r: atomic_boundary(r, 'verbose'),
+         'push.atomic-boundary-earlier-veto': lambda r: atomic_boundary(r, 'first-veto'),
+         'push.atomic-boundary-check-covered': lambda r: atomic_boundary(r, 'check-covered'),
+         'push.atomic-boundary-check-dry': lambda r: atomic_boundary(r, 'check-dry'),
+         'push.atomic-boundary-check-missing': lambda r: atomic_boundary(r, 'check-missing'),
+         'push.atomic-boundary-check-veto': lambda r: atomic_boundary(r, 'check-first-veto'),
          'push.atomic-last-new': lambda r: atomic_last_url(r, 'new'),
          'push.atomic-last-veto': lambda r: atomic_last_url(r, 'veto'),
          'push.atomic-last-first-veto': lambda r: atomic_last_url(r, 'first-veto'),

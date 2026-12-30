@@ -293,7 +293,7 @@ In recursive failures, the child receiver’s EOF diagnostic can arrive before o
 
 ## Check late receiver exits
 
-From `crates/fori`, run `python3 -B tests/compat/push_atomic.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. This candidate-only guard changes the final receiver’s capabilities during the first hook. A veto, concurrent deletion or already-delivered update must not revive the failed preview. A fresh invocation can use the new capability.
+From `crates/fori`, run `python3 -B tests/compat/push_atomic.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. This candidate-only guard changes the final receiver’s capabilities during the first hook. A veto, concurrent deletion or already-delivered update must not revive the failed preview. A fresh invocation can use the new capability. Repeat with `--intermediate` to append an SSH receiver. It must see no connection, even for discovery or after a veto. A fresh push after repair must reach it. The paired `push.atomic-first-*`, `push.atomic-boundary-*` and `push.atomic-uncovered-*` scenarios check hook feeds, existing receipts and coverage diagnostics at the first incapable URL.
 
 Use `run.py --filter '^send-pack\.record-'` to check bytewise stdin, command-line precedence and receiver and tracking updates. Run `python3 -B tests/compat/send_stdin.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. Run with Git itself first. The producer holds its pipe open until the client exits on a malformed record. The candidate must also reject binary records and read errors before starting a receiver.
 
