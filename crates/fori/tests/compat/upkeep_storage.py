@@ -1492,6 +1492,109 @@ def check_zero_collision(repo, tool, case):
         git('fsck', '--strict', '--full')
 
 
+def commit_delta_pack(repo, entries, order, bases, offsets):
+    # Literal deltas make the dependency graph independent of the packer's
+    # compression heuristics. Use Git for the complete non-delta entries.
+    git = repo.setup
+    width = hashlib.new(repo.algo).digest_size
+    data = bytearray(b'PACK' + (2).to_bytes(4, 'big') + len(order).to_bytes(4, 'big'))
+    starts = {}
+
+    def size(value, bits=7, prefix=0):
+        mask = (1 << bits) - 1
+        if value <= mask:
+            return bytes([prefix | value])
+        return bytes([128 | prefix | (value & mask)]) + size(value >> bits)
+
+    for row in order:
+        starts[row] = len(data)
+        if row not in bases:
+            whole = git('pack-objects', '--stdout', data=entries[row] + b'\n')
+            data.extend(whole[12:-width])
+            continue
+        base = bases[row]
+        source = git('cat-file', 'commit', entries[base].decode())
+        body = git('cat-file', 'commit', entries[row].decode())
+        delta = bytearray(size(len(source)) + size(len(body)))
+        for start in range(0, len(body), 127):
+            chunk = body[start:start+127]
+            delta.append(len(chunk))
+            delta.extend(chunk)
+        if row in offsets:
+            distance = len(data) - starts[base]
+            link = bytes([distance & 127])
+            while distance >= 128:
+                distance = (distance >> 7) - 1
+                link = bytes([128 | (distance & 127)]) + link
+            data.extend(size(len(delta), 4, 0x60) + link)
+        else:
+            data.extend(size(len(delta), 4, 0x70) + bytes.fromhex(entries[base].decode()))
+        data.extend(zlib.compress(delta))
+    return bytes(data) + hashlib.new(repo.algo, data).digest()
+
+
+def check_delta_protection(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    sha1 = repo.algo == 'sha1'
+    if case.startswith('index-delta-tree-'):
+        # Only the delta tree carries outgoing directory edges. The earlier
+        # stored directory starts an empty auxiliary pack, not a blob copy.
+        blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
+        entry = b'100644 blob ' + blob + b'\t'
+        left, right = [git('mktree', data=entry + name + b'\n').strip() for name in (b'f', b'x')]
+        common = b''.join(entry + f'f{i}\n'.encode() for i in range(12))
+        base = git('mktree', data=common + b''.join(entry + f'g{i}\n'.encode() for i in range(5))).strip()
+        tree = git('mktree', data=common + b'040000 tree ' + left + b'\ty\n040000 tree ' + right + b'\tz\n').strip()
+        entries = [base, tree, left, right, blob]
+        data = git('pack-objects', '--stdout', data=b'\n'.join(entries) + b'\n')
+        bases = {1: 0}
+        missing, expected = (2 if case.endswith('-first') else 3), []
+    elif case in ('index-delta-ref', 'index-delta-ofs', 'index-delta-parent', 'index-delta-default'):
+        entries = mixed_chain(repo, 4)
+        flags = ['--delta-base-offset'] if case == 'index-delta-ofs' else []
+        data = git('pack-objects', '--stdout', *flags, data=b'\n'.join(reversed(entries)) + b'\n')
+        bases = {4: 5, 3: 5, 2: 5}
+        missing, expected = (4, [2]) if case == 'index-delta-parent' else (1, [2, 4])
+    else:
+        entries = mixed_chain(repo, 6)
+        order = [7, 6, 5, 4, 3, 2]
+        offsets = set()
+        if case == 'index-delta-families':
+            # The second whole commit is recorded before the first delta.
+            bases = {6: 7, 4: 5, 3: 6, 2: 4}
+            missing, expected = 4, [2, 3] if sha1 else [2, 6]
+        elif case == 'index-delta-mixed':
+            # Offset child 6 precedes reference child 5 on the wire only.
+            bases = {6: 7, 5: 7, 4: 6, 3: 4, 2: 5}
+            offsets = {6, 4, 2}
+            missing, expected = 4, [2]
+        elif case in ('index-delta-depth', 'index-delta-depth-ofs'):
+            # Resolve 6 -> 3 -> 2 before the other branch 5 -> 4.
+            bases = {6: 7, 5: 7, 4: 5, 3: 6, 2: 3}
+            if case.endswith('-ofs'):
+                offsets = set(bases)
+            missing, expected = 5, [2, 4] if sha1 else [2]
+        else:
+            # References can point forward, even to a base at the very end.
+            order.reverse()
+            bases = {row: row + 1 for row in range(2, 7)}
+            missing, expected = 4, [2, 3] if sha1 else [2, 5, 6]
+            if case == 'index-delta-empty':
+                missing, expected = 3, [] if sha1 else [2, 4, 5, 6]
+        data = commit_delta_pack(repo, entries, order + [1, 0], bases, offsets)
+    oid = entries[missing].decode()
+    (directory / oid[:2] / oid[2:]).unlink()
+    assert objects(repo) == set(entries) - {entries[missing]}
+    check_duplicate_receipts(repo, tool, case, data, entries, entries, {entries[i] for i in expected},
+                             empty_pack=case == 'index-delta-tree-last' or (case == 'index-delta-empty' and sha1))
+    digest = data[-len(oid)//2:].hex()
+    index = directory / 'pack' / f'pack-{digest}.idx'
+    rows = git('verify-pack', '-v', str(index)).splitlines()
+    actual = {row[0]: row[6] for line in rows if len(row := line.split()) == 7 and row[0] in entries}
+    assert actual == {entries[row]: entries[base] for row, base in bases.items()}, actual
+
+
 def check_index_mixed(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects'
@@ -1622,6 +1725,9 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
 
     before = inventory()
     args = ['index-pack', '--stdin', '--promisor=original']
+    if case.startswith('index-delta-') and case != 'index-delta-default':
+        # Parallel Git workers can finish sibling deltas in either order.
+        args.append('--threads=1')
     if case.startswith('index-tag-'):
         args.append('--rev-index')
     for attempt in range(2):
@@ -6593,6 +6699,18 @@ def main():
                   'index-zero-ordinary',
                   'index-zero-kept',
                   'index-zero-prior',
+                  'index-delta-tree-first',
+                  'index-delta-tree-last',
+                  'index-delta-ref',
+                  'index-delta-ofs',
+                  'index-delta-parent',
+                  'index-delta-default',
+                  'index-delta-families',
+                  'index-delta-mixed',
+                  'index-delta-depth',
+                  'index-delta-depth-ofs',
+                  'index-delta-forward',
+                  'index-delta-empty',
                   'index-mixed-tree',
                   'index-mixed-forward',
                   'index-mixed-merge',
@@ -6758,6 +6876,8 @@ def main():
                 check_zero_collision(repo, args.fori.resolve(), case)
             elif case.startswith('index-zero-'):
                 check_empty_protection(repo, args.fori.resolve(), case)
+            elif case.startswith('index-delta-'):
+                check_delta_protection(repo, args.fori.resolve(), case)
             elif case.startswith('index-mixed-'):
                 check_index_mixed(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):

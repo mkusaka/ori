@@ -2023,6 +2023,8 @@ def filter_peer(r):
 
 @case('index-zero-before')
 @case('index-zero-after')
+@case('index-delta-before')
+@case('index-delta-after')
 @case('index-crossing-before')
 @case('index-crossing-after')
 @case('index-outside-before')
@@ -2039,7 +2041,7 @@ def index_duplicate(r):
         # pack has no rows, yet must follow the same index-last protocol.
         data = r.run('pack-objects --stdout --revs', r.a.encode() + b'\n')
         protected = set()
-    elif r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-')):
+    elif r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-', 'index-delta-')):
         # Match the fixed object IDs in index-mixed-tree without changing
         # the dates or identity used by either concurrent writer.
         blob = r.git('hash-object -w --stdin', b'obj')
@@ -2060,7 +2062,8 @@ def index_duplicate(r):
         else:
             sent = commits[1:] if r.name.startswith('index-outside-') else commits
             protected = {commits[0], commits[2]}
-        data = r.run('pack-objects --stdout --window=0', b'\n'.join([*reversed(sent), tree, blob]) + b'\n')
+        window = 10 if r.name.startswith('index-delta-') else 0
+        data = r.run(f'pack-objects --stdout --window={window}', b'\n'.join([*reversed(sent), tree, blob]) + b'\n')
         (r.dot / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
     else:
         data = r.run('pack-objects --stdout --revs', b'HEAD\n')
@@ -2111,6 +2114,10 @@ def index_duplicate(r):
         body = extra.with_suffix('.pack').read_bytes()
         check(len(body) == 12 + len(r.b)//2 and body[8:12] == bytes(4), 'not an empty pack')
         check(int.from_bytes(body[4:8], 'big') == (3 if fail else 2), 'wrong empty pack generation')
+    if r.name.startswith('index-delta-'):
+        rows = r.git(['verify-pack', '-v', primary]).splitlines()
+        bases = {row[0]: row[6] for line in rows if len(row := line.split()) == 7 and row[0] in commits}
+        check(bases == dict.fromkeys(commits[:3], commits[3]), 'missing sibling commit deltas')
     if r.name.startswith(('index-outside-', 'index-crossing-')):
         primary_rows = r.git('show-index', primary.read_bytes()).splitlines()
         check({row.split()[1] for row in primary_rows} == {*sent, tree, blob}, 'unsent parent in incoming pack')

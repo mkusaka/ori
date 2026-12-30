@@ -429,18 +429,12 @@ impl<H: HashKind> Resolver<'_, H> {
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
-        // Even when all incoming objects exist, an external target can be
-        // missing. Delta workers need not visit non-blobs in wire order.
+        // Even when all incoming objects exist, an external target can be missing.
         let mut external = BTreeMap::new();
-        let mut order = (local.iter().any(|s| matches!(s, CopyState::Local))
-            && items.iter().all(|item| {
-                matches!(item.entry, super::Entry::Whole(_))
-                    || item.resolved.is_some_and(|(_, kind)| kind == ObjectKind::Blob)
-            }))
-        .then(outgoing::Order::default);
+        let mut order = local.iter().any(|s| matches!(s, CopyState::Local)).then(outgoing::Order::default);
         let mut all_local = !local.is_empty();
         let mut virtual_tree = false;
-        let mut check = |links: &mut C, kind, source: &Id<H>, id, expected| {
+        let mut check = |links: &mut C, kind, source: &Id<H>, delta, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
@@ -458,7 +452,7 @@ impl<H: HashKind> Resolver<'_, H> {
                         *external.entry(id).or_insert(next)
                     }
                 };
-                if table.insert(row, id.as_bytes()).is_none() {
+                if table.record(row, id.as_bytes(), delta, items.len()).is_none() {
                     order = None;
                 }
             }
@@ -507,7 +501,8 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             let data = self.reconstruct(items, key)?;
             links.received(id, kind, Some(&data));
-            let mut link = |target, expected| check(links, kind, &id, target, expected);
+            let delta = (!matches!(item.entry, super::Entry::Whole(_))).then_some(key);
+            let mut link = |target, expected| check(links, kind, &id, delta, target, expected);
             let policy = &Report { policy, object: Some((&id, kind)), received: true };
             match kind {
                 ObjectKind::Tree => tree(&data, policy, &mut special, &mut link),
@@ -523,6 +518,11 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         if fsck {
             self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
+        }
+        if let Some(table) = &mut order
+            && table.finish(self, items).is_none()
+        {
+            order = None;
         }
         // A successful callback may also mean the peer promised a missing
         // object. Only stored copies can be found without a pack refresh.
