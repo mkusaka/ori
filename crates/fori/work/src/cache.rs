@@ -64,6 +64,17 @@ impl CacheUpdate {
         time: Timestamp,
         read: ReadBlob<'_, H>,
     ) -> Result<(Scan, Self)> {
+        Self::scan_status(repo, image, mode, time, false, read)
+    }
+
+    pub fn scan_status<H: HashKind>(
+        repo: &Repository,
+        image: &Image<H>,
+        mode: Untracked,
+        time: Timestamp,
+        show_ignored: bool,
+        read: ReadBlob<'_, H>,
+    ) -> Result<(Scan, Self)> {
         let listing = mode != Untracked::No;
         let _status = listing.then(|| fori_core::trace::region("status", "untracked"));
         let _dir = listing.then(|| fori_core::trace::region("dir", "read_directory"));
@@ -115,7 +126,10 @@ impl CacheUpdate {
             info_exclude: (StatData::default(), Id::<H>::null()),
             excludes_file: (StatData::default(), Id::null()),
         };
-        if policy.disabled || mode == Untracked::No || previous != flags(mode) && previous == configured {
+        // wt-status.c never attaches UNTR to an ignored listing. Index policy
+        // still initializes an empty extension or removes a disabled one.
+        let incompatible = previous != flags(mode) && previous == configured;
+        if show_ignored || policy.disabled || mode == Untracked::No || incompatible {
             return plain(if stored.is_none() {
                 CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?)
             } else {

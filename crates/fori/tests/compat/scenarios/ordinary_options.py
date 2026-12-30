@@ -157,6 +157,79 @@ def status_modes(r):
     yield step('status', '-s', '--ignore-submodules=bad', '--no-ignore-submodules')
 
 
+def status_ignored(r):
+    seed(r)
+    r.write('.git/info/exclude', b'*.tmp\n*.cache/\n')
+    for path in ('only/a.tmp', 'only/deeper/b.tmp', 'mixed/file', 'mixed/file.tmp',
+                 'mixed/sub/file.tmp', 'mixed/data.cache/file', 'hidden.cache/deep/a', 'root.tmp'):
+        r.write(path, b'other\n')
+    (r.root / 'empty.cache').mkdir()
+    (r.root / 'empty').mkdir()
+    (r.root / 'link.tmp').symlink_to('hidden.cache')
+    r.write('local/.gitignore', b'*.dat\n!kept.dat\n')
+    r.write('local/kept.dat', b'visible\n')
+    r.write('local/other.dat', b'ignored\n')
+    for mode in ('matching', 'traditional', 'no'):
+        for listing in ('normal', 'all'):
+            yield step('status', '--porcelain=v2', '--ignored=' + mode, '-u' + listing)
+        yield step('-C', 'mixed', 'status', '-s', '--ignored=' + mode)
+    yield step('status', '--ignored=matching', '--ignored=traditional')
+    yield step('status', '--porcelain', '-z', '--ignored', '--ignored=matching')
+    yield step('status', '--ignored=matching', '--no-ignored')
+    # Rules inside an ignored directory must not be read, even during a full listing.
+    (r.root / 'hidden.cache/.gitignore').mkdir()
+    yield step('status', '-s', '--ignored=matching')
+    yield step('status', '-suall', '--ignored')
+
+
+def status_ignored_index(r):
+    # Keep the same-size edit outside Git's racy index timestamp window.
+    for path in ('tracked.cache/keep', 'visible/keep', 'swap'):
+        os.utime(r.write(path, b'tracked\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked')
+    r.write('.git/info/exclude', b'*.cache/\n*.tmp\nswap/\n')
+    (r.root / 'swap').unlink()
+    for path in ('swap/new', 'tracked.cache/extra', 'tracked.cache/dir/a',
+                 'tracked.cache/dir/b.tmp', 'visible/extra.tmp', 'visible/cache.tmp'):
+        r.write(path, b'other\n')
+    r.write('tracked.cache/keep', b'changed\n')
+    for mode in ('matching', 'traditional'):
+        for listing in ('normal', 'all'):
+            yield step('status', '--porcelain=v2', '--ignored=' + mode, '-u' + listing)
+    yield step('status', '--ignored=matching', '--', 'tracked.cache')
+    yield step('ls-files', '-io', '--directory', '--exclude-standard')
+    yield step('ls-files', '-io', '--directory', '--exclude-standard', '--no-empty-directory')
+    yield step('ls-files', '-io', '--exclude-standard')
+    yield step('ls-files', '-o', '--directory', '--', 'swap')
+    r.write('.git/info/exclude', b'swap/new\n')
+    yield step('ls-files', '-io', '--directory', '--exclude-standard', '--', 'swap')
+    yield step('status', '-s', '--ignored=matching', '--', 'swap')
+    r.write('.git/info/exclude', b'')
+    yield step('status', '-s', '--', 'swap')
+    yield step('status', '-s', '--', 'swap/new')
+    yield step('status', '-suall', '--', 'swap')
+    blob = r.setup('rev-parse', 'HEAD:swap').strip()
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(blob) + b'\tswap\n100644 ' + blob + b' 3\tswap\n')
+    yield step('status', '-s', '--', 'swap')
+    yield step('ls-files', '-o', '--directory', '--', 'swap')
+
+
+def status_ignored_paths(r):
+    seed(r)
+    r.write('.git/info/exclude', b'*.tmp\n*.cache/\n')
+    for path in ('mixed/a.tmp', 'mixed/other', 'mixed/sub/a.tmp', 'mixed/sub.cache/item',
+                 'other.cache/file', 'hidden.cache/deep/file', 'hidden.cache/b.tmp', 'root.tmp'):
+        r.write(path, b'other\n')
+    for mode in ('traditional', 'matching'):
+        for path in ('hidden.cache/deep/file', 'hidden.cache/missing', 'mixed/', 'mixed/a.tmp',
+                     '*.tmp', 'mixed/*.tmp', ':(icase)HIDDEN.cache', ':(exclude)mixed/other',
+                     ':(exclude)mixed/', ':(exclude)mixed/*', ':(exclude)hidden.cache'):
+            yield step('status', '-s', '--ignored=' + mode, '--', path)
+        yield step('-C', 'mixed', 'status', '--porcelain=v2', '--ignored=' + mode, '--', '.')
+        yield step('status', '-suall', '--ignored=' + mode, '--', 'hidden.cache/deep/file')
+
+
 def status_rename_score(r):
     r.write('original', b'1\n')
     r.setup('add', '.')
@@ -1209,6 +1282,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.status-config-preflight': status_config_preflight,
          'ordinary.status-clusters': status_clusters,
          'ordinary.status-modes': status_modes,
+         'ordinary.status-ignored': status_ignored,
+         'ordinary.status-ignored-index': status_ignored_index,
+         'ordinary.status-ignored-paths': status_ignored_paths,
          'ordinary.status-rename-score': status_rename_score,
          'ordinary.status-conflict-child': status_conflict_child,
          'ordinary.status-monitor-query': status_monitor_query,

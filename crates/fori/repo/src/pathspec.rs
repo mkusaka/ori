@@ -246,6 +246,18 @@ fn directory_vs_gitlink() -> Result<()> {
 }
 
 #[test]
+fn ignored_directory_prefix() -> Result<()> {
+    let spec = Pathspec::parse(b"", &["src/*.tmp".into(), ":(exclude)src/cache/".into()])?;
+    assert!(spec.may_match_directory(b"src/", false));
+    assert!(!spec.may_match_directory(b"src/cache/", false));
+    assert!(spec.may_match_directory(b"src/cache/", true));
+    assert!(!spec.may_match_directory(b"other/", true));
+    let folded = Pathspec::parse(b"", &[":(icase)OUT/file".into()])?;
+    assert!(folded.may_match_directory(b"out/", true));
+    Ok(())
+}
+
+#[test]
 fn double_star_at_start_of_wildcard_part() -> Result<()> {
     for (pattern, icase, matched) in [
         (b"foo**".as_slice(), false, true),
@@ -398,6 +410,26 @@ impl Pathspec {
         }
         Ok(())
     }
+    /// `dir.c:simplify_away` tests only the fixed prefix before ignore rules.
+    /// An ignored directory skips the subsequent exclusion pathspec check.
+    pub fn may_match_directory(&self, path: &[u8], ignored: bool) -> bool {
+        let name = path.strip_suffix(b"/").unwrap_or(path);
+        let mut possible = self.only_negative;
+        for item in &self.items {
+            if !ignored && item.magic.exclude && item.matches(path) {
+                return false;
+            }
+            let fixed = item.pattern.as_ref().map_or(item.text.len(), |(n, _)| item.exact + n);
+            let len = fixed.min(name.len());
+            if item.text[..len] == name[..len]
+                || item.magic.icase && item.text[..len].eq_ignore_ascii_case(&name[..len])
+            {
+                possible = true;
+            }
+        }
+        possible
+    }
+
     /// Non-recursive tree output includes a directory when an argument
     /// names one of its children. A gitlink accepts a trailing slash but
     /// never represents a path inside the nested repository.
