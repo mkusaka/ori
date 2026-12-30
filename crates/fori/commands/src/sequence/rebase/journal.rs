@@ -303,7 +303,7 @@ impl Journal {
         onto: Id<H>,
         request: &Request<'_>,
     ) -> Result<()> {
-        self.header(branch, before, onto, request, |name, bytes| write(ctx, name, bytes))
+        self.header(ctx, branch, before, onto, request, |name, bytes| write(ctx, name, bytes))
     }
 
     pub(super) fn start<H: HashKind>(
@@ -316,14 +316,18 @@ impl Journal {
     ) -> Result<Opening> {
         state::RebaseDir::create(ctx)?;
         let mut opening = Opening::default();
-        self.header(branch, before, onto, request, |name, bytes| opening.save(ctx, name, bytes))?;
+        self.header(ctx, branch, before, onto, request, |name, bytes| opening.save(ctx, name, bytes))?;
         opening.save(ctx, "git-rebase-todo", self.split(0)?.1)?;
         opening.check(ctx)?;
         Ok(opening)
     }
 
+    pub(super) fn backup(&self, ctx: &Context<'_>) -> Result<std::borrow::Cow<'_, [u8]>> {
+        super::edit::help(ctx, &self.text, self.ends.last().copied().unwrap_or_default())
+    }
     fn header<H: HashKind>(
         &self,
+        ctx: &Context<'_>,
         branch: &[u8],
         before: Id<H>,
         onto: Id<H>,
@@ -368,7 +372,7 @@ impl Journal {
             super::Redundant::Stop => (),
         }
         if !request.interactive {
-            save("git-rebase-todo.backup", &self.text)?;
+            save("git-rebase-todo.backup", &self.backup(ctx)?)?;
         }
         Ok(())
     }

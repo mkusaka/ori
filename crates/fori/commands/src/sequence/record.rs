@@ -182,15 +182,7 @@ pub(super) fn commit<H: HashKind>(
     };
     let edited = machine.opts.edit == Some(true);
     let tree = pending.tree;
-    let cleanup = if edited {
-        super::edited_cleanup(ctx)?
-    } else {
-        machine.opts.cleanup.unwrap_or(if machine.opts.signoff || machine.opts.origin {
-            Cleanup::Whitespace
-        } else {
-            Cleanup::Verbatim
-        })
-    };
+    let cleanup = if edited { super::edited_cleanup(ctx)? } else { machine.opts.direct_cleanup() };
     let mut text =
         if edited && cleanup != Cleanup::Verbatim { message::draft(&pending.text) } else { pending.text.clone() };
     let selected;

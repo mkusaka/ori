@@ -288,7 +288,11 @@ pub(super) fn combine<H: HashKind>(objects: &ObjectStore<H>, picks: &mut [Pick<H
         if rest.is_empty() || !matches!(base.mode, Mode::Pick | Mode::Reword) {
             continue;
         }
-        combine_group(objects, Messages::new(&base.plan.text), rest, prefix)?;
+        let text = match &base.commit {
+            Outcome::Commit(_, body) => Commit::<H>::parse(body)?.message(),
+            _ => &base.plan.text,
+        };
+        combine_group(objects, Messages::new(text), rest, prefix)?;
     }
     Ok(())
 }
@@ -331,10 +335,10 @@ fn combine_group<H: HashKind>(
 }
 
 pub(super) fn amend<H: HashKind>(
-    objects: &ObjectStore<H>,
+    ctx: &crate::Context<'_>,
+    machine: &super::Replay<'_, H>,
     prior: Option<&Pick<H>>,
-    tip: Id<H>,
-    tree: Id<H>,
+    super::Ready { tip, tree }: super::Ready<H>,
     mode: Mode,
     text: &mut Vec<u8>,
     actor: &[u8],
@@ -343,7 +347,7 @@ pub(super) fn amend<H: HashKind>(
     let bytes = match prior.map(|p| &p.commit) {
         Some(Outcome::Commit(_, body)) => body.as_slice(),
         _ => {
-            objects.read(&tip, &mut raw)?;
+            machine.objects.read(&tip, &mut raw)?;
             &raw
         }
     };
@@ -362,5 +366,6 @@ pub(super) fn amend<H: HashKind>(
         text.drain(..pos.saturating_add(2));
     }
     let parents: Vec<_> = base.parents().collect();
-    Ok(record::encode(tree, &parents, author, actor, text))
+    let body = super::direct_text(ctx, &machine.opts, text)?;
+    Ok(record::encode(tree, &parents, author, actor, &body))
 }

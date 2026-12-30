@@ -2722,6 +2722,137 @@ def rebase_draft(r, verb, body):
     return args
 
 
+REBASE_RAW = b'title  \n\n# note\n\n\nend  \n'
+REBASE_SPACE = b'title\n\n# note\n\nend\n'
+REBASE_STRIP = b'title\n\nend\n'
+
+
+def rebase_cleanup(verb, mode, status=True):
+    def run(r):
+        args = rebase_draft(r, verb, REBASE_RAW)
+        r.setup('config', 'core.commentChar', '#')
+        r.setup('config', 'commit.cleanup', mode)
+        r.setup('config', 'commit.status', str(status).lower())
+        yield step(*args)
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        expected = REBASE_RAW if mode == 'verbatim' else REBASE_SPACE
+        if verb == 'continue':
+            expected += b'\n# Conflicts:\n#\tfile\n'
+        elif verb == 'squash':
+            expected = (b'# This is a combination of 2 commits.\n# This is the 1st commit message:\n\nmain\n\n'
+                        b'# This is the commit message #2:\n\n'+expected)
+        if status:
+            assert draft.startswith(expected+b'\n#')
+            assert draft.count(b'#'+CUT_LINE) == (mode == 'scissors')
+            assert (b'will be kept;' in draft) == (mode in ('whitespace', 'verbatim'))
+        else:
+            assert draft == expected
+        if mode in ('strip', 'default'):
+            assert body == (b'main\n\n' if verb == 'squash' else b'')+REBASE_STRIP
+        elif mode == 'scissors':
+            assert body == expected
+        else:
+            assert body == draft
+        assert not (r.root/'.git/rebase-merge').exists()
+    return run
+
+
+def rebase_direct_cleanup(mode, verb='pick'):
+    def run(r):
+        raw = b'// title\n\nkeep  \n//'+CUT_LINE+b'after  \n'
+        rebase_draft(r, verb, raw)
+        r.setup('config', 'core.commentString', '//')
+        r.setup('config', 'commit.cleanup', mode)
+        yield step('rebase', '-i', 'topic')
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode == 'strip':
+            assert body == b'keep\nafter\n'
+        elif mode in ('verbatim', 'default'):
+            assert body == raw
+        else:
+            assert body == raw.replace(b'  \n', b'\n')
+    return run
+
+
+def rebase_cleanup_hook(mode):
+    def run(r):
+        rebase_draft(r, 'pick', REBASE_RAW)
+        r.setup('config', 'core.commentChar', '#')
+        r.setup('config', 'commit.cleanup', mode)
+        r.write('.git/hooks/prepare-commit-msg',
+                b'#!/bin/sh\ncp "$1" seen\nprintf "# hook  \\nappended  \\n" >>"$1"\n').chmod(0o755)
+        yield step('rebase', 'topic')
+        assert (r.root/'seen').read_bytes() == REBASE_RAW
+        text = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode == 'strip':
+            assert text == REBASE_STRIP+b'appended\n'
+        elif mode == 'verbatim':
+            assert text == REBASE_RAW+b'# hook  \nappended  \n'
+        else:
+            assert text == REBASE_SPACE+b'# hook\nappended\n'
+    return run
+
+
+def rebase_cleanup_conflict(mode):
+    def run(r):
+        divergence(r, True)
+        r.setup('commit', '--amend', '--cleanup=verbatim', '-qm', 'title\n\n// note\n')
+        r.setup('config', 'core.commentString', '//')
+        r.setup('config', 'commit.cleanup', mode)
+        r.env['GIT_EDITOR'] = ':'
+        yield step('rebase', 'topic')
+        pending = (r.root/'.git/rebase-merge/message').read_bytes()
+        assert pending == (r.root/'.git/MERGE_MSG').read_bytes()
+        assert pending.count(b'//'+CUT_LINE) == (mode == 'scissors')
+        assert pending.endswith(b'// Conflicts:\n//\tfile\n')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        yield step('rebase', '--continue')
+        text = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        assert text == (b'title\n' if mode == 'strip' else b'title\n\n// note\n')
+    return run
+
+
+def rebase_cleanup_empty(verb):
+    def run(r):
+        rebase_draft(r, verb, b'# title\n')
+        r.setup('config', 'core.commentChar', '#')
+        r.setup('config', 'commit.cleanup', 'strip')
+        r.setup('config', 'commit.status', 'false')
+        yield step('rebase', '-i', 'topic')
+        assert r.setup('cat-file', 'commit', 'HEAD').endswith(b'\n\n')
+        if verb == 'reword':
+            assert (r.root/'.git/rebase-merge/stopped-sha').is_file()
+            yield step('rebase', '--abort')
+        assert not (r.root/'.git/rebase-merge').exists()
+    return run
+
+
+def rebase_cleanup_signoff(r):
+    args = rebase_draft(r, 'reword', AUTO_BODY)
+    r.setup('config', 'commit.cleanup', 'verbatim')
+    r.env['GIT_EDITOR'] = 'echo Signed-off-by: somebody >"$1"; :'
+    yield step(*args)
+    assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == b'Signed-off-by: somebody\n'
+
+
+def rebase_cleanup_edit(mode):
+    def run(r):
+        args = rebase_draft(r, 'reword', AUTO_BODY)
+        r.setup('config', 'commit.cleanup', mode)
+        r.env['GIT_EDITOR'] = 'printf "  edited  \\n@ note\\n\\n\\nend  \\n" >"$1"; :'
+        yield step(*args)
+        text = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode == 'verbatim':
+            assert text == b'  edited  \n@ note\n\n\nend  \n'
+        elif mode == 'strip':
+            assert text == b'  edited\n\nend\n'
+        else:
+            assert text == b'  edited\n@ note\n\nend\n'
+    return run
+
+
 def rebase_auto(verb, mode='body'):
     def run(r):
         body, expected, prefix = AUTO_BODY, AUTO_BODY, b'@'
@@ -5362,6 +5493,19 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-graph-pause': lambda r: rebase_graph(r, edit='pause'),
          'sequence.rebase-graph-tail': lambda r: rebase_graph(r, tail=True),
          'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
+         **{'sequence.rebase-clean-reword-'+k: rebase_cleanup('reword', k) for k in ('strip', 'whitespace', 'scissors', 'verbatim', 'default')},
+         **{'sequence.rebase-clean-plain-'+k: rebase_cleanup('reword', k, False) for k in ('strip', 'whitespace', 'scissors', 'verbatim')},
+         **{'sequence.rebase-clean-resume-'+k: rebase_cleanup('continue', k) for k in ('strip', 'whitespace', 'scissors', 'verbatim')},
+         **{'sequence.rebase-clean-squash-'+k: rebase_cleanup('squash', k) for k in ('strip', 'whitespace', 'scissors', 'verbatim')},
+         **{'sequence.rebase-clean-pick-'+k: rebase_direct_cleanup(k) for k in ('strip', 'whitespace', 'scissors', 'verbatim', 'default')},
+         **{'sequence.rebase-clean-replace-'+k: rebase_direct_cleanup(k, 'fixup -C') for k in ('strip', 'whitespace', 'scissors', 'verbatim')},
+         **{'sequence.rebase-clean-hook-'+k: rebase_cleanup_hook(k) for k in ('strip', 'whitespace', 'verbatim')},
+         **{'sequence.rebase-clean-conflict-'+k: rebase_cleanup_conflict(k) for k in ('strip', 'scissors')},
+         **{'sequence.rebase-clean-edit-'+k: rebase_cleanup_edit(k) for k in ('strip', 'whitespace', 'scissors', 'verbatim')},
+         'sequence.rebase-clean-empty-pick': rebase_cleanup_empty('pick'),
+         'sequence.rebase-clean-empty-fixup': rebase_cleanup_empty('fixup -C'),
+         'sequence.rebase-clean-empty-reword': rebase_cleanup_empty('reword'),
+         'sequence.rebase-clean-signoff': rebase_cleanup_signoff,
          'sequence.rebase-auto-body': rebase_auto('reword'),
          'sequence.rebase-auto-first': rebase_auto('reword', 'first'),
          'sequence.rebase-auto-tail': rebase_auto('reword', 'tail'),

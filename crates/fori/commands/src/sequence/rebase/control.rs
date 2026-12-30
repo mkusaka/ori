@@ -342,12 +342,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let minimum = revision::minimum(&ctx.repo.config, &objects)?;
         let step = super::fold::Step { id: original, mode: super::fold::Mode::Pick };
         let plan = Journal::plan(&objects, &[step], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        let expected = plan.backup(ctx)?;
         let full = plan.split(0)?.1;
         let short = super::edit::render(ctx, &objects, full, Some(minimum))?;
         let backup = read(&dir, "git-rebase-todo.backup")?;
         let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let (index, _) = crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?;
-        if backup.as_deref().is_some_and(|b| b != plan.text) || !state::refresh_snapshot(ctx, &objects, snapshot)?.clean
+        if backup.as_deref().is_some_and(|b| b != expected) || !state::refresh_snapshot(ctx, &objects, snapshot)?.clean
         {
             None
         } else if todo == full && backup.is_some() && index == revision::tree(&objects, onto, &mut Vec::new())? {
@@ -360,7 +361,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             }
         } else {
             (index == revision::tree(&objects, original, &mut Vec::new())?
-                && todo.strip_prefix(short.as_slice()) == plan.text.strip_prefix(full))
+                && todo.strip_prefix(short.as_slice()) == expected.strip_prefix(full))
             .then_some(todo)
         }
     } else {
@@ -490,6 +491,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     {
         let minimum = revision::minimum(&ctx.repo.config, &objects)?;
         let plan = Journal::plan(&objects, &[], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        let expected = plan.backup(ctx)?;
         if command != b"--continue"
             || tip != onto
             || !todo.is_empty()
@@ -497,7 +499,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             || read(&dir, "msgnum")?.is_some()
             || read(&dir, "stopped-sha")?.is_some()
             || read(&dir, "drop_redundant_commits")?.is_none()
-            || read(&dir, "git-rebase-todo.backup")?.as_deref() != Some(plan.text.as_slice())
+            || read(&dir, "git-rebase-todo.backup")?.as_deref() != Some(expected.as_ref())
             || !crate::ranges::history(ctx, &objects)?.is_ancestor(original, onto)?
             || crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?.0 != tree
         {
@@ -532,7 +534,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
                     ("interactive", b""),
                     ("no-reschedule-failed-exec", b""),
                     ("drop_redundant_commits", b""),
-                    ("git-rebase-todo.backup", &plan.text),
+                    ("git-rebase-todo.backup", &expected),
                     ("git-rebase-todo", b""),
                     ("done", b"noop\n"),
                     ("end", b"1\n"),
@@ -609,7 +611,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         objects: &objects,
         refs: &*refs,
         action: Action::Pick,
-        opts: Options { signoff, author_date, ignore_date, rerere_auto, ..Default::default() },
+        opts: Options {
+            signoff,
+            author_date,
+            ignore_date,
+            rerere_auto,
+            cleanup: super::super::configured_cleanup(ctx),
+            ..Default::default()
+        },
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
         strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,
@@ -875,10 +884,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             // The conflict editor may have changed the message or author.
             // Rebuild this amendment using the published resolution as base.
             let body = super::fold::amend(
-                &objects,
+                ctx,
+                &machine,
                 None,
-                new_tip,
-                pick.plan.merged.root,
+                Ready { tip: new_tip, tree: pick.plan.merged.root },
                 pick.mode,
                 &mut pick.plan.text,
                 &ctx.repo.config.committer()?,

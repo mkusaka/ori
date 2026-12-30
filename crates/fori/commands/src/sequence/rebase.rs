@@ -4,6 +4,7 @@
 use super::{Action, Options, Ready, Redundant, Replay, message, plan, record};
 use crate::{
     Context, ExitStatus,
+    commit::Cleanup,
     effects::{
         hooks::{Hook, Outcome as HookOutcome},
         refs, sequence as state,
@@ -480,6 +481,18 @@ fn write_commit<H: HashKind>(
     machine.objects.write(ObjectKind::Commit, &body)
 }
 
+// Hooks and conflict journals consume the raw draft. Only the commit body is cleaned.
+fn direct_text<'a>(ctx: &Context<'_>, opts: &Options, raw: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let cleanup = opts.direct_cleanup();
+    if opts.mail || cleanup == Cleanup::Verbatim {
+        return Ok(raw.into());
+    }
+    let mut text = Vec::new();
+    let prefix = crate::config::editor::comment(ctx)?;
+    crate::config::editor::strip(raw, (cleanup == Cleanup::Strip).then_some(prefix), &mut text);
+    Ok(text.into())
+}
+
 fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -624,7 +637,8 @@ fn prepare<H: HashKind>(
             Outcome::Drop
         } else if folding {
             tree = step.merged.root;
-            let body = fold::amend(machine.objects, picks.last(), tip, tree, mode, &mut step.text, committer()?)?;
+            let body =
+                fold::amend(ctx, machine, picks.last(), Ready { tip, tree }, mode, &mut step.text, committer()?)?;
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         } else if !request.force
@@ -659,7 +673,8 @@ fn prepare<H: HashKind>(
             };
             tree = step.merged.root;
             let parent = (!new_root).then_some(tip);
-            let body = record::encode(tree, parent.as_slice(), author, actor, &step.text);
+            let text = direct_text(ctx, &machine.opts, &step.text)?;
+            let body = record::encode(tree, parent.as_slice(), author, actor, &text);
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         };
@@ -1064,6 +1079,7 @@ fn start<H: HashKind>(
         action: Action::Pick,
         opts: Options {
             mail: request.apply,
+            cleanup: if request.apply { None } else { super::configured_cleanup(ctx) },
             patch: request.patch.clone(),
             rerere_auto: request.rerere_auto,
             signoff: request.signoff,
@@ -2328,11 +2344,16 @@ impl<H: HashKind> Chain<H> {
                             state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                             return Ok(ExitStatus::Failure);
                         }
-                        let text = draft.read()?;
-                        if text != pick.plan.text {
+                        let raw = draft.read()?;
+                        let text = if pick.mode == fold::Mode::Merge {
+                            raw.into()
+                        } else {
+                            direct_text(ctx, &machine.opts, &raw)?
+                        };
+                        if text != commit.message() {
                             body.truncate(body.len().saturating_sub(commit.message().len()));
                             body.extend_from_slice(&text);
-                            pick.plan.text = text;
+                            pick.plan.text = text.into_owned();
                             planned = Some(*id);
                             *id = hash_object(ObjectKind::Commit, body)?;
                             if next_folds {
@@ -2490,7 +2511,7 @@ impl<H: HashKind> Chain<H> {
                 let hex = pick.source.hex();
                 let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
                 let short = String::from_utf8_lossy(short);
-                let title = String::from_utf8_lossy(message::subject(&step.text));
+                let title = String::from_utf8_lossy(message::reflog_title(&step.text));
                 eprintln!("error: could not apply {short}... {title}");
                 if advice {
                     // Rebase advice from Git sequencer.c.
@@ -2507,7 +2528,7 @@ impl<H: HashKind> Chain<H> {
                 if combined.is_some() {
                     Pause::amend_advice();
                 } else {
-                    eprintln!("Could not apply {short}... # {title}");
+                    eprintln!("Could not apply {short}... # {}", title.trim_end());
                 }
                 return Ok(ExitStatus::Failure);
             }
@@ -2552,7 +2573,13 @@ impl<H: HashKind> Chain<H> {
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
             }
-            let title = message::subject(&pick.plan.text);
+            let title = if machine.opts.direct_cleanup() != Cleanup::Verbatim
+                && let Outcome::Commit(_, body) = &pick.commit
+            {
+                message::reflog_title(Commit::<H>::parse(body)?.message())
+            } else {
+                message::subject(&pick.plan.text)
+            };
             if pick.mode == fold::Mode::Merge
                 && let Outcome::Commit(id, _) = pick.commit
             {

@@ -169,6 +169,34 @@ def check_noop_counter(base, trace, r, args, events):
     git('fsck', '--strict')
 
 
+def check_noop_footer(base, trace, r, args, events):
+    # A custom comment footer is still part of the exact interrupted-program proof.
+    root = shutil.copytree(r.root, base/'repo')
+    options = ['-c', 'core.commentString=//', '-c', 'rebase.missingCommitsCheck=error']
+    command = [args[0], *options, *args[1:]]
+    site = next(e for e in events if e[0] == 'close' and e[2] == '.git/rebase-merge/msgnum.lock')
+    p, _ = io_errors.run(trace, base, root, command, r.env, b'', (*site, errno.EIO), 'rebase-ff')
+    assert p.returncode == 128, p
+    journal = root/'.git/rebase-merge'
+    backup = journal/'git-rebase-todo.backup'
+    saved = backup.read_bytes()
+    assert saved.startswith(b'noop\n\n// Rebase ') and b"// Do not remove any line. Use 'drop'" in saved
+    assert (journal/'done').read_bytes() == b'noop\n' and not (journal/'msgnum').exists()
+    resume = [args[0], *options, 'rebase', '--continue']
+    for damaged in (saved.replace(b'//', b'#'), saved.replace(b'// Do not', b'// Do')):
+        backup.write_bytes(damaged)
+        before = snapshot(r.git, base, r.env, r.algo, raw=True)
+        p = subprocess.run(resume, cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode == 1 and b'no commits parsed' in p.stderr, p
+        assert snapshot(r.git, base, r.env, r.algo, raw=True) == before
+    backup.write_bytes(saved)
+    subprocess.run(resume, cwd=root, env=r.env, capture_output=True, check=True, timeout=15)
+    assert not journal.exists()
+    tip = subprocess.check_output([r.git, 'rev-parse', 'HEAD', 'main'], cwd=root, env=r.env, timeout=15)
+    assert tip == r.setup('rev-parse', 'topic')*2
+    subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, capture_output=True, check=True, timeout=15)
+
+
 def check_retry(base, trace, kind):
     # Fault the first done publication, not the later retirement lock.
     r = Repo(base, TOOLS[0], kind)
@@ -182,6 +210,7 @@ def check_retry(base, trace, kind):
     p, events = io_errors.run(trace, base, trial, args, r.env, b'', None, 'rebase-ff')
     p.check_returncode()
     check_noop_counter(base/'counter', trace, r, args, events)
+    check_noop_footer(base/'footer', trace, r, args, events)
     site = next(e for e in events if e[0] == 'close' and e[2].endswith('/done.lock'))
     p, _ = io_errors.run(trace, base, r.root, args, r.env, b'', (*site, errno.EIO), 'rebase-ff')
     assert p.returncode == 128 and r.setup('rev-parse', 'main') == original

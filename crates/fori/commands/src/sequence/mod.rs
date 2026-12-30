@@ -119,6 +119,10 @@ impl Options {
         true
     }
 
+    fn direct_cleanup(&self) -> Cleanup {
+        self.cleanup.unwrap_or(if self.signoff || self.origin { Cleanup::Whitespace } else { Cleanup::Verbatim })
+    }
+
     fn check_message(&self, ctx: &Context<'_>) -> Result<()> {
         crate::config::editor::comment(ctx)?;
         if self.edit == Some(true) && !self.no_commit {

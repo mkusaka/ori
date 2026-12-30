@@ -1,6 +1,7 @@
 use super::{Journal, Ready, Replay, advance_head, message, record};
 use crate::{
-    Context, commit,
+    Context,
+    commit::{self, Cleanup},
     config::editor,
     effects::{
         hooks::{Hook, Outcome},
@@ -55,7 +56,8 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
 pub(super) fn check_todo(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
     editor::comment(ctx)?;
-    if config.boolean("commit.gpgsign", false)? || config.get("commit.cleanup").is_some() {
+    super::super::edited_cleanup(ctx)?;
+    if config.boolean("commit.gpgsign", false)? {
         return Err(Error::unsupported("rebase commit settings"));
     }
     config.boolean("commit.status", true)?;
@@ -321,15 +323,22 @@ impl<H: HashKind> Resolution<H> {
         let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
         if purpose != Purpose::CleanFold && config.boolean("commit.status", true)? {
+            let cleanup = machine.opts.cleanup.unwrap_or(Cleanup::Strip);
             let start = template.len();
             let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
             if picking {
+                if cleanup == Cleanup::Scissors {
+                    commit::append_cut(&mut template, b"#");
+                }
                 template.extend_from_slice(record::PICK_ADVICE);
             }
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
-            message::instructions(&mut template, commit::Cleanup::Strip);
+            message::instructions(&mut template, cleanup);
+            if !picking && cleanup == Cleanup::Scissors {
+                commit::append_cut(&mut template, b"#");
+            }
             template.extend_from_slice(b"#\n");
             let (who, date) = super::identity(&author)?;
             let show_author = !config.committer()?.starts_with(who);
@@ -403,7 +412,11 @@ impl<H: HashKind> Resolution<H> {
             }
         }
         // Select before adding editor advice, and keep the choice across hooks and edits.
-        self.template = message::draft(&self.template);
+        let editing = self.purpose != Purpose::CleanFold;
+        let cleanup = if editing { machine.opts.cleanup.unwrap_or(Cleanup::Strip) } else { Cleanup::Strip };
+        if cleanup != Cleanup::Verbatim {
+            self.template = message::draft(&self.template);
+        }
         let prefix = commit::draft_prefix(ctx, &self.template);
         if let Ok(prefix) = &prefix {
             self = self.describe(ctx, machine, position, before_hook, prefix)?;
@@ -428,11 +441,11 @@ impl<H: HashKind> Resolution<H> {
         } else {
             Hook::PrepareMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?)
         };
-        if ctx.commit_hook(hook, self.purpose != Purpose::CleanFold)? == Outcome::Veto {
+        if ctx.commit_hook(hook, editing)? == Outcome::Veto {
             return Ok(None);
         }
         let mut edited = draft.read()?;
-        if self.purpose != Purpose::CleanFold {
+        if editing {
             edited = match draft.edit(ctx, &edited) {
                 Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
                     eprintln!("error: {err}");
@@ -449,9 +462,9 @@ impl<H: HashKind> Resolution<H> {
             }
             edited = draft.read()?;
         }
-        let mut text = Vec::new();
-        editor::strip(&edited, Some(&prefix), &mut text);
-        if text.is_empty() || (self.purpose != Purpose::CleanFold && commit::message_is_empty(&text)) {
+        let mut text = edited;
+        message::clean(&mut text, cleanup, &prefix, editing);
+        if text.is_empty() || (editing && message::empty(&text, cleanup)) {
             eprintln!("Aborting commit due to empty commit message.");
             return Ok(None);
         }
@@ -481,9 +494,9 @@ impl<H: HashKind> Resolution<H> {
         if machine.rerere {
             crate::rerere::record::<H>(ctx)?;
         }
-        ctx.commit_hook(Hook::PostCommit, self.purpose != Purpose::CleanFold)?;
+        ctx.commit_hook(Hook::PostCommit, editing)?;
         ctx.author_env = None;
-        if self.purpose == Purpose::CleanFold {
+        if !editing {
             return Ok(Some(id));
         }
         let author =

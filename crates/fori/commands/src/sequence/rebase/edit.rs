@@ -244,13 +244,17 @@ fn editor_verbs(text: &[u8]) -> Vec<u8> {
     out
 }
 
-fn help(ctx: &Context<'_>, text: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn help<'a>(ctx: &Context<'_>, text: &'a [u8], commands: usize) -> Result<std::borrow::Cow<'a, [u8]>> {
     // Git rebase-interactive.c:append_todo_help switches the warning
     // only in error mode. Do not substitute in commit subjects.
-    let mut out = Vec::new();
     let strict = ctx.repo.config.get("rebase.missingcommitscheck").is_some_and(|s| s.eq_ignore_ascii_case(b"error"));
     let prefix = crate::config::editor::comment(ctx)?;
-    for line in text.split_inclusive(|&b| b == b'\n') {
+    if !strict && prefix == b"#" {
+        return Ok(text.into());
+    }
+    let (lines, footer) = text.split_at_checked(commands).ok_or_else(|| Error::corrupt("invalid todo"))?;
+    let mut out = lines.to_vec();
+    for line in footer.split_inclusive(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"#") {
             out.extend_from_slice(prefix);
             if strict && rest == b" If you remove a line here THAT COMMIT WILL BE LOST.\n" {
@@ -262,7 +266,7 @@ fn help(ctx: &Context<'_>, text: &[u8]) -> Result<Vec<u8>> {
             out.extend_from_slice(line);
         }
     }
-    Ok(out)
+    Ok(out.into())
 }
 
 pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<ExitStatus> {
@@ -290,7 +294,8 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
         .strip_suffix(b"# However, if you remove everything, the rebase will be aborted.\n#\n")
         .ok_or_else(|| Error::corrupt("invalid todo help"))?;
     let ending = b"# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n";
-    let common = help(ctx, &[common, ending].concat())?;
+    let footer = [common, ending].concat();
+    let common = help(ctx, &footer, 0)?;
     for buf in [&mut template, &mut backup] {
         buf.extend_from_slice(&common);
     }
@@ -328,7 +333,7 @@ pub(super) fn initial<H: HashKind>(
     } else {
         lines
     };
-    let footer = help(ctx, footer)?;
+    let footer = help(ctx, footer, 0)?;
     template.extend_from_slice(&footer);
     state::state(ctx, "rebase-merge/git-rebase-todo.backup", &[lines, &footer].concat())?;
     checked(ctx, objects, backup, &template)
