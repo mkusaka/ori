@@ -55,6 +55,8 @@ on:
       - 'crates/fori/index/src/split/tally.rs'
       - 'crates/fori/index/src/flags.rs'
       - 'crates/fori/index/src/compress.rs'
+      - 'crates/fori/index/src/offsets/block.rs'
+      - 'crates/fori/index/src/offsets/table.rs'
       - 'crates/fori/index/src/bitmap/frame.rs'
       - 'crates/fori/index/src/bitmap/expand.rs'
       - 'crates/gitcore/**'
