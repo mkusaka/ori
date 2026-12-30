@@ -591,6 +591,11 @@ impl<H: HashKind> Graph<H> {
         self.corrected = false;
     }
 
+    /// A cached commit can supply display metadata, not proof of object presence.
+    pub fn contains_commit(&self, id: Id<H>) -> fori_core::Result<bool> {
+        Ok(self.find(id)?.is_some())
+    }
+
     pub(crate) fn find(&self, id: Id<H>) -> fori_core::Result<Option<Entry<'_, H>>> {
         for layer in self.layers.iter().rev() {
             let Some(local) = layer.locate(id) else { continue };

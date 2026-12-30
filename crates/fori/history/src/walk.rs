@@ -200,7 +200,7 @@ impl<'a, H: HashKind> History<'a, H> {
             ..Options::default()
         };
         let mut excluded = self.exclusions(tips, negative, options.exclude_first_parent)?;
-        let mut walk = self.start(tips, negative, selection, excluded.clone(), false)?;
+        let mut walk = self.start(tips, negative, selection, excluded.clone(), None)?;
         if immediate {
             walk.tips_only(true)?;
         }
@@ -250,29 +250,33 @@ impl<'a, H: HashKind> History<'a, H> {
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
         let seen = self.exclusions(tips, negative, options.exclude_first_parent)?;
-        self.start(tips, negative, options, seen, false)
+        self.start(tips, negative, options, seen, None)
     }
 
-    /// Without generation numbers the complete ordering pass discovers gaps
-    /// before limits apply. Their IDs can be selected, but have no body or tree.
+    /// Ordered display walks discover gaps before applying limits. A full
+    /// sort (including --children) can also select their IDs.
     pub fn ordered_with_gaps(
         &mut self,
         tips: &[Id<H>],
         negative: &[Id<H>],
         options: Options,
+        children: bool,
     ) -> Result<Walk<'_, 'a, H>> {
         if options.order == Order::Default
             || !options.paths.is_empty()
             || self.tree_filter.is_some()
-            || self.graph().is_some()
             || self.stops.is_some()
             || options.simplify_merges
             || options.ancestry_path
         {
-            return Err(Error::unsupported("ordered missing walk with graph, boundaries or path simplification"));
+            return Err(Error::unsupported("ordered missing walk with boundaries or path simplification"));
         }
         let seen = self.exclusions(tips, negative, options.exclude_first_parent)?;
-        self.start(tips, negative, options, seen, true)
+        let missing = Missing {
+            generations: !children && self.graph().is_some_and(crate::Graph::has_generations),
+            ..Missing::default()
+        };
+        self.start(tips, negative, options, seen, Some(missing))
     }
 
     /// A no-walk compares explicit tips before suppressing packed commits.
@@ -339,7 +343,7 @@ impl<'a, H: HashKind> History<'a, H> {
         negative: &[Id<H>],
         mut options: Options,
         mut seen: HashSet<Position>,
-        ordered_gaps: bool,
+        ordered_gaps: Option<Missing<H>>,
     ) -> Result<Walk<'_, 'a, H>> {
         self.collect_author = options.order == Order::AuthorDate;
         options.full_history |= options.simplify_merges || options.ancestry_path;
@@ -379,8 +383,14 @@ impl<'a, H: HashKind> History<'a, H> {
         // A single tip and its linear prefix have no ordering choices. In
         // particular, without generation numbers counting children here
         // would read the entire history before emitting even the first ID.
-        if ordered_gaps {
-            walk.missing = Some(Missing::default());
+        if ordered_gaps.is_some() {
+            walk.missing = ordered_gaps;
+            if walk.options.order == Order::AuthorDate {
+                for &id in negative {
+                    let pos = walk.history.position(id)?;
+                    walk.check_author(pos)?;
+                }
+            }
             walk.prepare_order()?;
         } else if walk.options.order != Order::Default && walk.options.max_count != Some(0) && walk.queue.len() > 1 {
             walk.prepare_order()?;
@@ -391,6 +401,8 @@ impl<'a, H: HashKind> History<'a, H> {
 
 #[derive(Default)]
 struct Missing<H: HashKind> {
+    graph_rows: bool,
+    generations: bool,
     ordered: HashSet<Position>,
     pending: VecDeque<Position>,
     selected: Vec<Id<H>>,
@@ -465,12 +477,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
 
     /// Stop each branch at an absent parent, recording that edge instead
     /// of suppressing errors for unreadable or malformed objects.
-    pub fn collect_missing_parents(&mut self) -> Result<()> {
+    pub fn collect_missing_parents(&mut self, graph_rows: bool) -> Result<()> {
         if self.options.order != Order::Default || !self.options.paths.is_empty() || self.history.tree_filter.is_some()
         {
             return Err(Error::unsupported("missing parents in ordered or path-limited walks"));
         }
-        self.missing = Some(Missing::default());
+        self.missing = Some(Missing { graph_rows, ..Missing::default() });
         Ok(())
     }
 
@@ -499,7 +511,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     /// Collect direct edges before output limits and message filters. A later
     /// tip can add a child to an already visited commit, even with -n1.
     pub fn prepare_children(&mut self) -> Result<()> {
-        if self.tips_only || self.options.max_count == Some(0) {
+        if self.tips_only || self.options.max_count == Some(0) && self.missing.is_none() {
             return Ok(());
         }
         self.child_edges = Some(ChildEdges::default());
@@ -569,7 +581,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
     // when the last child releases the parent, to preserve partial output.
     fn check_author(&mut self, pos: Position) -> Result<()> {
         if self.options.order == Order::AuthorDate
-            && self.history.stops.is_some()
+            && (self.history.stops.is_some() || self.missing.is_some())
             && self.history.graph().is_some()
             && let Err(err) = self.history.author_time(pos)
         {
@@ -586,7 +598,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             self.check_author(pos)?;
             let time = if let Some(missing) = &mut self.missing {
                 let id = self.history.id(pos)?;
-                let time = if self.history.graph().is_some() {
+                let time = if !missing.graph_rows && self.history.graph().is_some() {
                     self.history.tip_kind(id).and_then(|_| self.history.get(pos).map(|row| row.time))
                 } else {
                     self.history.get(pos).map(|row| row.time)
@@ -595,7 +607,12 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     Ok(time) => time,
                     Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
                         // Missing parents have date zero and still participate in skip and count limits.
-                        missing.pending.push_back(pos);
+                        if self.child_edges.is_some() {
+                            missing.ordered.insert(pos);
+                            missing.selected.push(id);
+                        } else {
+                            missing.pending.push_back(pos);
+                        }
                         0
                     }
                     Err(e) => return Err(e),
@@ -671,17 +688,22 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 if self.discover(parent)? {
                     match self.history.get(parent) {
                         Ok(row) => self.pending.push((row.generation, parent)),
-                        Err(err) if self.missing.is_some() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
+                        Err(err) => {
+                            let Some(missing) = &mut self.missing else { return Err(err) };
+                            if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
+                                return Err(err);
+                            }
                             let id = self.history.id(parent)?;
+                            missing.selected.push(id);
+                            // Git revision.c:indegree_walk_step skips unparsed parents.
+                            if missing.generations {
+                                continue;
+                            }
                             if self.options.order == Order::AuthorDate {
                                 return Err(Error::invalid(format!("cannot read commit object {id}")));
                             }
-                            if let Some(missing) = &mut self.missing {
-                                missing.ordered.insert(parent);
-                                missing.selected.push(id);
-                            }
+                            missing.ordered.insert(parent);
                         }
-                        Err(err) => return Err(err),
                     }
                     self.children.insert(parent, 0);
                 }

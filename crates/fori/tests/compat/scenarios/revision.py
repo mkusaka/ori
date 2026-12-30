@@ -2184,6 +2184,110 @@ def missing_ordered_siblings(r):
                 yield step('rev-list', order, '--missing=print-info', *args, merge)
 
 
+def missing_children(r):
+    for subject in ('root', 'middle', 'tip'):
+        r.setup('commit', '--allow-empty', '-qm', subject)
+    with missing_loose(r, 'HEAD~2'):
+        for order in ('--date-order', '--topo-order'):
+            for action in ('print', 'allow-any', 'allow-promisor'):
+                yield step('rev-list', order, '--children', '--missing=' + action, 'HEAD')
+        yield step('rev-list', '--children', '--missing=print-info', '--timestamp', 'HEAD')
+        yield step('rev-list', '--children', '--missing=print', '--reverse', 'HEAD')
+
+
+def missing_child_limits(r):
+    _, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for args in (('-0',), ('-1',), ('--count',), ('--skip=2',), ('--min-parents=1',),
+                     ('--missing-only',), ('--objects', '--count'), ('--reverse', '--first-parent')):
+            yield step('rev-list', '--children', '--missing=print-info', *args, merge)
+        yield step('rev-list', '--children', '--reverse', '--missing=allow-promisor', merge)
+        yield step('rev-list', '--children', '--author-date-order', '--missing=print', '-0', merge)
+
+
+def missing_shared_children(r):
+    side, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for order in ('--topo-order', '--date-order'):
+            for args in ((merge,), ('--objects', merge), ('--reverse', merge), ('HEAD', side)):
+                yield step('rev-list', '--children', '--missing=print', order, *args)
+            yield step('rev-list', '--children', '--missing=allow-any', order, merge)
+
+
+def graph_prefix(r):
+    omission_history(r)
+    r.setup('commit-graph', 'write', '--reachable')
+    r.setup('commit', '--allow-empty', '-qm', 'above')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+
+
+def missing_graph_rows(r):
+    graph_prefix(r)
+    with missing_loose(r, 'HEAD~2'):
+        for args in ((), ('--timestamp',), ('--parents',), ('--missing-only',), ('--objects',),
+                     ('--objects', '--count'), ('--date-order', '--reverse'), ('--topo-order', '--timestamp')):
+            yield step('rev-list', '--missing=print-info', *args, 'HEAD')
+        yield step('rev-list', '--objects', '--missing=allow-promisor', 'HEAD')
+        yield step('-c', 'core.commitGraph=false', 'rev-list', '--missing=print-info', 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_graph_frontier(r):
+    graph_prefix(r)
+    with missing_loose(r, 'HEAD^'):
+        # An uncovered gap enters the report but not the generation queue.
+        for order in ('--date-order', '--topo-order', '--author-date-order'):
+            for args in (('-0',), ('--parents',), ('--objects', '--count')):
+                yield step('rev-list', order, '--missing=print-info', *args, 'HEAD')
+            yield step('rev-list', order, '--missing=allow-promisor', 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_graph_children(r):
+    graph_prefix(r)
+    for hole in ('HEAD^', 'HEAD~2'):
+        with missing_loose(r, hole):
+            for args in ((), ('--topo-order',), ('--date-order', '--count'), ('--author-date-order', '-0')):
+                yield step('rev-list', '--children', '--missing=print', *args, 'HEAD')
+            yield step('rev-list', '--children', '--missing=allow-promisor', '--reverse', 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_graph_author(r):
+    graph_prefix(r)
+    with missing_loose(r, 'HEAD~2'):
+        for args in (('-0',), ('-1',), ('-2',), ('--objects',), ('--count',), ('--reverse',)):
+            yield step('rev-list', '--author-date-order', '--missing=print-info', *args, 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_graph_names(r):
+    omission_history(r)
+    r.setup('branch', 'cached')
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit-graph', 'write', '--reachable', '--split=replace')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    with missing_loose(r, 'HEAD^'):
+        for names in ((oid,), ('cached',), ('--branches',), ('--all',), ('nested',),
+                      ('nested', 'cached'), ('cached', 'nested'), ('^cached', 'HEAD')):
+            yield step('rev-list', '--missing=print-info', *names)
+            yield step('rev-list', '--objects', '--date-order', '--missing=print', *names)
+        yield step('rev-list', '--author-date-order', '--missing=print', '^cached', 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_graph_paranoia(r):
+    graph_prefix(r)
+    r.setup('branch', 'cached', 'HEAD~2')
+    with missing_loose(r, 'HEAD~2'):
+        for value in ('true', 'false'):
+            r.env['GIT_COMMIT_GRAPH_PARANOIA'] = value
+            for name in ('HEAD', 'cached', '--branches'):
+                yield step('rev-list', '--missing=print-info', name)
+                yield step('rev-list', '--objects', '--missing=print', name)
+    yield step('commit-graph', 'verify')
+
+
 def missing_commit_walk(r):
     omission_history(r)
     with missing_loose(r, 'HEAD^'):
@@ -3166,6 +3270,15 @@ cases = {
     'revision.missing-ordered-promises': missing_ordered_promises,
     'revision.missing-ordered-siblings': missing_ordered_siblings,
     'revision.missing-ordered-timestamps': missing_ordered_timestamps,
+    'revision.missing-children': missing_children,
+    'revision.missing-child-limits': missing_child_limits,
+    'revision.missing-shared-children': missing_shared_children,
+    'revision.missing-graph-rows': missing_graph_rows,
+    'revision.missing-graph-frontier': missing_graph_frontier,
+    'revision.missing-graph-children': missing_graph_children,
+    'revision.missing-graph-author': missing_graph_author,
+    'revision.missing-graph-names': missing_graph_names,
+    'revision.missing-graph-paranoia': missing_graph_paranoia,
     'revision.missing-commit-walk': missing_commit_walk,
     'revision.missing-commit-limits': missing_commit_limits,
     'revision.missing-tip-ids': missing_tip_ids,

@@ -13,6 +13,8 @@ struct Entry {
 pub(super) struct Report<H: HashKind> {
     finished: Option<HashSet<Id<H>>>,
     action: Missing,
+    pub(super) graph_tips: bool,
+    cached: HashSet<Id<H>>,
     promises: HashSet<Id<H>>,
     entries: BTreeMap<Id<H>, Entry>,
     only: bool,
@@ -20,10 +22,31 @@ pub(super) struct Report<H: HashKind> {
 }
 
 impl<H: HashKind> Report<H> {
-    pub(super) fn new(ctx: &Context<'_>, list: &Listing<'_>) -> Result<Self> {
+    pub(super) fn new(ctx: &Context<'_>, list: &Listing<'_>, graph_rows: bool) -> Result<Self> {
         let action = if list.exclude_promisor { Missing::Error } else { list.missing };
         let finished = (action == Missing::Promisor && crate::fsck::has_promisor(ctx)?).then(HashSet::new);
-        Ok(Self { action, finished, only: list.missing_only, nul: list.nul, ..Self::default() })
+        let graph_tips = graph_rows && action != Missing::Error;
+        Ok(Self { action, graph_tips, finished, only: list.missing_only, nul: list.nul, ..Self::default() })
+    }
+
+    // Git object.c:parse_object_with_flags can look up a named commit in
+    // the graph. Peeling a tag target still requires its actual object.
+    pub(super) fn cached_tip(
+        &mut self,
+        history: &fori_history::History<'_, H>,
+        id: Id<H>,
+        error: &Error,
+    ) -> Result<bool> {
+        if self.graph_tips
+            && let fori_core::Reason::Missing(hex) = error.reason()
+            && Id::<H>::from_hex(hex.as_bytes()) == Some(id)
+            && let Some(graph) = history.graph()
+            && graph.contains_commit(id)?
+        {
+            self.cached.insert(id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // Git builtin/rev-list.c:finish_commit releases parents before packfile.c
@@ -103,7 +126,9 @@ impl<H: HashKind> Report<H> {
         }
         // Git builtin/rev-list.c initializes its oidmap for 16K entries;
         // hashmap.c iterates buckets in ascending order and prepends collisions.
-        let mut absent: Vec<_> = self.entries.into_iter().collect();
+        // An explicit cached tip also resolves a dangling tag to that same ID,
+        // regardless of which name appeared first in the pending list.
+        let mut absent: Vec<_> = self.entries.into_iter().filter(|(id, _)| !self.cached.contains(id)).collect();
         let mut buckets = 65536usize;
         while absent.len() > buckets * 4 / 5 {
             buckets *= 4;

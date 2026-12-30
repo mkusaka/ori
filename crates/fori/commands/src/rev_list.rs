@@ -1006,8 +1006,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if children && list.walk.simplify_merges {
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
-    if children && (incremental || missing != objects::Missing::Error) {
-        return Err(Error::unsupported("rev-list --children with connectivity or missing object traversal"));
+    if children && incremental {
+        return Err(Error::unsupported("rev-list --children with incremental connectivity"));
     }
     list.children = children;
     list.walk.rewrite_parents = parents || children && list.has_paths();
@@ -1038,7 +1038,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if missing != objects::Missing::Error
         && (list.sides
             || list.has_paths()
-            || list.walk.order != Order::Default
+            || (list.walk.order != Order::Default || children)
                 && (list.no_walk.is_some()
                     || list.header.is_some()
                     || list.search.is_some()
@@ -1111,7 +1111,10 @@ fn show<H: HashKind>(
     }
     let boundary = list.exclude_promisor.then(|| promisor::Boundary::load(ctx, &store)).transpose()?;
     let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
-    let graph_rows = boundary.is_some()
+    // A cached tree and committer date suffice for display, never for a
+    // physical object check or a request that needs the commit message.
+    let graph_rows = (boundary.is_some()
+        || list.missing != objects::Missing::Error && list.header.is_none() && list.search.is_none())
         && !checking
         && history.graph().is_some()
         && !ctx
@@ -1154,7 +1157,7 @@ fn show<H: HashKind>(
         ranges::Range::default()
     };
     let filtered = list.selection.is_some();
-    let mut report = missing::Report::new(ctx, &list)?;
+    let mut report = missing::Report::new(ctx, &list, graph_rows)?;
     let mut objects = if list.objects {
         list.filter(&mut history, &store);
         Some(objects::Objects::prepare(
@@ -1194,6 +1197,7 @@ fn show<H: HashKind>(
                 let mut add = |range: &mut ranges::Range<H>, id, negative| -> Result<()> {
                     match ranges::peel(&store, id, &mut buf) {
                         Ok(commit) => range.side(negative).extend(commit),
+                        Err(err) if report.cached_tip(&history, id, &err)? => range.side(negative).push(id),
                         Err(err) => {
                             report.missing_tip(err, id, range.inverted() ^ negative)?;
                         }
@@ -1378,10 +1382,14 @@ fn show<H: HashKind>(
     let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
     let collect_gaps = list.missing != objects::Missing::Error && !list.exclude_promisor;
     let ordered = collect_gaps && list.walk.order != Order::Default;
-    let mut reverse_missing = !ordered && list.walk.reverse && list.missing == objects::Missing::Promisor;
+    let prewalk = ordered || collect_gaps && list.children;
+    let mut reverse_missing = !prewalk && list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
     let mut walk = if ordered {
-        history.ordered_with_gaps(&range.tips, &range.negative, list.walk)?
+        if !graph_rows && history.graph().is_some() {
+            return Err(Error::unsupported("ordered missing walk with physical graph checks"));
+        }
+        history.ordered_with_gaps(&range.tips, &range.negative, list.walk, list.children)?
     } else if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
     {
@@ -1389,15 +1397,15 @@ fn show<H: HashKind>(
     } else {
         history.excluding(&range.tips, &range.negative, list.walk)?
     };
-    if list.children && !list.count && !list.quiet {
-        walk.prepare_children()?;
-    }
     if collect_gaps && !ordered {
-        walk.collect_missing_parents()?;
+        walk.collect_missing_parents(graph_rows)?;
+    }
+    if list.children && (collect_gaps || !list.count && !list.quiet) {
+        walk.prepare_children()?;
     }
     // Git transfers the pre-sort missing set to the report before showing commits.
     // In print modes selected gaps then appear as ordinary IDs as well.
-    let gaps = ordered && !walk.missing_parents().is_empty();
+    let gaps = prewalk && !walk.missing_parents().is_empty();
     if gaps {
         let out = objects.as_mut().map_or(&mut report, |o| &mut o.report);
         for &id in walk.missing_parents() {
@@ -1440,7 +1448,7 @@ fn show<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let mut rewritten = Vec::new();
-    let verbose = list.header.is_some() || list.timestamp && !gaps;
+    let verbose = list.header.is_some() || list.timestamp && !gaps && !(collect_gaps && graph_rows);
     let need = if list.objects && !graph_rows && !gaps || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
@@ -1467,7 +1475,7 @@ fn show<H: HashKind>(
         }
         Ok(())
     };
-    let mut checked = if ordered { walk.missing_parents().len() } else { 0 };
+    let mut checked = if prewalk { walk.missing_parents().len() } else { 0 };
     while remaining != 0 && walk.read_page(need, limit, &mut page)? {
         let gap = gaps && page.ids().first().is_some_and(|&id| walk.ordered_gap(id));
         if gap && matches!(list.missing, objects::Missing::Allow | objects::Missing::Promisor) {
@@ -1581,7 +1589,7 @@ fn show<H: HashKind>(
                 let width = widths.get(index).copied().unwrap_or(raw.len());
                 bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             }
-            if !gap && (list.children || list.parents) {
+            if list.children || !gap && list.parents {
                 if list.children {
                     walk.child_ids(*id, &mut rewritten)?;
                 } else {

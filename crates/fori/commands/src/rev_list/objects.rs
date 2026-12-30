@@ -198,6 +198,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             let mut add = |range: &mut ranges::Range<H>, id: Id<H>, excluded: bool, path: Vec<u8>| -> Result<()> {
                 let kind = match history.tip_kind(id) {
                     Ok(kind) => kind,
+                    Err(err) if result.report.cached_tip(history, id, &err)? => ObjectKind::Commit,
                     Err(err) => {
                         result.report.missing_tip(err, id, excluded)?;
                         return Ok(());
@@ -354,7 +355,13 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 let _region = bitmap.then(|| fori_core::trace::region("pack-bitmap", "haves/classic"));
                 let mut walk = history.walk(&range.negative, Default::default())?;
                 let mut page = Page::default();
-                while walk.read_page(Need::Bodies, 64, &mut page)? {
+                let need = if result.report.graph_tips { Need::Ids } else { Need::Bodies };
+                while walk.read_page(need, 64, &mut page)? {
+                    if need == Need::Ids {
+                        for &id in page.ids() {
+                            result.tree(store, walk.commit_tree(id)?, &mut buf)?;
+                        }
+                    }
                     for (_, raw) in page.bodies() {
                         result.tree(store, Commit::<H>::parse(raw)?.tree, &mut buf)?;
                     }
