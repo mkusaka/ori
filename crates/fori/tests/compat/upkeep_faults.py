@@ -231,7 +231,17 @@ def extra_effects(effects, controls):
     return sorted(min(differences, key=Counter.total, default=actual).elements())
 
 
-Entry = namedtuple('Entry', 'device inode links ctime mode size digest')
+Entry = namedtuple('Entry', 'device inode links ctime mtime mode size digest kind')
+
+
+def pack_kind(prefix):
+    # Classify residue without logging its contents or trusting a temporary suffix.
+    if not prefix:
+        return 'empty'
+    if prefix.startswith(b'fori repack in progress pid '):
+        return 'pin'
+    return {b'PACK': 'pack', b'\xfftOc': 'index', b'RIDX': 'reverse', b'MTME': 'ages',
+            b'BITM': 'bitmap', b'MIDX': 'midx'}.get(prefix[:4], 'other')
 
 
 def entry_stamp(path):
@@ -239,11 +249,13 @@ def entry_stamp(path):
     st = path.lstat()
     check(stat.S_ISREG(st.st_mode) and path.resolve() == path, ('unexpected recovery entry', path.name))
     with path.open('rb') as stream:
+        kind = pack_kind(stream.peek(32)[:32])
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     after = path.lstat()
     check((after.st_dev, after.st_ino, after.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns),
           ('entry changed while reading', path.name))
-    return Entry(st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns, st.st_mode, st.st_size, digest)
+    return Entry(st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns, st.st_mtime_ns,
+                 st.st_mode, st.st_size, digest, kind)
 
 
 def pinned_files(repo):
@@ -251,7 +263,7 @@ def pinned_files(repo):
     files = {}
     for marker in repo.packs.glob('*.keep'):
         files[marker] = entry_stamp(marker)
-        for suffix in ('.pack', '.idx', '.rev'):
+        for suffix in ('.pack', '.idx', '.rev', '.bitmap', '.mtimes', '.promisor'):
             path = marker.with_suffix(suffix)
             if os.path.lexists(path):
                 files[path] = entry_stamp(path)
@@ -264,6 +276,60 @@ def check_pins(repo, before):
         check(current.get(path) == stamp, ('changed pinned file', path.name))
     # A successful repair may finish publishing an index. Protect it from now on.
     before.update(current)
+
+
+def pack_drafts(repo):
+    # This fixture starts without drafts. A failed link/unlink can leave both
+    # an anonymous source and a published name referring to the same inode.
+    return {p: entry_stamp(p) for p in repo.packs.iterdir() if p.name.startswith(('tmp_', '.tmp-'))}
+
+
+def published_links(repo, drafts):
+    linked = {(d.device, d.inode) for d in drafts.values() if d.links > 1}
+    names = {}
+    if linked:
+        for path in repo.packs.iterdir():
+            if path in drafts:
+                continue
+            st = path.lstat()
+            key = st.st_dev, st.st_ino
+            if key in linked:
+                names.setdefault(key, []).append(path)
+    return names
+
+
+def check_drafts(repo, before, published=None):
+    current = pack_drafts(repo)
+    for path, stamp in before.items():
+        after = current.get(path)
+        if after == stamp:
+            continue
+        # A completed repack can replace the published link, not its draft.
+        # Require a witnessed two-name inode and unchanged draft identity and contents.
+        key = stamp.device, stamp.inode
+        peers = (published or {}).get(key, [])
+        check(after is not None and stamp.links == 2 and after.links == 1 and len(peers) == 1
+              and re.fullmatch(r'(?:pack|loose)-(?:[0-9a-f]{40}|[0-9a-f]{64})', peers[0].stem)
+              and peers[0].suffix == {'pack': '.pack', 'index': '.idx', 'reverse': '.rev'}.get(stamp.kind)
+              and after == stamp._replace(links=1, ctime=after.ctime),
+              ('changed pack draft during recovery', path.name))
+        print('retired published pack link', peers[0].suffix, stamp.kind, flush=True)
+    before.update(current)
+
+
+def pack_effects(repo, drafts):
+    effects = []
+    aliases = {}
+    for path, stamp in drafts.items():
+        role = 'named' if path.name.startswith('.tmp-') else 'temporary'
+        effects.append(('pack-stage', (role, stamp.kind)))
+        if stamp.links > 1:
+            aliases.setdefault((stamp.device, stamp.inode, stamp.links), []).append((role, stamp.kind))
+    published = published_links(repo, drafts)
+    for (device, inode, links), names in aliases.items():
+        names.extend(('published', p.suffix) for p in published.get((device, inode), []))
+        effects.append(('pack-alias', (links, tuple(sorted(names)))))
+    return effects
 
 
 def table_inventory(repo, *, clean=False):
@@ -324,9 +390,11 @@ def original_tables(repo):
 
 def recover(repo, tool, command, names, expected, done, *, stacks, protected):
     pins = {}
+    drafts = {}
 
-    def check_state():
+    def check_state(published=None):
         check_pins(repo, pins)
+        check_drafts(repo, drafts, published)
         if staged is not None:
             check(private_stamp(stage, optional=True) == staged, 'lost or changed staging file during retry')
         # An empty symbolic HEAD log may still display the branch's entries.
@@ -347,8 +415,11 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
         if residue:
             print('interrupted tables', tool.name, residue, flush=True)
     check_state()
+    if drafts:
+        print('interrupted pack drafts', tool.name, sorted(pack_effects(repo, drafts)), flush=True)
+    published = published_links(repo, drafts)
     retry = repo.run(command, exe=tool)
-    check_state()
+    check_state(published if not dead and not retry.returncode else None)
     effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
@@ -372,8 +443,9 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
         for path, stamp in dead.items():
             check(private_stamp(path) == stamp, 'lost dead lock ownership')
             path.unlink()
+        published = published_links(repo, drafts)
         retry = repo.run(command, exe=tool)
-        check_state()
+        check_state(published if not retry.returncode else None)
         if command == COMMANDS['gc'] and graph_lock in dead:
             graph = graph_lock.with_suffix('')
             check(not retry.returncode and graph.is_file(), ('missing graph after retry', diagnostic(tool, retry.stderr)))
@@ -390,6 +462,8 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
                  and os.fsencode(stage.name) in retry.stderr)
         effects.append(('blocked-stage' if named else 'incomplete', retry.returncode))
         print('retry', retry.returncode, diagnostic(tool, retry.stderr), flush=True)
+    check_drafts(repo, drafts)
+    effects.extend(pack_effects(repo, drafts))
     for path in repo.packs.iterdir():
         if path.suffix == '.keep':
             effects.append(('pin', path.suffix))
@@ -452,6 +526,7 @@ def replay(base, trace, args):
     shutil.copytree(r.root, saved)
     command = COMMANDS[args.command]
     check(not locks(r), 'lock in seed')
+    check(not pack_drafts(r), 'pack draft in seed')
     unchanged = [r.dot / 'index', *(r.root / name for name in ('one', 'two', 'three'))]
     if refs == 'files':
         unchanged.extend(r.dot / name for name in ('HEAD', 'logs/HEAD', 'logs/refs/heads/main', 'logs/refs/heads/witness'))
@@ -470,9 +545,11 @@ def replay(base, trace, args):
         reset()
         targets = execute(r, trace, tool, command)
         verify(r, names, expected)
+        check(not pack_drafts(r), 'pack draft after clean run')
         done = [result(r)]
         if args.command == 'maintenance':
             check(not r.run(command, exe=tool).returncode, 'clean repeat refused')
+            check(not pack_drafts(r), 'pack draft after clean repeat')
             done.append(result(r))
             verify(r, names, expected)
         if initial is not None:
@@ -547,9 +624,11 @@ def replay(base, trace, args):
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
                 if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':
                     pins = pinned_files(r)
+                    probe_drafts = pack_drafts(r)
                     for probe in ('count-objects -v', 'gc --no-detach'):
                         p = r.run(probe, exe=tool)
                         check_pins(r, pins)
+                        check(pack_drafts(r) == probe_drafts, ('pack drafts changed during probe', probe))
                         check(not p.returncode and b'retained fori repack pin' in p.stderr,
                               (probe, p.returncode, diagnostic(tool, p.stderr)))
                         verify(r, names, expected)
