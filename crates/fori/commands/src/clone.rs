@@ -19,6 +19,7 @@ use fori_net::endpoint::Endpoint;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use fori_repo::{Config, Repository};
 use std::{
+    cell::Cell,
     collections::HashSet,
     ffi::{OsStr, OsString},
     fs,
@@ -1073,7 +1074,7 @@ fn create<H: HashKind>(
     peer: Source,
     out: &mut dyn Write,
     public: &Path,
-    publish: impl FnOnce() -> Result<()>,
+    disputed: &Cell<bool>,
 ) -> Result<ExitStatus> {
     let opts = &request.opts;
     let recursive = !opts.active.is_empty();
@@ -1087,14 +1088,19 @@ fn create<H: HashKind>(
         refs: opts.init.refs,
         filter: opts.filter.filter(|_| also_filter),
     };
-    let Some(checkout) = download::<H>(request, peer, out)? else {
-        publish()?;
+    let Some(checkout) = download::<H>(request, peer, out, disputed)? else {
         return Ok(ExitStatus::Success);
     };
     let Checkout { mut ctx, store, refs, branch, id, url } = *checkout;
-    let verify = || verify_head(&*refs, branch.as_deref(), Some(id));
+    let verify = || verify_head(&*refs, branch.as_deref(), Some(id)).inspect_err(|_| disputed.set(true));
     let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-    if !switch::clone_checkout(&ctx, &store, tree, &verify)? {
+    let checked_out = switch::clone_checkout(&ctx, &store, tree, &verify).inspect_err(|error| {
+        if matches!(error.reason(), fori_core::Reason::Locked(_)) {
+            disputed.set(true);
+        }
+    })?;
+    if !checked_out {
+        disputed.set(true);
         return Ok(ExitStatus::Failure);
     }
     // Filters and post-index-change can run after the last pre-write check.
@@ -1106,18 +1112,14 @@ fn create<H: HashKind>(
     if code != 0 {
         return Ok(ExitStatus::Code(code));
     }
-    let status =
-        if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public)? } else { ExitStatus::Success };
-    // Missing required child alternates leave a usable parent for a retry.
-    // Unsupported plans and interrupted operations still discard private state.
-    publish()?;
-    Ok(status)
+    if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy, public) } else { Ok(ExitStatus::Success) }
 }
 
 fn download<'a, H: HashKind>(
     request: Request<'_>,
     peer: Source,
     out: &'a mut dyn Write,
+    disputed: &Cell<bool>,
 ) -> Result<Option<Box<Checkout<'a, H>>>> {
     let Selection { listing, single, mut session, branch, revision, head, prefix, mapping } =
         select::<H>(&request, peer)?;
@@ -1241,6 +1243,7 @@ fn download<'a, H: HashKind>(
     }
     // Cleanup must not remove a repository once another writer owns a ref or config in it.
     let mut keep = || {
+        disputed.set(true);
         for directory in pending.drain(..) {
             directory.keep();
         }
