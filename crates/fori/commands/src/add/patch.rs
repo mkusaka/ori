@@ -82,6 +82,38 @@ struct Selection<'a, H: HashKind> {
     stat: fori_index::StatData,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Whole,
+    Remove,
+    Create,
+}
+
+impl<'a, H: HashKind> Selection<'a, H> {
+    // Type changes have two independent answers but only one index slot.
+    fn append(self, selected: &mut Vec<Self>, create: bool) -> Result<bool> {
+        if create {
+            if !selected.last().is_some_and(|prior| prior.path == self.path && prior.mode == 0) {
+                let mut err = io::stderr().lock();
+                for part in [b"error: ".as_slice(), self.path, b": already exists in index\n"] {
+                    err.write_all(part).map_err(output_error)?;
+                }
+                return Ok(false);
+            }
+            selected.pop();
+        }
+        selected.push(self);
+        Ok(true)
+    }
+
+    fn interactive(self, selected: &mut Vec<Self>, create: bool) -> Result<()> {
+        if !self.append(selected, create)? {
+            writeln!(io::stderr().lock(), "error: 'git apply' failed").map_err(output_error)?;
+        }
+        Ok(())
+    }
+}
+
 // A binary notice carries no data. Only a complete index line can identify a
 // deletion or an existing replacement blob, even when the mode was selected.
 struct Binary<H: HashKind> {
@@ -274,7 +306,7 @@ fn plan_with_draft<H: HashKind>(
                 if mode == Mode::Edit {
                     return Err(Error::unsupported("standalone gitlink editor"));
                 }
-                files.push((e, file, Some(tip)));
+                files.push((e, file, Some(tip), Part::Whole));
             }
             continue;
         }
@@ -283,20 +315,30 @@ fn plan_with_draft<H: HashKind>(
             return Err(Error::unsupported("interactive type change or gitlink"));
         }
         if let Some(f) = file {
-            if working::mode(f, Some(e.mode), policy)? & 0o170000 != kind {
-                return Err(Error::unsupported("interactive type change or gitlink"));
-            }
+            let work_mode = working::mode(f, Some(e.mode), policy)?;
             if !e.flags.intent_to_add && unchanged(e, *f, base.timestamp(), policy) {
                 continue;
             }
-            if kind == 0o120000 {
+            if work_mode == 0o120000 {
                 check_link(e.path)?;
             }
             if f.mode & 0o170000 == 0o100000 {
                 attrs.cleaner.preflight(e.path)?;
             }
+            if work_mode & 0o170000 != kind {
+                if e.flags.intent_to_add {
+                    return Err(Error::unsupported("interactive type change on intent entry"));
+                }
+                files.push((e, &None, None, Part::Remove));
+                // Like an intent addition, the second section starts with an empty image.
+                let mut new = e;
+                new.flags.intent_to_add = true;
+                new.mode = work_mode;
+                files.push((new, file, None, Part::Create));
+                continue;
+            }
         }
-        files.push((e, file, None));
+        files.push((e, file, None, Part::Whole));
     }
     let mut cleaner = attrs.cleaner;
     let mut batch = standalone::Batch::new();
@@ -310,7 +352,7 @@ fn plan_with_draft<H: HashKind>(
     let mut shown = false;
     let mut binary = false;
     let mut quit = false;
-    for (e, file, tip) in files {
+    for (e, file, tip, part) in files {
         if quit {
             break;
         }
@@ -332,7 +374,8 @@ fn plan_with_draft<H: HashKind>(
                 (0, Default::default())
             }
         };
-        let addition = e.flags.intent_to_add && mode != Mode::Edit;
+        let create = part == Part::Create;
+        let addition = create || e.flags.intent_to_add && mode != Mode::Edit;
         if old == new && work_mode == e.mode && !addition {
             continue;
         }
@@ -340,6 +383,9 @@ fn plan_with_draft<H: HashKind>(
         let diff = diff_attribute(e.mode, rules.get(b"diff"));
         let is_binary = old != new && crate::restore::patch::binary_change(ctx, diff, &old, &new)?;
         let mode_change = file.is_some() && !addition && work_mode != e.mode;
+        if is_binary && part != Part::Whole {
+            return Err(Error::unsupported("binary patch type change"));
+        }
         if is_binary && (mode == Mode::Edit || file.is_some() && !mode_change) {
             binary = true;
             if manual {
@@ -430,6 +476,7 @@ fn plan_with_draft<H: HashKind>(
                     return Err(Error::invalid("interactive diff too large"));
                 }
                 pending.push(Some(manual::Pending {
+                    create,
                     notice,
                     stage,
                     old: (!e.flags.intent_to_add).then_some(e.id),
@@ -454,7 +501,8 @@ fn plan_with_draft<H: HashKind>(
             if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
                 if pieces.any_selected() {
-                    selected.push(Selection { path: e.path, tip, mode: work_mode, data: Vec::new(), stat });
+                    Selection { path: e.path, tip, mode: work_mode, data: Vec::new(), stat }
+                        .interactive(&mut selected, create)?;
                 }
                 continue;
             }
@@ -479,7 +527,7 @@ fn plan_with_draft<H: HashKind>(
         // Only the full, unchanged worktree image can vouch for stat data.
         // A partial or edited hunk must remain visible to diff-files.
         let stat = if new_mode == work_mode && data == new { stat } else { Default::default() };
-        selected.push(Selection { path: e.path, tip, mode: new_mode, data, stat });
+        Selection { path: e.path, tip, mode: new_mode, data, stat }.interactive(&mut selected, create)?;
     }
     drop(cleaner);
     if !pending.is_empty() {

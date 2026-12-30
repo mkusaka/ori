@@ -148,8 +148,16 @@ pub(super) struct Batch<'a, H: HashKind> {
     budget: Budget,
 }
 
-fn first_line(bytes: &[u8]) -> &[u8] {
-    bytes.split_inclusive(|&b| b == b'\n').next().unwrap_or_default()
+// A type change has the same diff line twice. Only the generated creation
+// header can claim the second section; ordinary duplicate keys still fail.
+fn section_key(bytes: &[u8]) -> (&[u8], bool) {
+    let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+    let first = lines.next().unwrap_or_default();
+    if let Some(second) = lines.next().filter(|line| line.starts_with(b"new file mode ")) {
+        (&bytes[..first.len() + second.len()], true)
+    } else {
+        (first, false)
+    }
 }
 
 impl<'a, H: HashKind> Batch<'a, H> {
@@ -178,7 +186,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             mode_len: mode.map_or(0, <[u8]>::len),
             content: !patch.is_empty(),
         };
-        if self.files.insert(first_line(header).to_vec(), file).is_some() {
+        if self.files.insert(section_key(header).0.to_vec(), file).is_some() {
             return Err(Error::invalid("ambiguous patch header"));
         }
         self.template.extend_from_slice(patch);
@@ -207,7 +215,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             let end = delimiter.find(input).map_or(input.len(), |n| n + 1);
             let section = &input[..end];
             input = &input[end..];
-            let key = first_line(section);
+            let (key, create) = section_key(section);
             let file = self.files.remove(key).ok_or_else(|| Error::invalid("unknown or repeated edited file"))?;
             let mut header = self.template[file.header].to_vec();
             let mut mode = file.work_mode;
@@ -243,7 +251,10 @@ impl<'a, H: HashKind> Batch<'a, H> {
                 return Err(Error::invalid("removal patch leaves file contents"));
             }
             retained.charge(data.len())?;
-            selected.push(Selection { path, tip: None, mode, data, stat: Default::default() });
+            let choice = Selection { path, tip: None, mode, data, stat: Default::default() };
+            if !choice.append(&mut selected, create)? {
+                return Err(failed());
+            }
         }
         errors.report(policy)?;
         if policy == Whitespace::Error && errors.count != 0 {

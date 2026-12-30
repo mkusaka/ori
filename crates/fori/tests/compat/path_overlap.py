@@ -1088,7 +1088,59 @@ def menu_refresh(base):
         run(case, FORI)
 
 
+def type_change_peers(base):
+    for case in ('writer', 'lock', 'retarget', 'repeat', 'addition', 'reverse', 'binary'):
+        r = Repo(base/case, FORI, {}, False)
+        path = r.root/'one'
+        path.unlink()
+        path.symlink_to('two')
+        (r.root/'two').write_bytes(b'peer target\n')
+        if case == 'binary':
+            (r.root/'.gitattributes').write_bytes(b'one -diff\n')
+        editor = r.base/'editor'
+        editor.write_text('''#!/bin/sh
+set -e
+cp "$1" ../review
+case "$CASE" in
+    writer) "$PEER" add two; cp .git/index ../published ;;
+    lock) printf peer >.git/index.lock ;;
+    retarget) rm one; ln -s later one ;;
+    repeat) cat ../review >>"$1" ;;
+    addition|reverse)
+        awk '/^diff --git /{n++} {print > (n==1 ? "../first" : "../second")}' ../review
+        cat ../second >"$1"
+        if test "$CASE" = reverse; then cat ../first >>"$1"; fi ;;
+esac
+cp "$1" ../edited
+''')
+        editor.chmod(0o755)
+        r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT))
+        index = r.dot/'index'
+        lock = r.dot/'index.lock'
+        before = index.read_bytes()
+        result = r.run(['add', '-e', 'one'], exe=FORI)
+        guide = r.base/'review'
+        recovery = r.dot/'ADD_EDIT.patch'
+        if case == 'binary':
+            check(not guide.exists() and not recovery.exists(), case)
+        else:
+            check(guide.read_bytes().count(b'diff --git a/one b/one') == 2, case)
+        if case == 'retarget':
+            check(result.returncode == 0 and not recovery.exists(), (case, result.stderr))
+            check(r.git('show :one') == b'two' and r.git('ls-files -s one').startswith(b'120000 '), case)
+        else:
+            expected = (r.base/'published').read_bytes() if case == 'writer' else before
+            check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+            if case != 'binary':
+                check(recovery.read_bytes() == (r.base/'edited').read_bytes(), case)
+        check(os.readlink(path) == ('later' if case == 'retarget' else 'two'), case)
+        check((r.root/'two').read_bytes() == b'peer target\n', case)
+        check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        r.git('fsck --strict')
+
+
 def replaced_hunk(base):
+    type_change_peers(base/'types')
     menu_refresh(base/'menu')
     edit_path_selection(base/'selection')
     edited_file_peers(base/'standalone')

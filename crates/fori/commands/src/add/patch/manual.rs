@@ -5,6 +5,7 @@ use fori_core::{Error, Id, ObjectKind, Result, hash_object};
 use std::io::BufRead;
 
 pub(super) struct Pending<'a, H: HashKind> {
+    pub create: bool,
     pub notice: Option<super::Binary<H>>,
     pub stage: super::Stage<'a>,
     pub old: Option<Id<H>>,
@@ -75,7 +76,7 @@ pub(super) fn choose<'a, H: HashKind>(
         } else {
             Default::default()
         };
-        selected.push(Selection { path: file.stage.path, tip, mode, data, stat });
+        Selection { path: file.stage.path, tip, mode, data, stat }.interactive(&mut selected, file.create)?;
     }
     Ok(selected)
 }
