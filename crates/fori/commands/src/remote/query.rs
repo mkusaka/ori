@@ -45,8 +45,12 @@ pub(super) fn run<'a>(ctx: &mut Context<'_>, op: &[u8], args: impl Iterator<Item
 
 fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, out: &mut Vec<u8>) -> Result<()> {
     let cfg = &ctx.repo.config;
-    let remote = config::fetch_remote(cfg, Some(&ctx.repo.layout), Some(name))?;
-    let specs = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let remote = super::named(ctx, name)?;
+    let specs = remote
+        .field(cfg, b".fetch")?
+        .into_iter()
+        .map(|raw| Spec::fetch_in(raw, Some(H::FORMAT)))
+        .collect::<Result<Vec<_>>>()?;
     let store = refs::store::<H>(ctx)?;
     let listing = if prune || !dry {
         let peer = transfer::open_remote(cfg, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
@@ -225,9 +229,7 @@ fn pushes<H: HashKind>(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let cfg = &ctx.repo.config;
-    if let Some(value) = remote.field(cfg, b".mirror")?.last()
-        && fori_repo::config_boolean(Some(value))?
-    {
+    if super::mirror(cfg, remote.name)? {
         out.extend_from_slice(b"  Local refs will be mirrored by 'git push'\n");
         return Ok(());
     }

@@ -443,6 +443,7 @@ fn execute_for<H: HashKind>(
                 "fetch --all does not make sense with refspecs"
             }));
         }
+        let mut require_legacy = std::collections::BTreeSet::new();
         let mut selected = if all {
             config::fetch_all_names(config)?
         } else if let Some(members) = selected_group {
@@ -454,13 +455,13 @@ fn execute_for<H: HashKind>(
                 let members = group(name)?;
                 if !members.is_empty() {
                     selected.extend(members);
-                } else if known.contains(name) {
-                    selected.push(name);
                 } else {
-                    return Err(Error::invalid(format!(
-                        "no such remote or remote group: {}",
-                        String::from_utf8_lossy(name)
-                    )));
+                    // Explicit --multiple operands must be configured remotes,
+                    // including nicknames resolved from remotes/ or branches/.
+                    if !known.contains(name) {
+                        require_legacy.insert(name);
+                    }
+                    selected.push(name);
                 }
             }
             selected
@@ -469,6 +470,12 @@ fn execute_for<H: HashKind>(
         let mut remotes = Vec::new();
         for name in selected {
             let remote = resolve(Some(name))?.ok_or_else(|| Error::invalid("no remote configured"))?;
+            if require_legacy.contains(name) && !remote.configured(config) {
+                return Err(Error::invalid(format!(
+                    "no such remote or remote group: {}",
+                    String::from_utf8_lossy(name)
+                )));
+            }
             if name.starts_with(b"-") {
                 return Err(Error::invalid("invalid remote name"));
             }
