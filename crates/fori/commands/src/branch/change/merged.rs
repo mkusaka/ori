@@ -6,38 +6,33 @@ use super::{
 };
 use crate::{
     branch::{Forks, List},
-    for_each_ref,
-    transfer::refspec::Spec,
+    for_each_ref, transfer,
 };
-use fori_repo::{Config, Pattern};
+use fori_repo::Pattern;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn published(config: &Config, branch: &[u8], full: &[u8], target: &[u8]) -> Result<bool> {
-    let remote = config.branch_values(branch, b".remote").flatten().next_back().unwrap_or(b"origin");
-    if remote == b"." {
-        return Ok(false);
-    }
-    let mut explicit = false;
-    let mut push = None;
-    for (owner, raw) in config.remote_fields(b".push") {
-        if owner != remote {
-            continue;
-        }
-        explicit = true;
-        let spec = Spec::fetch(raw.ok_or_else(|| Error::invalid("empty push refspec"))?)?;
-        if !spec.source.starts_with(b"refs/") || spec.destination.is_none() {
-            return Err(Error::unsupported("non-canonical branch push refspec"));
-        }
-        if let Some(mapped) = spec.mapped(full)? {
-            push = Some(mapped);
-            break;
+// Git walks a strset, grown before protected bases are removed. Rehashing
+// prepends each entry to its new bucket, reversing collisions on every resize.
+fn deletion_order<'a>(names: impl Iterator<Item = &'a [u8]>, protected: &BTreeSet<&[u8]>) -> Vec<(usize, &'a [u8])> {
+    let mut size = 64usize;
+    let mut order = Vec::new();
+    for name in names {
+        let hash = name.iter().fold(0x811c9dc5u32, |h, &b| h.wrapping_mul(0x01000193) ^ u32::from(b));
+        order.push((hash as usize, name));
+        if order.len() > size.saturating_mul(80) / 100 {
+            order.reverse();
+            size = size.saturating_mul(4);
         }
     }
-    if explicit && push.is_none() {
-        return Ok(false);
+    order.retain(|(_, name)| !protected.contains(name));
+    order.reverse();
+    order.sort_by_key(|(hash, _)| hash & (size - 1));
+    while size > 64 && order.len() < size.saturating_mul(80) / 100 / 5 {
+        size /= 4;
+        order.reverse();
+        order.sort_by_key(|(hash, _)| hash & (size - 1));
     }
-    Ok(super::tracking::mappings(config, Some(remote), push.as_deref().unwrap_or(full))?
-        .is_some_and(|(_, mapped)| mapped == target))
+    order
 }
 
 pub(super) fn run<H: HashKind>(
@@ -57,6 +52,14 @@ pub(super) fn run<H: HashKind>(
     };
     let tracking = for_each_ref::tracking::branches(config, store)?;
     let mut filter = resolve(&tracking)?;
+    let push = for_each_ref::push::Push::read(config, &ctx.repo.layout)?;
+    // Only eligible branches consult deleteMerged, and the last setting wins.
+    let mut policy = BTreeMap::new();
+    for (_, key, value) in config.entries() {
+        if let Some(branch) = key.strip_prefix(b"branch.").and_then(|key| key.strip_suffix(b".deletemerged")) {
+            policy.insert(branch, (key, value));
+        }
+    }
     filter.patterns = opts.names.iter().map(|n| Pattern::new(n, false, false)).collect();
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
@@ -83,15 +86,15 @@ pub(super) fn run<H: HashKind>(
             owner = [b"refs/heads/".as_slice(), row.owner].concat();
             &owner
         };
-        if published(config, row.owner, source, &row.target)? {
+        if push.published(row.remote, source, &row.target) {
             continue;
         }
         let Some(base) = ranges::peel(&objects, upstream, &mut scratch)? else { continue };
         if !history.is_ancestor(tip, base)? {
             continue;
         }
-        if let Some(value) = config.branch_values(row.branch, b".deletemerged").next_back()
-            && !fori_repo::config_boolean(value)?
+        if let Some(&(key, value)) = policy.get(row.branch)
+            && !transfer::config::boolean(key, value)?
         {
             if !opts.quiet {
                 let name = String::from_utf8_lossy(row.branch);
@@ -105,9 +108,11 @@ pub(super) fn run<H: HashKind>(
         .iter()
         .filter_map(|(&name, &base)| (!selected.contains_key(name) && selected.contains_key(base)).then_some(base))
         .collect();
+    let order = deletion_order(selected.keys().copied(), &protected);
     selected.retain(|name, _| !protected.contains(name));
+    let ordered = order.into_iter().filter_map(|(_, short)| selected.get(short).map(|row| (short, row)));
     if !opts.dry && !selected.is_empty() {
-        let names: Vec<_> = selected.values().map(|(name, ..)| refs::UnconditionalDelete(name.clone())).collect();
+        let names: Vec<_> = ordered.clone().map(|(_, (name, ..))| refs::UnconditionalDelete(name.clone())).collect();
         if !super::deletion::publish(ctx, store, &names, opts, || {
             let current = for_each_ref::tracking::branches(config, store)?;
             if for_each_ref::tracking::find(&current, b"HEAD").map(|r| r.owner)
@@ -154,9 +159,9 @@ pub(super) fn run<H: HashKind>(
     if !opts.quiet {
         let verb = if opts.dry { b"Would delete branch ".as_slice() } else { b"Deleted branch " };
         let mut messages = Vec::new();
-        for (name, (_, id, ..)) in selected {
+        for (name, (_, id, ..)) in ordered {
             let hex = id.hex();
-            let old = revision::abbreviated(&objects, id, &hex, minimum)?;
+            let old = revision::abbreviated(&objects, *id, &hex, minimum)?;
             messages.push([verb, name, b" (was ", old, b")."].concat());
         }
         for message in messages {

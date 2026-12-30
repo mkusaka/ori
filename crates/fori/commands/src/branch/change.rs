@@ -269,6 +269,10 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut messages = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
     let marks = opts.names.iter().any(|name| upstream_mark(name).is_some());
+    let mut checked = marks;
+    if marks {
+        crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
+    }
     let upstreams =
         if marks || !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
@@ -325,6 +329,11 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             && !opts.force
             && !opts.remote
         {
+            // Missing, checked-out and forced branches do not need remote resolution.
+            if !checked {
+                crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
+                checked = true;
+            }
             // branch_get("HEAD") selects the checkout for tracking, not for deletion.
             let owner = if short == b"HEAD" {
                 check_checkout = true;

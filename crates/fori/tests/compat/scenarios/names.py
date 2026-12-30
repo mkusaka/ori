@@ -2233,6 +2233,116 @@ def fork_patterns(r):
     yield step('branch', '--delete-merged', 'dev/*')
 
 
+def merged_local_remote(r):
+    seed(r)
+    r.setup('branch', '--track', 'topic', 'main')
+    r.setup('config', 'remote...fetch', 'refs/heads/*:refs/heads/*')
+    r.setup('config', 'remote...push', 'refs/heads/topic:refs/heads/main')
+    yield step('branch', '--delete-merged=main', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('config', '--get-regexp', '^branch\\.topic\\.')
+    r.setup('branch', 'other')
+    r.setup('config', 'remote...fetch', 'refs/heads/main:refs/heads/other')
+    yield step('branch', '--format=%(refname:short)|%(upstream)|%(upstream:remoteref)')
+    yield step('branch', '--forked=main')
+    yield step('branch', '--forked=other')
+    yield step('branch', '--delete-merged=other')
+    r.setup('config', 'branch.topic.merge', 'main')
+    r.setup('config', 'remote...fetch', 'main:refs/heads/other')
+    yield step('for-each-ref', '--format=%(upstream:short)|%(upstream:trackshort)', 'refs/heads/topic')
+    yield step('branch', '--forked=other')
+    yield step('branch', '--dry-run', '--delete-merged=other')
+    r.setup('config', '--unset', 'remote...fetch')
+    yield step('branch', '--forked=main')
+    yield step('branch', '--delete-merged=main')
+
+
+def mapped_merge_guard(r):
+    seed(r)
+    r.setup('branch', 'older')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', '--track', 'topic', 'main')
+    r.setup('config', 'remote...fetch', 'refs/heads/main:refs/heads/older')
+    yield step('branch', '-d', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('branch', '--delete-merged=main')
+    yield step('branch', '--delete-merged=older')
+    yield step('branch', '-vv', '--list', 'topic')
+    yield step('for-each-ref', '--format=%(upstream) %(upstream:track)', 'refs/heads/topic')
+    r.setup('config', 'remote...fetch', 'refs/heads/unrelated:refs/heads/older')
+    yield step('branch', '-d', 'topic')
+
+
+def merged_publication(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('update-ref', 'refs/remotes/team/main', 'HEAD')
+    r.setup('branch', '--track', 'topic', 'team/main')
+    r.setup('config', 'branch.topic.pushRemote', 'elsewhere')
+    r.setup('config', 'push.default', 'nothing')
+    exact = 'refs/heads/topic:refs/heads/main'
+    pattern = 'refs/heads/*:refs/heads/*'
+    command = ('branch', '--dry-run', '--delete-merged=team/main')
+    for spec in (':', 'refs/heads/topic', 'refs/heads/*', 'HEAD~:refs/heads/main', exact, '+' + exact, pattern):
+        yield step('-c', 'remote.team.push=' + spec, *command)
+    for a, b in ((exact, pattern), (pattern, exact), (exact, '^refs/heads/topic')):
+        yield step('-c', 'remote.team.push=' + a, '-c', 'remote.team.push=' + b, *command)
+    r.setup('config', 'remote.team.push', exact)
+    yield step('branch', '--delete-merged=team/main')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('config', '--add', 'remote.team.push', '^refs/heads/topic')
+    yield step('branch', '--delete-merged=team/main')
+    yield step('config', '--get-regexp', '^branch\\.topic\\.')
+
+
+def merged_exclusions(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '../origin')
+    r.setup('update-ref', 'refs/remotes/origin/team/topic', 'HEAD')
+    r.setup('branch', '--track', 'topic', 'origin/team/topic')
+    r.setup('config', 'remote.origin.push', 'refs/heads/*:refs/heads/team/*')
+    r.setup('config', '--add', 'remote.origin.push', '^refs/heads/topic')
+    for spec in (':', 'refs/heads/topic', 'refs/heads/*', 'refs/heads/other'):
+        cfg = ('-c', 'remote.origin.push=' + spec)
+        yield step(*cfg, 'for-each-ref', '--format=%(push)|%(push:remoteref)', 'refs/heads/topic')
+        yield step(*cfg, 'branch', '--dry-run', '--delete-merged=origin/team/topic')
+    yield step('branch', '--delete-merged=origin/team/topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('-c', 'remote.origin.push=:', 'branch', '--delete-merged=origin/team/topic')
+
+
+def merged_config_guards(r):
+    seed(r)
+    r.setup('branch', '--track', 'topic', 'main')
+    for key in ('remote.unused.push=bad..name', 'remote...push=refs/heads/topic:',
+                'remote.unused.fetch=bad..name', 'remote...mirror=bad', 'remote.unused.push'):
+        yield step('-c', key, 'branch', '--delete-merged=main')
+        yield step('-c', key, 'branch', '-d', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('-c', 'remote.unused.push=bad..name', 'branch', '-d', 'absent')
+    flag = 'branch.topic.deleteMerged='
+    for value in ('bad', 'false', 'true'):
+        yield step('-c', flag + value, 'branch', '--dry-run', '--delete-merged=main')
+    yield step('-c', flag + 'bad', 'branch', '--delete-merged=main', 'unrelated')
+    yield step('-c', flag + 'bad', '-c', flag + 'false', 'branch', '--delete-merged=main')
+    yield step('-c', flag + 'false', 'branch', '-q', '--delete-merged=main')
+    yield step('-c', 'remote.unused.push=bad..name', 'branch', '-D', 'topic')
+
+
+def merged_order(r):
+    seed(r)
+    # Two pairs collide in the initial name table. A surviving dependent protects t8.
+    for name in ('t29', 't28', 't1', 't0', 't8'):
+        r.setup('branch', '--track', name, 'main')
+    r.setup('branch', '--track', 'keep', 't8')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('branch', '--dry-run', '--delete-merged=main')
+    yield step('branch', '--delete-merged=main')
+    yield step('hash-object', 'trace')
+    yield step('branch', '--format=%(refname:short) %(upstream:short)')
+
+
 def merged_stack(r):
     seed(r)
     r.setup('branch', '--track', 'lower', 'main')
@@ -3224,6 +3334,12 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-writer-scope': branch_writer_scope,
          'names.fork-patterns': fork_patterns,
          'names.fork-literal': fork_literal,
+         'names.merged-local-remote': merged_local_remote,
+         'names.mapped-merge-guard': mapped_merge_guard,
+         'names.merged-publication': merged_publication,
+         'names.merged-exclusions': merged_exclusions,
+         'names.merged-config-guards': merged_config_guards,
+         'names.merged-order': merged_order,
          'names.merged-stack': merged_stack,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.ref-colours': ref_colours,

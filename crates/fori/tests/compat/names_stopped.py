@@ -2344,6 +2344,8 @@ def deletion_config(base, trace, table, algorithm):
         ('merge', ordinary, 'config branch.topic.merge refs/heads/older'),
         ('remote', ordinary, 'config branch.topic.remote team'),
         ('mapping', ordinary, 'config remote.team.fetch refs/heads/main:refs/remotes/team/older'),
+        ('local-mapping', ordinary, 'config remote...fetch refs/heads/main:refs/heads/older'),
+        ('local-publish', bulk, 'config remote...push refs/heads/topic:refs/heads/main'),
         ('include', ordinary, 'config --file ../upstream branch.topic.merge refs/heads/older'),
         ('worktree', ordinary, 'config --worktree branch.topic.merge refs/heads/older'),
         ('force', 'branch -D topic twin', 'config branch.topic.description peer'),
@@ -2361,6 +2363,8 @@ def deletion_config(base, trace, table, algorithm):
         r.git('branch survivor')
         r.git('branch --track topic main')
         r.git('branch --track twin main')
+        if case == 'local-publish':
+            r.git('config remote...fetch refs/heads/*:refs/heads/*')
         if case in ('remote', 'mapping'):
             r.git('update-ref refs/remotes/team/older HEAD~')
             r.git('update-ref refs/remotes/team/main ' + ('HEAD' if case == 'mapping' else 'HEAD~'))

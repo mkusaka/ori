@@ -18,6 +18,7 @@ pub(crate) struct Tracking<'a> {
     pub(crate) remote: &'a [u8],
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
+    shorthand: bool,
 }
 
 // Unlike a fetch, tracking lookup preserves shorthand destinations verbatim.
@@ -35,6 +36,7 @@ fn expand(spec: Spec<'_>, name: &[u8]) -> Option<Vec<u8>> {
 #[derive(Default)]
 pub(crate) struct FetchMap<'a> {
     reverse: bool,
+    pub(super) matching: bool,
     exact: BTreeMap<&'a [u8], (usize, &'a [u8])>,
     sources: BTreeSet<&'a [u8]>,
     patterns: Vec<Spec<'a>>,
@@ -81,7 +83,7 @@ impl<'a> FetchMap<'a> {
         // destinations before testing exclusions, regardless of config order.
         if !self.excluded.is_empty() || !self.negatives.is_empty() {
             let excluded = |src: &[u8]| self.excluded.contains(src) || self.negatives.iter().any(|s| s.matches(src));
-            if self.sources.contains(name) && excluded(name)
+            if (self.matching || self.sources.contains(name)) && excluded(name)
                 || self.patterns.iter().any(|&s| expand(reversed(s), name).is_some_and(|src| excluded(&src)))
             {
                 return None;
@@ -123,9 +125,7 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
     }
     let mut fetch = BTreeMap::new();
     for &(remote, merge) in branches.values() {
-        if let (Some(remote), Some(_)) = (remote, merge)
-            && remote != b"."
-        {
+        if let (Some(remote), Some(_)) = (remote, merge) {
             fetch.entry(remote).or_insert_with(FetchMap::default);
         }
     }
@@ -137,16 +137,18 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
     let mut records = Vec::new();
     for (branch, pair) in branches {
         let (Some(remote), Some(merge)) = pair else { continue };
-        let mut target = Vec::new();
-        if remote == b"." {
-            if !merge.starts_with(b"refs/") && merge != b"HEAD" && !merge.is_empty() {
-                target.extend_from_slice(b"refs/heads/");
-            }
-            target.extend_from_slice(merge);
-        } else if let Some(specs) = fetch.get(remote) {
-            target = specs.lookup(merge).unwrap_or_default();
-        }
-        records.push(Tracking { branch, owner: branch, remote, merge, target });
+        // The local remote falls back to DWIM only when no fetch mapping applies.
+        let mapped = fetch.get(remote).and_then(|specs| specs.lookup(merge));
+        let local = remote == b"." && mapped.is_none();
+        let shorthand = local && !merge.starts_with(b"refs/") && !merge.is_empty();
+        let target = if shorthand && merge != b"HEAD" {
+            [b"refs/heads/".as_slice(), merge].concat()
+        } else if local {
+            merge.to_vec()
+        } else {
+            mapped.unwrap_or_default()
+        };
+        records.push(Tracking { branch, owner: branch, remote, merge, target, shorthand });
     }
     Ok(records)
 }
@@ -300,7 +302,7 @@ pub(crate) fn branch_target<H: HashKind>(
 
 impl Tracking<'_> {
     pub(crate) fn shorthand(&self) -> bool {
-        self.remote == b"." && !self.merge.starts_with(b"refs/") && !self.merge.is_empty()
+        self.shorthand
     }
 }
 

@@ -21,7 +21,7 @@ struct Remote<'a> {
     mirror: bool,
 }
 
-pub(super) struct Push<'a> {
+pub(crate) struct Push<'a> {
     config: &'a Config,
     branches: BTreeMap<&'a [u8], Branch<'a>>,
     remotes: BTreeMap<&'a [u8], Remote<'a>>,
@@ -30,7 +30,7 @@ pub(super) struct Push<'a> {
 }
 
 impl<'a> Push<'a> {
-    pub(super) fn read(config: &'a Config, layout: &Layout) -> Result<Self> {
+    pub(crate) fn read(config: &'a Config, layout: &Layout) -> Result<Self> {
         config::check_services(config, Some(layout))?;
         let mut branches = BTreeMap::<_, Branch<'_>>::new();
         let mut remotes = BTreeMap::<_, Remote<'_>>::new();
@@ -61,10 +61,13 @@ impl<'a> Push<'a> {
                     // Only an explicit mapping can supply a tracking destination.
                     let raw = raw.strip_prefix(b"+").unwrap_or(raw);
                     let mut parts = raw.rsplitn(2, |&b| b == b':');
-                    if let (Some(dst), Some(source)) = (parts.next(), parts.next())
-                        && !source.is_empty()
-                    {
-                        map.insert(Spec { source, destination: Some(dst), mode: Mode::Normal });
+                    // Matching and source-only specs still participate in negative matching.
+                    if raw == b":" {
+                        map.matching = true;
+                    } else {
+                        let last = parts.next().unwrap_or_default();
+                        let (source, destination) = parts.next().map_or((last, None), |src| (src, Some(last)));
+                        map.insert(Spec { source, destination, mode: Mode::Normal });
                     }
                 }
                 _ => (),
@@ -75,6 +78,20 @@ impl<'a> Push<'a> {
             _ => b"origin",
         };
         Ok(Self { config, branches, remotes, aliases: BTreeMap::new(), implicit })
+    }
+
+    // Bulk deletion tests the fetch remote's mappings, not the user's default push policy.
+    pub(crate) fn published(&self, remote: &[u8], full: &[u8], upstream: &[u8]) -> bool {
+        let Some(remote) = self.remotes.get(remote) else { return false };
+        let mapped;
+        let destination = if let Some(push) = &remote.push {
+            let Some(dst) = push.lookup(full) else { return false };
+            mapped = dst;
+            &mapped
+        } else {
+            full
+        };
+        remote.fetch.lookup(destination).as_deref() == Some(upstream)
     }
 
     pub(super) fn field(

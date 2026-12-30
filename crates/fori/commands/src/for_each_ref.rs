@@ -1,5 +1,5 @@
 mod base;
-mod push;
+pub(super) mod push;
 mod quote;
 use quote::Quote;
 pub(crate) mod format;
