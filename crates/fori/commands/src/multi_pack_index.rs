@@ -1,5 +1,5 @@
 use crate::effects::bitmap::Sidecar;
-use crate::prune_packed::{Pack, Stamp, midx_catalogs as catalogs};
+use crate::prune_packed::{Pack, Stamp, index_inputs, midx_catalogs as catalogs};
 use crate::repack::bitmap::Bitmaps;
 use crate::{Context, ExitStatus, repack};
 use fori_core::{Error, FileDigest, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
@@ -91,10 +91,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("cannot use --base without --no-write-chain-file"));
         }
         Some(b"write") if incremental => {
-            if stdin_packs || preferred.is_some() || snapshot.is_some() {
+            if preferred.is_some() || snapshot.is_some() {
                 return Err(Error::unsupported("incremental MIDX selection"));
             }
-            Action::Layer { bitmap, detached, base }
+            Action::Layer { bitmap, detached, base, stdin_packs }
         }
         Some(b"write") => Action::Write { preferred, bitmap, stdin_packs, snapshot: snapshot.as_deref() },
         Some(b"verify") => Action::Verify,
@@ -138,19 +138,19 @@ fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
 
 enum Action<'a> {
     Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool, snapshot: Option<&'a Path> },
-    Layer { bitmap: bool, detached: bool, base: Option<&'a [u8]> },
+    Layer { bitmap: bool, detached: bool, base: Option<&'a [u8]>, stdin_packs: bool },
     Verify,
     Expire,
     Repack(u64),
 }
 
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
-    if let Action::Layer { bitmap, detached, base } = action {
+    if let Action::Layer { bitmap, detached, base, stdin_packs } = action {
         let store = ctx.objects::<H>()?;
         if !store.dirs().any(|root| root == dir) {
             return Err(Error::unsupported("unknown MIDX object directory"));
         }
-        return write_layer(ctx, &store, dir, bitmap, detached, base);
+        return write_layer(ctx, &store, dir, bitmap, detached, base, stdin_packs);
     }
     execute::<H>(ctx, dir, action, progress)
 }
@@ -162,6 +162,7 @@ fn write_layer<H: HashKind>(
     bitmap: bool,
     detached: bool,
     requested: Option<&[u8]>,
+    stdin_packs: bool,
 ) -> Result<ExitStatus> {
     let storage = ctx.storage()?;
     let dir = root.join("pack");
@@ -174,8 +175,8 @@ fn write_layer<H: HashKind>(
         return Err(Error::unsupported("shared or ambiguous MIDX conversion"));
     }
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
-    let packs = catalogs::<H>(&dir)?;
-    if packs.is_empty() {
+    let mut packs = index_inputs::<H>(&dir)?;
+    if packs.is_empty() && !stdin_packs {
         eprintln!("error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
@@ -208,18 +209,14 @@ fn write_layer<H: HashKind>(
         } else {
             names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         }
-        indexed.extend(store.visit_multi_pack_base(
-            root,
-            through,
-            order.as_mut(),
-            |id, _| {
-                base.insert(id);
-            },
-            |_, _| {},
-        )?);
+        indexed.extend(store.visit_multi_pack_prefix_paths(root, through, order.as_mut(), |id, _| {
+            base.insert(id);
+        })?);
     } else if through.is_some() {
         return Err(Error::invalid("could not find base MIDX"));
     }
+    // Keep the entire verified prefix in the publication checks.
+    select_packs(&mut packs, stdin_packs, |path| indexed.contains(path))?;
     let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref())?;
     match fs::create_dir(&layers) {
         Ok(()) => (),
@@ -350,10 +347,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
             }
         }
     }
-    let mut packs = catalogs::<H>(&dir.join("pack"))?;
-    if stdin_packs {
-        select_packs(&mut packs)?;
-    }
+    let mut packs = index_inputs::<H>(&dir.join("pack"))?;
+    select_packs(&mut packs, stdin_packs, |_| false)?;
     if progress {
         eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
@@ -539,8 +534,29 @@ pub(super) fn verify<H: HashKind>(
     }
 }
 
-fn select_packs<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
+fn select_packs<H: HashKind>(
+    packs: &mut Vec<Pack<H>>,
+    stdin_packs: bool,
+    in_base: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    if stdin_packs {
+        let names = requested_packs(packs)?;
+        packs.retain(|p| in_base(&p.path) || p.path.file_stem().is_some_and(|s| names.contains(s.as_bytes())));
+    }
+    // Check the actual pair when the name cannot bind the pack to its index.
+    // Do this after selection: unrequested pack data is not an input.
+    for pack in packs {
+        let suffix = pack.path.file_stem().and_then(|s| s.as_bytes().rsplit(|&b| b == b'-').next());
+        if suffix != Some(pack.catalog.checksum().hex().as_str().as_bytes()) {
+            pack.verify_source()?;
+        }
+    }
+    Ok(())
+}
+
+fn requested_packs<H: HashKind>(packs: &[Pack<H>]) -> Result<HashSet<Vec<u8>>> {
     let mut input = io::stdin().lock();
+    let available = packs.iter().filter_map(|p| p.path.file_stem().map(OsStrExt::as_bytes)).collect::<HashSet<_>>();
     let mut names = HashSet::new();
     let mut line = Vec::new();
     loop {
@@ -554,13 +570,12 @@ fn select_packs<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
         }
         let raw = line.strip_suffix(b"\n").unwrap_or(&line);
         if let Some(stem) = raw.strip_suffix(b".idx")
-            && packs.iter().any(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == stem))
+            && available.contains(stem)
         {
             names.insert(stem.to_vec());
         }
     }
-    packs.retain(|p| p.path.file_stem().is_some_and(|s| names.contains(s.as_bytes())));
-    Ok(())
+    Ok(names)
 }
 
 // One MIDX covers a single pack directory. Compare basenames even when

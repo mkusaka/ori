@@ -26,12 +26,23 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn visit_multi_pack_paths(
         &self,
         object_dir: &Path,
+        visit: impl FnMut(Id<H>, &Path),
+    ) -> Result<Vec<std::path::PathBuf>> {
+        self.visit_multi_pack_prefix_paths(object_dir, None, None, visit)
+    }
+
+    /// As for visit_multi_pack_paths, stopping at a detached writer's base.
+    pub fn visit_multi_pack_prefix_paths(
+        &self,
+        object_dir: &Path,
+        through: Option<Id<H>>,
+        order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, &Path),
     ) -> Result<Vec<std::path::PathBuf>> {
         self.visit_layers(
             object_dir,
-            None,
-            None,
+            through,
+            order,
             |id, index| visit(id, &index.path),
             |_, _| {},
             |index| index.path.clone(),

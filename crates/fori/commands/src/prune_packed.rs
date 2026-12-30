@@ -164,6 +164,7 @@ enum Names {
     Standard,
     FullRepack,
     MultiIndex,
+    IndexWrite,
 }
 
 pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
@@ -178,6 +179,12 @@ pub(super) fn repack_catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
 /// packs too; ordinary loose pruning retains its narrower allow-list.
 pub(super) fn midx_catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
     inventory(dir, Vec::new(), Names::MultiIndex)
+}
+
+/// A standalone index can describe a renamed pair. Never use this wider
+/// inventory to authorize retirement or omission of another copy.
+pub(super) fn index_inputs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
+    inventory(dir, Vec::new(), Names::IndexWrite)
 }
 
 fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Names) -> Result<Vec<Pack<H>>> {
@@ -229,7 +236,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
         let bytes = fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
         let catalog = PackIndex::<H>::parse(path.clone(), bytes)?;
         catalog.verify_checksum()?;
-        if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
+        if !matches!(names, Names::IndexWrite) && name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
         packs.push(Pack { path, pack, index, index_path: idx, catalog, verification: Verification::Unchecked });
