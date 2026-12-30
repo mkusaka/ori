@@ -174,24 +174,31 @@ def wrong_kind(root, cli):
             data = prefix[:8] + (6).to_bytes(4, 'big') + prefix[12:] + header + link + zlib.compress(delta)
             data += pack(old, old_root, sub, leaf)[12:-width]
             local = data + hashlib.new(algo, data).digest()
-        for name, tool in [('reference', reference), ('candidate', cli)]:
+        for name, tool in [('reference', reference), ('candidate', cli), ('kept', cli)]:
             client = root / (layout + '-' + name)
             git(root, 'init', '-q', '-b', 'unborn', client)
             git(client, 'index-pack', '--stdin', data=local)
             assert git(client, 'cat-file', '-t', wrong) == b'tree\n'
             git(client, 'update-ref', 'refs/remotes/prior/main', old)
+            if name == 'kept':
+                # Force the verified frontier and its retry from the requested tip.
+                git(client, 'config', 'fetch.unpackLimit', '1')
+                git(client, 'config', 'maintenance.auto', 'false')
             dest = 'refs/remotes/test/main'
             result = subprocess.run([tool, 'fetch', '--no-tags',
                                      '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
                                      '../damaged', 'main:' + dest], cwd=client, capture_output=True)
             actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
             receipt = client / '.git/FETCH_HEAD'
+            if name == 'kept':
+                trailer = (source / '.git/next.pack').read_bytes()[-(len(tip) // 2):]
+                assert (client / '.git/objects/pack' / f'pack-{trailer.hex()}.idx').is_file()
             if os.path.samefile(tool, reference):
                 assert result.returncode == 0 and actual == tip and receipt.read_bytes().startswith(tip), result
             else:
                 assert result.returncode == 128 and b'unexpected object type for ' + wrong in result.stderr, result
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
-                print(layout, 'wrong blob kind: exit 128, no publication')
+                print(layout, name, 'wrong blob kind: exit 128, no publication')
 
 
 if __name__ == '__main__':
