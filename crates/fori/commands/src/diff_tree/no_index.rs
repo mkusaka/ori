@@ -64,7 +64,7 @@ fn split(args: &[OsString]) -> Arguments<'_> {
     Arguments { flags, paths, explicit }
 }
 
-fn usage() -> ExitStatus {
+pub(super) fn usage() -> ExitStatus {
     eprintln!("usage: git diff --no-index [<options>] <path> <path> [<pathspec>...]");
     ExitStatus::Usage
 }
@@ -103,6 +103,17 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match super::options::arguments(args, true).and_then(|args| standalone_inner(ctx, &args)) {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) =>
+        {
+            eprintln!("error: {error}");
+            Ok(usage())
+        }
+        result => result.or_else(super::option_error),
+    }
+}
+
+fn standalone_inner(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut input = split(args);
     if input.flags.iter().any(|a| a.as_bytes().starts_with(b"--find-object=")) {
         return Err(Error::invalid("--find-object requires a git repository"));

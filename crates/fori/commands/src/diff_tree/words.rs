@@ -43,7 +43,9 @@ impl<'a> Request<'a> {
                 b"--word-diff=color" => Mode::Colour,
                 b"--word-diff=porcelain" => Mode::Porcelain,
                 b"--word-diff=none" => Mode::Off,
-                _ if arg.starts_with(b"--word-diff=") => return Err(Error::invalid("bad word-diff mode")),
+                _ if let Some(mode) = arg.strip_prefix(b"--word-diff=") => {
+                    return Err(Error::invalid(format!("bad --word-diff argument: {}", mode.escape_ascii())));
+                }
                 _ => return Ok(false),
             };
         }

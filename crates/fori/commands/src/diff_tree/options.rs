@@ -3,7 +3,77 @@ use crate::{Context, revision::number};
 use fori_core::{Error, Result};
 use fori_diff::text::{Unified, Whitespace, rename::MAX_SCORE};
 use fori_repo::Pathspec;
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{borrow::Cow, ffi::OsString, os::unix::ffi::OsStrExt};
+
+// Bind values before looking for no-index paths or --output. A prefix or search
+// string that looks like another option must never redirect the command.
+pub(super) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_, [OsString]>> {
+    let mut joined: Option<Vec<OsString>> = None;
+    let mut iter = args.iter().enumerate();
+    while let Some((i, arg)) = iter.next() {
+        let key = arg.as_bytes();
+        if key == b"--" || no_index && (!key.starts_with(b"-") || key == b"-") {
+            if let Some(mut out) = joined {
+                out.extend_from_slice(&args[i..]);
+                return Ok(Cow::Owned(out));
+            }
+            break;
+        }
+        no_index |= key == b"--no-index";
+        match key {
+            b"--inter-hunk-context"
+            | b"--diff-algorithm"
+            | b"--diff-filter"
+            | b"--anchored"
+            | b"--stat-width"
+            | b"--stat-count"
+            | b"--stat-name-width"
+            | b"--stat-graph-width"
+            | b"--line-prefix"
+            | b"--src-prefix"
+            | b"--dst-prefix"
+            | b"--find-object"
+            | b"--rotate-to"
+            | b"--skip-to"
+            | b"--word-diff-regex"
+            | b"--ignore-matching-lines"
+            | b"--ws-error-highlight"
+            | b"--output-indicator-new"
+            | b"--output-indicator-old"
+            | b"--output-indicator-context"
+            | b"--output"
+            | b"--max-depth"
+            | b"-S"
+            | b"-G"
+            | b"-O"
+            | b"-I"
+            | b"-l" => {
+                let Some((_, value)) = iter.next().filter(|(_, value)| *value != "--" || no_index) else {
+                    let kind = if key.starts_with(b"--") { "option" } else { "switch" };
+                    let name = String::from_utf8_lossy(key);
+                    return Err(Error::invalid(format!("{kind} `{}' requires a value", name.trim_start_matches('-'))));
+                };
+                let out = joined.get_or_insert_with(|| args[..i].to_vec());
+                let mut flag = arg.clone();
+                if key.starts_with(b"--") {
+                    flag.push("=");
+                } else if value.is_empty() {
+                    out.push(flag);
+                    out.push(value.clone());
+                    continue;
+                }
+                flag.push(value);
+                out.push(flag);
+            }
+            _ => {
+                if let Some(out) = &mut joined {
+                    out.push(arg.clone())
+                }
+            }
+        }
+    }
+    Ok(joined.map_or(Cow::Borrowed(args), Cow::Owned))
+}
 
 pub(super) fn binary_level(config: &fori_repo::Config) -> Result<i32> {
     let level = config.integer("core.compression", 1)?;
@@ -52,7 +122,11 @@ impl StatusFilter {
         for &letter in letters {
             let mask = Self::bit(letter.to_ascii_uppercase());
             if mask == 0 {
-                return Err(Error::invalid(format!("invalid diff-filter value '{}'", char::from(letter))));
+                return Err(Error::invalid(format!(
+                    "unknown change class '{}' in --diff-filter={}",
+                    char::from(letter),
+                    letters.escape_ascii()
+                )));
             }
             if letter.is_ascii_lowercase() {
                 self.exclude |= mask;
@@ -108,7 +182,7 @@ pub(super) struct Options {
     pub compact_summary: bool,
     pub stat_width: usize,
     pub explicit_width: bool,
-    pub stat_count: usize,
+    pub stat_count: Option<usize>,
     pub stat_indent: usize,
     pub stat_name: usize,
     pub stat_graph: usize,
@@ -185,13 +259,48 @@ pub(crate) fn configured_patch(config: &fori_repo::Config) -> Result<Unified<'st
 }
 
 fn unified_lines(value: &[u8]) -> Result<usize> {
-    number(value).map_err(|_| {
-        if value.strip_prefix(b"-").is_some_and(|n| number(n).is_ok()) {
-            Error::invalid("--unified expects a non-negative integer")
-        } else {
-            Error::invalid("--unified expects a numerical value")
-        }
-    })
+    let n = decimal(value).ok_or_else(|| Error::invalid("--unified expects a numerical value"))?;
+    usize::try_from(n).map_err(|_| Error::invalid("--unified expects a non-negative integer"))
+}
+
+fn decimal(value: &[u8]) -> Option<i32> {
+    if value.is_empty() {
+        return Some(0);
+    }
+    std::str::from_utf8(value).ok()?.trim_ascii_start().parse().ok()
+}
+
+// Zero means unlimited; a negative count hides every row but not the totals.
+fn row_limit(n: i32) -> Option<usize> {
+    (n != 0).then_some(n.max(0) as usize)
+}
+
+fn abbreviation(value: &[u8]) -> usize {
+    // Revision options consume a decimal prefix, ignoring trailing non-digits.
+    let value = value.trim_ascii_start();
+    let digits = value.strip_prefix(b"+").or_else(|| value.strip_prefix(b"-")).unwrap_or(value);
+    let n = digits
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0usize, |n, b| n.saturating_mul(10).saturating_add(usize::from(b - b'0')));
+    if value.starts_with(b"-") && n != 0 { usize::MAX } else { n.max(4) }
+}
+
+fn inter_hunk(value: &[u8]) -> Result<usize> {
+    if value.is_empty() {
+        return Err(Error::invalid("option `inter-hunk-context' expects a numerical value"));
+    }
+    let n = fori_repo::config_integer(value)
+        .ok()
+        .filter(|&n| n >= 0 && !value.trim_ascii_start().starts_with(b"-"))
+        .ok_or_else(|| {
+            Error::invalid(
+                "option `inter-hunk-context' expects a non-negative integer value with an optional k/m/g suffix",
+            )
+        })?;
+    u32::try_from(n)
+        .map(|n| n as usize)
+        .map_err(|_| Error::invalid(format!("value {n} for option `inter-hunk-context' not in range [0,4294967295]")))
 }
 
 pub(super) fn algorithm(name: &[u8]) -> Result<(fori_diff::text::Algorithm<'static>, bool)> {
@@ -221,7 +330,7 @@ fn ignore(pattern: &[u8]) -> Result<regex::bytes::Regex> {
     regex::bytes::RegexBuilder::new(&expression)
         .unicode(false)
         .build()
-        .map_err(|_| Error::invalid(format!("invalid regex given to -I: {text}")))
+        .map_err(|_| Error::invalid(format!("invalid regex given to -I: '{text}'")))
 }
 
 pub(crate) fn score(bytes: &[u8]) -> Result<u16> {
@@ -497,9 +606,21 @@ impl Options {
                         Some(b"context") => 2,
                         _ => return Err(Error::unsupported("diff indicator")),
                     };
-                    let value = parts.next().or_else(|| iter.next().map(|v| v.as_bytes()));
-                    let Some(&[byte]) = value else {
-                        return Err(Error::invalid("output indicator requires a single character"));
+                    let value = parts
+                        .next()
+                        .or_else(|| iter.next().map(|v| v.as_bytes()))
+                        .ok_or_else(|| Error::invalid("missing output indicator"))?;
+                    let byte = match value {
+                        [] => 0,
+                        [byte] => *byte,
+                        _ => {
+                            let key = arg.split(|&b| b == b'=').next().unwrap_or_default();
+                            return Err(Error::invalid(format!(
+                                "{} expects a character, got '{}'",
+                                key[2..].escape_ascii(),
+                                value.escape_ascii()
+                            )));
+                        }
                     };
                     options.indicators.get_or_insert(*b"+- ")[index] = byte;
                 }
@@ -660,7 +781,10 @@ impl Options {
                 b"--ignore-blank-lines" => options.unified.diff.ignore_blank_lines = true,
                 b"--ignore-submodules" => options.ignore_submodules = Some(crate::status::submodules::Ignore::All),
                 _ if let Some(value) = arg.strip_prefix(b"--ignore-submodules=") => {
-                    options.ignore_submodules = Some(crate::status::submodules::Ignore::parse(value)?);
+                    options.ignore_submodules =
+                        Some(crate::status::submodules::Ignore::parse(value).map_err(|_| {
+                            Error::invalid(format!("bad --ignore-submodules argument: {}", value.escape_ascii()))
+                        })?);
                 }
                 b"--submodule" | b"--submodule=log" => options.submodule = Submodule::Log,
                 b"--submodule=short" => options.submodule = Submodule::Short,
@@ -723,52 +847,62 @@ impl Options {
                         {
                             Error::refused_option("diff", arg)
                         } else {
-                            Error::invalid(format!("invalid option: {}", key.escape_ascii()))
+                            Error::invalid(format!("invalid option: {}", arg.escape_ascii()))
                         }
                     };
                     let value = pair.next().ok_or_else(unknown)?;
                     match key {
+                        b"--abbrev" if command == Command::Diff => options.abbrev = Some(abbreviation(value)),
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
-                        b"--diff-algorithm" => set_algorithm(&mut options, value)?,
-                        b"--inter-hunk-context" => {
-                            options.unified.inter_hunk = fori_repo::config_integer(value)
-                                .ok()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .ok_or_else(|| Error::invalid("--inter-hunk-context expects a non-negative integer"))?;
+                        b"--diff-algorithm" => set_algorithm(&mut options, value).map_err(|_| {
+                            Error::invalid(
+                                "option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
+                            )
+                        })?,
+                        b"--inter-hunk-context" => options.unified.inter_hunk = inter_hunk(value)?,
+                        b"--color" => {
+                            return Err(Error::invalid("option `color' expects \"always\", \"auto\", or \"never\""));
+                        }
+                        b"--submodule" => {
+                            return Err(Error::invalid(format!(
+                                "failed to parse --submodule option parameter: '{}'",
+                                value.escape_ascii()
+                            )));
                         }
                         b"--stat" => {
                             options.stat = true;
                             let mut fields = value.split(|&b| b == b',');
-                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
-                                options.stat_width = number(n)?;
+                            let invalid = || Error::invalid(format!("invalid --stat value: {}", value.escape_ascii()));
+                            let field = |n: &[u8]| decimal(n).ok_or_else(invalid);
+                            if let Some(n) = fields.next() {
+                                options.stat_width = field(n)?.max(0) as usize;
                                 options.explicit_width = true;
                             }
-                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
-                                options.stat_name = number(n)?;
+                            if let Some(n) = fields.next() {
+                                options.stat_name = field(n)?.max(0) as usize;
                             }
-                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
-                                options.stat_count = number(n)?;
+                            if let Some(n) = fields.next() {
+                                options.stat_count = row_limit(field(n)?);
                             }
                             if fields.next().is_some() {
-                                return Err(Error::invalid("invalid --stat option"));
+                                return Err(invalid());
                             }
                         }
-                        b"--stat-count" => {
+                        b"--stat-count" | b"--stat-width" | b"--stat-name-width" | b"--stat-graph-width" => {
                             options.stat = true;
-                            options.stat_count = number(value)?;
-                        }
-                        b"--stat-width" => {
-                            options.stat = true;
-                            options.explicit_width = true;
-                            options.stat_width = number(value)?;
-                        }
-                        b"--stat-name-width" => {
-                            options.stat = true;
-                            options.stat_name = number(value)?;
-                        }
-                        b"--stat-graph-width" => {
-                            options.stat = true;
-                            options.stat_graph = number(value)?;
+                            let parsed = decimal(value).ok_or_else(|| {
+                                Error::invalid(format!("{} expects a numerical value", key[2..].escape_ascii()))
+                            })?;
+                            let n = parsed.max(0) as usize;
+                            match key {
+                                b"--stat-count" => options.stat_count = row_limit(parsed),
+                                b"--stat-width" => {
+                                    options.explicit_width = true;
+                                    options.stat_width = n;
+                                }
+                                b"--stat-name-width" => options.stat_name = n,
+                                _ => options.stat_graph = n,
+                            }
                         }
                         b"--unified" => {
                             options.patch = true;

@@ -221,14 +221,62 @@ fn sourced_blobs<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], source: 
 }
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    match diff_inner(ctx, args) {
-        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg.starts_with("--inter-hunk-context expects ") || msg.starts_with("invalid option: ")) =>
+    let args = match options::arguments(args, false) {
+        Ok(args) => args,
+        Err(error) => return option_error(error),
+    };
+    match diff_inner(ctx, &args) {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) =>
         {
-            eprintln!("error: {error}\nusage: git diff [<options>] [<commit>] [--] [<path>...]");
+            let flags = args.iter().take_while(|a| *a != "--");
+            if flags.clone().any(|a| a == "--no-index") {
+                eprintln!("error: {error}");
+                return Ok(no_index::usage());
+            }
+            // Only the files-to-index form identifies a leftover switch by name.
+            if !flags.into_iter().any(|a| {
+                matches!(a.as_bytes(), b"--cached" | b"--staged")
+                    || !a.as_bytes().starts_with(b"-") && !ctx.cwd.join(a).exists()
+            }) {
+                eprintln!("error: {error}");
+            }
+            eprintln!("{}", include_str!("diff_tree/usage.txt"));
             Ok(ExitStatus::Usage)
         }
-        result => result,
+        result => result.or_else(option_error),
     }
+}
+
+fn option_error(error: Error) -> Result<ExitStatus> {
+    let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
+    if message.ends_with(" from command-line config or configuration file") {
+        return Err(error);
+    }
+    if [
+        "option `",
+        "switch `",
+        "option diff-algorithm ",
+        "unknown color-moved-ws mode ",
+        "color-moved-ws: ",
+        "color moved setting must ",
+        "invalid regex given to -I:",
+        "--unified expects ",
+        "stat-",
+        "invalid --stat value:",
+        "unknown change class ",
+        "bad --word-diff argument:",
+        "failed to parse --submodule option parameter:",
+        "output-indicator-",
+    ]
+    .iter()
+    .any(|s| message.starts_with(s))
+        || message.contains(" for option `inter-hunk-context' not in range ")
+    {
+        eprintln!("error: {message}");
+    } else {
+        return Err(error);
+    }
+    Ok(ExitStatus::Usage)
 }
 fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let Some(status) = no_index::repository(ctx, args)? {

@@ -127,7 +127,11 @@ impl Render {
         // Substitute only after moved-line and whitespace classification;
         // neither the file labels nor a literal leading '+' are indicators.
         let mut hunk = false;
+        let mut omit = Vec::new();
+        let mut offset = 0;
         for mut line in self.patch.split_mut(|&b| b == b'\n') {
+            let end = offset + line.len();
+            offset = end + 1;
             while line.starts_with(b"\x1b[")
                 && let Some(end) = line.iter().position(|&c| c == b'm')
             {
@@ -144,7 +148,20 @@ impl Render {
                     b' ' => context,
                     _ => continue,
                 };
+                if *sign == 0 {
+                    omit.push(end - line.len());
+                }
             }
+        }
+        // Empty indicators suppress just the marker, not NUL bytes in forced text.
+        if !omit.is_empty() {
+            let mut indices = omit.into_iter().peekable();
+            let mut i = 0;
+            self.patch.retain(|_| {
+                let keep = indices.next_if_eq(&i).is_none();
+                i += 1;
+                keep
+            });
         }
     }
 

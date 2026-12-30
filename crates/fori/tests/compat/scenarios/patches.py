@@ -1622,6 +1622,100 @@ def diff_rename_empty(r):
     yield step('diff', '--no-index', '-M', '--no-rename-empty', '--name-status', 'left', 'right')
 
 
+def option_changes(r):
+    r.write('a', b'one\nsame\nthree\n')
+    r.write('long-name', b'before\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'first\nsame\nlast\n')
+    r.write('long-name', b'after\n')
+
+
+def diff_option_values(r):
+    option_changes(r)
+    yield step('diff', '--diff-algorithm', 'patience', '--anchored', 'same', '--diff-filter', 'M')
+    yield step('diff', '--src-prefix', 'before/', '--dst-prefix', 'after/', '--line-prefix', 'row: ')
+    yield step('diff', '--word-diff-regex', '[a-z]+', '--', 'a')
+    yield step('diff', '--name-only', '--rotate-to', 'long-name')
+    yield step('diff', '--name-only', '--skip-to', 'long-name')
+    oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    yield step('diff', '--find-object', oid, '--name-only')
+
+
+def diff_option_literals(r):
+    option_changes(r)
+    r.write('kept', b'unrelated output\n')
+    for key in ('--line-prefix', '--src-prefix', '-S', '-G', '-I'):
+        yield step('diff', key, '--output=kept', '--', 'a')
+        assert (r.root / 'kept').read_bytes() == b'unrelated output\n'
+    yield step('diff', '--output', 'actual', '--line-prefix', '>', '--', 'a')
+    yield step('diff', '--', '--output=kept', '--line-prefix')
+
+
+def diff_option_context(r):
+    option_changes(r)
+    for n in ('0', '1', '+1', '0x10', '1k'):
+        yield step('diff', '-U0', '--inter-hunk-context', n, '--', 'a')
+    for n in ('', '-0', '-1', 'bad', '4294967296'):
+        yield step('diff', '--inter-hunk-context=' + n)
+    for flag in ('--unified=', '--unified=+1', '-U-1', '--unified=x'):
+        yield step('diff', flag)
+
+
+def diff_option_stats(r):
+    option_changes(r)
+    yield step('diff', '--stat-width', '35', '--stat-name-width', '6', '--stat-graph-width', '3')
+    for n in ('-1', '0', '1'):
+        yield step('diff', '--stat-count', n, '--numstat')
+        yield step('diff', '--stat=,,' + n)
+    for flag in ('--stat=bad', '--stat=1,2,3,4', '--stat-width=bad', '--stat-name-width=x', '--stat-count=3a'):
+        yield step('diff', flag)
+
+
+def diff_option_markers(r):
+    option_changes(r)
+    r.write('a', b'first\0text\nsame\nlast\n')
+    yield step('diff', '--text', '--output-indicator-new=', '--output-indicator-old', '<', '--', 'a')
+    yield step('diff', '--text', '--output-indicator-context=', '--output-indicator-old=', '--', 'a')
+    yield step('diff', '--output-indicator-new=xx')
+
+
+def diff_option_missing(r):
+    for flag in ('--diff-algorithm', '--stat-count', '--word-diff-regex', '--find-object', '--line-prefix',
+                 '--inter-hunk-context', '--output', '--rotate-to', '--output-indicator-old', '-G', '-I', '-l'):
+        yield step('diff', flag)
+    yield step('diff', '--src-prefix', '--', 'a')
+
+
+def diff_option_invalid(r):
+    option_changes(r)
+    for flag in ('--diff-algorithm=bad', '--diff-filter=MXq', '--color=bad', '--word-diff=bad', '-I[',
+                 '--color-moved=bad', '--color-moved-ws=ignore-all-space,bad', '--ignore-submodules=bad',
+                 '--color-moved-ws=ignore-all-space,allow-indentation-change', '--submodule=bad'):
+        yield step('diff', flag)
+    yield step('diff', '--cached', '-Q')
+    yield step('diff', 'HEAD', '--unknown-diff-option')
+    yield step('diff', '--unknown-diff-option=value')
+
+
+def diff_option_abbrev(r):
+    option_changes(r)
+    for value in ('', 'bad', '6tail', '-1', '999999999999999999999999999'):
+        yield step('diff', '--raw', '--abbrev=' + value)
+
+
+def diff_option_files(r):
+    option_changes(r)
+    yield step('diff', '--no-index', '-U0', '--inter-hunk-context', '2', 'a', 'long-name')
+    yield step('diff', '--no-index', '--stat-width', '30', 'a', 'long-name')
+    yield step('diff', '--no-index', '--inter-hunk-context=-1', 'a', 'long-name')
+
+
+def apply_option_conflicts(r):
+    for flags in (('--3way', '--reject'), ('--reject', '-3'), ('--ours',), ('--theirs',), ('--union',)):
+        yield step('apply', *flags, 'missing')
+
+
 def diff_pair_options(r):
     one, two = b'alpha\n' * 90, b'bravo\n' * 90
     r.write('a', one)
@@ -2714,6 +2808,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.diff-copy-reverse': diff_copy_reverse,
          'patches.diff-copy-worktree': diff_copy_worktree,
          'patches.diff-rename-empty': diff_rename_empty,
+         'patches.diff-option-values': diff_option_values,
+         'patches.diff-option-literals': diff_option_literals,
+         'patches.diff-option-context': diff_option_context,
+         'patches.diff-option-stats': diff_option_stats,
+         'patches.diff-option-markers': diff_option_markers,
+         'patches.diff-option-missing': diff_option_missing,
+         'patches.diff-option-invalid': diff_option_invalid,
+         'patches.diff-option-abbrev': diff_option_abbrev,
+         'patches.diff-option-files': diff_option_files,
+         'patches.apply-option-conflicts': apply_option_conflicts,
          'patches.diff-pair-options': diff_pair_options,
          'patches.path-cherry': path_cherry,
          'patches.remerge': remerge,
