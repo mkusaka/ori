@@ -116,6 +116,29 @@ match, 1 lists changes, and 2 means missing, failed or incompatible evidence.
 Do not infer a speedup from compiler time alone: compare queue plus whole
 job time and check for slower tests or timeouts.
 
+## Measure logs when a job snapshot lags behind
+
+Run `python3 crates/fori/ci/log_spans.py DIRECTORY` with a complete saved
+`jobs.json` response and the corresponding original-attempt `logs.zip`.
+The report leaves both files untouched. Use only trusted Actions archives;
+the recorded markers are not signatures. It reads the top-level job logs,
+not repeated step logs. The ZIP's numeric prefixes are not job IDs. Match
+by the full `Complete job name` line, including any workflow prefix.
+
+Only count a span with a matching initial checkout, an artifact run ID or
+upload URL for this run, and an orphan-cleanup line. A missing job in the
+snapshot can still have a measured span but has no inferred job ID. Likewise,
+a log beside a queued job does not update its status. Compare the reported
+peak and summed minutes with `--timings` once the job list is current. These
+intervals cover first logged activity through cleanup, not queue time,
+billing, complete machine occupancy or proof that a test passed.
+
+Exit 1 requests review of annotations, missing evidence, unmatched or
+unsuccessful jobs. Exit 2 means the input is invalid or ambiguous, including
+reruns, conflicting run markers, wrong checkouts, duplicate job names, job
+logs over 128 MiB or lines over 1 MiB. Exit 0 only reconciles observed logs
+and successful job metadata. Verify the expected inventory separately.
+
 ## Measure an existing run
 
 ```sh
