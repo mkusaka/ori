@@ -83,6 +83,8 @@ pub(crate) struct Boundary<H: HashKind> {
     path: PathBuf,
     pub original: Vec<Id<H>>,
     current: BTreeSet<Id<H>>,
+    // Non-depth requests append new roots in server order, not object ID order.
+    additions: Option<Vec<Id<H>>>,
 }
 
 impl<H: HashKind> Boundary<H> {
@@ -91,6 +93,17 @@ impl<H: HashKind> Boundary<H> {
     }
     pub(crate) fn current(&self) -> &BTreeSet<Id<H>> {
         &self.current
+    }
+    pub(crate) fn publication_order(&self) -> Vec<Id<H>> {
+        let Some(added) = &self.additions else {
+            return self.current.iter().copied().collect();
+        };
+        let mut roots = self.original.clone();
+        roots.sort_unstable();
+        roots.dedup();
+        roots.extend_from_slice(added);
+        roots.retain(|id| self.current.contains(id));
+        roots
     }
     pub(super) fn open(dir: &Path, depth: Option<Depth>) -> Result<Self> {
         Self::from_file(dir.join("shallow"), depth)
@@ -104,19 +117,33 @@ impl<H: HashKind> Boundary<H> {
             return Err(Error::invalid("--unshallow on a complete repository"));
         }
         let current = original.iter().copied().collect();
-        Ok(Self { path, original, current })
+        Ok(Self { path, original, current, additions: depth.is_none().then(Vec::new) })
     }
     // Run all staged exchanges against a private copy. Keep the original order
     // from the live file for the lock-time comparison, even after unshallowing.
     pub(crate) fn seed_stage(&self, scratch: &Path, store: &ObjectStore<H>) -> Result<()> {
         if !self.current.is_empty() {
-            let seed = Self { path: scratch.join("shallow"), original: Vec::new(), current: self.current.clone() };
+            let seed = Self {
+                path: scratch.join("shallow"),
+                original: Vec::new(),
+                current: self.current.clone(),
+                additions: None,
+            };
             prepare(&seed)?.commit(store)?;
         }
         Ok(())
     }
-    pub(crate) fn finish_stage(&mut self, scratch: &Path) -> Result<()> {
-        self.current = read(&scratch.join("shallow"))?.into_iter().collect();
+    pub(crate) fn finish_stage(&mut self, scratch: &Path, update: bool) -> Result<()> {
+        let staged = read(&scratch.join("shallow"))?;
+        let next = staged.iter().copied().collect::<BTreeSet<_>>();
+        if let Some(added) = &mut self.additions {
+            // Only a depth request can expose parents. Even --update-shallow is additive.
+            if !self.current.is_subset(&next) || !update && self.current != next {
+                return Err(Error::invalid("unexpected staged shallow change"));
+            }
+            added.extend(staged.into_iter().filter(|id| !self.current.contains(id)));
+        }
+        self.current = next;
         Ok(())
     }
     pub(crate) fn verify_staged_depth(&self, store: &ObjectStore<H>, mut tips: Vec<Id<H>>) -> Result<()> {
@@ -126,13 +153,17 @@ impl<H: HashKind> Boundary<H> {
     }
     pub(super) fn change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
         if add {
-            self.current.insert(id);
+            if self.current.insert(id)
+                && let Some(added) = &mut self.additions
+            {
+                added.push(id);
+            }
         } else if !self.current.remove(&id) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown unshallow commit"));
         }
         Ok(())
     }
-    pub(super) fn changed(&self) -> bool {
+    pub(crate) fn changed(&self) -> bool {
         self.current.len() != self.original.len() || self.original.iter().any(|id| !self.current.contains(id))
     }
 
@@ -146,15 +177,21 @@ impl<H: HashKind> Boundary<H> {
     pub(super) fn exclude_complete(&mut self, store: &ObjectStore<H>) -> Result<()> {
         // A peer may be shallower than us. Never cut off history we
         // already have merely because the peer advertises that boundary.
-        let before: BTreeSet<_> = self.original.iter().copied().collect();
-        let added: Vec<_> = self.current.difference(&before).copied().collect();
+        let Some(added) = &mut self.additions else { return Ok(()) };
         let mut present = Vec::new();
-        store.probe(&added, &mut present)?;
-        for (id, found) in added.into_iter().zip(present) {
-            if found && reachable(store, id, &self.original, &[], None)? {
+        store.probe(added, &mut present)?;
+        // Git appends roots already stored locally before roots from the pack.
+        let mut incoming = Vec::new();
+        for (id, found) in std::mem::take(added).into_iter().zip(present) {
+            if !found {
+                incoming.push(id);
+            } else if reachable(store, id, &self.original, &[], None)? {
                 self.current.remove(&id);
+            } else {
+                added.push(id);
             }
         }
+        added.extend(incoming);
         Ok(())
     }
     pub(super) fn connected(&self, store: &ObjectStore<H>, tip: Id<H>, haves: &[Id<H>]) -> Result<bool> {

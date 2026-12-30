@@ -1629,6 +1629,123 @@ def staged_depth_child(r, depth=1, mode='on-demand'):
         r.setup(*where, 'fsck', '--full', '--strict')
 
 
+def staged_shallow(r, mode):
+    clone_source(r)
+    r.setup('commit', '--allow-empty', '-qm', 'cut')
+    cut = r.setup('rev-parse', 'HEAD')
+    c = ('-C', '../client')
+    r.setup('clone', '-q', '--depth=1', '--no-local', '.', '../client')
+    r.setup(*c, 'remote', 'set-url', 'origin', '../repo')
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    opts, spec = [], ['main']
+    if mode != 'noop':
+        r.write('a', b'new\n')
+        r.setup('commit', '-qam', 'next')
+    if mode == 'tags':
+        r.setup('tag', '-am', 'middle', 'middle')
+        r.setup('commit', '-qm', 'last', '--allow-empty')
+        spec = []
+    elif mode == 'literal':
+        spec = [r.setup('rev-parse', 'HEAD').strip().decode()+':refs/remotes/origin/main']
+    elif mode == 'forced':
+        r.setup('reset', '--hard', 'HEAD~2')
+        r.setup('commit', '--allow-empty', '-qm', 'replacement')
+    elif mode == 'legacy':
+        r.setup(*c, 'config', 'protocol.version', '0')
+    elif mode not in ('noop', 'advance'):
+        opts.append('--'+mode)
+    shallow = dot/'shallow'
+    before = shallow.stat().st_ino
+    assert shallow.read_bytes() == cut
+    packets = yield from fetch_packets(r, *c, 'fetch', '--recurse-submodules=on-demand', *opts, 'origin', *spec)
+    assert shallow.read_bytes() == cut and shallow.stat().st_ino == before
+    assert r.setup(*c, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    if mode == 'tags':
+        assert r.setup(*c, 'rev-parse', 'middle') == r.setup('rev-parse', 'middle')
+    if mode != 'noop':
+        assert b'fetch> shallow '+cut.strip() in packets
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
+def staged_shallow_roots(r, update, recursive=True):
+    clone_source(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'main cut')
+    r.setup('switch', '-qc', 'side', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'side cut')
+    r.setup('switch', '-q', 'main')
+    c = ('-C', '../client')
+    r.setup('clone', '-q', '--depth=1', '--no-local', '.', '../client')
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    shallow = dot/'shallow'
+    cuts = r.setup('rev-parse', 'main', 'side').splitlines()
+    if update:
+        r.setup('clone', '-q', '--depth=1', '--no-local', '-b', 'side', '.', '../short')
+        mode = '--recurse-submodules' if recursive else '--no-recurse-submodules'
+        yield step(*c, 'fetch', mode, '--update-shallow', '../short/.git', 'side:refs/heads/other')
+        assert shallow.read_bytes().splitlines() == cuts
+        assert r.setup(*c, 'rev-list', '--count', 'other').strip() == b'1'
+    else:
+        r.setup(*c, 'fetch', '-q', '--depth=1', '../repo', 'side:refs/heads/other')
+        # An ordinary fetch must not canonicalize a peer's boundary file.
+        image = b''.join(oid+b'\n' for oid in sorted(cuts, reverse=True))
+        shallow.write_bytes(image)
+        before = shallow.stat().st_ino
+        r.setup('commit', '--allow-empty', '-qm', 'advance')
+        packets = yield from fetch_packets(r, *c, 'fetch', '--recurse-submodules', '../repo', 'main:refs/heads/new')
+        assert all(b'fetch> shallow '+oid in packets for oid in cuts)
+        assert shallow.read_bytes() == image and shallow.stat().st_ino == before
+        assert r.setup(*c, 'rev-list', '--count', 'new').strip() == b'2'
+    assert r.setup(*c, 'rev-parse', 'other').strip() == cuts[1]
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
+def shallow_source_order(r, recursive):
+    clone_source(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '-qm', 'old', '--allow-empty')
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('clone', '-q', '--depth=1', '--no-local', '.', '../client')
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    roots = []
+    for name in ('left', 'middle', 'right'):
+        r.setup('switch', '-qc', name, 'base')
+        r.setup('commit', '--allow-empty', '-qm', name)
+        roots.append(r.setup('rev-parse', 'HEAD').strip())
+    r.setup('branch', '-D', 'base', 'main')
+    r.write('.git/shallow', b''.join(oid+b'\n' for oid in sorted(roots, reverse=True)))
+    mode = '--recurse-submodules' if recursive else '--no-recurse-submodules'
+    c = ('-C', '../client')
+    packets = yield from fetch_packets(r, *c, 'fetch', mode, '--update-shallow', '../repo',
+                                       'refs/heads/*:refs/remotes/other/*')
+    sent = [line.split(b'upload-pack> shallow ')[1] for line in packets.splitlines() if b'upload-pack> shallow ' in line]
+    assert sorted(sent) == sorted(roots)
+    assert (dot/'shallow').read_bytes().splitlines() == [old.strip(), *sent]
+    assert sorted(r.setup(*c, 'for-each-ref', '--format=%(objectname)', 'refs/remotes/other').splitlines()) == sorted(roots)
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
+def staged_shallow_child(r, mode):
+    parent, child = recursive_options_repo(r)
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'checkpoint')
+    r.setup(*child, 'fetch', '-q', '--depth=1', 'origin', 'main')
+    cut = r.setup(*child, 'rev-parse', 'origin/main')
+    shallow = r.base/'client/.git/modules/sub/shallow'
+    before = shallow.stat().st_ino
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child change')
+    r.setup('commit', '-qam', 'new link')
+    yield step(*parent, 'fetch', '--recurse-submodules='+mode, 'origin')
+    assert shallow.read_bytes() == cut and shallow.stat().st_ino == before
+    assert r.setup(*child, 'rev-list', '--count', 'origin/main').strip() == b'2'
+    for where, source in [(parent, ()), (child, ('-C', 'sub'))]:
+        assert r.setup(*where, 'rev-parse', 'origin/main') == r.setup(*source, 'rev-parse', 'HEAD')
+        r.setup(*where, 'fsck', '--full', '--strict')
+
+
 def staged_branch(r):
     seed(r)
     (r.root/'.git/modules').mkdir()
@@ -10739,6 +10856,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.default-errors': push_default_errors,
          'push.fetch-first': push_fetch_first,
          'fetch.staged-branch': staged_branch,
+         'fetch.staged-shallow-advance': lambda r: staged_shallow(r, 'advance'),
+         'fetch.staged-shallow-noop': lambda r: staged_shallow(r, 'noop'),
+         'fetch.staged-shallow-tags': lambda r: staged_shallow(r, 'tags'),
+         'fetch.staged-shallow-literal': lambda r: staged_shallow(r, 'literal'),
+         'fetch.staged-shallow-forced': lambda r: staged_shallow(r, 'forced'),
+         'fetch.staged-shallow-legacy': lambda r: staged_shallow(r, 'legacy'),
+         'fetch.staged-shallow-atomic': lambda r: staged_shallow(r, 'atomic'),
+         'fetch.staged-shallow-refetch': lambda r: staged_shallow(r, 'refetch'),
+         'fetch.staged-shallow-update': lambda r: staged_shallow(r, 'update-shallow'),
+         'fetch.staged-shallow-roots': lambda r: staged_shallow_roots(r, False),
+         'fetch.staged-shallow-add': lambda r: staged_shallow_roots(r, True),
+         'fetch.shallow-root-order': lambda r: staged_shallow_roots(r, True, recursive=False),
+         'fetch.shallow-source-order': lambda r: shallow_source_order(r, False),
+         'fetch.staged-shallow-source-order': lambda r: shallow_source_order(r, True),
+         'fetch.staged-shallow-child': lambda r: staged_shallow_child(r, 'on-demand'),
+         'fetch.staged-shallow-always': lambda r: staged_shallow_child(r, 'yes'),
          'fetch.staged-depth': lambda r: staged_depth(r, '--depth=1', 1),
          'fetch.staged-depth-child': staged_depth_child,
          'fetch.staged-depth-changed': lambda r: staged_depth_child(r, depth=2),

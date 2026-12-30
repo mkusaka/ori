@@ -124,8 +124,10 @@ pub(super) fn prepare<H: HashKind>(
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let layout = &ctx.repo.layout;
     let deepen = opts.depth.is_some();
-    let stage_boundary = deepen || opts.update_shallow;
-    if deepen && (opts.filter.is_some() || opts.existing_promises)
+    let path = layout.common_dir.join("shallow");
+    let local_shallow = path.try_exists().map_err(|e| Error::io("inspect", &path, e))?;
+    let stage_boundary = local_shallow || deepen || opts.update_shallow;
+    if (deepen || local_shallow) && (opts.filter.is_some() || opts.existing_promises)
         || opts.integrate != crate::fetch::Integration::None
             && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
@@ -133,10 +135,6 @@ pub(super) fn prepare<H: HashKind>(
         || opts.register
     {
         return Err(Error::unsupported("recursive fetch policy"));
-    }
-    let path = layout.common_dir.join("shallow");
-    if !deepen && path.try_exists().map_err(|e| Error::io("inspect", &path, e))? {
-        return Err(Error::unsupported("recursive fetch in shallow repository"));
     }
     let mut shallow =
         stage_boundary.then(|| transfer::shallow::Boundary::<H>::from_file(path, opts.depth.clone())).transpose()?;
@@ -157,9 +155,10 @@ pub(super) fn prepare<H: HashKind>(
         .map_err(transfer::transport_error)?;
     }
     let (list, mut session) = Listing::<H>::read(peer)?;
-    if let Some(request) = &opts.depth
+    if (local_shallow || deepen)
         && (!matches!(&session, transfer::source::Download::Wire(_))
-            || !session.supports_depth_request(request)
+            || !session.supports_depth()
+            || opts.depth.as_ref().is_some_and(|d| !session.supports_depth_request(d))
             || session.shallow())
     {
         return Err(Error::unsupported("recursive fetch depth for this source"));
@@ -190,6 +189,9 @@ pub(super) fn prepare<H: HashKind>(
     if let Some(boundary) = &shallow {
         boundary.seed_stage(scratch.path(), &store)?;
         options.stage_shallow(scratch.path());
+        if deepen || opts.update_shallow {
+            options.update_shallow();
+        }
     }
     let mut packs = Vec::new();
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
@@ -288,7 +290,7 @@ pub(super) fn prepare<H: HashKind>(
         tips.extend(required);
     }
     if let Some(boundary) = &mut shallow {
-        boundary.finish_stage(scratch.path())?;
+        boundary.finish_stage(scratch.path(), opts.update_shallow)?;
     }
     let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check, shallow.as_ref())?;
     if rows.iter().any(|r| r.action == Action::Reject) {
@@ -544,7 +546,11 @@ impl<H: HashKind> Pending<H> {
                 let tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect();
                 boundary.verify_staged_depth(&store, tips)?;
             }
-            prepared.commit(&store)?;
+            // Hold the comparison lock through installation, but preserve the
+            // original file (including its order) on an ordinary shallow fetch.
+            if self.opts.depth.is_some() || boundary.changed() {
+                prepared.commit(&store)?;
+            }
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self

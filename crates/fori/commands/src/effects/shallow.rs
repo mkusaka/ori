@@ -17,7 +17,7 @@ pub(crate) fn prepare<H: HashKind>(boundary: &Boundary<H>) -> Result<Prepared<'_
     if shallow::read::<H>(boundary.path())? != boundary.original {
         return Err(Error::invalid("shallow file changed during fetch"));
     }
-    for id in boundary.current() {
+    for id in boundary.publication_order() {
         writeln!(lock, "{id}").map_err(|e| Error::io("write shallow file", lock.path(), e))?;
     }
     Ok(Prepared { lock, boundary })

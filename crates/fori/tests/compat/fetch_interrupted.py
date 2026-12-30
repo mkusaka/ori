@@ -666,6 +666,54 @@ exec git upload-pack --stateless-rpc "$@"
     print('reftable' if table else 'files', command, 'retained peer boundary; clean retry PASS', flush=True)
 
 
+def competing_staged_shallow(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('clone -q . ../source')
+    r.git('-C ../source branch old')
+    r.git('-C ../source commit --allow-empty -qm next')
+    tip = r.git('-C ../source rev-parse HEAD')
+    r.git('remote add origin ../source')
+    r.git('fetch -q --depth=1 origin old')
+    (r.dot/'modules').mkdir()
+    shallow = r.dot/'shallow'
+    assert shallow.read_bytes() == r.b.encode()+b'\n'
+    receipt = (r.dot/'FETCH_HEAD').read_bytes()
+    refs = r.git('for-each-ref')
+    packs = set(r.packs.iterdir())
+    gate = base/'gate'
+    gate.write_bytes(b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git fetch -q --unshallow --no-write-fetch-head ../source old
+test ! -e .git/shallow
+exec git upload-pack --stateless-rpc "$@"
+''')
+    gate.chmod(0o755)
+    command = 'fetch --recurse-submodules=on-demand --atomic'
+    # Staging an existing boundary must not imply --update-shallow.
+    r.git('clone -q --no-local --depth=1 ../source ../short')
+    blocked = r.run(command+' ../short main:refs/heads/other', exe=cli)
+    assert blocked.returncode == 128 and b'shallow roots are not allowed' in blocked.stderr, blocked
+    assert shallow.read_bytes() == r.b.encode()+b'\n' and (r.dot/'FETCH_HEAD').read_bytes() == receipt
+    assert r.git('for-each-ref') == refs and set(r.packs.iterdir()) == packs
+    assert r.run('cat-file -e '+tip.decode()).returncode != 0
+    result = r.run(command+' --upload-pack=../gate origin main', exe=cli)
+    assert result.returncode == 128 and b'shallow file changed' in result.stderr, result
+    assert not shallow.exists() and (r.dot/'FETCH_HEAD').read_bytes() == receipt
+    assert r.git('for-each-ref') == refs and set(r.packs.iterdir()) == packs
+    assert r.run('cat-file -e '+tip.decode()).returncode != 0
+    assert not list(r.dot.rglob('*.lock'))
+    r.git('fsck --full --strict')
+    retry = r.run(command+' origin main', exe=cli)
+    assert retry.returncode == 0 and r.git('rev-parse origin/main') == tip, retry
+    assert not shallow.exists() and r.git('rev-list --count origin/main') == b'3'
+    assert (r.dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t\t')
+    assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+    r.git('fsck --full --strict')
+    print('reftable' if table else 'files', 'staged fetch retained peer unshallow; retry PASS', flush=True)
+
+
 def shallow_retry(base, cli):
     base.mkdir()
     trace = overlap.build_trace(base, io_errors=True)
@@ -745,6 +793,7 @@ def check(base, cli):
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
+        competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)

@@ -58,8 +58,8 @@ impl Keep {
 
 impl<'a> Options<'a, '_> {
     pub(crate) fn stage_shallow(&mut self, dir: &'a std::path::Path) {
+        // A private boundary does not grant permission to add remote roots.
         self.dir = dir;
-        self.update_shallow();
     }
 
     // Only an explicit -k/--keep may create a marker on a reused pack.
