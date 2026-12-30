@@ -57,56 +57,124 @@ enum Site<'a, 'b> {
     Outside(&'a mut crate::Standalone<'b>),
 }
 
-fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, rest)) = args.split_first() else { return Ok(ExitStatus::Usage) };
-    let listing = action == "list";
-    if !listing && action != "run" {
-        return Err(Error::unsupported("hook subcommand"));
-    }
-    let usage = if listing { LIST } else { RUN };
-    if matches!(rest, [arg] if arg == "-h") {
-        let out = match site {
-            Site::Repository(ctx) => &mut *ctx.out,
-            Site::Outside(ctx) => &mut *ctx.out,
-        };
-        out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
+const RUN_NAMES: &[&[u8]] = &[b"allow-unknown-hook-name", b"ignore-missing", b"to-stdin", b"jobs"];
+const LIST_NAMES: &[&[u8]] = &[b"show-scope", b"allow-unknown-hook-name"];
+
+fn completion(args: &[OsString]) -> bool {
+    matches!(args, [arg] if arg == "--git-completion-helper" || arg == "--git-completion-helper-all")
+}
+
+fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
+    let out = match &mut site {
+        Site::Repository(ctx) => &mut *ctx.out,
+        Site::Outside(ctx) => &mut *ctx.out,
+    };
+    if completion(args) {
+        writeln!(out, "run list").map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
+    let (listing, usage, names) = match args.first().map(|a| a.as_bytes()) {
+        Some(b"run") => (false, RUN, RUN_NAMES),
+        Some(b"list") => (true, LIST, LIST_NAMES),
+        Some(b"-h" | b"--help" | b"--help-all") => return crate::help::usage(out, b"hook"),
+        other => {
+            match other {
+                None | Some(b"--" | b"--end-of-options") => eprintln!("error: need a subcommand"),
+                Some([b'-', b'-', key @ ..]) => eprintln!("error: unknown option `{}'", String::from_utf8_lossy(key)),
+                Some([b'-', key, ..]) => eprintln!("error: unknown switch `{}'", char::from(*key)),
+                Some(key) => eprintln!("error: unknown subcommand: `{}'", String::from_utf8_lossy(key)),
+            }
+            return crate::help::usage_error(b"hook");
+        }
+    };
+    let rest = &args[1..];
+    if completion(rest) {
+        let mut words = Vec::new();
+        for &key in names {
+            let suffix = if matches!(key, b"jobs" | b"to-stdin") { "=" } else { "" };
+            words.push(format!("--{}{suffix}", String::from_utf8_lossy(key)));
+        }
+        for (i, key) in names.iter().enumerate() {
+            words.push(format!("--no-{}", String::from_utf8_lossy(key)));
+            if i == 0 {
+                words.push("--".into());
+            }
+        }
+        writeln!(out, "{}", words.join(" ")).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    let mut help = || {
+        out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
+        Ok(ExitStatus::Success)
+    };
+    let invalid = || {
+        eprint!("{usage}");
+        Ok(ExitStatus::Usage)
+    };
     let mut scope = false;
     let mut end = b'\n';
     let mut allow = false;
     let mut ignore = false;
     let mut file = None;
     let mut jobs = 0;
-    let mut name = None;
-    let mut args = rest.iter();
+    let mut operands = Vec::new();
+    let mut args = rest.iter().map(OsString::as_os_str);
     while let Some(arg) = args.next() {
-        match arg.as_bytes() {
-            b"--" => break,
-            b"--allow-unknown-hook-name" => allow = true,
-            b"--no-allow-unknown-hook-name" => allow = false,
-            b"-z" if listing => end = 0,
-            b"--show-scope" if listing => scope = true,
-            b"--no-show-scope" if listing => scope = false,
-            [b'-', b'-', option @ ..] if unknown(option, listing) => {
-                let _ = write!(io::stderr(), "error: unknown option `{}'\n{usage}", String::from_utf8_lossy(option));
-                return Ok(ExitStatus::Usage);
+        let (key, enabled, value) = match arg.as_bytes() {
+            b"--" | b"--end-of-options" => {
+                // Only run uses PARSE_OPT_KEEP_DASHDASH. Both drop --end-of-options.
+                if !listing && arg == "--" {
+                    operands.push(arg);
+                }
+                operands.extend(args);
+                break;
             }
-            flag if listing && flag.starts_with(b"-") => return Err(Error::unsupported("hook list option")),
-            b"--ignore-missing" => ignore = true,
-            b"--no-ignore-missing" => ignore = false,
-            b"--no-to-stdin" => file = None,
-            b"--to-stdin" => {
-                let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
-                file = Some(path.as_os_str());
+            b"--help" | b"--help-all" => return help(),
+            [b'-', b'-', long @ ..] => {
+                let Some((key, enabled)) = crate::options::long_option(long, names)? else { return invalid() };
+                let value = long.splitn(2, |&b| b == b'=').nth(1);
+                if value.is_some() && (!enabled || !matches!(key, b"jobs" | b"to-stdin")) {
+                    let no = if enabled { "" } else { "no-" };
+                    eprintln!("error: option `{no}{}' takes no value", String::from_utf8_lossy(key));
+                    return Ok(ExitStatus::Usage);
+                }
+                (key, enabled, value)
             }
-            b"--no-jobs" => jobs = 0,
-            flag if flag == b"--jobs" || flag.starts_with(b"--jobs=") || flag.starts_with(b"-j") => {
-                let short = flag.starts_with(b"-j");
-                let value = match flag {
-                    b"--jobs" | b"-j" => args.next().map(|a| a.as_bytes()),
-                    _ => Some(&flag[if short { 2 } else { 7 }..]),
-                };
+            [b'-', b'j', tail @ ..] if !listing => (b"jobs".as_slice(), true, (!tail.is_empty()).then_some(tail)),
+            [b'-', flags @ ..] if !flags.is_empty() => {
+                for &flag in flags {
+                    match flag {
+                        b'z' if listing => end = 0,
+                        b'h' => return help(),
+                        _ => {
+                            eprintln!("error: unknown switch `{}'", char::from(flag));
+                            return invalid();
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => {
+                operands.push(arg);
+                continue;
+            }
+        };
+        match key {
+            b"allow-unknown-hook-name" => allow = enabled,
+            b"show-scope" => scope = enabled,
+            b"ignore-missing" => ignore = enabled,
+            b"to-stdin" if !enabled => file = None,
+            b"to-stdin" => {
+                file = value.map(OsStr::from_bytes).or_else(|| args.next());
+                if file.is_none() {
+                    eprintln!("error: option `to-stdin' requires a value");
+                    return Ok(ExitStatus::Usage);
+                }
+            }
+            b"jobs" if !enabled => jobs = 0,
+            b"jobs" => {
+                let short = arg.as_bytes().starts_with(b"-j");
+                let value = value.or_else(|| args.next().map(OsStr::as_bytes));
                 let flag = if short { "switch `j'" } else { "option `jobs'" };
                 let Some(n) = value.and_then(|v| fori_repo::config_integer(v).ok()) else {
                     let reason = match value {
@@ -123,12 +191,7 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
                 };
                 jobs = n;
             }
-            bytes if bytes.starts_with(b"--to-stdin=") => {
-                file = bytes.strip_prefix(b"--to-stdin=").map(OsStr::from_bytes)
-            }
-            bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("hook run option")),
-            _ if name.is_some() => return Ok(ExitStatus::Usage),
-            _ => name = Some(arg),
+            _ => return invalid(),
         }
     }
     let jobs = match jobs {
@@ -140,7 +203,18 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             )));
         }
     };
-    let Some(name) = name else { return Ok(ExitStatus::Usage) };
+    let (name, arguments) = match operands.as_slice() {
+        [name] => (name, &[][..]),
+        [name, separator, tail @ ..] if !listing && (*separator == "--" || *separator == "--end-of-options") => {
+            (name, tail)
+        }
+        _ => {
+            if listing {
+                eprintln!("fatal: you must specify a hook event name to list\n");
+            }
+            return invalid();
+        }
+    };
     let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
     if !allow && !Hooks::is_known(name) {
         let _ = writeln!(
@@ -153,9 +227,6 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         return Err(Error::invalid("invalid hook name"));
     }
     if listing {
-        if args.next().is_some() {
-            return Ok(ExitStatus::Usage);
-        }
         let (hooks, out) = match site {
             Site::Repository(ctx) => (Hooks::new(&ctx.repo)?, &mut *ctx.out),
             Site::Outside(ctx) => (Hooks::standalone(&ctx.config)?, &mut *ctx.out),
@@ -163,15 +234,14 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         return list(hooks, out, name, scope, end);
     }
     let event = Event { name, jobs };
-    let arguments: Vec<_> = args.map(OsString::as_os_str).collect();
     let (outcome, status) = match site {
         Site::Repository(ctx) => {
             let input = file.map(|path| crate::push::push_dir(ctx).join(path));
-            ctx.hook_status(Hook::Explicit(event, &arguments, input.as_deref()))?
+            ctx.hook_status(Hook::Explicit(event, arguments, input.as_deref()))?
         }
         Site::Outside(ctx) => {
             let input = file.map(|path| ctx.cwd.join(path));
-            ctx.explicit_hook(event, &arguments, input.as_deref())?
+            ctx.explicit_hook(event, arguments, input.as_deref())?
         }
     };
     if outcome == Outcome::Absent && !ignore {
@@ -179,15 +249,6 @@ fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         return Ok(ExitStatus::Failure);
     }
     Ok(if status == 0 { ExitStatus::Success } else { ExitStatus::Code(status) })
-}
-
-fn unknown(option: &[u8], listing: bool) -> bool {
-    // Leave abbreviations of supported Git options to the refusal path.
-    let name = option.strip_prefix(b"no-").unwrap_or(option);
-    let key = name.split(|c| *c == b'=').next().unwrap_or_default();
-    let known = ["allow-unknown-hook-name", "help", "help-all", "end-of-options"];
-    let extra: &[&str] = if listing { &["show-scope"] } else { &["ignore-missing", "to-stdin", "jobs"] };
-    !known.iter().chain(extra).any(|opt| opt.as_bytes().starts_with(key))
 }
 
 fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {
