@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
@@ -144,6 +144,86 @@ impl<H: HashKind> Names<H> {
             }
         }
     }
+}
+
+// Counting never refers back to an emitted position. Keep only the pending
+// frontier twice, with the single parent of a linear history inline.
+#[derive(Default)]
+struct CountQueue<H: HashKind> {
+    seen: HashSet<Id<H>>,
+    next: Option<Id<H>>,
+    rest: VecDeque<Id<H>>,
+}
+
+impl<H: HashKind> CountQueue<H> {
+    fn push(&mut self, id: Id<H>) -> Result<()> {
+        if self.seen.insert(id) {
+            narrow(self.seen.len() - 1)?;
+            if self.next.is_none() {
+                self.next = Some(id);
+            } else {
+                self.rest.push_back(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Id<H>> {
+        let id = self.next.take()?;
+        self.next = self.rest.pop_front();
+        Some(id)
+    }
+}
+
+#[test]
+fn count_queue_keeps_only_pending_names_in_order() -> Result<()> {
+    fn check<H: HashKind>() -> Result<()> {
+        let name = |i: u16| {
+            let mut bytes = H::Bytes::default();
+            bytes.as_mut()[H::LEN - 2..].copy_from_slice(&i.to_be_bytes());
+            Id::<H>::from_bytes(bytes.as_ref()).ok_or_else(|| Error::invalid("bad test id"))
+        };
+        let mut queue = CountQueue::default();
+        let mut old = Names::default();
+        for i in 0..129 {
+            let id = name(i)?;
+            old.intern(id)?;
+            queue.push(id)?;
+            queue.push(id)?;
+            assert_eq!(queue.pop(), Some(id));
+            assert_eq!(queue.pop(), None);
+            assert_eq!(queue.rest.capacity(), 0);
+        }
+        assert_eq!(queue.seen.len(), old.ids.len());
+        eprintln!(
+            "{} linear: interned ID capacity {}, pending overflow capacity {}",
+            H::FORMAT.name(),
+            old.ids.capacity(),
+            queue.rest.capacity()
+        );
+        // Two overlapping frontiers wrap the deque and revisit already
+        // emitted IDs. A name stays excluded even after the queue drains.
+        for i in 120..145 {
+            queue.push(name(i)?)?;
+        }
+        for i in 129..141 {
+            assert_eq!(queue.pop(), Some(name(i)?));
+        }
+        for i in 130..157 {
+            queue.push(name(i)?)?;
+        }
+        for i in 141..157 {
+            assert_eq!(queue.pop(), Some(name(i)?));
+        }
+        for i in 0..157 {
+            queue.push(name(i)?)?;
+        }
+        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.seen.len(), 157);
+        Ok(())
+    }
+    check::<fori_core::Sha1>()?;
+    check::<fori_core::Sha256>()
 }
 
 #[test]
@@ -433,13 +513,14 @@ impl<'a, H: HashKind> History<'a, H> {
         false
     }
 
-    fn read_row<const COUNT: bool>(&mut self, id: Id<H>) -> Result<Row<H>> {
+    fn read_row(&mut self, id: Id<H>, mut count: Option<&mut CountQueue<H>>) -> Result<Row<H>> {
         let start = narrow(self.edges.len())?;
+        let dated = count.is_none();
         let mut link = |parent| -> Result<()> {
-            let pos = self.names.intern(parent)?;
-            if !COUNT {
-                self.edges.push(pos);
+            if let Some(queue) = &mut count {
+                return queue.push(parent);
             }
+            self.edges.push(self.names.intern(parent)?);
             Ok(())
         };
         if let Some(graph) = &self.graph
@@ -475,7 +556,7 @@ impl<'a, H: HashKind> History<'a, H> {
         self.buffered_commit = Some(id);
         let graft = self.overrides.override_for(id);
         let keep = graft.is_none() || (self.overrides.keep_true_parents && matches!(graft, Some(Some(_))));
-        let commit = Commit::collect(&self.buffer, !COUNT, |parent| {
+        let commit = Commit::collect(&self.buffer, dated, |parent| {
             if keep {
                 link(parent)?;
             }
@@ -489,32 +570,31 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(Row {
             tree: commit.tree,
             time: commit.time,
-            author: (!COUNT && self.collect_author).then(|| commit.author_time()),
+            author: (dated && self.collect_author).then(|| commit.author_time()),
             generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
         })
     }
 
-    /// Count an unrestricted set difference. On a fresh history the interner
-    /// is both the visited set and the queue: read_row interns each parent.
+    /// Count an unrestricted set difference. Finish the negative closure
+    /// first so its names stay excluded even after leaving the queue.
     pub fn count_reachable(mut self, tips: &[Id<H>], negative: &[Id<H>]) -> Result<usize> {
         // Resolving a range may already have interned unrelated positions.
         if !self.names.ids.is_empty() || self.stops.is_some() {
             return self.excluding(tips, negative, Default::default())?.try_fold(0, |n, id| id.map(|_| n + 1));
         }
-        let mut next = 0;
+        let mut queue = CountQueue::default();
         let mut excluded = 0;
         for roots in [negative, tips] {
-            excluded = next;
+            excluded = queue.seen.len();
             for &id in roots {
-                self.position(id)?;
+                queue.push(id)?;
             }
-            while let Some(&id) = self.names.ids.get(next) {
-                self.read_row::<true>(id)?;
-                next += 1;
+            while let Some(id) = queue.pop() {
+                self.read_row(id, Some(&mut queue))?;
             }
         }
-        Ok(next - excluded)
+        Ok(queue.seen.len() - excluded)
     }
 
     pub(crate) fn loaded(&self, pos: Position) -> bool {
@@ -526,7 +606,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let index = pos.0 as usize;
         if !self.loaded(pos) {
             let checkpoint = self.edges.len();
-            let row = self.read_row::<false>(id).inspect_err(|_| self.edges.truncate(checkpoint))?;
+            let row = self.read_row(id, None).inspect_err(|_| self.edges.truncate(checkpoint))?;
             self.rows.resize(self.names.ids.len(), None);
             *self.rows.get_mut(index).ok_or_else(|| Error::invalid("missing history slot"))? = Some(row);
         }

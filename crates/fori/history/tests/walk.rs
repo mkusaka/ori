@@ -123,6 +123,87 @@ fn counts_follow_verified_parents_without_needing_dates() -> Test {
 }
 
 #[test]
+fn count_frontiers_match_git_and_cached_walks() -> Test {
+    use fori_core::{Error, ObjectKind};
+    use fori_history::{WalkBoundary, encode_commit};
+
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let store = repo.store::<H>()?;
+        let tree = store.write(ObjectKind::Tree, b"")?;
+        let who = b"A <a@b> 1700000000 +0000";
+        let commit = |parents: &[Id<H>], n: u8| {
+            store.write(ObjectKind::Commit, &encode_commit(tree, parents, who, who, &[n, b'\n']))
+        };
+        let root = commit(&[], b'r')?;
+        let mut sides = Vec::new();
+        for i in b'A'..=b'L' {
+            sides.push(commit(&[root], i)?);
+        }
+        let left = commit(&sides[..8], b'l')?;
+        let right = commit(&sides[4..], b'm')?;
+        let tip = commit(&[left, right], b't')?;
+        repo.git(&["update-ref", "refs/heads/main", &tip.to_string()], "")?;
+        repo.git(&["commit-graph", "write", "--reachable"], "")?;
+        let graph = || Graph::<H>::open(&repo.0.join(".git/objects")).ok_or("missing graph");
+        let plain = || History::new(&store, Overrides::default());
+        for (tips, negative) in [
+            (vec![tip], vec![]),
+            (vec![tip, tip, left], vec![left, left]),
+            (vec![tip], vec![left, right]),
+            (vec![right, left, root], vec![sides[6], sides[8]]),
+            (vec![left, right], vec![tip]),
+            (vec![left, right], vec![root]),
+        ] {
+            let mut args = vec!["rev-list".to_owned(), "--count".to_owned()];
+            args.extend(tips.iter().map(ToString::to_string));
+            args.extend(negative.iter().map(|id| format!("^{id}")));
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let expected = repo.git(&args, "")?.trim().parse::<usize>()?;
+            let mut cached = plain();
+            let pos = cached.position(right)?;
+            assert_eq!(cached.get(pos)?.parents.len(), 8);
+            assert_eq!(cached.count_reachable(&tips, &negative)?, expected);
+            assert_eq!(plain().count_reachable(&tips, &negative)?, expected);
+            let mut indexed = History::with_graph(&store, Overrides::default(), Some(graph()?));
+            indexed.check_graph_parents(|_, _| Error::invalid("missing graph parent"));
+            assert_eq!(indexed.count_reachable(&tips, &negative)?, expected);
+        }
+        assert_eq!(plain().count_reachable(&[], &[tip])?, 0);
+        let mut stopped = plain();
+        stopped.stop_at(false, |id| Ok(if id == left { WalkBoundary::Packed } else { WalkBoundary::Follow }));
+        assert_eq!(stopped.count_reachable(&[tip], &[])?, 11);
+
+        // Grafts can create a cycle even when the stored objects cannot.
+        let mut cycle = Overrides::default();
+        cycle.graft(root, vec![tip, root]);
+        assert_eq!(History::new(&store, cycle).count_reachable(&[tip], &[])?, 16);
+        let mut replaced = Overrides::default();
+        replaced.replace(left, right);
+        assert_eq!(History::new(&store, replaced).count_reachable(&[tip], &[right])?, 2);
+
+        // Excluding the tip must still check its graph parents on disk.
+        let empty = Repo::init::<H>()?;
+        let missing = empty.store::<H>()?;
+        let mut indexed = History::with_graph(&missing, Overrides::default(), Some(graph()?));
+        indexed.check_graph_parents(|_, _| Error::invalid("missing graph parent"));
+        let error = indexed.count_reachable(&[tip], &[tip]).expect_err("unavailable graph parents");
+        assert!(error.to_string().contains("missing graph parent"));
+
+        // The last side is a tree, including when reached only via exclusions.
+        let mut invalid = sides;
+        invalid.push(tree);
+        let bad = commit(&invalid, b'x')?;
+        for (tips, negative) in [(vec![bad], vec![]), (vec![tip], vec![bad]), (vec![bad], vec![bad])] {
+            assert!(plain().count_reachable(&tips, &negative).is_err());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn nested_tags() -> Test {
     use fori_core::ObjectKind;
     use fori_history::{Peel, peel, peel_with};
