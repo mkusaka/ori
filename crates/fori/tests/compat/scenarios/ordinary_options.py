@@ -638,6 +638,142 @@ def update_modes(r):
     yield step('add', '-u', ':(attr:builtin_objectmode=100644)')
 
 
+def removal_tree(r):
+    r.write('.gitattributes', b'*.sel pick kind=text\n*.bin -pick\n')
+    r.write('sub/.gitattributes', b'local.sel kind=local\n')
+    for name in ('top.sel', 'keep.bin', 'sub/plain', 'sub/local.sel', 'sub/new.sel', 'sub/nested/a.sel'):
+        os.utime(r.write(name, b'base\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'removal input')
+
+
+def rm_attributes(r):
+    removal_tree(r)
+    (r.root / 'sub/.gitattributes').unlink()
+    r.write('sub/local.sel', b'keep dirty\n')
+    yield step('rm', '-n', '-r', ':(attr:pick)', ':(exclude,attr:kind=local)')
+    yield step('rm', '-r', ':(attr:pick kind=text)')
+    assert (r.root / 'sub/local.sel').read_bytes() == b'keep dirty\n'
+    yield step('ls-files', '--stage')
+    yield step('diff', '--cached', '--name-status', '-z')
+    yield step('rm', '--cached', ':(attr:-pick)keep.bin')
+    assert (r.root / 'keep.bin').read_bytes() == b'base\n'
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def rm_exclusions(r):
+    removal_tree(r)
+    yield step('rm', '-n', 'top.sel', ':(exclude)top.sel')
+    yield step('rm', '-n', 'top.sel', ':(exclude)absent')
+    yield step('rm', '-n', 'sub/*', ':(exclude)sub/nested')
+    yield step('rm', '-n', ':(glob)sub/*.sel', ':!sub/local.sel')
+    yield step('rm', '-n', '-r', ':(exclude,attr:pick)')
+    yield step('-C', 'sub', 'rm', '-rn', ':(exclude,top)sub/local.sel')
+    yield step('-C', 'sub', 'rm', '-r', '--', ':(exclude,attr:pick)')
+    assert (r.root / 'keep.bin').read_bytes() == b'base\n'
+    yield step('ls-files', '-z')
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def rm_attribute_errors(r):
+    removal_tree(r)
+    before = (r.root / '.git/index').read_bytes()
+    for args in ((':(attr:pick)',), (':(attr:pick)sub/',), (':(exclude)top.sel',),
+                 ('sub', ':(exclude)sub'), (':(attr:pick)keep.bin',), ('top.sel', ':(attr:missing)'),
+                 (':(exclude)absent', 'missing'), ('missing', 'sub'), ('sub', 'missing'),
+                 ('--ignore-unmatch', ':(attr:pick)sub'), ('top.sel/', ':(exclude)keep.bin')):
+        yield step('rm', '-f', *args)
+        assert (r.root / '.git/index').read_bytes() == before
+        assert (r.root / 'top.sel').read_bytes() == b'base\n'
+    yield step('rm', '--ignore-unmatch', ':(attr:missing)', ':(attr:pick)top.sel')
+    yield step('ls-files', '-z')
+
+
+def rm_attribute_files(r):
+    removal_tree(r)
+    yield step('rm', '-n', '--pathspec-from-file=-', data=b':(attr:pick)sub/*\n:(exclude)sub/new.sel\n')
+    yield step('rm', '--cached', '--pathspec-from-file=-', '--pathspec-file-nul',
+               data=b':(attr:pick)sub/*\0:(exclude,attr:kind=local)\0')
+    yield step('ls-files', '--stage')
+    yield step('status', '--porcelain=v2', '-uall')
+    yield step('-C', 'sub', 'rm', '-r', ':(top,attr:pick)', ':!local.sel')
+    yield step('ls-files', '-z')
+
+
+def rm_attribute_modes(r):
+    r.write('plain', b'normal\n')
+    r.write('exe', b'executable\n').chmod(0o755)
+    (r.root / 'link').symlink_to('plain')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'modes')
+    yield step('rm', '-rn', ':(attr:builtin_objectmode=100755)')
+    yield step('rm', '-r', ':(exclude,attr:builtin_objectmode=100644)')
+    yield step('ls-files', '--stage')
+    assert (r.root / 'plain').read_bytes() == b'normal\n'
+
+
+def rm_attribute_gitlink(r):
+    seed(r)
+    r.setup('init', '-qb', 'main', '--object-format=' + r.algo, 'child')
+    r.setup('-C', 'child', 'commit', '-qm', 'first', '--allow-empty')
+    r.setup('add', 'child')
+    yield step('rm', '--cached', '-rn', '.', ':(exclude)child/')
+    yield step('rm', '--cached', '-f', 'child/', ':(exclude,attr:builtin_objectmode=160000)')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('rm', '--cached', ':(attr:builtin_objectmode=160000)child/')
+    assert (r.root / '.git/index').read_bytes() == before
+    yield step('ls-files', '--stage')
+    r.setup('commit', '-qm', 'record child')
+    yield step('rm', '--cached', ':(attr:builtin_objectmode=160000)child/')
+    yield step('ls-files', '--stage')
+    yield step('-C', 'child', 'rev-parse', 'HEAD')
+
+
+def rm_cwd_replacement(r):
+    r.write('sub', b'file\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked file')
+    (r.root / 'sub').unlink()
+    r.write('sub/untracked', b'keep\n')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    for arg in ('.', ':(exclude)foo', ':(attr:!pick)'):
+        yield step('-C', 'sub', 'rm', '--cached', '-r', arg)
+        assert index.read_bytes() == before
+    yield step('-C', 'sub', 'rm', '--cached', ':(top,attr:!pick)sub')
+    assert (r.root / 'sub/untracked').read_bytes() == b'keep\n'
+    yield step('ls-files', '--stage')
+
+
+def rm_attribute_dirty(r):
+    removal_tree(r)
+    r.write('top.sel', b'local edit\n')
+    r.write('sub/local.sel', b'staged edit\n')
+    r.setup('add', 'sub/local.sel')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    yield step('rm', '-r', ':(attr:pick)')
+    assert index.read_bytes() == before
+    assert (r.root / 'top.sel').read_bytes() == b'local edit\n'
+    assert (r.root / 'sub/new.sel').read_bytes() == b'base\n'
+    yield step('rm', '-r', ':(attr:pick)', ':!top.sel', ':(exclude,attr:kind=local)')
+    yield step('ls-files', '--stage')
+    yield step('status', '--porcelain=v2')
+
+
+def rm_recursive_match(r):
+    for name in ('x*/file', 'plain', 'other/y'):
+        r.write(name, b'input\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'recursive match')
+    for arg in ('x*', ':(glob)x*', ':(literal)x*'):
+        yield step('rm', '-f', arg)
+        assert (r.root / 'x*/file').read_bytes() == b'input\n'
+    yield step('rm', '-n', 'other/*')
+    yield step('rm', '-r', 'x*')
+    yield step('ls-files', '-z')
+
+
 def add_attributes(r):
     r.write('.gitattributes', b'*.sel pick kind=text\n*.bin -pick\n')
     r.write('sub/.gitattributes', b'local.sel kind=local\n')
@@ -1533,6 +1669,15 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.attribute-modes': attribute_modes,
          'ordinary.attribute-gitlinks': attribute_gitlinks,
          'ordinary.update-modes': update_modes,
+         'ordinary.rm-attributes': rm_attributes,
+         'ordinary.rm-exclusions': rm_exclusions,
+         'ordinary.rm-attribute-errors': rm_attribute_errors,
+         'ordinary.rm-attribute-files': rm_attribute_files,
+         'ordinary.rm-attribute-modes': rm_attribute_modes,
+         'ordinary.rm-attribute-gitlink': rm_attribute_gitlink,
+         'ordinary.rm-recursive-match': rm_recursive_match,
+         'ordinary.rm-cwd-replacement': rm_cwd_replacement,
+         'ordinary.rm-attribute-dirty': rm_attribute_dirty,
          'ordinary.add-attributes': add_attributes,
          'ordinary.add-attribute-directories': add_attribute_directories,
          'ordinary.add-attribute-exclusions': add_attribute_exclusions,

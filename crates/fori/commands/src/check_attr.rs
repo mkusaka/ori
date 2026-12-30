@@ -116,7 +116,16 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
     }
 
     pub(super) fn mode(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<Option<u32>> {
-        if !spec.needs_object_mode(path) {
+        self.mode_for_entry(spec, path, false)
+    }
+
+    pub(super) fn mode_for_entry(
+        &mut self,
+        spec: &fori_repo::Pathspec,
+        path: &[u8],
+        gitlink: bool,
+    ) -> Result<Option<u32>> {
+        if !spec.needs_object_mode(path, gitlink) {
             return Ok(None);
         }
         let path = path.strip_suffix(b"/").unwrap_or(path);
