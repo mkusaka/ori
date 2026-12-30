@@ -4,6 +4,7 @@ import array
 import fcntl
 import os
 from pathlib import Path
+import resource
 import select
 import shutil
 import subprocess
@@ -198,6 +199,78 @@ def output_guard(repo, client):
 
 
 LETTER = b'From abc Mon Sep 17 00:00:00 2001\nSubject: new\n\nbody\n---\n+new\n'
+
+
+def trailer_batch(repo, client):
+    names = [f'm{i}' for i in range(80)]
+    for name in names:
+        repo.write(name, b'Title\n')
+    (repo.root / names[0]).chmod(0o755)
+    args = [client, 'interpret-trailers', '--trailer=Key=value', '--in-place', *names]
+    result = subprocess.run(args, cwd=repo.root, env=repo.env, capture_output=True,
+                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (48, 48)))
+    assert (result.returncode, result.stdout, result.stderr) == (0, b'', b''), result
+    assert all((repo.root / name).read_bytes() == b'Title\n\nKey: value\n' for name in names)
+    assert (repo.root / names[0]).stat().st_mode & 0o777 == 0o755
+    assert not list(repo.root.glob('tmp_fori_*'))
+
+
+def trailer_peers(repo, client):
+    args = ['interpret-trailers', '--in-place', '--trailer=k=ok']
+    for i, action in enumerate(('echo peer >b', 'rm b && echo peer >b', 'rm b', 'ln b shared',
+                                'rm b && ln -s other b', 'echo peer >a')):
+        folder = f'case{i}'
+        for name in ('a', 'b', 'other'):
+            repo.write(f'{folder}/{name}', b'original\n')
+        root = repo.root / folder
+        # The last driver changes the first input; the others change the next one.
+        when = 'test -f ran' if i == 5 else 'test ! -f ran'
+        cmd = f'cd {folder}; if {when}; then {action}; fi; touch ran; echo'
+        code, out, err = repo.call(client, ['-c', 'trailer.k.cmd=' + cmd, *args, f'{folder}/a', f'{folder}/b'])
+        assert code == 128 and not out and err and (root / 'ran').exists(), (action, code, err)
+        assert (root / 'a').read_bytes() == (b'peer\n' if i == 5 else b'original\n')
+        assert (root / 'other').read_bytes() == b'original\n'
+        if i == 2:
+            assert not os.path.lexists(root / 'b')
+        else:
+            assert (root / 'b').read_bytes() == (b'peer\n' if i < 2 else b'original\n')
+        if i == 3:
+            assert (root / 'b').samefile(root / 'shared')
+        if i == 4:
+            assert (root / 'b').is_symlink()
+        assert not list(root.glob('tmp_fori_*'))
+
+    repo.write('first', b'original\n')
+    repo.write('dir/msg', b'original\n')
+    (repo.root / 'alias').symlink_to('dir')
+    repo.write('next/msg', b'peer\n')
+    cmd = 'rm alias && ln -s next alias; echo'
+    code, out, err = repo.call(client, ['-c', 'trailer.k.cmd=' + cmd, *args, 'first', 'alias/msg'])
+    assert code == 128 and not out and err and os.readlink(repo.root / 'alias') == 'next'
+    assert (repo.root / 'first').read_bytes() == (repo.root / 'dir/msg').read_bytes() == b'original\n'
+    assert (repo.root / 'next/msg').read_bytes() == b'peer\n'
+
+    repo.write('readonly', b'old\n')
+    (repo.root / 'readonly').chmod(0o444)
+    (repo.root / 'link').symlink_to('first')
+    for name in ('missing', 'readonly', 'link', 'case3/shared', '.git/HEAD', '.git/config'):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['-c', 'trailer.k.cmd=touch invoked; echo', *args, 'first', name])
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (name, code, err)
+        assert not (repo.root / 'invoked').exists()
+
+    repo.write('last', b'Title\n\nk: text; unsafe\n')
+    before = repo.state(raw=True)
+    code, out, err = repo.call(client, ['-c', 'trailer.k.command=echo $ARG', 'interpret-trailers',
+                                       '--in-place', 'first', 'last'])
+    assert code == 128 and not out and b'unsafe legacy' in err and repo.state(raw=True) == before
+
+    for name in ('first', '.git/COMMIT_EDITMSG'):
+        repo.write(name, b'original\n')
+        result = subprocess.run([client, *args, name], cwd=repo.root, env=dict(repo.env, GIT_INDEX_FILE=name),
+                                capture_output=True)
+        assert result.returncode == 128 and not result.stdout and result.stderr, result
+        assert (repo.root / name).read_bytes() == b'original\n'
 
 
 def mailinfo_peers(repo, client):
@@ -537,6 +610,8 @@ if __name__ == '__main__':
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
+        trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
+        trailer_peers(Repo(Path(directory) / 'trailers', args.upstream, 'sha1-files'), client)
         mailinfo_peers(Repo(Path(directory) / 'info', args.upstream, 'sha1-files'), client)
         split_peers(Repo(Path(directory) / 'split', args.upstream, 'sha256-reftable'), client)
         for kind in ('sha1-files', 'sha256-reftable'):

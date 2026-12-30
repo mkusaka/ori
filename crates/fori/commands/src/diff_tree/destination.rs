@@ -34,7 +34,7 @@ fn directory(path: &Path) -> Result<(u64, u64)> {
 
 // Timestamps alone can miss an in-place edit on a coarse filesystem. Open without
 // truncation and check write access, even when the directory allows replacement.
-fn fingerprint(path: &Path, meta: &Metadata) -> Result<Id<Sha256>> {
+fn fingerprint(path: &Path, meta: &Metadata, mut capture: Option<&mut Vec<u8>>) -> Result<Id<Sha256>> {
     let stamp = Stamp::from_metadata(meta);
     if !stamp.matches(path) {
         return Err(Error::invalid("output changed during comparison"));
@@ -58,6 +58,9 @@ fn fingerprint(path: &Path, meta: &Metadata) -> Result<Id<Sha256>> {
             return Err(Error::invalid("output shortened during comparison"));
         }
         digest.update(&buf[..n]);
+        if let Some(bytes) = &mut capture {
+            bytes.extend_from_slice(&buf[..n]);
+        }
     }
     fori_core::close(file).map_err(|e| Error::io("close output", path, e))?;
     if !stamp.matches(path) {
@@ -189,6 +192,20 @@ impl Destination {
     }
 
     pub(crate) fn for_repo(repo: Option<&Repository>, cwd: &Path, name: &[u8]) -> Result<Self> {
+        Self::bind(repo, cwd, name, None)
+    }
+
+    pub(crate) fn for_edit(
+        repo: Option<&Repository>,
+        cwd: &Path,
+        name: &[u8],
+        meta: &Metadata,
+        bytes: &mut Vec<u8>,
+    ) -> Result<Self> {
+        Self::bind(repo, cwd, name, Some((Stamp::from_metadata(meta), bytes)))
+    }
+
+    fn bind(repo: Option<&Repository>, cwd: &Path, name: &[u8], edit: Option<(Stamp, &mut Vec<u8>)>) -> Result<Self> {
         if name.is_empty() || name.ends_with(b"/") || name.ends_with(b"/.") {
             return Err(Error::invalid("expected output filename"));
         }
@@ -197,15 +214,37 @@ impl Destination {
         let requested_dir = requested.parent().ok_or_else(|| Error::invalid("missing output directory"))?;
         let dir = requested_dir.canonicalize().map_err(|e| Error::io("resolve output directory", requested_dir, e))?;
         let path = dir.join(leaf);
-        protect(repo, &path)?;
+        // Commit hooks edit the existing message, never an arbitrary metadata file.
+        let message = edit.is_some()
+            && repo.is_some_and(|r| dir == r.layout.git_dir)
+            && matches!(leaf.as_bytes(), b"COMMIT_EDITMSG" | b"MERGE_MSG" | b"TAG_EDITMSG" | b"NOTES_EDITMSG");
+        if !message {
+            protect(repo, &path)?;
+        }
         let parent = directory(&dir)?;
         let original = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 => {
-                let digest = fingerprint(&path, &meta)?;
+                if let Some((expected, _)) = &edit
+                    && *expected != Stamp::from_metadata(&meta)
+                {
+                    return Err(Error::invalid("input changed before editing"));
+                }
+                if let (Some(_), Some(repo)) = (&edit, repo) {
+                    match repo.layout.index_file.metadata() {
+                        Ok(index) if identity(&index) == identity(&meta) => {
+                            return Err(Error::invalid("cannot edit the index"));
+                        }
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(Error::io("stat index", &repo.layout.index_file, e));
+                        }
+                        _ => (),
+                    }
+                }
+                let digest = fingerprint(&path, &meta, edit.map(|(_, data)| data))?;
                 Some((meta, digest))
             }
             Ok(_) => return Err(Error::invalid("expected unshared regular output file")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if edit.is_none() && e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io("stat output", &path, e)),
         };
         Ok(Self { path, requested_dir: requested_dir.to_owned(), parent, original })
@@ -261,16 +300,22 @@ impl Destination {
             temp.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod output", &self.path, e))?;
         }
         let written = temp.file().metadata().map_err(crate::output_error)?;
-        if let Some((meta, digest)) = &self.original
-            && fingerprint(&self.path, meta)? != *digest
-        {
-            return Err(Error::invalid("output contents changed during comparison"));
-        }
+        self.verify()?;
         if written.nlink() != 1 {
             temp.into_closed_path()?;
             return Err(Error::invalid("shared staged output"));
         }
         Ok((temp, Stamp::from_metadata(&written)))
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.check()?;
+        if let Some((meta, digest)) = &self.original
+            && fingerprint(&self.path, meta, None)? != *digest
+        {
+            return Err(Error::invalid("output contents changed during comparison"));
+        }
+        Ok(())
     }
 
     fn install(&self, (temp, written): (TempFile, Stamp)) -> Result<()> {
@@ -300,14 +345,17 @@ impl Destination {
         other.install(last)
     }
 
+    pub(crate) fn publish_with(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
+        self.install(self.stage(write)?)
+    }
+
     pub(super) fn diff(&self, opts: &Options, raw: &[u8], patch: &[u8]) -> Result<()> {
         if opts.line_prefix.is_empty() && patch.is_empty() {
             return self.publish(raw);
         }
-        let draft = self.stage(|file| {
+        self.publish_with(|file| {
             opts.write_output(file, raw)?;
             opts.write_output(file, patch)
-        })?;
-        self.install(draft)
+        })
     }
 }

@@ -1,11 +1,11 @@
-use crate::{ExitStatus, output_error};
+use crate::{ExitStatus, diff_tree::Destination, output_error};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Scope};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -217,7 +217,13 @@ pub(crate) fn record(
     Ok(())
 }
 
-pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run(
+    repo: Option<&fori_repo::Repository>,
+    config: &Config,
+    cwd: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+) -> Result<ExitStatus> {
     let (mut o, default) = configured(config, Some(cwd))?;
     let mut in_place = false;
     let mut overrides = [None; 3];
@@ -230,16 +236,16 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
                 files.extend(args);
                 break;
             }
-            b"--trim-empty" => o.trim = true,
-            b"--only-trailers" => o.only = true,
-            b"--only-input" => only_input = true,
+            b"--trim-empty" | b"--no-trim-empty" => o.trim = arg == b"--trim-empty",
+            b"--only-trailers" | b"--no-only-trailers" => o.only = arg == b"--only-trailers",
+            b"--only-input" | b"--no-only-input" => only_input = arg == b"--only-input",
             b"--parse" => {
                 only_input = true;
                 o.unfold = true;
                 o.only = true;
             }
-            b"--unfold" => o.unfold = true,
-            b"--no-divider" => o.no_divider = true,
+            b"--unfold" | b"--no-unfold" => o.unfold = arg == b"--unfold",
+            b"--no-divider" | b"--divider" => o.no_divider = arg == b"--no-divider",
             b"--no-trailer" => o.add.clear(),
             b"--no-where" => overrides[0] = None,
             b"--no-if-exists" => overrides[1] = None,
@@ -248,7 +254,14 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             _ if arg.starts_with(b"--") => {
                 let mut fields = arg.strip_prefix(b"--").unwrap_or_default().splitn(2, |&b| b == b'=');
                 let key = fields.next().unwrap_or_default();
-                let Some(value) = fields.next().or_else(|| args.next()) else { return Ok(ExitStatus::Usage) };
+                if !matches!(key, b"trailer" | b"where" | b"if-exists" | b"if-missing") {
+                    eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
+                    return crate::help::usage_error(b"interpret-trailers");
+                }
+                let Some(value) = fields.next().or_else(|| args.next()) else {
+                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(key));
+                    return Ok(ExitStatus::Usage);
+                };
                 if key == b"trailer" {
                     let mut policy = o.policy(value, default)?;
                     for (key, value) in overrides.into_iter().flatten() {
@@ -268,12 +281,13 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
                     overrides[slot] = Some((key, value));
                 }
             }
-            [b'-', ..] => return Ok(ExitStatus::Usage),
+            [b'-', _, ..] => return Ok(ExitStatus::Usage),
             _ => files.push(arg),
         }
     }
     if only_input && !o.add.is_empty() {
-        return Ok(ExitStatus::Usage);
+        eprintln!("fatal: --trailer with --only-input does not make sense\n");
+        return crate::help::usage_error(b"interpret-trailers");
     }
     if !only_input {
         o.automatic(default)?;
@@ -282,31 +296,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
         if files.is_empty() {
             return Err(Error::invalid("no input file given for in-place editing"));
         }
-        let mut inputs = Vec::new();
-        for name in files {
-            let path = cwd.join(OsStr::from_bytes(name));
-            let input = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-                .open(&path)
-                .map_err(|e| Error::io("open", &path, e))?;
-            let meta = input.metadata().map_err(|e| Error::io("stat", &path, e))?;
-            // Only the single-link regular-file branch of the shared writer is atomic.
-            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7000 != 0 {
-                return Err(Error::unsupported("non-regular or shared trailer input"));
-            }
-            if meta.mode() & 0o200 == 0 {
-                return Err(Error::invalid("trailer input is not writable"));
-            }
-            inputs.push((path, meta, input));
-        }
-        for (path, meta, mut input) in inputs {
-            let mut result = Vec::new();
-            let mut data = Vec::new();
-            input.read_to_end(&mut data).map_err(|e| Error::io("read", &path, e))?;
-            process(&o, data, &mut result)?;
-            crate::effects::merge_file::replace(&path, Some(meta), &result)?;
-        }
+        return edit(repo, cwd, &o, files);
     } else if files.is_empty() {
         let mut data = Vec::new();
         io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
@@ -314,8 +304,54 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     } else {
         for name in files {
             let path = cwd.join(OsStr::from_bytes(name));
-            process(&o, std::fs::read(&path).map_err(|e| Error::io("read", path, e))?, out)?;
+            process(&o, std::fs::read(&path).map_err(|e| read_error(name, e))?, out)?;
         }
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn read_error(name: &[u8], e: io::Error) -> Error {
+    let reason = e.to_string();
+    let reason = reason.split_once(" (os error").map_or(reason.as_str(), |(text, _)| text);
+    Error::invalid(format!("could not read input file '{}': {reason}", String::from_utf8_lossy(name)))
+}
+
+fn edit(repo: Option<&fori_repo::Repository>, cwd: &Path, opts: &Options<'_>, files: Vec<&[u8]>) -> Result<ExitStatus> {
+    let mut inputs = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut images = Vec::new();
+    let mut budget = crate::bounded::Budget::new(128 << 20);
+    for name in files {
+        let path = cwd.join(OsStr::from_bytes(name));
+        let meta = path.symlink_metadata().map_err(|e| read_error(name, e))?;
+        if meta.is_dir() {
+            return Err(read_error(name, io::Error::from_raw_os_error(rustix::io::Errno::ISDIR.raw_os_error())));
+        }
+        if meta.mode() & 0o200 == 0 {
+            eprintln!("error: file {} is not writable by user", String::from_utf8_lossy(name));
+            return Ok(ExitStatus::Fatal);
+        }
+        budget.charge(usize::try_from(meta.len()).map_err(|_| Error::invalid("trailer input too large"))?)?;
+        let mut data = Vec::new();
+        let dest = Destination::for_edit(repo, cwd, name, &meta, &mut data)?;
+        let index = *indices.entry((meta.dev(), meta.ino())).or_insert_with(|| {
+            images.push((inputs.len(), data));
+            images.len() - 1
+        });
+        inputs.push((dest, index));
+    }
+    // Repeated operands see earlier edits, but no file changes until every driver has returned.
+    let mut results = crate::bounded::Budget::new(128 << 20);
+    for (_, index) in &inputs {
+        let image = &mut images[*index].1;
+        process(opts, std::mem::take(image), image)?;
+        results.charge(image.len())?;
+    }
+    for (dest, _) in &inputs {
+        dest.verify()?;
+    }
+    for (first, image) in images {
+        inputs[first].0.publish(&image)?;
     }
     Ok(ExitStatus::Success)
 }

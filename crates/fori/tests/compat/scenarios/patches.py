@@ -3083,6 +3083,43 @@ def commit_trailers(r):
     yield step('log', '--format=%B')
 
 
+def trailer_repeat(r):
+    r.write('msg', b'Subject\n\nKey: old\n')
+    r.write('next', b'Other\n')
+    yield step('interpret-trailers', '--in-place', '--if-exists=add', '--trailer=Key=new', 'msg', 'next', './msg')
+    yield step('interpret-trailers', '--parse', 'msg', 'next')
+    yield step('interpret-trailers', '--in-place', '--parse', 'next', 'next')
+
+
+def trailer_drafts(r):
+    for draft in ('COMMIT_EDITMSG', 'MERGE_MSG', 'TAG_EDITMSG', 'NOTES_EDITMSG'):
+        path = '.git/' + draft
+        r.write(path, b'Subject\n')
+        yield step('interpret-trailers', '--in-place', '--trailer=Key=value', path)
+        yield step('interpret-trailers', '--parse', path)
+
+
+def trailer_files(r):
+    r.write('-', b'Subject\n\nAck: yes\n')
+    yield step('interpret-trailers', '--parse', '-')
+    yield step('interpret-trailers', '--in-place', '--trailer=Key=new', '-')
+    yield step('interpret-trailers', '--only-trailers', '--', '-')
+    yield step('interpret-trailers', '--in-place')
+    yield step('interpret-trailers', 'missing file')
+    yield step('interpret-trailers', '--in-place', './missing')
+    yield step('interpret-trailers', '--in-place', '.')
+
+
+def trailer_reset(r):
+    data = b'Title\n\nKey: first\n second\nEmpty:\n---\npatch\n'
+    for args in [('--parse', '--no-only-input', '--trailer=Ack=yes'), ('--parse', '--no-unfold'),
+                 ('--only-trailers', '--no-only-trailers'), ('--trim-empty', '--no-trim-empty'),
+                 ('--no-divider', '--divider', '--trailer=Ack=yes')]:
+        yield step('interpret-trailers', *args, data=data)
+    for option in ('--trailer', '--where', '--if-exists', '--if-missing'):
+        yield step('interpret-trailers', option, data=data)
+
+
 def trailer_edit(r):
     r.write('msg', b'Subject\n\nKey: old\n')
     yield step('-c', 'trailer.key.cmd=echo value', 'interpret-trailers', '--in-place', '--trailer', 'key=a b', 'msg')
@@ -3300,6 +3337,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.missing-blobs': missing_blobs,
          'patches.diff-sources': diff_sources,
          'patches.trailer-edit': trailer_edit,
+         'patches.trailer-repeat': trailer_repeat,
+         'patches.trailer-files': trailer_files,
+         'patches.trailer-drafts': trailer_drafts,
+         'patches.trailer-reset': trailer_reset,
          'patches.am-resume': am_resume,
          'patches.am-retire': am_retire,
          'patches.am-stage-modes': am_stage_modes,
