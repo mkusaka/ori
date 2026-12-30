@@ -570,8 +570,27 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     opts.diff.push(value.clone());
                 }
             }
-            b"--no-renames" | b"--full-index" | b"-M" | b"-C" | b"--no-color" | b"--no-prefix"
+            [b'-', b'M' | b'C' | b'B' | b'l', ..]
+            | b"-D"
+            | b"--irreversible-delete"
+            | b"--no-renames"
+            | b"--find-copies-harder"
+            | b"--no-find-copies-harder"
+            | b"--rename-empty"
+            | b"--no-rename-empty"
+            | b"--full-index"
+            | b"--no-full-index"
+            | b"--no-abbrev"
+            | b"--no-color"
+            | b"--no-prefix"
             | b"--default-prefix" => opts.diff.push(arg.clone()),
+            v if matches!(
+                v.split(|&c| c == b'=').next(),
+                Some(b"--find-renames" | b"--find-copies" | b"--break-rewrites" | b"--abbrev")
+            ) =>
+            {
+                opts.diff.push(arg.clone())
+            }
             b"--pretty=mboxrd" => opts.comparison.mboxrd = true,
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),

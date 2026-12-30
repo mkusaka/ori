@@ -2094,6 +2094,102 @@ def mail_diff_operands(r):
     yield step('format-patch', '--stdout', '-1', '--stat-count', '--', 'f')
 
 
+def detection_series(r):
+    r.write('source', b'stay\n' * 12)
+    r.write('old', b'one\ntwo\nthree\nfour\nedit 0\n')
+    r.write('blank', b'')
+    r.write('rework', b'first\n' * 110)
+    r.write('gone', b'bye\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'base')
+    r.setup('rm', '-q', 'old', 'blank', 'gone')
+    r.write('new', b'one\ntwo\nthree\nfour\nedit 1\n')
+    r.write('copy', b'stay\n' * 12)
+    r.write('empty', b'')
+    r.write('rework', b'other\n' * 110)
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'rename and rewrite')
+    r.write('new', b'one\ntwo\nthree\nfour\nedit 2\n')
+    r.setup('commit', '-qam', 'tip')
+
+
+def mail_detection(r):
+    detection_series(r)
+    for flags in (('-M80%',), ('--find-renames=100%',), ('-C80%',), ('--find-copies',),
+                  ('--no-renames', '-M50%'), ('--no-rename-empty',), ('--no-rename-empty', '--rename-empty')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', *flags)
+    yield step('format-patch', '-o', 'series', '--find-copies-harder', '--cover-letter', '-2')
+
+
+def mail_copy_modes(r):
+    detection_series(r)
+    for flags in (('-C', '-C', '-M'), ('-C', '-M', '-C'), ('-C', '--no-renames', '-C'),
+                  ('--find-copies-harder', '--no-renames'), ('--find-copies-harder', '--no-find-copies-harder'),
+                  ('-M100%', '--find-renames'), ('-M100%', '--find-copies')):
+        yield step('format-patch', '--stdout', '-1', 'HEAD^', '--interdiff=HEAD', *flags)
+        yield step('diff', *flags, 'HEAD^^', 'HEAD^')
+
+
+def mail_scores(r):
+    detection_series(r)
+    for flag in ('-M.5', '-M0.80', '-M75.25%', '-M.9', '-M0', '-M05', '-M999999999999999999999999999',
+                 '--find-copies=80.5%', '--find-renames=', '-B.5/.8', '--break-rewrites=20%/60%'):
+        yield step('format-patch', '--stdout', '-1', 'HEAD^', flag)
+    yield step('diff', '-M75.25%', 'HEAD^^', 'HEAD^')
+
+
+def mail_rewrites(r):
+    detection_series(r)
+    for flags in (('-D',), ('--irreversible-delete',), ('-B', '-M'), ('-B', '-D'), ('-B/60%', '-D')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', *flags)
+    yield step('diff', '-B', '-D', 'HEAD^^', 'HEAD^')
+    yield step('format-patch', '--stdout', '-1', 'HEAD^', '--interdiff=HEAD', '-B', '-D')
+
+
+def mail_rename_limit(r):
+    detection_series(r)
+    for flags in (('-l1',), ('-l', '0'), ('-l', '1k'), ('-l0x10',), ('-l1', '-l', '-1')):
+        yield step('format-patch', '--stdout', '-2', '--cover-letter', *flags)
+    yield step('diff', '-l1', 'HEAD^^', 'HEAD^')
+    yield step('diff-tree', '-p', '-M', '-l1', 'HEAD^')
+
+
+def mail_diff_labels(r):
+    detection_series(r)
+    for flags in (('--src-prefix', 'left/', '--dst-prefix=right/'), ('--no-prefix', '--src-prefix=X'),
+                  ('--src-prefix=X', '--default-prefix'), ('--dst-prefix=',),
+                  ('--output-indicator-new=X', '--output-indicator-old', 'Y', '--output-indicator-context=.')):
+        yield step('format-patch', '--stdout', '-1', 'HEAD^', '--interdiff=HEAD', *flags)
+    yield step('format-patch', '--stdout', '--src-prefix', '--no-signature', 'left/', '-1')
+
+
+def mail_diff_widths(r):
+    detection_series(r)
+    for flags in (('--abbrev',), ('--abbrev=5',), ('--abbrev=-1',), ('--abbrev=xyz',), ('--no-abbrev',),
+                  ('--full-index', '--abbrev=5'), ('--full-index', '--no-full-index')):
+        yield step('format-patch', '--stdout', '-1', *flags)
+    yield step('diff', '--full-index', '--no-full-index', 'HEAD^', 'HEAD')
+
+
+def mail_diff_paths(r):
+    detection_series(r)
+    for flags in (('--rotate-to=new',), ('--skip-to', 'gone'), ('--skip-to=zzz',),
+                  ('--diff-filter', 'R'), ('--diff-filter=A',), ('--diff-filter=R', '--no-renames')):
+        yield step('format-patch', '--stdout', '-2', '--cover-letter', *flags)
+    yield step('format-patch', '--stdout', '-1', '--skip-to=zzz')
+
+
+def mail_detection_errors(r):
+    output_series(r)
+    for flag in ('-Mbad', '-Cbad', '-B2/3/4', '--find-copies=50%junk', '--find-renames=1.2.3',
+                 '--break-rewrites=bad', '-l', '-l09', '-l2147483648', '--src-prefix', '--dst-prefix',
+                 '--diff-filter=Z', '--rotate-to', '--skip-to', '--output-indicator-new=xx'):
+        yield step('format-patch', '--stdout', '-1', flag)
+    r.write('peer', b'keep\n')
+    for flag in ('--src-prefix', '--dst-prefix', '-l', '--output-indicator-old'):
+        yield step('format-patch', '--stdout', '-1', flag, '--output=peer')
+
+
 def walk_series(r):
     for i in range(6):
         r.env['GIT_COMMITTER_DATE'] = r.env['GIT_AUTHOR_DATE'] = f'{1100000000 + 100 * i} +0000'
@@ -4403,6 +4499,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-stat-default': mail_stat_default,
          'patches.mail-diff-errors': mail_diff_errors,
          'patches.mail-diff-operands': mail_diff_operands,
+         'patches.mail-detection': mail_detection,
+         'patches.mail-copy-modes': mail_copy_modes,
+         'patches.mail-scores': mail_scores,
+         'patches.mail-rewrites': mail_rewrites,
+         'patches.mail-rename-limit': mail_rename_limit,
+         'patches.mail-diff-labels': mail_diff_labels,
+         'patches.mail-diff-widths': mail_diff_widths,
+         'patches.mail-diff-paths': mail_diff_paths,
+         'patches.mail-detection-errors': mail_detection_errors,
          'patches.mail-counts': mail_counts,
          'patches.mail-oldest': mail_oldest,
          'patches.mail-oldest-matches': mail_oldest_matches,

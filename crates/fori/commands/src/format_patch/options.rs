@@ -126,7 +126,7 @@ pub(super) fn walk_limit<'a>(
 }
 
 pub(super) fn diff_value(word: &[u8]) -> bool {
-    matches!(word, b"-I" | b"-O")
+    matches!(word, b"-I" | b"-O" | b"-l")
         || matches!(
             word.split(|&b| b == b'=').next(),
             Some(
@@ -134,6 +134,14 @@ pub(super) fn diff_value(word: &[u8]) -> bool {
                     | b"--diff-algorithm"
                     | b"--anchored"
                     | b"--ignore-matching-lines"
+                    | b"--src-prefix"
+                    | b"--dst-prefix"
+                    | b"--output-indicator-new"
+                    | b"--output-indicator-old"
+                    | b"--output-indicator-context"
+                    | b"--rotate-to"
+                    | b"--skip-to"
+                    | b"--diff-filter"
                     | b"--stat-width"
                     | b"--stat-count"
                     | b"--stat-name-width"

@@ -263,6 +263,9 @@ pub(crate) fn option_error(error: Error) -> Result<ExitStatus> {
         "stat-",
         "invalid --stat value:",
         "unknown change class ",
+        "invalid argument to find-renames",
+        "invalid argument to find-copies",
+        "break-rewrites expects ",
         "bad --word-diff argument:",
         "failed to parse --submodule option parameter:",
         "output-indicator-",
@@ -270,6 +273,7 @@ pub(crate) fn option_error(error: Error) -> Result<ExitStatus> {
     .iter()
     .any(|s| message.starts_with(s))
         || message.contains(" for option `inter-hunk-context' not in range ")
+        || message.contains(" for switch `l' not in range ")
     {
         eprintln!("error: {message}");
     } else {
@@ -623,7 +627,9 @@ impl<H: HashKind> Output<'_, H> {
         } else {
             self.queue.detect_configured(self.store, opts.detection, opts)?
         };
-        warn_limit("diff.renameLimit", needed);
+        if !opts.quiet_rename_limit {
+            warn_limit("diff.renameLimit", needed);
+        }
         if let Some(object) = &opts.find_object {
             self.queue
                 .pairs
@@ -653,7 +659,8 @@ impl<H: HashKind> Output<'_, H> {
             let pos = match pos {
                 Some(pos) => pos,
                 None if *strict => return Err(Error::invalid("no such path in the diff")),
-                None => self.queue.pairs.len(),
+                // A non-strict target beyond the last path leaves even --skip-to unchanged.
+                None => 0,
             };
             if *skip {
                 self.queue.pairs.drain(..pos);
@@ -1273,6 +1280,8 @@ impl LogDiff {
         let mut diff = Self::parse(ctx, &args)?;
         // Mail sets widths even when only the cover letter needs stats.
         diff.opts.stat = stat;
+        // Unlike log and diff, format-patch does not report the final rename limit advice.
+        diff.opts.quiet_rename_limit = true;
         if diff.opts.stat_width == 0 {
             diff.opts.stat_width = 72;
         }

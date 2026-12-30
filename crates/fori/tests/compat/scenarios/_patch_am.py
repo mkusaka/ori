@@ -675,6 +675,12 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--cover-letter', '--output=saved-series', '-2', option])
         assert code == 128 and not out and error in err, (option, code, err)
         assert repo.state(raw=True) == before, option
+    for option in ('-Mbad', '--find-copies=50%junk', '-B2/3/4', '-l2147483648', '--diff-filter=Z',
+                   '--output-indicator-new=xx', '--src-prefix'):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '-1', option])
+        assert code == 129 and not out and err.startswith(b'error: '), (option, code, err)
+        assert repo.state(raw=True) == before, option
     # A later conversion failure must not publish the already rendered tip.
     tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
     wide = repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', '\u96ea').strip().decode()

@@ -231,6 +231,7 @@ pub(super) struct Options {
     pub binary_level: Option<i32>,
     pub threshold: u16,
     pub limit: usize,
+    pub quiet_rename_limit: bool,
     pub unified: Unified<'static>,
     pub explicit_algorithm: bool,
     pub order: Option<std::sync::Arc<[fori_repo::Pattern]>>,
@@ -316,30 +317,54 @@ fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
 
 fn ignore(pattern: &[u8]) -> Result<regex::bytes::Regex> {
     let text = std::str::from_utf8(pattern).map_err(|_| Error::unsupported("non-UTF8 ignore regex"))?;
+    let invalid = || Error::invalid(format!("invalid regex given to -I: '{text}'"));
     let expression = crate::grep::pattern::translate(
         text,
         crate::grep::pattern::Settings { syntax: crate::grep::pattern::Syntax::Extended, ..Default::default() },
-    )?;
-    regex::bytes::RegexBuilder::new(&expression)
-        .unicode(false)
-        .build()
-        .map_err(|_| Error::invalid(format!("invalid regex given to -I: '{text}'")))
+    )
+    .map_err(|error| match error.reason() {
+        fori_core::Reason::Invalid(_) => invalid(),
+        _ => error,
+    })?;
+    regex::bytes::RegexBuilder::new(&expression).unicode(false).build().map_err(|_| invalid())
 }
 
-pub(crate) fn score(bytes: &[u8]) -> Result<u16> {
-    if bytes.is_empty() {
-        return Ok(MAX_SCORE / 2);
+fn score(bytes: &[u8], error: &'static str) -> Result<u16> {
+    let mut numerator = 0u64;
+    let mut scale = 1u64;
+    let mut dot = false;
+    let percent = bytes.ends_with(b"%");
+    // Git keeps five digits on each side of the point but validates the entire operand.
+    for &c in bytes.strip_suffix(b"%").unwrap_or(bytes) {
+        match c {
+            b'.' if !dot => {
+                dot = true;
+                scale = 1;
+            }
+            b'0'..=b'9' => {
+                if scale < 100_000 {
+                    numerator = numerator * 10 + u64::from(c - b'0');
+                    scale *= 10;
+                }
+            }
+            _ => return Err(Error::invalid(error)),
+        }
     }
-    let digits = bytes.strip_suffix(b"%").unwrap_or(bytes);
-    let scale = if bytes.ends_with(b"%") {
-        100
-    } else {
-        10usize
-            .checked_pow(u32::try_from(digits.len()).unwrap_or(u32::MAX))
-            .ok_or_else(|| Error::invalid("invalid similarity"))?
-    };
-    let n = number(digits)?.min(scale);
-    Ok(((n as u128 * u128::from(MAX_SCORE)) / (scale as u128)) as u16)
+    if percent {
+        scale = if dot { scale * 100 } else { 100 };
+    }
+    Ok((numerator.min(scale) * u64::from(MAX_SCORE) / scale) as u16)
+}
+
+fn rename_limit(value: &[u8], default: usize) -> Result<usize> {
+    if value.is_empty() {
+        return Err(Error::invalid("switch `l' expects a numerical value"));
+    }
+    let n = fori_repo::config_integer(value)
+        .map_err(|_| Error::invalid("switch `l' expects an integer value with an optional k/m/g suffix"))?;
+    let limit = i32::try_from(n)
+        .map_err(|_| Error::invalid(format!("value {n} for switch `l' not in range [{},{}]", i32::MIN, i32::MAX)))?;
+    Ok(usize::try_from(limit).unwrap_or(default))
 }
 
 #[test]
@@ -536,7 +561,7 @@ impl Options {
         let mut revs = Vec::new();
         let explicit = args.iter().any(|a| a == "--");
         let mut directories = super::dirstat::Settings::default();
-        let mut copies = false;
+        let default_limit = options.limit;
         let mut search = super::pickaxe::Request::default();
         let mut words = super::words::Request::default();
         let warning = config.get("diff.dirstat").filter(|_| porcelain).and_then(|value| directories.parse(value));
@@ -549,11 +574,6 @@ impl Options {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             let arg = arg.as_bytes();
-            // Repeated -C includes unchanged sources, not just changed files.
-            if arg.starts_with(b"-C") || arg == b"--find-copies" || arg.starts_with(b"--find-copies=") {
-                options.harder |= copies;
-                copies = true;
-            }
             match arg {
                 b"--" => break,
                 b"--relative" => relative = cwd_prefix,
@@ -736,7 +756,7 @@ impl Options {
                     } else {
                         n
                     };
-                    options.limit = number(n)?;
+                    options.limit = rename_limit(n, default_limit)?;
                 }
                 _ if arg.starts_with(b"--anchored=") => {
                     options.anchors.push(arg.strip_prefix(b"--anchored=").unwrap_or_default().to_vec());
@@ -766,7 +786,7 @@ impl Options {
                 {
                     let mut fields = value.splitn(2, |&b| b == b'/');
                     let threshold = |field: &[u8], default| -> Result<u16> {
-                        let value = if field.is_empty() { 0 } else { score(field)? };
+                        let value = score(field, "break-rewrites expects <n>/<m> form")?;
                         Ok(if value == 0 { default } else { value })
                     };
                     options.break_scores = (
@@ -778,22 +798,30 @@ impl Options {
                 b"--no-renames" => options.detection = Detection::Off,
                 b"--no-rename-empty" => options.no_rename_empty = true,
                 b"--rename-empty" => options.no_rename_empty = false,
-                b"--find-renames" => options.detection = Detection::Renames,
-                b"--find-copies" => options.detection = Detection::Copies,
-                b"--find-copies-harder" => {
-                    options.harder = true;
-                    options.detection = Detection::Copies;
-                }
+                b"--find-copies-harder" => options.harder = true,
                 b"--no-find-copies-harder" => options.harder = false,
-                [b'-', flag @ (b'M' | b'C'), rest @ ..] => {
-                    options.detection = if *flag == b'M' { Detection::Renames } else { Detection::Copies };
-                    options.threshold = score(rest)?;
+                _ if let Some(value) = arg
+                    .strip_prefix(b"-M")
+                    .or_else(|| arg.strip_prefix(b"--find-renames="))
+                    .or_else(|| (arg == b"--find-renames").then_some(b"")) =>
+                {
+                    options.detection = Detection::Renames;
+                    options.threshold = score(value, "invalid argument to find-renames")?;
+                }
+                _ if let Some(value) = arg
+                    .strip_prefix(b"-C")
+                    .or_else(|| arg.strip_prefix(b"--find-copies="))
+                    .or_else(|| (arg == b"--find-copies").then_some(b"")) =>
+                {
+                    options.harder |= options.detection == Detection::Copies;
+                    options.detection = Detection::Copies;
+                    options.threshold = score(value, "invalid argument to find-copies")?;
                 }
                 b"--abbrev" | b"--no-abbrev" => {
                     options.full_raw = arg == b"--no-abbrev";
                     options.abbrev = Some(0);
                 }
-                b"--full-index" => options.full_index = true,
+                b"--full-index" | b"--no-full-index" => options.full_index = arg == b"--full-index",
                 b"--binary" => options.binary_level = Some(binary_level(config)?),
                 b"--no-binary" => options.binary_level = None,
                 b"-a" | b"--text" => options.unified.force_text = true,
@@ -853,7 +881,6 @@ impl Options {
                                     | b"--no-compact-summary"
                                     | b"--no-exit-code"
                                     | b"--no-quiet"
-                                    | b"--no-full-index"
                                     | b"--no-text"
                                     | b"--no-ignore-matching-lines"
                                     | b"--no-index"
@@ -889,7 +916,7 @@ impl Options {
                     match key {
                         b"--abbrev" => {
                             options.full_raw = false;
-                            options.abbrev = Some(if command == Command::Diff {
+                            options.abbrev = Some(if matches!(command, Command::Diff | Command::Log) {
                                 crate::revision::abbreviation_value(value).max(4) as usize
                             } else {
                                 number(value)?.max(4)
@@ -950,11 +977,6 @@ impl Options {
                             options.patch = true;
                             options.unified.context = unified_lines(value)?;
                         }
-                        b"--find-renames" | b"--find-copies" => {
-                            options.detection =
-                                if key == b"--find-renames" { Detection::Renames } else { Detection::Copies };
-                            options.threshold = score(value)?;
-                        }
                         _ => return Err(unknown()),
                     }
                 }
@@ -986,6 +1008,10 @@ impl Options {
             && !options.summary()
             && options.binary_level.is_none()
             && options.names != Names::Raw;
+        // A latched harder search forces copy detection after all switches have been parsed.
+        if options.harder {
+            options.detection = Detection::Copies;
+        }
         if [name_only, name_status, options.check, no_output].into_iter().filter(|&flag| flag).count() > 1 {
             return Err(Error::invalid(
                 "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",

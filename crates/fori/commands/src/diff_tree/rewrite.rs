@@ -41,7 +41,11 @@ pub(super) fn render(old: &[u8], new: &[u8], out: Option<&mut Vec<u8>>, irrevers
     let (added, deleted) = (count(new), count(old));
     if let Some(out) = out {
         out.extend_from_slice(b"@@ ");
-        range(out, b'-', deleted)?;
+        if irreversible {
+            out.extend_from_slice(b"-?,?");
+        } else {
+            range(out, b'-', deleted)?;
+        }
         out.push(b' ');
         range(out, b'+', added)?;
         out.extend_from_slice(b" @@\n");

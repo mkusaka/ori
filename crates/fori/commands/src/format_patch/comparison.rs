@@ -347,7 +347,8 @@ pub(super) fn prepare<H: HashKind>(
             &mut content,
         )?;
     }
-    if comment.is_empty() && !content.ends_with(b"\n\n") {
+    // A unique base adds a diffstat separator even when the filter removed every pair.
+    if comment.is_empty() && base.is_some() {
         content.push(b'\n');
     }
     if base.is_none() && content.ends_with(b"\n\n") && comment.starts_with(b"\n") {
