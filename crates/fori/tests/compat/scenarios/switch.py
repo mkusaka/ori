@@ -6972,6 +6972,70 @@ def module_edit_operands(r):
     assert r.setup('show', ':.gitmodules') == original
 
 
+def module_edit_helper(r):
+    registered_child(r)
+    manifest = r.root/'.gitmodules'
+    before = manifest.read_bytes()
+    staged = r.setup('ls-files', '--stage')
+    for action in ('set-branch', 'set-url'):
+        operands = ('-btopic', 'sub') if action == 'set-branch' else ('sub', '../other')
+        for args in [('-h',), ('--help-all',), ('-quiet',), ('--bad',), ('--no-',), ('--quiet=yes',),
+                     ('--no-q=1',), ('-qx',), (*operands, '-qh'), (*operands, '--bad')]:
+            yield step('submodule--helper', action, *args)
+            assert manifest.read_bytes() == before
+    for args in [('-default',), ('--br',), ('-qb',), ('--no-b=bad',), ('--def=yes',),
+                 ('sub', '-qdbtopic'), ('-btopic', 'sub', '--no-b'), ('-btopic', '--end-of-options', 'sub', '-q')]:
+        yield step('submodule--helper', 'set-branch', *args)
+        assert manifest.read_bytes() == before
+    helper = ('submodule--helper', 'set-branch')
+    yield step(*helper, 'sub', '-qd', '--no-def', '-qbfirst', '--br=next')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch') == b'next\n'
+    yield step(*helper, '--br', 'discard', '--no-b', '--def', '--end-of-options', 'sub')
+    assert manifest.read_bytes() == before
+    yield step(*helper, '-branch', 'sub')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch') == b'ranch\n'
+    yield step('submodule--helper', 'set-url', 'sub', '-qq', '--no-q', '../other')
+    assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/other')
+    assert r.setup('ls-files', '--stage') == staged
+
+
+def module_edit_prefix(r):
+    registered_child(r)
+    r.setup('remote', 'add', 'origin', 'host:team/project')
+    (r.root/'inside/deep').mkdir(parents=True)
+    prefix = ('-C', 'inside/deep')
+    staged = r.setup('ls-files', '--stage')
+    original = (r.root/'.gitmodules').read_bytes()
+    for command in ('submodule', 'submodule--helper'):
+        for path in ('../../sub', './sub', 'sub/', 'missing'):
+            yield step(*prefix, command, 'set-branch', '-btopic', path)
+            yield step(*prefix, command, 'set-url', path, '../other')
+            assert (r.root/'.gitmodules').read_bytes() == original
+    yield step(*prefix, 'submodule', 'set-branch', '-b', 'topic', 'sub')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch') == b'topic\n'
+    yield step(*prefix, 'submodule--helper', 'set-branch', 'sub', '--def')
+    assert (r.root/'.gitmodules').read_bytes() == original
+    yield step(*prefix, 'submodule', 'set-url', 'sub', '../other')
+    assert r.setup('config', 'submodule.sub.url') == b'host:team/other\n'
+    assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == b'host:team/other\n'
+    r.setup('config', 'submodule.sub.active', 'false')
+    yield step(*prefix, 'submodule--helper', 'set-url', '--end-of-options', 'sub', '../inactive')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.url') == b'../inactive\n'
+    assert r.setup('config', 'submodule.sub.url') == b'host:team/other\n'
+    assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == b'host:team/other\n'
+    assert not (r.root/'inside/deep/.gitmodules').exists() and r.setup('ls-files', '--stage') == staged
+
+
+def module_helper_separators(r):
+    registered_child(r)
+    for action in ('init', 'sync', 'status', 'deinit', 'foreach'):
+        yield step('submodule--helper', action, '-quiet')
+    for action in ('init', 'sync', 'status', 'deinit'):
+        yield step('submodule--helper', action, '--end-of-options', 'sub', '--quiet')
+        assert (r.root/'sub/a').read_bytes() == b'two'
+    yield step('submodule--helper', 'foreach', '--end-of-options', 'printf', '%s', '--quiet')
+
+
 def module_deinit_dirty(r):
     registered_child(r)
     # Isolate mtime precision from the wall-clock second of the rewrite.
@@ -8543,6 +8607,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.deinit-helper': module_deinit_helper,
          'submodule.path-operands': module_path_operands,
          'submodule.edit-operands': module_edit_operands,
+         'submodule.edit-helper': module_edit_helper,
+         'submodule.edit-prefix': module_edit_prefix,
+         'submodule.helper-separators': module_helper_separators,
          'submodule.deinit-dirty': module_deinit_dirty,
          'submodule.absorb-linked': module_absorb_linked,
          'submodule.new-layout': module_new_layout,

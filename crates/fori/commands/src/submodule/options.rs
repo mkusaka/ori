@@ -15,6 +15,8 @@ pub(super) struct Arguments {
     pub recursive: bool,
     pub all: bool,
     pub force: bool,
+    pub default_branch: bool,
+    pub branch: Option<Vec<u8>>,
     pub super_prefix: Vec<u8>,
     pub operands: Vec<OsString>,
 }
@@ -27,21 +29,23 @@ pub(super) fn parse(
     quiet: bool,
     cached: bool,
 ) -> Result<std::result::Result<Arguments, ExitStatus>> {
-    let (help, names): (&str, &[&str]) = match action {
+    let (help, names): (&str, &[&'static [u8]]) = match action {
+        b"set-url" => (super::edit::URL, &[b"quiet"]),
+        b"set-branch" => (super::edit::BRANCH, &[b"quiet", b"default", b"branch"]),
         b"init" => (
             "usage: git submodule init [<options>] [<path>]\n\n    -q, --[no-]quiet      suppress output for initializing a submodule\n\n",
-            &["quiet"],
+            &[b"quiet"],
         ),
-        b"deinit" => (DEINIT, &["quiet", "force", "all"]),
-        b"status" => (super::status::USAGE, &["super-prefix", "quiet", "cached", "recursive"]),
+        b"deinit" => (DEINIT, &[b"quiet", b"force", b"all"]),
+        b"status" => (super::status::USAGE, &[b"super-prefix", b"quiet", b"cached", b"recursive"]),
         b"sync" => (
             "usage: git submodule sync [--quiet] [--recursive] [<path>]
 
     -q, --[no-]quiet      suppress output of synchronizing submodule url
     --[no-]recursive      recurse into nested submodules\n\n",
-            &["super-prefix", "quiet", "recursive"],
+            &[b"super-prefix", b"quiet", b"recursive"],
         ),
-        b"foreach" => (super::foreach::USAGE, &["super-prefix", "quiet", "recursive"]),
+        b"foreach" => (super::foreach::USAGE, &[b"super-prefix", b"quiet", b"recursive"]),
         _ => return usage().map(Err),
     };
     let mut parsed = Arguments { quiet, cached, ..Default::default() };
@@ -49,7 +53,7 @@ pub(super) fn parse(
     // The script stops at the first operand. Direct helpers intermix flags until --.
     while let Some(arg) = iter.next() {
         let bytes = arg.as_bytes();
-        if bytes == b"--" && (helper || action != b"foreach") {
+        if bytes == b"--" && (helper || action != b"foreach") || helper && bytes == b"--end-of-options" {
             break;
         }
         if !bytes.starts_with(b"-") || (helper && bytes == b"-") {
@@ -65,13 +69,27 @@ pub(super) fn parse(
                 b"-f" | b"--force" if action == b"deinit" => parsed.force = true,
                 b"--all" if action == b"deinit" => parsed.all = true,
                 b"--cached" if action == b"status" => parsed.cached = true,
-                b"--recursive" if names.contains(&"recursive") => parsed.recursive = true,
+                b"--recursive" if names.contains(&b"recursive".as_slice()) => parsed.recursive = true,
+                b"-d" | b"--default" if action == b"set-branch" => parsed.default_branch = true,
+                b"-b" | b"--branch" if action == b"set-branch" => {
+                    let Some(value) = iter.next().filter(|v| !v.is_empty()) else { return usage().map(Err) };
+                    parsed.branch = Some(value.as_bytes().to_vec());
+                }
+                [b'-', b'b', value @ ..] if action == b"set-branch" => parsed.branch = Some(value.to_vec()),
+                a if action == b"set-branch"
+                    && let Some(value) = a.strip_prefix(b"--branch=") =>
+                {
+                    parsed.branch = Some(value.to_vec());
+                }
                 _ => return usage().map(Err),
             }
             continue;
         }
         if matches!(bytes, b"--help" | b"--help-all") {
-            if bytes == b"--help-all" && names.contains(&"super-prefix") {
+            if bytes == b"--help-all" && action == b"set-branch" {
+                let full = help.replace("    -d,", "    -q, --[no-]quiet      no-op (backward compatibility)\n    -d,");
+                ctx.out.write_all(full.as_bytes()).map_err(output_error)?;
+            } else if bytes == b"--help-all" && names.contains(&b"super-prefix".as_slice()) {
                 let full = help.replace("\n\n    -q", "\n\n    --[no-]super-prefix <prefix>\n                          prefixed path to initial superproject\n    -q");
                 ctx.out.write_all(full.as_bytes()).map_err(output_error)?;
             } else {
@@ -80,9 +98,26 @@ pub(super) fn parse(
             return Ok(Err(ExitStatus::Success));
         }
         let Some(long) = bytes.strip_prefix(b"--") else {
-            for &flag in &bytes[1..] {
+            // -branch is -b with the attached value 'ranch', not a typo.
+            if !(action == b"set-branch" && bytes.starts_with(b"-b")) && crate::options::short_typo(bytes, names) {
+                return Ok(Err(ExitStatus::Usage));
+            }
+            let mut cluster = bytes[1..].iter();
+            while let Some(&flag) = cluster.next() {
                 match flag {
                     b'q' => parsed.quiet = true,
+                    b'd' if action == b"set-branch" => parsed.default_branch = true,
+                    b'b' if action == b"set-branch" => {
+                        let value = cluster.as_slice();
+                        let Some(value) =
+                            (!value.is_empty()).then_some(value).or_else(|| iter.next().map(|v| v.as_bytes()))
+                        else {
+                            eprintln!("error: switch `b' requires a value");
+                            return Ok(Err(ExitStatus::Usage));
+                        };
+                        parsed.branch = Some(value.to_vec());
+                        break;
+                    }
                     b'f' if action == b"deinit" => parsed.force = true,
                     b'h' => {
                         ctx.out.write_all(help.as_bytes()).map_err(output_error)?;
@@ -96,47 +131,35 @@ pub(super) fn parse(
             }
             continue;
         };
-        let mut parts = long.splitn(2, |&b| b == b'=');
-        let key = parts.next().unwrap_or_default();
-        let value = parts.next();
-        let negative = matches!(key, b"n" | b"no") || key.starts_with(b"no-");
-        let prefix = if negative { key.strip_prefix(b"no-").unwrap_or_default() } else { key };
-        // Git reports the last two matching options, in declaration order.
-        let mut matches = names
-            .iter()
-            .rev()
-            .copied()
-            .filter(|n| (negative || !prefix.is_empty()) && n.as_bytes().starts_with(prefix));
-        let Some(name) = matches.next() else {
-            eprint!("error: unknown option `{}'\n{help}", String::from_utf8_lossy(long));
+        // A bare negation is ambiguous even in the single-option helpers.
+        let candidates = if long == b"no-" && names.len() == 1 { &[names[0], names[0]][..] } else { names };
+        let Some((name, on)) = crate::options::long_option(long, candidates)? else {
+            eprint!("{help}");
             return Ok(Err(ExitStatus::Usage));
         };
-        if let Some(previous) = if key == b"no-" { Some(name) } else { matches.next() } {
-            let no = if negative { "no-" } else { "" };
-            eprint!(
-                "error: ambiguous option: {} (could be --{no}{previous} or --{no}{name})\n{help}",
-                String::from_utf8_lossy(key)
-            );
-            return Ok(Err(ExitStatus::Usage));
-        }
-        if name == "super-prefix" && !negative {
+        let value = long.splitn(2, |&b| b == b'=').nth(1);
+        if matches!(name, b"super-prefix" | b"branch") && on {
             let Some(value) = value.or_else(|| iter.next().map(|v| v.as_bytes())) else {
-                eprintln!("error: option `super-prefix' requires a value");
+                eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
                 return Ok(Err(ExitStatus::Usage));
             };
-            parsed.super_prefix = value.to_vec();
+            if name == b"branch" {
+                parsed.branch = Some(value.to_vec());
+            } else {
+                parsed.super_prefix = value.to_vec();
+            }
         } else if value.is_some() {
-            let no = if negative { "no-" } else { "" };
-            eprintln!("error: option `{no}{name}' takes no value");
-            return Ok(Err(ExitStatus::Usage));
+            return crate::options::no_value(name, on).map(Err);
         } else {
             match name {
-                "quiet" => parsed.quiet = !negative,
-                "force" => parsed.force = !negative,
-                "all" => parsed.all = !negative,
-                "cached" => parsed.cached = !negative,
-                "recursive" => parsed.recursive = !negative,
-                "super-prefix" => parsed.super_prefix.clear(),
+                b"quiet" => parsed.quiet = on,
+                b"force" => parsed.force = on,
+                b"all" => parsed.all = on,
+                b"cached" => parsed.cached = on,
+                b"recursive" => parsed.recursive = on,
+                b"default" => parsed.default_branch = on,
+                b"branch" => parsed.branch = None,
+                b"super-prefix" => parsed.super_prefix.clear(),
                 _ => return usage().map(Err),
             }
         }
