@@ -14,6 +14,7 @@ use std::io::Write;
 #[derive(Default)]
 pub(super) struct Render {
     pub conflicts: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(super) remerge_order: bool,
     pub clipped: Option<Vec<u8>>,
     pub external_failed: bool,
     pub check_failed: bool,

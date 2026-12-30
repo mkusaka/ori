@@ -111,7 +111,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let workers = parallel::workers(q, opts);
-        if workers > 1 {
+        // Worker-local renderers do not own the remerge conflict headers.
+        if workers > 1 && !out.remerge_order && out.conflicts.is_empty() {
             return parallel::render(self, q, opts, out, workers);
         }
         self.pairs(q, &q.pairs, opts, out, links)
@@ -126,6 +127,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut changed = false;
+        let mut patches = Vec::new();
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
         if !out.selecting && (opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw) {
@@ -203,11 +205,24 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 };
                 #[cfg(test)]
                 tests::observe(new);
+                let start = out.patch.len();
                 changed |= out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, links)?;
+                if out.remerge_order && start < out.patch.len() {
+                    patches.push((from.unwrap_or(path), start..out.patch.len()));
+                }
                 if out.selecting && opts.pickaxe_all && changed {
                     return Ok(true);
                 }
             }
+        }
+        // Reorder complete patches only, without repeating body reads or conversions.
+        if !patches.is_sorted_by_key(|(path, _)| *path) {
+            patches.sort_by_key(|(path, _)| *path);
+            let mut sorted = Vec::with_capacity(out.patch.len());
+            for (_, span) in patches {
+                sorted.extend_from_slice(&out.patch[span]);
+            }
+            out.patch = sorted;
         }
         Ok(changed)
     }

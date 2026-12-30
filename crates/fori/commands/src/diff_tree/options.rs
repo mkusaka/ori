@@ -1094,9 +1094,6 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        if options.rotate.is_some() && command == Command::Tree && options.remerge {
-            return Err(Error::unsupported("rotation with combined output"));
-        }
         if !options.anchors.is_empty() && (options.combined_tree || revs.len() >= 3 || options.check) {
             return Err(Error::unsupported("anchors with combined output or check"));
         }

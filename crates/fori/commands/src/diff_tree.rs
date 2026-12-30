@@ -500,7 +500,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         return Err(Error::unsupported("combined paths require a merge comparison"));
     }
     if command == Command::Diff && revs.len() >= 3 {
-        if paths.needs_attributes() || dest.is_some() || opts.reverse || !opts.anchors.is_empty() {
+        if paths.needs_attributes() || dest.is_some() || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
         opts.prepare_combined();
@@ -851,13 +851,20 @@ impl<H: HashKind> Output<'_, H> {
             } else {
                 self.queue.filter(opts);
             }
-            if self.queue.pairs.is_empty() && (opts.statuses.all_or_none() || self.render.conflicts.is_empty()) {
+            if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
                 self.queue.clear();
                 return Ok(());
             }
         }
         if !self.render.conflicts.is_empty() {
             self.conflict_headers()?;
+        }
+        if self.render.remerge_order
+            && (opts.names == Names::None && !opts.summary() || opts.words.is_some() || opts.moved.active())
+        {
+            let paths = &self.queue.paths;
+            self.queue.pairs.sort_by_key(|p| paths.get(p.from.clone().unwrap_or_else(|| p.path.clone())));
+            self.render.remerge_order = false;
         }
         self.emit()?;
         self.queue.clear();
@@ -1010,6 +1017,9 @@ impl<H: HashKind> Output<'_, H> {
                     self.render.directories.render(settings, &mut self.render.raw)?;
                 }
                 if let Some(quote) = opts.merge_summary {
+                    if !self.render.conflicts.is_empty() {
+                        self.queue.pairs.retain(|p| p.status != b'U');
+                    }
                     if !self.render.omitted.is_empty() {
                         self.queue.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
                     }
@@ -1736,8 +1746,11 @@ impl LogDiff {
             eprintln!("{}", include_str!("diff_tree/usage.txt"));
             return Ok(ExitStatus::Usage);
         }
-        // Exit probes can run textconv for each parent even in raw or quiet mode.
-        if self.opts.exit
+        if self.opts.reverse && self.opts.drivers.as_ref().is_some_and(|d| d.has_external()) {
+            return Err(Error::unsupported("reverse combined diff with external drivers"));
+        }
+        // Exit probes and reversed parents can change which inputs reach textconv.
+        if (self.opts.exit || self.opts.reverse)
             && self.opts.textconv
             && ctx
                 .repo
@@ -1745,7 +1758,11 @@ impl LogDiff {
                 .entries()
                 .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".textconv") && value.is_some())
         {
-            return Err(Error::unsupported("combined exit checks with textconv"));
+            return Err(Error::unsupported(if self.opts.exit {
+                "combined exit checks with textconv"
+            } else {
+                "reverse combined diff with textconv"
+            }));
         }
         let (&result, parents) = ids.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
         let tree = revision::tree(&store, result, &mut data)?;
@@ -1831,6 +1848,9 @@ impl LogDiff {
             || self.opts.detection != Detection::Off
             || self.opts.statuses.active()
             || self.opts.break_rewrites;
+        // Only diffcore reverses pairs. The fast multi-tree walk keeps its
+        // original orientation, even when the separate first-parent stat reverses.
+        let reverse = per_parent && self.opts.reverse;
         // Generic walks flush first-parent statistics from the processed queue.
         // Its rename limit belongs to the private comparison, not the outer walk.
         let parent_stats = stats && per_parent;
@@ -1855,12 +1875,12 @@ impl LogDiff {
                         if self.opts.patch && c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
                             return Err(Error::unsupported("combined directory patch"));
                         }
-                        side.add(c, false);
+                        side.add(c, reverse);
                     }
                     Ok(())
                 })?;
                 // Each parent has its own copy sources, even for the same result path.
-                side.unchanged(store, Some(base), includes, &self.opts)?;
+                side.unchanged(store, Some(if reverse { tree } else { base }), includes, &self.opts)?;
                 side.detect_changes(store, &self.opts)?;
                 if let Some(batches) = &mut batches {
                     side.select_ordered(&self.opts, batches, request, true)?;

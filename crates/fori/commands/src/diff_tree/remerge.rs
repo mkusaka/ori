@@ -30,7 +30,10 @@ impl LogDiff {
     ) -> Result<bool> {
         let parents = commit.parents().collect::<Vec<_>>();
         let &[a, b] = parents.as_slice() else { return Err(Error::unsupported("octopus remerge")) };
-        if self.opts.harder || self.opts.reverse || self.opts.break_rewrites {
+        if self.opts.harder
+            || self.opts.break_rewrites
+            || self.opts.reverse && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
+        {
             return Err(Error::unsupported("remerge with transformed sources"));
         }
         let label = |id: Id<H>| -> Result<Vec<u8>> {
@@ -59,7 +62,7 @@ impl LogDiff {
             self.opts.max_depth,
             |c| {
                 if self.paths.matches(c.path, None)? {
-                    output.queue.add(c, false);
+                    output.queue.add(c, self.opts.reverse);
                 }
                 Ok(())
             },
@@ -78,6 +81,10 @@ impl LogDiff {
             header.extend_from_slice(b"remerge ");
             header.extend_from_slice(&text);
         }
+        // Git sorts the patch by source path after emitting ordered records.
+        // A pathspec without matching conflict messages needs no such pass.
+        output.render.remerge_order =
+            self.opts.patch && (self.paths.patterns().next().is_none() || !output.render.conflicts.is_empty());
         output.flush()?;
         Ok(output.changed)
     }
@@ -95,8 +102,6 @@ impl<H: HashKind> Output<'_, H> {
                 self.queue.add(Change { path, before: None, after: None, unmerged: true }, false);
             }
         }
-        let paths = &self.queue.paths;
-        self.queue.pairs.sort_by_key(|p| paths.get(p.from.clone().unwrap_or_else(|| p.path.clone())));
         Ok(())
     }
 }

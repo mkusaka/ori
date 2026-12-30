@@ -36,7 +36,7 @@ pub(super) fn show<H: HashKind>(
         return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture.map(|(bytes, _)| bytes))
             .map(|status| (status, false));
     }
-    if opts.reverse
+    if (opts.reverse || opts.remerge && opts.rotate.is_some()) && opts.drivers.as_ref().is_some_and(|d| d.has_program())
         || !opts.combined_tree && (opts.check || opts.words.is_some() || opts.quiet || opts.exit)
         || opts.remerge && (opts.pickaxe.is_some() || opts.colour.enabled() || !opts.line_prefix.is_empty())
     {
@@ -51,8 +51,9 @@ pub(super) fn show<H: HashKind>(
         opts.prepare_combined();
     }
     let prefix = opts.line_prefix.clone();
-    let mut append = |body: &[u8]| {
-        if body.is_empty() && !combined {
+    let mut keep_heading = combined;
+    let mut append = |body: &[u8], keep: bool| {
+        if body.is_empty() && !keep {
             return;
         }
         if header {
@@ -67,26 +68,31 @@ pub(super) fn show<H: HashKind>(
         let limit = opts.walk_limit.insert(Default::default()).clone();
         for parent in commit.parents() {
             body.clear();
-            compare::<H>(
+            let comparison = compare::<H>(
                 ctx,
                 Command::Tree,
                 &opts,
                 &[parent.hex().as_bytes(), id.hex().as_bytes()],
                 &paths,
                 Some(&mut body),
-            )?;
-            append(&body);
+            );
+            late_error = defer_rotation(comparison.map(|_| ()))?;
+            if late_error.is_some() {
+                break;
+            }
+            append(&body, false);
         }
         super::warn_limit("diff.renameLimit", limit.take());
     } else {
         let minimum = if opts.remerge && opts.width() == 0 { revision::auto_minimum(&store)? } else { opts.width() };
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         if diff.opts.remerge {
-            diff.remerge(ctx, &store, minimum, &commit, &mut body)?;
+            // Header-only conflicts select the merge even without raw or stat rows.
+            keep_heading = diff.remerge(ctx, &store, minimum, &commit, &mut body)? && body.is_empty();
         } else {
             late_error = defer_rotation(diff.merge(&store, minimum, &commit, &mut body))?;
         }
-        append(&body);
+        append(&body, keep_heading);
     }
     if let Some((dest, error)) = capture {
         *dest = result;
@@ -97,5 +103,5 @@ pub(super) fn show<H: HashKind>(
             return Err(error);
         }
     }
-    Ok((ExitStatus::Success, combined))
+    Ok((ExitStatus::Success, keep_heading))
 }

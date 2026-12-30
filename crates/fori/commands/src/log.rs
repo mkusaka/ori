@@ -980,13 +980,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             Ok(args) => args,
             Err(err) => return crate::diff_tree::option_error(err),
         };
-        // shortcut: remove once combined queues reverse parent pairs before status selection.
-        if status_filter
-            && merge_diff == Some(MergeDiff::Combined)
-            && bound.iter().take_while(|arg| *arg != "--").any(|arg| arg == "-R")
-        {
-            return Err(Error::unsupported("reverse combined status filter"));
-        }
         let parsed = match LogDiff::parse(ctx, &bound) {
             Ok(diff) => diff.non_dense(non_dense).collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),

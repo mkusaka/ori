@@ -1623,6 +1623,108 @@ def ordered_merge(r):
     return requests(merge, left, merge)
 
 
+def reverse_combined(r):
+    searched_merge(r)
+    for mode in ('-c', '--cc'):
+        for flags in (('--raw', '-z'), ('--stat', '-p'), ('--numstat',), ('--name-status',),
+                      ('-p', '--line-prefix=|'), ('--color=always', '-p')):
+            yield step('diff-tree', mode, '-R', *flags, 'HEAD')
+            yield step('diff-tree', mode, '-R', '-M', *flags, 'HEAD')
+
+
+def reverse_multi(r):
+    searched_merge(r)
+    for refresh in ('true', 'false'):
+        for flags in (('--raw',), ('--stat', '-p'), ('--name-status', '-z'), ('--summary', '-p')):
+            yield step('-c', 'diff.autoRefreshIndex=' + refresh, 'diff', '-R', '--no-renames', *flags, 'HEAD^!')
+            yield step('-c', 'diff.autoRefreshIndex=' + refresh, 'diff', '-R', '-M', '--cc', *flags,
+                       'HEAD', 'HEAD^', 'HEAD^2')
+
+
+def reverse_selection(r):
+    searched_merge(r)
+    for flag in ('--diff-filter=A', '--diff-filter=D', '--diff-filter=M', '-Gnew', '-Sneedle'):
+        for flags in (('--raw', '-z'), ('--name-status',), ('--stat', '-p')):
+            yield step('diff-tree', '-R', '-c', flag, *flags, 'HEAD')
+            yield step('diff', '--cc', '-R', '--combined-all-paths', flag, *flags, 'HEAD^!')
+
+
+def reverse_copies(r):
+    copied_merge(r, mixed=True)
+    for detection in (('-M',), ('-C',), ('-C', '-C'), ('-C', '--diff-filter=R'), ('-C', '-Gsix')):
+        for flags in (('--raw', '-z'), ('--stat', '-p'), ('--name-status',)):
+            yield step('diff-tree', '--cc', '-R', '--combined-all-paths', *detection, *flags, 'HEAD')
+            yield step('diff', '-R', '--cc', '--combined-all-paths', *detection, *flags, 'HEAD^!')
+
+
+def reverse_stream(r):
+    data = ordered_merge(r)
+    for flags in (('--raw', '-z'), ('--stat', '-p'), ('--name-status',), ('--format=%s', '-p')):
+        for selection in ((), ('-M',), ('-Gnew',), ('--diff-filter=D',), ('-M', '--skip-to=c')):
+            yield step('diff-tree', '--stdin', '-R', '--cc', *selection, *flags, data=data)
+
+
+def reverse_separate(r):
+    searched_merge(r)
+    for flag in ('--diff-filter=A', '--diff-filter=D', '-Gnew', '--rotate-to=added', '--skip-to=c'):
+        for flags in (('--raw', '-z'), ('--stat', '-p'), ('--name-status',), ('-p', '--line-prefix=|')):
+            yield step('diff-tree', '-m', '-r', '-R', flag, *flags, 'HEAD')
+
+
+def separate_late_miss(r):
+    left = detection_commit(r, dict(a=b'base\n', b=b'left\n'))
+    right = detection_commit(r, dict(a=b'other\n', b=b'right\n'))
+    merge = detection_commit(r, dict(a=b'final\n', b=b'right\n'), left, right)
+    for direction in ((), ('-R',)):
+        for flag in ('--rotate-to=b', '--skip-to=b', '--rotate-to=missing'):
+            for fmt in ('--raw', '--name-status', '-p'):
+                yield step('diff-tree', '-m', '-r', *direction, flag, fmt, merge)
+
+
+def resolve_merge(r):
+    base = detection_commit(r, dict(a=b'base\n', f=b'base\n', z=b'base\n'))
+    left = detection_commit(r, dict(a=b'left\n', f=b'left\n', z=b'base\n'), base)
+    right = detection_commit(r, dict(a=b'right\n', f=b'right\n', z=b'base\n'), base)
+    merge = detection_commit(r, dict(a=b'resolved\n', f=b'final\n', z=b'changed\n', g=b'added\n'), left, right)
+    r.setup('reset', '--hard', merge)
+    r.write('order', b'z\nf\n')
+
+
+def reverse_remerge(r):
+    resolve_merge(r)
+    for flags in (('--raw',), ('--name-status',), ('--stat', '-p'), ('--summary', '-p'), ('--format=%s', '-p')):
+        for selection in ((), ('-M',), ('--diff-filter=D',), ('--diff-filter=U',)):
+            yield step('diff-tree', '-r', '--remerge-diff', '-R', *selection, *flags, 'HEAD')
+
+
+def remerge_order(r):
+    resolve_merge(r)
+    for order in ('-Oorder', '--rotate-to=f', '--skip-to=g', '--rotate-to=missing'):
+        for flags in (('--raw', '-p'), ('--stat', '-p'), ('--numstat', '-p'), ('--name-status',)):
+            yield step('diff-tree', '-r', '--remerge-diff', order, *flags, 'HEAD')
+            yield step('diff-tree', '-r', '--remerge-diff', '-R', order, *flags, 'HEAD')
+
+
+def remerge_headers(r):
+    resolve_merge(r)
+    for flag in ('--diff-filter=U', '--diff-filter=U*', '--diff-filter=D'):
+        for flags in (('--raw',), ('--numstat',), ('--summary',), ('--summary', '-p'),
+                      ('--format=%s', '--raw'), ('--stat', '-p'), ('--no-commit-id', '--raw', '-p')):
+            yield step('diff-tree', '--remerge-diff', '-r', flag, *flags, 'HEAD')
+
+
+def remerge_clean_order(r):
+    base = detection_commit(r, dict(a=b'a\n'))
+    left = detection_commit(r, dict(a=b'b\n'), base)
+    right = detection_commit(r, dict(a=b'a\n', f=b'f\n'), base)
+    merge = detection_commit(r, dict(a=b'other\n', f=b'x\n', z=b'y\n'), left, right)
+    r.write('order', b'z\nf\n')
+    for paths in ((), ('--', 'a', 'f', 'z')):
+        for flag in ('--rotate-to=f', '-Oorder'):
+            for fmt in ('--raw', '--stat', '--numstat'):
+                yield step('diff-tree', '-r', '--remerge-diff', flag, fmt, '-p', merge, *paths)
+
+
 def multi_rotation(r):
     ordered_merge(r)
     for flag in ('--rotate-to=c', '--skip-to=z', '--rotate-to=added', '--skip-to=missing'):
@@ -7068,6 +7170,17 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.reverse-combined': reverse_combined,
+         'patches.reverse-multi': reverse_multi,
+         'patches.reverse-selection': reverse_selection,
+         'patches.reverse-copies': reverse_copies,
+         'patches.reverse-stream': reverse_stream,
+         'patches.reverse-separate': reverse_separate,
+         'patches.separate-late-miss': separate_late_miss,
+         'patches.reverse-remerge': reverse_remerge,
+         'patches.remerge-order': remerge_order,
+         'patches.remerge-headers': remerge_headers,
+         'patches.remerge-clean-order': remerge_clean_order,
          'patches.multi-rotation': multi_rotation,
          'patches.multi-selection': multi_selection,
          'patches.multi-fast-stats': multi_fast_stats,

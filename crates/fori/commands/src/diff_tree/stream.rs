@@ -268,9 +268,6 @@ fn render<H: HashKind>(
     if all_paths && !opts.combined_tree {
         return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
     }
-    if opts.reverse && opts.combined_tree {
-        return Err(Error::unsupported("reverse combined diff-tree stream"));
-    }
     if !revs.is_empty() && paths.patterns().next().is_some() {
         return Err(Error::unsupported("diff-tree --stdin revisions with pathspecs"));
     }

@@ -68,6 +68,9 @@ impl Drivers {
     pub(super) fn has_external(&self) -> bool {
         self.global.command.is_some() || self.named.values().any(|d| d.command.is_some())
     }
+    pub(super) fn has_program(&self) -> bool {
+        self.has_external() || self.named.values().any(|d| d.convert.is_some())
+    }
     pub(crate) fn build(
         ctx: Option<&Context<'_>>,
         cfg: &fori_repo::Config,

@@ -722,7 +722,21 @@ def combined_options(repo, client):
         code, out, err = repo.call(client, ['diff', '--cc', *flags, 'HEAD^!'])
         assert code == 128 and not out and b'combined exit checks with textconv' in err
         assert b'converted' not in err and repo.state(raw=True) == before
+    for flags in (['--cc', '-R'], ['-m', '-R'], ['--remerge-diff', '-R'], ['--remerge-diff', '--rotate-to=a']):
+        code, out, err = repo.call(client, ['diff-tree', *flags, '--textconv', '-p', 'HEAD'])
+        assert code == 128 and not out and b'diff-tree merge output options' in err
+        assert b'converted' not in err and repo.state(raw=True) == before
+    external = ['-c', 'diff.external=echo helper-called >&2; true']
+    for cmd, rev in (('diff', 'HEAD^!'), ('diff-tree', 'HEAD')):
+        args = [cmd, '-R', '--cc', '-M', '-p', '--no-textconv', rev, '--', 'a']
+        code, out, err = repo.call(client, [*external, *args[:1], '--ext-diff', *args[1:]])
+        assert code == 128 and not out and b'not supported' in err and b'helper-called' not in err
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and b'diff --cc a' in expected[1] and not expected[2]
+        assert repo.call(client, args) == expected and repo.state(raw=True) == before
     for tool in (repo.git, client):
+        ordinary = [*external, 'diff', '--ext-diff', '--no-textconv', '-p', 'HEAD^', 'HEAD', '--', 'a']
+        assert repo.call(tool, ordinary) == (0, b'', b'helper-called\n') and repo.state(raw=True) == before
         for flags in (['--quiet', '--no-textconv'], ['--check', '-p']):
             assert repo.call(tool, ['diff', '--cc', *flags, 'HEAD^!']) == (0, b'', b'')
             assert repo.state(raw=True) == before
