@@ -5929,6 +5929,34 @@ if test "$2" = ../other; then git update-ref refs/heads/expect HEAD^; fi
     assert len((r.root / 'seen').read_bytes().splitlines()) == 1
 
 
+def push_negative_width(r, mode):
+    upstream_peer(r)
+    local = r.setup('rev-parse', 'main').strip().decode()
+    other = 'a'*(64 if len(local) == 40 else 40)
+    r.write('gate', b'#!/bin/sh\necho called >>calls\nexec git-receive-pack "$@"\n').chmod(0o755)
+    for oid in (local, other):
+        negative = '^'+oid
+        spec = 'main:refs/heads/out'
+        if mode in ('send', 'stdin'):
+            cmd = ['send-pack', '--helper-status', '--exec=./gate']
+            if mode == 'stdin':
+                yield step(*cmd, '--stdin', '../peer', data=(spec+'\r\n'+negative+'\n').encode())
+            else:
+                yield step(*cmd, '../peer', spec, negative)
+        else:
+            remote = '../peer' if mode == 'alias' else 'origin'
+            yield step('-c', 'remote.origin.fetch='+negative, 'push', '--porcelain',
+                       '--receive-pack=./gate', remote, spec)
+        if oid == local:
+            assert not (r.root/'calls').exists()
+            assert not r.setup('-C', '../peer', 'for-each-ref')
+            assert not r.setup('for-each-ref', 'refs/remotes/')
+    assert (r.root/'calls').read_bytes() == b'called\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'out') == r.setup('rev-parse', 'main')
+    if mode == 'named':
+        assert r.setup('rev-parse', 'origin/out') == r.setup('rev-parse', 'main')
+
+
 def push_lease_order(r):
     upstream_peer(r)
     yield step('push', '--po', '--force-w=topic:HEAD', '--force-w=topic:', 'origin', 'main:topic')
@@ -8512,6 +8540,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-reset-invalid': lambda r: push_lease_reset_invalid(r, False),
          'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
          'push.lease-urls': push_lease_urls,
+         'push.negative-named': lambda r: push_negative_width(r, 'named'),
+         'push.negative-alias': lambda r: push_negative_width(r, 'alias'),
+         'push.negative-send': lambda r: push_negative_width(r, 'send'),
+         'push.negative-stdin': lambda r: push_negative_width(r, 'stdin'),
          'push.lease-order': push_lease_order,
          'push.lease-alias': lambda r: push_lease_alias(r, False),
          'push.lease-send-alias': lambda r: push_lease_alias(r, True),
