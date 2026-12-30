@@ -1,5 +1,5 @@
 """Offline planning checks. No fixtures, compilers or benchmark processes."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -7,9 +7,10 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 import unittest
 
-from check_samples import check
+from check_samples import check, summarize
 
 
 HERE = Path(__file__).resolve().parent
@@ -80,6 +81,100 @@ class BenchInventory(unittest.TestCase):
             self.results[MAC] = result
             with self.assertRaisesRegex(ValueError, f'expected success, got {result}'):
                 self.verify()
+
+    def summary(self, ref='fori-ci/bench-hour-1', download='success'):
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            code = summarize(self.root, self.replicas, self.shards, self.results, 'a' * 40, ref, download)
+        return code, output.getvalue(), errors.getvalue()
+
+    def samples(self):
+        # A recorded refusal exercises the real join without a benchmark or resampling.
+        for path in self.root.glob('raw-*/samples.json'):
+            path.write_text(json.dumps([dict(name=path.parent.name, group='test', reference='plain',
+                                             cold=False, state='failed', error='fixture')]))
+
+    def test_unplanned_samples_never_contribute_to_statistics(self):
+        self.samples()
+        original = self.root / 'raw-macos-26-1-hour-go'
+        original.rename(self.root / 'raw-macos-26-2-hour-go')
+        code, report, errors = self.summary()
+        self.assertEqual(code, 1)
+        self.assertIn('unplanned: raw-macos-26-2-hour-go', errors)
+        self.assertLess(report.index('Incomplete benchmark'), report.index('## ubuntu'))
+        self.assertNotIn(original.name, report)
+        self.assertIn('1 job(s)', report)
+        self.assertIn('2 job(s)', report)
+
+    def test_failed_matrix_keeps_available_diagnostics(self):
+        self.samples()
+        self.results[MAC] = 'failure'
+        code, report, errors = self.summary()
+        self.assertEqual(code, 1)
+        self.assertIn('expected success, got failure', errors)
+        self.assertIn('Incomplete benchmark', report)
+        self.assertEqual(report.count('2 job(s)'), 2)
+
+    def test_second_join_cannot_erase_first_or_leave_a_partial_table(self):
+        self.samples()
+        # Missing group fails after the join has printed the table header.
+        (self.root / 'raw-macos-26-1-hour-go/samples.json').write_text('[{"name":"bad"}]')
+        result = subprocess.run([sys.executable, HERE / 'check_samples.py', '--summary'],
+                                cwd=self.root, env=self.environment(), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('macos-26: join exited', result.stderr)
+        self.assertIn('raw-ubuntu-24.04-arm-1-hour-linux', result.stdout)
+        self.assertEqual(result.stdout.count('2 job(s)'), 1)
+        self.assertIn('Join failed', result.stdout)
+
+    def test_failed_download_never_joins_partially_written_files(self):
+        code, report, errors = self.summary(download='failure')
+        self.assertEqual(code, 1)
+        self.assertIn('artifact download: failure', errors)
+        self.assertIn('No statistics calculated', report)
+        self.assertNotIn('job(s)', report)
+
+    def test_successful_inventory_keeps_sampling_caveats(self):
+        self.samples()
+        for branch, caveat in [('bench-hour-perf13-1', 'two jobs per OS'),
+                               ('ops-compact-status-1', '3 Linux jobs, 2 macOS jobs')]:
+            code, report, errors = self.summary('fori-ci/' + branch)
+            self.assertEqual((code, errors), (0, ''))
+            self.assertIn(caveat, report)
+            self.assertNotIn('Incomplete benchmark', report)
+            self.assertEqual(report.count('2 job(s)'), 2)
+
+    def environment(self):
+        return dict(os.environ, REPLICAS=json.dumps(self.replicas), SHARDS=json.dumps(self.shards),
+                    GITHUB_STEP_SUMMARY='step.md', GITHUB_OUTPUT='outputs', GITHUB_SHA='a' * 40,
+                    GITHUB_REF_NAME='fori-ci/bench-hour-1', LINUX='success', MACOS='success', DOWNLOAD='success')
+
+    def test_workflow_publishes_the_other_platform_without_hiding_join_failure(self):
+        self.samples()
+        workflow = (HERE.parents[2] / '.github/workflows/fori-bench.yml').read_text()
+        block = workflow.split('id: report\n', 1)[1]
+        self.assertIn("!cancelled() && steps.report.outputs.ready == 'true'", block)
+        script = dedent(block.split('run: |\n', 1)[1].split('      - if:', 1)[0])
+        (self.root / 'crates').symlink_to(HERE.parents[1], target_is_directory=True)
+        (self.root / 'raw-ubuntu-24.04-arm-1-hour-go/samples.json').write_text('invalid')
+
+        def run():
+            return subprocess.run(['bash', '-e', '-c', script], env=self.environment(), cwd=self.root,
+                                  text=True, capture_output=True)
+
+        result = run()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('JSONDecodeError', result.stderr)
+        report = (self.root / 'summary.md').read_text()
+        self.assertIn('Incomplete benchmark', report)
+        self.assertIn('Join failed', report)
+        self.assertIn('raw-macos-26-1-hour-go', report)
+        self.assertEqual((self.root / 'step.md').read_text(), report)
+        outputs = self.root / 'outputs'
+        self.assertEqual(outputs.read_text(), 'ready=true\n')
+        outputs.unlink()
+        self.assertNotEqual(run().returncode, 0)
+        self.assertFalse(outputs.exists())
+        self.assertEqual((self.root / 'summary.md').read_text(), report)
 
     def test_empty_file_or_duplicate_plan_fails(self):
         path = next(self.root.glob('raw-*/samples.json'))

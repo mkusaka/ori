@@ -196,37 +196,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: raw-*
-      - run: |
-          shopt -s nullglob
-          echo "Commit: $GITHUB_SHA" >> summary.md
-          if [[ $GITHUB_REF_NAME == fori-ci/bench-hour-perf13-* ]]; then
-            echo 'Diagnostic only: two jobs per OS, not five independent replicas.' >> summary.md
-          elif [[ "$GITHUB_REF_NAME" == fori-ci/ops-compact-status-* ]]; then
-            echo 'Preliminary 95% intervals: 3 Linux jobs, 2 macOS jobs per panel; not five independent replicas.' >> summary.md
-          fi
-          for os in ubuntu-24.04-arm macos-26; do
-            echo "## $os" >> summary.md
-            echo >> summary.md
-            jobs=(raw-"$os"-*/samples.json)
-            if (( ${#jobs[@]} )); then
-              python3 crates/fori/bench/join.py "${jobs[@]}" >> summary.md
-            else
-              echo 'No jobs returned samples.' >> summary.md
-            fi
-          done
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: summary
-          path: summary.md
-      - name: Require every planned sample even when one platform failed
+      - name: Check planned samples and report both platforms independently
+        id: report
         if: ${{ !cancelled() && needs.plan.result == 'success' }}
+        shell: bash
         env:
+          DOWNLOAD: ${{ steps.download.outcome }}
           REPLICAS: ${{ needs.plan.outputs.runners }}
           SHARDS: ${{ needs.plan.outputs.shards }}
           LINUX: ${{ needs.sample.result }}
           MACOS: ${{ needs.sample-macos.result }}
-        run: python3 crates/fori/bench/check_samples.py
+        run: |
+          [[ ! -e summary.md && ! -L summary.md ]] || exit 1
+          set -o noclobber
+          status=0
+          python3 crates/fori/bench/check_samples.py --summary > summary.md || status=$?
+          test -s summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - if: ${{ !cancelled() && steps.report.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: summary
+          path: summary.md
+          if-no-files-found: error
