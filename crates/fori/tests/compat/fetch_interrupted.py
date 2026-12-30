@@ -1104,6 +1104,60 @@ def partial_depth_retry(base, cli, trace, table):
     print(algo, 'partial depth: private refusal, retained lock receipt, peer-safe retry PASS', flush=True)
 
 
+def staged_filter_retry(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q . ../source')
+    r.git('-C ../source config uploadpack.allowFilter true')
+    r.git('remote add origin ../source')
+    r.git('fetch -q --depth=1 origin main')
+    (r.dot/'modules').mkdir()
+    shallow = r.dot/'shallow'
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (r.dot/'config').read_bytes()
+    refs = r.git('for-each-ref')
+    cut = shallow.read_bytes(), shallow.stat().st_ino
+    assert cut[0] == r.b.encode()+b'\n'
+    cmd = '-c core.configLockTimeout=0 fetch --atomic --filter=blob:none --recurse-submodules --deepen=1 origin main'
+
+    def unchanged():
+        assert (r.dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+        assert (shallow.read_bytes(), shallow.stat().st_ino) == cut
+        assert r.git('for-each-ref') == refs and not list(r.packs.iterdir())
+
+    # The exposed commit's tree is loose, not a source of promises. The
+    # requested filter must not excuse a missing blob beneath that tree.
+    blob = r.git('rev-parse HEAD:two').decode()
+    path = r.dot/'objects'/blob[:2]/blob[2:]
+    body = path.read_bytes()
+    path.unlink()
+    rejected = r.run(cmd, exe=cli)
+    assert rejected.returncode == 128 and blob.encode() in rejected.stderr, rejected
+    unchanged()
+    assert not list(r.dot.rglob('*.lock'))
+    path.write_bytes(body)
+    for name in ('shallow.lock', 'config.lock'):
+        lock = r.dot/name
+        lock.write_bytes(b'peer\n')
+        inode = lock.stat().st_ino
+        blocked = r.run(cmd, exe=cli)
+        assert blocked.returncode and name.encode() in blocked.stderr, blocked
+        unchanged()
+        assert list(r.dot.rglob('*.lock')) == [lock]
+        assert lock.stat().st_ino == inode and lock.read_bytes() == b'peer\n'
+        lock.unlink()
+    retry = r.run(cmd, exe=cli)
+    assert retry.returncode == 0 and shallow.read_bytes() == r.git('rev-parse HEAD^')+b'\n', retry
+    assert r.git('config --get-all remote.origin.partialclonefilter') == b'blob:none'
+    assert r.git('config --get-all remote.origin.promisor') == b'true'
+    assert receipt.read_bytes().startswith(r.b.encode()+b'\t\t') and r.git('for-each-ref') == refs
+    assert list(r.packs.glob('*.promisor')) and not list(r.packs.glob('*.keep'))
+    assert not list(r.dot.rglob('*.lock'))
+    r.git('--no-lazy-fetch fsck --full --strict')
+    print(algo, 'staged filter rejected unpromised blob, preserved both locks and retried PASS', flush=True)
+
+
 def competing_pack_depth(base, cli, trace, table, staged=False, partial=False):
     r = overlap.Repo(base, cli, trace, table)
     r.git('clone -q . ../source')
@@ -1131,9 +1185,11 @@ exec git upload-pack --stateless-rpc "$@"
     if partial:
         r.git('-C ../source config uploadpack.allowFilter true')
         args = '--filter=blob:none '+args
+    config = (r.dot/'config').read_bytes()
     result = r.run(f'{command} --upload-pack=../gate {args}', exe=cli)
     assert result.returncode == 128 and b'shallow file changed' in result.stderr, result
     if partial:
+        assert (r.dot/'config').read_bytes() == config and not list(r.packs.glob('*.promisor'))
         assert not result.stdout and r.run('cat-file -e '+next_tip.decode()).returncode != 0
     shallow = r.dot/'shallow'
     assert shallow.read_bytes() == (base/'accepted').read_bytes() == r.b.encode()+b'\n'
@@ -1148,6 +1204,9 @@ exec git upload-pack --stateless-rpc "$@"
     retry = r.run(f'{command} {args}', exe=cli)
     assert retry.returncode == 0, retry
     if staged:
+        if partial:
+            assert r.git('config --get-all remote.origin.partialclonefilter') == b'blob:none'
+            assert list(r.packs.glob('*.promisor'))
         assert r.git('rev-parse origin/main') == next_tip
         assert (r.dot/'FETCH_HEAD').read_bytes().startswith(next_tip+b'\t\t')
         assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
@@ -1340,6 +1399,8 @@ def check(base, cli):
         competing_pack_depth(base/('partial-depth'+str(table)), cli, trace, table, partial=True)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
+        competing_pack_depth(base/('stage-filter'+str(table)), cli, trace, table, staged=True, partial=True)
+        staged_filter_retry(base/('stage-retry'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)

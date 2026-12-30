@@ -1715,12 +1715,113 @@ def staged_depth(r, flag, count, initial=0, *, tags=False, atomic=False):
     r.setup(*c, 'fsck', '--full', '--strict')
 
 
-def staged_depth_child(r, depth=1, mode='on-demand'):
+def staged_partial_depth(r, mode, *, existing=False, reset=False):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    for i in range(5):
+        r.env['GIT_COMMITTER_DATE'] = f'{1700000001+i} +0000'
+        r.write('a', str(i).encode())
+        r.write('dir/b', b'unchanged\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', str(i))
+    r.setup('branch', 'old', 'HEAD~2')
+    r.setup('tag', '-am', 'near', 'near', 'HEAD^')
+    commits = r.setup('rev-list', 'HEAD').splitlines()
+    blobs = r.setup('rev-parse', *(oid.decode()+':a' for oid in commits), 'HEAD:dir/b').splitlines()
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'remote', 'add', 'origin', '../repo')
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    cut = dot/'shallow'
+    receipt = dot/'FETCH_HEAD'
+    if existing:
+        r.setup(*client, 'fetch', '-q', '--no-tags', '--depth=2', '--filter=blob:none', 'origin',
+                'old:refs/remotes/origin/old')
+        assert cut.read_bytes() == commits[3]+b'\n'
+    config = (dot/'config').read_bytes()
+    refs = r.setup(*client, 'for-each-ref')
+    receipt.write_bytes(b'previous\n')
+    flags = ['--no-filter'] if reset else [] if existing else ['--filter=blob:none']
+    if mode == 'limit':
+        flags = ['--filter=blob:limit=1k']
+    if mode == 'combine':
+        flags.append('--filter=blob:limit=1k')
+    if mode in ('dry-run', 'atomic', 'refetch'):
+        flags.append('--'+mode)
+    if mode not in ('advance', 'refetch', 'noop'):
+        flags.append({'since': '--shallow-since=1700000004', 'exclude': '--shallow-exclude=old',
+                      'relative': '--deepen=1', 'full': '--unshallow', 'deep': '--depth=12',
+                      'one': '--depth=1'}.get(mode, '--depth=2'))
+    spec = 'old' if mode in ('same', 'noop') else 'main'
+    if mode == 'tag':
+        spec = '+main:refs/remotes/origin/main'
+    packets = yield from fetch_packets(r, *client, 'fetch', '--no-auto-maintenance',
+                                       '--recurse-submodules=on-demand', *flags, 'origin', spec)
+    if existing:
+        assert (dot/'config').read_bytes() == config
+        assert r.setup(*client, 'rev-parse', 'origin/old').strip() == commits[2]
+    else:
+        expected = {'limit': b'blob:limit=1024', 'combine': b'combine:blob:none+blob:limit=1k'}.get(mode, b'blob:none')
+        assert r.setup(*client, 'config', '--get-all', 'remote.origin.promisor') == b'true\n'
+        assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == expected+b'\n'
+    if mode == 'dry-run':
+        assert receipt.read_bytes() == b'previous\n' and r.setup(*client, 'for-each-ref') == refs
+    else:
+        tip = commits[2] if spec == 'old' else commits[0]
+        assert receipt.read_bytes().startswith(tip+b'\t')
+        assert r.setup(*client, 'rev-parse', 'origin/'+('old' if spec == 'old' else 'main')).strip() == tip
+    if mode == 'tag':
+        assert r.setup(*client, 'rev-parse', 'near') == r.setup('rev-parse', 'near')
+    if mode in ('full', 'deep'):
+        assert not cut.exists()
+        end = len(commits)
+    else:
+        roots = [3] if existing else [1]
+        if mode == 'relative':
+            roots = [4]
+        elif mode == 'one':
+            roots = [0]
+        elif existing and mode in ('absolute', 'dry-run', 'atomic', 'limit'):
+            roots.append(1)
+        assert cut.read_bytes().splitlines() == sorted(commits[i] for i in roots)
+        end = max(roots)+1
+    objects = set(r.setup(*client, '--no-lazy-fetch', 'cat-file', '--batch-all-objects',
+                          '--batch-check=%(objectname)').splitlines())
+    start = 2 if spec == 'old' else 0
+    assert set(commits) & objects == set(commits[start:end])
+    expected_blobs = set()
+    if reset or mode == 'limit':
+        expected_blobs.update(blobs[:2])
+        expected_blobs.update(blobs[4:end] if existing else blobs[-1:])
+    assert set(blobs) & objects == expected_blobs
+    assert (b'fetch> filter ' in packets) == (not reset and mode != 'noop')
+    markers = list(dot.rglob('*.promisor'))
+    assert len(markers) == 1+int(mode == 'tag' or existing and not reset and mode != 'noop')
+    for marker in markers:
+        r.setup(*client, 'verify-pack', str(marker.with_suffix('.idx')))
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def staged_depth_child(r, depth=1, mode='on-demand', *, filtered=False):
     parent, child = recursive_options_repo(r)
     before = r.setup(*child, 'rev-parse', 'origin/main')
     r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child update')
+    flags = []
+    if filtered:
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        compact_child(r, child)
+        r.write('new', b'parent\n')
+        r.setup('add', 'new')
+        flags.append('--filter=blob:none')
     r.setup('commit', '-qam', 'parent update')
-    yield step(*parent, 'fetch', '--recurse-submodules='+mode, f'--depth={depth}', 'origin')
+    yield step(*parent, 'fetch', '--recurse-submodules='+mode, f'--depth={depth}', *flags, 'origin')
+    if filtered:
+        assert r.setup(*parent, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
+        assert r.call(r.git, [*child, 'config', 'remote.origin.promisor'])[0] == 1
+        assert r.call(r.git, [*parent, '--no-lazy-fetch', 'cat-file', '-e', 'origin/main:new'])[0] != 0
     fetched = mode == 'yes' or depth > 1
     expected = r.setup('-C', 'sub', 'rev-parse', 'HEAD') if fetched else before
     assert r.setup(*child, 'rev-parse', 'origin/main') == expected
@@ -1781,14 +1882,18 @@ def staged_shallow_integration(r, command, *flags):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def staged_shallow_gitlink(r, dry, deepen):
-    parent, child = recursive_options_repo(r)
+def compact_child(r, child):
     # Keep the child stack compacted even when clone path compression varies.
     r.setup(*child, 'config', 'reftable.geometricFactor', '255')
     # A dry run won't write refs, so compact the clone's existing stack up front.
     if r.setup(*child, 'rev-parse', '--show-ref-format').strip() == b'reftable':
         r.setup(*child, 'pack-refs', '--all')
         assert len((r.base/'client/.git/modules/sub/reftable/tables.list').read_bytes().splitlines()) == 1
+
+
+def staged_shallow_gitlink(r, dry, deepen):
+    parent, child = recursive_options_repo(r)
+    compact_child(r, child)
     # The parent of this shallow root is present but must not be traversed.
     r.setup(*parent, 'fetch', '-q', '--depth=1', 'origin', 'main')
     dot = r.base/'client/.git'
@@ -12240,6 +12345,30 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.cut-child': lambda r: staged_shallow_gitlink(r, False, False),
          'pull.cut-child-dry': lambda r: staged_shallow_gitlink(r, True, False),
          'pull.cut-child-deeper': lambda r: staged_shallow_gitlink(r, False, True),
+         'fetch.stage-filter-child': lambda r: staged_depth_child(r, filtered=True),
+         'fetch.stage-filter-child-always': lambda r: staged_depth_child(r, mode='yes', filtered=True),
+         'fetch.stage-filter-first': lambda r: staged_partial_depth(r, 'absolute'),
+         'fetch.stage-filter-limit': lambda r: staged_partial_depth(r, 'limit'),
+         'fetch.stage-filter-combine': lambda r: staged_partial_depth(r, 'combine'),
+         'fetch.stage-filter-one': lambda r: staged_partial_depth(r, 'one'),
+         'fetch.stage-filter-deep': lambda r: staged_partial_depth(r, 'deep'),
+         'fetch.stage-filter-tag': lambda r: staged_partial_depth(r, 'tag'),
+         'fetch.stage-filter-since': lambda r: staged_partial_depth(r, 'since'),
+         'fetch.stage-filter-exclude': lambda r: staged_partial_depth(r, 'exclude'),
+         'fetch.stage-filter-advance': lambda r: staged_partial_depth(r, 'advance', existing=True),
+         'fetch.stage-filter-absolute': lambda r: staged_partial_depth(r, 'absolute', existing=True),
+         'fetch.stage-filter-relative': lambda r: staged_partial_depth(r, 'relative', existing=True),
+         'fetch.stage-filter-full': lambda r: staged_partial_depth(r, 'full', existing=True),
+         'fetch.stage-filter-dry': lambda r: staged_partial_depth(r, 'dry-run', existing=True),
+         'fetch.stage-filter-atomic': lambda r: staged_partial_depth(r, 'atomic', existing=True),
+         'fetch.stage-filter-same': lambda r: staged_partial_depth(r, 'same', existing=True),
+         'fetch.stage-filter-noop': lambda r: staged_partial_depth(r, 'noop', existing=True),
+         'fetch.stage-filter-refetch': lambda r: staged_partial_depth(r, 'refetch', existing=True),
+         'fetch.stage-filter-override': lambda r: staged_partial_depth(r, 'limit', existing=True),
+         'fetch.stage-filter-reset': lambda r: staged_partial_depth(r, 'advance', existing=True, reset=True),
+         'fetch.stage-filter-reset-abs': lambda r: staged_partial_depth(r, 'absolute', existing=True, reset=True),
+         'fetch.stage-filter-reset-rel': lambda r: staged_partial_depth(r, 'relative', existing=True, reset=True),
+         'fetch.stage-filter-reset-full': lambda r: staged_partial_depth(r, 'full', existing=True, reset=True),
          'fetch.staged-depth': lambda r: staged_depth(r, '--depth=1', 1),
          'fetch.staged-depth-child': staged_depth_child,
          'fetch.staged-depth-changed': lambda r: staged_depth_child(r, depth=2),

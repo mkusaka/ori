@@ -63,6 +63,22 @@ impl<'a> Options<'a, '_> {
         self.dir = dir;
     }
 
+    pub(crate) fn verify_staged_depth<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        boundary: &Boundary<H>,
+        mut roots: Vec<Id<H>>,
+    ) -> Result<()> {
+        // Deepening exposes old roots even when no tracking tip moved. A
+        // blob filter never authorizes skipping a commit or a tree.
+        roots.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
+        let partial = self.receive.promisor.is_some() || self.existing_promises;
+        let mut promises = promises::Promises::new(store, ());
+        boundary.verify_objects(store, &roots, &[], |id, kind| {
+            Ok(partial && kind == fori_core::ObjectKind::Blob && promises.promised(id, kind)?)
+        })
+    }
+
     // Only an explicit -k/--keep may create a marker on a reused pack.
     // Clones and the unpack threshold protect newly installed packs only.
     pub(crate) fn explicit_keep(&mut self, requested: bool) {
@@ -270,6 +286,8 @@ pub(crate) fn install_staged<H: HashKind>(
         let verified = incoming.verify(&mut local)?;
         local.repack(opts, store, &verified)?;
         verified
+    } else if opts.existing_promises {
+        incoming.verify(&mut promises::Promises::new(store, &mut links))?
     } else {
         incoming.verify(&mut links)?
     };

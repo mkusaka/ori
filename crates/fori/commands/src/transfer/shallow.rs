@@ -146,11 +146,6 @@ impl<H: HashKind> Boundary<H> {
         self.current = next;
         Ok(())
     }
-    pub(crate) fn verify_staged_depth(&self, store: &ObjectStore<H>, mut tips: Vec<Id<H>>) -> Result<()> {
-        // Child preflight may have taken place since the private connectivity walk.
-        tips.extend(self.original.iter().copied().filter(|id| !self.current.contains(id)));
-        self.verify_objects(store, &tips, &[], |_, _| Ok(false))
-    }
     pub(super) fn change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
         if add {
             if self.current.insert(id)

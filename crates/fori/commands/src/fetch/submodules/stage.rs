@@ -130,22 +130,21 @@ pub(super) fn prepare<H: HashKind>(
     let path = layout.common_dir.join("shallow");
     let local_shallow = path.try_exists().map_err(|e| Error::io("inspect", &path, e))?;
     let stage_boundary = local_shallow || deepen || opts.update_shallow;
-    if (deepen || local_shallow) && (opts.filter.is_some() || opts.existing_promises)
-        || opts.integrate != Integration::None
-            && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
+    if opts.integrate != Integration::None
+        && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
         || stage_boundary
             && (sparse_rebase
                 || !matches!(opts.integrate, Integration::None | Integration::Merge | Integration::Rebase))
-        || opts.register && (opts.dry_run || stage_boundary)
+        || opts.register && opts.dry_run
     {
         return Err(Error::unsupported("recursive fetch policy"));
     }
-    if opts.register {
+    // Recursive planning and depth validation both require complete trees.
+    if opts.register || (deepen || local_shallow) && opts.filter.is_some() {
         let filter = opts.filter.ok_or_else(|| Error::invalid("missing fetch filter"))?;
-        // Recursive planning needs commits and trees before the new promisor is live.
         if !receive::Omissions::parse(filter)?.blobs_only() {
-            return Err(Error::unsupported("recursive registration with omitted history or trees"));
+            return Err(Error::unsupported("recursive registration or depth with omitted history or trees"));
         }
     }
     let mut shallow =
@@ -303,6 +302,10 @@ pub(super) fn prepare<H: HashKind>(
     }
     if let Some(boundary) = &mut shallow {
         boundary.finish_stage(scratch.path(), opts.update_shallow)?;
+        if deepen && (opts.filter.is_some() || opts.existing_promises) {
+            // Filtered receipt validation alone does not prove exposed ancestry.
+            options.verify_staged_depth(&store, boundary, tips.clone())?;
+        }
     }
     let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check, shallow.as_ref())?;
     if rows.iter().any(|r| r.action == Action::Reject) {
@@ -537,12 +540,7 @@ impl<H: HashKind> Pending<H> {
         }
         let mut options = receive::options::<H>(ctx, self.opts.keep)?;
         options.explicit_keep(self.opts.keep);
-        if let Some(filter) = self.opts.filter {
-            if self.opts.register {
-                receive::register(ctx, &self.name, filter, self.opts.auto_filter)?;
-            }
-            options.promisor(Vec::new());
-        }
+        options.existing_promises = self.opts.existing_promises;
         let prepared = if let Some(boundary) = &self.shallow {
             options.stage_shallow(self.scratch.path());
             let write = self.opts.depth.is_some() || boundary.changed();
@@ -550,6 +548,13 @@ impl<H: HashKind> Pending<H> {
         } else {
             None
         };
+        // Reserve the original boundary before registering a new promisor.
+        if let Some(filter) = self.opts.filter {
+            if self.opts.register {
+                receive::register(ctx, &self.name, filter, self.opts.auto_filter)?;
+            }
+            options.promisor(Vec::new());
+        }
         let mut installed = Vec::new();
         for pack in &self.packs {
             let path = self.scratch.path().join("pack").join(format!("pack-{}.pack", pack.checksum));
@@ -565,7 +570,7 @@ impl<H: HashKind> Pending<H> {
             if self.opts.depth.is_some() {
                 let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
                 let tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect();
-                boundary.verify_staged_depth(&store, tips)?;
+                options.verify_staged_depth(&store, boundary, tips)?;
             }
             // Even a dry run installs objects, so it needs their verified cut.
             prepared.finish(&store)?;
