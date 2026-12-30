@@ -629,9 +629,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let head = revision::head::<H>(&ctx.repo.layout)?.id;
     let objects = ctx.objects::<H>()?;
     let from = opts.source.or_else(|| opts.staged.then_some(b"HEAD".as_slice()));
-    let root = from
-        .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
-        .transpose()?;
+    let root = from.map(|name| crate::switch::source_tree(ctx, &objects, name)).transpose()?;
     let objects = checkout_index::promised(ctx, &objects, || Ok(root.into_iter().collect()))?.unwrap_or(objects);
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if opts.merge {

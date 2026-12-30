@@ -511,6 +511,31 @@ struct Destination<H: HashKind> {
     existing: Option<Id<H>>,
 }
 
+fn expected_branch(start: &[u8], resolved: Option<&[u8]>, advice: bool) -> Error {
+    let (kind, name) = match resolved {
+        Some(name) if let Some(tag) = name.strip_prefix(b"refs/tags/") => ("tag ", tag),
+        Some(name) if let Some(remote) = name.strip_prefix(b"refs/remotes/") => ("remote branch ", remote),
+        Some(name) => ("", name),
+        None => ("commit ", start),
+    };
+    let mut message = format!("a branch is expected, got {kind}'{}'", String::from_utf8_lossy(name));
+    if advice {
+        message.push_str("\nhint: If you want to detach HEAD at the commit, try again with the --detach option.");
+    }
+    Error::invalid(message)
+}
+
+fn commit_target<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, start: &[u8]) -> Result<Id<H>> {
+    let (peeled, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut Vec::new())?;
+    match kind {
+        ObjectKind::Commit => Ok(peeled),
+        ObjectKind::Tree => {
+            Err(Error::invalid(format!("Cannot switch branch to a non-commit '{}'", String::from_utf8_lossy(start))))
+        }
+        _ => Err(Error::invalid(format!("unable to read tree ({id})"))),
+    }
+}
+
 fn resolve<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
@@ -520,6 +545,7 @@ fn resolve<H: HashKind>(
 ) -> Result<Destination<H>> {
     let start = match opts.name {
         Some(b"-") => previous(store)?,
+        Some(b"@") => b"HEAD".to_vec(),
         Some(name) if name.starts_with(b"@{-") && name.ends_with(b"}") => {
             let count = name
                 .strip_prefix(b"@{-")
@@ -543,7 +569,9 @@ fn resolve<H: HashKind>(
     if label.is_empty() || label.starts_with(b"-") {
         return Err(Error::invalid("invalid branch name"));
     }
-    let existing = if opts.detach {
+    // Detaching changes how HEAD is published, not the precedence of a local
+    // branch over a tag. Internal callers already supplied an exact commit.
+    let existing = if opts.detach && (opts.reconnected.is_some() || opts.bisect.is_some()) {
         None
     } else if let Ok(name) = RefName::new(&full) {
         store.resolve(name)?.id
@@ -561,16 +589,9 @@ fn resolve<H: HashKind>(
         {
             eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(&label));
         }
-        Some(full)
-    } else if opts.detach || opts.checkout {
-        None
+        (!opts.detach).then_some(full)
     } else {
-        if ctx.repo.config.boolean("advice.suggestdetachinghead", true)?
-            && revision::strict_in(ctx, &start, objects).is_ok()
-        {
-            eprintln!("hint: If you want to detach HEAD at the commit, try again with the --detach option.");
-        }
-        return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
+        None
     };
     // Bisect reset returns to the original branch with --ignore-other-worktrees.
     if !opts.ignore_other_worktrees
@@ -578,11 +599,19 @@ fn resolve<H: HashKind>(
     {
         crate::worktree::check_branch(ctx, store, name, false)?;
     }
+    let resolve_start = || {
+        if opts.create.is_some() && opts.name.is_some() {
+            named_source(ctx, objects, &start, !opts.orphan)
+        } else {
+            revision::strict_in(ctx, &start, objects)
+        }
+    };
+    let mut resolved = None;
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
-        _ if start.windows(3).any(|w| w == b"...") => checkout_base::<H>(ctx, &start)?,
-        _ => match revision::strict_in(ctx, &start, objects) {
-            Err(e) if opts.create.is_none() && opts.branch_only && revision::is_missing(&e) => {
+        _ if start.windows(3).any(|w| w == b"...") => checkout_base(ctx, objects, &start)?,
+        _ => match resolve_start() {
+            Err(e) if opts.create.is_none() && (!opts.checkout || opts.branch_only) && revision::is_missing(&e) => {
                 return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&start))));
             }
             Err(e) if opts.create.is_some() && revision::is_missing(&e) => {
@@ -592,23 +621,79 @@ fn resolve<H: HashKind>(
                     String::from_utf8_lossy(&label)
                 )));
             }
-            result => result?.id,
+            result => {
+                let rev = result?;
+                resolved = rev.name;
+                rev.id
+            }
         },
     };
+    let id = commit_target(objects, id, &start)?;
+    if branch.is_none() && !opts.checkout && !opts.detach {
+        let advice = crate::advice(&ctx.repo.config, "advice.suggestdetachinghead")?;
+        return Err(expected_branch(&start, resolved.as_deref(), advice));
+    }
     Ok(Destination { id, branch, label, start, existing })
 }
 
-pub(super) fn checkout_base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Id<H>> {
+fn named_source<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    start: &[u8],
+    creating: bool,
+) -> Result<revision::Revision<H>> {
+    let local = [b"refs/heads/".as_slice(), start].concat();
+    let Ok(name) = RefName::new(&local) else { return revision::strict_in(ctx, start, objects) };
+    let (mut rev, ambiguous) =
+        revision::parse_named::<H>(ctx, start, revision::ambiguity::Hint::Any, true, &mut false)?;
+    // Branch creation resolves its start again. Reject conflicting interpretations
+    // before discarding any edits, even when ambiguity warnings are disabled.
+    let conflict = || Error::invalid(format!("ambiguous object name: '{}'", String::from_utf8_lossy(start)));
+    if creating && ambiguous {
+        return Err(conflict());
+    }
+    if rev.name.as_deref() != Some(&local)
+        && (ambiguous || !ctx.repo.config.boolean("core.warnambiguousrefs", true)?)
+        && let Some(id) = refs::store::<H>(ctx)?.resolve(name)?.id
+    {
+        if creating && id != rev.id {
+            return Err(conflict());
+        }
+        rev.id = id;
+        rev.name = Some(local);
+    }
+    Ok(rev)
+}
+
+pub(super) fn source_tree<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, name: &[u8]) -> Result<Id<H>> {
+    if matches!(name, b"HEAD" | b"@") {
+        return revision::tree(objects, revision::strict_in(ctx, b"HEAD", objects)?.id, &mut Vec::new());
+    }
+    let id = if !name.contains(&b':') && name.windows(3).any(|w| w == b"...") {
+        checkout_base(ctx, objects, name)?
+    } else {
+        named_source(ctx, objects, name, false)?.id
+    };
+    let mut scratch = Vec::new();
+    let (peeled, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
+    match kind {
+        ObjectKind::Tree => Ok(peeled),
+        ObjectKind::Commit => revision::tree(objects, peeled, &mut scratch),
+        _ => Err(Error::invalid(format!("unable to read tree ({id})"))),
+    }
+}
+
+fn checkout_base<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, name: &[u8]) -> Result<Id<H>> {
     let invalid = || Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(name)));
     let pos = name.windows(3).position(|w| w == b"...").ok_or_else(invalid)?;
     let (a, rest) = name.split_at(pos);
     let b = rest.strip_prefix(b"...").ok_or_else(invalid)?;
-    let objects = ctx.objects::<H>()?;
     let tip = |arg: &[u8]| {
-        let id = revision::resolve::<H>(ctx, if arg.is_empty() { b"HEAD" } else { arg })?.id;
-        fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| r.0)
+        let arg = if arg.is_empty() { b"HEAD".as_slice() } else { arg };
+        let (rev, _) = revision::parse_named::<H>(ctx, arg, revision::ambiguity::Hint::Any, true, &mut false)?;
+        fori_history::peel(objects, rev.id, fori_history::Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| r.0)
     };
-    let bases = crate::ranges::history(ctx, &objects)?.merge_bases(tip(a)?, &[tip(b)?])?;
+    let bases = crate::ranges::history(ctx, objects)?.merge_bases(tip(a)?, &[tip(b)?])?;
     match bases.as_slice() {
         [id] => Ok(*id),
         _ => Err(invalid()),
@@ -778,7 +863,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let objects = ctx.objects::<H>()?;
     let mut target = if stay {
         Destination {
-            id: old.id.ok_or_else(|| Error::invalid("You are on a branch yet to be born"))?,
+            id: commit_target(
+                &objects,
+                old.id.ok_or_else(|| Error::invalid("You are on a branch yet to be born"))?,
+                b"HEAD",
+            )?,
             branch: None,
             label: b"HEAD".to_vec(),
             start: b"HEAD".to_vec(),
@@ -788,7 +877,6 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         resolve(ctx, &*store, &opts, &old, &objects)?
     };
     let mut scratch = Vec::new();
-    target.id = fori_history::peel(&objects, target.id, fori_history::Peel::To(ObjectKind::Commit), &mut scratch)?.0;
     let mut cancel = Vec::new();
     if opts.checkout && opts.bisect.is_none() {
         for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {

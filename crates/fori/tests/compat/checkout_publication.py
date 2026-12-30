@@ -2664,8 +2664,34 @@ def folded_transition(base, trace, reverse):
     print('folded transition', direction, 'PASS recovery and retry', flush=True)
 
 
+def ambiguous_start(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('branch topic HEAD~')
+    r.git('tag topic HEAD')
+    r.git('branch existing HEAD~')
+    path = r.root/'two'
+    path.write_bytes(b'unsaved changes\n')
+    old = path.stat()
+
+    def state():
+        return (r.oid(), r.git('symbolic-ref HEAD'), r.git('show-ref'), r.git('reflog --format=%H:%gs HEAD'),
+                (r.dot/'index').read_bytes(), (r.dot/'config').read_bytes())
+
+    for warn in ('true', 'false'):
+        r.git(f'config core.warnAmbiguousRefs {warn}')
+        before = state()
+        for cmd in ('checkout -fbnew topic', 'switch -fcnew topic',
+                    'checkout -fBexisting topic', 'switch -fCexisting topic'):
+            p = r.run(cmd, exe=FORI)
+            check(p.returncode == 128 and b"ambiguous object name: 'topic'" in p.stderr, (cmd, p.stderr))
+            check(state() == before and os.path.samestat(old, path.stat()), cmd)
+            check(path.read_bytes() == b'unsaved changes\n' and not list(r.dot.glob('.fori-stage-*')), cmd)
+            writers.check_locks(r)
+    r.git('fsck --strict')
+
+
 def forced_transition(base, trace, cmd, kind):
-    table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit')
+    table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit', 'detach-switch')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     if kind == 'replace':
         seed.git('branch next')
@@ -2685,6 +2711,9 @@ def forced_transition(base, trace, cmd, kind):
     seed.git('add .')
     seed.git('commit -qm target')
     seed.git('switch -q main')
+    detached = kind in ('detach-switch', 'detach-checkout')
+    if detached:
+        seed.git('tag target main')
     remote = kind in ('remote', 'remote-explicit')
     if remote:
         seed.git('remote add origin nowhere')
@@ -2733,7 +2762,11 @@ def forced_transition(base, trace, cmd, kind):
     def verify(r):
         start = 'main' if cmd.startswith('read-tree') else 'target'
         branch = 'next' if remote or kind in ('create', 'replace') else start
-        check(r.git('symbolic-ref --short HEAD').decode() == branch and r.oid() == seed.oid(start), cmd)
+        if detached:
+            check(r.run('symbolic-ref -q HEAD').returncode == 1 and r.oid() == seed.oid('refs/heads/target'), cmd)
+            check(r.oid('refs/tags/target') == seed.oid('main'), cmd)
+        else:
+            check(r.git('symbolic-ref --short HEAD').decode() == branch and r.oid() == seed.oid(start), cmd)
         if branch == 'next':
             check(r.oid('main') == seed.oid('main') and r.oid('target') == seed.oid('target'), cmd)
         if remote:
@@ -2938,8 +2971,11 @@ if __name__ == '__main__':
                           ('checkout -f target', 'conflict'), ('read-tree --reset -u target', 'delete'),
                           ('checkout -qfbnext target', 'create'), ('switch -fqCnext target', 'replace'),
                           ('checkout -f next', 'remote'), ('checkout -qf next --', 'remote-explicit'),
+                          ('checkout -qdf target', 'detach-checkout'), ('switch -fd target', 'detach-switch'),
                           ('switch target', 'plain')):
             forced_transition(root/f'forced-{kind}', trace, cmd, kind)
+        for table in (False, True):
+            ambiguous_start(root/f'ambiguous-{table}', trace, table)
         print('Forced branch and read-tree updates restored displaced inputs before index publication')
         for kind in ('one', 'two', 'linked', 'delete-all', 'conflict', 'sparse-two', 'sparse-three'):
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)

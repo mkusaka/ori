@@ -2483,6 +2483,150 @@ def force_conflict(r, case):
             assert os.path.samestat(old_b, b.stat()) and b.read_bytes() == b'unsaved sibling\n'
 
 
+SWITCH_TARGETS = {
+    'tag': '-f topic',
+    'tag-full': '-q refs/tags/topic',
+    'annotated': 'marked',
+    'remote': 'origin/topic',
+    'remote-full': '-f refs/remotes/origin/topic',
+    'remote-default': 'origin',
+    'head': '-f HEAD',
+    'at': '@',
+    'local-full': 'refs/heads/main',
+    'other': 'refs/misc/note',
+    'parent': '-f HEAD~',
+    'peel': 'marked^{}',
+    'base': 'main...topic',
+    'id': '-qf <id>',
+    'short-id': '<short>',
+    'tree': '-f tree',
+    'tree-expression': 'HEAD^{tree}',
+    'blob': 'blob',
+    'path': 'HEAD:a',
+    'missing': '-fd missing',
+    'missing-config': '--detach -f missing',
+    'missing-flag': '--no-guess -fd missing',
+    'no-advice': 'topic',
+    'remote-no-advice': '-f origin/topic',
+}
+
+
+def switch_target(r, case):
+    patch_seed(r)
+    r.setup('tag', 'topic')
+    r.setup('tag', '-m', 'label', 'marked')
+    r.setup('tag', 'tree', 'HEAD^{tree}')
+    r.setup('tag', 'blob', 'HEAD:a')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/topic')
+    r.setup('update-ref', 'refs/misc/note', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    if case.endswith('no-advice'):
+        r.setup('config', 'advice.suggestDetachingHead', 'false')
+    if case == 'missing-config':
+        r.setup('config', 'checkout.guess', 'false')
+    oid = r.setup('rev-parse', 'HEAD~').strip().decode()
+    args = SWITCH_TARGETS[case].replace('<id>', oid).replace('<short>', oid[:10])
+    path = r.write('a', b'unsaved changes\n')
+    old = path.stat()
+    before = branch_state(r)
+    with path.open('rb'):
+        yield step('switch', *args.split())
+        assert branch_state(r) == before and os.path.samestat(old, path.stat())
+        assert path.read_bytes() == b'unsaved changes\n'
+
+
+DETACH_TARGETS = {
+    'branch': '-df topic',
+    'late': 'topic --detach -f',
+    'quiet': '-qfd topic',
+    'silent': '-df topic',
+    'reverse': '-df topic',
+    'refuse': '--detach topic',
+    'keep': '--detach topic',
+    'qualified': '-df refs/tags/topic',
+    'at': '-d @',
+    'tree': '-df HEAD^{tree}',
+    'blob': '-fd HEAD:a',
+    'explicit': '-df topic --',
+}
+
+
+def detach_target(r, command, case):
+    patch_seed(r)
+    path = r.write('b', b'new file\n')
+    os.utime(path, (1577880010,) * 2)
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'second')
+    reverse = case in ('reverse', 'refuse')
+    r.setup('branch', 'topic', 'HEAD~' if reverse else 'HEAD')
+    r.setup('tag', 'topic', 'HEAD' if reverse else 'HEAD~')
+    if case == 'silent':
+        r.setup('config', 'core.warnAmbiguousRefs', 'false')
+    path.write_bytes(b'unsaved changes\n')
+    old = path.stat()
+    before = branch_state(r)
+    with path.open('rb'):
+        yield step(command, *DETACH_TARGETS[case].split())
+        if case in ('tree', 'blob', 'refuse'):
+            assert branch_state(r) == before and os.path.samestat(old, path.stat())
+            assert path.read_bytes() == b'unsaved changes\n'
+        else:
+            target = {'qualified': 'refs/tags/topic', 'at': 'main'}.get(case, 'refs/heads/topic')
+            assert r.call(r.git, ['symbolic-ref', '-q', 'HEAD'])[0] == 1
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', target)
+            assert r.setup('for-each-ref', '--format=%(refname):%(objectname)') == before[2]
+            if case in ('qualified', 'reverse'):
+                assert not path.exists()
+            elif case in ('keep', 'at'):
+                assert path.read_bytes() == b'unsaved changes\n'
+            else:
+                assert path.read_bytes() == b'new file\n'
+
+
+SOURCE_NAMES = {
+    'branch': 'topic', 'silent': 'topic', 'tag': 'refs/tags/topic', 'marked': 'marked',
+    'nested': 'nested', 'tree': 'tree', 'base': 'main...topic', 'blob': 'blob',
+}
+
+
+def named_source(r, command, case):
+    patch_seed(r)
+    source = SOURCE_NAMES[case]
+    if case in ('branch', 'silent', 'tag', 'base'):
+        r.setup('tag', 'topic')
+    elif case == 'blob':
+        r.setup('tag', 'blob', 'HEAD:a')
+    elif case == 'tree':
+        r.setup('tag', '-m', 'tree', 'tree', 'HEAD^{tree}')
+    else:
+        r.setup('tag', '-m', 'label', 'marked')
+        if case == 'nested':
+            r.setup('tag', '-m', 'outer', 'nested', 'marked')
+    os.utime(r.write('a', b'branch version\n'), (1577880010,) * 2)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'second')
+    r.setup('branch', 'topic')
+    if case == 'silent':
+        r.setup('config', 'core.warnAmbiguousRefs', 'false')
+    path = r.write('a', b'unsaved changes\n')
+    old = path.stat()
+    args = {
+        'checkout': ['checkout', '-f', source],
+        'restore': ['restore', '-SW', '-s', source],
+        'patch': ['restore', '-p', '-s', source],
+        'checkout-patch': ['checkout', '-p', source],
+    }[command]
+    yield step(*args, '--', 'a', data=b'y\ny\n' if '-p' in args else b'')
+    expected = b'branch version\n' if case in ('branch', 'silent') else b'first\n'
+    if case == 'blob':
+        assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+    else:
+        assert path.read_bytes() == expected
+    staged = b'branch version\n' if case == 'blob' or '-p' in args else expected
+    assert r.setup('show', ':a') == staged
+
+
 def single_letter_branch(r, command, name):
     patch_seed(r)
     r.setup('branch', name)
@@ -7651,6 +7795,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for case in ('explicit', 'disabled', 'cancel', 'quiet', 'resume', 'force')},
          **{f'checkout.force-path-{case}': lambda r, case=case: force_paths(r, case) for case in FORCE_PATHS},
          **{f'checkout.force-conflict-{case}': lambda r, case=case: force_conflict(r, case) for case in FORCE_CONFLICT},
+         **{f'checkout.source-{cmd}-{case}': pin_replaced(lambda r, cmd=cmd, case=case: named_source(r, cmd, case))
+            for cmd in ('checkout', 'restore', 'patch', 'checkout-patch') for case in SOURCE_NAMES},
+         **{f'switch.target-{case}': lambda r, case=case: switch_target(r, case) for case in SWITCH_TARGETS},
+         **{f'{cmd}.detach-target-{case}': lambda r, cmd=cmd, case=case: detach_target(r, cmd, case)
+            for cmd in ('switch', 'checkout') for case in DETACH_TARGETS},
          **{f'{cmd}.letter-branch-{name}': lambda r, cmd=cmd, name=name: single_letter_branch(r, cmd, name)
             for cmd in ('checkout', 'switch') for name in ('f', 'd')},
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,

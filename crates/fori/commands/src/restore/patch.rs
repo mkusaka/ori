@@ -476,12 +476,7 @@ fn parse<'a, H: HashKind>(
     // A side flag is accepted for worktree patches, but does not change the patch input.
     selection.conflicts.check(matches!(target, Target::RestoreBoth | Target::RestoreIndex), source.is_some(), true)?;
     if let Some(name) = source {
-        let id = if name.windows(3).any(|w| w == b"...") {
-            crate::switch::checkout_base::<H>(ctx, name)?
-        } else {
-            revision::resolve::<H>(ctx, name)?.id
-        };
-        tree = Some(revision::tree(&ctx.objects::<H>()?, id, &mut Vec::new())?);
+        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name)?);
     }
     let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {
