@@ -1,9 +1,11 @@
 """Compare ordered reflog deletions and stop a writer between selection and locking."""
 import argparse
 from pathlib import Path
+import socket
+import subprocess
 from tempfile import TemporaryDirectory
 
-from overlap import FORI, GIT, Repo, build_trace, check, require_dynamic
+from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from upkeep_expiry import log_rows, stack
 from upkeep_faults import private_stamp, receipts, verify
 
@@ -158,6 +160,162 @@ def refusals(base, seed, table, names, initial):
     print('PASS delete selector refusals', len(selectors), flush=True)
 
 
+def partial(base, seed, table, names, native):
+    # Git continues after a missing operand or a busy ref. Check both the
+    # aggregate status and the rows actually removed, not stderr wording.
+    cases = [
+        ('missing-first', 'delete missing@{0} main@{0}', 1, 2),
+        ('missing-last', 'delete main@{0} missing@{0}', 1, 2),
+        ('missing-between', 'delete main@{0} missing@{0} main@{0}', 2, 1),
+        ('malformed', 'delete main@{0} main', 1, 2),
+        ('missing-only', 'delete missing@{0} another@{1}', 0, 3),
+        ('preview', 'delete --dry-run main@{0} missing@{0}', 0, 3),
+        ('no-match', 'delete main@{99} missing@{0}', 1, 3),
+        ('duplicate-drop', 'drop main main', 1, 0),
+        ('absent-drop', 'drop missing main', 1, 0),
+    ]
+    if not table:
+        cases.extend([
+            ('busy-first', 'delete HEAD@{0} main@{0}', 1, 2),
+            ('busy-last', 'delete main@{0} HEAD@{0}', 1, 2),
+            ('busy-between', 'delete main@{0} HEAD@{0} main@{0}', 2, 1),
+            ('busy-only', 'delete HEAD@{0} HEAD@{1}', 0, 3),
+            ('busy-expiry', 'expire --expire=all main HEAD', 1, 0),
+        ])
+    main = seed.git('reflog show --format=%gs main').splitlines()
+    head = seed.git('reflog show HEAD')
+    for case, command, completed, left in cases:
+        states = []
+        for i, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'{case}-{i}', tool, {}, table, seed=seed)
+            lock = r.dot / ('HEAD.lock' if case.startswith('busy-') else 'info/exclude.lock')
+            lock.write_bytes(b'peer')
+            held = private_stamp(lock)
+            p = r.run('reflog ' + command, exe=tool)
+            check(p.returncode == 255 and not p.stdout and p.stderr, (case, tool.name, p.returncode))
+            if native and i:
+                expected = ([f'warning: reflog command failed (completed edits: {completed}); '
+                             'inspect the logs before retrying'.encode()] if completed else [])
+                check([line for line in p.stderr.splitlines() if line.startswith(b'warning: reflog')] == expected,
+                      (case, 'wrong partial edit warning'))
+                check(b'error:' in p.stderr and b'was published' not in p.stderr, (case, 'lost original error'))
+            check(private_stamp(lock) == held and list(r.dot.rglob('*.lock')) == [lock], (case, 'changed peer lock'))
+            check(r.git('reflog show HEAD') == head, (case, 'changed HEAD log'))
+            check(r.git('reflog show --format=%gs main').splitlines() == main[len(main) - left:],
+                  (case, 'wrong surviving rows'))
+            state = receipts(r, GIT, names)
+            verify(r, names, state)
+            states.append(state)
+            r.git('fsck --strict --full')
+        check(states[0] == states[1], (case, 'different partial edits'))
+        print('PASS partial reflog', case, completed, flush=True)
+
+
+def diagnostic_failure(base, seed, table, names):
+    # A datagram socket without its peer fails writes without delivering SIGPIPE.
+    cases = [
+        ('delete main@{0} missing@{0}', 128, 3),
+        ('delete main@{0} main', 128, 3),
+        ('delete main@{0} @{-1}@{0}', 128, 3),
+        ('drop missing main', 128, 3),
+        ('drop main main', 128, 3),
+        ('expire --expire=all main missing', 128, 3),
+        ('delete', 255, 3),
+        ('drop --all main', 129, 3),
+        ('expire --expire', 129, 3),
+    ]
+    if not table:
+        cases.extend([
+            ('delete HEAD@{0} main@{0}', 255, 3),
+            ('delete main@{0} HEAD@{0} main@{0}', 255, 2),
+            ('expire --expire=all main HEAD', 255, 0),
+        ])
+    for i, (command, status, left) in enumerate(cases):
+        r = Repo(base / str(i), FORI, {}, table, seed=seed)
+        lock = r.dot / 'HEAD.lock'
+        lock.write_bytes(b'peer')
+        before = {p: private_stamp(p) for p in r.dot.rglob('*') if p.is_file()}
+        peer, sink = socket.socketpair(type=socket.SOCK_DGRAM)
+        peer.close()
+        with sink:
+            p = subprocess.run(argv(FORI, 'reflog ' + command), cwd=r.root, env=r.env,
+                               stdout=subprocess.PIPE, stderr=sink, check=False)
+        check(p.returncode == status and not p.stdout, ('diagnostic failure', command, p.returncode))
+        after = {p: private_stamp(p) for p in r.dot.rglob('*') if p.is_file()}
+        # Only the files main log can already have been edited at the lock conflict.
+        if left != 3:
+            path = r.dot / 'logs/refs/heads/main'
+            before.pop(path)
+            after.pop(path)
+        check(before == after, ('unreported edit or changed lock', command))
+        check(r.git('reflog show --format=%gs main').splitlines() ==
+              seed.git('reflog show --format=%gs main').splitlines()[3 - left:], ('wrong prefix', command))
+        verify(r, names, receipts(r, GIT, names))
+        r.git('fsck --strict --full')
+    print('PASS unwritable reflog diagnostics', len(cases), flush=True)
+
+
+def drop_lock(base, seed, names):
+    # The files backend protects a drop with the ref lock as well as the log lock.
+    for first in (False, True):
+        r = Repo(base / str(first), FORI, {}, False, seed=seed)
+        branch = "case'one"
+        r.git(['branch', branch, 'HEAD'])
+        lock = r.dot / 'refs/heads' / (branch + '.lock')
+        lock.write_bytes(b'peer')
+        held = private_stamp(lock)
+        before = r.git(['reflog', 'show', branch])
+        args = [branch, 'main'] if first else ['main', branch]
+        p = r.run(['reflog', 'drop', *args], exe=FORI)
+        check(p.returncode == 128 and not p.stdout and b'fatal:' in p.stderr, 'lost drop error')
+        warnings = [line for line in p.stderr.splitlines() if line.startswith(b'warning: reflog')]
+        expected = b"warning: reflog edit 2 of 2 for 'refs/heads/case\\'one' failed; inspect the logs before retrying"
+        check(warnings == ([] if first else [expected]), 'wrong escaped drop warning')
+        check(private_stamp(lock) == held and list(r.dot.rglob('*.lock')) == [lock], 'changed drop lock')
+        check(before and r.git(['reflog', 'show', branch]) == before, 'changed blocked drop target')
+        check(r.git('reflog show main') == (seed.git('reflog show main') if first else b''), 'wrong drop prefix')
+        verify(r, names, receipts(r, GIT, names))
+        r.git('fsck --strict --full')
+    print('PASS blocked drop before and after publication', flush=True)
+
+
+def table_lock(base, seed, trace, names):
+    # A lock present from the start would block every edit in this backend.
+    # Install it only after verifying the first publication with Git.
+    gate = 'reftable/tables.list.lock'
+    head = seed.git('reflog show HEAD')
+    for action, targets, left in (
+        ('delete', 'main@{0} HEAD@{0}', 2),
+        ('expire', '--expire=all main HEAD', 0),
+        ('drop', 'main HEAD', 0),
+    ):
+        r = Repo(base / action, FORI, trace, True, seed=seed)
+        r.git('config reftable.lockTimeout 1')
+        r.git('config reftable.autoCompact false')
+        lock = r.dot / gate
+        held = None
+
+        def take():
+            nonlocal held
+            check(len(r.git('reflog show main').splitlines()) == left, 'first edit not visible at second lock')
+            with lock.open('xb') as f:
+                f.write(b'peer')
+            held = private_stamp(lock)
+
+        code, other = r.overlap(f'reflog {action} {targets}', 'create ' + gate, 'rev-parse HEAD',
+                                pause_candidate=True, success=(False, True), next_gate=(gate, take), expected_status=251)
+        check(not r.errors and code == 251 and not other, (action, 'wrong table lock status'))
+        warnings = [line for line in r.gated_stderr.splitlines() if line.startswith(b'warning: reflog')]
+        check(warnings == [b'warning: reflog command failed (completed edits: 1); inspect the logs before retrying'],
+              (action, 'missing table lock warning'))
+        check(private_stamp(lock) == held and list(r.dot.rglob('*.lock')) == [lock], 'changed table lock')
+        check(r.git('reflog show HEAD') == head and len(r.git('reflog show main').splitlines()) == left,
+              (action, 'changed log after lock conflict'))
+        verify(r, names, receipts(r, GIT, names))
+        r.git('fsck --strict --full')
+        print('PASS late table lock', action, flush=True)
+
+
 def append_race(base, seed, table, names):
     trace = build_trace(base)
     require_dynamic(FORI, trace, base)
@@ -169,6 +327,9 @@ def append_race(base, seed, table, names):
                                f'update-ref -m peer refs/heads/main {peer} {tip}', pause_candidate=True,
                                success=(False, True))
     check(not repo.errors and code == 128 and not other, (repo.errors, code, other))
+    check(repo.gated_stderr.splitlines() == [
+        b"warning: reflog edit 2 of 2 for 'refs/heads/main' failed; inspect the logs before retrying",
+        b'fatal: reflog changed between deletions'], 'lost ordinal warning or original error')
     log = repo.git('reflog show --format=%gs main').splitlines()
     check(repo.oid() == peer and log == [b'peer', b'commit: two', b'commit (initial): one'],
           ('reselected peer entry or lost original selection', log))
@@ -176,6 +337,8 @@ def append_race(base, seed, table, names):
     repo.git('fsck --strict --full')
     check(not list(repo.dot.rglob('*.lock')), 'left race lock')
     print('PASS concurrent append preserved', flush=True)
+    if table:
+        table_lock(base / 'late-lock', seed, trace, names)
 
 
 def compare(base, kind, race):
@@ -190,7 +353,11 @@ def compare(base, kind, race):
         right = observe(base / (case + '-candidate'), seed, FORI, case, table, names, initial)
         check(left == right, (kind, case, [(a, b) for a, b in zip(left, right) if a != b]))
         print('PASS reflog delete', kind, case, left[0], flush=True)
+    partial(base / 'partial', seed, table, names, race)
     if race:
+        diagnostic_failure(base / 'unwritable', seed, table, names)
+        if not table:
+            drop_lock(base / 'drop-lock', seed, names)
         refusals(base, seed, table, names, initial)
         append_race(base, seed, table, names)
 

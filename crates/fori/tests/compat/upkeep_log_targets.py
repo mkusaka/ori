@@ -154,6 +154,9 @@ def retarget(base, seed, table):
     code, other = repo.overlap('reflog delete HEAD@{0} alias@{0}', 'create ' + gate, peer,
                                pause_candidate=True, success=(False, True))
     check(not repo.errors and code == 128 and not other, ('unexpected race outcome', code, other, repo.errors))
+    check(repo.gated_stderr.splitlines() == [
+        b"warning: reflog edit 2 of 2 for 'refs/heads/main' failed; inspect the logs before retrying",
+        b'fatal: reflog target changed before update'], 'lost retarget warning or original error')
     check(repo.git('symbolic-ref refs/heads/alias') == b'refs/heads/choice', 'lost peer alias')
     after = rows(repo, table)
     check(before.pop(b'HEAD') != after.pop(b'HEAD') and before == after, 'deleted a stale or retargeted row')

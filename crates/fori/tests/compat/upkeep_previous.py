@@ -175,6 +175,9 @@ def switch_race(base, seed, table):
     code, other = repo.overlap('reflog drop gate @{-1}', 'create ' + gate, 'switch peer',
                                pause_candidate=True, success=(False, True))
     check(not repo.errors and code == 128 and not other, ('switch race', code, other, repo.errors))
+    check(repo.gated_stderr.splitlines() == [
+        b"warning: reflog edit 2 of 2 for 'refs/heads/side' failed; inspect the logs before retrying",
+        b'fatal: reflog target changed before update'], 'lost previous checkout warning or original error')
     check(repo.git('symbolic-ref HEAD') == b'refs/heads/peer', 'lost peer checkout')
     after = rows(repo, table)
     check(before.pop(b'refs/heads/gate') and before.pop(b'HEAD') != after.pop(b'HEAD'), 'missing first edit or switch')

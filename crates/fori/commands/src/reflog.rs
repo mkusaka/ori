@@ -332,6 +332,22 @@ pub(super) fn check_expiry<H: HashKind>(ctx: &mut Context<'_>) -> Result<ExitSta
     prune(ctx, &*refs, &["--all".into(), "--dry-run".into()], Prune::CheckExpiry)
 }
 
+// Recoverable errors normally allow other edits to proceed. If the
+// diagnostic cannot be written, stop before publishing further edits.
+fn edit_error(message: std::fmt::Arguments<'_>) -> Result<()> {
+    use std::io::Write;
+    writeln!(std::io::stderr().lock(), "error: {message}").map_err(|e| Error::io("write", "stderr", e))
+}
+
+fn warn_edit(step: usize, edits: usize, name: RefName<'_>, outcome: &str) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: reflog edit {step} of {edits} for '{}' {outcome}; inspect the logs before retrying",
+        name.as_bytes().escape_ascii()
+    );
+}
+
 fn prune<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
@@ -379,7 +395,7 @@ fn prune<H: HashKind>(
                     _ => return Err(Error::unsupported("reflog expiry option")),
                 };
                 let Some(raw) = parts.next().or_else(|| args.next()) else {
-                    eprintln!("error: option `{name}' requires a value");
+                    let _ = edit_error(format_args!("option `{name}' requires a value"));
                     return Ok(ExitStatus::Usage);
                 };
                 // A later override must not hide an invalid earlier cutoff.
@@ -393,7 +409,8 @@ fn prune<H: HashKind>(
         ctx.repo.layout.check_ref_writer()?;
     }
     if drop_log && all && !names.is_empty() {
-        eprintln!("usage: references specified along with --all");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "usage: references specified along with --all");
         return Ok(ExitStatus::Usage);
     }
     let policy = (!delete && !drop_log).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
@@ -432,7 +449,7 @@ fn prune<H: HashKind>(
                                 if mode != Prune::CheckExpiry {
                                     return Err(err);
                                 }
-                                eprintln!("error: task 'reflog-expire' failed: {err}");
+                                let _ = edit_error(format_args!("task 'reflog-expire' failed: {err}"));
                                 return Ok(ExitStatus::Failure);
                             }
                             settings_checked = true;
@@ -446,7 +463,7 @@ fn prune<H: HashKind>(
         }
     }
     if delete && names.is_empty() {
-        eprintln!("error: no reflog specified to delete");
+        let _ = edit_error(format_args!("no reflog specified to delete"));
         return Ok(ExitStatus::Negative);
     }
     let mut last_delete = std::collections::HashMap::new();
@@ -459,13 +476,13 @@ fn prune<H: HashKind>(
         }
         // Delete splits at the first @{. A previous checkout by itself supplies no log name.
         if delete && input.starts_with(b"@{-") {
-            eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+            edit_error(format_args!("no reflog for '{}'", String::from_utf8_lossy(input)))?;
             status = ExitStatus::Negative;
             continue;
         }
         let (name, selection) = if delete {
             let Some((name, selection)) = delete_selector(input)? else {
-                eprintln!("error: not a reflog: {}", String::from_utf8_lossy(input));
+                edit_error(format_args!("not a reflog: {}", String::from_utf8_lossy(input)))?;
                 status = ExitStatus::Negative;
                 continue;
             };
@@ -475,9 +492,9 @@ fn prune<H: HashKind>(
         };
         let Some(full) = edit_log(ctx, refs, name)? else {
             if delete {
-                eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+                edit_error(format_args!("no reflog for '{}'", String::from_utf8_lossy(input)))?;
             } else {
-                eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
+                edit_error(format_args!("reflog could not be found: '{}'", String::from_utf8_lossy(input)))?;
                 if !drop_log {
                     return Ok(ExitStatus::Negative);
                 }
@@ -498,7 +515,7 @@ fn prune<H: HashKind>(
             (None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
             (None, None) if drop_log => {
                 if work.iter().any(|(_, name, _, _)| *name == full) {
-                    eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
+                    edit_error(format_args!("reflog could not be found: '{}'", String::from_utf8_lossy(input)))?;
                     status = ExitStatus::Negative;
                     continue;
                 }
@@ -543,68 +560,73 @@ fn prune<H: HashKind>(
         }
     }
     let edits = work.len();
+    let mut completed = 0usize;
     for (step, (refs, name, plan, selector)) in work.into_iter().enumerate() {
         let name = RefName::new(&name)?;
-        let cut = match plan {
-            Plan::Ready(cut) => cut,
-            Plan::Delete(selection) => {
-                let log = refs.reflog(name)?;
-                let last = prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
-                last.check(&log, ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)?;
-                let index = selection.index(&log)?;
-                let cut = log.delete_cut(index)?;
-                if last_delete.get(name.as_bytes()) != Some(&step) {
-                    prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
-                }
-                cut
-            }
-        };
-        let cut = match &mut stale {
-            Some(check) => check.cut(refs, name, cut)?,
-            None => cut,
-        };
-        if verbose && refs.reflog_exists(name)? {
-            let log = refs.reflog(name)?;
-            let mut previous = fori_core::Id::null();
-            for (pos, entry) in log.checked_entries().enumerate() {
-                let mut entry = entry?;
-                if rewrite && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-                    entry.old = previous;
-                }
-                let status: &[u8] = if !cut.removes(pos, &entry) {
-                    if !dry_run {
-                        previous = entry.new;
+        // Reselecting a repeated ordinal or resolving a shorthand can fail
+        // after an earlier edit, even before the next writer is called.
+        let cut = (|| -> Result<_> {
+            let cut = match plan {
+                Plan::Ready(cut) => cut,
+                Plan::Delete(selection) => {
+                    let log = refs.reflog(name)?;
+                    let last = prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
+                    last.check(&log, ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)?;
+                    let index = selection.index(&log)?;
+                    let cut = log.delete_cut(index)?;
+                    if last_delete.get(name.as_bytes()) != Some(&step) {
+                        prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
                     }
-                    b"keep "
-                } else if dry_run {
-                    b"would prune "
-                } else {
-                    b"prune "
-                };
-                ctx.line(&[status, entry.message].concat())?;
+                    cut
+                }
+            };
+            let cut = match &mut stale {
+                Some(check) => check.cut(refs, name, cut)?,
+                None => cut,
+            };
+            if verbose && refs.reflog_exists(name)? {
+                let log = refs.reflog(name)?;
+                let mut previous = fori_core::Id::null();
+                for (pos, entry) in log.checked_entries().enumerate() {
+                    let mut entry = entry?;
+                    if rewrite && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                        entry.old = previous;
+                    }
+                    let status: &[u8] = if !cut.removes(pos, &entry) {
+                        if !dry_run {
+                            previous = entry.new;
+                        }
+                        b"keep "
+                    } else if dry_run {
+                        b"would prune "
+                    } else {
+                        b"prune "
+                    };
+                    ctx.line(&[status, entry.message].concat())?;
+                }
             }
-        }
-        if !dry_run {
-            // An earlier edit or a peer may have changed which log the shorthand selects.
-            if let Some(input) = selector
+            if !dry_run
+                && let Some(input) = selector
                 && edit_log(ctx, refs, input)?.as_deref() != Some(name.as_bytes())
             {
                 return Err(Error::invalid("reflog target changed before update"));
             }
+            Ok(cut)
+        })()
+        .inspect_err(|_| {
+            if completed != 0 {
+                warn_edit(step + 1, edits, name, "failed");
+            }
+        })?;
+        if !dry_run {
             let result =
                 if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
             if let Err(e) = result {
                 let fori_core::Reason::Locked(path) = e.reason() else {
                     // Retrying a published ordinal can delete a different entry.
                     if e.is_ref_published() || step != 0 {
-                        use std::io::Write;
                         let outcome = if e.is_ref_published() { "was published" } else { "failed" };
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "warning: reflog edit {} of {edits} for '{}' {outcome}; inspect the logs before retrying",
-                            step + 1,
-                            name.as_bytes().escape_ascii()
-                        );
+                        warn_edit(step + 1, edits, name, outcome);
                     }
                     return Err(e);
                 };
@@ -616,14 +638,17 @@ fn prune<H: HashKind>(
                     // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
                     status = ExitStatus::Code(status.code() | 251);
                     if drop_log {
-                        eprintln!("error: {e}");
+                        let _ = edit_error(format_args!("{e}"));
                     }
                     if !delete {
-                        return Ok(status);
+                        break;
                     }
                     continue;
                 }
                 if drop_log {
+                    if completed != 0 {
+                        warn_edit(step + 1, edits, name, "failed");
+                    }
                     return Err(e);
                 }
                 let (private, shared) = ctx.repo.layout.ref_dirs();
@@ -632,16 +657,31 @@ fn prune<H: HashKind>(
                 } else {
                     format!("cannot lock ref '{}': ", String::from_utf8_lossy(name.as_bytes()))
                 };
-                eprintln!(
-                    "error: {prefix}Unable to create '{}': File exists.\n\n{}",
+                status = ExitStatus::Negative;
+                if edit_error(format_args!(
+                    "{prefix}Unable to create '{}': File exists.\n\n{}",
                     path.display(),
                     crate::lock_holder(path).as_deref().unwrap_or(
                         "Another git process seems to be running in this repository, or the lock file may be stale"
                     )
-                );
-                status = ExitStatus::Negative;
+                ))
+                .is_err()
+                {
+                    break;
+                }
+            } else {
+                completed += 1;
             }
         }
+    }
+    // Missing operands and lock conflicts can also precede a successful
+    // edit. A completed call need not have removed a row.
+    if completed != 0 && status.code() != 0 {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: reflog command failed (completed edits: {completed}); inspect the logs before retrying"
+        );
     }
     Ok(status)
 }
