@@ -584,7 +584,7 @@ impl<H: HashKind> CheckedIndex<H> {
         objects: &fori_odb::ObjectStore<H>,
         undo: Updates<H>,
         has_head: bool,
-    ) -> Result<(Id<H>, Held, fori_core::ClosedLock)> {
+    ) -> Result<(Id<H>, Held, Private)> {
         self.private_index(ctx, undo, has_head, |plan, bytes| {
             let (tree, payload) = crate::stage::build_trees(objects, plan)?;
             plan.write(Some(&payload), bytes)?;
@@ -595,11 +595,12 @@ impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn preview_partial(self, ctx: &Context<'_>, undo: Updates<H>, has_head: bool) -> Result<()> {
         // Git prepares the false index without materializing its tree until
         // commit creation. A dry run never reaches that step.
-        self.private_index(ctx, undo, has_head, |plan, bytes| {
+        let ((), held, temporary) = self.private_index(ctx, undo, has_head, |plan, bytes| {
             plan.write(None, bytes)?;
             Ok(())
         })?;
-        Ok(())
+        // Release both even if the first fails, in Git's rollback_index_files order.
+        held.discard().and(temporary.discard())
     }
 
     fn private_index<T>(
@@ -608,7 +609,7 @@ impl<H: HashKind> CheckedIndex<H> {
         mut undo: Updates<H>,
         has_head: bool,
         encode: impl FnOnce(&fori_index::Splice<'_, H>, &mut Vec<u8>) -> Result<T>,
-    ) -> Result<(T, Held, fori_core::ClosedLock)> {
+    ) -> Result<(T, Held, Private)> {
         if !undo.image.as_ref().is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.base.identity())) {
             return Err(Error::invalid("partial plan for different index"));
         }
@@ -629,7 +630,7 @@ impl<H: HashKind> CheckedIndex<H> {
         let temporary = lock.close()?;
         // create_base_index calls unpack_trees only for an existing HEAD.
         ctx.post_index_change(has_head, false)?;
-        Ok((tree, held, temporary))
+        Ok((tree, held, Private(temporary)))
     }
 
     pub(crate) fn prime(&mut self, ctx: &Context<'_>, payload: &[u8]) -> Result<()> {
@@ -767,7 +768,7 @@ impl<H: HashKind> CheckedIndex<H> {
     fn finish(mut self, ctx: &Context<'_>, optional: bool, edit: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.encoded.is_none() {
             if self.updates.is_empty() {
-                return self.lock.close().map(drop);
+                return self.lock.close()?.unlock();
             }
             self.encode(ctx, None)?;
         }
@@ -798,9 +799,27 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 }
 
+/// Partial commits expose a second index to hooks. It must never be published.
+pub(crate) struct Private(fori_core::ClosedLock);
+
+impl Private {
+    pub(crate) fn editable_path(&self) -> &std::path::Path {
+        self.0.editable_path()
+    }
+    pub(crate) fn seal_edit(&self) -> Result<()> {
+        self.0.seal_edit()
+    }
+    pub(crate) fn discard(self) -> Result<()> {
+        self.0.unlock()
+    }
+}
+
 /// Hooks can replace the file at this path. Only a completed move may publish it.
 pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>);
 impl Held {
+    pub(crate) fn discard(self) -> Result<()> {
+        self.0.unlock()
+    }
     pub(crate) fn path(&self) -> &std::path::Path {
         self.0.editable_path()
     }

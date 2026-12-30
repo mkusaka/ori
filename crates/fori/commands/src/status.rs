@@ -800,7 +800,7 @@ fn collect<H: HashKind>(
             let (locked, staged) = crate::add::tracked(ctx, base)?;
             let mut checked = locked.check(ctx, staged)?;
             checked.tree(ctx, &store)?;
-            drop(checked.close(ctx)?);
+            checked.close(ctx)?.discard()?;
         } else {
             updates.force_write = false;
             let locked = working::LockedIndex::after_preflight(ctx, base)?;

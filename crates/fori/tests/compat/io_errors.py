@@ -102,6 +102,7 @@ def sites(log, root):
         path = re.sub(r'tmp_objdir-(?:fori-\d+-\d+|transaction-\w+)', 'tmp_objdir', path)
         path = re.sub(r'(^|/)(?:tmp_fori_\d+_\d+|tmp_(?:graph|obj)_\w+)(?= \(deleted\)$|$)', r'\1tmp', path)
         path = re.sub(r'^(two_(?:BASE|LOCAL|REMOTE|BACKUP)_)\d+(?= \(deleted\)$|$)', r'\1#', path)
+        path = re.sub(r'^\.git/next-index-\d+\.lock$', '.git/next-index-#.lock', path)
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}\.temp\.\w+$', r'\1#.temp', path)
@@ -174,7 +175,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
             op == 'link' and path.endswith('.pack') for op, _, path in events):
         raise RuntimeError('missing clone pack link')
     if site and (not hit.is_dir() or len(events) < nth or events[nth-1] != site[:3]):
-        raise RuntimeError(('missed or shifted injection', site, events[nth-1:nth], p.stderr[:160]))
+        raise RuntimeError(('missed or shifted injection', site, events[nth-1:nth], p.stderr[:160],
+                            'returncode', p.returncode, 'events', len(events)))
     if site and writer == 'linked-remove' and retired_unlink(op, path):
         paths = list(records(log, root))
         if nth != 1 or len(paths) != 2 or paths[0] != paths[1]:
@@ -571,7 +573,8 @@ def controls(trace, base):
             run(trace, root, root, [exe, 'write', str(errno.EIO)], os.environ, b'',
                 ('write', 2, 'data', errno.EIO), None)
         except RuntimeError as exc:
-            if exc.args[0][0] != 'missed or shifted injection':
+            if (exc.args[0][0] != 'missed or shifted injection'
+                    or exc.args[0][4:] != ('returncode', 3, 'events', 1)):
                 raise
         else:
             raise RuntimeError('accepted an unfired injection')
@@ -1392,10 +1395,13 @@ def effects(opts, trial):
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         import checkpoint_marks
         import commit_retirement
+        import index_retirement
         import pending_merge
         import resolution_retirement
         from retirement import LEGACY, gitfile_trials, legacy_trials, relink_trials
         for writer, cases, trials in (('commit-staged', commit_retirement.CASES, commit_retirement.trials),
+                                      ('commit-staged', index_retirement.CASES, index_retirement.trials),
+                                      ('push-quiet', ('reservations',), index_retirement.stash_trials),
                                       ('import-checkpoint', ('marks',), checkpoint_marks.trials),
                                       ('merge-pending', ('markers',), pending_merge.trials),
                                       ('merge-pending', ('bare', 'merge'), resolution_retirement.trials),
@@ -1489,7 +1495,7 @@ def effects(opts, trial):
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 final = set()
-                if writer in ('merge-pending', 'pull') and refs == 'reftable' and opts.fori != opts.upstream:
+                if writer in ('merge-pending', 'merge-driver', 'pull') and refs == 'reftable' and opts.fori != opts.upstream:
                     final = retry_tables.final_compaction(writer, candidate)
                 if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
                     guard = checkout_guard(candidate)

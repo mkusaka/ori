@@ -358,22 +358,26 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
     // A committed hook can move HEAD again. Report the transaction, not a fresh read.
     fn warn_committed_head(&self) {
         let [edit] = self.edits else { return };
-        if edit.name.as_bytes() != b"HEAD" {
-            return;
+        warn_head(edit);
+    }
+}
+
+pub(crate) fn warn_head<H: HashKind>(edit: &Edit<'_, H>) {
+    if edit.name.as_bytes() != b"HEAD" {
+        return;
+    }
+    match (edit.change, edit.expected, edit.follow) {
+        (Change::Set(id), Expected::Id(old) | Expected::Direct(old), _) => {
+            eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
         }
-        match (edit.change, edit.expected, edit.follow) {
-            (Change::Set(id), Expected::Id(old) | Expected::Direct(old), _) => {
-                eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
-            }
-            (Change::Symbolic(name), Expected::Any, Follow::NoDeref) => {
-                let target = String::from_utf8_lossy(name.as_bytes());
-                eprintln!("warning: HEAD was updated to {target}; do not retry");
-            }
-            (Change::Set(id), Expected::Any, Follow::NoDeref) | (Change::Set(id), Expected::Missing, _) => {
-                eprintln!("warning: HEAD was updated to {id}; do not retry");
-            }
-            _ => (),
+        (Change::Symbolic(name), Expected::Any, Follow::NoDeref) => {
+            let target = String::from_utf8_lossy(name.as_bytes());
+            eprintln!("warning: HEAD was updated to {target}; do not retry");
         }
+        (Change::Set(id), Expected::Any, Follow::NoDeref) | (Change::Set(id), Expected::Missing, _) => {
+            eprintln!("warning: HEAD was updated to {id}; do not retry");
+        }
+        _ => (),
     }
 }
 

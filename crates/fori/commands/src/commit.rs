@@ -10,7 +10,10 @@ pub(crate) use message::{Cleanup, trailer};
 pub(crate) mod summary;
 
 use crate::effects::refs;
-use crate::effects::{index::Held, state};
+use crate::effects::{
+    index::{Held, Private},
+    state,
+};
 use crate::{
     Context, ExitStatus, add,
     effects::hooks::{Hook, Outcome},
@@ -161,7 +164,7 @@ fn prepare_with_blobs<H: HashKind>(
     Ok(Candidate { tree, lock: held })
 }
 
-type PartialCandidate<H> = (Candidate<H>, Option<fori_core::ClosedLock>);
+type PartialCandidate<H> = (Candidate<H>, Option<Private>);
 
 struct StagedPaths<H: HashKind> {
     checked: crate::effects::index::CheckedIndex<H>,
@@ -328,12 +331,7 @@ impl<H: HashKind> Selection<H> {
 
     pub(super) fn preview(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
         let StagedPaths { checked, undo, has_head, .. } = self.stage(ctx, objects, false)?;
-        if let Some(undo) = undo {
-            checked.preview_partial(ctx, undo, has_head)
-        } else {
-            drop(checked.close(ctx)?);
-            Ok(())
-        }
+        if let Some(undo) = undo { checked.preview_partial(ctx, undo, has_head) } else { checked.close(ctx)?.discard() }
     }
 
     fn prepare(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>, amend_only: bool) -> Result<PartialCandidate<H>> {
@@ -630,7 +628,7 @@ fn record<H: HashKind>(
     let layout = &ctx.repo.layout;
     let index = temporary
         .as_ref()
-        .map(fori_core::ClosedLock::editable_path)
+        .map(Private::editable_path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
     let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };
@@ -705,6 +703,9 @@ fn record<H: HashKind>(
     }
     if opts.verify && ctx.commit_hook(Hook::CommitMessage(index, message_arg), opts.edit)? == Outcome::Veto {
         return Ok(ExitStatus::Failure);
+    }
+    if let Some(lock) = &temporary {
+        lock.seal_edit()?;
     }
     let mut message = draft.read()?;
     if let Some(editor) = &editor
@@ -797,7 +798,7 @@ fn record<H: HashKind>(
     }
     state::commit(ctx, &*refs, edit, &committer, candidate.lock, commit_state)?;
     // The temporary partial-commit index is only for pre-publication hooks.
-    drop(temporary);
+    let retired = temporary.map(Private::discard).transpose().inspect_err(|_| refs::warn_head(&edit));
     if rerere {
         crate::rerere::record::<H>(ctx)?;
     }
@@ -808,6 +809,7 @@ fn record<H: HashKind>(
     if let (Some(rewrite), Some(old)) = (rewrite, head.id) {
         rewrite.amended_as(ctx, &*refs, &objects, format!("{old} {id}\n").as_bytes(), Some(&author));
     }
+    retired?;
     if !opts.quiet {
         let hex = id.hex();
         let short = revision::abbreviated(&objects, id, &hex, minimum)?;
