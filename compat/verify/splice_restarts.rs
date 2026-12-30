@@ -97,6 +97,16 @@ proof fn replay<F: Fn(usize, usize) -> bool>(f: F, offsets: Seq<u32>, observed: 
     prefix.push(first)
 }
 
+pub(super) open spec fn recovered(offsets: Seq<u32>, observed: Seq<u32>, requested: usize,
+    answer: Option<Vec<usize>>) -> bool {
+    let blocks = if requested < offsets.len() { requested as int } else { offsets.len() as int };
+    let width = ((offsets.len() - 1) / blocks + 1) as usize;
+    &&& answer is Some <==> agrees(offsets, observed, width, offsets.len() as int)
+    &&& answer is Some ==> exact(answer->Some_0@, width, offsets.len() as int) &&
+        table::ordered(answer->Some_0@, offsets.len() as usize)
+    &&& offsets == observed ==> answer is Some
+}
+
 // Use independent layout positions: only the restart positions are
 // compared. No strict ordering assumption is needed for this lookup.
 pub(super) fn read(payload: &[u8], offsets: &[u32], observed: &[u32], requested: usize)
@@ -104,14 +114,7 @@ pub(super) fn read(payload: &[u8], offsets: &[u32], observed: &[u32], requested:
     requires offsets.len() == observed.len() <= u32::MAX, offsets.len() > 1, requested > 1,
         payload.len() > 4, table::be(payload@, 0) == 1,
         complete(offsets@, requested, payload@.skip(4)),
-    ensures ({
-        let blocks = if requested < offsets.len() { requested as int } else { offsets.len() as int };
-        let width = ((offsets.len() - 1) / blocks + 1) as usize;
-        &&& answer is Some <==> agrees(offsets@, observed@, width, offsets.len() as int)
-        &&& answer is Some ==> exact(answer->Some_0@, width, offsets.len() as int) &&
-            table::ordered(answer->Some_0@, offsets.len())
-    }),
-        offsets@ == observed@ ==> answer is Some,
+    ensures recovered(offsets@, observed@, requested, answer),
 {
     let count = offsets.len();
     let width = block::width(count, requested);

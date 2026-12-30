@@ -3164,14 +3164,37 @@ it checks equality at the indicated rows, not the validity of either layout.
 `replay` reconciles the writer's last-pair induction with the reader's
 first-pair recursion by carrying an arbitrary unread suffix. A mismatch
 in the prefix forces rejection regardless of the suffix. The splice
-harness passes the actual IEOT payload to the reader before appending the
-monitor, with matching positions for the successful round trip. Empty
-tables are omitted as in F121. This does not derive the observed vector
-from the encoded rows or verify lookup of IEOT in the final image.
+harness supplies matching positions for the successful round trip. Empty
+tables are omitted as in F121. F123 extends readback to the completed
+image. The observed vector is not derived from the encoded rows.
 
 The regression substitutes a different real row offset in each of four
 pairs separately and recomputes the image checksum. The image still opens
 and EOIE is unchanged, but `Index::blocks` rejects each misplaced offset.
+
+### F123 — select the generated IEOT from the completed image (F60/F81)
+
+The F60 splice harness now reads the generated nonempty table **after**
+writing FSMN, the supplied suffix, optional EOIE and the trailer. It uses
+one production `envelope::finish` result for both `metadata::monitor` and
+`metadata::get`. The latter selects IEOT from the full image. Neither the
+record bytes kept by the writer nor an earlier slice of its buffer are
+passed to the restart reader.
+
+`splice_table::leading_pair` connects the first wire header to its absolute
+payload range. F81 and F60 share `retained_rows.rs`: parsing more records
+cannot displace an earlier range, even if later records repeat the tag.
+`splice_wire::written` establishes the header, length and version from
+`records::write`. `readback` then applies F122's acceptance and exact
+restart-set theorem to the borrowed selection. A valid later duplicate
+cannot repair a disagreement at a restart in the first table.
+
+This assumes the generated IEOT starts at the supplied row cut and uses
+F119's framing assumptions for the remaining records. It does not prove
+absence when generation is disabled, derive row offsets or verify the
+outer checksum. The regression places good and misplaced tables in both
+orders around a monitor and an unknown optional extension, rebuilds EOIE
+and the checksum, and checks that only the first table controls acceptance.
 
 ## Properties
 

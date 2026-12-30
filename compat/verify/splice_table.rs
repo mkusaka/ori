@@ -1,5 +1,5 @@
 //! F119: select the emitted monitor through the index extension table.
-use super::{dispatch, dispatch::Extension, envelope, frame, metadata, sections};
+use super::{dispatch, dispatch::Extension, envelope, frame, metadata, retained_rows::retained, sections};
 use vstd::prelude::*;
 
 verus! {
@@ -127,6 +127,42 @@ proof fn finish(tail: Seq<u8>, body: usize, sparse: bool, rows: Seq<Extension>) 
     result
 }
 
+pub(super) open spec fn leading(s: Seq<u8>) -> bool {
+    &&& 8 <= s.len()
+    &&& sections::tag(s) == [b'I', b'E', b'O', b'T']
+    &&& 8 + sections::length(s) <= s.len()
+}
+
+pub(super) open spec fn selected(before: Seq<u8>, cut: usize, value: Option<&[u8]>) -> bool {
+    let s = before.skip(cut as int);
+    leading(s) ==> metadata::view(value) == Some(s.subrange(8, 8 + sections::length(s)))
+}
+
+// After consuming the leading IEOT, every later record (including any
+// duplicate IEOT) must leave its absolute payload range at index zero.
+proof fn leading_pair(image: Seq<u8>, prefix: Seq<u8>, rest: Seq<u8>, body: usize,
+    cut: usize, rows: Seq<Extension>)
+    requires leading(prefix), cut <= body <= image.len(),
+        image.subrange(cut as int, body as int) == prefix + rest,
+        sections::parse(prefix + rest, body, Seq::empty()) == Ok(rows),
+    ensures metadata::payload(image, rows, [b'I', b'E', b'O', b'T']) ==
+        Some(prefix.subrange(8, 8 + sections::length(prefix))),
+{
+    let tag = [b'I', b'E', b'O', b'T'];
+    let n = 8 + sections::length(prefix);
+    let row = Extension { tag, payload: (cut + 8) as usize..(cut + n) as usize };
+    let s = prefix + rest;
+    reveal_with_fuel(sections::parse, 2);
+    assert(sections::tag(s) == tag && sections::length(s) == n - 8);
+    assert(s.skip(n) =~= prefix.skip(n) + rest);
+    assert(sections::parse(s.skip(n), body, seq![row]) == Ok(rows));
+    retained(seq![row], rows, s.skip(n), body);
+    assert(rows[0] == row);
+    metadata::unique(rows, tag, 0);
+    assert(image.subrange(cut + 8, cut + n) =~= image.subrange(cut as int, body as int).subrange(8, n));
+    assert(s.subrange(8, n) =~= prefix.subrange(8, n));
+}
+
 proof fn table(image: Seq<u8>, before: Seq<u8>, wire: Seq<u8>, a: Around, body: usize)
     requires valid(before, a), framed(wire), image == before + wire + a.tail@ + a.trailer@,
         body == before.len() + wire.len() + a.tail@.len(),
@@ -168,10 +204,41 @@ proof fn table(image: Seq<u8>, before: Seq<u8>, wire: Seq<u8>, a: Around, body: 
     } else { missing(image, rows, marker()); }
 }
 
-pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around) -> (data: &'a [u8])
+fn lookup<'a>(out: &'a [u8], rows: &[Extension]) -> (data: Option<&'a [u8]>)
+    ensures metadata::view(data) == metadata::payload(out@, rows@, [b'I', b'E', b'O', b'T']),
+{
+    metadata::get(out, rows, &[b'I', b'E', b'O', b'T'])
+}
+
+fn resolve<'a>(image: &'a [u8], body: usize, rest: &[u8], a: Around,
+    Ghost(before): Ghost<Seq<u8>>, Ghost(wire): Ghost<Seq<u8>>)
+    -> (data: (&'a [u8], Option<&'a [u8]>))
+    requires valid(before, a), framed(wire), image@ == before + wire + a.tail@ + a.trailer@,
+        body == before.len() + wire.len() + a.tail@.len(),
+        rest@ == image@.subrange(a.cut as int, body as int),
+    ensures data.0@ == wire.skip(8), selected(before, a.cut, data.1),
+{
+    proof { table(image@, before, wire, a, body); }
+    let (cut, rows) = envelope::finish(body, rest).ok().unwrap();
+    assert(cut == a.cut);
+    let result = metadata::monitor(image, &rows, false, a.sparse, a.trailer.len());
+    let index = lookup(image, &rows);
+    proof {
+        let prefix = before.skip(cut as int);
+        if leading(prefix) {
+            assert(rest@ =~= prefix + (wire + a.tail@));
+            leading_pair(image@, prefix, wire + a.tail@, body, cut, rows@);
+        }
+    }
+    (result.ok().unwrap().unwrap(), index)
+}
+
+pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around)
+    -> (data: (&'a [u8], Option<&'a [u8]>))
     requires base <= old(out)@.len(), valid(old(out)@.take(base as int), a),
         framed(old(out)@.skip(base as int)),
-    ensures data@ == old(out)@.skip(base as int).skip(8),
+    ensures data.0@ == old(out)@.skip(base as int).skip(8),
+        selected(old(out)@.take(base as int), a.cut, data.1),
 {
     let ghost before = out@.take(base as int);
     let ghost wire = out@.skip(base as int);
@@ -195,13 +262,9 @@ pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around) -> (data:
         assert(tail@ =~= complete.skip(end as int));
         assert(complete =~= before + wire + tail@);
         assert(out@ =~= complete + a.trailer@);
-        table(out@, before, wire, Around { tail, digest: None, ..a }, body);
     }
     let (_, rest) = content.split_at(a.cut);
     assert(rest@ =~= out@.subrange(a.cut as int, body as int));
-    let (cut, rows) = envelope::finish(body, rest).ok().unwrap();
-    assert(cut == a.cut);
-    let result = metadata::monitor(out, &rows, false, a.sparse, a.trailer.len());
-    result.ok().unwrap().unwrap()
+    resolve(out, body, rest, Around { tail, digest: None, ..a }, Ghost(before), Ghost(wire))
 }
 }

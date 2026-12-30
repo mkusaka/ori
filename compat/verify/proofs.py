@@ -1492,6 +1492,9 @@ PROOFS = [
         ("read", INDEX_TABLE, "!matches(pos, offset)", "!matches(pos, count)", "postcondition not satisfied"),
         ("read", INDEX_TABLE, "starts.push(pos);", "starts.push(next);", "invariant not satisfied at end of loop body"),
         ("read", "compat/verify/splice_restarts.rs", "observed[i] as usize == off", "offsets[i] as usize == off", "unable to prove post-condition of closure"),
+        ("first", INDEX_DISPATCH, "return Some(row);", "return rows.last();", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "ext.payload.start..ext.payload.end", "ext.payload.start..ext.payload.start", "postcondition not satisfied"),
+        ("lookup", "compat/verify/splice_table.rs", "metadata::get(out, rows, &[b'I', b'E', b'O', b'T'])", "metadata::get(out, rows, &[b'E', b'O', b'I', b'E'])", "postcondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

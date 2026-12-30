@@ -12,6 +12,8 @@ pub(super) fn blocks(out: &mut Vec<u8>, data: &[u8], a: Around)
         final(out)@.take(old(out)@.len() as int) == old(out)@,
         data.len() == 0 ==> final(out)@ == old(out)@,
         data.len() > 0 ==> final(out)@.len() == a.cut + 12 + data.len() &&
+            final(out)@.subrange(a.cut as int, a.cut + 4) == seq![b'I', b'E', b'O', b'T'] &&
+            stat_words::be(final(out)@, a.cut + 4) == data.len() + 4 &&
             final(out)@.skip(a.cut + 12) == data@ &&
             stat_words::be(final(out)@, a.cut + 8) == 1,
 {

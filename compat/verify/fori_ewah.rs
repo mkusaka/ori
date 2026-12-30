@@ -37,6 +37,7 @@ mod records;
 #[path = "../../crates/fori/index/src/offsets/eoie.rs"]
 mod eoie;
 mod eoie_headers;
+mod retained_rows;
 mod splice_table;
 mod splice_offsets;
 mod splice_records;
@@ -470,11 +471,11 @@ fn recover(data: &[u8], token: &[u8], words: &[u64], count: usize,
 
 // Exercise the production writer and reader for any baseline token and
 // representable dirty bitmap, with an arbitrary pre-existing output prefix.
-fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize, around: splice_table::Around,
+fn monitor<'a>(out: &'a mut Vec<u8>, token: &[u8], dirty: &[u64], count: usize, around: splice_table::Around,
     field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
-    read: impl Fn(&[u8]) -> Option<u64>) -> (decoded: Vec<u64>)
-    requires splice_table::valid(out@, around),
+    read: impl Fn(&[u8]) -> Option<u64>) -> (decoded: (Vec<u64>, Option<&'a [u8]>))
+    requires splice_table::valid(old(out)@, around),
         token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
         forall|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) ==>
             stream::bits(w) <= u32::MAX && stream::bits(w) <= count,
@@ -485,12 +486,13 @@ fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize, around: 
         forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
         forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
         forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
-    ensures stream::trimmed(dirty@, decoded@),
+    ensures stream::trimmed(dirty@, decoded.0@),
+        splice_table::selected(old(out)@, around.cut, decoded.1),
 {
     let words = stream::trim(dirty);
     let bits = stream::length(words).unwrap();
     let base = out.len();
-    let written = fsmn_write::write(&mut out, token, dirty, field, bytes);
+    let written = fsmn_write::write(out, token, dirty, field, bytes);
     proof {
         let s = out@.skip(base as int);
         let w = choose|w: Seq<u64>| #[trigger] stream::trimmed(dirty@, w) &&
@@ -504,9 +506,9 @@ fn monitor(mut out: Vec<u8>, token: &[u8], dirty: &[u64], count: usize, around: 
         payload(s, token@, w, count);
     }
     let ghost wire = out@.skip(base as int);
-    let data = splice_table::select(&mut out, base, around);
+    let (data, index) = splice_table::select(out, base, around);
     assert(data@ == wire.skip(8));
     assert(fsmn::valid(data@, 5 + token.len() as int, count));
-    recover(data, token, words, count, find, trailer, read)
+    (recover(data, token, words, count, find, trailer, read), index)
 }
 }

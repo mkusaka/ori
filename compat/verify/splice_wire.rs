@@ -73,6 +73,7 @@ proof fn restored(input: Seq<u64>, dirty: Seq<u64>, decoded: Seq<u64>, p: Piece<
 }
 
 // Keep F120's arbitrary-byte framing case independent of pair generation.
+#[derive(Clone, Copy)]
 enum Table<'a> {
     Supplied(&'a [u8]),
     Generate { offsets: &'a [u32], caps: &'a [usize], requested: usize },
@@ -91,6 +92,45 @@ spec fn oversized(table: Table, records: Seq<u8>) -> bool {
             splice_records::complete(offsets@, requested, records) && records.len() + 4 > u32::MAX,
         _ => false,
     }
+}
+
+// The first record occupies the extension prefix up to the monitor.
+spec fn emitted(before: Seq<u8>, cut: usize, offsets: Seq<u32>, requested: usize) -> bool {
+    let s = before.skip(cut as int);
+    &&& splice_table::leading(s)
+    &&& 8 + super::sections::length(s) == s.len()
+    &&& s.len() > 12
+    &&& super::table::be(s, 8) == 1
+    &&& splice_records::complete(offsets, requested, s.skip(12))
+}
+
+proof fn written(before: Seq<u8>, cut: usize, data: Seq<u8>, offsets: Seq<u32>, requested: usize)
+    requires data.len() > 0, before.len() == cut + 12 + data.len(),
+        before.subrange(cut as int, cut + 4) == seq![b'I', b'E', b'O', b'T'],
+        super::stat_words::be(before, cut + 4) == data.len() + 4,
+        super::stat_words::be(before, cut + 8) == 1,
+        before.skip(cut + 12) == data, splice_records::complete(offsets, requested, data),
+    ensures emitted(before, cut, offsets, requested),
+{
+    let s = before.skip(cut as int);
+    assert(super::sections::tag(s) == [b'I', b'E', b'O', b'T']);
+    assert(s.skip(12) =~= data);
+}
+
+fn readback(index: Option<&[u8]>, offsets: &[u32], observed: &[u32], requested: usize,
+    Ghost(before): Ghost<Seq<u8>>, cut: usize) -> (answer: Option<Vec<usize>>)
+    requires offsets.len() == observed.len() <= u32::MAX, offsets.len() > 1, requested > 1,
+        emitted(before, cut, offsets@, requested), splice_table::selected(before, cut, index),
+    ensures super::splice_restarts::recovered(offsets@, observed@, requested, answer),
+{
+    let payload = index.unwrap();
+    proof {
+        let s = before.skip(cut as int);
+        assert(payload@ =~= s.skip(8));
+        assert(payload@.skip(4) =~= s.skip(12));
+        assert(super::table::be(payload@, 0) == 1);
+    }
+    super::splice_restarts::read(payload, offsets, observed, requested)
 }
 
 fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, token: &[u8],
@@ -127,18 +167,19 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, 
             if data.len() > (u32::MAX - 4) as usize { return Err(data); }
             super::splice_offsets::blocks(&mut out, &data, around);
             if !data.is_empty() {
-                assert(splice_records::complete(offsets@, requested, out@.skip(around.cut + 12)));
-                let end = out.len();
-                assert(around.cut + 12 < end);
-                let payload = &out[around.cut + 8..];
-                assert(payload@.skip(4) =~= data@);
-                assert(super::table::be(payload@, 0) == 1);
-                let starts = super::splice_restarts::read(payload, offsets, offsets, requested);
-                assert(starts is Some);
+                proof { written(out@, around.cut, data@, offsets@, requested); }
             }
         },
     }
-    let decoded = monitor(out, token, &dirty, count as usize, around, field, bytes, find, trailer, read);
+    let ghost before = out@;
+    let out = &mut out;
+    let (decoded, index) = monitor(out, token, &dirty, count as usize, around, field, bytes, find, trailer, read);
+    if let Table::Generate { offsets, requested, .. } = table {
+        if count > 1 && requested > 1 {
+            let starts = readback(index, offsets, offsets, requested, Ghost(before), around.cut);
+            assert(starts is Some);
+        }
+    }
     proof {
         assert forall|j: int| 0 <= j < pieces.len() implies #[trigger] placed(input@, decoded@, pieces@[j]) by {
             restored(input@, dirty@, decoded@, pieces@[j]);

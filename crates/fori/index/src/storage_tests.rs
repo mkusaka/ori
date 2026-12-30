@@ -2526,6 +2526,47 @@ fn splice_records_count_across_changed_stages_and_shifted_raw_restarts() -> Resu
 }
 
 #[test]
+fn splice_restart_lookup_keeps_the_first_table_across_monitor_and_duplicate() -> Result<()> {
+    let image = entries(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0)])?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut update = image.monitor_update(Some(b"IEOT"))?;
+    update.checked(image.slot(2).ok_or_else(bad)?)?;
+    let plan = image.splice(&[Edit::Remove(b"b")], &options)?.with_monitor(&update)?.with_acceleration(false, 2);
+    let mut bytes = Vec::new();
+    let offsets = plan.write_with_offsets(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    let rows = &original.extensions;
+    assert_eq!(rows.iter().map(|r| &r.tag).collect::<Vec<_>>(), [b"IEOT", b"FSMN"]);
+    let cut = rows[0].payload.start - 8;
+    let body = &original.as_bytes()[..rows[1].payload.end];
+    let valid = &body[cut..rows[0].payload.end];
+    let mut wrong = valid.to_vec();
+    // The second pair points at row one rather than the final row.
+    wrong[20..24].copy_from_slice(&offsets[1].to_be_bytes());
+    for good_first in [true, false] {
+        let mut out = body.to_vec();
+        if !good_first {
+            out[cut..rows[0].payload.end].copy_from_slice(&wrong);
+        }
+        out.extend_from_slice(b"TEST\0\0\0\x08IEOT\0\0\0\0");
+        out.extend_from_slice(if good_first { &wrong } else { valid });
+        Index::<Sha1>::eoie(&mut out, 0, cut)?;
+        encode::finish::<Sha1>(&mut out, 0, false)?;
+        let index = Index::<Sha1>::parse(out)?;
+        index.verify_checksum()?;
+        assert_eq!(index.extension(b"IEOT"), Some(if good_first { &valid[8..] } else { &wrong[8..] }));
+        assert_eq!(index.extension(b"FSMN"), original.extension(b"FSMN"));
+        assert!(index.row(1)?.flags.fsmonitor_valid);
+        if good_first {
+            assert_eq!(index.blocks()?, [0, 2]);
+        } else {
+            assert!(index.blocks().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),
