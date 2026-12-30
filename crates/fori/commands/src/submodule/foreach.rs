@@ -15,32 +15,54 @@ use std::{
 struct Walk<'a> {
     quiet: bool,
     recursive: bool,
+    super_prefix: &'a [u8],
     command: &'a [OsString],
     overrides: &'a [OsString],
     cwd: &'a Path,
     out: &'a mut dyn Write,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
+    const USAGE: &str = "usage: git submodule foreach [--quiet] [--recursive] [--] <command>
+
+    -q, --[no-]quiet      suppress output of entering each submodule command
+    --[no-]recursive      recurse into nested submodules\n\n";
     let mut recursive = false;
-    while let Some((option, rest)) = args.split_first() {
-        match option.as_bytes() {
-            b"--" if helper => {
-                args = rest;
-                break;
-            }
+    let mut super_prefix = b"".as_slice();
+    let mut command = Vec::new();
+    let mut iter = args.iter();
+    // The wrapper inserts -- before the command. Direct helper callers must supply it themselves.
+    while let Some(arg) = iter.next() {
+        match arg.as_bytes() {
+            b"--" if helper => break,
             b"--recursive" => recursive = true,
             b"--no-recursive" if helper => recursive = false,
             b"-q" | b"--quiet" => quiet = true,
             b"--no-quiet" if helper => quiet = false,
-            flag if !helper && flag.starts_with(b"-") => {
-                let _ = writeln!(io::stderr(), "usage: git submodule foreach [--recursive] <command>");
-                return Ok(ExitStatus::Failure);
+            b"--no-super-prefix" if helper => super_prefix = b"",
+            b"--super-prefix" if helper => {
+                let Some(value) = iter.next() else {
+                    eprintln!("error: option `super-prefix' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                super_prefix = value.as_bytes();
             }
-            flag if flag.starts_with(b"-") => return Err(Error::unsupported("submodule foreach option")),
-            _ => break,
+            v if helper && let Some(value) = v.strip_prefix(b"--super-prefix=") => super_prefix = value,
+            v if !helper && v.starts_with(b"-") => return super::options::usage(),
+            v if v.starts_with(b"-") && v != b"-" => {
+                return super::options::helper_usage(ctx, v, USAGE, &[b"quiet", b"recursive"]);
+            }
+            _ => {
+                command.push(arg.clone());
+                if !helper {
+                    break;
+                }
+            }
         }
-        args = rest;
+    }
+    command.extend(iter.cloned());
+    if !super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
+        return Err(Error::unsupported("submodule foreach with both prefix and super-prefix"));
     }
     if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|name| std::env::var_os(name).is_some()) {
         let actual = Repository::discover_child(ctx.root()?, &ctx.overrides)?.layout;
@@ -48,7 +70,15 @@ pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool,
             return Err(Error::unsupported("redirected submodule foreach layout"));
         }
     }
-    let mut walk = Walk { quiet, recursive, command: args, overrides: &ctx.overrides, cwd: &ctx.cwd, out: ctx.out };
+    let mut walk = Walk {
+        quiet,
+        recursive,
+        super_prefix,
+        command: &command,
+        overrides: &ctx.overrides,
+        cwd: &ctx.cwd,
+        out: ctx.out,
+    };
     match ctx.repo.layout.format {
         Format::Sha1 => walk.visit::<Sha1>(&ctx.repo, 0)?,
         Format::Sha256 => walk.visit::<Sha256>(&ctx.repo, 0)?,
@@ -122,7 +152,8 @@ impl Walk<'_> {
             // A previous command can replace a later sibling. Check again
             // before changing directory and before recursive discovery.
             let Some(dir) = populated(repo, root, entry.path, name)? else { continue };
-            let display = rev_parse::relative(self.cwd, &dir);
+            let mut display = self.super_prefix.to_vec();
+            display.extend_from_slice(&rev_parse::relative(self.cwd, &dir));
             if !self.quiet {
                 self.out.write_all(b"Entering '").map_err(output_error)?;
                 self.out.write_all(&display).map_err(output_error)?;
@@ -136,9 +167,13 @@ impl Walk<'_> {
                         command.env_remove(OsStr::from_bytes(var));
                     }
                 }
-                let status = fori_core::child::status(command.current_dir(&dir).env("GIT_DIR", ".git"), "submodule")
-                    .map_err(|e| Error::io("run", command.get_program(), e))?;
-                if !status.success() {
+                let status = fori_core::child::status(command.current_dir(&dir).env("GIT_DIR", ".git"), "submodule");
+                if let Err(err) = &status {
+                    let message = err.to_string();
+                    let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                    eprintln!("error: cannot run {}: {reason}", command.get_program().to_string_lossy());
+                }
+                if !status.is_ok_and(|s| s.success()) {
                     return Err(Error::invalid(format!(
                         "run_command returned non-zero status for {}\n.",
                         String::from_utf8_lossy(&display)
@@ -151,8 +186,12 @@ impl Walk<'_> {
                 if child.layout.worktree.as_deref() != Some(&dir) || child.layout.format != H::FORMAT {
                     return Err(Error::invalid("unexpected submodule repository"));
                 }
-                self.visit::<H>(&child, depth.saturating_add(1))
-                    .map_err(|e| Error::invalid(format!("recursive foreach: {e}")))?;
+                self.visit::<H>(&child, depth.saturating_add(1)).map_err(|e| {
+                    Error::invalid(format!(
+                        "{e}\nfatal: run_command returned non-zero status while recursing in the nested submodules of {}\n.",
+                        String::from_utf8_lossy(&display)
+                    ))
+                })?;
             }
         }
         Ok(())
@@ -168,7 +207,7 @@ impl Walk<'_> {
     ) -> Option<Command> {
         let (program, args) = self.command.split_first()?;
         if !args.is_empty() {
-            let mut cmd = Command::new(program);
+            let mut cmd = fori_core::child::shell(program, true);
             cmd.args(args);
             return Some(cmd);
         }
