@@ -78,7 +78,8 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
     let offsets: Vec<_> =
         tree.lines().filter_map(|line| locations.get(line.split_ascii_whitespace().nth(2)?).copied()).collect();
     assert_eq!(offsets.len(), 320);
-    let args = ["diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "-p", "HEAD"];
+    // Ambient diff.colorMoved serializes the queue even when stdout has no color.
+    let args = ["diff-tree", "--root", "--no-commit-id", "-r", "--no-color-moved", "--no-renames", "-p", "HEAD"];
     let mut argv = vec!["-C".into(), root.0.clone().into_os_string()];
     argv.extend(args.iter().map(std::ffi::OsString::from));
     let mut out = Vec::new();
@@ -101,7 +102,7 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
     }
     // -M defers emission until all candidates are known. The observer is
     // thread-local, so it sees only the first partition in the parallel run.
-    let args = ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-p", "HEAD"];
+    let args = ["diff-tree", "--root", "--no-commit-id", "-r", "--no-color-moved", "-M", "-p", "HEAD"];
     argv.truncate(2);
     argv.extend(args.iter().map(std::ffi::OsString::from));
     SPANS.replace(Some(Vec::new()));

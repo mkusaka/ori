@@ -2044,6 +2044,66 @@ def filesystem_pair(r):
         r.write(path, data + b'\n')
 
 
+def filesystem_output(r):
+    filesystem_pair(r)
+    (r.root / 'out').mkdir()
+    yield step('diff', '--no-index', '--output=out/result', 'left/a', 'right/a')
+    (r.root / 'out/result').chmod(0o750)
+    yield step('diff', '--no-index', 'left', 'right', '--output', 'out/result', '-M', '--stat', '-p')
+    assert (r.root / 'out/result').stat().st_mode & 0o777 == 0o750
+    yield step('diff', '--no-index', 'left', '--output=out/names', 'right', '--raw', '-z')
+    yield step('diff', '--no-index', '--output=out/limited', '--name-only', 'left', 'right', '--', 'd')
+
+
+def filesystem_output_empty(r):
+    filesystem_pair(r)
+    for flags in (['left/a', 'left/a'], ['--quiet', 'left', 'right'], ['--diff-filter=T*', 'left', 'right'],
+                  ['--diff-filter=D', 'left/a', 'right/a'], ['-', '-']):
+        r.write('result', b'prior contents\n')
+        yield step('diff', '--no-index', '--output=result', *flags)
+        assert (r.root / 'result').read_bytes() == b''
+
+
+def filesystem_output_stream(r):
+    filesystem_pair(r)
+    yield step('diff', '--no-index', '--output=stdin.patch', '-', 'right/a', data=b'from stdin\n')
+    yield step('diff', '--no-index', '--output=add.patch', '/dev/null', 'right/a')
+    yield step('diff', '--output=implicit.patch', '/dev/null', 'right/a')
+    yield step('diff', '--no-index', '--output', 'with space', 'left/a', 'right/a', '--color=always')
+    yield step('diff', '--no-index', '--output=--literal', 'left/a', 'right/a')
+
+
+def filesystem_output_prefix(r):
+    filesystem_pair(r)
+    for flags in (['--stat', '--patch'], ['--name-status'], ['--word-diff=plain']):
+        yield step('diff', '--no-index', '--output=result', '--line-prefix', 'row: ', *flags, 'left', 'right')
+    yield step('diff', '--no-index', 'left/a', 'right/a', '--line-prefix', '--output=kept', '--output=result')
+
+
+def filesystem_output_check(r):
+    filesystem_pair(r)
+    r.write('right/a', b'after \n')
+    yield step('diff', '--no-index', '--check', '--output=problems', 'left/a', 'right/a')
+    yield step('diff', '--no-index', '--check', '--output=problems', 'left/d', 'right/d')
+
+
+def filesystem_output_binary(r):
+    r.write('a', b'old\0file\n')
+    r.write('b', b'new\0file\n')
+    for flags in ([], ['--binary'], ['--stat', '--patch'], ['--text', '--line-prefix=prefix']):
+        yield step('diff', '--no-index', '--output=report', *flags, 'a', 'b')
+
+
+def diff_output_replace(r):
+    option_changes(r)
+    r.write('result', b'old report\n')
+    for flags in (['--exit-code'], ['--line-prefix=|', '--patch-with-stat'], ['--raw', '-z'], ['--quiet']):
+        yield step('diff', '--output', 'result', *flags)
+    r.setup('add', 'a')
+    yield step('diff', '--cached', '--output=result', '--name-status')
+    yield step('diff', '--output=result', '--diff-filter=D*', 'HEAD')
+
+
 def filesystem_order(r):
     filesystem_pair(r)
     r.write('order', b'/dev/null\nright/h\nright/d\nleft/d\n*/g\n')
@@ -2926,6 +2986,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-paths': combined_paths,
          'patches.commit-trailers': commit_trailers,
          'patches.everyday': everyday,
+         'patches.filesystem-output': filesystem_output,
+         'patches.filesystem-output-empty': filesystem_output_empty,
+         'patches.filesystem-output-stream': filesystem_output_stream,
+         'patches.filesystem-output-prefix': filesystem_output_prefix,
+         'patches.filesystem-output-check': filesystem_output_check,
+         'patches.filesystem-output-binary': filesystem_output_binary,
+         'patches.diff-output-replace': diff_output_replace,
          'patches.filesystem-order': filesystem_order,
          'patches.filesystem-trailing': filesystem_trailing,
          'patches.filesystem-literals': filesystem_literals,

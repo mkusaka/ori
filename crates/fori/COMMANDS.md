@@ -112,7 +112,11 @@ refusals, not instructions to invoke another Git client.
   enable switch.
 - `diff` supports `GIT_EXTERNAL_DIFF`, `diff.external`, named `.command`
   drivers, trusted exit status, path counters, `--no-ext-diff` and
-  `--output=<regular-file>` for repository comparisons. Textconv applies to
+  `--output=<regular-file>` for repository and `--no-index` comparisons.
+  Output is staged in its destination directory. An existing destination must
+  be readable, writable, unshared and unchanged since preflight. Symlinks,
+  special files, multiple destinations and outputs overlapping a `--no-index`
+  input or compared directory are refused. Textconv applies to
   porcelain patches, explicit `show --textconv` blobs and pickaxe, not stat-only
   output. Cache entries are notes keyed by stored blob IDs; cache writes are
   best effort, disabled outside a repository. No symbolic cache refs or

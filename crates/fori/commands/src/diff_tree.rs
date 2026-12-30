@@ -5,6 +5,7 @@ mod binary;
 mod check;
 pub(crate) mod colour;
 mod combined;
+mod destination;
 pub(crate) mod diff_pairs;
 mod dirstat;
 pub(crate) mod drivers;
@@ -24,6 +25,7 @@ mod worktree;
 
 use crate::{Context, ExitStatus, output_error, revision, stage};
 use batch::Batches;
+pub(crate) use destination::Destination;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Change, Intent, TreeIter, base_name_compare, staged, tree_to_tree_with_limit};
 use fori_history::{Commit, Peel, peel};
@@ -338,32 +340,12 @@ fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
-    let mut dest = None;
-    let mut filtered;
-    let args = if command == Command::Diff
-        && args.iter().take_while(|a| *a != "--").any(|a| a == "--output" || a.as_bytes().starts_with(b"--output="))
-    {
-        filtered = Vec::new();
-        let mut flags = true;
-        let mut iter = args.iter();
-        while let Some(arg) = iter.next() {
-            if arg == "--" {
-                flags = false;
-            }
-            if flags && arg == "--output" {
-                let Some(path) = iter.next() else { return Ok(ExitStatus::Usage) };
-                dest = Some(ctx.cwd.join(path));
-            } else if flags && let Some(name) = arg.as_bytes().strip_prefix(b"--output=") {
-                dest = Some(ctx.cwd.join(std::ffi::OsStr::from_bytes(name)));
-            } else {
-                filtered.push(arg.clone());
-            }
-        }
-        filtered.as_slice()
+    let (args, dest) = if command == Command::Diff {
+        Destination::extract(Some(ctx), &ctx.cwd, args)?
     } else {
-        args
+        (std::borrow::Cow::Borrowed(args), None)
     };
-    let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
+    let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, &args, command)?;
     let expanded;
     if matches!(command, Command::Diff | Command::Tree)
         && let [arg] = revs.as_slice()
@@ -467,10 +449,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
     }?;
     if let Some(bytes) = buffered {
-        if let Some(path) = dest {
-            let mut file = output_file(&path)?;
-            opts.write_output(&mut file, &bytes)?;
-            fori_core::close(file).map_err(output_error)?;
+        if let Some(dest) = dest {
+            dest.diff(&opts, &bytes, &[])?;
         } else {
             opts.write_output(ctx.out, &bytes)?;
         }
@@ -478,7 +458,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     Ok(status)
 }
 
-// Do not create or truncate a destination before the comparison succeeds.
+// Streaming destination for log and shortlog. Diff uses a preflighted Destination.
 pub(crate) fn output_file(path: &std::path::Path) -> Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(

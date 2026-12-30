@@ -15,6 +15,7 @@ commands/src/credential/store.rs Lock::take_index lock.commit
 commands/src/diagnose.rs OFlags::CREATE OFlags::TRUNC OFlags::WRONLY file.write_all fs::create_dir_all
 commands/src/diff_tree.rs .set_len OFlags::CREATE OFlags::WRONLY
 commands/src/diff_tree/batch/tests.rs fs::create_dir fs::remove_dir_all
+commands/src/diff_tree/destination.rs .persist .persist_new .set_permissions OFlags::RDWR TempFile::new file.write_all
 commands/src/diff_tree/drivers.rs TempFile::create tmp.write_all*4
 commands/src/difftool.rs DirBuilder::new TempFile::create fs::remove_dir tmp.write_all
 commands/src/difftool/directory.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::rename fs::set_permissions import:symlink import:unlinkat symlink unlinkat*2
