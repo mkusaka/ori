@@ -528,10 +528,21 @@ impl<H: HashKind> RemoteHead<H> {
                 }
                 Ok(())
             });
-            return match result {
-                Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => Ok(()),
-                other => other,
-            };
+            if let Err(error) = &result
+                && let fori_core::Reason::Locked(path) = error.reason()
+            {
+                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+                    eprintln!("error: cannot lock references");
+                } else {
+                    eprintln!(
+                        "error: cannot lock ref '{}': {}",
+                        String::from_utf8_lossy(name.as_bytes()),
+                        crate::reset::lock_message(path)
+                    );
+                }
+                return Ok(());
+            }
+            return result;
         }
         // Even a create-only attempt that finds an existing HEAD runs preparing.
         if !dry_run {

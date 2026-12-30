@@ -833,6 +833,26 @@ def follow_head(r, staged=False):
         assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
 
 
+def follow_locked(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('fetch', '-q', 'up')
+    r.setup('config', 'remote.up.followRemoteHEAD', 'always')
+    files = r.setup('rev-parse', '--show-ref-format').strip() == b'files'
+    name = 'refs/remotes/up/HEAD'
+    for flags in [(), ('-q',), ('--atomic',)]:
+        r.setup('symbolic-ref', name, 'refs/remotes/up/old')
+        lock = r.write('.git/'+name+'.lock', b'peer')
+        yield step('fetch', *flags, 'up')
+        assert lock.read_bytes() == b'peer'
+        assert r.setup('symbolic-ref', name).strip() == (b'refs/remotes/up/old' if files else b'refs/remotes/up/main')
+        lock.unlink()
+        (r.root/'.git/modules').mkdir(exist_ok=True)
+    yield step('fetch', '-q', 'up')
+    assert r.setup('symbolic-ref', name).strip() == b'refs/remotes/up/main'
+
+
 def follow_advice(r):
     seed(r)
     r.setup('branch', 'old')
@@ -2733,6 +2753,106 @@ def recursive_policy(r, all_remotes=False):
     assert r.setup(*client, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
     assert r.setup('-C', '../client/sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
     assert b'?'+r.setup('rev-parse', 'HEAD:a').strip() in r.setup(*client, 'rev-list', '--objects', '--missing=print', 'origin/main')
+
+
+def fetch_unshallow_guard(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for flags in [('--unshallow',), ('--unshallow', '--depth=1'), ('--depth=1', '--deepen=2'),
+                  ('--deepen=-1',), ('--unsh', '--no-dept'), ('--deepen=1', '--unshallow')]:
+        yield step('fetch', '--upload-pack=./gate', *flags, 'up')
+        assert not (r.root/'called').exists()
+        assert receipt.read_bytes() == b'previous\n'
+        assert not r.setup('for-each-ref', 'refs/remotes/up')
+
+
+def fetch_depth_resets(r):
+    seed(r)
+    for i in range(5):
+        r.setup('commit', '--allow-empty', '-qm', str(i))
+    client = ('-C', '../short')
+    r.setup('clone', '-q', '--no-local', '--depth=1', '.', '../short')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    for flags, count in [(('--depth=0', '--depth', '2'), 2), (('--deepen=0',), 2),
+                         (('--depth=5', '--no-depth', '--deep=1'), 3),
+                         (('--deepen=2', '--no-deep', '--dept=4'), 4),
+                         (('--deepen=-1', '--deepen=0x1'), 5), (('--unsh',), 6)]:
+        yield step(*client, 'fetch', '-q', *flags, 'origin')
+        assert int(r.setup(*client, 'rev-list', '--count', 'origin/main')) == count
+        r.setup(*client, 'fsck', '--full', '--strict')
+    assert not (r.base/'short/.git/shallow').exists()
+
+
+def fetch_long_options(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('update-ref', 'refs/remotes/up/stale', 'HEAD')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--porc', '--no-write-f', '--prune', '--no-prune-t', 'up')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/stale')
+    assert receipt.read_bytes() == b'previous\n'
+    yield step('fetch', 'up', '--app', '--no-ta', '--fo', '--no-for', '--ver', 'main')
+    assert receipt.read_bytes().startswith(b'previous\n')
+    yield step('fetch', '--multi', '--recurse-submodules', '--no-recurse-submodules', '--q', 'up')
+    yield step('fetch', '--al', '--no-al', '--at', '--no-at', '--no-auto-m', '--no-write-c', 'up')
+    yield step('fetch', '--recurse-submodules-d', 'yes', '--no-recurse-submodules-d', '--subm', 'child/',
+               '--no-subm', '--no-shallow-s', '--no-shallow-e', 'up')
+
+
+def fetch_long_values(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    packets = yield from fetch_packets(r, 'fetch', '--upl=./gate', '--no-upl', '--ser=one', '--ser', '--ta',
+                                       '--jo=1', '--refm=', 'up', 'main')
+    assert fetch_server_values(packets) == [b'one', b'--ta']
+    assert not (r.root/'called').exists()
+    assert not r.setup('for-each-ref', 'refs/remotes/up')
+    yield step('fetch', '--upl', 'git-upload-pack', '--ser=old', '--no-ser', '--negotiation-t=HEAD', 'up')
+    assert r.setup('rev-parse', 'up/main') == r.setup('rev-parse', 'HEAD')
+
+
+def fetch_long_errors(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for arg in ['--pr', '--no-pr', '--u', '--rec', '--no-rec', '--negotiation', '--negotiat', '--de',
+                '--no-', '--n', '--no-ipv', '--no-refmap', '--no-unshallow', '--no-refetch', '--unknown',
+                '--force=x', '--no-tags=x', '--no-upload-pack=x', '--depth', '--deepen=bad', '--shallow-since',
+                '--filter', '--upload-pack', '--refmap', '--negotiation-include', '--submodule-prefix']:
+        yield step('fetch', '--upload-pack=./gate', 'up', arg)
+        assert not (r.root/'called').exists()
+        assert receipt.read_bytes() == b'previous\n'
+
+
+def fetch_strict_options(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for arg in ['--ver', '--pr', '--no-ta', '--ser=one']:
+        yield step('fetch', arg, 'up')
+        assert receipt.read_bytes() == b'previous\n'
+    yield step('fetch', '--prune', '--no-tags', '--recurse-submodules=no', '--end-of-options', 'up')
+
+
+def fetch_probe_prefixes(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--negotiate-o', '--negotiation-t=HEAD', '-qn', 'up')
+    yield step('fetch', '--negotiate-only', '--negotiation-r', 'HEAD', '--negotiation-i=HEAD', '--qui', 'up')
+    assert receipt.read_bytes() == b'previous\n'
+    assert not r.setup('for-each-ref', 'refs/remotes/up')
+
+
+def fetch_completion(r):
+    seed(r)
+    yield step('fetch', '--git-completion-helper')
+    yield step('fetch', '--git-completion-helper-all')
 
 
 def fetch_clusters(r):
@@ -8454,6 +8574,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
          'fetch.clusters': fetch_clusters,
+         'fetch.unshallow-guard': fetch_unshallow_guard,
+         'fetch.follow-locked': follow_locked,
+         'fetch.depth-resets': fetch_depth_resets,
+         'fetch.long-options': fetch_long_options,
+         'fetch.long-values': fetch_long_values,
+         'fetch.long-errors': fetch_long_errors,
+         'fetch.strict-options': fetch_strict_options,
+         'fetch.probe-prefixes': fetch_probe_prefixes,
+         'fetch.completion': fetch_completion,
          'fetch.verbosity': fetch_verbosity,
          'fetch.config-recursion': fetch_config_recursion,
          'fetch.server-actions': fetch_server_actions,

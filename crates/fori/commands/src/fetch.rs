@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod long;
 pub(crate) mod submodules;
 use submodules::Mode;
 
@@ -81,6 +82,9 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(status) = long::completion(ctx.out, args)? {
+        return Ok(status);
+    }
     execute(ctx, args, &action(b"fetch", args), false, Integration::None, None)
 }
 
@@ -154,19 +158,6 @@ fn execute(
     }
 }
 
-// parse-options checks for a misspelled long option before continuing a cluster.
-fn short_typo(arg: &[u8]) -> bool {
-    arg.len() >= 3
-        && !matches!(arg[0], b'j' | b'o')
-        && (arg.starts_with(b"no-")
-            || include_bytes!("fetch.options").split(|&b| b == b'\n').any(|line| {
-                let flags = line.split(|&b| b == b'|').next().unwrap_or_default();
-                flags
-                    .split(|&b| b == b' ')
-                    .any(|flag| flag.strip_prefix(b"--").is_some_and(|name| name.starts_with(arg)))
-            }))
-}
-
 fn execute_for<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
@@ -176,6 +167,10 @@ fn execute_for<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     let mut probe = false;
+    let mut probe_compatible = true;
+    let mut depth = None;
+    let mut deepen = 0;
+    let mut unshallow = false;
     let mut all = None;
     let mut many = false;
     let mut refmap = Vec::new();
@@ -190,17 +185,25 @@ fn execute_for<H: HashKind>(
     let mut argv = args.iter().map(|s| s.as_bytes());
     let mut cluster: &[u8] = &[];
     loop {
-        let opt = if cluster.is_empty() {
+        let (opt, enabled, value) = if cluster.is_empty() {
             let Some(arg) = argv.next() else { break };
             if !options || !arg.starts_with(b"-") || arg == b"-" {
                 positional.push(arg);
                 continue;
             }
-            if arg.starts_with(b"--") {
-                arg
+            if matches!(arg, b"--" | b"--end-of-options") {
+                options = false;
+                continue;
+            }
+            if let Some(raw) = arg.strip_prefix(b"--") {
+                // Pull has its own option namespace and must not inherit fetch-only abbreviations.
+                let Some(flag) = long::parse(raw, &mut argv, !opts.strict_children)? else {
+                    return crate::help::usage_error(b"fetch");
+                };
+                (flag.name, flag.enabled, flag.value)
             } else {
                 cluster = &arg[1..];
-                if short_typo(cluster) {
+                if long::short_typo(cluster) {
                     let name = cluster.split(|&b| b == b'=' || b.is_ascii_control()).next().unwrap_or_default();
                     eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
                     return Ok(ExitStatus::Code(129));
@@ -210,106 +213,83 @@ fn execute_for<H: HashKind>(
         } else {
             let (flag, tail) = cluster.split_at(1);
             cluster = tail;
-            flag
+            let value = if !matches!(flag, b"o" | b"j") {
+                b"".as_slice()
+            } else if !cluster.is_empty() {
+                std::mem::take(&mut cluster)
+            } else if let Some(value) = argv.next() {
+                value
+            } else {
+                eprintln!("error: switch `{}' requires a value", char::from(flag[0]));
+                return crate::help::usage_error(b"fetch");
+            };
+            (flag, true, value)
         };
-        let mut parts = opt.splitn(2, |&b| b == b'=');
-        let key = parts.next().unwrap_or_default();
-        if matches!(key, b"--shallow-since" | b"--shallow-exclude") {
-            let value =
-                parts.next().or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing shallow revision"))?;
-            if key == b"--shallow-since" {
-                since = Some(value);
-            } else {
-                exclusions.push(value);
-            }
-            continue;
-        }
-        if matches!(key, b"--depth" | b"--deepen" | b"--unshallow") {
-            if opts.depth.is_some() {
-                return Err(Error::invalid("incompatible depth options"));
-            }
-            let value = parts.next();
-            opts.depth = Some(if key == b"--unshallow" && value.is_none() {
-                Depth::Unshallow
-            } else if key == b"--unshallow" {
-                return Err(Error::invalid("--unshallow takes no argument"));
-            } else {
-                let n = transfer::shallow::number(
-                    value.or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing depth"))?,
-                )?;
-                if key == b"--depth" { Depth::Absolute(n) } else { Depth::Relative(n) }
-            });
-            continue;
-        }
+        // Check parsed options, not raw argv: values and operands can start with '-'.
+        probe_compatible &= match opt {
+            b"--tags" | b"--write-fetch-head" => !enabled,
+            b"--negotiation-restrict"
+            | b"--negotiation-tip"
+            | b"--negotiation-include"
+            | b"--negotiate-only"
+            | b"--all"
+            | b"--multiple"
+            | b"m"
+            | b"--stdin"
+            | b"--atomic"
+            | b"--verbose"
+            | b"v"
+            | b"n"
+            | b"--recurse-submodules"
+            | b"--quiet"
+            | b"q"
+            | b"--dry-run" => true,
+            _ => false,
+        };
         match opt {
-            b"--no-shallow-since" => since = None,
-            b"--no-shallow-exclude" => exclusions.clear(),
-            b"--" | b"--end-of-options" => options = false,
+            b"--depth" => depth = enabled.then_some(value),
+            b"--unshallow" => unshallow = true,
+            b"--shallow-since" => since = enabled.then_some(value),
+            b"--shallow-exclude" if enabled => exclusions.push(value),
+            b"--shallow-exclude" => exclusions.clear(),
             b"--refetch" => opts.refetch = true,
-            b"--no-ipv4" | b"--no-ipv6" => {
-                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&opt[2..]));
-                return Ok(ExitStatus::Code(129));
-            }
-            b"--refmap" => refmap.push(argv.next().ok_or_else(|| Error::invalid("missing refmap"))?),
-            _ if let Some(value) = opt.strip_prefix(b"--refmap=") => refmap.push(value),
-            b"--no-server-option" => opts.server.clear(),
-            b"--no-upload-pack" => opts.upload = None,
-            b"--no-jobs" => opts.jobs = Some(0),
-            _ if matches!(opt, b"o" | b"j" | b"--server-option" | b"--jobs")
-                || opt.starts_with(b"--server-option=")
-                || opt.starts_with(b"--jobs=") =>
-            {
+            b"--refmap" => refmap.push(value),
+            b"--server-option" if !enabled => opts.server.clear(),
+            b"o" | b"--server-option" => opts.server.push(value.to_vec()),
+            b"--jobs" if !enabled => opts.jobs = Some(0),
+            b"--deepen" if !enabled => deepen = 0,
+            b"j" | b"--jobs" | b"--deepen" => {
                 let label = match opt {
-                    b"o" => "switch `o'",
                     b"j" => "switch `j'",
-                    _ if opt.starts_with(b"--jobs") => "option `jobs'",
-                    _ => "option `server-option'",
+                    b"--jobs" => "option `jobs'",
+                    _ => "option `deepen'",
                 };
-                let value = if !cluster.is_empty() {
-                    Some(std::mem::take(&mut cluster))
-                } else {
-                    parts.next().or_else(|| argv.next())
-                };
-                let Some(value) = value else {
-                    eprintln!("error: {label} requires a value");
+                let Ok(n) = fori_repo::config_integer(value) else {
+                    let expected = if value.is_empty() {
+                        "a numerical value"
+                    } else {
+                        "an integer value with an optional k/m/g suffix"
+                    };
+                    eprintln!("error: {label} expects {expected}");
                     return crate::help::usage_error(b"fetch");
                 };
-                if opt == b"o" || opt.starts_with(b"--server-option") {
-                    opts.server.push(value.to_vec());
+                let Ok(n) = i32::try_from(n) else {
+                    eprintln!("error: value {n} for {label} not in range [-2147483648,2147483647]");
+                    return crate::help::usage_error(b"fetch");
+                };
+                if opt == b"--deepen" {
+                    deepen = n;
                 } else {
-                    let Ok(n) = fori_repo::config_integer(value) else {
-                        let expected = if value.is_empty() {
-                            "a numerical value"
-                        } else {
-                            "an integer value with an optional k/m/g suffix"
-                        };
-                        eprintln!("error: {label} expects {expected}");
-                        return crate::help::usage_error(b"fetch");
-                    };
-                    let Ok(n) = i32::try_from(n) else {
-                        eprintln!("error: value {n} for {label} not in range [-2147483648,2147483647]");
-                        return crate::help::usage_error(b"fetch");
-                    };
                     opts.jobs = usize::try_from(n).ok();
                 }
             }
-            b"--upload-pack" => {
-                let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
-                opts.upload = Some(OsStr::from_bytes(value).to_owned());
-            }
-            _ if let Some(value) = opt.strip_prefix(b"--upload-pack=") => {
-                opts.upload = Some(OsStr::from_bytes(value).to_owned());
-            }
-            b"--no-filter" => {
+            b"--upload-pack" => opts.upload = enabled.then(|| OsStr::from_bytes(value).to_owned()),
+            b"--filter" if !enabled => {
                 opts.filter = None;
                 opts.no_filter = true;
                 opts.auto_filter = false;
             }
-            _ if opt == b"--filter" || opt.starts_with(b"--filter=") => {
-                let value = opt
-                    .strip_prefix(b"--filter=")
-                    .or_else(|| argv.next())
-                    .ok_or_else(|| Error::invalid("missing filter"))?;
+            b"--filter" => {
                 if opts.auto_filter || value == b"auto" && opts.filter.is_some() {
                     return Err(Error::invalid("an 'auto' filter is incompatible with any other filter"));
                 }
@@ -322,82 +302,48 @@ fn execute_for<H: HashKind>(
                     });
                 }
             }
-            b"k" | b"--keep" | b"--no-keep" => opts.keep = opt != b"--no-keep",
-            b"--prefetch" | b"--no-prefetch" => opts.prefetch = opt == b"--prefetch",
-            b"--update-shallow" => opts.update_shallow = true,
-            b"--update-head-ok" | b"u" => opts.update_head = true,
-            b"--no-update-head-ok" => opts.update_head = false,
-            b"--no-update-shallow" => opts.update_shallow = false,
-            b"--set-upstream" | b"--no-set-upstream" => opts.set_upstream = opt == b"--set-upstream",
-            b"--prune-tags" | b"P" => opts.prune_tags = Some(true),
-            b"--no-prune-tags" => opts.prune_tags = Some(false),
-            b"--atomic" | b"--no-atomic" => opts.atomic = opt == b"--atomic",
-            b"--stdin" | b"--no-stdin" => stdin = opt == b"--stdin",
-            b"--dry-run" | b"--no-dry-run" => opts.dry_run = opt == b"--dry-run",
-            b"--no-tags" | b"n" => opts.tags = Tags::None,
-            b"--negotiate-only" | b"--no-negotiate-only" => probe = opt == b"--negotiate-only",
-            b"--no-negotiation-include" => opts.include.clear(),
-            b"--no-negotiation-restrict" | b"--no-negotiation-tip" => opts.restrict.clear(),
-            b"--negotiation-include" => {
-                let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
-                opts.include.push(tip.to_vec());
-            }
-            _ if let Some(tip) = opt.strip_prefix(b"--negotiation-include=") => opts.include.push(tip.to_vec()),
-            b"--negotiation-restrict" | b"--negotiation-tip" => {
-                let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
-                opts.restrict.push(tip.to_vec());
-            }
-            _ if let Some(tip) =
-                opt.strip_prefix(b"--negotiation-restrict=").or_else(|| opt.strip_prefix(b"--negotiation-tip=")) =>
-            {
-                opts.restrict.push(tip.to_vec())
-            }
-            b"--tags" | b"t" => opts.tags = Tags::All,
-            b"--force" | b"f" | b"--no-force" => opts.force = opt != b"--no-force",
-            b"--prune" | b"p" => opts.prune = Some(true),
-            b"--no-prune" => opts.prune = Some(false),
-            b"--porcelain" | b"--no-porcelain" => opts.porcelain = opt == b"--porcelain",
-            b"--noshallow" => {
-                eprintln!("error: unknown option `noshallow'");
-                return crate::help::usage_error(b"fetch");
-            }
-            b"--append" | b"a" => opts.append = true,
-            b"--no-append" => opts.append = false,
-            b"--write-fetch-head" => opts.no_head = false,
-            b"--no-write-fetch-head" => opts.no_head = true,
-            b"--all" => all = Some(true),
-            b"m" | b"--multiple" => many = true,
-            b"--no-multiple" => many = false,
-            b"--no-all" => all = Some(false),
-            b"--show-forced-updates" | b"--no-show-forced-updates" => {
-                show_forced = Some(opt == b"--show-forced-updates");
-            }
-            b"--write-commit-graph" => write_graph = Some(true),
-            b"--no-write-commit-graph" => write_graph = Some(false),
-            b"--no-auto-maintenance" | b"--no-auto-gc" => opts.no_auto_gc = true,
-            b"--auto-maintenance" | b"--auto-gc" => opts.no_auto_gc = false,
-            b"--no-recurse-submodules" => opts.recursion = Some(Mode::No),
-            b"--recurse-submodules" => opts.recursion = Some(Mode::Yes),
-            _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
-                opts.recursion = Some(Mode::parse(Some(value))?);
+            b"k" | b"--keep" => opts.keep = enabled,
+            b"--prefetch" => opts.prefetch = enabled,
+            b"--update-shallow" => opts.update_shallow = enabled,
+            b"--update-head-ok" | b"u" => opts.update_head = enabled,
+            b"--set-upstream" => opts.set_upstream = enabled,
+            b"--prune-tags" | b"P" => opts.prune_tags = Some(enabled),
+            b"--atomic" => opts.atomic = enabled,
+            b"--stdin" => stdin = enabled,
+            b"--dry-run" => opts.dry_run = enabled,
+            b"n" => opts.tags = Tags::None,
+            b"--negotiate-only" => probe = enabled,
+            b"--negotiation-include" if enabled => opts.include.push(value.to_vec()),
+            b"--negotiation-include" => opts.include.clear(),
+            b"--negotiation-restrict" | b"--negotiation-tip" if enabled => opts.restrict.push(value.to_vec()),
+            b"--negotiation-restrict" | b"--negotiation-tip" => opts.restrict.clear(),
+            b"--tags" | b"t" => opts.tags = if enabled { Tags::All } else { Tags::None },
+            b"--force" | b"f" => opts.force = enabled,
+            b"--prune" | b"p" => opts.prune = Some(enabled),
+            b"--porcelain" => opts.porcelain = enabled,
+            b"--append" | b"a" => opts.append = enabled,
+            b"--write-fetch-head" => opts.no_head = !enabled,
+            b"--all" => all = Some(enabled),
+            b"m" | b"--multiple" => many = enabled,
+            b"--show-forced-updates" => show_forced = Some(enabled),
+            b"--write-commit-graph" => write_graph = Some(enabled),
+            b"--auto-maintenance" | b"--auto-gc" => opts.no_auto_gc = !enabled,
+            b"--recurse-submodules" => {
+                opts.recursion = Some(if enabled { Mode::parse(Some(value))? } else { Mode::No })
             }
             b"--recurse-submodules-default" => {
-                opts.default_mode =
-                    Some(Mode::parse(Some(argv.next().ok_or_else(|| Error::invalid("missing recursion mode"))?))?);
+                opts.default_mode = Some(if enabled { Mode::parse(Some(value))? } else { Mode::No })
             }
-            _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules-default=") => {
-                opts.default_mode = Some(Mode::parse(Some(value))?);
-            }
-            _ if let Some(value) = opt.strip_prefix(b"--submodule-prefix=") => opts.prefix = value.to_vec(),
-            b"--progress" | b"--no-progress" => opts.progress = Some(opt == b"--progress"),
-            b"--quiet" | b"q" | b"--no-quiet" | b"--no-verbose" => {
-                opts.quiet = matches!(opt, b"--quiet" | b"q");
-                opts.verbose = 0;
-            }
-            b"--verbose" | b"v" => {
+            b"--submodule-prefix" => opts.prefix = value.to_vec(),
+            b"--progress" => opts.progress = Some(enabled),
+            b"--verbose" | b"v" if enabled => {
                 // transport_set_verbosity caps the direct request at three.
                 opts.verbose = (opts.verbose + 1).min(3);
                 opts.quiet = false;
+            }
+            b"--quiet" | b"q" | b"--verbose" => {
+                opts.quiet = enabled;
+                opts.verbose = 0;
             }
             [flag] if flag.is_ascii_graphic() && !matches!(flag, b'4' | b'6' | b'h') => {
                 eprintln!("error: unknown switch `{}'", char::from(*flag));
@@ -405,6 +351,26 @@ fn execute_for<H: HashKind>(
             }
             _ => return Err(Error::unsupported("fetch option")),
         }
+    }
+    if deepen < 0 {
+        return Err(Error::invalid("negative depth in --deepen is not supported"));
+    }
+    if deepen != 0 && depth.is_some() {
+        return Err(Error::invalid("options '--deepen' and '--depth' cannot be used together"));
+    }
+    if unshallow {
+        if depth.is_some() || deepen != 0 {
+            return Err(Error::invalid("options '--depth' and '--unshallow' cannot be used together"));
+        }
+        // Reject before opening the service: a failed contact can clear FETCH_HEAD.
+        if !ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))? {
+            return Err(Error::invalid("--unshallow on a complete repository does not make sense"));
+        }
+        opts.depth = Some(Depth::Unshallow);
+    } else if let Some(raw) = depth {
+        opts.depth = Some(Depth::Absolute(transfer::shallow::number(raw)?));
+    } else {
+        opts.depth = std::num::NonZeroU32::new(deepen as u32).map(Depth::Relative);
     }
     if since.is_some() || !exclusions.is_empty() {
         if opts.depth.is_some() {
@@ -421,35 +387,7 @@ fn execute_for<H: HashKind>(
                 "options '--negotiate-only' and '--recurse-submodules' cannot be used together",
             ));
         }
-        if opts.integrate != Integration::None
-            || args.iter().any(|arg| {
-                let opt = arg.as_bytes();
-                opt.starts_with(b"-")
-                    && !matches!(
-                        opt.split(|&b| b == b'=').next(),
-                        Some(b"--negotiation-restrict" | b"--negotiation-tip" | b"--negotiation-include")
-                    )
-                    && !matches!(
-                        opt,
-                        b"--negotiate-only"
-                            | b"--all"
-                            | b"--no-all"
-                            | b"--multiple"
-                            | b"--stdin"
-                            | b"--no-stdin"
-                            | b"--atomic"
-                            | b"--verbose"
-                            | b"-v"
-                            | b"--no-tags"
-                            | b"-n"
-                            | b"--no-recurse-submodules"
-                            | b"--quiet"
-                            | b"-q"
-                            | b"--dry-run"
-                            | b"--no-write-fetch-head"
-                    )
-            })
-        {
+        if opts.integrate != Integration::None || !probe_compatible {
             return Err(Error::unsupported("combined negotiation-only options"));
         }
     }
