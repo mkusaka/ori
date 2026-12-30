@@ -3775,6 +3775,26 @@ def expiry_link(r):
     return index
 
 
+def worktree_expiry_relative(r):
+    index = expiry_link(r)
+    original = index.stat().st_ino, index.read_bytes()
+    # The staged index is one second newer than each cutoff, even before its fractional mtime.
+    for age, seconds in [('1.day.ago', 86400), ('yesterday', 86400), ('one week ago', 604800),
+                         ('1.day.2.hours.ago', 93600), ('90.minutes', 5400), ('2.seconds.ago', 2)]:
+        r.env['GIT_TEST_DATE_NOW'] = str(1700000000 + seconds - 1)
+        yield step('worktree', 'list', '--porcelain', '-z', '--expire=' + age)
+        yield step('worktree', 'prune', '-nv', '--expire', age)
+        yield step('worktree', 'prune', '-v', '--expire=' + age)
+        assert (index.stat().st_ino, index.read_bytes()) == original
+    # At equality Git compares whole seconds and removes the missing checkout.
+    r.env['GIT_TEST_DATE_NOW'] = '1700086400'
+    yield step('worktree', 'list', '--porcelain', '--expire=1.day.ago')
+    yield step('worktree', 'prune', '-nv', '--expire=1.day.ago')
+    assert (index.stat().st_ino, index.read_bytes()) == original
+    yield step('worktree', 'prune', '-v', '--expire=1.day.ago')
+    assert not index.parent.exists()
+
+
 def worktree_expiry_headers(r):
     index = expiry_link(r)
     for cutoff in ('@0 +0000', '@99999999 +0100', '@1699999999 -1100', '1700000000 +1200',
@@ -4294,6 +4314,32 @@ def worktree_add_invalid_names(r):
         yield step('worktree', 'add', name)
     assert not (r.base / 'missing').exists()
     yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_add_unrelated_peer(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('branch', 'topic')
+    tip = r.setup('rev-parse', 'topic')
+    r.env.update(PEER_GIT=r.git, PRIMARY=str(r.root), RECEIPT=str(r.root / 'receipt'))
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+set -e
+while read old new name; do
+    test "$1" = committed && test "$name" = HEAD && test ! -e "$RECEIPT" || continue
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    "$PEER_GIT" -C "$PRIMARY" -c core.hooksPath=/dev/null update-ref refs/heads/side refs/heads/topic
+    echo done >"$RECEIPT"
+done
+''').chmod(0o755)
+    r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho "$2" >seen\n').chmod(0o755)
+    yield step('worktree', 'add', '-q', '../linked', 'topic')
+    assert (r.root / 'receipt').read_bytes() == b'done\n'
+    assert r.setup('rev-parse', 'side') == tip == (r.base / 'linked/seen').read_bytes()
+    assert (r.base / 'linked/a').read_bytes() == b'second\n'
+    assert not (r.root / '.git/worktrees/linked/locked').exists()
+    yield step('worktree', 'list', '--porcelain', '-z')
 
 
 def worktree_add_branch_peer(r, action):
@@ -6328,6 +6374,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.list-expiry': worktree_list_expiry,
          'worktree.prune-boundary': worktree_prune_boundary,
          'worktree.expiry-headers': worktree_expiry_headers,
+         'worktree.expiry-relative': worktree_expiry_relative,
          'worktree.expiry-zones': worktree_expiry_zones,
          'worktree.expiry-epoch': worktree_expiry_epoch,
          'worktree.expiry-rejections': worktree_expiry_rejections,
@@ -6339,6 +6386,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-branch-errors': worktree_add_branch_errors,
          'worktree.add-post-checkout': worktree_add_post_checkout,
          'worktree.add-inherit': worktree_add_inherit,
+         'worktree.add-unrelated-peer': worktree_add_unrelated_peer,
          **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
             for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,

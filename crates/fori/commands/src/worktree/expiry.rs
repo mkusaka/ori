@@ -73,7 +73,7 @@ fn cutoff_date(date: &[u8]) -> Result<u64> {
         }
         return Ok(seconds);
     }
-    crate::prune::cutoff(date).map_err(|err| match err.reason() {
+    crate::prune::collection_cutoff(date).map_err(|err| match err.reason() {
         fori_core::Reason::Invalid(_) => malformed(),
         _ => err,
     })

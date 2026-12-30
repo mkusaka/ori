@@ -701,20 +701,23 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let common = &ctx.repo.layout.common_dir;
     let stale = candidate.reserve()?;
     let verify = || candidate.verify_add(&ctx.repo.layout, stage, parent);
+    // The linked HEAD can still name the same branch after a peer moves or redirects it.
+    let check_branch = |fresh: &dyn RefStore<H>, name: RefName<'_>| -> Result<()> {
+        let changed = if let Some(saved) = &branch_target {
+            let now = fresh.resolve(name)?;
+            now.name != saved.name || now.id != saved.id
+        } else {
+            // An orphan branch must still be unborn.
+            fresh.read(name)?.is_some()
+        };
+        if changed {
+            return Err(Error::invalid("worktree branch changed during add"));
+        }
+        Ok(())
+    };
     let verify_branch = || -> Result<()> {
         if let Some(full) = branch_name.as_deref() {
-            let name = RefName::new(full)?;
-            let fresh = refs::store::<H>(ctx)?;
-            let changed = if let Some(saved) = &branch_target {
-                let now = fresh.resolve(name)?;
-                now.name != saved.name || now.id != saved.id
-            } else {
-                // An orphan branch must still be unborn.
-                fresh.read(name)?.is_some()
-            };
-            if changed {
-                return Err(Error::invalid("worktree branch changed during retirement"));
-            }
+            check_branch(&*refs::store::<H>(ctx)?, RefName::new(full)?)?;
         }
         Ok(())
     };
@@ -774,7 +777,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let check_head = || match (change, child_store.read(edit.name)?) {
         (Change::Set(expected), Some(fori_refs::Target::Direct(actual, _))) if actual == expected => Ok(()),
         (Change::Symbolic(expected), Some(fori_refs::Target::Symbolic(actual))) if actual == expected.as_bytes() => {
-            Ok(())
+            check_branch(&*child_store, expected)
         }
         _ => Err(Error::invalid("worktree HEAD changed during checkout")),
     };
@@ -845,15 +848,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         };
         if orphan {
             let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-            crate::switch::transition(
+            let transition = crate::switch::transition(
                 &child,
                 &objects,
                 None,
                 empty,
                 (crate::switch::Operation::Discard, crate::switch::Ignored::Overwrite),
                 true,
-            )?;
-            crate::switch::clear_state(&child, &*child_store, &committer)?;
+            );
+            pending.check_checkout(false, check_head)?;
+            transition?;
+            let cleared = crate::switch::clear_state(&child, &*child_store, &committer);
+            pending.check_checkout(false, check_head)?;
+            cleared?;
         } else {
             let mut options = vec![OsString::from("--hard"), OsString::from("--no-recurse-submodules")];
             if quiet {
@@ -903,6 +910,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             let status = status?;
             if status != ExitStatus::Success {
                 return Ok(status);
+            }
+            // The refresh in a reused directory can run post-index-change after publication.
+            if let Err(error) = check_head() {
+                pending.finish(true)?;
+                return Err(Error::invalid(format!("{error}; worktree retained at {}", dir.display())));
             }
             // Post-checkout failure must retain the finished registration.
             pending.finish(locked)?;

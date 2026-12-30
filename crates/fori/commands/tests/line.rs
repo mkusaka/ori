@@ -1071,6 +1071,17 @@ echo post >>.git/seen"#,
             assert_eq!(actual.stdout, expected.stdout);
             self.compare(&["worktree", "list", "--porcelain", "-z", "--expire", cutoff])?;
         }
+        for clock in ["invalid", "-1", "2147483648"] {
+            for action in ["list", "prune"] {
+                let out = self
+                    .command(true)?
+                    .env("GIT_TEST_DATE_NOW", clock)
+                    .args(["worktree", action, "--expire=1.day.ago", "--expire=all"])
+                    .output()?;
+                assert_eq!(out.status.code(), Some(128), "{action} {clock}: {out:?}");
+                assert!(out.stdout.is_empty());
+            }
+        }
         let report = self.driver(&["worktree", "prune", "-n", "--expire=@1700000000"])?;
         let report = String::from_utf8(report.stderr)?;
         assert!(report.contains("worktrees/east:") && report.contains("worktrees/north:"));

@@ -1346,6 +1346,108 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def pending_branch_peer(base, trace, table, phase, change):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    orphan = phase.startswith('orphan')
+    target = r.a
+    if not orphan and phase != 'create':
+        r.git('branch topic')
+    elif orphan and phase != 'orphan':
+        # The first commit can match the empty index exactly and still claim the branch.
+        target = r.git('commit-tree ' + r.git('mktree').decode() + ' -m first').decode()
+    r.git('branch other')
+    if phase == 'refresh':
+        root.mkdir()
+    receipt, post = base/'receipt', base/'post'
+    r.env.update(DEST=str(root), RECEIPT=str(receipt), POST=str(post), OLD=target, PEER_GIT=str(GIT),
+                 PHASE=phase, CHANGE=change)
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    peer = '''
+test ! -f "$RECEIPT" || exit 0
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+case "$CHANGE" in
+move)
+    peer update-ref -m peer HEAD "$OLD"
+    test "$(peer reflog show -1 --format=%gs HEAD)" = peer ;;
+delete) peer update-ref -d refs/heads/topic ;;
+retarget) peer symbolic-ref refs/heads/topic refs/heads/other ;;
+unrelated) peer update-ref refs/heads/other "$OLD" ;;
+esac
+echo done >"$RECEIPT"
+'''
+    (hooks/'reference-transaction').write_text('''#!/bin/sh
+set -e
+input=$(cat)
+test "$1" = committed || exit 0
+case "$PHASE:$input" in
+initial:*' HEAD'|orphan:*' HEAD'|no-checkout:*' HEAD'|create:*' HEAD') ;;
+reset:*' refs/heads/topic') ;;
+orphan-cleanup:*' AUTO_MERGE'|cleanup:*' AUTO_MERGE') ;;
+*) exit 0 ;;
+esac
+''' + peer)
+    (hooks/'post-index-change').write_text('''#!/bin/sh
+set -e
+case "$PHASE" in
+index|orphan-index|force) ;;
+refresh)
+    if ! test -f "$DEST/one"; then
+        # Force a stat refresh after the staged files move, even on coarse clocks.
+        touch -t 200001010000 one
+        exit 0
+    fi ;;
+*) exit 0 ;;
+esac
+''' + peer)
+    (hooks/'post-checkout').write_text('#!/bin/sh\necho "$2" >"$POST"\n')
+    for hook in ('reference-transaction', 'post-index-change', 'post-checkout'):
+        (hooks/hook).chmod(0o755)
+    args = '--orphan -b topic ../linked' if orphan else '../linked topic'
+    if phase == 'no-checkout':
+        args = '--no-checkout ' + args
+    elif phase == 'create':
+        args = '-b topic ../linked'
+    elif phase == 'force':
+        # Force permits an occupied branch, not discarding a later peer's log.
+        args = '--force --lock --reason reserved ' + args
+    result = r.run('worktree add -q ' + args, exe=FORI)
+    check(receipt.read_bytes() == b'done\n', ('missed branch peer', phase, change))
+    if change == 'unrelated':
+        check(not result.returncode and not (admin/'locked').exists(), ('refused unrelated update', result.stderr))
+        check(post.read_bytes().strip().decode() == r.b and r.oid('other') == r.a, 'wrong post-checkout tip')
+        check(r.git('status --porcelain', cwd=root) == b'', 'unexpected checkout changes')
+    else:
+        check(result.returncode == 128 and b'retained' in result.stderr and os.fsencode(admin) in result.stderr,
+              (phase, change, result.returncode, result.stderr))
+        reason = b'reserved\n' if phase == 'force' else b'initializing\n'
+        check((admin/'locked').read_bytes() == reason and not post.exists(), 'announced stale checkout')
+        check((root/'.git').is_file() and not list(base.glob('.fori-stage-*')), 'lost link or leaked stage')
+        check(r.git('symbolic-ref --no-recurse HEAD', cwd=root) == b'refs/heads/topic', 'changed HEAD binding')
+        if change == 'move':
+            check(r.oid('topic') == target, 'lost peer tip')
+            check(b'peer' in r.git('reflog show --format=%gs HEAD', cwd=root).splitlines(), 'lost peer HEAD log')
+        elif change == 'delete':
+            check(r.run('show-ref --verify --quiet refs/heads/topic').returncode == 1, 'resurrected deleted branch')
+        else:
+            check(r.git('symbolic-ref refs/heads/topic') == b'refs/heads/other' and r.oid('other') == r.b,
+                  'lost same-tip symbolic change')
+        for name in ('one', 'two'):
+            if phase == 'refresh':
+                check((root/name).read_bytes() == (name + '\n').encode(), ('lost published file', name))
+            else:
+                check(not (root/name).exists(), ('published stale checkout', phase, name))
+        if phase in ('initial', 'orphan', 'no-checkout', 'create'):
+            check(not (admin/'index').exists(), 'started reset after branch changed')
+        elif not orphan:
+            check(r.git('show :two', cwd=root) == b'two', 'lost the index written before the peer update')
+    r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
 def pending_metadata(base, trace, table, change, phase='committed'):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -1978,6 +2080,11 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    for phase in ('initial', 'index', 'reset', 'refresh'):
+        for change in ('move', 'delete', 'retarget', 'unrelated'):
+            pending_branch_peer(base/'target'/phase/change, trace, table, phase, change)
+    for phase in ('orphan', 'orphan-index', 'orphan-cleanup', 'cleanup', 'no-checkout', 'create', 'force'):
+        pending_branch_peer(base/'target'/phase, trace, table, phase, 'move')
     for change in ('MERGE_MSG', 'MERGE_HEAD', 'AUTO_MERGE', 'ORIG_HEAD', 'refs/worktree/peer',
                    'config.worktree', 'info/sparse-checkout', 'HEAD.lock', 'logs/HEAD.lock', 'refs/worktree/peer.lock'):
         pending_metadata(base/'state'/change, trace, table, change)
