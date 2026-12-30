@@ -211,9 +211,10 @@ impl Helper {
         let push = operation == Operation::Push;
         let batch = match operation {
             Operation::List => self.fetch || self.import,
-            Operation::Fetch => self.fetch,
+            Operation::Clone | Operation::Fetch { .. } => self.fetch,
             Operation::Push => self.push,
         };
+        let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. }) && self.import && !self.mapped;
         if self.connect.is_some() || batch || family.is_some() {
             let accepted = self.standard_options(&controls, family)?;
             if self.try_connect(operation)? {
@@ -229,15 +230,20 @@ impl Helper {
             if batch {
                 return self.list(operation, controls).map(Peer::Helper);
             }
-            if self.connect.is_some() {
+            if self.connect.is_some() && !snapshot {
                 return Err(Error::unsupported("remote helper declined connect"));
             }
+        } else if snapshot {
+            // Plain import has always supported quiet helpers without a verbosity option.
+            if !self.standard_options(&controls, None)? && (controls.progress.is_some() || controls.verbose != 0) {
+                return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
+            }
         }
-        if !push && (controls.progress.is_some() || controls.verbose != 0) {
-            return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
-        }
-        if operation == Operation::Fetch && self.import && !self.mapped {
-            return self.import().map(Peer::Bundle);
+        if snapshot {
+            if controls.depth.is_some() {
+                return Err(Error::unsupported("shallow helper snapshot"));
+            }
+            return self.list(Operation::List, controls)?.snapshot(operation).map(Peer::Bundle);
         }
         if push && self.export {
             self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
@@ -280,31 +286,11 @@ impl Helper {
 
     // A marks-free full snapshot goes through the native importer in a private bare repo.
     // Never let stream commands name the caller's refs or choose marks paths.
-    fn import(mut self) -> Result<bundle::Source> {
-        self.upload.input.write_all(b"list\n").map_err(transport_error)?;
-        let mut input = BufReader::new(self.upload.output);
-        let mut branch = None;
-        let mut head = None;
-        loop {
-            let row = line(&mut input)?;
-            match row.as_slice() {
-                b"" => break,
-                row if row.starts_with(b"? refs/heads/") && branch.is_none() => branch = Some(row[2..].to_vec()),
-                row if row.starts_with(b"@refs/heads/") && row.ends_with(b" HEAD") && head.is_none() => {
-                    head = Some(row[1..row.len() - 5].to_vec());
-                }
-                _ => return Err(Error::unsupported("remote import requires a single branch snapshot")),
-            }
-        }
-        let name =
-            branch.filter(|b| Some(b) == head.as_ref()).ok_or_else(|| Error::unsupported("remote import HEAD"))?;
-        fori_refs::RefName::qualified(&name)?;
-        let short = std::str::from_utf8(&name[11..]).map_err(|_| Error::unsupported("non-UTF8 import branch"))?;
-        self.upload.input.write_all(&[b"import ".as_slice(), &name, b"\n\n\n"].concat()).map_err(transport_error)?;
-        self.upload.output = Box::new(input);
+    fn import(mut self, name: &str, expected: &[u8]) -> Result<bundle::Source> {
+        self.upload.input.write_all(format!("import {name}\n\n\n").as_bytes()).map_err(transport_error)?;
         let scratch = self.dir;
         let run = |args: &[&str]| native(&scratch, args, Stdio::null(), |_| Ok(())).map_err(transport_error);
-        run(&["symbolic-ref", "HEAD", &format!("refs/heads/{short}")])?;
+        run(&["symbolic-ref", "HEAD", name])?;
         native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
             io::copy(&mut self.upload.output, pipe).map(|_| ())
         })
@@ -313,7 +299,13 @@ impl Helper {
         run(&["bundle", "create", "snapshot.bundle", "--all"])?;
         let source = bundle::Source::open(&scratch.path().join("snapshot.bundle"))?;
         let refs = &source.header.refs;
-        if refs.len() != 2 || !refs.iter().any(|(n, _)| n == &name) || !refs.iter().any(|(n, _)| n == b"HEAD") {
+        let branch = refs.iter().find(|(n, _)| n == name.as_bytes());
+        if refs.len() != 2
+            || !branch.is_some_and(|(_, tip)| {
+                (expected.is_empty() || tip.eq_ignore_ascii_case(expected))
+                    && refs.iter().any(|(n, id)| n == b"HEAD" && id == tip)
+            })
+        {
             return Err(Error::invalid("imported refs do not match helper list"));
         }
         Ok(source)

@@ -640,13 +640,17 @@ fn execute_for<H: HashKind>(
         upload,
         opts.family,
         None,
-        transfer::Controls {
-            verbose: opts.verbose,
-            quiet: opts.quiet,
-            progress: opts.progress,
-            depth: opts.depth.as_ref(),
-            atomic: false,
-        },
+        transfer::Request::Fetch(
+            transfer::Controls {
+                verbose: opts.verbose,
+                quiet: opts.quiet,
+                progress: opts.progress,
+                depth: opts.depth.as_ref(),
+                atomic: false,
+            },
+            opts.tags == Tags::Auto
+                && (if specs.is_empty() { &configured } else { &specs }).iter().any(|s| s.destination.is_some()),
+        ),
     )?
     else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);

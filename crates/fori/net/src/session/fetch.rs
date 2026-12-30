@@ -488,9 +488,13 @@ impl<H: HashKind> Session<H> {
         !self.legacy && self.caps.fetch && self.shallow.is_empty()
     }
 
+    pub fn supports_probe(&self) -> bool {
+        self.supports_rounds() && self.caps.wait_for_done
+    }
+
     /// A want-less v2 round. The server must never start a pack here.
     pub fn probe(&mut self, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<()> {
-        if !self.supports_rounds() || !self.caps.wait_for_done {
+        if !self.supports_probe() {
             // Git transport.c: server capability diagnostic.
             return Err(invalid("server does not support wait-for-done"));
         }

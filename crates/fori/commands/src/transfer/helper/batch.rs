@@ -28,7 +28,8 @@ impl Controls<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
     List,
-    Fetch,
+    Clone,
+    Fetch { follow_tags: bool },
     Push,
 }
 
@@ -223,6 +224,32 @@ impl Batch {
         Ok(())
     }
 
+    pub(super) fn snapshot(mut self, operation: Operation) -> Result<crate::bundle::Source> {
+        // Import can discover an unknown tip, but never infer mappings or accept additional refs.
+        let refs = std::mem::take(&mut self.refs);
+        let (head, branch) = match refs.as_slice() {
+            [head, branch] if head.name == b"HEAD" => (head, branch),
+            [branch, head] if head.name == b"HEAD" => (head, branch),
+            _ => return Err(Error::unsupported("remote import requires a single branch snapshot")),
+        };
+        if self.format != Format::Sha1
+            || !branch.name.starts_with(b"refs/heads/")
+            || branch.symref.is_some()
+            || head.symref.as_ref() != Some(&branch.name)
+        {
+            return Err(Error::unsupported("remote import HEAD or format"));
+        }
+        let name = std::str::from_utf8(&branch.name).map_err(|_| Error::unsupported("non-UTF8 import branch"))?;
+        if matches!(operation, Operation::Fetch { follow_tags: true }) {
+            self.helper.option("followtags true", false)?;
+        }
+        self.confirm_batch()?;
+        if operation == Operation::Clone {
+            self.helper.option("cloning true", false)?;
+        }
+        self.helper.import(name, &branch.hex)
+    }
+
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {
         for Listed { name, hex, symref, peeled } in &self.refs {
             let symref = symref.as_deref();
@@ -241,7 +268,7 @@ impl Batch {
         self.helper.upload.finish()
     }
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
-        if self.operation != Operation::Fetch {
+        if !matches!(self.operation, Operation::Clone | Operation::Fetch { .. }) {
             return Err(Error::invalid("helper not opened for fetch"));
         }
         let mut missing: HashSet<_> = wants.iter().copied().collect();

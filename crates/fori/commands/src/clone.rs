@@ -810,13 +810,13 @@ fn prepare<'a>(
             opts.upload,
             opts.family,
             None,
-            transfer::Controls {
+            transfer::Request::Clone(transfer::Controls {
                 verbose: opts.verbose,
                 quiet: opts.init.quiet,
                 progress: opts.progress,
                 depth: opts.depth.as_ref(),
                 atomic: false,
-            },
+            }),
         )?
         .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         if let Peer::Wire(wire) = &mut peer {

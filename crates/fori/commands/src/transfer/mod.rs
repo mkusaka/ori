@@ -252,12 +252,13 @@ pub(crate) fn open_upload(
 
 pub(super) enum Request<'a> {
     List,
-    Fetch(Controls<'a>),
+    Clone(Controls<'a>),
+    Fetch(Controls<'a>, bool),
 }
 
 impl<'a> From<Controls<'a>> for Request<'a> {
     fn from(controls: Controls<'a>) -> Self {
-        Self::Fetch(controls)
+        Self::Fetch(controls, false)
     }
 }
 
@@ -274,7 +275,8 @@ pub(super) fn contact<'a>(
 ) -> Result<Option<Peer>> {
     let (operation, controls) = match request.into() {
         Request::List => (helper::Operation::List, Controls::default()),
-        Request::Fetch(controls) => (helper::Operation::Fetch, controls),
+        Request::Clone(controls) => (helper::Operation::Clone, controls),
+        Request::Fetch(controls, follow_tags) => (helper::Operation::Fetch { follow_tags }, controls),
     };
     let vcs = config::vcs_url(config, alias, url)?;
     let (mut endpoint, mut ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;

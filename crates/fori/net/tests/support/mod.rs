@@ -191,7 +191,7 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
         let peer = Negotiated::start(Upload::local_version(helper, &repo.0, version)?)?;
         assert_eq!(peer.format(), H::FORMAT);
         let mut names = Vec::new();
-        let session = peer.list::<H>(|item| {
+        let mut session = peer.list::<H>(|item| {
             assert_eq!(item.id, Id::from_hex(expected.trim_ascii()));
             if item.name == b"HEAD" {
                 assert_eq!(item.symref, Some(b"refs/heads/main".as_slice()));
@@ -201,6 +201,11 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
         })?;
         assert_eq!(names, [b"HEAD".as_slice(), b"refs/heads/main"]);
         let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
+        assert_eq!(session.supports_probe(), matches!(version, Version::V2));
+        if !session.supports_probe() {
+            let err = session.probe(&[tip], &mut Vec::new()).unwrap_err();
+            assert_eq!(err.to_string(), "server does not support wait-for-done");
+        }
         let mut incoming = session.fetch(&[tip], &[])?;
         let mut file = fs::File::create(repo.0.join("received.pack"))?;
         io::copy(&mut incoming, &mut file)?;
@@ -218,6 +223,7 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     helper.arg("upload-pack");
     let peer = Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?;
     let mut probe = peer.by_id::<H>()?;
+    assert!(probe.supports_probe());
     let mut reply = Vec::new();
     probe.probe(&[tip], &mut reply)?;
     assert_eq!(reply, [tip]);
