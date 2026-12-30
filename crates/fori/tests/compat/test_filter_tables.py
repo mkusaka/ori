@@ -74,10 +74,96 @@ class FilterTables(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'filter backup'):
             tables.filter_preserved(pending, image(['16', '78']), 'maintenance')
 
+    def test_each_failure_stops_before_the_selected_publication(self):
+        folder = Path('.git/reftable')
+        manifest = folder/'tables.list'
+        a, b, rewrite, backup, merged = [folder/f'0x{lo:012x}-0x{hi:012x}-1234abcd.ref'
+                                        for lo, hi in ((1, 4), (5, 5), (6, 6), (7, 7), (1, 6))]
+        publications = [('link', rewrite), ('link', backup), ('rename', manifest), ('link', merged), ('rename', manifest)]
+        # A link can succeed without its member ever appearing in a live list.
+        counts = [0]*10 + [1, 1, 2] + [3]*12 + [4, 5]
+        events = list(tables.filter_schedule())
+        self.assertEqual(len(counts), len(events))
+        for i, count in enumerate(counts+[5]):
+            site = (*events[i], errno.EIO) if i < len(events) else None
+            with self.subTest(site=site), TemporaryDirectory() as td:
+                root = Path(td).resolve()/'repo'
+                receipts = root.parent/'receipts'
+                receipts.mkdir()
+                for n, (op, name) in enumerate(publications[:count]):
+                    (receipts/f'{n}-{op}-1-{n+10}').symlink_to(root/name)
+                members = [a, b] if count < 3 else [merged, backup] if count == 5 else [a, b, rewrite, backup]
+                raw = b''.join(os.fsencode(path.name)+b'\n' for path in members)
+                installed = {manifest: (1, 14 if count == 5 else 12, 0o100644, 1, raw)}
+                for n, (_, path) in enumerate(publications):
+                    if path in members:
+                        installed[path] = (1, n+10, 0o100444, 1, b'content')
+                tables.filter_publications(receipts, root, installed, site)
+                if count >= 3:
+                    for path, entry in installed.items():
+                        changed = installed | {path: (1, 99, *entry[2:])}
+                        with self.assertRaisesRegex(RuntimeError, 'wrong installed filter generation'):
+                            tables.filter_publications(receipts, root, changed, site)
+                if count:
+                    row = next(receipts.glob('0-link-*'))
+                    row.unlink()
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete filter'):
+                        tables.filter_publications(receipts, root, installed, site)
+                    row.symlink_to(root/backup)
+                    with self.assertRaisesRegex(RuntimeError, 'publication order'):
+                        tables.filter_publications(receipts, root, installed, site)
+                else:
+                    (receipts/'0-link-1-10').symlink_to(root/rewrite)
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete filter'):
+                        tables.filter_publications(receipts, root, installed, site)
+
+    def test_refusal_permits_no_transient_publication(self):
+        with TemporaryDirectory() as td:
+            receipts = Path(td).resolve()
+            root = receipts.parent/'repo'
+            tables.filter_publications(receipts, root, {}, refused=True)
+            (receipts/'0-rename-1-20').symlink_to(root/'.git/reftable/tables.list')
+            with self.assertRaisesRegex(RuntimeError, 'incomplete filter'):
+                tables.filter_publications(receipts, root, {}, refused=True)
+
+    def test_compaction_receipts_bind_the_new_member_and_list_for_both_clients(self):
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            folder = root/'.git/reftable'
+            folder.mkdir(parents=True)
+            manifest = folder/'tables.list'
+            merged = folder/'0x000000000001-0x000000000006-1234abcd.ref'
+            repo = SimpleNamespace(env={}, upstream='git')
+
+            def compact(child, checkout, exe):
+                self.assertEqual(checkout, root)
+                self.assertNotIn('OV_LINKED_PUBLICATIONS', repo.env)
+                receipts = Path(child.env['OV_LINKED_PUBLICATIONS'])
+                for n, (op, path) in enumerate(((operation, merged), ('rename', manifest))):
+                    path.write_bytes(b'body' if n == 0 else os.fsencode(merged.name)+b'\nbackup\n')
+                    meta = path.stat()
+                    (receipts/f'{n}-{op}-{meta.st_dev}-{meta.st_ino}').symlink_to(path)
+                if changed:
+                    replacement = folder/'replacement'
+                    replacement.write_bytes(changed.read_bytes())
+                    replacement.replace(changed)
+
+            with patch.object(tables, 'compact_copy', side_effect=compact):
+                for exe, operation in [('git', 'rename'), ('native', 'link')]:
+                    changed = None
+                    tables.filter_maintenance(repo, root, exe, {}, True)
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete filter maintenance'):
+                        tables.filter_maintenance(repo, root, exe, {}, False)
+                    for changed in (manifest, merged):
+                        with self.assertRaisesRegex(RuntimeError, 'wrong installed filter maintenance generation'):
+                            tables.filter_maintenance(repo, root, exe, {}, True)
+
     def test_preparation_failure_needs_the_injected_errno_and_no_output(self):
         with TemporaryDirectory() as td:
             repo = SimpleNamespace(root=Path(td)/'repo', base=Path(td))
             repo.root.mkdir()
+            receipts = repo.base/'receipts'
+            receipts.mkdir()
             initial = {'references': {b'refs/heads/topic': (b'', b'old'), b'HEAD': (b'', b'new')}}
             event = list(tables.filter_schedule())[2]
             site = (*event, errno.ENOSPC)
@@ -90,7 +176,25 @@ class FilterTables(unittest.TestCase):
                     result = CompletedProcess([], 128, out, b'fatal: '+err+b'\n')
                     with self.assertRaisesRegex(RuntimeError, 'wrong filter diagnostic'):
                         tables.check_filter(repo, initial, {}, 'sha1', result, site, 'rewrite',
-                                            list(tables.filter_schedule())[:3], {})
+                                            list(tables.filter_schedule())[:3], {}, receipts=receipts, trace={})
+
+    def test_matching_close_diagnostic_for_a_different_member_is_not_a_lock_witness(self):
+        with TemporaryDirectory() as td:
+            r = SimpleNamespace(base=Path(td), root=Path(td)/'repo')
+            event = list(tables.filter_schedule())[13]
+            path = event[2].replace('#', 'aabbccdd')
+            (r.base/'io.log').write_bytes(('close '+path).encode().ljust(1024, b'\0'))
+            error = io_errors.file_error(b'close', r.root/path, errno.EIO)
+            message = tables.compaction_notice(r.root)+b'fatal: '+error+b'\n'
+            result = CompletedProcess([], 128, b'', message)
+            other = r.root/path.replace('aabbccdd', '11223344').removesuffix('.lock')
+            other.parent.mkdir(parents=True)
+            other.touch()
+            with (patch.object(tables, 'filter_publications'), patch.object(tables, 'filter_preserved'),
+                  patch.object(writers, 'check_listed_tables'), patch.object(writers, 'retry_state'),
+                  self.assertRaisesRegex(RuntimeError, 'lock did not protect a live member')):
+                tables.check_filter(r, {}, {}, 'sha1', result, (*event, errno.EIO), 'compact', [event], {},
+                                    receipts=r.base, trace={})
 
     def test_failed_table_write_identifies_the_intended_generation(self):
         root = Path('repo')
@@ -167,7 +271,7 @@ class FilterTables(unittest.TestCase):
 
     @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
     def test_reject_a_damaged_clean_baseline_even_before_publication(self):
-        with TemporaryDirectory() as td:
+        with TemporaryDirectory() as td, TemporaryDirectory() as receipts:
             r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
             writers.prepare(r, 'filter-branch')
             r.git('branch keep-tip')
@@ -182,7 +286,8 @@ class FilterTables(unittest.TestCase):
             result = CompletedProcess([], 128, b'', b'fatal: '+error+b'\n')
 
             def check(baseline):
-                return tables.check_filter(r, initial, baseline, 'sha1', result, site, 'rewrite', events, source)
+                return tables.check_filter(r, initial, baseline, 'sha1', result, site, 'rewrite', events, source,
+                                           receipts=Path(receipts), trace={})
 
             self.assertEqual(check(clean), (initial, source))
             merged, backup = tables.parts(clean)

@@ -561,9 +561,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if not oracle:
                 message_dir = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
                 message_receipt = message_dir/'initial'
-        if filter_phase:
+        filter_dir = None
+        if filter_phase or (io and writer == 'filter-branch' and r.exe != opts.upstream
+                            and opts.kind.endswith('-reftable') and not interrupted_io):
+            filter_dir = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+            (filter_dir/'first').mkdir()
+            (filter_dir/'retry').mkdir()
             filter_source = io_errors.physical_tree(r.root)
-        if receiver_close or filter_phase or push_phase:
+        if receiver_close or filter_dir or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
             if filter_phase or opts.kind.endswith('-reftable'):
                 writers.check_listed_tables(r)
@@ -713,6 +718,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if message_cut:
                     prior = io_errors.physical_tree(r.root)
                 trace = opts.trace_env
+                if filter_dir:
+                    trace = dict(trace, OV_LINKED_PUBLICATIONS=str(filter_dir/'first'))
                 if message_receipt:
                     trace = dict(trace, OV_IO_MESSAGE=str(message_receipt))
                 p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
@@ -819,6 +826,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if git_drafts is not None:
                 gc_faults.check_git_retry(r, git_pack, git_drafts)
             return outcome
+        if filter_dir and not io_site:
+            filter_installed = io_errors.physical_tree(r.root)
+            retry_tables.filter_publications(filter_dir/'first', r.root, filter_installed)
+            retry_tables.filter_preserved(filter_source, filter_installed, 'guard')
+            retry_tables.filter_success(p, initial_stack)
         if loose_filter:
             if io_site:
                 loose_filter.failed(p, io_site, events)
@@ -929,7 +941,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     gc_inputs.check(r, opts.kind.split('-')[0], expiry, p, io_site)
                 if filter_phase and phase == 'before':
                     filter_image, filter_source = retry_tables.check_filter(
-                        r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site, filter_phase, events, filter_source)
+                        r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site, filter_phase, events, filter_source,
+                        receipts=filter_dir/'first', trace=opts.trace_env)
                 if cleanup and phase == 'before':
                     late_retry.check_cleanup(io_site, p, baseline, writers.retry_state(r, opts.kind.split('-')[0]))
                 if compacting and not publication and phase == 'before':
@@ -1055,8 +1068,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         gc_faults.check_source(gc_inputs.interrupted, r.root)
                     if staged_close:
                         late_retry.staged_unchanged(r.root, staged_files)
-                    if filter_phase and io_errors.physical_tree(r.root) != filter_source:
-                        raise RuntimeError('changed filter input before retry')
+                    if filter_phase:
+                        if io_errors.physical_tree(r.root) != filter_source:
+                            raise RuntimeError('changed filter input before retry')
+                        env = dict(env, **opts.trace_env, OV_LINKED_PUBLICATIONS=str(filter_dir/'retry'))
                     if volume is not None and transition and io_errors.physical_tree(r.root) != volume_files:
                         raise RuntimeError(('changed volume input before retry', writer))
                     if message_receipt:
@@ -1136,6 +1151,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('retry did not publish download')
                 if io and publication:
                     writers.check_listed_tables(r)
+                if filter_phase:
+                    filter_installed = io_errors.physical_tree(r.root)
+                    retry_tables.filter_publications(filter_dir/'retry', r.root, filter_installed,
+                                                     refused=filter_phase != 'rewrite')
                 if filter_phase in ('compact', 'guard'):
                     retry_error = retry_tables.check_filter_refusal(
                         r, filter_image, baseline, opts.kind.split('-')[0], retry, filter_source)
@@ -1144,7 +1163,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError(('failed filter retry before publication', retry_error))
                     retry_tables.filter_success(retry, initial_stack)
                     # This native rewrite changes only refs, never the checked-out index.
-                    retry_tables.filter_preserved(filter_source, io_errors.physical_tree(r.root), 'guard')
+                    retry_tables.filter_preserved(filter_source, filter_installed, 'guard')
                 refused_merge = merge_pair and writer == 'merge-pending'
                 if refused_merge:
                     late_retry.check_refusal(retry, r.root/'three', addition)
@@ -1157,6 +1176,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
                     image = writers.retry_state(r, opts.kind.split('-')[0])
+                    if filter_dir and not io_site and image != retry_tables.filter_images(initial_stack)[1]:
+                        raise RuntimeError('wrong clean filter publication')
                     if staged_close and image != first_image:
                         raise RuntimeError('refused commit changed the published image')
                     if writer == 'diagnose':
@@ -1199,6 +1220,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             writers.compare_retry(baseline, image, r, writer, io_site)
                             if late:
                                 print('verified late Git retry', writer, io_site, 'Git', git_site, 'full', full, flush=True)
+                if filter_dir and io_errors.physical_tree(r.root) != filter_installed:
+                    raise RuntimeError('filter publication changed during inspection')
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:

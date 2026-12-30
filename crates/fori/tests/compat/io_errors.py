@@ -1356,16 +1356,20 @@ def linked_installed(receipts, root, original, installed, target):
         entry = installed[Path('repo')/manifest]
         member = manifest.with_name(os.fsdecode(entry[-1].rstrip(b'\n')))
         expected.extend([('link', str(member), installed[Path('repo')/member]), ('rename', str(manifest), entry)])
+    check_publications(receipts, root, expected, 'linked')
+
+
+def check_publications(receipts, root, expected, label):
     rows = sorted(receipts.iterdir())
     if len(rows) != len(expected):
-        raise RuntimeError(('incomplete linked publication receipts', len(rows)))
+        raise RuntimeError((f'incomplete {label} publication receipts', len(rows)))
     for i, (row, (op, name, entry)) in enumerate(zip(rows, expected, strict=True)):
         path = os.path.relpath(os.readlink(row), root)
         pattern = '[0-9a-f]{8}'.join(map(re.escape, name.split('#')))
         if not re.fullmatch(pattern, path) or not re.fullmatch(f'{i}-{op}-[0-9]+-[0-9]+', row.name):
-            raise RuntimeError(('wrong linked publication order', i, path))
+            raise RuntimeError((f'wrong {label} publication order', i, path))
         if entry and row.name != f'{i}-{op}-{entry[0]}-{entry[1]}':
-            raise RuntimeError(('wrong installed linked generation', path))
+            raise RuntimeError((f'wrong installed {label} generation', path))
 
 
 def linked_failure(root, result, site, path):

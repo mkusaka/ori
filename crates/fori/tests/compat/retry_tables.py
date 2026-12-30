@@ -327,6 +327,39 @@ def filter_prefix(site, phase, events):
         raise RuntimeError(('shifted filter fault', site, phase, events))
 
 
+def filter_publications(receipts, root, installed, site=None, *, refused=False):
+    from io_errors import check_publications
+    from state import TABLE
+    schedule = filter_schedule()
+    phase = schedule[site[:3]] if site else 'guard'
+    expected = []
+    if not refused:
+        for event in schedule:
+            if site and event == site[:3]:
+                break
+            op, _, name = event
+            if op in ('link', 'rename'):
+                expected.append((op, name, None))
+    if expected and phase != 'rewrite':
+        # A failed second rename leaves the first list live, not the last
+        # member linked. Completed compaction retains the original backup.
+        manifest = Path('.git/reftable/tables.list')
+        entry = installed[manifest]
+        names = entry[-1].splitlines()
+        pending = phase == 'compact'
+        if len(names) != (4 if pending else 2):
+            raise RuntimeError('wrong filter publication count')
+        for i, leaf in ((0 if pending else 3, names[-2]), (1, names[-1])):
+            op, planned, _ = expected[i]
+            match = TABLE.fullmatch(leaf)
+            if not match or os.fsdecode(match[1])+'#.ref' != Path(planned).name:
+                raise RuntimeError(('wrong installed filter member', leaf))
+            path = manifest.with_name(os.fsdecode(leaf))
+            expected[i] = op, str(path), installed[path]
+        expected[2 if pending else 4] = 'rename', str(manifest), entry
+    check_publications(receipts, root, expected, 'filter')
+
+
 def table_changes(original, actual):
     # Only members entering or leaving the manifest can change identity.
     manifest = Path('.git/reftable/tables.list')
@@ -416,14 +449,17 @@ def filter_success(retry, initial):
         raise RuntimeError(('unexpected successful filter retry', retry.returncode, retry.stdout[:360], retry.stderr[:200]))
 
 
-def check_filter(r, initial, clean, algorithm, result, site, phase, events, original):
+def check_filter(r, initial, clean, algorithm, result, site, phase, events, original, *, receipts, trace):
     import io_errors
     filter_prefix(site, phase, events)
     source = io_errors.physical_tree(r.root)
+    filter_publications(receipts, r.root, source, site)
     filter_preserved(original, source, phase)
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     _, path = list(io_errors.records(r.base/'io.log', r.root))[site[1]-1]
+    if site[2].endswith('.ref.lock') and Path(path).with_suffix('') not in source:
+        raise RuntimeError(('filter lock did not protect a live member', path))
     filter_error(r.root, result, site, phase, path)
     pending, completed = filter_images(initial)
     if clean != completed:
@@ -438,7 +474,8 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, events, orig
     if before != (pending if phase == 'compact' else completed):
         raise RuntimeError(('wrong paired filter image', phase, site))
     for exe in (r.upstream, r.exe):
-        maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter')
+        maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter',
+                         filter_trace=trace)
     refs = initial['references']
     print('verified filter pair before retry', phase, site, refs[b'HEAD'][1].decode(),
           refs[b'refs/heads/topic'][1].decode(), flush=True)
@@ -628,7 +665,32 @@ def compact_copy(r, root, exe):
         raise RuntimeError('maintenance changed the raw index')
 
 
-def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver'):
+def filter_maintenance(r, root, exe, trace, pending):
+    from copy import copy
+    import io_errors
+    # Keep the loader environment local to the maintenance child, and its
+    # receipts outside both repositories and their snapshot roots.
+    with tempfile.TemporaryDirectory() as td:
+        receipts = Path(td).resolve()
+        child = copy(r)
+        child.env = dict(r.env, **trace, OV_LINKED_PUBLICATIONS=str(receipts))
+        compact_copy(child, root, exe)
+        installed = io_errors.physical_tree(root)
+        expected = []
+        if pending:
+            manifest = Path('.git/reftable/tables.list')
+            entry = installed[manifest]
+            names = entry[-1].splitlines()
+            if len(names) != 2:
+                raise RuntimeError('wrong filter maintenance member count')
+            path = manifest.with_name(os.fsdecode(names[0]))
+            op = 'rename' if exe == r.upstream else 'link'
+            expected = [(op, str(path), installed[path]), ('rename', str(manifest), entry)]
+        io_errors.check_publications(receipts, root, expected, 'filter maintenance')
+        return installed
+
+
+def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver', filter_trace=None):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
@@ -643,11 +705,15 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=N
             io_errors.check_recovery_copy(source, copied, label)
             if io_errors.physical_tree(r.root) != source:
                 raise RuntimeError(f'changed {label} source before maintenance')
-        compact_copy(r, copy, exe)
+        if filter_trace is not None:
+            published = filter_maintenance(r, copy, exe, filter_trace, expected != compacted)
+        else:
+            compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
         if source is not None:
-            published = io_errors.physical_tree(copy)
+            if filter_trace is None:
+                published = io_errors.physical_tree(copy)
             if label == 'filter':
                 filter_preserved(copied, published, 'maintenance')
             else:
