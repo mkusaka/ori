@@ -181,6 +181,37 @@ fn line<R: Read>(reader: &mut Reader<R>) -> io::Result<Option<&[u8]>> {
     }
 }
 
+// Only stateless-connect adds 0002 after a response flush, never after discovery.
+fn response_end(input: &mut impl Read) -> io::Result<()> {
+    let mut marker = [0; 4];
+    input.read_exact(&mut marker)?;
+    if &marker != b"0002" {
+        return Err(invalid("expected helper response-end packet"));
+    }
+    Ok(())
+}
+
+impl Channel {
+    fn end_response(&mut self) -> io::Result<()> {
+        if matches!(self, Self::Rpc(_)) {
+            response_end(self)?;
+        }
+        Ok(())
+    }
+
+    // Read through the same buffer: the last row, flush and marker often arrive together.
+    fn end_buffered(reader: Reader<BufReader<&mut Self>>) -> io::Result<()> {
+        let mut input = reader.into_inner();
+        if matches!(input.get_ref(), Self::Rpc(_)) {
+            response_end(&mut input)?;
+            if !input.buffer().is_empty() {
+                return Err(invalid("trailing helper response data"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeting)> {
     let mut caps = Capabilities::default();
     let greeting = line(reader)?;
@@ -234,6 +265,15 @@ impl Negotiated {
 
     pub fn start(upload: Upload) -> io::Result<Self> {
         Self::begin(Channel::Stream(upload))
+    }
+
+    /// A third-party helper that accepted stateless-connect git-upload-pack.
+    pub fn stateless(upload: Upload) -> io::Result<Self> {
+        let peer = Self::begin(Channel::Rpc(upload.take(64 << 20)))?;
+        if !peer.is_v2() {
+            return Err(invalid("stateless-connect requires protocol v2"));
+        }
+        Ok(peer)
     }
 
     pub fn http(
@@ -396,6 +436,7 @@ impl Negotiated {
             }
             Greeting::Legacy(None) => {}
         }
+        Channel::end_buffered(reader)?;
         let mut session = self.into_session(shallow);
         session.advertised = advertised;
         Ok(session)
@@ -453,6 +494,7 @@ impl<H: HashKind> Session<H> {
             }
             lines.push(bytes.to_vec());
         }
+        self.upload.end_response()?;
         Ok(lines)
     }
 

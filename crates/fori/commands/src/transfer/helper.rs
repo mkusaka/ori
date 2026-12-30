@@ -4,7 +4,10 @@ use crate::{bundle, effects::claim::Claimed};
 mod batch;
 pub(crate) use batch::{Batch, Controls, Operation};
 use fori_core::{Error, Result};
-use fori_net::{process::Upload, session::Negotiated};
+use fori_net::{
+    process::{Upload, Version},
+    session::Negotiated,
+};
 use fori_repo::{Config, Scope};
 use std::{
     ffi::OsStr,
@@ -30,9 +33,15 @@ pub(super) fn authorize(config: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Connect {
+    Duplex,
+    Stateless,
+}
+
 pub(super) struct Helper {
     upload: Upload,
-    connect: bool,
+    connect: Option<Connect>,
     import: bool,
     mapped: bool,
     export: bool,
@@ -64,7 +73,14 @@ fn line(input: &mut impl BufRead) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objects: Option<&Path>) -> Result<Helper> {
+pub(super) fn start(
+    cwd: &Path,
+    name: &str,
+    address: &OsStr,
+    alias: &[u8],
+    objects: Option<&Path>,
+    version: Version,
+) -> Result<Helper> {
     if alias.starts_with(b"-") || alias.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid remote helper alias"));
     }
@@ -103,7 +119,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
         .write_all(b"capabilities\n")
         .map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { aborted() } else { transport_error(e) })?;
     let mut input = BufReader::new(upload.output);
-    let (mut connect, mut import, mut mapped) = (false, false, false);
+    let (mut connect, mut import, mut mapped) = (None, false, false);
     let (mut export, mut no_update, mut heads) = (false, false, false);
     let (mut fetch, mut push, mut option) = (false, false, false);
     let mut object_format = false;
@@ -133,7 +149,13 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
             b"push" | b"*push" => push = true,
             b"option" | b"*option" => option = true,
             b"object-format" => object_format = true,
-            b"connect" | b"*connect" => connect = true,
+            b"connect" | b"*connect" => connect = Some(Connect::Duplex),
+            b"stateless-connect" | b"*stateless-connect" => {
+                // Duplex takes precedence in either order. Never request a stateless receive-pack.
+                if objects.is_none() && matches!(version, Version::V2) {
+                    connect.get_or_insert(Connect::Stateless);
+                }
+            }
             b"import" | b"*import" => import = true,
             b"export" => export = true,
             b"no-private-update" => no_update = true,
@@ -158,11 +180,15 @@ impl Helper {
             Operation::Fetch => self.fetch,
             Operation::Push => self.push,
         };
-        if self.connect || batch {
+        if self.connect.is_some() || batch {
             let accepted = self.standard_options(&controls)?;
             if self.try_connect(operation)? {
                 self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
-                return Negotiated::start(self.upload).map(Peer::Wire).map_err(transport_error);
+                let peer = match self.connect {
+                    Some(Connect::Stateless) => Negotiated::stateless(self.upload),
+                    _ => Negotiated::start(self.upload),
+                };
+                return peer.map(Peer::Wire).map_err(transport_error);
             }
             if !accepted {
                 return Err(Error::unsupported("remote helper declined requested option"));
@@ -193,12 +219,11 @@ impl Helper {
 
     // transport-helper.c:run_connect. A blank line can share a read with the wire greeting.
     fn try_connect(&mut self, operation: Operation) -> Result<bool> {
-        if !self.connect {
-            return Ok(false);
-        }
-        let request: &[u8] = match operation {
-            Operation::Push => b"connect git-receive-pack\n",
-            _ => b"connect git-upload-pack\n",
+        let request: &[u8] = match (self.connect, operation) {
+            (None, _) => return Ok(false),
+            (Some(Connect::Duplex), Operation::Push) => b"connect git-receive-pack\n",
+            (Some(Connect::Duplex), _) => b"connect git-upload-pack\n",
+            (Some(Connect::Stateless), _) => b"stateless-connect git-upload-pack\n",
         };
         self.upload.input.write_all(request).map_err(transport_error)?;
         let mut input = BufReader::new(std::mem::replace(&mut self.upload.output, Box::new(io::empty())));

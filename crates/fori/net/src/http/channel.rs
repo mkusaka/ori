@@ -15,6 +15,8 @@ use std::{
 
 pub(super) enum Channel {
     Stream(Upload),
+    // External stateless-connect uses raw v2 packets, not the HTTP worker's IPC frames.
+    Rpc(io::Take<Upload>),
     Stateless(io::Take<Entity<Upload>>, Option<Box<dyn crate::http_settings::Credentials>>),
 }
 
@@ -262,6 +264,8 @@ impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Stream(child) => child.read(out),
+            Self::Rpc(input) if input.limit() == 0 => Err(crate::invalid("helper metadata too large")),
+            Self::Rpc(input) => input.read(out),
             Self::Stateless(response, _) if response.limit() == 0 => Err(crate::invalid("HTTP metadata too large")),
             Self::Stateless(response, _) => response.read(out),
         }
@@ -310,8 +314,10 @@ impl Channel {
     }
 
     pub(super) fn streaming_pack(mut self) -> Self {
-        if let Self::Stateless(input, _) = &mut self {
-            input.set_limit(u64::MAX);
+        match &mut self {
+            Self::Stateless(input, _) => input.set_limit(u64::MAX),
+            Self::Rpc(input) => input.set_limit(u64::MAX),
+            Self::Stream(_) => (),
         }
         self
     }
@@ -325,6 +331,7 @@ impl Channel {
     pub(super) fn send(&mut self, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
         match self {
             Self::Stream(child) => write(&mut child.input),
+            Self::Rpc(input) => write(&mut input.get_mut().input),
             Self::Stateless(response, login) => {
                 let response = response.get_mut();
                 response.next_response()?;
@@ -339,6 +346,7 @@ impl Channel {
     pub(super) fn finish(self) -> io::Result<()> {
         match self {
             Self::Stream(child) => child.finish(),
+            Self::Rpc(input) => input.into_inner().finish(),
             Self::Stateless(response, _) => {
                 let mut response = response.into_inner();
                 response.next_response()?;

@@ -176,7 +176,7 @@ pub(crate) fn open_push(
             return Err(Error::unsupported("custom service with remote helper"));
         }
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
-        let helper = helper::start(cwd, &name, &address, alias, Some(objects))?;
+        let helper = helper::start(cwd, &name, &address, alias, Some(objects), version)?;
         return helper.open(helper::Operation::Push, controls);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
@@ -285,7 +285,7 @@ pub(super) fn contact<'a>(
         if upload.is_some() || depth.is_some() || family.is_some() {
             return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
         }
-        let helper = helper::start(cwd, &name, &address, alias, None)?;
+        let helper = helper::start(cwd, &name, &address, alias, None, version)?;
         return match helper.open(operation, controls)? {
             Peer::Wire(peer) => wire(peer),
             peer => Ok(Some(peer)),
