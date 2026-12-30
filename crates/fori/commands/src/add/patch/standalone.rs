@@ -133,12 +133,17 @@ fn edit<'a>(ctx: &Context<'_>, slot: &'a mut Option<Draft>, template: &[u8]) -> 
     Ok(&draft.bytes)
 }
 
+pub(super) enum Change<H: HashKind> {
+    Text(usize), // Length of the optional mode lines.
+    Binary(super::Binary<H>),
+}
+
 struct File<'a, H: HashKind> {
     entry: fori_index::Entry<'a, H>,
     work_mode: u32,
     style: Style,
     header: std::ops::Range<usize>,
-    mode_len: usize,
+    change: Change<H>,
     content: bool,
 }
 
@@ -172,20 +177,14 @@ impl<'a, H: HashKind> Batch<'a, H> {
         style: Style,
         header: &[u8],
         patch: &[u8],
-        mode: Option<&[u8]>,
+        change: Change<H>,
     ) -> Result<()> {
         self.budget.charge(header.len())?;
         self.budget.charge(patch.len())?;
         let start = self.template.len();
         self.template.extend_from_slice(header);
-        let file = File {
-            entry,
-            work_mode,
-            style,
-            header: start..self.template.len(),
-            mode_len: mode.map_or(0, <[u8]>::len),
-            content: !patch.is_empty(),
-        };
+        let file =
+            File { entry, work_mode, style, header: start..self.template.len(), change, content: !patch.is_empty() };
         if self.files.insert(section_key(header).0.to_vec(), file).is_some() {
             return Err(Error::invalid("ambiguous patch header"));
         }
@@ -220,8 +219,10 @@ impl<'a, H: HashKind> Batch<'a, H> {
             let mut header = self.template[file.header].to_vec();
             let mut mode = file.work_mode;
             let mut content = file.content;
-            if file.mode_len != 0 {
-                let end = key.len() + file.mode_len;
+            if let Change::Text(mode_len) = &file.change
+                && *mode_len != 0
+            {
+                let end = key.len() + mode_len;
                 if section == &header[..end] {
                     header.truncate(end);
                     content = false;
@@ -241,12 +242,19 @@ impl<'a, H: HashKind> Batch<'a, H> {
             stage.header_lines += offset;
             offset += memchr::memchr_iter(b'\n', section).count();
             policy = stage.policy.unwrap_or(Whitespace::Warn);
-            old.clear();
-            if !file.entry.flags.intent_to_add {
-                store.read(&file.entry.id, &mut old)?;
-            }
-            let target = Target::File(label.as_os_str().as_bytes(), &mut errors);
-            let data = stage.apply(&old, hunks, target, None)?.ok_or_else(failed)?;
+            let data = if let Change::Binary(notice) = file.change {
+                if !hunks.is_empty() {
+                    return Err(Error::invalid("edited binary patch has extra data"));
+                }
+                notice.data(store)?
+            } else {
+                old.clear();
+                if !file.entry.flags.intent_to_add {
+                    store.read(&file.entry.id, &mut old)?;
+                }
+                let target = Target::File(label.as_os_str().as_bytes(), &mut errors);
+                stage.apply(&old, hunks, target, None)?.ok_or_else(failed)?
+            };
             if mode == 0 && !data.is_empty() {
                 return Err(Error::invalid("removal patch leaves file contents"));
             }

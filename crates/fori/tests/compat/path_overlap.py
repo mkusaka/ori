@@ -1189,7 +1189,68 @@ esac
         r.git('fsck --strict')
 
 
+def binary_edit_peers(base):
+    for case in ('missing', 'writer', 'lock', 'removed', 'wrong', 'header', 'extra', 'repeat', 'replace'):
+        r = Repo(base/case, FORI, {}, False)
+        data = b'new\0binary\n'
+        path = r.root/'two'
+        path.write_bytes(data)
+        (r.root/'one').write_bytes(b'changed\n')
+        oid = r.git('hash-object two' if case == 'missing' else 'hash-object -w two').decode()
+        obj = r.dot/'objects'/oid[:2]/oid[2:]
+        other = r.git('rev-parse :two').decode()
+        editor = r.base/'editor'
+        editor.write_text('''#!/bin/sh
+set -e
+test ! -e .git/index.lock
+cp "$1" ../review
+case "$CASE" in
+    writer) "$PEER" add one; cp .git/index ../published ;;
+    lock) printf peer >.git/index.lock ;;
+    removed|wrong)
+        mv "$OBJ" ../saved
+        if test "$CASE" = wrong; then cp "$OTHER" "$OBJ"; fi ;;
+    header) sed 's/^Binary files /Other files /' ../review >"$1" ;;
+    extra) printf '+extra\n' >>"$1" ;;
+    repeat) cat ../review >>"$1" ;;
+    replace) rm two; ln -s one two ;;
+esac
+cp "$1" ../edited
+''')
+        editor.chmod(0o755)
+        r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT), OBJ=str(obj),
+                     OTHER=str(r.dot/'objects'/other[:2]/other[2:]))
+        index = r.dot/'index'
+        lock = r.dot/'index.lock'
+        before = index.read_bytes()
+        result = r.run(['-c', 'core.abbrev=no', 'add', '-e'], exe=FORI)
+        recovery = r.dot/'ADD_EDIT.patch'
+        if case == 'missing':
+            check(not (r.base/'review').exists() and not recovery.exists() and not obj.exists(), case)
+        else:
+            review = (r.base/'review').read_bytes()
+            check(oid.encode() in review and b'Binary files a/two and b/two differ' in review, case)
+        if case in ('removed', 'wrong'):
+            check(obj.exists() == (case == 'wrong'), case)
+            (r.base/'saved').replace(obj)
+        if case == 'replace':
+            check(result.returncode == 0 and not recovery.exists(), (case, result.stderr))
+            check(os.readlink(path) == 'one' and r.git('rev-parse :two').decode() == oid, case)
+            check(r.git('show :one') == b'changed' and r.git('diff-files --name-only') == b'one\ntwo', case)
+            check(r.git('diff --name-only') == b'two', case)
+        else:
+            expected = (r.base/'published').read_bytes() if case == 'writer' else before
+            check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+            check(path.read_bytes() == data, case)
+            if case != 'missing':
+                check(recovery.read_bytes() == (r.base/'edited').read_bytes(), case)
+        check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        check((r.root/'one').read_bytes() == b'changed\n', case)
+        r.git('fsck --strict')
+
+
 def replaced_hunk(base):
+    binary_edit_peers(base/'binary')
     intent_patch_peers(base/'intent')
     type_change_peers(base/'types')
     menu_refresh(base/'menu')

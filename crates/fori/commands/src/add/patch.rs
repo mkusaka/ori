@@ -123,20 +123,29 @@ struct Binary<H: HashKind> {
 }
 
 impl<H: HashKind> Binary<H> {
+    fn available(&self, store: &fori_odb::ObjectStore<H>) -> Result<bool> {
+        Ok(self.full && (self.mode == 0 || store.contains(&self.id)?))
+    }
+
+    fn data(&self, store: &fori_odb::ObjectStore<H>) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        if self.mode != 0
+            && (store.read(&self.id, &mut data)? != ObjectKind::Blob
+                || hash_object::<H>(ObjectKind::Blob, &data)? != self.id)
+        {
+            return Err(Error::invalid("invalid binary patch object"));
+        }
+        Ok(data)
+    }
+
     fn select<'a>(
         self,
         store: &fori_odb::ObjectStore<H>,
         path: &'a [u8],
         stat: fori_index::StatData,
     ) -> Result<Option<Selection<'a, H>>> {
-        if self.full && (self.mode == 0 || store.contains(&self.id)?) {
-            let mut data = Vec::new();
-            if self.mode != 0
-                && (store.read(&self.id, &mut data)? != ObjectKind::Blob
-                    || hash_object::<H>(ObjectKind::Blob, &data)? != self.id)
-            {
-                return Err(Error::invalid("invalid binary patch object"));
-            }
+        if self.available(store)? {
+            let data = self.data(store)?;
             // The verified blob matches the worktree image captured before the prompt.
             return Ok(Some(Selection { path, mode: self.mode, tip: None, data, stat }));
         }
@@ -386,10 +395,7 @@ fn plan_with_draft<H: HashKind>(
         let diff = diff_attribute(e.mode, work_mode, rules.get(b"diff"));
         let is_binary = old != new && crate::restore::patch::binary_change(ctx, diff, &old, &new)?;
         let mode_change = file.is_some() && !addition && work_mode != e.mode;
-        if is_binary && part != Part::Whole {
-            return Err(Error::unsupported("binary patch type change"));
-        }
-        if is_binary && (mode == Mode::Edit || file.is_some() && !mode_change) {
+        if is_binary && mode != Mode::Edit && file.is_some() && !mode_change {
             binary = true;
             if manual {
                 pending.push(None);
@@ -441,8 +447,9 @@ fn plan_with_draft<H: HashKind>(
             }
             header.push(b'\n');
             if is_binary {
+                let source = if addition { b"/dev/null".as_slice() } else { &a };
                 let target = if file.is_none() { b"/dev/null".as_slice() } else { &b };
-                for part in [b"Binary files ".as_slice(), &a, b" and ", target, b" differ\n"] {
+                for part in [b"Binary files ".as_slice(), source, b" and ", target, b" differ\n"] {
                     header.extend_from_slice(part);
                 }
                 notice = Some(Binary {
@@ -458,7 +465,15 @@ fn plan_with_draft<H: HashKind>(
         shown = true;
         let mut new_mode = e.mode;
         if mode == Mode::Edit {
-            batch.push(e, work_mode, style, &header, &patch, change_mode.as_deref())?;
+            let change = if let Some(notice) = notice {
+                if !notice.available(&store)? {
+                    return Err(Error::unsupported("binary patch editor"));
+                }
+                standalone::Change::Binary(notice)
+            } else {
+                standalone::Change::Text(change_mode.as_ref().map_or(0, Vec::len))
+            };
+            batch.push(e, work_mode, style, &header, &patch, change)?;
             continue;
         }
         let data = {
@@ -537,9 +552,6 @@ fn plan_with_draft<H: HashKind>(
         selected = manual::choose(ctx, pending, &mut input)?;
     }
     if mode == Mode::Edit {
-        if binary {
-            return Err(Error::unsupported("binary patch editor"));
-        }
         selected = batch.apply(ctx, &store, draft)?;
     } else if !shown {
         paint.error(ctx.out, &[if binary { b"Only binary files changed." } else { b"No changes." }])?;
