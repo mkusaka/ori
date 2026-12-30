@@ -535,6 +535,19 @@ class Measurement(unittest.TestCase):
                 self.assertEqual('6011/2101/205, other 4028' in out.getvalue(), not counts_only)
                 self.assertEqual('1001/12345/710' in out.getvalue(), not counts_only)
                 self.assertEqual('unattributed 35.9, body 12.3, header 1.0, links 0.7' in out.getvalue(), not counts_only)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hour_compare.range_report(sample['parse_work'], False)
+            self.assertIn('bounded by 1600–8500 ns', out.getvalue())
+            other['parse_work'].update(range_scope_ns=0, range_resolve_ns=0)
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            sample['parse_work'].update(range_scope_ns=10000, range_resolve_ns=610, range_start_ns=[0, 1000, 5000, 8000],
+                                        range_stop_ns=[4100, 4500, 8000, 10000], range_bytes=[32768] * 4,
+                                        range_prefixes=[0] * 4)
+            _, intervals = hour_compare.load(None, 'transfer')
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hour_compare.compare_transfer(old, intervals)
+            self.assertIn('500/6400/3100/0/0', out.getvalue())
             new = copy.deepcopy(old)
             name = 'go/fetch-ssh-little'
             new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
@@ -1954,7 +1967,7 @@ class Measurement(unittest.TestCase):
         done = dict(sid='client', event='exit', code=0)
         # 7000 + 6000 exceeds the enclosing clock unless the refill is counted once.
         values = dict(ordered_read_ns=7000, prefix_ns=6000, prefix_read_ns=3000, prefix_count=2, prefix_compressed=53,
-                      range_sum_ns=0, range_max_ns=0)
+                      range_sum_ns=0, range_max_ns=0, range_scope_ns=0, range_resolve_ns=0)
         events = [dict(enter, event='data', key=k, value=str(v)) for k, v in values.items()]
         timed = {}
         workers = dict(enter, event='data', key='boundary_workers', value='1')
@@ -1969,7 +1982,7 @@ class Measurement(unittest.TestCase):
                     tp.parse_summary(row, dict(timed, **{field: invalid}))
             with self.assertRaises(ValueError):
                 tp.check_parse({k: v for k, v in work.items() if k != field}, row)
-        for change in (dict(prefix_count=3), dict(prefix_compressed=1), dict(prefix_read_ns=6001),
+        for change in (dict(range_scope_ns=1), dict(range_bytes=[]), dict(prefix_count=3), dict(prefix_compressed=1), dict(prefix_read_ns=6001),
                        dict(ordered_read_ns=2999), dict(prefix_read_ns=1999), dict(parse_us=8)):
             with self.assertRaises(ValueError):
                 tp.check_parse(dict(work, **change), row)
@@ -1987,13 +2000,31 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tp.check_parse(dict(zero, **{key: 1}), empty)
 
+    def test_range_event_order(self):
+        start = dict(sid='client', event='cmd_name', name='fetch')
+        enter = dict(sid='client', thread='main', event='region_enter', category='fetch', label='boundary_parse')
+        leave = dict(enter, event='region_leave', t_rel=.000010)
+        done = dict(sid='client', event='exit', code=0)
+        events = [dict(enter, event='data', key=k, value=str(v))
+                  for values in [(300, 1200, 500, 1), (100, 800, 200, 0)]
+                  for k, v in zip(bench.INTERVAL_FIELDS, values, strict=True)]
+        row = {}
+        bench.fetch_visits(map(json.dumps, [start, enter, dict(events[2], thread='worker'), *events, leave, done]), row)
+        self.assertEqual(row['range_start_ns'], [300, 100])
+        self.assertEqual(row['range_bytes'], [500, 200])
+        for broken in (events[:-1], events[1:], [events[0], events[4], *events[1:4], *events[5:]]):
+            with self.assertRaises(ValueError):
+                bench.fetch_visits(map(json.dumps, [start, enter, *broken, leave, done]), {})
+        with self.assertRaisesRegex(ValueError, 'outside boundary parse'):
+            bench.fetch_visits(map(json.dumps, [start, *events, done]), {})
+
     def test_parallel_boundary_ranges(self):
         import hour_compare as hc
         import transfer_profile as tp
 
         row = dict(pack_overlap=dict(sources=dict(prefixes=2, targets=8192)), boundary_workers=[4],
                    fetch_phases_us=[['boundary_parse', 20]], boundary_blob_edges=[8200], boundary_headers=[8192],
-                   boundary_direct_hits=[0], boundary_direct_rows=[0], boundary_scan_reads=[8])
+                   boundary_direct_hits=[0], boundary_direct_rows=[0], boundary_scan_reads=[8], boundary_scan_bytes=[100])
         self.assertIn('scan workers: 4', hc.boundary_searches(row))
         for workers in ([0], [5], [True], [1, 2], None):
             with self.assertRaises(ValueError):
@@ -2003,10 +2034,34 @@ class Measurement(unittest.TestCase):
                 hc.boundary_searches(dict(row, **change))
         # 25 us combined worker activity can fit inside 10 us of wall time.
         values = dict(ordered_read_ns=20000, prefix_ns=7000, prefix_read_ns=2000, prefix_count=2, prefix_compressed=36,
-                      range_sum_ns=26000, range_max_ns=9000)
-        timed = dict({k: [v] for k, v in values.items()}, boundary_workers=[4], fetch_phases_us=[['boundary_parse', 10]])
+                      range_sum_ns=26000, range_max_ns=9000, range_scope_ns=10500, range_resolve_ns=400)
+        intervals = dict(range_start_ns=[1000, 500, 2000, 3500], range_stop_ns=[10000, 7500, 8000, 7500],
+                         range_bytes=[25, 15, 20, 40], range_prefixes=[0, 1, 0, 1])
+        timed = dict({k: [v] for k, v in values.items()}, boundary_workers=[4], fetch_phases_us=[['boundary_parse', 10]],
+                     **intervals)
         work = tp.parse_summary(row, timed)
-        self.assertEqual(work, dict(values, parse_us=10))
+        self.assertEqual(work, dict(values, parse_us=10, **intervals))
+        for key in intervals:
+            for bad in (None, [], [0] * 5, [True, 1, 1, 1], [-1, 1, 1, 1]):
+                with self.assertRaises(ValueError):
+                    tp.parse_summary(row, dict(timed, **{key: bad}))
+            with self.assertRaises(ValueError):
+                tp.check_parse({k: v for k, v in work.items() if k != key}, row)
+        for change in (dict(range_scope_ns=9999), dict(range_resolve_ns=501), dict(range_sum_ns=26001),
+                       dict(range_max_ns=8999), dict(range_start_ns=[10001, 500, 2000, 3500]),
+                       dict(range_stop_ns=[10000, 7500, 8000, 3500]), dict(range_bytes=[25, 15, 20, 41]),
+                       dict(range_bytes=[0, 15, 20, 65]), dict(range_prefixes=[0, 1, 1, 1])):
+            with self.assertRaises(ValueError):
+                tp.check_parse(dict(work, **change), row)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.range_report(work, False)
+        self.assertIn('post-join resolution 400 ns', out.getvalue())
+        self.assertIn('1000/2500/1500/1500/4000', out.getvalue())
+        self.assertIn('extra live range time 16500 ns, union beyond longest 500 ns', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.range_report(work, True)
+        self.assertIn('25/0, 15/1, 20/0, 40/1', out.getvalue())
+        self.assertNotIn(' ns', out.getvalue())
         for change in (dict(range_sum_ns=24999), dict(range_sum_ns=36001), dict(range_max_ns=11001),
                        dict(range_max_ns=0), dict(range_sum_ns=True), dict(prefix_read_ns=999)):
             with self.assertRaises(ValueError):
@@ -2016,7 +2071,7 @@ class Measurement(unittest.TestCase):
                 tp.parse_summary(row, dict(timed, boundary_workers=n))
             with self.assertRaises(ValueError):
                 tp.check_parse(work, dict(row, boundary_workers=n))
-        legacy = {k: v for k, v in work.items() if k not in bench.RANGE_FIELDS}
+        legacy = {k: v for k, v in work.items() if k not in (*bench.RANGE_FIELDS, *bench.INTERVAL_FIELDS)}
         with self.assertRaises(ValueError):
             tp.check_parse(legacy, row)
         del row['boundary_workers']

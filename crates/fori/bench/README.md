@@ -494,6 +494,30 @@ For parallel scans `range_sum_ns` and `range_max_ns` are the sum and
 maximum of worker elapsed times. They include the caller's chunk but not
 the subsequent chain traversal. The maximum fits within `parse_us`; the
 sum may exceed it. Neither measures CPU. Serial scans report both as zero.
+
+The restored work probe measures `range_scope_ns` from before the entry
+table allocation through all joins. Each range records `range_start_ns`
+and `range_stop_ns` against that common monotonic origin, `range_bytes`
+returned by the ordered scan and `range_prefixes` decoded. The caller
+emits the intervals after all workers finish, in pack order (caller first),
+not start order. `range_resolve_ns` separately measures the subsequent
+single traversal of the dependency chains, including marks and incidental
+base reads. Both clocks are zero on the serial path where parsing and
+resolution are interleaved. Trace output and final file checks are outside
+these two clocks but inside the enclosing phase.
+
+The comparison shows wall time at each number of live ranges, counting
+half-open intervals. Zero includes allocation, launch, gaps and join tail;
+it is not a thread creation timer. Sum minus union counts each additional
+live range once, so three simultaneous ranges for 1 µs contribute 2 µs.
+This is elapsed overlap, not CPU utilization or a measured speedup: ranges
+may be descheduled. A union much longer than the longest range indicates
+staggered execution. Compare range sizes and prefix counts before blaming
+launch order. For older parallel samples, the union lies between the
+longest range and the smaller of the sum and the enclosing phase (allow
+1 µs for rounding); report bounds only. Never compare clocks across
+unmatched CPUs. Use the ordinary untimed-work probe for phase comparisons.
+
 The following timers are accumulated across workers in parallel mode:
 
 - `ordered_read_ns` measures the ordered scanner's bounded file reads,

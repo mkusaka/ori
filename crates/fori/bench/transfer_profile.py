@@ -172,9 +172,27 @@ def parse_summary(row, timed):
             or any(len(timed.get(k, [])) != 1 for k in bench.PARSE_FIELDS)):
         raise ValueError('expected one timed boundary parse on the original path')
     work = {key: timed[key][0] for key in bench.PARSE_FIELDS}
+    work.update({k: timed[k] for k in bench.INTERVAL_FIELDS if k in timed})
     work['parse_us'] = dict(phases)['boundary_parse']
     check_parse(work, row)
     return work
+
+
+def check_intervals(work, row, workers):
+    columns = [work.get(k) for k in bench.INTERVAL_FIELDS]
+    if any(not isinstance(col, list) or len(col) != workers or any(type(n) is not int or n < 0 for n in col)
+           for col in columns):
+        raise ValueError('incomplete boundary scan intervals')
+    starts, stops, sizes, prefixes = columns
+    spans = [stop - start for start, stop in zip(starts, stops)]
+    targets = row['pack_overlap']['sources']['targets']
+    chunk = (targets + workers - 1) // workers
+    if (min(spans) <= 0 or max(stops) > work['range_scope_ns']
+            or sum(spans) != work['range_sum_ns'] or max(spans) != work['range_max_ns']
+            or min(sizes) == 0 or [sum(sizes)] != row.get('boundary_scan_bytes')
+            or sum(prefixes) != work['prefix_count']
+            or any(count > min(chunk, targets - i * chunk) for i, count in enumerate(prefixes))):
+        raise ValueError('inconsistent boundary scan intervals')
 
 
 def check_parse(work, row):
@@ -183,25 +201,30 @@ def check_parse(work, row):
     fields = {*bench.PARSE_FIELDS, 'parse_us'}
     if 'boundary_workers' not in row:
         fields.difference_update(bench.RANGE_FIELDS)
+    elif isinstance(work, dict) and 'range_scope_ns' not in work:
+        fields.difference_update(('range_scope_ns', 'range_resolve_ns'))  # Earlier sum/max only.
     workers = row.get('boundary_workers', [1])
+    intervals = set(bench.INTERVAL_FIELDS) if 'range_scope_ns' in fields and workers != [1] else set()
     if (path.count('boundary_parse') != 1 or 'boundary_retry' in path
             or not isinstance(workers, list) or len(workers) != 1 or type(workers[0]) is not int or not 1 <= workers[0] <= 4
-            or not isinstance(work, dict) or set(work) != fields
-            or any(type(n) is not int or n < 0 for n in work.values())
+            or not isinstance(work, dict) or set(work) != fields | intervals
+            or any(type(work[k]) is not int or work[k] < 0 for k in fields)
             or work['prefix_count'] != sources.get('prefixes')):
         raise ValueError('invalid boundary parse work')
     reads, prefixes, nested = work['ordered_read_ns'], work['prefix_ns'], work['prefix_read_ns']
     count, compressed = work['prefix_count'], work['prefix_compressed']
     budget = (work['parse_us'] + 1) * 1000
-    total, longest = (work.get(k, 0) for k in bench.RANGE_FIELDS)
+    total, longest, scope, resolve = (work.get(k, 0) for k in bench.RANGE_FIELDS)
     if workers[0] > 1:
         # Requested reads and prefix checks are nested in worker wall times,
         # not additive components of the enclosing main-thread duration.
         if (not 8192 <= sources.get('targets', 0) <= 65536 or not 0 < longest <= budget
-                or not longest <= total <= workers[0] * longest):
+                or not longest <= total <= workers[0] * longest or scope + resolve > budget):
             raise ValueError('inconsistent parallel boundary ranges')
+        if intervals:
+            check_intervals(work, row, workers[0])
         budget = total
-    elif total or longest:
+    elif total or longest or scope or resolve:
         raise ValueError('unexpected parallel boundary ranges')
     # Only requested deltas consume a prefix. total_in stops at the decoder's
     # input position, which need not include a complete compressed stream.

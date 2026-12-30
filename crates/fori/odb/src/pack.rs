@@ -542,6 +542,7 @@ fn blob_headers<H: HashKind>(
     // Parse each requested prefix once. Resolve all chains together, even
     // when a forward REF crosses a range and returns to an earlier row.
     let entries = if workers > 1 { Some(scan.parallel::<H>(offsets, workers)?) } else { None };
+    let resolution = (entries.is_some() && work.is_some()).then(Instant::now);
     let mut marks = vec![0; offsets.len()];
     let mut extra = HashMap::new();
     let mut state = None;
@@ -611,11 +612,13 @@ fn blob_headers<H: HashKind>(
             target = offsets.binary_search(&base).ok();
         }
     }
+    if let Some(work) = &work {
+        let elapsed = resolution.map_or(Duration::ZERO, |start| start.elapsed());
+        fori_core::trace::number("fetch", "range_resolve_ns", elapsed.as_nanos());
+        work.emit();
+    }
     if trace {
         sources.emit(offsets.len());
-    }
-    if let Some(work) = &work {
-        work.emit();
     }
     Ok(Some((offsets.len() + extra.len(), scan.calls, scan.bytes)))
 }

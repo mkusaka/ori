@@ -28,6 +28,7 @@ pub(super) struct Work {
     nested: Cell<Duration>,
     total: Cell<Duration>,
     longest: Cell<Duration>,
+    scope: Cell<Duration>,
 }
 
 impl Work {
@@ -53,6 +54,7 @@ impl Work {
     }
 
     pub(super) fn emit(&self) {
+        fori_core::trace::number("fetch", "range_scope_ns", self.scope.get().as_nanos());
         fori_core::trace::number("fetch", "range_sum_ns", self.total.get().as_nanos());
         fori_core::trace::number("fetch", "range_max_ns", self.longest.get().as_nanos());
         fori_core::trace::number("fetch", "ordered_read_ns", self.reads.get().as_nanos());
@@ -99,12 +101,12 @@ impl<'a> Scan<'a> {
     ) -> fori_core::Result<Vec<Entry<H>>> {
         let file = self.region.file;
         let end = self.region.end;
-        let timed = self.work.is_some();
+        let origin = self.work.map(|_| Instant::now());
+        let mut intervals = Vec::new();
         let run = |(positions, entries): (&[u64], &mut [Entry<H>])| {
-            let start = timed.then(Instant::now);
-            let work = timed.then(Work::default);
+            let timing = origin.map(|clock| (clock, clock.elapsed(), Work::default()));
             let mut scan = Scan::buffered(file, end);
-            scan.work = work.as_ref();
+            scan.work = timing.as_ref().map(|(_, _, work)| work);
             scan.deferred = super::trace_ranges().then(Vec::new);
             let mut state = None;
             for (row, (&pos, entry)) in positions.iter().zip(entries).enumerate() {
@@ -112,12 +114,16 @@ impl<'a> Scan<'a> {
                     return Err(invalid());
                 }
                 scan.position(pos, &positions[row + 1..]);
-                *entry = boundary_entry(&mut scan, pos, true, &mut state, work.as_ref())?;
+                let work = scan.work;
+                *entry = boundary_entry(&mut scan, pos, true, &mut state, work)?;
             }
-            if let (Some(start), Some(work)) = (start, &work) {
-                work.total.set(start.elapsed());
-            }
-            Ok((scan.calls, scan.bytes, scan.deferred, work))
+            let Scan { calls, bytes, deferred, .. } = scan;
+            let interval = timing.map(|(clock, start, work)| {
+                let stop = clock.elapsed();
+                work.total.set(stop.saturating_sub(start));
+                (start, stop, work)
+            });
+            Ok((calls, bytes, deferred, interval))
         };
         let size = offsets.len().div_ceil(workers);
         let mut entries = vec![Entry::Whole(ObjectKind::Tree); offsets.len()];
@@ -138,7 +144,8 @@ impl<'a> Scan<'a> {
                 let (calls, bytes, ranges, work) = result?;
                 self.calls += calls;
                 self.bytes += bytes;
-                if let (Some(total), Some(part)) = (self.work, work) {
+                if let (Some(total), Some((start, stop, part))) = (self.work, work) {
+                    intervals.push((start, stop, bytes, part.prefixes.get()));
                     total.merge(part);
                 }
                 // Only the main thread owns the enclosing Trace2 region.
@@ -148,6 +155,16 @@ impl<'a> Scan<'a> {
             }
             Ok(())
         })?;
+        if let (Some(work), Some(origin)) = (self.work, origin) {
+            work.scope.set(origin.elapsed());
+            // Trace output must not delay a still-running range.
+            for (start, stop, bytes, prefixes) in intervals {
+                fori_core::trace::number("fetch", "range_start_ns", start.as_nanos());
+                fori_core::trace::number("fetch", "range_stop_ns", stop.as_nanos());
+                fori_core::trace::number("fetch", "range_bytes", bytes);
+                fori_core::trace::number("fetch", "range_prefixes", prefixes);
+            }
+        }
         Ok(entries)
     }
 
@@ -361,6 +378,7 @@ mod tests {
         assert!(parallel.nested.get() <= parallel.reads.get().min(parallel.elapsed.get()));
         assert!(parallel.total.get() >= parallel.reads.get() + parallel.elapsed.get() - parallel.nested.get());
         assert!(parallel.total.get() <= parallel.longest.get() * 2);
+        assert!(parallel.longest.get() <= parallel.scope.get());
         Ok(())
     }
 

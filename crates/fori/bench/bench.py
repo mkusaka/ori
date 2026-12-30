@@ -446,7 +446,8 @@ STREAM_METRICS = ('count', 'bytes', 'compressed', 'decode_ns')
 STREAM_FIELDS = tuple(f'tree_{kind}_{metric}' for kind in STREAM_TYPES for metric in STREAM_METRICS)
 REFILL_FIELDS = ('tree_refilled', 'tree_refill_calls', 'tree_refill_bytes', 'tree_refill_ns')
 WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS, *STREAM_FIELDS, *REFILL_FIELDS)
-RANGE_FIELDS = ('range_sum_ns', 'range_max_ns')
+RANGE_FIELDS = ('range_sum_ns', 'range_max_ns', 'range_scope_ns', 'range_resolve_ns')
+INTERVAL_FIELDS = ('range_start_ns', 'range_stop_ns', 'range_bytes', 'range_prefixes')
 PARSE_FIELDS = ('ordered_read_ns', 'prefix_ns', 'prefix_read_ns', 'prefix_count', 'prefix_compressed', *RANGE_FIELDS)
 SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
 OFS_FIELDS = ('ofs_adjacent', 'ofs_near', 'ofs_far', 'ofs_missing')
@@ -457,6 +458,7 @@ def fetch_visits(events, boundary=None, ranges=None):
     root = None
     phases = []
     active = None
+    interval = 0
     visits = []
     exited = False
     for line in events:
@@ -478,7 +480,7 @@ def fetch_visits(events, boundary=None, ranges=None):
                 active = label
             elif event['event'] == 'region_leave':
                 seconds = event.get('t_rel')
-                if (active != label or type(seconds) not in (float, int)
+                if (interval or active != label or type(seconds) not in (float, int)
                         or not 0 <= seconds < float('inf')):
                     raise ValueError('invalid fetch phase')
                 phases.append([label, round(seconds * 1e6)])
@@ -508,13 +510,20 @@ def fetch_visits(events, boundary=None, ranges=None):
                 boundary.setdefault('collision_index_bytes', []).append(int(value))
         if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
-            if key in (*WORK_FIELDS, *PARSE_FIELDS, 'boundary_workers') and event.get('thread') != 'main':
+            parse = key in (*PARSE_FIELDS, *INTERVAL_FIELDS, 'boundary_workers')
+            if (parse or key in WORK_FIELDS) and event.get('thread') != 'main':
                 continue
-            if key in (*PARSE_FIELDS, 'boundary_workers') and active != 'boundary_parse':
+            if parse and active != 'boundary_parse':
                 raise ValueError('prefix work outside boundary parse')
-            if key in (*WORK_FIELDS, *PARSE_FIELDS, 'boundary_workers', 'closure_objects', 'closure_reused_lookups',
-                       'boundary_blob_edges', 'boundary_headers',
-                       'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
+            if key in INTERVAL_FIELDS:
+                # A dropped and a duplicated column could otherwise silently
+                # associate one range's work with a different range's clock.
+                if key != INTERVAL_FIELDS[interval]:
+                    raise ValueError('invalid boundary range event order')
+                interval = (interval + 1) % len(INTERVAL_FIELDS)
+            if parse or key in (*WORK_FIELDS, 'closure_objects', 'closure_reused_lookups',
+                                'boundary_blob_edges', 'boundary_headers', 'boundary_scan_reads',
+                                'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                 value = event['value']
                 if not str(value).isdecimal():
                     raise ValueError(f'invalid {key} count')

@@ -561,7 +561,8 @@ def transfer(root):
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
                               'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {}),
                               'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {}),
-                              'tree_refilled' in row.get('walk_work', {}), 'boundary_workers' in row))
+                              'tree_refilled' in row.get('walk_work', {}), 'boundary_workers' in row,
+                              'range_scope_ns' in row.get('parse_work', {})))
             elif 'pack_overlap' in row or 'walk_work' in row or 'parse_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -695,6 +696,37 @@ def receiver(row):
             overlap, union, pages, probes, large, prefixes)
 
 
+def range_report(work, counts_only):
+    # The sum minus the union counts each additional live range once.
+    # Even with just a max and sum, the union is bounded by the phase.
+    total, longest = work['range_sum_ns'], work['range_max_ns']
+    if not counts_only:
+        print(f'  range sum/max {total}/{longest} ns; reads and prefixes are worker sums')
+    if 'range_scope_ns' not in work:
+        if not counts_only:
+            lower = max(0, total - (work['parse_us'] + 1) * 1000)
+            print(f'  extra live range time bounded by {lower}–{total - longest} ns (no intervals)')
+        return
+    sizes, prefixes = work['range_bytes'], work['range_prefixes']
+    print('  physical ranges (caller first), bytes/prefixes: ' + ', '.join(f'{b}/{n}' for b, n in zip(sizes, prefixes)))
+    if counts_only:
+        return
+    starts, stops = work['range_start_ns'], work['range_stop_ns']
+    scope = work['range_scope_ns']
+    # Half-open intervals need no tie-breaking at simultaneous events.
+    endpoints = sorted({0, *starts, *stops, scope})
+    histogram = [0] * (len(starts) + 1)
+    for left, right in zip(endpoints, endpoints[1:]):
+        live = sum(a <= left < b for a, b in zip(starts, stops))
+        histogram[live] += right - left
+    union = scope - histogram[0]
+    print('  start–stop ns: ' + ', '.join(f'{a}–{b}' for a, b in zip(starts, stops)))
+    print(f"  scope {scope} ns, post-join resolution {work['range_resolve_ns']} ns, "
+          f'wall ns at 0…{len(starts)} live ranges: ' + '/'.join(map(str, histogram)))
+    print(f'  extra live range time {total - union} ns, union beyond longest {union - longest} ns; '
+          f'first start {min(starts)} ns, last stop to join {scope - max(stops)} ns')
+
+
 def compare_transfer(before, after, *, counts_only=False):
     if counts_only:
         print('Unmatched fetch jobs: fori work counters only, not elapsed estimates.\n')
@@ -726,9 +758,9 @@ def compare_transfer(before, after, *, counts_only=False):
             if 'parse_work' in row:
                 p = row['parse_work']
                 print(f"  requested prefixes/compressed B {p['prefix_count']}/{p['prefix_compressed']}")
+                if p.get('range_sum_ns'):
+                    range_report(p, counts_only)
                 if not counts_only:
-                    if p.get('range_sum_ns'):
-                        print(f"  range sum/max {p['range_sum_ns']}/{p['range_max_ns']} ns; reads and prefixes are worker sums")
                     reads, nested = p['ordered_read_ns'], p['prefix_read_ns']
                     exclusive = p['prefix_ns'] - nested
                     print(f"  boundary parse {p['parse_us']} µs: ordered reads {reads} ns "
