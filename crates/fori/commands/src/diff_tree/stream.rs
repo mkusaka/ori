@@ -1,7 +1,7 @@
 //! `diff-tree --stdin` multiplexes object requests and literal lines. Use one
 //! store and renderer for the stream, flushing each record independently.
-use super::{Batches, Command, Options, Output, Queue, Render, gitlinks, top_level};
-use crate::{Context, ExitStatus, output_error, revision, stage};
+use super::{AttrWalk, Batches, Command, DisplayTrees, Header, Options, Output, Queue, Render, gitlinks, top_level};
+use crate::{Context, ExitStatus, output_error, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::Commit;
 use std::ffi::OsString;
@@ -13,7 +13,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut flags = Vec::new();
     let mut paths = false;
     let mut subject = false;
-    let mut suppress = false;
+    let mut quick = false;
     for arg in args {
         if paths {
             flags.push(arg.clone());
@@ -21,7 +21,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         match arg.as_bytes() {
             b"--format=%s" | b"--format=tformat:%s" => subject = true,
-            b"-s" | b"--no-patch" => suppress = true,
+            b"--quiet" => {
+                quick = true;
+                flags.push(arg.clone());
+            }
             b"--" => {
                 paths = true;
                 flags.push(arg.clone());
@@ -33,21 +36,48 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--stdin" => (),
             b"--always" => always = true,
-            b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-t" | b"-z" | b"--root"
-            | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev" | b"--no-abbrev"
-            | b"--quiet" | b"--exit-code" => flags.push(arg.clone()),
-            value if value.starts_with(b"--abbrev=") => flags.push(arg.clone()),
-            _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
+            [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B', ..] => flags.push(arg.clone()),
+            value => {
+                // arguments() already joined detached values. Leave validation to
+                // Options, but admit only modes supported by the stream walker.
+                let key = value.split(|&b| b == b'=').next().unwrap_or_default();
+                match key {
+                    b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-t" | b"-z" | b"--root"
+                    | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev"
+                    | b"--no-abbrev" | b"--exit-code" | b"-s" | b"--no-patch" | b"-R" | b"--no-full-index"
+                    | b"--line-prefix" | b"--src-prefix" | b"--dst-prefix" | b"--no-prefix" | b"--default-prefix" => (),
+                    b"--stat"
+                    | b"--shortstat"
+                    | b"--numstat"
+                    | b"--summary"
+                    | b"--compact-summary"
+                    | b"--dirstat"
+                    | b"--patch-with-stat"
+                    | b"--stat-count"
+                    | b"--stat-width"
+                    | b"--stat-name-width"
+                    | b"--stat-graph-width" => (),
+                    b"--no-renames"
+                    | b"--find-renames"
+                    | b"--find-copies"
+                    | b"--break-rewrites"
+                    | b"--find-copies-harder"
+                    | b"--no-find-copies-harder"
+                    | b"--rename-empty"
+                    | b"--no-rename-empty"
+                    | b"--pickaxe-all"
+                    | b"--pickaxe-regex"
+                    | b"--diff-filter"
+                    | b"--find-object" => (),
+                    _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
+                }
+                flags.push(arg.clone());
+            }
         }
     }
-    if suppress && !subject
-        || subject && (always || flags.iter().take_while(|a| *a != "--").any(|a| a == "-z" || a == "--no-commit-id"))
-    {
-        return Err(Error::unsupported("diff-tree --stdin heading options"));
-    }
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, suppress),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, suppress),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, quick),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, quick),
     }
 }
 
@@ -56,19 +86,25 @@ fn render<H: HashKind>(
     args: &[OsString],
     always: bool,
     subject: bool,
-    suppress: bool,
+    quick: bool,
 ) -> Result<ExitStatus> {
-    let (mut opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
-    if subject {
-        if opts.patch {
-            return Err(Error::unsupported("diff-tree --stdin formatted patch headings"));
-        }
-        opts.no_id = true;
-        if suppress {
-            opts.names = super::options::Names::None;
-        }
+    let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
+    if !revs.is_empty() {
+        return Err(Error::unsupported("diff-tree --stdin revision"));
     }
+    opts.record_prefix = !opts.line_prefix.is_empty();
+    let limit = opts.walk_limit.insert(Default::default()).clone();
     let store = ctx.objects::<H>()?;
+    let trees = DisplayTrees::<_, false> { store: &store, visit_equal: paths.has_object_mode() };
+    let snapshot;
+    let mut source = if paths.needs_attributes() {
+        snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+        Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &snapshot.index, |id, buf| {
+            store.read(id, buf).map(drop)
+        })?)
+    } else {
+        None
+    };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut output = Output {
         store: &store,
@@ -115,18 +151,19 @@ fn render<H: HashKind>(
                     let mut actual = commit.parents();
                     (actual.next(), actual.next().is_some())
                 };
+                output.header = Some(if subject {
+                    let mut bytes = Vec::new();
+                    crate::pretty::commit_subject(commit.message(), &mut bytes);
+                    Header::Subject(bytes)
+                } else {
+                    Header::Id(id)
+                });
                 if merge || first.is_none() && !opts.root {
                     if always {
-                        heading(&mut output, id)?;
+                        output.heading(false)?;
+                        output.out.flush().map_err(output_error)?;
                     }
                     continue;
-                }
-                output.header = (!opts.no_id).then_some(id);
-                if subject {
-                    // The first surviving path flushes the heading. If no path
-                    // survives, discard it before processing another request.
-                    crate::pretty::commit_subject(commit.message(), &mut output.render.raw);
-                    output.render.raw.extend_from_slice(if suppress { b"\n" } else { b"\n\n" });
                 }
                 let tree = commit.tree;
                 (first.map(|p| revision::tree(&store, p, &mut raw)).transpose()?, tree)
@@ -151,26 +188,28 @@ fn render<H: HashKind>(
                 continue;
             }
         };
-        if opts.recursive {
-            opts.walk(&stage::Store(&store), before, Some(after), |c| output.push(c))?;
-        } else {
-            top_level(&store, before, Some(after), false, |c| output.push(c))?;
+        // tree-diff.c checks the previous quick result before visiting entries.
+        // Each actual diffcore flush then replaces the exit status.
+        let skip = quick && !opts.statuses.active() && output.changed;
+        output.changed = false;
+        if !skip {
+            let emit = |c: fori_diff::Change<'_, H>| output.tree_entry(c, AttrWalk::DiffTree, source.as_mut());
+            if opts.recursive {
+                opts.walk(&trees, before, Some(after), emit)?;
+            } else {
+                top_level(&store, before, Some(after), opts.top_sources(), emit)?;
+            }
+            output.unchanged(before, Some(after), AttrWalk::DiffTree, source.as_mut())?;
+            output.flush()?;
+            output.render.next_request();
         }
-        output.flush()?;
-        output.render.raw.clear();
-        if always && kind == ObjectKind::Commit && (opts.no_id || output.header.is_some()) {
-            heading(&mut output, id)?;
+        if always {
+            output.heading(false)?;
         }
         output.out.flush().map_err(output_error)?;
     }
+    super::warn_limit("diff.renameLimit", limit.take());
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
-}
-fn heading<H: HashKind>(output: &mut Output<'_, H>, id: Id<H>) -> Result<()> {
-    output
-        .out
-        .write_all(id.hex().as_bytes())
-        .and_then(|()| output.out.write_all(&[output.opts.term()]))
-        .map_err(output_error)
 }
 fn request<H: HashKind>(bytes: &[u8]) -> Option<(Id<H>, &[u8])> {
     let (hex, tail) = bytes.split_at_checked(2 * H::LEN)?;

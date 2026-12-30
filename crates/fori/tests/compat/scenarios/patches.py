@@ -3929,6 +3929,99 @@ def diff_config_widths(r):
     yield step('-c', 'core.abbrev=false', 'diff', '--raw', '-p', '--abbrev=5')
 
 
+def stream_history(r):
+    files = {'old': b'old\n' * 75, 'dir/src': b'keep\n', 'line\nbreak': b'x\n'}
+    base = detection_commit(r, files)
+    files['new'] = files.pop('old')
+    files['copy'] = files['dir/src']
+    files['line\nbreak'] = b'needle\n'
+    moved = detection_commit(r, files, base)
+    files.update(new=b'new\n' * 75, fresh=b'y\n')
+    edited = detection_commit(r, files, moved)
+    empty = detection_commit(r, files, edited)
+    r.setup('reset', '--hard', empty)
+    return base, moved, edited, empty
+
+
+def requests(*lines):
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def stream_stats(r):
+    _, moved, edited, empty = stream_history(r)
+    data = requests(moved, 'literal', edited, empty, moved)
+    for flags in (('--stat',), ('--summary',), ('--shortstat',), ('--compact-summary',), ('--dirstat=files',),
+                  ('--stat=33,10,1',), ('--raw', '--stat', '-p'), ('--numstat', '-z')):
+        yield step('diff-tree', '--stdin', *flags, data=data)
+        yield step('diff-tree', '--stdin', '--line-prefix=Q', *flags, data=data)
+    yield step('diff-tree', '--line-prefix=Q', '--stat', moved)
+
+
+def stream_tree_pairs(r):
+    ids = stream_history(r)
+    a, b, c = [r.setup('rev-parse', tip + '^{tree}').strip().decode() for tip in ids[:3]]
+    data = requests(a + ' ' + b, 'literal', b + ' ' + c, c + ' ' + c, ids[1])
+    for flags in (('--raw', '-z'), ('--name-status', '-z'), ('--numstat', '-z'), ('--summary', '-p'),
+                  ('--stat', '--format=%s'), ('--raw', '--diff-filter=A'), ('-R', '--name-only')):
+        yield step('diff-tree', '-r', '--stdin', '--line-prefix', 'Q', '-M', *flags, data=data)
+
+
+def stream_detection(r):
+    base, moved, edited, empty = stream_history(r)
+    data = requests(moved, edited, empty, edited + ' ' + base)
+    for flags in (('-M',), ('-C', '-C'), ('--find-copies-harder',), ('-B', '-M'), ('--no-renames',)):
+        yield step('diff-tree', '--stdin', '--name-status', *flags, data=data)
+        yield step('diff-tree', '--stdin', '--stat', '-p', *flags, data=data)
+        yield step('diff-tree', '--stdin', '-r', '--raw', '-z', *flags, data=data)
+
+
+def stream_limits(r):
+    merge, left, right = limit_merge(r, 5, 3)
+    for first, last in ((left, right), (right, left)):
+        data = requests(merge + ' ' + first, 'literal', merge + ' ' + last)
+        for flags in (('-M', '-l1', '--raw'), ('--find-renames', '-l', '3', '--stat'), ('-C', '-C', '-l2', '--summary')):
+            yield step('diff-tree', '--stdin', '-r', *flags, data=data)
+
+
+def stream_search(r):
+    base, moved, edited, empty = stream_history(r)
+    data = requests(moved, 'literal', edited, empty, base, moved)
+    for flags in (('-S', 'needle'), ('-Gneedle', '--pickaxe-all'), ('-Sneedle', '--diff-filter=A*'),
+                  ('--find-object', moved + ':copy'), ('--diff-filter', 'M*'), ('-Sabsent',), ('--diff-filter=R',)):
+        yield step('diff-tree', '--stdin', '-r', '-M', '--raw', '--format=%s', *flags, data=data)
+        yield step('diff-tree', '--stdin', '-M', '--stat', '--always', *flags, data=data)
+
+
+def stream_subjects(r):
+    base, moved, edited, empty = stream_history(r)
+    data = requests(moved, 'literal', empty, base, edited)
+    for flags in (('-s',), ('-p',), ('--stat', '-p'), ('--summary', '-p'), ('--name-status', '-z'),
+                  ('--numstat', '-z', '-p'), ('--no-commit-id', '--name-only'), ('--diff-filter=D', '--stat')):
+        yield step('diff-tree', '--stdin', '--format=%s', *flags, data=data)
+        yield step('diff-tree', '--stdin', '--format=tformat:%s', '--always', '--line-prefix=Q', *flags, data=data)
+
+
+def stream_exit(r):
+    _, moved, edited, empty = stream_history(r)
+    for data in (requests(moved, empty), requests(empty, 'literal', edited), requests(moved, edited, 'literal')):
+        for flags in (('-s',), ('--stat',), ('--quiet', '--diff-filter=A'), ('-s', '--format=%s'), ('-Sneedle',)):
+            yield step('diff-tree', '--stdin', '--exit-code', *flags, data=data)
+
+
+def stream_attributes(r):
+    attr_sources(r)
+    r.setup('commit', '-qm', 'copy')
+    r.write('a.txt', b'first\n')
+    r.write('b.txt', b'second\n')
+    r.setup('commit', '-qam', 'edit')
+    base, copied, edited = r.setup('rev-list', '--reverse', 'HEAD').decode().splitlines()
+    data = requests(copied, 'literal', edited, base, copied)
+    for path in (':(attr:selected)', ':(attr:-selected)', ':(attr:selected)copy.txt', ':(attr:builtin_objectmode=100644)'):
+        yield step('diff-tree', '--stdin', '-r', '--root', '--name-only', '--', path, data=data)
+        yield step('diff-tree', '--stdin', '-r', '-C', '-C', '--name-status', '--', path, data=data)
+        yield step('diff-tree', '--stdin', '--stat', '--format=%s', '--', path, data=data)
+
+
 def diff_stream_widths(r):
     option_changes(r)
     r.setup('config', 'core.abbrev', '9')
@@ -5800,6 +5893,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-sections': combined_sections,
          'patches.conflict-widths': conflict_widths,
          'patches.diff-raw-widths': diff_raw_widths,
+         'patches.stream-stats': stream_stats,
+         'patches.stream-tree-pairs': stream_tree_pairs,
+         'patches.stream-detection': stream_detection,
+         'patches.stream-limits': stream_limits,
+         'patches.stream-search': stream_search,
+         'patches.stream-subjects': stream_subjects,
+         'patches.stream-exit': stream_exit,
+         'patches.stream-attributes': stream_attributes,
          'patches.diff-stream-widths': diff_stream_widths,
          'patches.diff-config-widths': diff_config_widths,
          'patches.filesystem-widths': filesystem_widths,

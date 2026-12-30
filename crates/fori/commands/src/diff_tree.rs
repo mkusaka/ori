@@ -152,11 +152,10 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             if !matches!(result, ExitStatus::Success) {
                 return Ok(result);
             }
-            if empty || !probe && (!oneline || combined) {
+            // The pretty renderer already wrote the empty format's prefix.
+            if !empty && !probe && (!oneline || combined) {
                 ctx.out.write_all(&prefix).map_err(output_error)?;
-                if !empty {
-                    ctx.line(if separator && !combined { b"---" } else { b"" })?;
-                }
+                ctx.line(if separator && !combined { b"---" } else { b"" })?;
             }
         }
         ctx.out.write_all(&changes).map_err(output_error)?;
@@ -473,6 +472,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     Ok(status)
 }
 
+enum Header<H: HashKind> {
+    Id(Id<H>),
+    Subject(Vec<u8>),
+}
+
 struct Output<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     opts: &'a Options,
@@ -482,10 +486,14 @@ struct Output<'a, H: HashKind> {
     queue: Queue<H>,
     render: Render,
     out: &'a mut dyn Write,
-    header: Option<Id<H>>,
+    header: Option<Header<H>>,
     changed: bool,
 }
 impl Options {
+    fn top_sources(&self) -> bool {
+        !self.recursive && self.harder && self.detection == Detection::Copies
+    }
+
     fn walk<H: HashKind>(
         &self,
         store: &impl fori_diff::ReadTrees<H>,
@@ -510,6 +518,53 @@ impl Options {
 impl<H: HashKind> Output<'_, H> {
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
         self.push_with_attrs(c, None)
+    }
+    fn tree_entry<F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+        &mut self,
+        c: Change<'_, H>,
+        walk: AttrWalk,
+        source: Option<&mut crate::check_attr::PathAttributes<'_, H, F>>,
+    ) -> Result<()> {
+        let resolved = match source {
+            Some(s) => walk.resolve(s, self.paths, c.path)?,
+            None => None,
+        };
+        let attrs = resolved.as_ref();
+        if !c.unmerged && c.before == c.after {
+            if self.opts.top_sources()
+                && let Some(item) = c.before
+                && self.paths.matches(c.path, attrs)?
+            {
+                self.queue.copy_source(c.path, item);
+            }
+            return Ok(());
+        }
+        self.push_with_attrs(c, attrs)
+    }
+    fn unchanged<F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+        &mut self,
+        before: Option<Id<H>>,
+        after: Option<Id<H>>,
+        walk: AttrWalk,
+        mut source: Option<&mut crate::check_attr::PathAttributes<'_, H, F>>,
+    ) -> Result<()> {
+        // Nonrecursive copies already saw exactly the entries at this level.
+        if self.opts.top_sources() {
+            return Ok(());
+        }
+        let tree = if self.opts.reverse { after.or(before) } else { before };
+        self.queue.unchanged(
+            self.store,
+            tree,
+            |path| {
+                let attrs = match &mut source {
+                    Some(s) => walk.resolve(s, self.paths, path)?,
+                    None => None,
+                };
+                self.paths.matches(path, attrs.as_ref())
+            },
+            self.opts,
+        )
     }
     fn push_with_attrs(&mut self, c: Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<()> {
         let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
@@ -555,6 +610,21 @@ impl<H: HashKind> Output<'_, H> {
             && self.queue.pairs.len() >= 64
         {
             self.flush()?;
+        }
+        Ok(())
+    }
+    fn heading(&mut self, with_diff: bool) -> Result<()> {
+        let Some(header) = self.header.take() else { return Ok(()) };
+        let opts = self.opts;
+        self.out.write_all(&opts.line_prefix).map_err(output_error)?;
+        match &header {
+            Header::Id(id) => self.out.write_all(id.hex().as_bytes()),
+            Header::Subject(bytes) => self.out.write_all(bytes),
+        }
+        .and_then(|()| self.out.write_all(&[opts.term()]))
+        .map_err(output_error)?;
+        if matches!(header, Header::Subject(_)) && with_diff && !opts.quiet {
+            opts.write_output(self.out, if opts.patch && opts.stat { b"---\n" } else { b"\n" })?;
         }
         Ok(())
     }
@@ -720,13 +790,10 @@ impl<H: HashKind> Output<'_, H> {
         // A selected pair still introduces a heading and stat separator when -I hides every hunk.
         let suppressed = std::mem::take(&mut self.render.suppressed);
         if (changed || suppressed || opts.pickaxe.is_none() && opts.find_objects.is_empty())
-            && let Some(id) = self.header.take()
+            && !self.queue.pairs.is_empty()
+            && !opts.no_id
         {
-            self.out
-                .write_all(&opts.line_prefix)
-                .and_then(|()| self.out.write_all(id.hex().as_bytes()))
-                .and_then(|()| self.out.write_all(&[opts.term()]))
-                .map_err(output_error)?;
+            self.heading(true)?;
         }
         self.changed |= changed;
         self.render.selected |= changed || suppressed;
@@ -925,7 +992,7 @@ fn compare<H: HashKind>(
                 return Ok(ExitStatus::Success);
             }
             if !opts.no_id {
-                header = Some(id);
+                header = Some(Header::Id(id));
             }
             (parent.map(&mut tree).transpose()?, Some(commit.tree))
         }
@@ -1134,23 +1201,7 @@ fn compare<H: HashKind>(
         {
             links.check_index(&base.index)?;
         }
-        let top_sources = !opts.recursive && opts.harder && opts.detection == Detection::Copies;
-        let emit = |c: Change<'_, H>| {
-            let attrs = match &mut source {
-                Some(s) => walk.resolve(s, paths, c.path)?,
-                None => None,
-            };
-            if !c.unmerged && c.before == c.after {
-                if top_sources
-                    && let Some(item) = c.before
-                    && paths.matches(c.path, attrs.as_ref())?
-                {
-                    output.queue.copy_source(c.path, item);
-                }
-                return Ok(());
-            }
-            output.push_with_attrs(c, attrs.as_ref())
-        };
+        let emit = |c: Change<'_, H>| output.tree_entry(c, walk, source.as_mut());
         if let Some((base, _)) = &index {
             let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
             let strict = DisplayTrees::<_, false> { store: &store, visit_equal: trees.visit_equal };
@@ -1167,28 +1218,9 @@ fn compare<H: HashKind>(
         } else if opts.recursive {
             opts.walk(&trees, before, after, emit)?;
         } else {
-            top_level(&store, before, after, top_sources, emit)?;
+            top_level(&store, before, after, opts.top_sources(), emit)?;
         }
-        // Nonrecursive copies already saw exactly the entries at this level.
-        let tree = if top_sources {
-            None
-        } else if opts.reverse {
-            after.or(before)
-        } else {
-            before
-        };
-        output.queue.unchanged(
-            &store,
-            tree,
-            |path| {
-                let attrs = match &mut source {
-                    Some(s) => walk.resolve(s, paths, path)?,
-                    None => None,
-                };
-                paths.matches(path, attrs.as_ref())
-            },
-            opts,
-        )?;
+        output.unchanged(before, after, walk, source.as_mut())?;
     }
     let receipt = output.finish(promisor)?;
     if partial {

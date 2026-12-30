@@ -1127,6 +1127,9 @@ impl Options {
             options.merge_summary = None;
             options.dirstat = None;
         }
+        // diff-tree uses a fixed 80-column default; only terminal widths
+        // reserve space for the output prefix.
+        options.explicit_width |= command == Command::Tree;
         if porcelain && options.stat && !options.explicit_width {
             options.stat_width = std::env::var("COLUMNS")
                 .ok()

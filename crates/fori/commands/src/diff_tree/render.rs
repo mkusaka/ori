@@ -136,6 +136,18 @@ impl Render {
         opts.write_output(out, &self.patch)
     }
 
+    // Retain the text workspace and scratch buffers, not decisions or totals
+    // from an earlier diff-tree --stdin comparison.
+    pub(super) fn next_request(&mut self) {
+        self.stats = Stats::default();
+        self.directories = Default::default();
+        self.omitted.clear();
+        self.picked = false;
+        self.status_hit = false;
+        self.selected = false;
+        self.patch_start = None;
+    }
+
     pub(super) fn discard(&self, opts: &Options) -> bool {
         opts.pickaxe_all && !self.picked || opts.pickaxe.is_some() && opts.statuses.all_or_none() && !self.status_hit
     }
