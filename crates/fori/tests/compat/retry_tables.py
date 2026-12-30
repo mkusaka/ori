@@ -338,13 +338,17 @@ def check_filter_refusal(r, before, clean, algorithm, retry):
     return ('filter refusal', retry.returncode, changed)
 
 
+def push_append():
+    root = '.git/reftable/'
+    lock, tmp = root+'tables.list.lock', root+'tmp'
+    return [('write', tmp)] + [('write', lock)]*3 + [('close', lock), ('close', tmp),
+            ('link', root+'0x000000000006-0x000000000006-#.ref'), ('rename', root+'tables.list')]
+
+
 def check_split_push(events, clean):
     # A larger base can already satisfy the geometric policy without compaction.
-    root = '.git/reftable/'
-    local = [e[::2] for e in events if e[2].startswith(root)]
-    lock, tmp = root+'tables.list.lock', root+'tmp'
-    expected = [('write', tmp)] + [('write', lock)]*3 + [('close', lock), ('close', tmp),
-                ('link', root+'0x000000000006-0x000000000006-#.ref'), ('rename', root+'tables.list'), ('close', lock)]
+    local = [e[::2] for e in events if e[2].startswith('.git/reftable/')]
+    expected = push_append() + [('close', '.git/reftable/tables.list.lock')]
     if [t['range'] for t in parts(clean)] != [(1, 5), (6, 6)] or local != expected:
         raise RuntimeError('unexpected split tracking update')
 

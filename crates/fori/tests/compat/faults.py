@@ -24,6 +24,7 @@ import gc_faults
 import io_errors
 import module_guard
 import module_retirement
+import push_faults
 import reset_faults
 import retry_tables
 import trailer_faults
@@ -483,7 +484,7 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None):
+                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -549,9 +550,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             loose_filter = filter_files.Rewrite(r, opts.kind.split('-')[0], stack)
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
-        if filter_phase:
+        if filter_phase or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
-            writers.check_listed_tables(r)
+            if filter_phase or opts.kind.endswith('-reftable'):
+                writers.check_listed_tables(r)
             initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
         removal = None
         if (io_site and not oracle and opts.fori != opts.upstream
@@ -637,7 +639,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raw = writers.publication_files(r, branch)
             if compacting and not publication:
                 original_index = (r.dot/'index').read_bytes()
-            if publication or compacting:
+            if (publication or compacting) and not push_phase:
                 writers.check_listed_tables(r)
                 initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
             guard = io_site and module_guard.selected(writer, io_site[0], io_site[2])
@@ -828,6 +830,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if reset_phase and phase == 'before':
                     committed_reset = reset_faults.check(r, initial_reset, baseline, opts.kind.split('-')[0],
                                                          p, io_site, reset_phase, tip)
+                if push_phase and phase == 'before':
+                    receiver_pins = push_faults.acknowledged(r, stack, initial_stack, baseline, opts.kind.split('-')[0],
+                                                            push_phase, io_site, p, tip)
                 if clone_tracking and phase == 'before':
                     clone_faults.failed(r, p, io_site)
                 if gc_inputs and phase == 'before':
@@ -946,6 +951,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if push_phase:
+                        if retry.returncode:
+                            raise RuntimeError(('failed push tracking retry', retry.returncode, retry.stderr[:240]))
+                        push_faults.unchanged(receiver_pins, push_phase, io_site)
                     if clone_tracking:
                         if retry.returncode:
                             raise RuntimeError(('clone tracking retry failed', retry.returncode, retry.stderr[:240]))

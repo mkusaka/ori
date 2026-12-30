@@ -71,6 +71,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Check push tracking after receiver publication
+
+Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files --io-errors --effects push` here. Separate local tracking faults from faults in `../source`. The native schedule must publish the receiving branch first. Its maintenance lock may close on either side of local tracking. For each local injection require a new-branch acknowledgement followed by the tracking error, an exact receiver image and the expected local state. A failed list rename is not a published tracking update; a failed idle guard after it is.
+
+`verified push receiver unchanged through tracking retry` means the disposable retry kept both receiving files, not that the entire trial passed. Require 17 such checks per files format (eight ref, nine log), 43 for SHA-1 reftable (20 append, 23 compact) and 22 for SHA-256 reftable (20 append, two guard) on this fixture. Verify ordinary site results separately. Successful maintenance on a copy cannot substitute for an exact retry image. These tests do not recommend repeating a push after an error.
+
 ## Review message and receiver writes
 
 `trailers-in-place` edits two messages with `interpret-trailers --in-place`. Native traces must have four input closes before publishing either message, then a draft write, input close, draft close and rename per message. Require 26 `verified site` receipts, including both persistent writes. `checked trailer prefix` must report `empty` 17 times and `first` nine times. Each fresh invocation must match the clean image: the default neighbor policy does not repeat the added trailer. This does not imply that arbitrary trailer commands are safe to retry. Git self-comparison has its own six-site trace and 14 trials.

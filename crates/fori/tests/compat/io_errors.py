@@ -14,6 +14,7 @@ import clone_faults
 import gc_faults
 import module_guard
 import module_retirement
+import push_faults
 import reset_faults
 import retry_tables
 import trailer_faults
@@ -1704,6 +1705,9 @@ def effects(opts, trial):
                         retry_tables.check_split_push(candidate, baseline)
                     elif writer in retry_tables.FINAL or writer in ('merge-pending', 'merge-driver', 'pull'):
                         final = retry_tables.final_compaction(writer, candidate)
+                push = {}
+                if writer == 'push' and opts.fori != opts.upstream:
+                    push = push_faults.phases(candidate, refs == 'reftable', final)
                 if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
                     guard = checkout_guard(candidate)
                     if writer != 'smudge':
@@ -1805,7 +1809,9 @@ def effects(opts, trial):
                         compacting = (op, nth, path) in final
                         filter_phase = filters.get((op, nth, path))
                         clone_tracking = tracking.get((op, nth, path))
-                        compare_image = (op == 'write' or clone_tracking or staged_mail or staged_archive or retirement or reset_table
+                        push_phase = push.get((op, nth, path))
+                        compare_image = (op == 'write' or clone_tracking or push_phase or staged_mail or staged_archive
+                                         or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
                                          or writer == trailer_faults.WRITER
                                          or (writer == 'filter-branch' and refs == 'files' and opts.fori != opts.upstream)
@@ -1818,7 +1824,7 @@ def effects(opts, trial):
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
                                                   reset_phase=resets.get((op, nth, path)),
                                                   expiry=(baseline, expiry[op, nth, path]) if expiry else None,
-                                                  clone_tracking=clone_tracking)
+                                                  clone_tracking=clone_tracking, push_phase=push_phase)
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
