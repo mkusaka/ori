@@ -174,9 +174,11 @@ def check(root, client, fmt):
     result, imports = invoke(client, 'wide-missing')
     assert len(imports) == len(tips)+4 and b'imported refs do not match' in result.stderr, imports
     assert result.returncode == 128 and not (root/'copy').exists()
-    for flags in (['--revision=main'], ['--bare']):
-        result, imports = invoke(client, 'full', flags)
-        assert result.returncode == 128 and not imports and not (root/'copy').exists(), (flags, result.stderr[:160])
+    result, imports = invoke(client, 'full', ['--revision=main'])
+    assert imports == [b'refs/heads/main'] and b'imported refs do not match' in result.stderr, imports
+    assert result.returncode == 128 and not (root/'copy').exists()
+    result, imports = invoke(client, 'full', ['--bare'])
+    assert result.returncode == 128 and not imports and not (root/'copy').exists(), result.stderr[:160]
     setup('init', '-qb', 'start', '--object-format='+fmt, 'reader')
     result, imports = invoke(client, 'full', fetch=True)
     assert result.returncode == 128 and not imports and not setup('-C', 'reader', 'for-each-ref')

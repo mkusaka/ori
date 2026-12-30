@@ -45,6 +45,7 @@ pub(super) struct Helper {
     connect: Option<Connect>,
     import: bool,
     mapped: bool,
+    marks: bool,
     private: Vec<Vec<u8>>,
     export: bool,
     fetch: bool,
@@ -146,6 +147,9 @@ pub(super) fn start(
         let cap = line(&mut input)?;
         match cap.as_slice() {
             b"" => {
+                if private.is_empty() && (import || bidi || export) {
+                    eprintln!("warning: this remote helper should implement refspec capability");
+                }
                 upload.output = Box::new(input);
                 return Ok(Helper {
                     upload,
@@ -158,6 +162,7 @@ pub(super) fn start(
                     initial_config,
                     import,
                     mapped,
+                    marks,
                     private: if marks || bidi { Vec::new() } else { private_specs(private) },
                     export: export && no_update && heads && !marks,
                 });
@@ -262,7 +267,7 @@ impl Helper {
         // Bare clones already map branches to themselves. Only add distinct private destinations.
         let private_import = self.import && !batch && !self.private.is_empty();
         let selection = selection.filter(|intent| match intent {
-            Snapshot::Revision(_) => private_import,
+            Snapshot::Revision { bare, .. } => private_import || !bare && !self.mapped && !self.marks,
             Snapshot::All { bare, .. } | Snapshot::Single { bare, .. } => !bare || private_import,
         });
         let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. })

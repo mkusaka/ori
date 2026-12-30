@@ -254,7 +254,7 @@ pub(crate) fn open_upload(
 }
 
 pub(super) enum Snapshot<'a> {
-    Revision(&'a [u8]),
+    Revision { source: &'a [u8], bare: bool },
     All { bare: bool, skip_tags: bool },
     Single { bare: bool, name: Option<&'a [u8]>, no_tags: bool },
 }

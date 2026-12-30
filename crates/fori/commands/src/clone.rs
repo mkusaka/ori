@@ -821,7 +821,7 @@ fn prepare<'a>(
                 snapshot: if !helper {
                     None
                 } else if let Some(spec) = opts.revision {
-                    Some(transfer::Snapshot::Revision(spec.source))
+                    Some(transfer::Snapshot::Revision { source: spec.source, bare: opts.init.bare })
                 } else if !opts.single {
                     Some(transfer::Snapshot::All {
                         bare: opts.init.bare,
@@ -1195,14 +1195,14 @@ fn download<'a, H: HashKind>(
         selections.push(Spec::fetch(spec)?);
     }
     // Publish imported refs with the checked clone mappings, never through the helper's GIT_DIR.
-    let private;
+    let helper_specs;
     if let Some(transfer::source::Download::Bundle(source)) = &session {
         if !source.helper_refspecs.is_empty() {
             if selections.len() != usize::from(revision.is_none()) {
                 return Err(Error::unsupported("private helper clone with additional mappings"));
             }
-            private = source.helper_refspecs.clone();
-            for spec in &private {
+            helper_specs = source.helper_refspecs.clone();
+            for spec in &helper_specs {
                 selections.push(Spec::fetch(spec)?);
             }
         } else if source.helper_head.is_some() && !opts.single && source.header.refs.len() > 2 {
