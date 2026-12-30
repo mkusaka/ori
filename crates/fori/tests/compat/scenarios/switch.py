@@ -3369,6 +3369,67 @@ def module_move(r):
     assert (r.root / 'loose/file').read_bytes() == b'untracked'
 
 
+def module_update_rejections(r):
+    registered_child(r)
+    r.write('sub/a', b'staged by user\n')
+    r.setup('-C', 'sub', 'add', 'a')
+    branch = r.setup('-C', 'sub', 'symbolic-ref', 'HEAD')
+    for args in [('--no-dissociate', '--force', 'sub'), ('--force', '--no-quiet', 'sub'),
+                 ('-j',), ('--depth',), ('--ref-format',), ('--reference', ''), ('--filter',),
+                 ('--ref-format=unknown',), ('-jbad',), ('--jobs=',), ('--jobs=2g',),
+                 ('--depth=bad',), ('--depth=2147483648',), ('--jobs=-1',), ('-h',)]:
+        yield step('submodule', 'update', *args)
+        assert r.setup('-C', 'sub', 'show', ':a') == b'staged by user\n'
+        assert (r.root / 'sub/a').read_bytes() == b'staged by user\n'
+        assert r.setup('-C', 'sub', 'symbolic-ref', 'HEAD') == branch
+
+
+def module_helper_rejections(r):
+    registered_child(r)
+    path = r.write('sub/local', b'staged by user\n')
+    r.setup('-C', 'sub', 'add', 'local')
+    for flags in [('-v',), ('--verbose',), ('--jobs=08', '-j1'), ('--depth=bad', '--depth=0')]:
+        yield step('submodule--helper', 'update', *flags, '--force', 'sub')
+        assert path.read_bytes() == r.setup('-C', 'sub', 'show', ':local') == b'staged by user\n'
+
+
+def module_update_modes(r):
+    registered_child(r)
+    branch = r.setup('-C', 'sub', 'symbolic-ref', '--short', 'HEAD').strip().decode()
+    tip = r.setup('rev-parse', ':sub').strip()
+    for flags in [('--checkout', '--merge'), ('--rebase', '--checkout', '-m'),
+                  ('--checkout', '-r'), ('-m', '-r'), ('-r',), ('--rebase', '--merge')]:
+        r.setup('-C', 'sub', 'switch', '-qC', branch, 'HEAD^')
+        before = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+        yield step('submodule', 'update', *flags, 'sub')
+        assert r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip() == tip
+        expected = before if '--checkout' in flags else tip
+        assert r.setup('-C', 'sub', 'rev-parse', 'refs/heads/' + branch).strip() == expected
+
+
+def module_update_values(r):
+    registered_child(r)
+    r.setup('clone', '-q', '../repo', '../copy')
+    pool = r.base / 'child'
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update',
+               '-i', '-q', '-v', '--ref-storage-format=bad', '--ref-format', 'files',
+               '--jobs=bad', '-j1k', '--depth=bad', '--depth', '0',
+               '--reference', 'missing', '--reference=' + str(pool), '--', 'sub')
+    child = ('-C', '../copy/sub')
+    assert r.setup(*child, 'rev-parse', '--show-ref-format') == b'files\n'
+    assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    alternate = r.base / 'copy/.git/modules/sub/objects/info/alternates'
+    assert alternate.read_text().splitlines() == [str(pool / '.git/objects')]
+
+
+def module_update_verbosity(r):
+    registered_child(r)
+    for args in [('-q', '--verbose'), ('-v', '--quiet')]:
+        r.setup('-C', 'sub', 'switch', '-q', '--detach', 'HEAD^')
+        yield step('submodule', 'update', *args, '--jobs=0x2', 'sub')
+        assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
 def module_update_strategy(r, strategy):
     registered_child(r)
     r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
@@ -3780,6 +3841,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.update-branch': module_update_branch,
          'submodule.single-pin': module_single_pin,
          'submodule.shallow-pin': module_shallow_pin,
+         'submodule.update-rejections': module_update_rejections,
+         'submodule.helper-rejections': module_helper_rejections,
+         'submodule.update-modes': module_update_modes,
+         'submodule.update-values': module_update_values,
+         'submodule.update-verbosity': module_update_verbosity,
          'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),
          'submodule.update-rebase': lambda r: module_update_strategy(r, 'rebase'),
          'submodule.update-command': module_update_command,

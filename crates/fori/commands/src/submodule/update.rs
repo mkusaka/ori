@@ -80,86 +80,141 @@ struct Plan<H: HashKind> {
     parents: Vec<Vec<u8>>,
 }
 
-fn jobs(value: &[u8]) -> Result<usize> {
-    let n = std::str::from_utf8(value)
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-        .ok_or_else(|| Error::invalid("invalid submodule jobs"))?;
-    usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))
+fn usage() -> Result<ExitStatus> {
+    eprintln!("usage: git submodule [--quiet] [--cached]
+   or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
+   or: git submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]
+   or: git submodule [--quiet] init [--] [<path>...]
+   or: git submodule [--quiet] deinit [-f|--force] (--all| [--] <path>...)
+   or: git submodule [--quiet] update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]
+   or: git submodule [--quiet] set-branch (--default|--branch <branch>) [--] <path>
+   or: git submodule [--quiet] set-url [--] <path> <newurl>
+   or: git submodule [--quiet] summary [--cached|--files] [--summary-limit <n>] [commit] [--] [<path>...]
+   or: git submodule [--quiet] foreach [--recursive] <command>
+   or: git submodule [--quiet] sync [--recursive] [--] [<path>...]
+   or: git submodule [--quiet] absorbgitdirs [--] [<path>...]");
+    Ok(ExitStatus::Failure)
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
+fn integer(label: &str, value: &[u8]) -> Option<i32> {
+    match fori_repo::config_integer(value) {
+        Ok(n) => match i32::try_from(n) {
+            Ok(n) => return Some(n),
+            Err(_) => eprintln!(
+                "error: value {} for {label} not in range [-2147483648,2147483647]",
+                String::from_utf8_lossy(value)
+            ),
+        },
+        Err(_) if value.is_empty() => eprintln!("error: {label} expects a numerical value"),
+        Err(_) => eprintln!("error: {label} expects an integer value with an optional k/m/g suffix"),
+    }
+    None
+}
+
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper: bool) -> Result<ExitStatus> {
     let mut opts = Options { quiet, ..Default::default() };
+    // git-submodule collects one value per option, then invokes the helper in fixed order.
     let mut storage = b"files".as_slice();
+    let (mut refs, mut reference, mut filter, mut depth, mut jobs) = (None, None, None, None, None);
     let mut iter = args.iter();
-    while let Some(arg) = iter.as_slice().first() {
-        match arg.as_bytes() {
-            b"--" => {
-                iter.next();
-                break;
+    loop {
+        let arg = iter.as_slice().first().filter(|a| a.as_bytes().starts_with(b"-") && *a != "--");
+        // Only the wrapper discards superseded values before the helper parses them.
+        if helper || arg.is_none() {
+            if let Some(value) = depth.take() {
+                let Some(n) = integer("option `depth'", value) else { return Ok(ExitStatus::Usage) };
+                opts.clone.depth = std::num::NonZeroU32::new(
+                    u32::try_from(n).map_err(|_| Error::invalid("depth must be a positive number"))?,
+                );
             }
+            if let Some((label, value)) = jobs.take() {
+                let Some(n) = integer(label, value) else { return Ok(ExitStatus::Usage) };
+                opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
+            }
+        }
+        let Some(arg) = arg else {
+            if iter.as_slice().first().is_some_and(|a| a == "--") {
+                iter.next();
+            }
+            break;
+        };
+        match arg.as_bytes() {
             b"--quiet" | b"-q" => opts.quiet = true,
+            b"--verbose" | b"-v" if helper => {
+                eprintln!("error: unknown submodule--helper update option {}", arg.to_string_lossy());
+                return Ok(ExitStatus::Usage);
+            }
+            b"--verbose" | b"-v" => opts.quiet = false,
             b"--force" | b"-f" => opts.force = true,
             b"--checkout" => opts.strategy = Some(Strategy::Checkout),
-            b"--merge" => opts.strategy = Some(Strategy::Merge),
-            b"--rebase" => opts.strategy = Some(Strategy::Rebase),
+            b"--merge" | b"-m" => {
+                if helper || !matches!(opts.strategy, Some(Strategy::Checkout)) {
+                    opts.strategy = Some(Strategy::Merge);
+                }
+            }
+            b"--rebase" | b"-r" => {
+                if helper || opts.strategy.is_none() {
+                    opts.strategy = Some(Strategy::Rebase);
+                }
+            }
             b"--recursive" => opts.recursive = true,
             b"--single-branch" | b"--no-single-branch" => opts.single = Some(arg == "--single-branch"),
-            b"--init" => opts.init = true,
+            b"--init" | b"-i" => opts.init = true,
             b"--recommend-shallow" | b"--no-recommend-shallow" => opts.ignore_shallow = arg == "--no-recommend-shallow",
-            b"--dissociate" | b"--no-dissociate" => opts.references.dissociate = arg == "--dissociate",
-            b"--reference" => {
-                iter.next();
-                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                opts.references.paths.push(PathBuf::from(value));
-                continue;
-            }
-            a if let Some(value) = a.strip_prefix(b"--reference=") => {
-                opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
-            }
-            a if let Some(value) = a.strip_prefix(b"--ref-storage-format=") => {
-                opts.clone.refs = Some(crate::init::storage(value)?)
-            }
-            a if a.starts_with(b"--filter=") => {
-                opts.clone.filter = Some(crate::transfer::receive::blob_filter(&a[9..])?)
-            }
-            a if let Some(value) = a.strip_prefix(b"--depth=") => {
-                opts.clone.depth = Some(crate::transfer::shallow::number(value)?)
-            }
-            a if let Some(value) = a.strip_prefix(b"--object-storage-format=") => storage = value,
-            b"--filter" | b"--ref-storage-format" | b"--object-storage-format" | b"--depth" => {
-                iter.next();
-                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == "--object-storage-format" {
-                    storage = value.as_bytes();
-                } else if arg == "--depth" {
-                    opts.clone.depth = Some(crate::transfer::shallow::number(value.as_bytes())?);
-                } else if arg == "--ref-storage-format" {
-                    opts.clone.refs = Some(crate::init::storage(value.as_bytes())?);
-                } else {
-                    opts.clone.filter = Some(crate::transfer::receive::blob_filter(value.as_bytes())?);
-                }
-                continue;
-            }
-            b"--jobs" | b"-j" => {
-                iter.next();
-                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                opts.jobs = Some(jobs(value.as_bytes())?);
-                continue;
-            }
-            [b'-', b'j', n @ ..] | [b'-', b'-', b'j', b'o', b'b', b's', b'=', n @ ..] => opts.jobs = Some(jobs(n)?),
+            b"--dissociate" => opts.references.dissociate = true,
+            b"--no-dissociate" if helper => opts.references.dissociate = false,
+            [b'-', b'j', n @ ..] if !n.is_empty() => jobs = Some(("switch `j'", n)),
+            b"--progress" | b"--require-init" => return Err(Error::unsupported("submodule update option")),
             b"--remote" => opts.remote = true,
             b"--no-fetch" | b"-N" => opts.no_fetch = true,
-            a if a.starts_with(b"-") => return Err(Error::unsupported("submodule update option")),
-            _ => break,
+            a => {
+                let mut pair = a.splitn(2, |&c| c == b'=');
+                let key = pair.next().unwrap_or_default();
+                let value = match pair.next() {
+                    Some(value) => value,
+                    None => {
+                        iter.next();
+                        let Some(value) = iter.as_slice().first().filter(|v| !v.is_empty()) else { return usage() };
+                        value.as_bytes()
+                    }
+                };
+                match key {
+                    b"--reference" if helper => {
+                        opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+                    }
+                    b"--reference" => reference = Some(value),
+                    b"--ref-storage-format" | b"--ref-format" => refs = Some(value),
+                    b"--object-storage-format" => storage = value,
+                    b"--filter" if helper && filter.is_some() => {
+                        return Err(Error::unsupported("multiple submodule filters"));
+                    }
+                    b"--filter" => filter = Some(value),
+                    b"--depth" => depth = Some(value),
+                    b"--jobs" | b"-j" => jobs = Some(("option `jobs'", value)),
+                    _ => return usage(),
+                }
+            }
         }
         iter.next();
     }
-    super::check_object_storage(storage)?;
+    if let Some(path) = reference {
+        opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+    }
+    opts.clone.filter = filter.map(crate::transfer::receive::blob_filter).transpose()?;
     if opts.clone.filter.is_some() && !opts.init {
         eprintln!("usage: git submodule update --init --filter=<filter-spec> [--] [<path>...]");
         return Ok(ExitStatus::Usage);
     }
+    if let Some(value) = refs {
+        opts.clone.refs = Some(crate::init::storage(value).map_err(|err| {
+            if matches!(err.reason(), Reason::Invalid(_)) {
+                Error::invalid(format!("unknown ref storage format '{}'", String::from_utf8_lossy(value)))
+            } else {
+                err
+            }
+        })?);
+    }
+    super::check_object_storage(storage)?;
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, opts, iter.as_slice()),
         Format::Sha256 => execute::<Sha256>(ctx, opts, iter.as_slice()),
