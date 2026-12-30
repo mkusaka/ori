@@ -1,5 +1,4 @@
-use super::filter::Rules;
-use super::omitted::Omitted;
+use super::filter::Selection;
 use super::{Listing, output_error, ranges, revision};
 use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
@@ -88,9 +87,8 @@ struct Absent {
 pub(super) struct Objects<'p, H: HashKind> {
     boundary: Option<&'p super::promisor::Boundary<H>>,
     max_depth: usize,
-    selection: Option<Rules>,
+    selection: Option<Selection<H>>,
     provided: HashSet<Id<H>>,
-    omitted: Option<Omitted<H>>,
     depths: HashMap<Id<H>, usize>,
     sparse_paths: HashSet<(Id<H>, Vec<u8>)>,
     pending: Vec<Pending<H>>,
@@ -133,7 +131,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
             selection: None,
             provided: HashSet::new(),
-            omitted: None,
             depths: HashMap::new(),
             sparse_paths: HashSet::new(),
             pending: Vec::new(),
@@ -415,17 +412,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         // Negative closures are unconditional. Activate filters only once
         // those objects have been marked, before visiting any positive root.
-        result.selection = list.selection.take();
+        result.selection = list.selection.take().map(|rules| rules.activate(list.print_omitted));
         if result.selection.is_some() && !list.filter_provided {
             result.provided.extend(range.tips.iter().copied());
             result.provided.extend(result.direct.iter().map(|&(id, _, _)| id));
-        }
-        if list.print_omitted {
-            result.omitted = Some(if result.selection.as_ref().is_some_and(Rules::combined) {
-                Omitted::subfilter()
-            } else {
-                Omitted::new()
-            });
         }
         result.total = 0;
         result.count = list.count || list.quiet;
@@ -544,42 +534,28 @@ impl<'p, H: HashKind> Objects<'p, H> {
         self.direct.is_empty()
     }
 
-    fn omit(&mut self, id: Id<H>) {
-        if let Some(ids) = &mut self.omitted {
-            ids.insert(id);
-        }
-    }
-
     pub(super) fn commit(&self, id: Id<H>) -> bool {
-        self.provided.contains(&id) || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Commit, 0))
+        self.provided.contains(&id) || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Commit))
     }
 
     pub(super) fn covered(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
         if self.visit(id, kind)? {
-            self.record(id, kind, 0)?;
+            self.record(id, kind)?;
         }
         Ok(())
     }
 
-    fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) -> Result<()> {
+    fn record(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
         for index in &self.packs {
             if index.find(&id)?.is_some() {
                 return Ok(());
             }
         }
-        if !self.provided.contains(&id)
-            && let Some(filter) = &self.selection
-            && !filter.accepts(kind, size)
+        if kind == ObjectKind::Tag
+            && !self.provided.contains(&id)
+            && self.selection.as_ref().is_some_and(|f| !f.accepts(kind))
         {
-            if kind == ObjectKind::Blob && filter.omits_blob(size) {
-                self.omit(id);
-            } else if let Some(ids) = &mut self.omitted {
-                ids.remove(&id);
-            }
             return Ok(());
-        }
-        if let Some(ids) = &mut self.omitted {
-            ids.remove(&id);
         }
         self.total = self.total.saturating_add(1);
         if let Some(ids) = &mut self.ids {
@@ -617,44 +593,41 @@ impl<'p, H: HashKind> Objects<'p, H> {
         }
         let mut emit = true;
         let mut repeat = false;
-        if let Some(filter) = &self.selection
-            && (filter.depth.is_some() || !filter.sparse.is_empty())
+        let mut prune = false;
+        if let Some(filter) = &mut self.selection
+            && !self.provided.contains(&id)
         {
-            let excluded = self.seen.contains_key(&id) && !self.depths.contains_key(&id);
-            if excluded {
+            let level = filter.depth(depth);
+            let previous = self.depths.get(&id).copied();
+            if previous.is_none() && self.seen.contains_key(&id) {
+                self.visit(id, ObjectKind::Tree)?;
                 return Ok(());
             }
-            if !filter.sparse.is_empty() {
+            if filter.sparse != 0 {
                 if !self.sparse_paths.insert((id, self.path.clone())) {
                     return Ok(());
                 }
-            } else if self.depths.get(&id).is_some_and(|&best| best <= depth) {
-                if self.omitted.is_some() {
-                    self.skipped();
-                }
+            } else if previous.is_some_and(|best| best <= level) {
+                self.skipped();
                 return Ok(());
             }
-            if self.depths.insert(id, depth).is_some() {
-                emit = !filter.first_path();
-                repeat = emit && filter.sparse.is_empty();
+            if filter.paths {
+                self.depths.insert(id, previous.map_or(level, |best| best.min(level)));
             }
-            if filter.depth.is_some_and(|n| depth >= n) && !self.provided.contains(&id) {
-                // A shallower but still excluded occurrence cannot un-omit any child.
-                if self.omitted.as_ref().is_none_or(|ids| ids.contains(&id)) {
-                    self.skipped();
-                    return Ok(());
-                }
-                if !self.seen.contains_key(&id) {
-                    self.omit(id);
-                }
-                emit = false;
+            let (show, descend) = filter.tree(id, level, previous);
+            if !descend && filter.paths {
+                self.skipped();
+                return Ok(());
             }
+            if !filter.paths && !show {
+                self.visit(id, ObjectKind::Tree)?;
+            }
+            prune = !descend;
+            emit = show;
+            repeat = previous.is_some();
         }
         if emit && !self.visit(id, ObjectKind::Tree)? && !repeat {
-            if self.selection.as_ref().is_none_or(|f| f.sparse.is_empty()) {
-                return Ok(());
-            }
-            emit = false;
+            return Ok(());
         }
         if depth > self.max_depth {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
@@ -666,20 +639,20 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
                 return Err(Error::invalid(format!("bad tree object {id}")));
             }
-            if !matches!(self.missing, Missing::Print | Missing::Info)
-                || emit
-                    && (self.provided.contains(&id)
-                        || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Tree, 0)))
-            {
+            if !matches!(self.missing, Missing::Print | Missing::Info) || emit {
                 self.absent(id, ObjectKind::Tree);
             }
             return Ok(());
         }
         if emit {
-            self.record(id, ObjectKind::Tree, 0)?;
+            self.record(id, ObjectKind::Tree)?;
         }
         if store.read(&id, buf)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
+        }
+        if prune {
+            self.skipped();
+            return Ok(());
         }
         // Keep siblings on a flat stack. No Rust recursion, and just one
         // reusable object buffer even when core.maxTreeDepth is very high.
@@ -711,6 +684,9 @@ impl<'p, H: HashKind> Objects<'p, H> {
         lazy: Option<&Context<'_>>,
     ) -> Result<()> {
         self.names_buf.clear();
+        if let Some(filter) = &mut self.selection {
+            filter.start(&self.path, self.provided.contains(&id));
+        }
         let mut refreshed = None;
         self.fetch(lazy, store, id, &mut refreshed)?;
         self.descend(refreshed.as_ref().unwrap_or(store), id, 0, buf)?;
@@ -762,35 +738,23 @@ impl<'p, H: HashKind> Objects<'p, H> {
         if self.boundary.is_some_and(|b| b.contains(&id)) {
             return Ok(());
         }
-        if let Some(filter) = &self.selection
+        let mut size = None;
+        if let Some(filter) = &mut self.selection
             && !self.provided.contains(&id)
         {
-            if filter.depth.is_some_and(|n| depth >= n) || !filter.matches(&self.path) || filter.omits_blob(0) {
-                if !self.seen.contains_key(&id) {
-                    if filter.first_path() {
-                        self.visit(id, ObjectKind::Blob)?;
-                    }
-                    self.omit(id);
-                }
+            if self.seen.get(&id) == Some(&ObjectKind::Blob) {
                 return Ok(());
             }
-            // A shallow path can undo a depth omission even if a type predicate hid the blob.
-            if filter.first_path()
-                && !filter.needs_size()
-                && let Some(ids) = &mut self.omitted
-            {
-                ids.remove(&id);
-            }
-            if !filter.accepts(ObjectKind::Blob, 0) {
-                if self.omitted.is_some() && !self.seen.contains_key(&id) {
-                    let omitted =
-                        filter.needs_size() && present(store, &id)? && filter.omits_blob(store.header(&id)?.1);
-                    if filter.first_path() {
-                        self.visit(id, ObjectKind::Blob)?;
-                    }
-                    if omitted {
-                        self.omit(id);
-                    }
+            if !filter.blob(id, filter.depth(depth), &self.path, || {
+                if let Some(cached) = size {
+                    return Ok(cached);
+                }
+                let value = if present(store, &id)? { Some(store.header(&id)?.1) } else { None };
+                size = Some(value);
+                Ok(value)
+            })? {
+                if !filter.paths && size.is_some() {
+                    self.visit(id, ObjectKind::Blob)?;
                 }
                 return Ok(());
             }
@@ -798,7 +762,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
         if !self.visit(id, ObjectKind::Blob)? {
             return Ok(());
         }
-        if !present(store, &id)? {
+        let exists = match size {
+            Some(value) => value.is_some(),
+            None => present(store, &id)?,
+        };
+        if !exists {
             if self.missing == Missing::Error {
                 return Err(Error::corrupt("missing blob"));
             }
@@ -811,8 +779,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             self.absent(id, ObjectKind::Blob);
             return Ok(());
         }
-        let size = if self.selection.as_ref().is_some_and(Rules::needs_size) { store.header(&id)?.1 } else { 0 };
-        self.record(id, ObjectKind::Blob, size)
+        self.record(id, ObjectKind::Blob)
     }
 
     // Only direct links from promisor packs are promises. A missing link
@@ -888,6 +855,9 @@ impl<'p, H: HashKind> Objects<'p, H> {
                         break;
                     }
                     ObjectKind::Blob => {
+                        if let Some(filter) = &mut self.selection {
+                            filter.start(&self.path, false);
+                        }
                         self.blob(store, id, 0)?;
                         break;
                     }
@@ -897,7 +867,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 store.read(&id, &mut buf)?;
                 let tag = Tag::<H>::parse(&buf)?;
                 self.path.extend_from_slice(tag.name);
-                self.record(id, ObjectKind::Tag, 0)?;
+                self.record(id, ObjectKind::Tag)?;
                 self.path.clear();
                 id = tag.target;
                 if self.missing != Missing::Error && !present(store, &id)? {
@@ -923,14 +893,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
 
     // Git builtin/rev-list.c reports omissions before missing objects, after all traversal pages.
     pub(super) fn print_reports(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if let Some(mut ids) = self.omitted.take() {
-            if self.selection.as_ref().is_some_and(Rules::combined) {
-                let mut union = Omitted::new();
-                for &id in ids.iter() {
-                    union.insert(id);
-                }
-                ids = union;
-            }
+        if let Some(ids) = self.selection.take().and_then(Selection::omissions) {
             for id in ids.iter() {
                 writeln!(ctx.out, "~{id}").map_err(output_error)?;
             }

@@ -958,7 +958,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.bitmap = bitmap
         && list.search.is_none()
         && !print_omitted
-        && selection.as_ref().is_none_or(|rules| rules.sparse.is_empty() && rules.depth.unwrap_or(0) == 0)
+        && selection.as_ref().is_none_or(filter::Rules::bitmap)
         && !list.revs.contains(&b"--indexed-objects".as_slice())
         && !disk_usage
         && !list.sides

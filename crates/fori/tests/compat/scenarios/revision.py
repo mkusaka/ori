@@ -1824,6 +1824,70 @@ def omission_history(r):
     r.setup('tag', '-a', 'nested', '-m', 'nested')
 
 
+def combined_history(r):
+    omission_history(r)
+    for root in ('ab/b', 'dir', 'middle/tail', 'y'):
+        r.write(root + '/large', b'longer content\n')
+        r.write(root + '/tiny', b'x')
+        r.write(root + '/nested/file', b'common\n')
+    r.write('tiny', b'x')
+    r.write('pat1', b'/ab/\n/dir/\n/aa\n')
+    r.write('pat2', b'/y/\n/z\n/aa\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'copies')
+
+
+def combined_slots(r):
+    combined_history(r)
+    for pair in [('blob:limit=8', 'blob:limit=5'), ('blob:none', 'tree:1'),
+                 ('sparse:oid=HEAD:pat1', 'blob:none')]:
+        yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=combine:' + '+'.join(pair), 'HEAD')
+        yield step('rev-list', '--objects', '--quiet', '--filter-print-omitted',
+                   '--filter=' + pair[0], '--filter=' + pair[1], 'HEAD')
+
+
+def combined_depths(r):
+    combined_history(r)
+    for spec in ['tree:2+tree:3', 'tree:2+blob:limit=8', 'blob:limit=9+tree:2']:
+        for flags in [(), ('--count',), ('--no-object-names',), ('--filter-provided-objects',)]:
+            yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=combine:' + spec, *flags, 'HEAD')
+
+
+def combined_sparse(r):
+    combined_history(r)
+    for spec in ['object:type=blob+sparse:oid=HEAD:pat2', 'sparse:oid=HEAD:pat1+tree:2',
+                 'tree:2+sparse:oid=HEAD:pat1', 'blob:limit=9+sparse:oid=HEAD:pat2']:
+        yield step('rev-list', '--objects', '--filter=combine:' + spec, 'HEAD')
+        yield step('rev-list', '--objects', '-z', '--filter-print-omitted', '--filter=combine:' + spec, 'HEAD')
+
+
+def combined_patterns(r):
+    combined_history(r)
+    for a, b in [('pat1', 'pat2'), ('pat2', 'pat1')]:
+        flags = ['--filter=sparse:oid=HEAD:' + a, '--filter=sparse:oid=HEAD:' + b]
+        yield step('rev-list', '--objects', *flags, 'HEAD')
+        yield step('rev-list', '--objects', *flags, '--filter-print-omitted', 'HEAD')
+        yield step('rev-list', '--objects', *flags, '--filter-print-omitted', 'HEAD', '--', 'dir')
+
+
+def combined_single(r):
+    combined_history(r)
+    for spec in ['tree:1', 'blob:none', 'sparse:oid=HEAD:pat2']:
+        for order in ['--in-commit-order', '--reverse']:
+            yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=combine:' + spec, order, 'HEAD')
+
+
+def provided_filter_root(r):
+    combined_history(r)
+    yield step('rev-list', '--objects', '--filter=sparse:oid=HEAD:pat1', '--filter-print-omitted',
+               '--filter-provided-objects', 'HEAD:ab/b', 'HEAD:dir')
+    for spec in ['tree:2', 'sparse:oid=HEAD:pat1', 'combine:tree:1+blob:none',
+                 'combine:tree:1+object:type=commit', 'combine:tree:3+tree:1+blob:limit=8']:
+        yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=' + spec, 'HEAD', 'HEAD:dir')
+        yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=' + spec,
+                   '--filter-provided-objects', 'HEAD', 'HEAD:dir')
+
+
 def omitted_slots(r):
     omission_history(r)
     for flags in [(), ('--quiet',), ('-z',), ('--count',), ('--no-object-names',), ('--reverse',)]:
@@ -2745,6 +2809,12 @@ cases = {
     'revision.separate-common': separate_common,
     'revision.git-path-formats': git_path_formats,
     'revision.partial-walk': partial_walk,
+    'revision.combined-single': combined_single,
+    'revision.combined-slots': combined_slots,
+    'revision.combined-depths': combined_depths,
+    'revision.combined-sparse': combined_sparse,
+    'revision.combined-patterns': combined_patterns,
+    'revision.provided-filter-root': provided_filter_root,
     'revision.omitted-slots': omitted_slots,
     'revision.omitted-types': omitted_types,
     'revision.omitted-paths': omitted_paths,
