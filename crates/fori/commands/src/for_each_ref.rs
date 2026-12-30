@@ -563,6 +563,19 @@ fn prepare<H: HashKind>(
     list(ctx, store, query, branches)
 }
 
+pub(crate) fn signature_field(arg: &[u8]) -> Result<u8> {
+    Ok(match arg {
+        b"" => b'G',
+        b"grade" => b'?',
+        b"key" => b'K',
+        b"signer" => b'S',
+        b"fingerprint" => b'F',
+        b"primarykeyfingerprint" => b'P',
+        b"trustlevel" => b'T',
+        _ => return Err(Error::invalid("unknown signature field")),
+    })
+}
+
 pub(crate) fn comparison_base<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
     base::resolve(ctx, store, arg).map_err(|e| match e.reason() {
         fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
@@ -779,17 +792,7 @@ impl<H: HashKind> Reader<'_, H> {
                             )?)
                         }
                     };
-                    let field = match atom.arg {
-                        b"" => b'G',
-                        b"grade" => b'?',
-                        b"key" => b'K',
-                        b"signer" => b'S',
-                        b"fingerprint" => b'F',
-                        b"primarykeyfingerprint" => b'P',
-                        b"trustlevel" => b'T',
-                        _ => return Err(Error::invalid("unknown signature field")),
-                    };
-                    return details.field(field, out);
+                    return details.field(signature_field(atom.arg)?, out);
                 }
                 self.objects.field(id, atom, out)?;
             }

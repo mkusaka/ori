@@ -181,6 +181,75 @@ def listing_metadata(r):
     yield step('ls-remote', '--tags', '--sort=objectsize', '.')
 
 
+def listing_signatures(r, mode):
+    seed(r)
+    raw = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[0]
+    header = b'gpgsig' if r.algo == 'sha1' else b'gpgsig-sha256'
+
+    def signed(label, marker=b'-----BEGIN PGP SIGNATURE-----'):
+        data = (raw + b'\n' + header + b' ' + marker + b'\n fixture\n -----END PGP SIGNATURE-----\n\n'
+                + label.encode() + b'\n')
+        return r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
+
+    for label in ('Z', 'A', 'B'):
+        oid = signed(label)
+        r.setup('branch', 'branch'+label, oid)
+        r.setup('tag', '-am', 'signed target', 'tag'+label, oid)
+    r.setup('tag', 'alias', 'branchZ')
+    r.setup('tag', 'unsigned', 'HEAD')
+    r.setup('tag', 'tree', 'HEAD:')
+    r.setup('tag', 'blob', 'HEAD:a')
+    r.setup('tag', '-am', 'nested', 'nested', 'tagA')
+    calls = r.write('calls', b'')
+    r.write('verify', b'''#!/bin/sh
+name=$(tail -1)
+echo "$name" >>calls
+echo '[GNUPG:] NEWSIG'
+if test "$name" = B; then echo '[GNUPG:] BADSIG 01 Bad'; exit 1; fi
+echo "[GNUPG:] GOODSIG $name$name Signer $name"
+echo "[GNUPG:] VALIDSIG $name$name$name 2023-11-14 1700000000 0 4 0 1 10 00 $name"
+if test "$name" = A; then echo '[GNUPG:] TRUST_FULLY'; else echo '[GNUPG:] TRUST_NEVER'; fi
+''').chmod(0o755)
+    r.setup('config', 'gpg.program', './verify')
+    args = ('ls-remote', '--sort=-refname')
+    if mode == 'errors':
+        for key in ('signature:bad', '*signature:signer:', 'signature:', '*signature:'):
+            yield step(*args, '--sort='+key, '.')
+        yield step(*args, '--sort=signature:grade', '--no-sort', '.')
+        yield step(*args, '--sort=signature:key', '--get-url', '.')
+        yield step(*args, '--sort=signature:grade', '.', 'branchZ')
+        yield step(*args, '--sort=signature:signer', '.', 'missing')
+        r.setup('init', '-q', '--object-format='+r.algo, '../fresh')
+        for key in ('signature:', 'signature:grade', '*signature:key'):
+            yield step('-C', '../fresh', *args, '--sort='+key, '../repo')
+        r.setup('replace', 'branchA', signed('X', b'unknown\n -----BEGIN PGP SIGNATURE-----'))
+        yield step(*args, '--branches', '--sort=signature:grade', '.')
+        assert not calls.read_bytes()
+    elif mode == 'local':
+        r.setup('clone', '-q', '--bare', '.', '../peer')
+        r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+        r.setup('replace', 'branchA', 'branchZ')
+        yield step(*args, '--branches', '--sort=signature:grade', '../peer')
+        assert calls.read_bytes() == b'Z\nB\nZ\n'
+        r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+        yield step(*args, '--branches', '--sort=signature:grade', '../peer')
+        assert calls.read_bytes() == b'Z\nB\nZ\nA\nB\nZ\n'
+    else:
+        for field in ('grade', 'key', 'signer', 'fingerprint', 'primarykeyfingerprint', 'trustlevel'):
+            prefix = '*' if mode == 'peeled' else ''
+            yield step(*args, '--sort='+prefix+'signature:'+field, '.')
+        # Each ref checks a commit once even when several fields use the result.
+        calls.write_bytes(b'')
+        if mode == 'peeled':
+            yield step(*args, '--sort=*signature:grade', '--sort=-v:*signature:signer', '.')
+            assert calls.read_bytes() == b'A\nA\nB\nZ\n'
+        else:
+            yield step(*args, '--sort=signature:key', '--sort=signature:grade', '.')
+            assert calls.read_bytes() == b'A\nB\nZ\nZ\nA\nA\nB\nZ\n'
+        yield step(*args, '--sort=*signature:grade', '--sort=signature:key', '--sort=tree:short', '.')
+        yield step(*args, '--sort=signature:grade', '--sort=refname', '.')
+
+
 def listing_describe(r, mode):
     seed(r)
     r.setup('branch', 'base')
@@ -14364,6 +14433,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.reset': listing_reset,
          'ls-remote.sort': listing_sort,
          'ls-remote.metadata': listing_metadata,
+         'ls-remote.signature': lambda r: listing_signatures(r, 'direct'),
+         'ls-remote.signature-peeled': lambda r: listing_signatures(r, 'peeled'),
+         'ls-remote.signature-local': lambda r: listing_signatures(r, 'local'),
+         'ls-remote.signature-errors': lambda r: listing_signatures(r, 'errors'),
          'ls-remote.describe': lambda r: listing_describe(r, 'patterns'),
          'ls-remote.describe-peeled': lambda r: listing_describe(r, 'peeled'),
          'ls-remote.describe-local': lambda r: listing_describe(r, 'local'),

@@ -29,6 +29,7 @@ enum Field {
     Target,
     TargetKind,
     Identity(Identity),
+    Signature(Option<u8>),
     Message(message::Part, usize),
     ContentSize,
     Raw,
@@ -230,6 +231,16 @@ impl Key {
                 let (remote, modifier) = tracking::Remote::parse(atom == b"push", arg);
                 arg = modifier;
                 Field::Remote(remote)
+            }
+            b"signature" => {
+                crate::for_each_ref::Sort::parse(raw)?;
+                // A trailing colon is an empty value, not the verifier transcript.
+                if !field.contains(&b':') {
+                    return Err(Error::unsupported("ls-remote sort key"));
+                }
+                let code = if arg.is_empty() { None } else { Some(crate::for_each_ref::signature_field(arg)?) };
+                arg = b"";
+                Field::Signature(code)
             }
             b"describe" | b"ahead-behind" | b"is-base" => {
                 crate::for_each_ref::Sort::parse(raw)?;
@@ -501,6 +512,7 @@ struct Metadata<H: HashKind> {
 #[derive(Default)]
 struct Body<'a> {
     people: Vec<&'a Identity>,
+    signatures: Vec<u8>,
     messages: Vec<&'a message::Part>,
     content_size: bool,
     raw: bool,
@@ -510,8 +522,37 @@ struct Body<'a> {
 
 impl Body<'_> {
     fn needed(&self) -> bool {
-        self.commit || self.tag || self.raw || self.content_size || !self.people.is_empty() || !self.messages.is_empty()
+        self.commit
+            || self.tag
+            || self.raw
+            || self.content_size
+            || !self.people.is_empty()
+            || !self.messages.is_empty()
+            || !self.signatures.is_empty()
     }
+}
+
+// ref-filter verifies each advertised row once, not each unique commit.
+// A tag and its synthetic ^{} row share a name start but have distinct ends.
+type Signatures = HashMap<(usize, usize, u8), Vec<u8>>;
+
+fn signature_details<H: HashKind>(ctx: &crate::Context<'_>, raw: &[u8]) -> Result<crate::log::signatures::Details> {
+    let commit = fori_history::Commit::<H>::parse(raw)?;
+    let Some((_, range)) = commit.signatures().find(|(format, _)| *format == H::FORMAT) else {
+        return Ok(Default::default());
+    };
+    // Match Git's provider and signer checks before invoking a local helper.
+    let first = raw[range].split(|&b| b == b'\n').next().unwrap_or_default();
+    let armor = first.splitn(2, |&b| b == b' ').nth(1).unwrap_or_default();
+    if !fori_history::detached_signature(armor).is_some_and(|marker| marker.start == 0) {
+        return Err(Error::invalid("bad/incompatible signature"));
+    }
+    let identity = commit.headers().find_map(|h| h.value(b"committer")).unwrap_or_default();
+    let identity = identity.split(|&b| b == b'\n' || b == 0).next().unwrap_or_default();
+    if !identity.splitn(2, |&b| b == b'<').nth(1).is_some_and(|mail| mail.contains(&b'>')) {
+        return Ok(Default::default());
+    }
+    crate::log::signatures::Details::read::<H>(ctx, raw, false)
 }
 
 struct Objects<H: HashKind> {
@@ -525,6 +566,7 @@ struct Objects<H: HashKind> {
     ancestry: bool,
     mailmap: Option<crate::pretty::mailmap::Map>,
     cache: HashMap<Id<H>, Metadata<H>>,
+    signatures: Signatures,
 }
 
 impl<H: HashKind> Objects<H> {
@@ -581,7 +623,8 @@ impl<H: HashKind> Objects<H> {
         Ok(())
     }
 
-    fn bodies(&mut self, ctx: &crate::Context<'_>, id: Id<H>, fields: &[Body<'_>; 2]) -> Result<()> {
+    fn bodies(&mut self, ctx: &crate::Context<'_>, row: &Row<H>, fields: &[Body<'_>; 2]) -> Result<()> {
+        let id = row.id;
         // Direct and peeled views may request different fields of the same object.
         for (view, target) in [Some(id), self.cache[&id].peeled].into_iter().enumerate() {
             let Some(target) = target else { continue };
@@ -605,7 +648,8 @@ impl<H: HashKind> Objects<H> {
                 && ((!fields.messages.is_empty() && cached.is_none_or(|m| m.parts[view].is_empty()))
                     || (fields.content_size && cached.is_none_or(|m| m.size.is_none())));
             let raw = fields.raw && cached.is_none_or(|m| m.raw.is_none());
-            if !links && !people && !messages && !raw {
+            let verify = kind == ObjectKind::Commit && !fields.signatures.is_empty();
+            if !links && !people && !messages && !raw && !verify {
                 continue;
             }
             let data = if let Some(bytes) = cached.and_then(|m| m.raw.as_deref()) {
@@ -634,6 +678,14 @@ impl<H: HashKind> Objects<H> {
                     let tag = fori_history::Tag::<H>::parse(data)?;
                     Links::Tag { name: tag.name.to_vec(), target: tag.target, kind: tag.kind }
                 }));
+            }
+            if verify {
+                let details = signature_details::<H>(ctx, data)?;
+                for &code in &fields.signatures {
+                    let mut value = Vec::new();
+                    details.field(code, &mut value)?;
+                    self.signatures.insert((row.name.end, view, code), value);
+                }
             }
             if people {
                 info.people[view] = fields
@@ -716,7 +768,7 @@ fn sort_objects<H: HashKind>(
     patterns: Patterns,
     rows: &mut [Row<H>],
     arena: &[u8],
-    mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>, &Descriptions<H>) -> Ordering,
+    mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>, &Descriptions<H>, &Signatures) -> Ordering,
 ) -> Result<()> {
     let deref = !patterns.is_empty() || keys.iter().any(|k| k.deref);
     let missing = |row: &Row<H>| {
@@ -732,6 +784,7 @@ fn sort_objects<H: HashKind>(
         view.tag |= key.field.tag_link();
         match &key.field {
             Field::Identity(person) => view.people.push(person),
+            Field::Signature(Some(code)) if !view.signatures.contains(code) => view.signatures.push(*code),
             Field::Message(part, _) => view.messages.push(part),
             Field::Raw => view.raw = true,
             Field::ContentSize => view.content_size = true,
@@ -742,7 +795,9 @@ fn sort_objects<H: HashKind>(
     let mut objects = Objects {
         store: ctx.objects::<H>()?,
         replacements: crate::ranges::display_overrides(ctx)?,
-        header: bodies || deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
+        header: bodies
+            || deref
+            || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size | Field::Signature(_))),
         storage: keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base)),
         deref,
         scratch: Vec::new(),
@@ -750,20 +805,22 @@ fn sort_objects<H: HashKind>(
         ancestry: false,
         mailmap: None,
         cache: HashMap::new(),
+        signatures: HashMap::new(),
     };
     let read = |objects: &mut Objects<H>, row: &Row<H>| -> Result<()> {
-        objects
-            .load(row.id, 0)
-            .and_then(|()| if bodies { objects.bodies(ctx, row.id, &fields) } else { Ok(()) })
-            .map_err(|e| match e.reason() {
+        objects.load(row.id, 0).and_then(|()| if bodies { objects.bodies(ctx, row, &fields) } else { Ok(()) }).map_err(
+            |e| match e.reason() {
                 Reason::Missing(_) => missing(row),
                 _ => e,
-            })
+            },
+        )
     };
     let short =
         |field| keys.iter().any(|k| k.field == field && k.short.is_some() && (k.deref || field != Field::Object));
     let (peeled, trees, parents) = (short(Field::Object), short(Field::Tree), short(Field::Parent));
-    if peeled || trees || parents || !patterns.is_empty() {
+    let prepared =
+        peeled || trees || parents || !patterns.is_empty() || fields.iter().any(|f| !f.signatures.is_empty());
+    if prepared {
         visit_pairs(rows, &mut |row| read(&mut objects, row))?;
     }
     // Compile each local tag selection once. Aliases and peeled advertisements
@@ -814,9 +871,11 @@ fn sort_objects<H: HashKind>(
         }
     }
     merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
-        read(&mut objects, a)?;
-        read(&mut objects, b)?;
-        Ok(compare(a, b, &objects.cache, &descriptions))
+        if !prepared {
+            read(&mut objects, a)?;
+            read(&mut objects, b)?;
+        }
+        Ok(compare(a, b, &objects.cache, &descriptions, &objects.signatures))
     })
 }
 
@@ -903,7 +962,11 @@ pub(super) fn apply<H: HashKind>(
     let mut date_initialized = false;
     let mut suffixes = None;
     let mut rendered = (Vec::new(), Vec::new());
-    let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>, descriptions: &Descriptions<H>| {
+    let mut compare = |a: &Row<H>,
+                       b: &Row<H>,
+                       cache: &HashMap<Id<H>, Metadata<H>>,
+                       descriptions: &Descriptions<H>,
+                       signatures: &Signatures| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
         for (priority, key) in keys.iter().rev().enumerate() {
             let mut bytes = |left: &[u8], right: &[u8]| {
@@ -917,6 +980,13 @@ pub(super) fn apply<H: HashKind>(
             let target = |row: &Row<H>| if key.deref { cache[&row.id].peeled } else { Some(row.id) };
             let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
+                Field::Signature(code) => {
+                    let value = |row: &Row<H>| {
+                        code.and_then(|c| signatures.get(&(row.name.end, usize::from(key.deref), c)))
+                            .map_or(&[][..], Vec::as_slice)
+                    };
+                    bytes(value(a), value(b))
+                }
                 Field::Describe(slot) => {
                     let value = |row: &Row<H>| {
                         let id = cache[&row.id].peeled.or_else(|| (!key.deref).then_some(row.id));
@@ -1037,6 +1107,7 @@ pub(super) fn apply<H: HashKind>(
                         | Field::Base
                         | Field::Describe(_)
                         | Field::Identity(_)
+                        | Field::Signature(_)
                         | Field::Message(..)
                         | Field::ContentSize
                         | Field::Raw
@@ -1046,12 +1117,13 @@ pub(super) fn apply<H: HashKind>(
         return sort_objects(ctx, keys, sort.patterns, rows, arena, compare);
     }
     let empty = HashMap::new();
+    let signatures = Signatures::new();
     if keys.iter().any(|key| key.version)
         && (config.raw("versionsort.suffix").is_some() || config.raw("versionsort.prereleasesuffix").is_some())
     {
-        merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| Ok(compare(a, b, &empty, &[])))?;
+        merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| Ok(compare(a, b, &empty, &[], &signatures)))?;
     } else {
-        rows.sort_unstable_by(|a, b| compare(a, b, &empty, &[]));
+        rows.sort_unstable_by(|a, b| compare(a, b, &empty, &[], &signatures));
     }
     Ok(())
 }
