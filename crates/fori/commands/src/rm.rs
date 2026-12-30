@@ -190,8 +190,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
                 || rules.is_some_and(|r| !r.includes_entry(entry.path, entry.mode == 0o160000)));
         let matches = if excluded { &mut skipped } else { &mut seen };
         let attrs = if spec.needs_attributes() {
-            let mode = source.mode_for_entry(spec, entry.path, entry.mode == 0o160000)?;
-            Some(source.cleaner.attributes(entry.path, false)?.with_object_mode(mode))
+            Some(source.resolve_entry(spec, entry.path, entry.mode == 0o160000)?)
         } else {
             None
         };

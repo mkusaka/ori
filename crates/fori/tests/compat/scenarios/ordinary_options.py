@@ -524,6 +524,136 @@ def update_untracked(r):
     yield step('diff', '--cached', '--name-only')
 
 
+def hook_synopsis(r):
+    # Compare the terminating blank line as bytes, not just nonempty help.
+    yield step('-C', '.', 'hook', '-h')
+
+
+def missing_rules(r):
+    import shutil
+    for name, data in [('.gitattributes', b'*.txt origin=root\n'),
+                       ('gone/.gitattributes', b'*.txt pick origin=parent text eol=lf\ninner/ folder\n'),
+                       ('gone/inner/.gitattributes', b'b.txt -pick origin=child\n'),
+                       ('gone/inner/a.txt', b'a\n'), ('gone/inner/b.txt', b'b\n'),
+                       ('gone/other/c.txt', b'c\n'), ('live/a.txt', b'live\n')]:
+        os.utime(r.write(name, data), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested rules')
+    shutil.rmtree(r.root / 'gone')
+
+
+def missing_rule_queries(r):
+    missing_rules(r)
+    paths = ('gone/inner/a.txt', 'gone/inner/b.txt', 'gone/other/c.txt', 'live/a.txt',
+             'gone/inner/', 'gone/inner', 'gone/inner/b.txt', 'gone/inner/new.txt')
+    yield step('check-attr', 'pick', 'origin', 'folder', '--', *paths)
+    yield step('check-attr', '--all', '-z', '--stdin', data=b'\0'.join(p.encode() for p in paths) + b'\0')
+    yield step('-C', 'live', 'check-attr', 'origin', '--', '../gone/inner/b.txt', 'a.txt')
+    assert not (r.root / 'gone').exists()
+
+
+def missing_rule_sources(r):
+    missing_rules(r)
+    # Three different answers: committed rules, staged rules, and a live ancestor.
+    r.write('gone/inner/.gitattributes', b'b.txt origin=staged\n')
+    r.setup('add', 'gone/inner/.gitattributes')
+    (r.root / 'gone/inner/.gitattributes').unlink()
+    (r.root / 'gone/inner').rmdir()
+    r.write('gone/.gitattributes', b'*.txt origin=live\n')
+    paths = ('gone/inner/a.txt', 'gone/inner/b.txt', 'live/a.txt')
+    for opts in [(), ('--cached',), ('--source=HEAD',)]:
+        yield step('check-attr', *opts, 'origin', 'pick', '--', *paths)
+    yield step('ls-files', '--', ':(attr:origin=staged)')
+    yield step('status', '--short', '--', ':(attr:origin=live)')
+    r.write('.git/info/attributes', b'gone/inner/b.txt origin=info\n')
+    yield step('check-attr', 'origin', '--', *paths)
+    assert not (r.root / 'gone/inner').exists()
+
+
+def missing_rule_listing(r):
+    missing_rules(r)
+    yield step('ls-files', '-dz', '--', ':(attr:pick)')
+    yield step('ls-files', '--error-unmatch', '--', ':(attr:-pick)gone/inner')
+    yield step('ls-files', '--eol')
+    yield step('ls-files', '--format=%(eolinfo:index)|%(eolinfo:worktree)|%(eolattr)|%(path)', '--', ':(attr:pick)')
+    yield step('status', '--porcelain=v2', '--', ':(attr:pick)')
+    yield step('status', '--short', '--', 'gone', ':(exclude,attr:pick)')
+    assert not (r.root / 'gone').exists()
+
+
+def missing_rule_update(r, *cmd):
+    missing_rules(r)
+    r.write('live/a.txt', b'outside edit\n')
+    yield step(*cmd, '-n', '--', ':(attr:pick)')
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step(*cmd, '--', ':(attr:pick)')
+    assert r.setup('diff', '--cached', '--name-only') == b'gone/inner/a.txt\ngone/other/c.txt\n'
+    assert r.setup('show', ':gone/inner/b.txt') == b'b\n'
+    assert (r.root / 'live/a.txt').read_bytes() == b'outside edit\n'
+    assert not (r.root / 'gone').exists()
+    yield step('status', '--short')
+
+
+def missing_rule_failure(r):
+    missing_rules(r)
+    for cmd in [('add',), ('rm', '-r')]:
+        yield step(*cmd, '--', ':(attr:pick)', 'absent')
+        assert not r.setup('diff', '--cached', '--name-only')
+    yield step('check-attr', 'builtin_objectmode', '--', 'gone/inner/a.txt')
+    yield step('check-attr', '--cached', 'builtin_objectmode', '--', 'gone/inner/a.txt')
+    # The root rules file was printed before stat failed on the missing child.
+    yield step('ls-files', '--', ':(attr:builtin_objectmode=100644)')
+    yield step('ls-files', '-sz', '--', ':(attr:builtin_objectmode=100644)')
+    assert not (r.root / 'gone').exists()
+
+
+def directory_endings(r):
+    r.write('.gitattributes', b'outside/ text eol=lf\nother/ -text\n')
+    r.write('inside/visible', b'visible\n')
+    r.write('outside/hidden', b'hidden\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directories')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    r.write('other/file', b'untracked\n')
+    yield step('ls-files', '--sparse', '--eol')
+    yield step('ls-files', '--sparse', '--format=%(eolattr)|%(path)')
+    yield step('ls-files', '--others', '--directory', '--eol')
+    assert not (r.root / 'outside').exists()
+
+
+def required_tracked(r):
+    missing_rules(r)
+    for specs in [('gone', ':!gone'), (':^gone', 'gone/inner/a.txt'), (':!**',),
+                  ('gone/inner', 'gone/inner/a.txt', ':!gone/inner/a.txt'),
+                  ('gone', 'absent', ':!gone'), ('absent', ':!absent'),
+                  (':(attr:pick)', ':(exclude,attr:pick)'),
+                  ('gone/inner/b.txt', ':(exclude,attr:-pick)')]:
+        yield step('ls-files', '--error-unmatch', '--', *specs)
+    yield step('ls-files', '-u', '--error-unmatch', '--', 'gone', ':!gone')
+    yield step('-C', 'live', 'ls-files', '--error-unmatch', '--', ':!a.txt')
+
+
+def required_changes(r):
+    missing_rules(r)
+    for mode in ('-d', '-m'):
+        yield step('ls-files', mode, '--error-unmatch', '--', 'gone', ':!gone')
+        yield step('ls-files', mode, '--error-unmatch', '--', 'live', ':!live')
+        yield step('ls-files', mode, '--error-unmatch', '--', ':(attr:pick)', ':(exclude,attr:pick)')
+    r.write('live/a.txt', b'changed data\n')
+    yield step('ls-files', '-m', '--error-unmatch', '--', 'live', ':!live')
+    yield step('ls-files', '-d', '--error-unmatch', '--', 'live', ':!live')
+    yield step('ls-files', '-cdm', '-z', '--error-unmatch', '--', 'gone', ':!gone/other')
+
+
+def required_others(r):
+    missing_rules(r)
+    r.write('untracked', b'other\n')
+    yield step('ls-files', '-o', '--error-unmatch', '--', 'untracked', ':!untracked')
+    yield step('ls-files', '-o', '--error-unmatch', '--', ':!**')
+    yield step('ls-files', '-o', '--error-unmatch', '--', 'untracked', ':!other')
+    yield step('ls-files', '-co', '--error-unmatch', '--', 'untracked', 'live', ':!live')
+
+
 def status_attributes(r):
     r.write('.gitattributes', b'*.sel pick lang=en\n*.bin -pick\n')
     r.write('nested/.gitattributes', b'local.sel lang=fr\n')
@@ -1946,6 +2076,18 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.split-status': split_status,
          'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,
+         'ordinary.hook-synopsis': hook_synopsis,
+         'ordinary.missing-rule-queries': missing_rule_queries,
+         'ordinary.missing-rule-sources': missing_rule_sources,
+         'ordinary.missing-rule-listing': missing_rule_listing,
+         'ordinary.missing-rule-add': lambda r: missing_rule_update(r, 'add'),
+         'ordinary.missing-rule-update': lambda r: missing_rule_update(r, 'add', '-u'),
+         'ordinary.missing-rule-rm': lambda r: missing_rule_update(r, 'rm', '-r'),
+         'ordinary.missing-rule-failure': missing_rule_failure,
+         'ordinary.directory-endings': directory_endings,
+         'ordinary.required-tracked': required_tracked,
+         'ordinary.required-changes': required_changes,
+         'ordinary.required-others': required_others,
          'ordinary.status-attributes': status_attributes,
          'ordinary.status-filter-selection': status_filter_selection,
          'ordinary.attribute-directories': attribute_directories,

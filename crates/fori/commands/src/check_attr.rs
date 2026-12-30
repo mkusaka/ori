@@ -115,31 +115,25 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
         Ok(Self { cleaner: Cleaner::with_blobs(repo, index, read)?, repo, overrides, index })
     }
 
-    pub(super) fn mode(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<Option<u32>> {
-        self.mode_for_entry(spec, path, false)
+    pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        self.resolve_entry(spec, path, false)
     }
 
-    pub(super) fn mode_for_entry(
+    pub(super) fn work_mode(&mut self, path: &[u8]) -> Result<u32> {
+        let name = path.strip_suffix(b"/").unwrap_or(path);
+        let indexed = self.index.cursor().get(name, 0)?.map(|e| e.mode);
+        work_mode(&mut self.cleaner, self.repo, self.overrides, name, indexed)
+    }
+
+    pub(super) fn resolve_entry(
         &mut self,
         spec: &fori_repo::Pathspec,
         path: &[u8],
         gitlink: bool,
-    ) -> Result<Option<u32>> {
-        if !spec.needs_object_mode(path, gitlink) {
-            return Ok(None);
-        }
-        let path = path.strip_suffix(b"/").unwrap_or(path);
-        let indexed = self.index.cursor().get(path, 0)?.map(|e| e.mode);
-        work_mode(&mut self.cleaner, self.repo, self.overrides, path, indexed).map(Some)
-    }
-
-    pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
-        let mode = self.mode(spec, path)?;
-        let directory = path.ends_with(b"/");
-        let path = path.strip_suffix(b"/").unwrap_or(path);
-        let attrs =
-            if directory { self.cleaner.attributes(path, true)? } else { self.cleaner.checkout_attributes(path)? };
-        Ok(attrs.with_object_mode(mode))
+    ) -> Result<fori_repo::Resolved<'_>> {
+        let name = path.strip_suffix(b"/").unwrap_or(path);
+        let mode = spec.needs_object_mode(path, gitlink).then(|| self.work_mode(name)).transpose()?;
+        Ok(self.cleaner.indexed_path_attributes(name, path.ends_with(b"/"))?.with_object_mode(mode))
     }
 
     pub(super) fn reachable(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<bool> {
@@ -192,7 +186,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
         None
     };
     let mut work = if repo.layout.worktree.is_some() && (!o.cached || snapshot.is_none()) {
-        Some(Cleaner::with_blobs(repo, &base.index, |id, data| store.read(id, data).map(|_| ()))?)
+        Some(Cleaner::with_blobs(repo, &base.index, |id, data| crate::merge::read_blob(&store, *id, data))?)
     } else {
         None
     };
@@ -216,8 +210,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
         };
         let attrs = match (&mut snapshot, &mut work) {
             (Some(source), _) => source.query(&path, directory)?,
-            (_, Some(cleaner)) if directory => cleaner.attributes(&path, true)?,
-            (_, Some(cleaner)) => cleaner.checkout_attributes(&path)?,
+            (_, Some(cleaner)) => cleaner.indexed_path_attributes(&path, directory)?,
             _ => return Err(Error::invalid("missing attributes source")),
         }
         .with_object_mode(mode);

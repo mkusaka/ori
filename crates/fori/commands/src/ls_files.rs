@@ -173,6 +173,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+enum Candidate {
+    Probe,
+    Tracked,
+    Other,
+}
+
 struct Output<'a, H: HashKind, F> {
     attributes: Option<crate::check_attr::PathAttributes<'a, H, F>>,
     index: &'a fori_index::Image<H>,
@@ -180,7 +186,7 @@ struct Output<'a, H: HashKind, F> {
     store: &'a ObjectStore<H>,
     prefix: &'a [u8],
     paths: Pathspec,
-    required: Vec<bool>,
+    required: Vec<Option<fori_repo::PathMatch>>,
     high: bool,
     name: Vec<u8>,
     relative: Vec<u8>,
@@ -189,7 +195,7 @@ struct Output<'a, H: HashKind, F> {
 }
 
 impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Output<'_, H, F> {
-    fn selected(&mut self, path: &[u8]) -> Result<bool> {
+    fn selected(&mut self, path: &[u8], candidate: Candidate) -> Result<bool> {
         if self.opts.paths.is_empty() {
             return Ok(path.starts_with(self.prefix));
         }
@@ -199,16 +205,28 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             return Ok(false);
         }
         let attrs = self.attributes.as_mut().map(|source| source.resolve(&self.paths, path)).transpose()?;
-        self.paths.matches(path, attrs.as_ref())
+        if self.required.is_empty() {
+            return self.paths.matches(path, attrs.as_ref());
+        }
+        // Only rows eligible for display count. Git's show_ce records hits
+        // before subtraction, but its untracked walk already pruned exclusions.
+        match candidate {
+            Candidate::Probe => return self.paths.matches_positive(path, attrs.as_ref()),
+            Candidate::Other if !self.paths.matches(path, attrs.as_ref())? => return Ok(false),
+            _ => (),
+        }
+        self.paths.match_index(path, false, attrs.as_ref(), &mut self.required)
     }
 
-    fn path(&mut self, path: &[u8]) -> Result<()> {
-        let attrs = if self.required.is_empty() {
-            None
-        } else {
-            self.attributes.as_mut().map(|source| source.resolve(&self.paths, path)).transpose()?
-        };
-        self.paths.mark_matches(path, attrs.as_ref(), &mut self.required)?;
+    fn select_tracked(&mut self, path: &[u8], out: &mut dyn Write) -> Result<bool> {
+        // A later attribute lookup can fail after Git has printed earlier rows.
+        self.selected(path, Candidate::Tracked).or_else(|error| {
+            self.flush(out)?;
+            Err(error)
+        })
+    }
+
+    fn path(&mut self, path: &[u8]) {
         let path = if self.opts.full {
             path
         } else if path == self.prefix {
@@ -239,7 +257,6 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         } else {
             fori_diff::quote_path(&mut self.name, path, self.high);
         }
-        Ok(())
     }
 
     fn endings(&mut self, path: &[u8], blob: Option<&fori_core::Id<H>>) -> Result<[&'static str; 3]> {
@@ -258,7 +275,8 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         } else {
             ""
         };
-        let attr = fori_work::eol_attr(&source.checkout_attributes(path)?);
+        let name = path.strip_suffix(b"/").unwrap_or(path);
+        let attr = fori_work::eol_attr(&source.indexed_path_attributes(name, path.ends_with(b"/"))?);
         if self.opts.eol {
             write!(self.bytes, "i/{index:<5} w/{work:<5} attr/{attr:<17}\t").map_err(output_error)?;
         }
@@ -273,10 +291,10 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         {
             return Ok(());
         }
-        if !self.selected(path)? {
+        if !self.selected(path, Candidate::Other)? {
             return Ok(());
         }
-        self.path(path)?;
+        self.path(path);
         if self.opts.tags || self.opts.valid {
             self.bytes.extend_from_slice(b"? ");
         }
@@ -289,7 +307,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     }
 
     fn tracked(&mut self, entry: &Entry<'_, H>, tag: u8, width: usize) -> Result<()> {
-        self.path(entry.path)?;
+        self.path(entry.path);
         if let Some(fields) = &self.opts.format {
             let hex = entry.id.hex();
             let id = hex.as_bytes().get(..width).unwrap_or(hex.as_bytes());
@@ -364,9 +382,9 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         let mut widths = widths.into_iter();
         for entry in base.index.resolve_undo() {
             let entry = entry?;
-            let selected = self.selected(entry.path)?;
+            let selected = self.select_tracked(entry.path, out)?;
             if selected {
-                self.path(entry.path)?;
+                self.path(entry.path);
             }
             for (stage, item) in (1..=3).zip(entry.stages) {
                 let Some((mode, id)) = item else { continue };
@@ -400,12 +418,16 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     fn finish(&self) -> Result<ExitStatus> {
         let mut failed = false;
         for (arg, matched) in self.opts.paths.iter().zip(&self.required) {
-            if !matched {
+            if matched.is_none() {
                 failed = true;
                 crate::work_path::unmatched(arg)?;
             }
         }
         if failed {
+            // Negative-only arguments have an implicit positive current directory.
+            if self.paths.only_negative() {
+                crate::work_path::unmatched(std::ffi::OsStr::new("."))?;
+            }
             std::io::stderr().write_all(b"Did you forget to 'git add'?\n").map_err(output_error)?;
             return Ok(ExitStatus::Failure);
         }
@@ -556,7 +578,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     } else {
         None
     };
-    let required = if opts.error_unmatch { vec![false; path_args.len()] } else { Vec::new() };
+    let required = if opts.error_unmatch { vec![None; path_args.len()] } else { Vec::new() };
     let mut output = Output {
         index: &base.index,
         attributes,
@@ -640,7 +662,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                         let item = c.after.ok_or_else(|| Error::corrupt("missing sparse tree entry"))?;
                         path.truncate(prefix);
                         path.extend_from_slice(c.path);
-                        if output.selected(&path)? {
+                        if output.select_tracked(&path, ctx.out)? {
                             let mut width = usize::MAX;
                             if let Some(n) = sparse_minimum {
                                 store.abbreviations(&[item.id], n, std::slice::from_mut(&mut width))?;
@@ -659,18 +681,20 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 }
                 continue;
             }
-            if !output.selected(entry.path)? {
+            let cached = opts.cached && (!opts.unmerged || entry.stage != 0);
+            let change = dirty.get(slot.index());
+            let deleted = opts.deleted && change == Some(&worktree::Change::Missing);
+            let modified =
+                opts.modified && matches!(change, Some(worktree::Change::Missing | worktree::Change::Modified));
+            if !(cached || deleted || modified) || !output.select_tracked(entry.path, ctx.out)? {
                 continue;
             }
             let width = widths.get(slot.index()).copied().unwrap_or(usize::MAX);
-            if opts.cached && (!opts.unmerged || entry.stage != 0) {
+            if cached {
                 let tag = if entry.stage != 0 {
                     b'M'
                 } else if entry.flags.skip_worktree
-                    && !matches!(
-                        dirty.get(slot.index()),
-                        Some(worktree::Change::Materialized | worktree::Change::Modified)
-                    )
+                    && !matches!(change, Some(worktree::Change::Materialized | worktree::Change::Modified))
                 {
                     b'S'
                 } else {
@@ -678,13 +702,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 };
                 output.tracked(&entry, tag, width)?;
             }
-            if let Some(change) = dirty.get(slot.index()) {
-                if opts.deleted && *change == worktree::Change::Missing {
-                    output.tracked(&entry, b'R', width)?;
-                }
-                if opts.modified && matches!(change, worktree::Change::Missing | worktree::Change::Modified) {
-                    output.tracked(&entry, b'C', width)?;
-                }
+            if deleted {
+                output.tracked(&entry, b'R', width)?;
+            }
+            if modified {
+                output.tracked(&entry, b'C', width)?;
             }
             if output.bytes.len() >= 65536 {
                 output.flush(ctx.out)?;

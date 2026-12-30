@@ -578,15 +578,7 @@ impl Pathspec {
             }
             negative = true;
         }
-        if negative && !self.only_negative {
-            for item in &self.items {
-                if !item.magic.exclude && item.applies(path, attrs)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        Ok(negative)
+        Ok(negative && self.matches_positive(path, attrs)?)
     }
     pub fn needs_object_mode(&self, path: &[u8], directory: bool) -> bool {
         let mut negative = false;
@@ -725,6 +717,18 @@ impl Pathspec {
             }
         }
         Ok(selected)
+    }
+    /// An excluded index row can still satisfy a positive --error-unmatch argument.
+    pub fn matches_positive(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        if self.only_negative {
+            return Ok(true);
+        }
+        for item in &self.items {
+            if !item.magic.exclude && item.applies(path, attrs)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
         let mut selected = self.only_negative;

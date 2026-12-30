@@ -420,16 +420,11 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         let (name, skip) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
         let attrs = if let Some(source) = &mut source {
-            if slot < base.index.len() {
-                let mode = source.mode(&parsed, name)?;
-                Some(source.cleaner.attributes(name, false)?.with_object_mode(mode))
-            } else {
-                if !source.reachable(&parsed, name)? {
-                    selected.push(false);
-                    continue;
-                }
-                Some(source.resolve(&parsed, name)?)
+            if slot >= base.index.len() && !source.reachable(&parsed, name)? {
+                selected.push(false);
+                continue;
             }
+            Some(source.resolve(&parsed, name)?)
         } else {
             None
         };
