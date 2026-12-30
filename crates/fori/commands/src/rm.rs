@@ -27,28 +27,73 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     use crate::options::Argument::{Flag, Operand};
     let (mut file, mut nul) = (None, false);
     let mut words = Vec::new();
-    let mut args = crate::options::Flags::new(args);
-    while let Some(arg) = args.next() {
-        match arg {
-            Flag(b"--cached") => opts.cached = true,
-            Flag(b"--sparse") => opts.sparse = true,
-            Flag(b"--no-sparse") => opts.sparse = false,
-            Flag(b"--pathspec-file-nul") => nul = true,
-            Flag(b"--pathspec-from-file") => {
-                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
-                file = Some(std::ffi::OsStr::from_bytes(value));
+    const NAMES: &[&[u8]] = &[
+        b"dry-run",
+        b"quiet",
+        b"cached",
+        b"force",
+        b"ignore-unmatch",
+        b"sparse",
+        b"pathspec-from-file",
+        b"pathspec-file-nul",
+    ];
+    let mut args = crate::options::Flags::with_dash_operand(args);
+    while let Some(arg) = args.next_with_end_of_options() {
+        let (flag, positive) = match arg {
+            Operand(path) => {
+                words.push(path.as_bytes());
+                continue;
             }
-            Flag(flag) if let Some(value) = flag.strip_prefix(b"--pathspec-from-file=") => {
-                file = Some(std::ffi::OsStr::from_bytes(value));
+            Flag(b"h" | b"--help" | b"--help-all") => return crate::help::usage(ctx.out, b"rm"),
+            Flag([b'-', b'-', long @ ..]) => {
+                let Some((name, positive)) = crate::options::long_option(long, NAMES)? else {
+                    return crate::help::usage_error(b"rm");
+                };
+                let inline = long.splitn(2, |&b| b == b'=').nth(1);
+                if name == b"pathspec-from-file" && positive {
+                    let Some(value) = inline.or_else(|| args.value()) else {
+                        eprintln!("error: option `pathspec-from-file' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    let optional = value.strip_prefix(b":(optional)");
+                    let path = std::ffi::OsStr::from_bytes(optional.unwrap_or(value));
+                    if optional.is_some() {
+                        let full = ctx.cwd.join(path);
+                        if !full.try_exists().map_err(|e| Error::io("stat", &full, e))? {
+                            continue;
+                        }
+                    }
+                    file = (!path.is_empty()).then_some(path);
+                    continue;
+                }
+                if inline.is_some() {
+                    return crate::options::no_value(name, positive);
+                }
+                (name, positive)
             }
-            Flag(b"--ignore-unmatch") => opts.ignore = true,
-            Flag(b"n" | b"--dry-run") => opts.dry = true,
-            Flag(b"f" | b"--force") => opts.force = true,
-            Flag(b"q" | b"--quiet") => opts.quiet = true,
-            Flag(b"r") => opts.recursive = true,
-            Flag(_) => return Err(Error::unsupported("rm option")),
-            Operand(path) => words.push(path.as_bytes()),
+            Flag(short) => (short, true),
+        };
+        match flag {
+            b"cached" => opts.cached = positive,
+            b"sparse" => opts.sparse = positive,
+            b"pathspec-file-nul" => nul = positive,
+            // A negated filename option leaves an earlier source in effect.
+            b"pathspec-from-file" => (),
+            b"ignore-unmatch" => opts.ignore = positive,
+            b"n" | b"dry-run" => opts.dry = positive,
+            b"f" | b"force" => opts.force = positive,
+            b"q" | b"quiet" => opts.quiet = positive,
+            b"r" => opts.recursive = true,
+            _ => {
+                eprintln!("error: unknown switch `{}'", String::from_utf8_lossy(flag));
+                return crate::help::usage_error(b"rm");
+            }
         }
+    }
+    // PATHSPEC_PREFER_CWD supplies a path before the file/operand conflict check.
+    let implicit = words.is_empty() && !ctx.repo.layout.prefix.is_empty();
+    if implicit {
+        words.push(b".");
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
     add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
@@ -94,6 +139,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args: Vec<_> = words.iter().map(|w| std::ffi::OsStr::from_bytes(w).to_owned()).collect();
     let prefix = &ctx.repo.layout.prefix;
     let mut spec = ctx.repo.config.pathspec(prefix, &args)?;
+    // Diagnostics use the original prefix, not its relative spelling.
+    let implicit_name = implicit.then(|| prefix.clone());
+    if let Some(name) = &implicit_name {
+        words.clear();
+        words.push(name);
+    }
     if spec.only_negative() {
         // PATHSPEC_PREFER_CWD: implicit inclusion is relative to the caller,
         // never the entire repository when invoked below the root.
@@ -130,6 +181,9 @@ fn needs_expansion<H: HashKind>(base: &Snapshot<H>, spec: &Pathspec) -> Result<b
 
 fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], spec: &Pathspec) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
+    // -C changes path resolution, not the directory occupied by the caller.
+    let cwd = std::env::current_dir().map_err(|e| Error::io("get working directory", ".", e))?;
+    let keep = cwd.strip_prefix(&root).map_or(b"".as_slice(), |p| p.as_os_str().as_bytes());
     if let Some(dir) = &opts.whole_directory
         && ctx.repo.config.boolean("index.sparse", false)?
     {
@@ -420,7 +474,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
                 for (i, (range, actual)) in plan.into_iter().enumerate() {
                     if let Some(file) = actual {
                         let name = names.get(range).ok_or_else(|| Error::corrupt("removal path"))?;
-                        let removed = crate::work_path::remove(&root, name, file, &ctx.repo.layout.prefix);
+                        let removed = crate::work_path::remove(&root, name, file, keep);
                         if i == 0
                             && let Err(err) = removed
                         {

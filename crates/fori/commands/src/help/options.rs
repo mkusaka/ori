@@ -25,6 +25,39 @@ fn table(name: &[u8]) -> Option<&'static str> {
 }
 
 pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
+    match name {
+        b"mv" => {
+            return out.write_all(
+                b"
+    -v, --[no-]verbose    be verbose
+    -n, --[no-]dry-run    dry run
+    -f, --[no-]force      force move/rename even if target exists
+    -k                    skip move/rename errors
+    --[no-]sparse         allow updating entries outside of the sparse-checkout cone
+
+",
+            );
+        }
+        b"rm" => {
+            return out.write_all(
+                b"
+    -n, --[no-]dry-run    dry run
+    -q, --[no-]quiet      do not list removed files
+    --[no-]cached         only remove from the index
+    -f, --[no-]force      override the up-to-date check
+    -r                    allow recursive removal
+    --[no-]ignore-unmatch exit with a zero status even if nothing matched
+    --[no-]sparse         allow updating entries outside of the sparse-checkout cone
+    --[no-]pathspec-from-file <file>
+                          read pathspec from file
+    --[no-]pathspec-file-nul
+                          with --pathspec-from-file, pathspec elements are separated with NUL character
+
+",
+            );
+        }
+        _ => (),
+    }
     let Some(rows) = table(name) else { return Ok(()) };
     writeln!(out, "\n    -h                              show command options")?;
     // Pull and stash show delegate to existing parsers with a few mode-specific exceptions.

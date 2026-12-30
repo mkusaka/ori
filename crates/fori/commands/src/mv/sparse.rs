@@ -103,7 +103,7 @@ pub(super) fn outside<H: HashKind>(base: &Snapshot<H>, rules: &Rules, from: &[u8
     Ok(rejected)
 }
 
-fn move_error(reason: &str, from: &[u8], dest: &[u8]) -> Error {
+pub(super) fn move_error(reason: &str, from: &[u8], dest: &[u8]) -> Error {
     Error::invalid(format!(
         "{reason}, source={}, destination={}",
         String::from_utf8_lossy(from),

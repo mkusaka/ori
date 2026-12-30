@@ -1,7 +1,7 @@
 //! Move the index entry, not the worktree contents: unstaged edits must
 //! remain unstaged at the new path.
 mod sparse;
-use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path, working};
+use crate::{Context, ExitStatus, output_error, stage::Snapshot, work_path, working};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use rustix::{
     fs::{self, AtFlags, FileType},
@@ -27,38 +27,66 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut opts = Options::default();
     let mut paths = Vec::new();
     use crate::options::Argument::{Flag, Operand};
-    let mut args = crate::options::Flags::new(args);
-    while let Some(arg) = args.next() {
-        match arg {
-            Flag(b"f" | b"--force") => opts.force = true,
-            Flag(b"--sparse") => opts.sparse = true,
-            Flag(b"n" | b"--dry-run") => opts.dry = true,
-            Flag(b"v" | b"--verbose") => opts.verbose = true,
-            Flag(b"k") => opts.keep_going = true,
-            Flag(_) => return Err(Error::unsupported("mv option")),
+    const NAMES: &[&[u8]] = &[b"verbose", b"dry-run", b"force", b"sparse"];
+    let mut args = crate::options::Flags::with_dash_operand(args);
+    while let Some(arg) = args.next_with_end_of_options() {
+        let (flag, positive) = match arg {
             Operand(path) => {
-                opts.destination_dir = path.as_bytes().ends_with(b"/");
-                let name = Path::new(path);
-                paths.push(if name.is_absolute() {
-                    let relative = crate::ls_files::within(ctx.root()?, name)?;
-                    add::normalize(
-                        b"",
-                        if relative.as_os_str().is_empty() { b"." } else { relative.as_os_str().as_bytes() },
-                    )?
-                } else {
-                    add::normalize(&ctx.repo.layout.prefix, path.as_bytes())?
-                });
+                paths.push(path);
+                continue;
+            }
+            Flag(b"h" | b"--help" | b"--help-all") => return crate::help::usage(ctx.out, b"mv"),
+            Flag([b'-', b'-', long @ ..]) => {
+                let Some((name, positive)) = crate::options::long_option(long, NAMES)? else {
+                    return crate::help::usage_error(b"mv");
+                };
+                if long.contains(&b'=') {
+                    return crate::options::no_value(name, positive);
+                }
+                (name, positive)
+            }
+            Flag(short) => (short, true),
+        };
+        match flag {
+            b"f" | b"force" => opts.force = positive,
+            b"sparse" => opts.sparse = positive,
+            b"n" | b"dry-run" => opts.dry = positive,
+            b"v" | b"verbose" => opts.verbose = positive,
+            b"k" => opts.keep_going = true,
+            _ => {
+                eprintln!("error: unknown switch `{}'", String::from_utf8_lossy(flag));
+                return crate::help::usage_error(b"mv");
             }
         }
     }
     if paths.len() < 2 {
-        return Ok(ExitStatus::Usage);
+        return crate::help::usage_error(b"mv");
     }
+    opts.destination_dir = paths.last().is_some_and(|p| p.as_bytes().ends_with(b"/"));
+    let paths = paths.into_iter().map(|path| literal(ctx, path)).collect::<Result<Vec<_>>>()?;
     let (to, sources) = paths.split_last().ok_or_else(|| Error::invalid("missing destination"))?;
     match ctx.repo.layout.format {
         Format::Sha1 => moves::<Sha1>(ctx, &opts, sources, to),
         Format::Sha256 => moves::<Sha256>(ctx, &opts, sources, to),
     }
+}
+
+// Unlike add and rm, mv takes literal filenames, not pathspecs.
+fn literal(ctx: &Context<'_>, path: &OsStr) -> Result<Vec<u8>> {
+    if path.is_empty() {
+        return Err(Error::invalid("empty move path"));
+    }
+    let path = Path::new(path);
+    let name = if path.is_absolute() {
+        let relative = crate::ls_files::within(ctx.root()?, path)?;
+        crate::revision::prefix_path(b"", relative.as_os_str().as_bytes())?
+    } else {
+        crate::revision::prefix_path(&ctx.repo.layout.prefix, path.as_os_str().as_bytes())?
+    };
+    if !name.is_empty() {
+        fori_core::RepoPath::new(&name)?;
+    }
+    Ok(name)
 }
 
 fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>], to: &[u8]) -> Result<ExitStatus> {
@@ -399,6 +427,11 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         return Err(Error::invalid("source and destination are the same"));
     }
     let dst = work_path::destination(root, &dest, from)?;
+    if opts.dry && !directory {
+        ctx.out
+            .write_all(&[b"Checking rename of '".as_slice(), from, b"' to '", &dest, b"'\n"].concat())
+            .map_err(output_error)?;
+    }
     match fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) if s.st_dev == stat.st_dev && s.st_ino == stat.st_ino => {
             // A single directory entry can change its spelling. Two hard
@@ -414,8 +447,13 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         Ok(s)
             if !directory
                 && opts.force
-                && matches!(FileType::from_raw_mode(s.st_mode), FileType::RegularFile | FileType::Symlink) => {}
-        Ok(_) => return Err(Error::invalid("destination exists")),
+                && matches!(FileType::from_raw_mode(s.st_mode), FileType::RegularFile | FileType::Symlink) =>
+        {
+            if opts.verbose {
+                eprintln!("warning: overwriting '{}'", String::from_utf8_lossy(&dest));
+            }
+        }
+        Ok(_) => return Err(sparse::move_error("destination exists", from, &dest)),
         Err(Errno::NOENT) => (),
         Err(e) => return Err(Error::io("stat", dst.leaf, e.into())),
     }
@@ -485,11 +523,6 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         .is_some_and(|e| (e.flags.skip_worktree && !materialized) || e.mode == 0o160000)
     {
         return Err(Error::unsupported("move onto sparse entry or submodule"));
-    }
-    if opts.dry {
-        ctx.out
-            .write_all(&[b"Checking rename of '".as_slice(), from, b"' to '", &dest, b"'\n"].concat())
-            .map_err(output_error)?;
     }
     if opts.dry || opts.verbose {
         ctx.out.write_all(&[b"Renaming ".as_slice(), from, b" to ", &dest, b"\n"].concat()).map_err(output_error)?;

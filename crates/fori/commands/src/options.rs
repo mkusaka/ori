@@ -67,6 +67,12 @@ impl<'a> Flags<'a> {
     }
 }
 
+pub(super) fn no_value(name: &[u8], positive: bool) -> Result<ExitStatus> {
+    let prefix = if positive { "" } else { "no-" };
+    eprintln!("error: option `{prefix}{}' takes no value", String::from_utf8_lossy(name));
+    Ok(ExitStatus::Usage)
+}
+
 // Names are in option-table order and all accept --no- negation.
 pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<(&'static [u8], bool)>> {
     let name = arg.split(|&b| b == b'=').next().unwrap_or_default();
