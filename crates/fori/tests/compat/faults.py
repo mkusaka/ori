@@ -749,7 +749,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if counterpart:
             algorithm = opts.kind.split('-')[0]
             if not io_site:
-                return events, late_retry.state(r, algorithm)
+                return events, late_retry.state(r, algorithm, gc=writer == 'gc-full')
             if writer == 'import-checkpoint' and full:
                 if (not any(path == '../marks.lock' for _, _, path in events)
                         or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
@@ -930,7 +930,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 paired_stack = None
                 if late:
                     algorithm = opts.kind.split('-')[0]
-                    first = late_retry.state(r, algorithm)
+                    first = late_retry.state(r, algorithm, gc=writer == 'gc-full')
                     recovered = late_retry.maintenance(r, algorithm, first)
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
@@ -1075,8 +1075,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             images = (baseline, image) if cleanup else None
                             if merge_pair:
                                 images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)
-                            native = late_retry.Outcome(p.returncode, first, recovered, retry.returncode,
-                                                        late_retry.state(r, algorithm), images)
+                            end = late_retry.state(r, algorithm, gc=writer == 'gc-full')
+                            native = late_retry.Outcome(p.returncode, first, recovered, retry.returncode, end, images)
                             print('late counterpart', writer, io_site, 'Git', git_site, 'full', full, flush=True)
                             baseline = late_retry.compare(writer, baseline, reference, git, native, io_site, cleanup=cleanup)
                         if not paired_stack or writer != 'bisect-start':

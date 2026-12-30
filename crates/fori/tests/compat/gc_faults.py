@@ -1,6 +1,9 @@
 """Bind each GC fault to the last successful expiry manifest replacement."""
 import os
+import stat
+from types import SimpleNamespace
 
+import mixed_packs
 import retry_tables as tables
 import writers
 
@@ -70,6 +73,47 @@ def check_image(clean, actual, ranges):
         layers, _ = tables.gc(clean, ranges)
     if tables.members(actual) != tables.assemble(clean, layers) or actual['references'] != clean['references']:
         raise RuntimeError(('wrong expiry prefix', ranges, [t['range'] for t in tables.parts(actual)]))
+
+
+def outputs(repo, root, algorithm, image):
+    # GC can change storage without changing the set of readable objects.
+    # Keep drafts and unrelated files from the original snapshot. Compare
+    # complete packs by verified contents, not compression-dependent names.
+    if 'error' in image['objects']:
+        raise RuntimeError('unreadable GC object inventory')
+    layers = tables.members(image)
+    fields = {k: v for k, v in image.items() if k != 'references' and k not in layers}
+    objects = root/'.git/objects'
+    loose = sorted((p.parent.name + p.name, p.lstat().st_mode) for p in objects.glob('??/*'))
+    fields['loose objects'] = loose
+    directory = objects/'pack'
+    packs = list(directory.glob('pack-*.pack'))
+    listing = 'repo/.git/objects/info/packs'
+    if not packs:
+        if listing in fields:
+            raise RuntimeError('GC advertised a missing pack')
+        return fields
+    if len(packs) != 1:
+        raise RuntimeError(('unexpected GC pack count', len(packs)))
+    pack = packs[0]
+    idx, rev = pack.with_suffix('.idx'), pack.with_suffix('.rev')
+    modes = tuple(p.lstat().st_mode for p in (pack, idx, rev))
+    if not all(stat.S_ISREG(mode) for mode in modes):
+        raise RuntimeError('non-regular GC pack component')
+
+    def setup(*args, data=b''):
+        # verify-pack delegates to index-pack --verify, including the reverse index.
+        return repo.git(['-c', 'pack.writeReverseIndex=true', *args], data, cwd=root)
+
+    peer = SimpleNamespace(base=root.parent, algo=algorithm, setup=setup)
+    _, rows = mixed_packs.member(peer, idx.name)
+    fields['installed pack'] = modes, tuple(oid for oid, _ in rows)
+    if listing in fields:
+        mode, raw = fields[listing]
+        if raw != f'P {pack.name}\n\n'.encode():
+            raise RuntimeError('GC advertised the wrong pack')
+        fields[listing] = mode, fields['installed pack']
+    return fields
 
 
 class Expiry:

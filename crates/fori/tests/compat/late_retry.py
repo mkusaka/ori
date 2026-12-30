@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
+import gc_faults
 import retry_tables as tables
 import writers
 
@@ -102,9 +103,10 @@ class State:
     refs: dict
     layers: dict
     logs: bytes
+    outputs: dict | None = None
 
 
-def state(r, algorithm, base=None):
+def state(r, algorithm, base=None, *, gc=False):
     root = (base or r.base)/'repo'
     peer = SimpleNamespace(base=root.parent, dot=root/'.git')
     writers.check_locks(peer)
@@ -114,7 +116,8 @@ def state(r, algorithm, base=None):
     if 'error' in image['references']:
         raise RuntimeError(('failed late reference read', image['references']['error']))
     logs = r.git('reflog show --all --format=%gD:%H:%gs', cwd=root)
-    return State(image['references'], tables.members(image), logs)
+    outputs = gc_faults.outputs(r, root, algorithm, image) if gc else None
+    return State(image['references'], tables.members(image), logs, outputs)
 
 
 def maintenance(r, algorithm, first):
@@ -122,12 +125,15 @@ def maintenance(r, algorithm, first):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         root = shutil.copytree(r.root, base/'repo', symlinks=True)
-        if state(r, algorithm, base) != first:
+        gc = first.outputs is not None
+        if state(r, algorithm, base, gc=gc) != first:
             raise RuntimeError('late retry: changed maintenance input')
         p = r.run('pack-refs --auto', exe=r.exe, cwd=root)
         if p.returncode:
             raise RuntimeError(('late retry: failed maintenance', p.returncode, p.stderr[:200]))
-        after = state(r, algorithm, base)
+        after = state(r, algorithm, base, gc=gc)
+        if after.outputs != first.outputs:
+            raise RuntimeError('late retry: maintenance changed GC outputs')
         if (after.refs, after.logs) != (first.refs, first.logs):
             raise RuntimeError('late retry: maintenance changed references or ordered logs')
         return after
@@ -146,7 +152,7 @@ class Outcome:
 def counterpart(r, algorithm, result, args, data, env, writer):
     capture = writer in ('merge-pending', 'merge-driver') or (writer in ('commit-amend', 'pull') and not result.returncode)
     before = writers.retry_state(r, algorithm) if capture else None
-    first = state(r, algorithm)
+    first = state(r, algorithm, gc=writer == 'gc-full')
     recovered = maintenance(r, algorithm, first)
     path = r.root/'three'
     with path.open('rb') if writer == 'merge-pending' else nullcontext() as held:
@@ -156,7 +162,7 @@ def counterpart(r, algorithm, result, args, data, env, writer):
         if held:
             check_refusal(retry, path, held)
     images = (before, writers.retry_state(r, algorithm)) if capture else None
-    return Outcome(result.returncode, first, recovered, retry.returncode, state(r, algorithm), images)
+    return Outcome(result.returncode, first, recovered, retry.returncode, state(r, algorithm, gc=writer == 'gc-full'), images)
 
 
 def check_cleanup(site, result, clean, actual):
@@ -202,6 +208,16 @@ def compare(writer, clean, reference, git, native, site, *, cleanup=False):
         raise RuntimeError(('different uninterrupted transaction', writer, site))
     differences = [key for key in vars(git) if getattr(git, key) != getattr(native, key)]
     statuses = git.status, native.status, git.retry_status, native.retry_status
+    if writer == 'gc-full':
+        for stage in ('first', 'maintenance', 'retry'):
+            left, right = getattr(git, stage).outputs, getattr(native, stage).outputs
+            if left is None or right is None:
+                raise RuntimeError(('missing GC outputs', site, stage))
+            if left != right:
+                changed = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+                raise RuntimeError(('late Git counterpart differs', writer, site, differences, statuses, stage, changed))
+        if reference.outputs != git.retry.outputs:
+            raise RuntimeError(('GC retry changed uninterrupted outputs', site))
     if differences:
         raise RuntimeError(('late Git counterpart differs', writer, site, differences, statuses))
     if cleanup:
@@ -219,7 +235,7 @@ def compare(writer, clean, reference, git, native, site, *, cleanup=False):
     if writer == 'gc-full':
         end = tables.parts(git.first.layers)[-1]['range'][1]
         layers, _ = tables.gc(clean, [(1, 4), (5, end)])
-        recovered = State(git.first.refs, tables.assemble(clean, layers), git.first.logs)
+        recovered = State(git.first.refs, tables.assemble(clean, layers), git.first.logs, git.first.outputs)
     else:
         recovered = reference
     if git.maintenance != recovered:

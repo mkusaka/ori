@@ -101,6 +101,37 @@ class Expiry(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'wrong server information'):
             recovery.stopped(proc, site, phase, self.initial, actual, clean)
 
+    def test_matching_gc_refs_do_not_authorize_other_output_changes(self):
+        from dataclasses import replace
+        import late_retry as late
+        layers = tables.members(self.clean)
+        _, retry = tables.gc(self.clean, ((1, 4), (5, 7)))
+        reference = late.State({}, layers, b'', {'graph': b'complete'})
+        first = replace(reference, outputs={'pack': b'draft'})
+        end = replace(reference, layers=tables.assemble(self.clean, retry))
+        good = late.Outcome(128, first, first, 0, end)
+
+        def compare(git, native):
+            return late.compare('gc-full', self.clean, reference, git, native, ('write', 31, 'graph', errno.ENOSPC))
+
+        self.assertEqual(tables.members(compare(good, good)), end.layers)
+        for stage in ('first', 'maintenance', 'retry'):
+            for outputs in (None, {}, {'unrelated': b'changed'}):
+                changed = replace(getattr(good, stage), outputs=outputs)
+                damaged = replace(good, **{stage: changed})
+                with self.subTest(stage=stage, outputs=outputs), self.assertRaisesRegex(RuntimeError, stage):
+                    compare(damaged, good)
+                with self.assertRaisesRegex(RuntimeError, stage):
+                    compare(good, damaged)
+        # Agreement on a damaged retry or on maintenance changing a non-table
+        # file is insufficient even when every reference record matches.
+        damaged = replace(good, retry=replace(end, outputs={}))
+        with self.assertRaisesRegex(RuntimeError, 'uninterrupted outputs'):
+            compare(damaged, damaged)
+        damaged = replace(good, maintenance=reference)
+        with self.assertRaisesRegex(RuntimeError, 'maintenance did not recover'):
+            compare(damaged, damaged)
+
     def test_only_list_writes_in_the_same_phase_can_share_a_git_injection(self):
         import gc_recovery as recovery
         draft = 'write', 8, gc.TMP
