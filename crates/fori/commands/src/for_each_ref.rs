@@ -13,6 +13,7 @@ use fori_refs::{Peel, RefName, RefPage, RefRow};
 use fori_repo::Pattern;
 use format::Atom;
 use object::Objects;
+pub(crate) use push::Selectors;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(super) struct Sort<'a> {

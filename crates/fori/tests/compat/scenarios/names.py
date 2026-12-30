@@ -2184,6 +2184,101 @@ def fork_shorthand(r):
     yield step('config', '--get-regexp', '^branch\\.')
 
 
+def fork_push(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    for name in ('main', 'other'):
+        r.setup('update-ref', 'refs/remotes/team/' + name, 'HEAD')
+        r.setup('branch', '--track', 'on-' + name, 'team/' + name)
+    r.setup('config', 'push.default', 'current')
+    r.setup('checkout', '-qb', 'other')
+    r.setup('checkout', '-q', 'main')
+    for spec in ('@{p}', 'HEAD@{push}', 'main@{PUSH}', '@@{push}', '@{-1}@{p}', 'other@{push}'):
+        yield step('branch', '--forked=' + spec, '--format=%(refname) %(upstream)')
+        yield step('branch', '--dry-run', '--delete-merged=' + spec)
+    yield step('branch', '--forked=@{push}', '--forked=@{-1}@{p}')
+    yield step('branch', '--delete-merged=@{-1}@{push}')
+    yield step('show-ref', '--verify', 'refs/heads/on-main')
+    yield step('branch', '--delete-merged=@{p}')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
+def fork_previous(r):
+    seed(r)
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('checkout', '-qb', 'other', '--track', 'main')
+    r.setup('checkout', '-q', 'main')
+    r.setup('config', 'push.default', 'upstream')
+    for spec in ('@{-+2}', '@{- 2}', '@{-01}@{u}', '@{-+1}@{upstream}', '@{- 1}@{push}',
+                 '@{-0}@{p}', '@{-1 }@{p}', '@{-99}@{p}'):
+        yield step('branch', '--forked', spec)
+        yield step('branch', '--dry-run', '--delete-merged', spec)
+    yield step('branch', '--delete-merged=@{-1}@{p}', 'local')
+    yield step('show-ref', '--verify', 'refs/heads/other')
+
+
+def fork_push_policy(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('remote', 'add', 'publish', '../publish')
+    for remote in ('team', 'publish'):
+        r.setup('update-ref', 'refs/remotes/' + remote + '/main', 'HEAD')
+        r.setup('branch', '--track', remote + '-child', remote + '/main')
+    r.setup('config', 'branch.main.remote', 'team')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    for cfg in ('remote.pushDefault=publish', 'branch.main.pushRemote=../publish', 'branch.main.pushRemote=publish',
+                'push.default=matching', 'push.default=simple', 'push.default=tracking'):
+        yield step('-c', cfg, 'branch', '--forked=@{push}')
+    r.setup('config', 'branch.main.pushRemote', 'publish')
+    yield step('-c', 'push.default=upstream', 'branch', '--forked=@{push}')
+    yield step('-c', 'push.default=nothing', '-c', 'remote.publish.mirror=true', 'branch', '--forked=@{push}')
+    yield step('-c', 'remote.publish.push=refs/heads/*:refs/heads/*', 'branch', '--forked=@{p}')
+    yield step('-c', 'remote.publish.push=refs/heads/main:refs/heads/main', 'branch', '--delete-merged=@{push}')
+    yield step('show-ref', '--verify', 'refs/heads/team-child')
+    yield step('-c', 'push.default=upstream', 'branch', '--delete-merged=@{p}', 'team-child')
+
+
+def fork_push_order(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('config', 'push.default', 'current')
+    r.setup('update-ref', 'refs/remotes/team/main', 'HEAD')
+    r.setup('update-ref', 'refs/remotes/team/other', 'HEAD')
+    r.setup('branch', '--track', 'topic', 'team/main')
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('branch', 'other')
+    r.setup('config', 'branch.other.pushRemote', '../team')
+    for specs in (('local@{u}', '@{p}'), ('other@{p}', '@{push}'), ('topic@{u}', '@{p}'),
+                  ('@{p}', 'local@{u}', 'HEAD@{push}')):
+        yield step('branch', *('--forked=' + spec for spec in specs))
+        yield step('branch', '--dry-run', *('--delete-merged=' + spec for spec in specs))
+    yield step('branch', '--delete-merged=local@{u}', '--delete-merged=@{p}')
+    yield step('show-ref', '--verify', 'refs/heads/topic', 'refs/heads/local')
+    yield step('branch', '--delete-merged=@{p}', '--delete-merged=local@{u}', '--delete-merged=main@{push}')
+
+
+def fork_push_errors(r):
+    seed(r)
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('update-ref', 'refs/remotes/team/main', 'HEAD')
+    r.setup('branch', '--track', 'topic', 'team/main')
+    for spec in ('@{p}', 'missing@{push}', 'local@{p}', 'topic@{push}'):
+        yield step('branch', '--forked=' + spec, '--bad')
+        yield step('branch', '--delete-merged=' + spec)
+    for cfg in ('push.default=nothing', 'remote.team.push=refs/heads/other:refs/heads/main',
+                'branch.main.pushRemote=missing', 'remote.team.push=refs/heads/main:refs/heads/absent'):
+        yield step('-c', cfg, 'branch', '--forked=@{push}')
+        yield step('-c', cfg, 'branch', '--delete-merged=@{push}')
+    for spec in ('main@{push}@{u}', 'topic@{u}@{push}', 'local@{p}extra', 'main:part@{push}'):
+        yield step('branch', '--forked=' + spec)
+        yield step('branch', '--delete-merged=' + spec)
+    yield step('show-ref', '--verify', 'refs/heads/topic', 'refs/heads/local')
+    r.setup('checkout', '-q', '--detach')
+    yield step('branch', '--forked=@{push}')
+    yield step('branch', '--delete-merged=HEAD@{p}')
+
+
 def fork_validation(r):
     seed(r)
     r.setup('branch', '--track', 'topic', 'main')
@@ -3330,6 +3425,11 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.push-mappings': push_mappings,
          'names.push-upstreams': push_upstreams,
          'names.fork-shorthand': fork_shorthand,
+         'names.fork-push': fork_push,
+         'names.fork-previous': fork_previous,
+         'names.fork-push-policy': fork_push_policy,
+         'names.fork-push-errors': fork_push_errors,
+         'names.fork-push-order': fork_push_order,
          'names.fork-validation': fork_validation,
          'names.branch-writer-scope': branch_writer_scope,
          'names.fork-patterns': fork_patterns,

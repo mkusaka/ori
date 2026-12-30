@@ -44,7 +44,7 @@ pub(super) fn run<H: HashKind>(
     let resolve = |tracking: &[for_each_ref::tracking::Tracking<'_>]| -> Result<List> {
         let mut forks = Forks::default();
         for spec in &opts.merged {
-            forks.add(config, store, tracking, spec)?;
+            forks.add(&ctx.repo, store, tracking, spec)?;
         }
         let mut filter = List::default();
         filter.fork(&forks, tracking);

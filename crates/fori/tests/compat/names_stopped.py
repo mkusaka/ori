@@ -2340,6 +2340,7 @@ def deletion_config(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     ordinary = 'branch -d topic twin'
     bulk = 'branch --delete-merged main'
+    push = 'branch --delete-merged=@{p}'
     for case, command, peer in (
         ('merge', ordinary, 'config branch.topic.merge refs/heads/older'),
         ('remote', ordinary, 'config branch.topic.remote team'),
@@ -2350,6 +2351,10 @@ def deletion_config(base, trace, table, algorithm):
         ('worktree', ordinary, 'config --worktree branch.topic.merge refs/heads/older'),
         ('force', 'branch -D topic twin', 'config branch.topic.description peer'),
         ('veto', bulk, 'config branch.topic.deleteMerged false'),
+        ('push-default', push, 'config push.default nothing'),
+        ('push-implicit', push, 'config remote.second.url ../second'),
+        ('push-branch', push, 'config branch.main.pushRemote second'),
+        ('push-head', push, 'symbolic-ref HEAD refs/heads/survivor'),
         ('dependent', bulk, 'config branch.survivor.merge refs/heads/topic'),
         ('unset', bulk, 'config --unset branch.twin.merge'),
         ('unrelated', ordinary, 'config branch.survivor.description peer'),
@@ -2379,6 +2384,9 @@ def deletion_config(base, trace, table, algorithm):
             else:
                 r.git('config extensions.worktreeConfig true')
                 r.git('config --worktree branch.topic.merge refs/heads/main')
+        if command == push:
+            r.git('config push.default current')
+            r.git('config remote.team.fetch refs/heads/main:refs/heads/main')
         if case == 'dependent':
             r.git('config branch.survivor.remote .')
         late = case.startswith('late-')
@@ -2394,6 +2402,8 @@ def deletion_config(base, trace, table, algorithm):
         status = r.overlap(command, 'create config.lock' if late else gate, peer, pause_candidate=True,
                            success=(success, True), receipt=lambda: saved.append(state()))
         check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors))
+        if case == 'push-head':
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/survivor', case)
         if success:
             check(r.git('config branch.survivor.description') == b'peer', case)
             check(r.run('config --get-regexp ^branch[.](topic|twin)[.]').returncode == 1, case)

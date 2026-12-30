@@ -8,10 +8,17 @@ fn entries<'a>(
     selected: &'a BTreeSet<Vec<u8>>,
     tracking: bool,
     dependents: bool,
+    push: bool,
 ) -> impl Iterator<Item = (Scope, Option<&'a std::path::Path>, &'a [u8], Option<&'a [u8]>)> {
     config.entries().filter_map(move |(source, key, value)| {
         let section = key.rsplitn(2, |&b| b == b'.').nth(1)?;
+        // Even a new remote can change the implicit destination of a push mark.
         let relevant = selected.contains(section)
+            || push
+                && (key == b"push.default"
+                    || key.starts_with(b"remote.")
+                    || key.starts_with(b"url.")
+                    || key.starts_with(b"branch.") && key.ends_with(b".pushremote"))
             || tracking
                 && (key == b"core.warnambiguousrefs"
                     || key.starts_with(b"remote.")
@@ -43,6 +50,7 @@ pub(super) fn publish<H: HashKind>(
         || opts.names.iter().any(|name| super::upstream_mark(name).is_some())
         || !opts.remote && !opts.force && selected.contains(b"branch.HEAD".as_slice());
     let tracking = dependents || !opts.remote && !opts.force;
+    let push = opts.merged.iter().any(|spec| crate::branch::push_mark(spec).is_some());
     let deleted = refs::delete_names(ctx, store, names, || {
         // Re-expand includes and worktree config after the prepared hook, not once per branch.
         let options = DiscoverOptions {
@@ -54,11 +62,12 @@ pub(super) fn publish<H: HashKind>(
         if fresh.layout.ref_dirs() != layout.ref_dirs()
             || fresh.layout.ref_storage != layout.ref_storage
             || fresh.layout.format != layout.format
-            || !entries(expected, &selected, tracking, dependents).eq(entries(
+            || !entries(expected, &selected, tracking, dependents, push).eq(entries(
                 &fresh.config,
                 &selected,
                 tracking,
                 dependents,
+                push,
             ))
         {
             return Err(Error::invalid("branch configuration changed during deletion"));

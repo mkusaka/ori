@@ -4,9 +4,33 @@ use crate::transfer::{
     config,
     refspec::{Mode, Spec},
 };
-use fori_core::Result;
+use fori_core::{Error, Result};
 use fori_repo::{Config, Layout};
 use std::collections::BTreeMap;
+
+// A fresh pass is required under the branch locks, including the remote defaults.
+pub(crate) struct Selectors<'a> {
+    mappings: Push<'a>,
+    destinations: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl<'a> Selectors<'a> {
+    pub(crate) fn read(repo: &'a fori_repo::Repository) -> Result<Self> {
+        Ok(Self { mappings: Push::read(&repo.config, &repo.layout)?, destinations: BTreeMap::new() })
+    }
+
+    pub(crate) fn register(&mut self, remote: &'a [u8]) {
+        self.mappings.register(remote);
+    }
+
+    pub(crate) fn target<'b>(&mut self, branch: &[u8], upstream: impl FnOnce() -> Result<&'b [u8]>) -> Result<&[u8]> {
+        use std::collections::btree_map::Entry;
+        Ok(match self.destinations.entry(branch.to_vec()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(self.mappings.selector(branch, upstream)?),
+        })
+    }
+}
 
 #[derive(Default)]
 struct Branch<'a> {
@@ -26,7 +50,7 @@ pub(crate) struct Push<'a> {
     branches: BTreeMap<&'a [u8], Branch<'a>>,
     remotes: BTreeMap<&'a [u8], Remote<'a>>,
     aliases: BTreeMap<&'a [u8], Option<&'a [u8]>>,
-    implicit: &'a [u8],
+    implicit: Option<&'a [u8]>,
 }
 
 impl<'a> Push<'a> {
@@ -74,8 +98,9 @@ impl<'a> Push<'a> {
             }
         }
         let implicit = match remotes.first_key_value() {
-            Some((&name, _)) if remotes.len() == 1 => name,
-            _ => b"origin",
+            None => None,
+            Some((&name, _)) if remotes.len() == 1 => Some(name),
+            _ => Some(b"origin".as_slice()),
         };
         Ok(Self { config, branches, remotes, aliases: BTreeMap::new(), implicit })
     }
@@ -101,31 +126,73 @@ impl<'a> Push<'a> {
         upstream: Option<&Tracking<'_>>,
         arg: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        self.resolve(branch, full, Some(arg), || Ok(upstream.map(|row| row.target.as_slice())))
+    }
+
+    // Git registers previously unnamed remotes (including '.') as selectors
+    // encounter them. The second distinct remote ends the sole-remote default.
+    fn register(&mut self, name: &'a [u8]) {
+        self.implicit = Some(match self.implicit {
+            Some(prior) if prior != name => b"origin",
+            _ => name,
+        });
+    }
+
+    fn selector<'b>(&mut self, branch: &[u8], upstream: impl FnOnce() -> Result<&'b [u8]>) -> Result<Vec<u8>> {
+        let full = [b"refs/heads/".as_slice(), branch].concat();
+        self.resolve(branch, &full, None, || upstream().map(Some))?
+            .ok_or_else(|| Error::invalid("missing push destination"))
+    }
+
+    // Display fields leave unresolved destinations blank. Branch selectors must
+    // diagnose the reason, and consult the upstream only if the policy needs it.
+    fn resolve<'b>(
+        &mut self,
+        branch: &[u8],
+        full: &[u8],
+        field: Option<&[u8]>,
+        upstream: impl FnOnce() -> Result<Option<&'b [u8]>>,
+    ) -> Result<Option<Vec<u8>>> {
         let settings = self.branches.get(branch);
         let fetch = settings.and_then(|b| b.remote);
         let explicit = settings.and_then(|b| b.push).or_else(|| self.config.get("remote.pushdefault")).or(fetch);
-        if arg == b"remotename" {
+        if field == Some(b"remotename") {
             return Ok(explicit.map(<[u8]>::to_vec));
         }
-        let name = explicit.unwrap_or(self.implicit);
+        let name = explicit.or(self.implicit).unwrap_or(b"origin");
+        if field.is_none() {
+            self.register(name);
+        }
         let remote = self.remotes.get(name);
         let push = remote.and_then(|r| r.push.as_ref());
         let mapped = push.and_then(|map| map.lookup(full));
-        if arg == b"remoteref" {
+        if field == Some(b"remoteref") {
             return Ok(mapped);
         }
         let mut simple = None;
         let dest = if push.is_some() {
-            let Some(dst) = &mapped else { return Ok(None) };
+            let Some(dst) = &mapped else {
+                if field.is_some() {
+                    return Ok(None);
+                }
+                return Err(Error::invalid(format!(
+                    "push refspecs for '{}' do not include '{}'",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(branch)
+                )));
+            };
             dst.as_slice()
         } else {
             if !remote.is_some_and(|r| r.mirror) {
                 match self.config.get("push.default").unwrap_or(b"simple") {
+                    b"nothing" if field.is_none() => {
+                        return Err(Error::invalid("push has no destination (push.default is 'nothing')"));
+                    }
                     b"nothing" => return Ok(None),
-                    b"upstream" | b"tracking" => return Ok(upstream.map(|row| row.target.clone())),
-                    b"simple" if name == fetch.unwrap_or(self.implicit) => {
-                        let Some(row) = upstream else { return Ok(None) };
-                        simple = Some(&row.target);
+                    b"upstream" | b"tracking" => return Ok(upstream()?.map(<[u8]>::to_vec)),
+                    b"simple" if name == fetch.or(self.implicit).unwrap_or(b"origin") => {
+                        let Some(target) = upstream()? else { return Ok(None) };
+                        simple = Some(target);
                     }
                     _ => (),
                 }
@@ -134,15 +201,27 @@ impl<'a> Push<'a> {
         };
         // A URL can borrow a unique remote's fetch mapping, not its push policy.
         let tracking = if remote.is_some() {
-            remote
+            name
         } else {
             let alias = match self.aliases.entry(name) {
                 std::collections::btree_map::Entry::Occupied(e) => *e.get(),
                 std::collections::btree_map::Entry::Vacant(e) => *e.insert(config::push_tracking(self.config, name)?),
             };
-            alias.and_then(|alias| self.remotes.get(alias))
+            alias.unwrap_or(name)
         };
-        let target = tracking.and_then(|r| r.fetch.lookup(dest));
+        let target = self.remotes.get(tracking).and_then(|r| r.fetch.lookup(dest));
+        if field.is_none() {
+            let Some(target) = &target else {
+                return Err(Error::invalid(format!(
+                    "push destination '{}' on remote '{}' has no local tracking branch",
+                    String::from_utf8_lossy(dest),
+                    String::from_utf8_lossy(tracking)
+                )));
+            };
+            if simple.is_some_and(|up| up != target) {
+                return Err(Error::invalid("cannot resolve 'simple' push to a single destination"));
+            }
+        }
         Ok(target.filter(|target| simple.is_none_or(|up| up == target)))
     }
 }
