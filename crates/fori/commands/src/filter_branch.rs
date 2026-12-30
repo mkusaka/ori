@@ -9,7 +9,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_history::{Commit, Options, Order};
-use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, time::Instant};
 mod state;
 mod tags;
@@ -165,52 +165,40 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if ctx.repo.config.get("i18n.commitencoding").is_some() {
         return Err(Error::refused("filter-branch with i18n.commitEncoding"));
     }
-    if layout.worktree.is_some() {
-        // git-sh-setup's require_clean_work_tree checks the two layers
-        // independently, even when the worktree matches HEAD again.
-        let head = if filter.all {
-            match layout.format {
-                Format::Sha1 => checkout_tree::<Sha1>(ctx, &ctx.objects()?)?.to_string(),
-                Format::Sha256 => checkout_tree::<Sha256>(ctx, &ctx.objects()?)?.to_string(),
-            }
-        } else {
-            "HEAD".to_owned()
-        };
-        let mut changed = |args: &[&str]| -> Result<bool> {
-            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-            Ok(diff_tree::capture_diff(ctx, &args, &mut Vec::new())? != ExitStatus::Success)
-        };
-        let unstaged = changed(&["--quiet", "--ignore-submodules", "--"])?;
-        let staged = changed(&["--cached", "--quiet", "--ignore-submodules", &head, "--"])?;
-        if unstaged || staged {
-            match ctx.repo.layout.format {
-                Format::Sha1 => report_conflicts::<Sha1>(ctx)?,
-                Format::Sha256 => report_conflicts::<Sha256>(ctx)?,
-            }
-        }
-        if unstaged {
-            eprintln!("Cannot rewrite branches: You have unstaged changes.");
-        }
-        if staged {
-            if unstaged {
-                eprintln!("Additionally, your index contains uncommitted changes.");
-            } else {
-                eprintln!("Cannot rewrite branches: Your index contains uncommitted changes.");
-            }
-        }
-        if unstaged || staged {
-            return Ok(ExitStatus::Failure);
-        }
-    }
-    match ctx.repo.layout.format {
+    match layout.format {
         Format::Sha1 => rewrite::<Sha1>(ctx, filter),
         Format::Sha256 => rewrite::<Sha256>(ctx, filter),
     }
 }
 
+fn clean<H: HashKind>(ctx: &mut Context<'_>, all: bool, base: &Snapshot<H>) -> Result<bool> {
+    // git-sh-setup's require_clean_work_tree checks the two layers
+    // independently, even when the worktree matches HEAD again.
+    let head = if all { checkout_tree::<H>(ctx, &ctx.objects()?)?.to_string() } else { "HEAD".to_owned() };
+    let mut changed = |args: &[&str]| -> Result<bool> {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        Ok(diff_tree::capture_diff(ctx, &args, &mut Vec::new())? != ExitStatus::Success)
+    };
+    let unstaged = changed(&["--quiet", "--ignore-submodules", "--"])?;
+    let staged = changed(&["--cached", "--quiet", "--ignore-submodules", &head, "--"])?;
+    if unstaged || staged {
+        report_conflicts(ctx, base)?;
+    }
+    if unstaged {
+        eprintln!("Cannot rewrite branches: You have unstaged changes.");
+    }
+    if staged {
+        if unstaged {
+            eprintln!("Additionally, your index contains uncommitted changes.");
+        } else {
+            eprintln!("Cannot rewrite branches: Your index contains uncommitted changes.");
+        }
+    }
+    Ok(!unstaged && !staged)
+}
+
 // The quiet refresh in require_clean_work_tree still reports unmerged paths.
-fn report_conflicts<H: HashKind>(ctx: &mut Context<'_>) -> Result<()> {
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+fn report_conflicts<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>) -> Result<()> {
     let mut previous = None;
     for slot in base.index.conflicts() {
         let path = base.index.path(slot)?;
@@ -335,8 +323,32 @@ impl Filter<'_> {
     }
 }
 
+// Check the whole plan after user filters, before consuming any old backups.
+// Each publication still checks its own expectation under the backend lock.
+fn check_edit<H: HashKind>(refs: &dyn RefStore<H>, edit: &Edit<'_, H>) -> Result<()> {
+    match (edit.expected, refs.read(edit.name)?) {
+        (Expected::Direct(old), Some(Target::Direct(id, _))) if old == id => Ok(()),
+        (Expected::Missing, None) => Ok(()),
+        _ => Err(Error::invalid(format!(
+            "reference changed during filter-branch: {}",
+            String::from_utf8_lossy(edit.name.as_bytes())
+        ))),
+    }
+}
+
 fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<ExitStatus> {
     let refs = refs::store::<H>(ctx)?;
+    let head_ref = RefName::new(b"HEAD")?;
+    let original_head = refs.read(head_ref)?;
+    let head = fori_refs::Resolved::follow(head_ref, original_head.clone(), |name| refs.read(name))?;
+    // Pin the index before either clean check. A later read might adopt a peer's staged files.
+    let base =
+        ctx.repo.layout.worktree.as_ref().map(|_| Snapshot::<H>::read(&ctx.repo.layout.index_file)).transpose()?;
+    if let Some(base) = &base
+        && !clean(ctx, filter.all, base)?
+    {
+        return Ok(ExitStatus::Failure);
+    }
     let mut targets = Vec::new();
     let mut tips = Vec::new();
     let mut negative = Vec::new();
@@ -390,7 +402,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             target
         };
         let name = match target {
-            b"HEAD" => refs.resolve(RefName::new(b"HEAD")?)?.name,
+            b"HEAD" => head.name.clone(),
             full if full.starts_with(b"refs/") => full.to_vec(),
             short => {
                 if refs.resolve(RefName::qualified(&[b"refs/tags/".as_slice(), short].concat())?)?.id.is_some() {
@@ -448,10 +460,10 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
     if tips.iter().any(|tip| !ids.contains(tip)) {
         return Err(Error::refused("filter-branch excluded tip"));
     }
-    if ctx.repo.layout.worktree.is_some()
+    let may_checkout = !filter.scripts.is_empty() || filter.subdir.is_some() || filter.paths.is_some();
+    if let Some(base) = &base
         && (filter.subdir.is_some() || filter.scripts.iter().any(|(k, _)| matches!(*k, "tree_filter" | "index_filter")))
     {
-        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let mut cursor = base.index.cursor();
         while let Some(entry) = cursor.advance()? {
             if entry.mode == 0o160000 {
@@ -460,8 +472,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         }
     }
     if (!filter.scripts.is_empty() || filter.tags.is_some() || filter.state.is_some())
-        && ctx.repo.layout.worktree.is_some()
-        && Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index.extension(b"REUC").is_some()
+        && base.as_ref().is_some_and(|base| base.index.extension(b"REUC").is_some())
     {
         return Err(Error::refused("filter-branch with resolve-undo"));
     }
@@ -472,7 +483,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         let resolved = refs.resolve(name)?;
         if resolved.name != name.as_bytes()
             || targets.iter().any(|(key, _, _)| key == &resolved.name)
-            || refs.resolve(RefName::new(b"HEAD")?)?.name == resolved.name
+            || head.name == resolved.name
         {
             return Err(Error::invalid("state branch overlaps target"));
         }
@@ -647,8 +658,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         progress.extend_from_slice(format!("\rRewrite {id} {timing}    ").as_bytes());
     }
     progress.push(b'\n');
-    let head = refs.resolve(RefName::new(b"HEAD")?)?.name;
-    let mut checkout = false;
+    let mut checkout = None;
     let mut edits = Vec::new();
     for (key, id) in &obsolete {
         edits.push(Edit {
@@ -667,10 +677,12 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             eprintln!("WARNING: Ref '{label}' is unchanged");
             continue;
         }
-        if new.is_none() && (*name == head || filter.subdir.is_some() || !filter.prune) {
+        if new.is_none() && (*name == head.name || filter.subdir.is_some() || !filter.prune) {
             return Err(Error::invalid("no commits remain for target"));
         }
-        checkout |= *name == head;
+        if *name == head.name && may_checkout && base.is_some() {
+            checkout = new;
+        }
         let action = if new.is_some() { "rewritten" } else { "deleted" };
         writeln!(progress, "Ref '{label}' was {action}").map_err(output_error)?;
         let branch = Edit {
@@ -712,17 +724,43 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
     let changed = !edits.is_empty() || !rewrites.is_empty();
     // The final read-tree -u -m HEAD drops resolve-undo even when the
     // selected ref is unchanged. Never hold the index across ref hooks.
-    if ctx.repo.layout.worktree.is_some() {
-        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        let undo = base.index.extension(b"REUC").is_some();
-        if undo && changed {
+    let check_checkout = |expected| -> Result<()> {
+        let live = refs::store::<H>(ctx)?;
+        let raw = live.read(head_ref)?;
+        if raw != original_head {
+            return Err(Error::invalid("HEAD changed during filter-branch"));
+        }
+        let current = fori_refs::Resolved::follow(head_ref, raw, |name| live.read(name))?;
+        if current.name != head.name || current.id != expected {
+            return Err(Error::invalid("HEAD changed during filter-branch"));
+        }
+        if base.as_ref().is_some_and(|base| !base.unchanged(&ctx.repo.layout.index_file)) {
+            return Err(Error::invalid("index changed during filter-branch"));
+        }
+        Ok(())
+    };
+    let undo = base.as_ref().is_some_and(|base| base.index.extension(b"REUC").is_some());
+    if changed {
+        if undo {
             return Err(Error::refused("filter-branch ref rewrite with resolve-undo (REUC)"));
         }
-        if !changed {
-            refresh(ctx, &objects, base, undo)?;
+        if !filter.scripts.is_empty()
+            || filter.tags.is_some()
+            || !obsolete.is_empty()
+            || edits.len() + rewrites.len() > 1
+        {
+            let live = refs::store::<H>(ctx)?;
+            for edit in &edits {
+                check_edit(&*live, edit)?;
+            }
+            let removed: std::collections::BTreeSet<_> = obsolete.iter().map(|(key, _)| key.as_slice()).collect();
+            for (branch, backup, _) in &rewrites {
+                check_edit(&*live, branch)?;
+                if !removed.contains(backup.name.as_bytes()) {
+                    check_edit(&*live, backup)?;
+                }
+            }
         }
-    }
-    if changed {
         let actor = ctx.repo.config.committer()?;
         refs::log_policy(ctx)?;
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -731,6 +769,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         for bytes in pending {
             objects.write(ObjectKind::Commit, &bytes)?;
         }
+        check_checkout(head.id)?;
         let publish = |batch: &[Edit<'_, H>]| refs::publish_as(ctx, &*refs, batch, &actor);
         let (removals, remaining) = edits.split_at(obsolete.len());
         for edit in removals {
@@ -795,14 +834,18 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             publish(std::slice::from_ref(edit))?;
         }
     }
-    if (scratch.is_some() || filter.subdir.is_some() || filter.paths.is_some())
-        && checkout
-        && ctx.repo.layout.worktree.is_some()
-    {
-        let args = ["-u", "-m", "HEAD"].map(OsString::from);
+    if let Some(id) = checkout {
+        // A committed hook can change HEAD or stage files after the ref update.
+        check_checkout(Some(id))?;
+        let args = [OsString::from("-u"), OsString::from("-m"), OsString::from(id.to_string())];
         let status = crate::read_tree::run(ctx, &args)?;
         if status != ExitStatus::Success {
             return Ok(status);
+        }
+    } else if !changed {
+        check_checkout(head.id)?;
+        if let Some(base) = base {
+            refresh(ctx, &objects, base, undo)?;
         }
     }
     ctx.out.write_all(&progress).map_err(output_error)?;

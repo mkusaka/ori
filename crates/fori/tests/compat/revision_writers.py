@@ -329,6 +329,97 @@ def filter_peers(git, fori, kind):
         print(kind, 'filter preserved peer branch, backup, state and both tag destinations')
 
 
+def filter_checkout(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    # The filters have their own index. Simulate a concurrent writer using the
+    # original checkout, both before ref publication and inside a committed hook.
+    for phase in ('filter', 'committed'):
+        for change in ('stage', 'head'):
+            with tempfile.TemporaryDirectory() as directory:
+                r = Repo(Path(directory), git, kind)
+                seed(r)
+                r.env.update(FILTER_BRANCH_SQUELCH_WARNING='1', CLIENT=str(fori), ROOT=str(r.root))
+                name = r.setup('symbolic-ref', 'HEAD').strip().decode()
+                old = r.setup('rev-parse', 'HEAD').strip()
+                r.setup('branch', 'peer')
+                backup = 'refs/original/' + name
+                admin = r.root / '.git'
+                peer = ('unset GIT_INDEX_FILE GIT_WORK_TREE GIT_DIR; cd "$ROOT" || exit 1; '
+                        'export GIT_DIR="$ROOT/.git"; ')
+                if change == 'stage':
+                    peer += ('echo staged >a && "$CLIENT" add a && '
+                             'cp .git/index "$HOME/staged" || exit 1')
+                else:
+                    peer += ('"$CLIENT" -c core.hooksPath=disabled symbolic-ref HEAD refs/heads/peer '
+                             '|| exit 1')
+                script = 'echo rewritten'
+                if phase == 'filter':
+                    script = peer + '; ' + script
+                else:
+                    hook = admin / 'hooks/reference-transaction'
+                    hook.parent.mkdir(exist_ok=True)
+                    hook.write_text('#!/bin/sh\n[ "$1" = committed ] || exit 0\n'
+                                    'test ! -f "$HOME/ran" || exit 0\n'
+                                    'echo ran >"$HOME/ran"\n' + peer + '\n')
+                    hook.chmod(0o755)
+                code, _, err = r.call(fori, ['filter-branch', '--msg-filter', script, 'HEAD'])
+                assert code == 128 and b'changed during filter-branch' in err, (phase, change, code, err)
+                if change == 'stage':
+                    assert (admin / 'index').read_bytes() == (r.base / 'staged').read_bytes()
+                    assert r.setup('show', ':a') == (r.root / 'a').read_bytes() == b'staged\n'
+                else:
+                    assert r.setup('symbolic-ref', 'HEAD').strip() == b'refs/heads/peer'
+                assert r.setup('rev-parse', 'peer').strip() == old
+                if phase == 'filter':
+                    assert r.setup('rev-parse', name).strip() == old and not r.setup('for-each-ref', backup)
+                else:
+                    assert r.setup('rev-parse', name).strip() != old
+                    assert r.setup('rev-parse', backup).strip() == old
+                assert not (admin / 'index.lock').exists() and not list(admin.glob('.fori-stage-*'))
+                r.setup('fsck', '--strict')
+    print(kind, 'filter and committed hook preserved peer HEAD and staged checkout')
+
+
+def filter_plan(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    # A late conflict must not consume an unrelated forced backup or rewrite
+    # an earlier branch before checking the remaining targets.
+    for slot in ('branch', 'backup', 'obsolete', 'tag', 'state'):
+        with tempfile.TemporaryDirectory() as directory:
+            r = Repo(Path(directory), git, kind)
+            seed(r)
+            r.env.update(FILTER_BRANCH_SQUELCH_WARNING='1', CLIENT=str(fori))
+            old = r.setup('rev-parse', 'HEAD').strip()
+            for name in ('one', 'two', 'peer'):
+                r.setup('branch', name)
+            kept = 'refs/original/first'
+            r.setup('update-ref', kept, old.decode())
+            victim = dict(branch='refs/heads/two', backup='refs/original/refs/heads/two',
+                          obsolete='refs/original/last', tag='refs/tags/moved', state='refs/state')[slot]
+            if slot == 'obsolete':
+                r.setup('update-ref', victim, old.decode())
+            peer = f'"$CLIENT" symbolic-ref {victim} refs/heads/peer || exit 1; '
+            args = ['filter-branch', '-f', '--msg-filter', peer + 'echo rewritten']
+            if slot == 'state':
+                args.extend(['--state-branch', victim])
+            if slot == 'tag':
+                r.setup('tag', 'source')
+                args[-1] = 'echo rewritten'
+                args.extend(['--tag-name-filter', peer + 'echo moved'])
+            code, _, err = r.call(fori, [*args, '--', 'one', 'two'])
+            assert code == 128 and victim.encode() in err, (slot, code, err)
+            assert r.setup('symbolic-ref', victim).strip() == b'refs/heads/peer'
+            for name in (kept, 'one', 'two', 'peer'):
+                assert r.setup('rev-parse', name).strip() == old, (slot, name)
+            assert not r.setup('for-each-ref', 'refs/original/refs/heads/one')
+            r.setup('fsck', '--strict')
+    print(kind, 'filter preflight preserved earlier targets and forced backups on five late conflicts')
+
+
 def filter_layout(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -500,6 +591,8 @@ if __name__ == '__main__':
         output_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_checkout(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_plan(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_layout(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_tables(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
