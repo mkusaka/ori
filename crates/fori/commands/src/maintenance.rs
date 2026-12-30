@@ -223,6 +223,17 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
     check_tasks::<H>(ctx, tasks, false)
 }
 
+// Files packing opens the object store at the first eligible loose tip, not
+// when scanning packed names. Only the settings error path needs this probe.
+fn has_loose_tip<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
+    let found = std::cell::Cell::new(false);
+    crate::effects::refs::files::<H>(ctx)?.pack_required(|_| {
+        found.set(true);
+        true
+    })?;
+    Ok(found.get())
+}
+
 fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe: bool) -> Result<bool> {
     let cfg = &ctx.repo.config;
     let root = &ctx.repo.layout.objects_dir;
@@ -230,7 +241,19 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
         let due = match task {
             Task::Prefetch => false,
             Task::Graph => match graph_limit(ctx, true)? {
-                Some(limit) => graph_needed::<H>(ctx, limit)?,
+                Some(0) => true,
+                Some(limit) => {
+                    if let Err(err) = gc::check_settings(ctx) {
+                        let refs = crate::effects::refs::store::<H>(ctx)?;
+                        let mut page = fori_refs::RefPage::default();
+                        refs.read_batch(fori_refs::Query::Prefix { prefix: b"refs/", after: None }, &mut page)?;
+                        if page.rows().next().is_none() {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    graph_needed::<H>(ctx, limit)?
+                }
                 None => false,
             },
             Task::Expire => expire_due::<H>(ctx)?,
@@ -239,8 +262,11 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
             Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
             // A forced condition does not consult the writer's split factor.
             Task::Geometric => {
-                gc::number(ctx, "maintenance.geometric-repack.auto", 6700)? < 0
-                    || crate::repack::geometric_due::<H>(ctx, true)?.is_some()
+                let limit = gc::number(ctx, "maintenance.geometric-repack.auto", 6700)?;
+                if limit > 0 {
+                    gc::check_settings(ctx)?;
+                }
+                limit < 0 || crate::repack::geometric_due::<H>(ctx, true)?.is_some()
             }
             Task::Loose => {
                 let limit = i64::from(gc::number(ctx, "maintenance.loose-objects.auto", 100)?);
@@ -254,6 +280,7 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
                 limit != 0 && count >= limit
             }
             Task::Incremental => {
+                gc::check_settings(ctx)?;
                 if !cfg.boolean("core.multipackindex", true)? {
                     continue;
                 }
@@ -275,6 +302,12 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
             }
             Task::PackRefs => match ctx.repo.layout.ref_storage {
                 fori_repo::RefStorage::Files => {
+                    if let Err(err) = gc::check_settings(ctx) {
+                        if !has_loose_tip::<H>(ctx)? {
+                            continue;
+                        }
+                        return Err(err);
+                    }
                     let objects = ctx.objects::<H>()?;
                     let files = crate::effects::refs::files::<H>(ctx)?;
                     if probe {
@@ -331,8 +364,51 @@ fn check_combination(tasks: &[Task]) -> Result<()> {
     Ok(())
 }
 
+// Preflight the whole group before any companion publishes. Standalone auto
+// writers that do not read settings until execution still honor a locked veto.
 fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
     check_combination(tasks)?;
+    let mut remaining = Vec::new();
+    let tasks = if tasks.iter().any(|t| {
+        matches!(t, Task::Incremental | Task::Graph | Task::Geometric | Task::Loose | Task::Worktrees | Task::PackRefs)
+    }) && let Err(err) = gc::check_settings(ctx)
+    {
+        for &task in tasks {
+            let child = match task {
+                Task::Incremental => return Err(err),
+                Task::Graph | Task::Geometric => None,
+                Task::Loose => Some("loose-objects"),
+                Task::Worktrees => Some("worktree-prune"),
+                Task::PackRefs if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files => {
+                    if !run.auto && !has_loose_tip::<H>(ctx)? {
+                        // Keep the packed-only rewrite. The writer rechecks late tips.
+                        remaining.push(task);
+                        continue;
+                    }
+                    Some("pack-refs")
+                }
+                _ => {
+                    remaining.push(task);
+                    continue;
+                }
+            };
+            // Never resample a skipped writer after a hook changes its inputs.
+            if run.auto {
+                if !needed::<H>(ctx, &[task])? {
+                    continue;
+                }
+                if tasks.len() == 1 && run.acquire(ctx)?.is_none() {
+                    return Ok(ExitStatus::Success);
+                }
+            }
+            let Some(name) = child else { return Err(err) };
+            eprintln!("error: task '{name}' failed: {err}");
+            return Ok(ExitStatus::Failure);
+        }
+        remaining.as_slice()
+    } else {
+        tasks
+    };
     match tasks {
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),

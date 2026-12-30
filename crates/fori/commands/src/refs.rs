@@ -268,7 +268,21 @@ impl Pack {
         let mut buf = Vec::new();
         let files = refs::files::<H>(ctx)?;
         let present = |name: &[u8], id| pack_tip_present(&objects, name, id);
-        if self.auto && !files.pack_required_with(|name, id| Ok(present(name, id)? && self.selected(name)))? {
+        // Packed-only rewrites need no loose object lookup. A first direct tip
+        // can also appear after maintenance preflight, under the packed lock.
+        let checked = std::cell::Cell::new(false);
+        let check_tip = || -> Result<()> {
+            if !checked.replace(true) {
+                crate::gc::check_settings(ctx)?;
+            }
+            Ok(())
+        };
+        if self.auto
+            && !files.pack_required_with(|name, id| {
+                check_tip()?;
+                Ok(present(name, id)? && self.selected(name))
+            })?
+        {
             return Ok(());
         }
         // Do not build hook input or rediscover hooks for every prune in an unhooked repository.
@@ -279,6 +293,7 @@ impl Pack {
         files.pack_checked(
             !self.keep,
             |name, id| {
+                check_tip()?;
                 // Selected tips are already checked by peeling. Git also diagnoses excluded tips.
                 let selected = self.selected(name);
                 if !selected {

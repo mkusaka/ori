@@ -68,8 +68,11 @@ pub(super) fn check_settings(ctx: &Context<'_>) -> Result<()> {
     {
         number(ctx, key, 0)?;
     }
-    if cfg.raw("core.untrackedcache") == Some(None) {
-        return Err(Error::invalid("missing value for core.untrackedcache"));
+    // Keep this probe silent: an idle maintenance task may never use the settings.
+    for key in ["core.untrackedcache", "fetch.negotiationalgorithm"] {
+        if cfg.raw(key) == Some(None) {
+            return Err(Error::invalid(format!("missing value for {key}")));
+        }
     }
     crate::transfer::negotiate::Algorithm::parse(ctx)?;
     for key in ["core.deltabasecachelimit", "core.packedgitwindowsize", "core.packedgitlimit"] {
