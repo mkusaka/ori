@@ -138,12 +138,10 @@ impl MonitorUpdate {
         self.monitor.is_some()
     }
     pub fn valid(&self, slot: Slot) -> bool {
-        slot.0 == self.owner
-            && slot.index() < self.count
-            && self.monitor.as_ref().is_some_and(|m| m.valid(slot.index()))
+        slot.belongs_to(self.owner, self.count) && self.monitor.as_ref().is_some_and(|m| m.valid(slot.index()))
     }
     pub fn invalidate(&mut self, slot: Slot) -> Result<()> {
-        if slot.0 != self.owner || slot.index() >= self.count {
+        if !slot.belongs_to(self.owner, self.count) {
             return Err(Error::invalid("monitor slot from another image"));
         }
         if let Some(m) = &mut self.monitor {
@@ -154,7 +152,7 @@ impl MonitorUpdate {
     /// Call only after a slot was checked against the worktree or covered
     /// by independently validated client evidence. Never for a gitlink.
     pub fn checked(&mut self, slot: Slot) -> Result<()> {
-        if slot.0 != self.owner || slot.index() >= self.count {
+        if !slot.belongs_to(self.owner, self.count) {
             return Err(Error::invalid("monitor slot from another image"));
         }
         if let Some(m) = &mut self.monitor {
@@ -168,7 +166,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
     /// Apply the observation to original ordinals. Only untouched runs
     /// inherit it; entries changed by this splice carry their own flags.
     pub fn with_monitor(mut self, update: &'a MonitorUpdate) -> Result<Self> {
-        if self.index.layout.owner != update.owner || self.index.len() != update.count {
+        if !crate::bitmap::evidence::applies(self.index.layout.owner, self.index.len(), update.owner, update.count) {
             return Err(Error::invalid("monitor update from another image"));
         }
         self.monitor = update.monitor.as_ref();

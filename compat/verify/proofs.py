@@ -88,6 +88,7 @@ INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
 BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
+BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -583,6 +584,26 @@ PROOFS = [
         ("copy", BITMAP_DIRTY, "merge(words, to, bits);", "merge(words, to, 0);", "assertion failed"),
         ("copy", BITMAP_DIRTY, "from += n;", "from += n / 2;", "invariant not satisfied at end of loop body"),
         ("copy", BITMAP_DIRTY, "to += n;", "to += n / 2;", "invariant not satisfied at end of loop body"),
+    ]),
+    ("F22", "verus", "compat/verify/fori_monitor.rs", set(), [
+        ("owns", BITMAP_EVIDENCE, "owner == image && pos < count\n}", "pos < count\n}", "postcondition not satisfied"),
+        ("owns", BITMAP_EVIDENCE, "pos < count\n}", "pos <= count\n}", "postcondition not satisfied"),
+        ("applies", BITMAP_EVIDENCE, "owner == image && count == rows\n}", "count == rows\n}", "postcondition not satisfied"),
+        ("applies", BITMAP_EVIDENCE, "count == rows\n}", "count >= rows\n}", "postcondition not satisfied"),
+        ("inherit", BITMAP_EVIDENCE, "words.len().min(before.len())", "words.len().min(before.len()).min(1)",
+         "postcondition not satisfied"),
+        ("inherit", BITMAP_EVIDENCE, "let mut i = n;", "let mut i = words.len();", "invariant not satisfied before loop"),
+        ("inherit", BITMAP_EVIDENCE, "words[i] = 0;", "words[i] = 1;", "invariant not satisfied at end of loop body"),
+        ("inherit", BITMAP_EVIDENCE, "words[..n].copy_from_slice(&before[..n]);", "", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "get_mut(pos / 64)", "get_mut(pos / 32)", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "let mask = 1u64 << (pos % 64)", "let mask = 1u64 << (pos % 63)",
+         "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "if dirty {\n        *word", "if !dirty {\n        *word", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "*word |= mask;", "*word = mask;", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "*word |= mask;", "*word ^= mask;", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "*word &= !mask;", "*word &= mask;", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "*word &= !mask;", "*word = 0;", "postcondition not satisfied"),
+        ("update", BITMAP_EVIDENCE, "Some(())\n}", "None\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

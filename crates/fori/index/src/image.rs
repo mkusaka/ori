@@ -17,6 +17,9 @@ pub(super) fn identity() -> Result<u32> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Slot(pub(super) u32, pub(super) u32);
 impl Slot {
+    pub(super) fn belongs_to(self, owner: u32, count: usize) -> bool {
+        crate::bitmap::evidence::owns(owner, count, self.0, self.index())
+    }
     pub fn index(self) -> usize {
         self.1 as usize
     }
@@ -159,7 +162,7 @@ impl<H: HashKind> Image<H> {
     }
     /// Validate a selection before consuming any pages of it.
     pub fn owns(&self, s: Slot) -> bool {
-        self.layout.owner == s.0 && s.index() < self.len()
+        s.belongs_to(self.layout.owner, self.len())
     }
     fn checked(&self, s: Slot) -> Result<usize> {
         if self.owns(s) { Ok(s.index()) } else { Err(Error::invalid("slot belongs to another index image")) }
@@ -203,6 +206,6 @@ impl<'a> MonitorView<'a> {
         &self.monitor.token
     }
     pub fn valid(self, slot: Slot) -> bool {
-        self.owner == slot.0 && slot.index() < self.count && self.monitor.valid(slot.index())
+        slot.belongs_to(self.owner, self.count) && self.monitor.valid(slot.index())
     }
 }
