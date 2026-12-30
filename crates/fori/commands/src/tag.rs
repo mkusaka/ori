@@ -105,6 +105,26 @@ fn execute<H: HashKind>(
     change::<H>(ctx, &opt)
 }
 
+// Lookup operands are not creation requests. Invalid and dangling names are
+// missing, but a store error must still stop the batch before publication.
+fn lookup<H: HashKind>(
+    store: &dyn fori_refs::RefStore<H>,
+    full: &[u8],
+    links: &mut Vec<Vec<u8>>,
+) -> Result<Option<Id<H>>> {
+    let Ok(name) = RefName::new(full) else { return Ok(None) };
+    let first = store.read(name)?;
+    match first {
+        Some(Target::Direct(id, _)) => Ok(Some(id)),
+        None => Ok(None),
+        Some(Target::Symbolic(_)) => Ok(fori_refs::Resolved::follow(name, first, |next| {
+            links.push(next.as_bytes().to_vec());
+            store.read(next)
+        })?
+        .id),
+    }
+}
+
 fn verify<H: HashKind>(
     ctx: &mut Context<'_>,
     names: &[&[u8]],
@@ -117,7 +137,7 @@ fn verify<H: HashKind>(
     let mut raw = Vec::new();
     for &name in names {
         let full = [b"refs/tags/".as_slice(), name].concat();
-        let Some(id) = store.resolve(RefName::new(&full)?)?.id else {
+        let Some(id) = lookup(&*store, &full, &mut Vec::new())? else {
             eprintln!("error: tag '{}' not found.", String::from_utf8_lossy(name));
             result = ExitStatus::Failure;
             continue;
@@ -276,22 +296,23 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
         if !opt.delete && (tag == b"HEAD" || tag.starts_with(b"-")) {
             return Err(invalid());
         }
-        let name = RefName::new(&full).map_err(|_| invalid())?;
-        let old = match store.read(name)? {
-            Some(Target::Direct(id, _)) => Some(id),
-            Some(Target::Symbolic(_)) => return Err(Error::unsupported("symbolic tag")),
-            None => None,
-        };
-        let (new, action) = if opt.delete {
-            let Some(id) = old else {
+        let (old, new, action) = if opt.delete {
+            let mut links = Vec::new();
+            let Some(id) = lookup(&*store, &full, &mut links)? else {
                 eprintln!("error: tag '{}' not found.", String::from_utf8_lossy(tag));
                 status = ExitStatus::Failure;
                 continue;
             };
-            observed.push(id);
+            observed.push((id, links));
             deletes.push(refs::UnconditionalDelete(full));
-            (None, b"Deleted tag '".as_slice())
+            (Some(id), None, b"Deleted tag '".as_slice())
         } else {
+            let name = RefName::new(&full).map_err(|_| invalid())?;
+            let old = match store.read(name)? {
+                Some(Target::Direct(id, _)) => Some(id),
+                Some(Target::Symbolic(_)) => return Err(Error::unsupported("symbolic tag")),
+                None => None,
+            };
             if old.is_some() && !opt.force {
                 return Err(Error::invalid(format!("tag '{}' already exists", String::from_utf8_lossy(tag))));
             }
@@ -341,7 +362,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
                 crate::effects::message::Message::discard_tag(ctx);
             }
-            (Some(new), b"Updated tag '".as_slice())
+            (old, Some(new), b"Updated tag '".as_slice())
         };
         if let Some(id) = old
             && new != Some(id)
@@ -354,10 +375,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             break;
         }
     }
-    // Keep the deletion hook's null old ID, but compare every raw tag under lock.
+    if crate::refs::duplicate_deletion(&deletes) {
+        return Ok(ExitStatus::Failure);
+    }
+    // A redirect can preserve both the terminal name and ID. Recheck every hop
+    // under the deletion locks, without changing the hook's null old ID.
     if !refs::delete_names(ctx, &*store, &deletes, || {
-        for (name, expected) in deletes.iter().zip(observed) {
-            if !matches!(store.read(RefName::new(&name.0)?)?, Some(Target::Direct(id, _)) if id == expected) {
+        for (name, (id, expected)) in deletes.iter().zip(observed) {
+            let mut links = Vec::new();
+            if lookup(&*store, &name.0, &mut links)? != Some(id) || links != expected {
                 return Err(Error::invalid("tag changed during deletion"));
             }
         }

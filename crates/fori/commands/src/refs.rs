@@ -292,6 +292,22 @@ impl Pack {
     }
 }
 
+// Git checks sorted transaction names before the preparing hook, but retains
+// operand order for hook input and messages. Only eligible deletions count.
+pub(super) fn duplicate_deletion(names: &[crate::effects::refs::UnconditionalDelete]) -> bool {
+    if names.is_sorted_by(|a, b| a.0 < b.0) {
+        return false;
+    }
+    let mut sorted: Vec<_> = names.iter().map(|name| name.0.as_slice()).collect();
+    sorted.sort_unstable();
+    let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) else { return false };
+    eprintln!(
+        "error: could not delete references: multiple updates for ref '{}' not allowed",
+        String::from_utf8_lossy(pair[0])
+    );
+    true
+}
+
 pub(crate) fn previous<H: HashKind>(ctx: &Context<'_>, count: usize) -> Result<Option<Vec<u8>>> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     previous_in(&*refs, count)

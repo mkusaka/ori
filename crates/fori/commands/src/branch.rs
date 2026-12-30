@@ -205,13 +205,18 @@ Specific git-branch actions:
     Ok(ExitStatus::Success)
 }
 
+fn previous_index(input: &[u8]) -> Option<usize> {
+    let digits = input.strip_prefix(b"@{-")?.strip_suffix(b"}")?;
+    std::str::from_utf8(digits.trim_ascii_start()).ok()?.parse::<usize>().ok()?.checked_sub(1)
+}
+
 fn push_mark(input: &[u8]) -> Option<&[u8]> {
     let (branch, selector) = input.split_at(input.iter().rposition(|&b| b == b'@')?);
     (selector.eq_ignore_ascii_case(b"@{p}") || selector.eq_ignore_ascii_case(b"@{push}")).then_some(branch)
 }
 
-// Git diagnoses the first recognized mark, but only substitutes a complete spelling.
-fn fork_operand(input: &[u8]) -> &[u8] {
+// Fork filters require a complete spelling; branch deletion appends the unused suffix.
+fn branch_operand(input: &[u8]) -> &[u8] {
     for (i, &c) in input.iter().enumerate() {
         if c != b'@' {
             continue;
@@ -249,7 +254,7 @@ impl<'a> Forks<'a> {
         let invalid =
             || Error::invalid(format!("'{}' is not a valid branch or pattern", String::from_utf8_lossy(spec)));
         // Substitute branch shorthand before DWIM: a literal refs/heads/@ is not HEAD.
-        let operand = fork_operand(spec);
+        let operand = branch_operand(spec);
         let upstream = change::upstream_mark(operand);
         let push = push_mark(operand);
         let branch = upstream.or(push).unwrap_or(operand);
@@ -259,11 +264,8 @@ impl<'a> Forks<'a> {
         let previous;
         let name = if branch == b"@" {
             b"HEAD".as_slice()
-        } else if let Some(n) = branch.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}"))
-            && let Ok(count) = std::str::from_utf8(n.trim_ascii_start()).unwrap_or_default().parse::<usize>()
-            && count > 0
-        {
-            previous = crate::refs::previous_in(store, count - 1)?.ok_or_else(invalid)?;
+        } else if let Some(index) = previous_index(branch) {
+            previous = crate::refs::previous_in(store, index)?.ok_or_else(invalid)?;
             &previous
         } else {
             branch

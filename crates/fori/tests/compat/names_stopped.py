@@ -2260,9 +2260,15 @@ def overwrite_races(base, trace, table, algorithm):
         ('dangling', 'branch topic HEAD~', 'symbolic-ref refs/heads/topic refs/heads/absent'),
         ('mark-reset', 'branch -f main@{u} HEAD~', 'tag topic'),
         ('mark-delete', 'branch -D main@{u}', 'tag topic'),
+        ('prior-delete', 'branch -D @{-+1}', 'checkout -q other'),
+        ('suffix-delete', 'branch -D main@{u}pic', 'config branch.main.merge refs/heads/other'),
         ('tag-reset', 'tag -f topic HEAD~', 'symbolic-ref refs/tags/topic refs/heads/main'),
         ('tag-drop', 'tag -d topic twin', 'update-ref -m moved refs/tags/topic HEAD~'),
         ('tag-alias', 'tag -d topic twin', 'symbolic-ref refs/tags/topic refs/heads/main'),
+        ('tag-link-direct', 'tag -d topic twin', 'update-ref --no-deref refs/tags/topic HEAD'),
+        ('tag-link-redirect', 'tag -d topic twin', 'symbolic-ref refs/tags/topic refs/tags/other'),
+        ('tag-link-middle', 'tag -d topic twin', 'symbolic-ref refs/tags/mid refs/tags/other'),
+        ('tag-link-tip', 'tag -d topic twin', 'update-ref -m moved refs/tags/base HEAD~'),
         ('child-checkout', 'branch --recurse-submodules -f topic HEAD', '-C sub checkout -q topic'),
         ('child-alias', 'branch --recurse-submodules -f topic HEAD',
          '-C sub symbolic-ref refs/heads/topic refs/heads/other'),
@@ -2280,6 +2286,11 @@ def overwrite_races(base, trace, table, algorithm):
         elif tag:
             for name in ('topic', 'twin'):
                 r.git('tag --create-reflog ' + name)
+            if case.startswith('tag-link-'):
+                r.git('tag --create-reflog base')
+                r.git('symbolic-ref refs/tags/other refs/tags/base')
+                r.git('symbolic-ref refs/tags/mid refs/tags/base')
+                r.git('symbolic-ref refs/tags/topic refs/tags/mid')
         elif case in ('chain', 'holder'):
             r.git('branch other')
             r.git('branch dest')
@@ -2287,6 +2298,14 @@ def overwrite_races(base, trace, table, algorithm):
             r.git('symbolic-ref refs/heads/topic refs/heads/mid')
         elif case != 'dangling':
             r.git('branch topic HEAD~' if case == 'advance' else 'branch topic')
+            if case == 'prior-delete':
+                r.git('branch other')
+                r.git('checkout -q topic')
+                r.git('checkout -q main')
+            if case == 'suffix-delete':
+                r.git('branch to')
+                r.git('config branch.main.remote .')
+                r.git('config branch.main.merge refs/heads/to')
             if case.startswith('mark-'):
                 r.git('config branch.main.remote .')
                 r.git('config branch.main.merge refs/heads/topic')

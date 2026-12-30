@@ -47,7 +47,7 @@ pub(super) fn publish<H: HashKind>(
     let layout = &ctx.repo.layout;
     let expected = &ctx.repo.config;
     let dependents = !opts.merged.is_empty()
-        || opts.names.iter().any(|name| super::upstream_mark(name).is_some())
+        || opts.upstream_operands()
         || !opts.remote && !opts.force && selected.contains(b"branch.HEAD".as_slice());
     let tracking = dependents || !opts.remote && !opts.force;
     let push = opts.merged.iter().any(|spec| crate::branch::push_mark(spec).is_some());

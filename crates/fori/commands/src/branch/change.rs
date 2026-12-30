@@ -62,6 +62,10 @@ pub(super) struct Options<'a> {
 }
 
 impl Options<'_> {
+    fn upstream_operands(&self) -> bool {
+        self.names.iter().any(|name| upstream_mark(super::branch_operand(name)).is_some())
+    }
+
     pub(super) fn actions(&self) -> usize {
         [
             self.delete,
@@ -258,6 +262,41 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     Ok(ExitStatus::Success)
 }
 
+// Deletion looks up an existing name, not a proposed branch. In particular,
+// an unavailable prior checkout is a miss, not a fatal creation error.
+fn deletion_name<H: HashKind>(
+    records: &[upstream::Tracking<'_>],
+    store: &dyn RefStore<H>,
+    input: &[u8],
+    prefix: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let expanded;
+    let name = if prefix == b"refs/heads/"
+        && let Some(end) = input.iter().position(|&b| b == b'}')
+        && let Some(index) = super::previous_index(&input[..=end])
+    {
+        let Some(previous) = crate::refs::previous_in(store, index)? else { return Ok(None) };
+        RefName::new(&[prefix, &previous].concat())?;
+        expanded = [previous.as_slice(), &input[end + 1..]].concat();
+        expanded.as_slice()
+    } else {
+        input
+    };
+    let operand = super::branch_operand(name);
+    if operand.contains(&b':') {
+        return Ok(None);
+    }
+    if super::push_mark(operand).is_some() {
+        return Err(Error::unsupported("branch deletion by push destination"));
+    }
+    if let Some(branch) = upstream_mark(operand) {
+        let Some(mut full) = selected_name(records, store, branch, prefix)? else { return Ok(None) };
+        full.extend_from_slice(&name[operand.len()..]);
+        return Ok(Some(full));
+    }
+    Ok(Some([prefix, name].concat()))
+}
+
 fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
@@ -268,7 +307,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut selectors = Vec::new();
     let mut messages = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
-    let marks = opts.names.iter().any(|name| upstream_mark(name).is_some());
+    let marks = opts.upstream_operands();
     let mut checked = marks;
     if marks {
         crate::transfer::config::check_services(&ctx.repo.config, Some(&ctx.repo.layout))?;
@@ -284,16 +323,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
         let full = if short.windows(2).any(|s| s == b"@{") {
-            let expanded = if let Some(branch) = upstream_mark(short) {
-                selected_name(&upstreams, store, branch, prefix)?
-            } else if !opts.remote {
-                Some(branch_name(ctx, short)?)
-            } else if short.starts_with(b"@{-") && short.ends_with(b"}") {
-                None
-            } else {
-                return Err(Error::unsupported("remote branch selector"));
-            };
-            let Some(full) = expanded else {
+            let Some(full) = deletion_name(&upstreams, store, short, prefix)? else {
                 eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
                 result = ExitStatus::Failure;
                 continue;
@@ -304,7 +334,11 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         };
         let input = short;
         let short = full.strip_prefix(prefix).ok_or_else(|| Error::invalid("invalid branch"))?;
-        let name = RefName::for_deletion(&full)?;
+        let Ok(name) = RefName::for_deletion(&full) else {
+            eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
+            result = ExitStatus::Failure;
+            continue;
+        };
         if let Some((path, bisect)) = protected.get(&full)? {
             let reason = if bisect { " for bisect" } else { "" };
             eprintln!(
@@ -421,16 +455,16 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         names.push(refs::UnconditionalDelete(full));
         observed.push(target);
     }
+    if crate::refs::duplicate_deletion(&names) {
+        return Ok(ExitStatus::Failure);
+    }
     // Keep the hook's null old ID, but recheck tips, checkouts and merge evidence under the branch locks.
     if !deletion::publish(ctx, store, &names, opts, || {
         let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
         let occupied = in_use_batch(ctx, store, &keys)?;
         let fresh = if marks { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
         for (input, expected) in selectors {
-            let current = match upstream_mark(input) {
-                Some(branch) => selected_name(&fresh, store, branch, prefix)?,
-                None => Some(branch_name(ctx, input)?),
-            };
+            let current = deletion_name(&fresh, store, input, prefix)?;
             if current != Some(expected) {
                 return Err(Error::invalid("branch selector changed during deletion"));
             }

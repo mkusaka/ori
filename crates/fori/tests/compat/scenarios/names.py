@@ -2714,6 +2714,90 @@ def reflogs(r):
     yield step('reflog', 'show')
 
 
+def duplicate_deletes(r):
+    seed(r)
+    for name in ('z', 'a', 'keep'):
+        r.setup('branch', name)
+        r.setup('config', f'branch.{name}.description', 'keep')
+        r.setup('tag', '--create-reflog', name)
+        r.setup('update-ref', 'refs/remotes/team/' + name, 'HEAD')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/keep')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    for command in (('branch', '-D'), ('branch', '-dq'), ('tag', '-d')):
+        yield step(*command, 'z', 'a', 'z', 'a', 'keep')
+        yield step(*command, 'z', 'missing', 'z')
+    yield step('branch', '-rd', 'team/z', 'team/a', 'team/z', 'team/a')
+    yield step('branch', '-D', 'keep', 'main@{u}')
+    yield step('branch', '-D', 'main', 'main', 'z', 'z')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('show-ref')
+    yield step('tag', '-d', 'missing', 'missing', 'z', 'a')
+    yield step('branch', '-D', 'missing', 'missing', 'z', 'a')
+
+
+def tag_links_delete(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'base')
+    r.setup('tag', 'direct')
+    r.setup('symbolic-ref', 'refs/tags/alias', 'refs/tags/base')
+    r.setup('symbolic-ref', 'refs/tags/outer', 'refs/tags/alias')
+    r.setup('symbolic-ref', 'refs/tags/branch', 'refs/heads/main')
+    r.setup('symbolic-ref', 'refs/tags/gone', 'refs/tags/absent')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('tag', '-d', 'outer', 'direct', 'outer')
+    yield step('tag', '-d', 'gone')
+    yield step('symbolic-ref', '--no-recurse', 'refs/tags/gone')
+    yield step('tag', '-d', 'gone', 'outer', 'direct')
+    yield step('symbolic-ref', '--no-recurse', 'refs/tags/alias')
+    yield step('tag', '-d', 'branch', 'alias')
+    yield step('show-ref', '--verify', 'refs/heads/main', 'refs/tags/base')
+    yield step('reflog', 'show', 'refs/tags/base')
+    yield step('tag', 'absent')
+    yield step('tag', '-d', 'absent', 'gone')
+    yield step('show-ref')
+
+
+def deletion_checkout(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('checkout', '-qb', 'previous', '--track', 'base')
+    r.setup('checkout', '-q', 'main')
+    r.setup('branch', 'previous-extra')
+    r.setup('branch', 'base-extra')
+    r.setup('branch', 'keep')
+    for selector in ('@{-01}', '@{-+1}', '@{- 1}'):
+        yield step('branch', '-D', selector, 'previous')
+        yield step('branch', '-D', selector + '@{U}', 'base')
+    yield step('branch', '-D', '@{-99}', '@{-99}@{u}', '@{-0}', '@{-1 }', '@{x}')
+    yield step('branch', '-dr', '@{-1}', '@{-+1}', '@{x}')
+    yield step('branch', '-D', ':previous@{u}', 'previous:bad@{upstream}')
+    yield step('branch', '-D', 'keep', '@{-0}@{u}')
+    yield step('branch', '-D', 'previous@{upstream}-extra', '@{-1}-extra')
+    yield step('branch', '-D', '@{-1}@{u}', '@{-99}', '@{-+1}')
+    yield step('show-ref')
+    yield step('config', '--get-regexp', '^branch[.]previous[.]')
+
+
+def deletion_operands(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', 'side')
+    r.setup('tag', 'keep')
+    r.setup('update-ref', 'refs/remotes/team/side', 'HEAD')
+    invalid = ('', '.hidden', 'a//b', 'entry.lock', '../heads/main', 'trailing/')
+    yield step('tag', '-v', *invalid, 'missing', 'side')
+    yield step('tag', '-d', *invalid, 'bad..name', 'bad@{x}', 'side')
+    yield step('branch', '-D', *invalid, '../tags/keep', 'side')
+    yield step('branch', '-dr', *invalid, 'team/side')
+    yield step('show-ref')
+    yield step('tag', 'bad..name')
+    yield step('branch', 'entry.lock')
+    yield step('tag', '-d', '--', '-missing')
+
+
 def batch_delete(r):
     seed(r)
     for name in ['x', 'y']:
@@ -3459,4 +3543,6 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-tracking-switches': branch_tracking_switches,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,
+         'names.duplicate-deletes': duplicate_deletes, 'names.tag-links-delete': tag_links_delete,
+         'names.deletion-operands': deletion_operands, 'names.deletion-checkout': deletion_checkout,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}
