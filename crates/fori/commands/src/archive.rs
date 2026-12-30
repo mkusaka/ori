@@ -1,3 +1,4 @@
+mod formats;
 mod remote;
 mod tar;
 mod zip;
@@ -9,8 +10,8 @@ use fori_odb::ObjectStore;
 use fori_repo::{Attribute, Attributes};
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    io::{Read, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     process::Command,
 };
 
@@ -47,7 +48,7 @@ enum Kind {
 }
 enum Extra<'a> {
     File(&'a [u8], &'a [u8]),
-    Virtual(&'a [u8]),
+    Virtual(Vec<u8>, &'a [u8]),
 }
 
 struct Options<'a> {
@@ -55,6 +56,7 @@ struct Options<'a> {
     worktree: bool,
     filter: Option<Vec<u8>>,
     kind: Kind,
+    mask: u32,
     prefix: &'a [u8],
     output: Option<&'a OsStr>,
     level: i32,
@@ -62,28 +64,48 @@ struct Options<'a> {
     time: Option<u64>,
     verbose: bool,
 }
-fn list(config: &fori_repo::Config, out: &mut dyn Write) -> Result<ExitStatus> {
-    out.write_all(b"tar\ntgz\ntar.gz\n").map_err(output_error)?;
-    let mut seen = vec![b"tgz".as_slice(), b"tar.gz"];
-    for (_, key, value) in config.entries() {
-        if let Some(name) = key.strip_prefix(b"tar.").and_then(|k| k.strip_suffix(b".command"))
-            && value.is_some()
-            && !name.is_empty()
-            && !seen.contains(&name)
-        {
-            seen.push(name);
-            out.write_all(name).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
-        }
+
+fn virtual_file<'a>(prefix: &[u8], spec: &'a [u8]) -> Result<Extra<'a>> {
+    let bad = |reason: &str| Error::invalid(format!("{reason}: '{}'", String::from_utf8_lossy(spec)));
+    let mut name = Vec::new();
+    let tail = if spec.starts_with(b"\"") {
+        fori_core::unquote_into(spec, &mut name).ok_or_else(|| bad("unclosed quote"))?
+    } else {
+        let colon = spec.iter().position(|&c| c == b':').ok_or_else(|| bad("missing colon"))?;
+        let (path, tail) = spec.split_at(colon);
+        name.extend_from_slice(path);
+        tail
+    };
+    let content = tail.strip_prefix(b":").ok_or_else(|| bad("missing colon"))?;
+    if name.is_empty() {
+        return Err(bad("empty file name"));
     }
-    out.write_all(b"zip\n").map_err(output_error)?;
-    Ok(ExitStatus::Success)
+    RepoPath::new(&name)?;
+    Ok(Extra::Virtual([prefix, &name].concat(), content))
 }
+
+fn extra_metadata(ctx: &Context<'_>, file: &[u8]) -> Result<std::fs::Metadata> {
+    let display = || {
+        let prefix = if file.starts_with(b"/") { &[][..] } else { ctx.repo.layout.prefix.as_slice() };
+        [prefix, file].concat()
+    };
+    let meta = ctx
+        .cwd
+        .join(OsStr::from_bytes(file))
+        .metadata()
+        .map_err(|_| Error::invalid(format!("File not found: {}", String::from_utf8_lossy(&display()))))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!("Not a regular file: {}", String::from_utf8_lossy(&display()))));
+    }
+    Ok(meta)
+}
+
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if remote::requested(args) {
         return remote::run(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args);
     }
     if matches!(args,[s] if s=="--list"||s=="-l") {
-        list(&ctx.config, ctx.out)
+        formats::Formats::read(&ctx.config)?.list(ctx.out)
     } else {
         Err(Error::unsupported("archive outside repository"))
     }
@@ -93,8 +115,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let root = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd);
         return remote::run(&ctx.repo.config, root, &ctx.cwd, ctx.out, args);
     }
+    let formats = formats::Formats::read(&ctx.repo.config)?;
     let mut opts = Options {
         kind: Kind::Tar,
+        mask: 0o002,
         extra: Vec::new(),
         worktree: false,
         filter: None,
@@ -112,9 +136,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--list" | b"-l" => listing = true,
+            b"--no-list" => listing = false,
             b"-v" | b"--verbose" => opts.verbose = true,
-            b"--end-of-options" if listing && args.len() == 0 => break,
-            b"--" => {
+            b"--no-verbose" => opts.verbose = false,
+            b"--no-format" => fmt = None,
+            b"--no-prefix" => opts.prefix = b"",
+            b"--" | b"--end-of-options" => {
+                if tree.is_none() {
+                    tree = args.next().map(|arg| arg.as_bytes());
+                }
                 opts.paths.extend(args.cloned());
                 break;
             }
@@ -129,17 +159,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.extra.push(if arg == "--add-file" {
                     Extra::File(opts.prefix, value)
                 } else {
-                    Extra::Virtual(value)
+                    virtual_file(&ctx.repo.layout.prefix, value)?
                 });
             }
             s if let Some(value) = s.strip_prefix(b"--add-file=") => opts.extra.push(Extra::File(opts.prefix, value)),
-            s if let Some(value) = s.strip_prefix(b"--add-virtual-file=") => opts.extra.push(Extra::Virtual(value)),
+            s if let Some(value) = s.strip_prefix(b"--add-virtual-file=") => {
+                opts.extra.push(virtual_file(&ctx.repo.layout.prefix, value)?)
+            }
             b"--prefix" => opts.prefix = args.next().ok_or_else(|| Error::invalid("missing prefix"))?.as_bytes(),
             b"--format" => fmt = Some(args.next().ok_or_else(|| Error::invalid("missing archive format"))?.as_bytes()),
             [b'-', n @ b'0'..=b'9'] => opts.level = i32::from(*n - b'0'),
             s if let Some(f) = s.strip_prefix(b"--format=") => fmt = Some(f),
             s if let Some(p) = s.strip_prefix(b"--prefix=") => opts.prefix = p,
             s if let Some(p) = s.strip_prefix(b"--output=") => opts.output = Some(OsStr::from_bytes(p)),
+            b"--mtime" => {
+                opts.time = Some(mtime(args.next().ok_or_else(|| Error::invalid("missing archive time"))?.as_bytes())?)
+            }
             s if let Some(t) = s.strip_prefix(b"--mtime=") => opts.time = Some(mtime(t)?),
             [b'-', ..] => return Err(Error::unsupported("archive option")),
             name if tree.is_none() => tree = Some(name),
@@ -147,41 +182,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if listing {
-        if tree.is_some() || !opts.paths.is_empty() {
-            return Err(Error::invalid("extra archive parameter"));
+        for extra in &opts.extra {
+            if let Extra::File(_, file) = extra {
+                extra_metadata(ctx, file)?;
+            }
         }
-        return list(&ctx.repo.config, ctx.out);
+        if let Some(arg) = tree {
+            return Err(Error::invalid(format!("extra command line parameter '{}'", String::from_utf8_lossy(arg))));
+        }
+        if let Some(path) = opts.output {
+            return formats.list_file(&ctx.cwd.join(path));
+        }
+        return formats.list(ctx.out);
     }
     let Some(tree) = tree else {
         return Ok(ExitStatus::Usage);
     };
-    let out = opts.output.map(OsStrExt::as_bytes).unwrap_or_default();
-    // Unrelated tar filters do not change a built-in archive format.
-    for (_, key, value) in ctx.repo.config.entries() {
-        let Some(key) = key.strip_prefix(b"tar.") else { continue };
-        if key == b"umask" {
-            return Err(Error::unsupported("tar.umask"));
-        }
-        let Some(name) = key.strip_suffix(b".command") else { continue };
-        if fmt.map_or_else(|| out.strip_suffix(name).is_some_and(|stem| stem.ends_with(b".")), |format| name == format)
-        {
-            opts.filter =
-                Some(value.filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("empty tar filter"))?.to_vec());
-        }
-    }
-    opts.kind = match fmt {
-        _ if opts.filter.is_some() => Kind::Tar,
-        Some(b"zip") => Kind::Zip,
-        Some(b"tgz" | b"tar.gz") => Kind::Gzip,
-        Some(b"tar") => Kind::Tar,
-        None if out.ends_with(b".zip") => Kind::Zip,
-        None if out.ends_with(b".tar.gz") || out.ends_with(b".tgz") => Kind::Gzip,
-        None => Kind::Tar,
-        _ => return Err(Error::unsupported("archive format")),
-    };
-    if opts.level >= 0 && opts.kind == Kind::Tar && opts.filter.is_none() {
-        return Err(Error::invalid("tar compression level"));
-    }
+    formats.select(fmt, &mut opts)?;
     if !opts.prefix.is_empty() {
         RepoPath::new(opts.prefix.strip_suffix(b"/").unwrap_or(opts.prefix))?;
     }
@@ -254,31 +271,23 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     for extra in &opts.extra {
         let (name, mode, data) = match *extra {
             Extra::File(prefix, file) => {
+                use rustix::fs::{Mode, OFlags, open};
                 let path = ctx.cwd.join(OsStr::from_bytes(file));
-                let meta = path.metadata().map_err(|e| Error::io("stat archive file", &path, e))?;
-                if !meta.is_file() {
-                    return Err(Error::invalid("archive input is not a regular file"));
-                }
+                let meta = extra_metadata(ctx, file)?;
                 let base = path.file_name().ok_or_else(|| Error::invalid("missing archive filename"))?;
-                let data = std::fs::read(&path).map_err(|e| Error::io("read archive file", &path, e))?;
-                (
-                    [prefix, base.as_bytes()].concat(),
-                    if meta.permissions().mode() & 0o100 != 0 { 0o100755 } else { 0o100644 },
-                    data,
-                )
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                let fd =
+                    open(&path, flags, Mode::empty()).map_err(|e| Error::io("open archive file", &path, e.into()))?;
+                let mut input = std::fs::File::from(fd);
+                let opened = input.metadata().map_err(|e| Error::io("stat archive file", &path, e))?;
+                if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                    return Err(Error::invalid("archive input changed"));
+                }
+                let mut data = Vec::new();
+                input.read_to_end(&mut data).map_err(|e| Error::io("read archive file", &path, e))?;
+                ([prefix, base.as_bytes()].concat(), if opened.mode() & 0o100 != 0 { 0o100755 } else { 0o100644 }, data)
             }
-            Extra::Virtual(spec) => {
-                let mut name = Vec::new();
-                let bad = || Error::invalid("invalid virtual file specification");
-                let tail = if spec.starts_with(b"\"") {
-                    fori_core::unquote_into(spec, &mut name).ok_or_else(bad)?
-                } else {
-                    let (path, tail) = spec.split_at(spec.iter().position(|&c| c == b':').ok_or_else(bad)?);
-                    name.extend_from_slice(path);
-                    tail
-                };
-                (name, 0o100644, tail.strip_prefix(b":").ok_or_else(bad)?.to_vec())
-            }
+            Extra::Virtual(ref name, data) => (name.clone(), 0o100644, data.to_vec()),
         };
         RepoPath::new(&name)?;
         entries.push(Entry { id: Id::null(), mode, binary: None, stream_size: None, name, data });
@@ -308,7 +317,7 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
         Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
         Kind::Tar => {
             let mut reader = objects.reader();
-            tar::encode_with(&entries, commit, time, 2, |prefix, id, expected| {
+            tar::encode_with(&entries, commit, time, opts.mask, |prefix, id, expected| {
                 reader.display(id, &mut ctx.out, |out, kind, size| {
                     if kind != ObjectKind::Blob || size != expected {
                         return Err(Error::corrupt("archive blob header changed"));
@@ -317,7 +326,7 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
                 })
             })?
         }
-        Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, 2)?, opts.level)?,
+        Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, opts.mask)?, opts.level)?,
     };
     let output = if let Some(mut script) = opts.filter {
         if opts.level >= 0 {
@@ -511,6 +520,10 @@ fn collect<H: HashKind>(
         let mut stream_size = None;
         if item.mode == 0o040000 {
             if directories.len() > limit {
+                if !opts.worktree {
+                    eprintln!("error: exceeded maximum allowed tree depth");
+                    return Err(Error::invalid(format!("failed to unpack tree object {root}")));
+                }
                 return Err(Error::invalid("exceeded maximum allowed tree depth"));
             }
             directories.push(relative.is_none_or(<[u8]>::is_empty));

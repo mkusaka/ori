@@ -153,6 +153,66 @@ def status_monitor_query(r):
             'region_enter', 'region_leave']
 
 
+def archive_formats(r):
+    seed(r)
+    marker = r.root/'unexpected'
+    r.setup('config', 'tar.tar.command', 'echo wrong >unexpected; cat')
+    r.setup('config', 'tar.gz.command', 'echo wrong >unexpected; cat')
+    r.setup('config', 'tar.custom.remote', 'true')
+    r.setup('config', 'tar.second.command', 'cat')
+    r.setup('config', 'tar.custom.command', 'echo wrong >unexpected; cat')
+    r.setup('config', '--add', 'tar.custom.command', 'cat')
+    yield step('archive', '--list')
+    yield step('archive', '--list', '-o', 'formats')
+    assert (r.root/'formats').read_bytes() == b'tar\ntgz\ntar.gz\ntar\ngz\ncustom\nsecond\nzip\n'
+    for args in [('--format=tar',), ('--output=out.tar',), ('--format=custom',),
+                 ('--output=out.tar.gz', '-0'), ('--output=.tgz',),
+                 ('--format=custom', '--output=forced.zip'), ('--format=tar', '-2')]:
+        yield step('archive', *args, 'HEAD')
+        assert not marker.exists(), args
+    yield step('-c', 'tar.zip.command=cat', 'archive', '--format=zip', 'HEAD')
+    yield step('-c', 'tar.builtin.command=git archive gzip', 'archive', '--format=builtin', '-0', 'HEAD')
+    yield step('-c', 'tar.other.remote=bad', 'archive', '--list')
+    yield step('archive', '--format=unknown', 'HEAD')
+
+
+def archive_masks(r):
+    r.write('dir/plain', b'plain\n')
+    r.write('dir/tool', b'#!/bin/sh\n').chmod(0o755)
+    (r.root/'link').symlink_to('dir/plain')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'modes')
+    r.write('extra', b'untracked\n').chmod(0o755)
+    for mask in ('0', '0022', '0077', '0x12', '0777', '08', '2147483648'):
+        yield step('-c', 'tar.umask=' + mask, '-c', 'core.bigFileThreshold=1', 'archive',
+                   '--prefix=tree/', '--add-file=extra', '--add-virtual-file=virtual:data', 'HEAD')
+    for fmt in ('tgz', 'tar.gz', 'zip'):
+        yield step('-c', 'tar.umask=0077', 'archive', '--format=' + fmt, '-0', 'HEAD')
+    yield step('-c', 'tar.umask=0077', '-c', 'tar.copy.command=cat', 'archive', '--format=copy', 'HEAD')
+    yield step('-c', 'tar.umask=0022', '-c', 'tar.umask=0', 'archive', 'HEAD')
+
+
+def archive_arguments(r):
+    r.write('dir/a', b'payload\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested')
+    yield step('archive', '--', 'HEAD', 'dir')
+    yield step('archive', '--end-of-options', 'HEAD')
+    yield step('archive', '--mtime', '@1700000000', '-v', '--no-verbose', 'HEAD')
+    yield step('archive', '--format=zip', '--no-format', '--prefix=old/', '--no-prefix', '--list', '--no-list', 'HEAD')
+    yield step('archive', '--list', '--end-of-options', 'HEAD')
+    yield step('archive', '--list', '--add-file=missing')
+    yield step('archive', '--add-file=dir', 'HEAD')
+    yield step('-C', 'dir', 'archive', '--add-file=missing', 'HEAD')
+    yield step('-C', 'dir', 'archive', '--prefix=tree/', '--add-virtual-file="a:b":contents', 'HEAD')
+    yield step('archive', '--add-file=missing', '--no-add-file', 'HEAD')
+    (r.root/'extra-link').symlink_to('dir/a')
+    yield step('archive', '--add-file=extra-link', 'HEAD')
+    for malformed in ('missing', ':contents', '"unclosed', '"quoted"tail'):
+        yield step('archive', '--add-virtual-file=' + malformed, '--no-add-file', 'HEAD')
+    yield step('-c', 'core.maxTreeDepth=0', 'archive', 'HEAD')
+
+
 def streaming_tar(r):
     r.write('.gitattributes', b'subst export-subst\nignored export-ignore\n')
     r.write('first', bytes(range(256)) * 5 + b'!')
@@ -1048,6 +1108,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.status-rename-score': status_rename_score,
          'ordinary.status-conflict-child': status_conflict_child,
          'ordinary.status-monitor-query': status_monitor_query,
+         'ordinary.archive-formats': archive_formats,
+         'ordinary.archive-masks': archive_masks,
+         'ordinary.archive-arguments': archive_arguments,
          'ordinary.streaming-tar': streaming_tar,
          'ordinary.sparse-status-present': sparse_status_present,
          'ordinary.sparse-status-monitor': sparse_status_monitor,
