@@ -2531,6 +2531,30 @@ not the enclosing layout callback or the native object-ID constructor. It
 does not validate path order, monitor evidence, modes or checksums. As in
 F99, the body and its declared rows come from the same input image.
 
+### F101 — extension errors and monitor validity (F81 root)
+
+`compat/verify/monitor_admission.rs` composes `envelope::finish`, F81's
+`metadata::monitor` selection, `bitmap/fsmn.rs::parse` and `bitmap/slot.rs::set`.
+The proof starts with the production envelope and a supplied row cut and
+layout flags. A framing failure takes precedence over metadata and monitor
+errors. `later` proves that prepending any completely framed sequence cannot
+change a failing suffix's framing error, even when that prefix contains an
+unsupported monitor version or invalid sparse metadata.
+
+On a framed suffix, required markers, sparse payloads and link width are
+checked before interpreting the first `FSMN`. An admitted link defers the
+monitor; a missing monitor is distinct from one with no dirty bits. Otherwise
+the selected payload and the envelope's entry count determine the result.
+An unsupported version is distinguished from a malformed token, size or
+bitmap. On success the token bytes match F62 and the monitor-valid bit at
+any queried row is the complement of the corresponding bit in F61's unpacked
+words. Later duplicate payloads cannot supply a fallback.
+
+The harness checks this composition, not the enclosing `Index::decode` or
+`Index::row` methods. It assumes the F81 row cut and layout flags, F62's
+first-NUL and big-endian callbacks, and successful allocation. It does not
+check timestamp formatting, filesystem freshness or post-expansion remapping.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

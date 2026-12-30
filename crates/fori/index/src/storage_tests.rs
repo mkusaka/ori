@@ -222,6 +222,46 @@ fn monitor_selection_uses_first_payloads_even_when_the_link_follows() -> Result<
 }
 
 #[test]
+fn monitor_errors_wait_for_framing_and_metadata_before_using_the_row_count() -> Result<()> {
+    use fori_core::Reason;
+
+    let unsupported = b"FSMN\0\0\0\x04\0\0\0\x03";
+    let sparse = b"sdir\0\0\0\x01!";
+    let mandatory = b"abcd\0\0\0\0";
+    for (tail, reason) in [
+        (&[][..], "fsmonitor version"),
+        (&sparse[..], "sparse directory extension payload"),
+        (&mandatory[..], "mandatory index extension"),
+    ] {
+        let data = [unsupported.as_slice(), tail].concat();
+        assert!(matches!(parse::<Sha1>(&data), Err(e) if matches!(e.reason(), Reason::Unsupported(s) if s == reason)));
+    }
+    let truncated = [unsupported.as_slice(), sparse, &mandatory[..7]].concat();
+    assert!(matches!(parse::<Sha1>(&truncated), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+
+    // The same first monitor exceeds a two-row budget, but marks only the
+    // last entry dirty in a three-row conflict. A later empty map cannot rescue it.
+    let mut monitors = Vec::new();
+    bitmap::Monitor::baseline(b"first", 3)?.write(&mut monitors, &[4])?;
+    bitmap::Monitor::baseline(b"second", 3)?.write(&mut monitors, &[])?;
+    let rows = [(b"a".as_slice(), 1), (b"a", 2), (b"a", 3)];
+    let read = |count| {
+        let mut bytes = encoded(4, &rows[..count])?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(&monitors);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::<Sha1>::parse(bytes)
+    };
+    assert!(matches!(read(2), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    let index = read(3)?;
+    assert_eq!(index.monitor.as_ref().ok_or_else(bad)?.token, b"first");
+    for i in [2, 0, 1] {
+        assert_eq!(index.row(i)?.flags.fsmonitor_valid, i != 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn extension_payloads_stop_before_the_trailer_and_split_monitors_wait() -> Result<()> {
     use fori_core::{Reason, Sha256};
 

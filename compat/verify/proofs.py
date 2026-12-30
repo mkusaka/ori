@@ -150,6 +150,7 @@ INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_ENVELOPE = "crates/fori/index/src/envelope.rs"
 INDEX_METADATA = "crates/fori/index/src/metadata.rs"
+MONITOR_ADMISSION = "compat/verify/monitor_admission.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
@@ -1806,6 +1807,21 @@ PROOFS = [
         ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
         ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(link)\n", "postcondition not satisfied"),
         ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))\n", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "while !data.is_empty()", "while data.len() >= 8", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "split_at_checked(8).ok_or(Failure::Truncated)", "split_at_checked(8).ok_or(Failure::Mandatory)", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "_ => Err(Failure::Version)", "_ => Err(Failure::Invalid)", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "Token::Opaque(opaque)", "Token::Opaque(tail)", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "&mut data, count, trailer, read", "&mut data, usize::MAX, trailer, read", "assertion failed"),
+        ("parse", INDEX_FSMN, "let dirty = decode::bitmap", "let dirty = Vec::<u64>::new(); let _ = decode::bitmap", "assertion failed"),
+        ("set", BITMAP_SLOT, "words.get(pos / 64)", "words.get(pos / 32)", "postcondition not satisfied"),
+        ("set", BITMAP_SLOT, "matches!(words.get", "!matches!(words.get", "postcondition not satisfied"),
+        ("evaluate", MONITOR_ADMISSION, "!slot::set(&dirty, pos)", "slot::set(&dirty, pos)", "assertion failed"),
+        ("evaluate", MONITOR_ADMISSION, "!slot::set(&dirty, pos)", "!slot::set(&dirty, 0)", "assertion failed"),
+        ("evaluate", MONITOR_ADMISSION, "Err(e) => Outcome::Monitor(e)", "Err(e) => Outcome::Absent", "postcondition not satisfied"),
+        ("admit", MONITOR_ADMISSION, "return Outcome::Framing(e)", "return Outcome::Absent", "postcondition not satisfied"),
+        ("admit", MONITOR_ADMISSION, "Err(e) => Outcome::Metadata(e)", "Err(e) => Outcome::Absent", "postcondition not satisfied"),
+        ("admit", MONITOR_ADMISSION, "evaluate(data, count, pos,", "evaluate(image, count, pos,", "postcondition not satisfied"),
+        ("check", MONITOR_ADMISSION, "let count = e.count;", "let count = width;", "assertion failed"),
     ]),
     ("F82", "verus", "compat/verify/fori_components.rs", set(), [
         ("scan", INDEX_COMPONENTS, "let mut start = prefix;", "let mut start = 0usize;", "invariant not satisfied before loop"),
