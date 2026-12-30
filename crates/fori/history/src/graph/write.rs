@@ -9,6 +9,9 @@ use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
+#[cfg(test)]
+mod parent_tests;
+
 const MAX_LEVEL: u32 = (1 << 30) - 1;
 const DATE_MASK: u64 = (1 << 34) - 1;
 
@@ -41,6 +44,28 @@ fn too_large() -> Error {
     Error::unsupported("commit-graph size limit")
 }
 
+impl<H: HashKind> Layer<H> {
+    // Full layers checked every parent list on load. Paged bases (including
+    // shallow verification) still need the complete entry check on demand.
+    fn parent_generation(&self, local: usize, corrected: bool) -> Option<Generation> {
+        if matches!(self.bytes, super::Image::Paged(_)) {
+            self.entry(local, false)?;
+        }
+        let data = self.bytes.row(&self.chunks.data, local, H::LEN + 16)?.get(H::LEN..)?;
+        let (time, generation) = self.dates(local, data, corrected)?;
+        Some(Generation { level: super::word(data, 2)? >> 2, date: if corrected { generation } else { time } })
+    }
+
+    fn parent_tree(&self, local: usize) -> Option<Id<H>> {
+        match &self.bytes {
+            super::Image::Full(_) => {
+                Id::from_bytes(self.bytes.row(&self.chunks.data, local, H::LEN + 16)?.get(..H::LEN)?)
+            }
+            super::Image::Paged(_) => Some(self.entry(local, false)?.tree),
+        }
+    }
+}
+
 impl<H: HashKind> Graph<H> {
     fn position(&self, id: Id<H>) -> Option<usize> {
         self.layers.iter().rev().find_map(|layer| layer.start.checked_add(layer.locate(id)?))
@@ -49,9 +74,7 @@ impl<H: HashKind> Graph<H> {
     fn generation_at(&self, pos: usize) -> Result<Generation> {
         let layer = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
         let index = pos.checked_sub(layer.start).ok_or_else(invalid)?;
-        let raw = layer.entry(index, false).ok_or_else(invalid)?;
-        let date = if self.corrected { layer.entry(index, true).ok_or_else(invalid)?.generation } else { raw.time };
-        Ok(Generation { level: u32::try_from(raw.generation).map_err(|_| invalid())?, date })
+        layer.parent_generation(index, self.corrected).ok_or_else(invalid)
     }
 
     /// Test an automatic write threshold without sorting commits, computing
@@ -468,7 +491,7 @@ impl<H: HashKind> Plan<'_, H> {
                 } else {
                     let base = self.base.ok_or_else(invalid)?;
                     let layer = base.layers.get(base.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
-                    layer.entry(pos.checked_sub(layer.start).ok_or_else(invalid)?, false).ok_or_else(invalid)?.tree
+                    layer.parent_tree(pos.checked_sub(layer.start).ok_or_else(invalid)?).ok_or_else(invalid)?
                 })
             } else {
                 None
@@ -1038,7 +1061,14 @@ impl<H: HashKind> Graph<H> {
                         }
                         return Err(Error::invalid(format!("commit-graph parent for {id} is {actual} != {parent}")));
                     }
-                    maximum = maximum.max(base.entry(local, self.corrected).ok_or_else(invalid)?.generation);
+                    let generation = match &base.bytes {
+                        super::Image::Full(_) => {
+                            let parent = base.parent_generation(local, self.corrected).ok_or_else(invalid)?;
+                            if self.corrected { parent.date } else { u64::from(parent.level) }
+                        }
+                        super::Image::Paged(_) => base.entry(local, self.corrected).ok_or_else(invalid)?.generation,
+                    };
+                    maximum = maximum.max(generation);
                 }
                 if expected.next().is_some() {
                     return Err(Error::invalid(format!("commit-graph parent list for commit {id} terminates early")));

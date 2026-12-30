@@ -237,6 +237,59 @@ fn compare<H: HashKind>(backend: &str) -> Test {
 }
 
 #[test]
+fn split_children_share_an_octopus_base_without_changing_graph_bytes() -> Test {
+    fn check<H: HashKind>(corrected: bool) -> Test {
+        let format = H::FORMAT.name();
+        let dir = std::env::temp_dir().join(format!("fori-split-{format}-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let repo = Fixture(dir);
+        let early = "@1000000000 +0000";
+        let late = "@4000000000 +0000";
+        repo.git(&["init", "-q", "-b", "main", &format!("--object-format={format}"), "--ref-format=files"], early)?;
+        repo.git(&["config", "commitGraph.generationVersion", if corrected { "2" } else { "1" }], early)?;
+        repo.git(&["config", "commitGraph.changedPathsVersion", "1"], early)?;
+        let tree = repo.git(&["write-tree"], early)?;
+        let mut parents = Vec::new();
+        for i in 0..5 {
+            parents.push(repo.git(&["commit-tree", &tree, "-m", &i.to_string()], late)?);
+        }
+        let mut args = vec!["commit-tree", &tree, "-m", "merge"];
+        for parent in &parents {
+            args.extend(["-p", parent]);
+        }
+        let merge = repo.git(&args, early)?;
+        repo.git(&["update-ref", "HEAD", &merge], early)?;
+        let write = ["commit-graph", "write", "--reachable", "--split=no-merge", "--changed-paths"];
+        repo.git(&write, early)?;
+        let objects = repo.0.join(".git/objects");
+        let store = ObjectStore::<H>::open(&objects, &Default::default())?;
+        let base = Graph::open(&objects).ok_or("missing base")?;
+        let mut tips = Vec::new();
+        for i in 0..5 {
+            let child = repo.git(&["commit-tree", &tree, "-m", &i.to_string(), "-p", &merge], early)?;
+            repo.git(&["update-ref", &format!("refs/heads/tip{i}"), &child], early)?;
+            tips.push(Id::parse(child.as_bytes())?);
+        }
+        let image = Graph::encode_layer(&store, &tips, Some(&base), corrected, Some(1))?.ok_or("children")?;
+        repo.git(&write, early)?;
+        let graph = Graph::<H>::open(&objects).ok_or("chain")?;
+        assert_eq!(graph.layer_count(), 2);
+        let id = graph.layer_ids().last().ok_or("tip")?;
+        assert_eq!(fs::read(objects.join(format!("info/commit-graphs/graph-{id}.graph")))?, image.bytes);
+        graph.verify_commits(&store, false)?;
+        graph.verify_commits(&store, true)?;
+        let checked = Graph::<H>::check_files(&store, &objects, true)?;
+        assert!(checked.complete && checked.checksums_match);
+        assert_eq!(checked.checked_commits, tips.len());
+        assert!(checked.problem.is_none() && checked.invalid_parent.is_none());
+        repo.git(&["commit-graph", "verify"], early)?;
+        Ok(())
+    }
+    check::<Sha1>(false)?;
+    check::<Sha256>(true)
+}
+
+#[test]
 fn sha1() -> Test {
     compare::<Sha1>("files")
 }

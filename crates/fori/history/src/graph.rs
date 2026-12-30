@@ -24,6 +24,11 @@ pub(crate) use bloom::BloomPath;
 pub use bloom::Filter;
 pub use write::{BloomWrite, GraphCheck, GraphImage};
 
+#[cfg(test)]
+thread_local! {
+    static EDGE_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const NONE: u32 = 0x7000_0000;
 const HIGH: u32 = 1 << 31;
 
@@ -184,15 +189,8 @@ pub(crate) struct Entry<'a, H: HashKind> {
 impl<H: HashKind> Entry<'_, H> {
     fn parents(&self) -> impl Iterator<Item = usize> + '_ {
         let direct = [self.first, self.second].into_iter().filter(|&p| p < NONE);
-        let mut done = false;
-        let extra = self.extra.as_chunks::<4>().0.iter().map_while(move |b| {
-            if done {
-                return None;
-            }
-            let edge = word(b, 0)?;
-            done = edge & HIGH != 0;
-            Some(edge & !HIGH)
-        });
+        // entry() ends this slice at the first marked word.
+        let extra = self.extra.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b) & !HIGH);
         direct.chain(extra).map(|p| p as usize)
     }
 }
@@ -344,9 +342,7 @@ impl<H: HashKind> Layer<H> {
                     if (entry.second & !HIGH) as usize != extra_cursor {
                         return None;
                     }
-                    let last =
-                        entry.extra.as_chunks::<4>().0.iter().position(|b| word(b, 0).is_some_and(|w| w >= HIGH))?;
-                    extra_cursor = extra_cursor.checked_add(last)?.checked_add(1)?;
+                    extra_cursor = extra_cursor.checked_add(entry.extra.len() / 4)?;
                 }
                 if entry.parents().any(|p| p >= self.end || Some(p) == self.start.checked_add(i)) {
                     return None;
@@ -431,6 +427,8 @@ impl<H: HashKind> Layer<H> {
                     self.bad_edges.call_once(|| (self.warn)("error: commit-graph extra-edges pointer out of bounds"));
                     return None;
                 }
+                #[cfg(test)]
+                EDGE_WORDS.set(EDGE_WORDS.get() + 1);
                 let edges = self.bytes.get(start..end)?;
                 if u32::from_be_bytes(*edges.last_chunk()?) >= HIGH {
                     break edges;
