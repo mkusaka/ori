@@ -1,8 +1,9 @@
 """Supplemental GC recovery evidence. Never substitutes for an ordinary site result."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -202,7 +203,7 @@ def git_outputs(proc, site, outputs, actual):
             mode = None
     else:
         message = b'error: failed to run reflog'
-    check(proc.returncode == 0 and proc.stderr.splitlines() == [message],
+    check(proc.returncode == 0 and not proc.stdout and proc.stderr == message+b'\n',
           ('unexpected Git GC diagnostic', site, proc.returncode, proc.stderr[:200]))
     if actual[:2] != (expected, mode) or actual[2][:4] != result[:4]:
         changed = sorted(k for k in expected.keys() | actual[0].keys() if expected.get(k) != actual[0].get(k))
@@ -210,13 +211,64 @@ def git_outputs(proc, site, outputs, actual):
                               'membership differs', actual[2][:4] != result[:4]))
 
 
+@contextmanager
+def prior_manifest(repo, before):
+    # All selected stops are after the first append. A valid final stack
+    # cannot show whether GC overwrote the old list before replacing it.
+    path = Path(gc_faults.LIST)
+    original = before[path]
+    with (repo.root/path).open('rb') as held:
+        info = os.fstat(held.fileno())
+        check((info.st_dev, info.st_ino, info.st_mode, info.st_nlink, held.read()) == original,
+              'changed GC manifest before command')
+        yield
+        held.seek(0)
+        info = os.fstat(held.fileno())
+        check(info.st_nlink == 0 and info.st_mode == original[2] and held.read() == original[-1],
+              'GC modified or retained original manifest')
+
+
+def recovery_files(before, after, *, native, packed=True):
+    # Expiry may compact a subset of the stack. Members common to the two
+    # manifests and unrelated files must keep their original generations.
+    changes = retry_tables.table_changes(before, after)
+    pack = Path('.git/objects/pack')
+    if packed:
+        installed, = [p for p in after if p.parent == pack and p.suffix == '.pack']
+        components = {installed.with_suffix(ext) for ext in ('.pack', '.idx', '.rev')}
+        check({p for p in after if p.parent == pack} == components, 'wrong recovery pack files')
+        # Git repacks an already packed input. Native GC reuses it. Verify
+        # contents and modes independently of compression in gc_faults.outputs.
+        if not native:
+            changes.update(p for p in before if p.parent == pack)
+        changes.update(components - before.keys())
+        changes.update({Path('.git')/name for name in gc_faults.ADS} - before.keys())
+        changes.update(p for p in before.keys() - after.keys() if re.fullmatch(
+            r'\.git/objects/[0-9a-f]{2}(/[0-9a-f]{38}|/[0-9a-f]{62})?', str(p)))
+    for path in (before.keys() | after.keys()) - changes:
+        old, new = before.get(path), after.get(path)
+        if old == new:
+            continue
+        if packed and path == Path('.git/objects/info/commit-graph') and old and new and old[2:] == new[2:]:
+            continue
+        if packed and not native and path == Path('.git/objects/info/packs') and old and new and old[-1] != new[-1]:
+            continue
+        raise AssertionError(('changed GC recovery file', path))
+
+
 def next_gc(copy, command, data, first, algo, source, original):
+    copied = gc_faults.check_copy(original, copy.root)
     check(writers.retry_state(copy, algo) == first, 'changed next GC input')
-    gc_faults.check_copy(original, copy.root)
-    gc_faults.check_source(original, source)
-    proc = copy.run(command, data, exe=copy.exe)
-    check(not proc.returncode, ('next GC failed', proc.returncode))
-    gc_faults.check_source(original, source)
+    check(gc_faults.physical(copy.root) == copied, 'changed next GC copy before command')
+    with prior_manifest(copy, copied):
+        gc_faults.check_source(original, source)
+        proc = copy.run(command, data, exe=copy.exe)
+        gc_faults.check_source(original, source)
+        check(not proc.returncode, ('next GC failed', proc.returncode))
+        check(not proc.stdout and not proc.stderr, ('unexpected next GC output', proc.stdout[:120], proc.stderr[:120]))
+    installed = gc_faults.physical(copy.root)
+    recovery_files(copied, installed, native=copy.exe == FORI)
+    return installed
 
 
 def run(base, algo):
@@ -257,13 +309,18 @@ def run(base, algo):
     gc_faults.git_drafts(control, algo, git, gc_faults.pack_image(control), None)
     reference = writers.retry_state(control, algo)
     outputs = completed(clean, baseline)
+    verified = gc_faults.outputs(clean, clean.root, algo, baseline)['installed pack']
+
+    def verify_pack(repo, image):
+        check(gc_faults.outputs(repo, repo.root, algo, image)['installed pack'] == verified,
+              'wrong recovery pack modes or contents')
+
+    verify_pack(control, reference)
     check(completed(control, reference) == outputs and expiry.stack(control) == expiry.stack(clean),
           'different clean GC results')
     server_controls(trace, control)
 
-    def recover(directory, repo, expired, visible, layers):
-        first = writers.retry_state(repo, algo)
-        original_input = gc_faults.physical(repo.root)
+    def recover(directory, repo, expired, visible, layers, first, original_input):
         expected = initial[:2] + (visible, initial[3])
         repaired = late.maintenance(directory, repo, algo, names, expected)
         gc_faults.check_source(original_input, repo.root)
@@ -276,14 +333,18 @@ def run(base, algo):
         for i, tool in enumerate((GIT, FORI)):
             copy = Repo(directory / f'next-{i}', tool, {}, True, seed=repo)
             held = upkeep.private_stamp(expiry.peer(copy))
-            next_gc(copy, command, data, first, algo, repo.root, original_input)
+            installed = next_gc(copy, command, data, first, algo, repo.root, original_input)
             physical, _, _ = expiry.inspect(copy, held, initial, names, original, complete=True)
             if repo.exe == FORI:
                 expiry.check_passes(seed_stack, physical, expired, retry=True)
             else:
                 check_layers(reference, physical, layers[2], 'next GC')
-            fields, mode, result = completed(copy, writers.retry_state(copy, algo))
+            image = writers.retry_state(copy, algo)
+            verify_pack(copy, image)
+            fields, mode, result = completed(copy, image)
             check((fields, mode) == outputs[:2] and result[:4] == outputs[2][:4], 'unexpected output after recovery')
+            check(gc_faults.physical(copy.root) == installed, 'changed next GC result during inspection')
+            gc_faults.check_source(original_input, repo.root)
             recovered.append((physical, result))
         check(recovered[0] == recovered[1], 'different next GC results')
 
@@ -295,16 +356,27 @@ def run(base, algo):
             tables = upkeep.original_tables(repo)
             loose = late.loose_inputs(repo)
             before = writers.retry_state(repo, algo)
-            result, _ = inject(repo, site, full)
+            inputs = gc_faults.physical(repo.root)
+            with prior_manifest(repo, inputs):
+                result, _ = inject(repo, site, full)
+            interrupted = gc_faults.physical(repo.root)
+            packed = tool == GIT or site[1] in SERVER
+            recovery_files(inputs, interrupted, native=tool == FORI, packed=packed)
+            image = writers.retry_state(repo, algo)
+            if packed:
+                verify_pack(repo, image)
             if tool == FORI:
-                stopped(result, site, phase, before, writers.retry_state(repo, algo), baseline)
+                rows = list(io_errors.records(repo.base/'io.log', repo.root))
+                gc_faults.check_writes(rows, site)
+                gc_faults.check_stop(repo.root, result, site, rows[site[1]-1][1], *phase)
+                stopped(result, site, phase, before, image, baseline)
                 if site[1] in SERVER:
                     check(upkeep.result(repo)[:5] == outputs[2][:5], 'incomplete pack before server information')
                 else:
                     check(loose and late.loose_inputs(repo) == loose and not list(repo.packs.iterdir()),
                           'object change before pack publication')
             else:
-                actual = completed(repo, writers.retry_state(repo, algo), failed_packs=site[1] == 25)
+                actual = completed(repo, image, failed_packs=site[1] == 25)
                 git_outputs(result, site, outputs, actual)
                 repo.git('commit-graph verify')
             physical, expired, visible = expiry.inspect(repo, held, initial, names, original, complete=False)
@@ -317,10 +389,11 @@ def run(base, algo):
                 layers = git_layers(reference, phase)
                 expiry.check_publication(tuple(layer['range'] for layer in layers[0]), physical, site, tables, seed_stack)
                 check_layers(reference, physical, layers[0], 'first GC')
+            gc_faults.check_source(interrupted, repo.root)
             if private:
                 late.interrupted_pin(directory, repo, algo, names, initial, original, seed_stack, clean, baseline, held, expired)
             else:
-                recover(directory, repo, expired, visible['expected'], layers)
+                recover(directory, repo, expired, visible['expected'], layers, image, interrupted)
 
     checked = set()
     stops = private = 0

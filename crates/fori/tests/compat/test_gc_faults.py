@@ -442,11 +442,16 @@ class Expiry(unittest.TestCase):
             if n == 23:
                 del actual[refs]
             mode = None if n == 25 else 420
-            result = SimpleNamespace(returncode=0, stderr=message+b'\n')
+            result = SimpleNamespace(returncode=0, stdout=b'', stderr=message+b'\n')
             recovery.git_outputs(result, site, outputs, (actual, mode, pack))
-            for bad in (b'', message+b'\n'+message, message+b' extra'):
+            for bad in (b'', message, message+b'\n'+message, message+b' extra', message+b'\r\n'):
                 with self.assertRaisesRegex(AssertionError, 'unexpected Git GC diagnostic'):
-                    recovery.git_outputs(SimpleNamespace(returncode=0, stderr=bad), site, outputs, (actual, mode, pack))
+                    recovery.git_outputs(SimpleNamespace(returncode=0, stdout=b'', stderr=bad), site, outputs,
+                                         (actual, mode, pack))
+            result.stdout = b'unexpected'
+            with self.assertRaisesRegex(AssertionError, 'unexpected Git GC diagnostic'):
+                recovery.git_outputs(result, site, outputs, (actual, mode, pack))
+            result.stdout = b''
             for image in (({k: v for k, v in actual.items() if k != graph}, mode, pack),
                           (actual | {refs: (420, b'wrong')}, mode, pack), (actual, 384, pack),
                           (actual, mode, ([], [[]], ['.pack', '.rev'], [], 2))):
@@ -476,6 +481,8 @@ class Expiry(unittest.TestCase):
         for root in (source, copy):
             root.mkdir()
             (root/'object').write_bytes(b'original')
+            (root/gc.LIST).parent.mkdir(parents=True)
+            (root/gc.LIST).write_bytes(b'base.ref\n')
         repo = SimpleNamespace(root=copy, exe='client', run=Mock(return_value=SimpleNamespace(returncode=128)))
         args = repo, 'gc --quiet', b'', self.once, 'sha1', source, gc.physical(source)
         with patch.object(writers, 'retry_state', return_value=self.clean):
@@ -486,6 +493,10 @@ class Expiry(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'next GC failed'):
                 recovery.next_gc(*args)
             repo.run.assert_called_once_with('gc --quiet', b'', exe='client')
+            for out, err in ((b'ignored', b''), (b'', b'warning: failed to update\n')):
+                repo.run.return_value = SimpleNamespace(returncode=0, stdout=out, stderr=err)
+                with self.assertRaisesRegex(AssertionError, 'unexpected next GC output'):
+                    recovery.next_gc(*args)
             repo.run.reset_mock()
             (copy/'object').write_bytes(b'different encoding')
             with self.assertRaisesRegex(RuntimeError, 'changed or reused GC recovery input'):
@@ -502,6 +513,54 @@ class Expiry(unittest.TestCase):
             repo.run.side_effect = disturb
             with self.assertRaisesRegex(RuntimeError, 'changed interrupted source'):
                 recovery.next_gc(*args)
+
+    def test_recovery_requires_an_unmodified_retired_manifest(self):
+        import gc_recovery as recovery
+        with TemporaryDirectory() as td:
+            repo = SimpleNamespace(root=Path(td))
+            manifest = repo.root/gc.LIST
+            manifest.parent.mkdir(parents=True)
+            replacement = manifest.with_suffix('.lock')
+            for change in ('in-place', 'damaged', 'aliased', 'replaced', 'clean'):
+                manifest.write_bytes(b'base.ref\n')
+                before = gc.physical(repo.root)
+                replacement.write_bytes(b'next.ref\n')
+                if change == 'clean':
+                    with recovery.prior_manifest(repo, before):
+                        replacement.replace(manifest)
+                    continue
+                if change == 'replaced':
+                    replacement.write_bytes(manifest.read_bytes())
+                    replacement.replace(manifest)
+                with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'manifest'):
+                    with recovery.prior_manifest(repo, before):
+                        if change == 'aliased':
+                            os.link(manifest, repo.root/'alias')
+                        else:
+                            manifest.write_bytes(b'next.ref\n')
+                        if change != 'in-place':
+                            replacement.replace(manifest)
+                (repo.root/'alias').unlink(missing_ok=True)
+
+    def test_copy_generation_must_survive_initial_inspection(self):
+        import gc_recovery as recovery
+        with TemporaryDirectory() as td:
+            source, copy = Path(td)/'source', Path(td)/'copy'
+            for root in (source, copy):
+                root.mkdir()
+                (root/'config').write_bytes(b'original')
+            repo = SimpleNamespace(root=copy, exe='client', run=Mock())
+
+            def inspect(*args):
+                replacement = copy/'other'
+                replacement.write_bytes(b'original')
+                replacement.replace(copy/'config')
+                return self.once
+
+            with patch.object(writers, 'retry_state', side_effect=inspect):
+                with self.assertRaisesRegex(AssertionError, 'changed next GC copy before command'):
+                    recovery.next_gc(repo, 'gc --quiet', b'', self.once, 'sha1', source, gc.physical(source))
+            repo.run.assert_not_called()
 
     def test_supplement_never_replaces_ordinary_verdicts(self):
         import faults

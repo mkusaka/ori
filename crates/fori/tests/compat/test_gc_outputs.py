@@ -385,6 +385,58 @@ class Outputs(unittest.TestCase):
         self.assertEqual(original['objects'], packed['objects'])
         self.assertEqual(packed['loose objects'], [])
 
+    def test_next_gc_preserves_unrelated_files_and_existing_advertisements(self):
+        import gc_recovery as recovery
+        repo = self.repo
+        repo.git('config gc.reflogExpire all')
+        repo.git('config gc.reflogExpireUnreachable all')
+        seed = gc_faults.physical(repo.root)
+        repo.git('gc --quiet')
+        packed = gc_faults.physical(repo.root)
+        recovery.recovery_files(seed, packed, native=False)
+        repo.git('gc --quiet')
+        after = gc_faults.physical(repo.root)
+        recovery.recovery_files(packed, after, native=False)
+        # A successful Git repack can replace a pack with the same name.
+        # A native retry on the packed input retains all three components.
+        for path in (Path('.git/config'), Path('.git/index'), Path('.git/info/refs'),
+                     Path('.git/objects/info/packs'), Path('.git/objects/pack')):
+            entry = after[path]
+            replaced = after | {path: (entry[0], 0, *entry[2:])}
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, 'changed GC recovery file'):
+                recovery.recovery_files(packed, replaced, native=False)
+        for path in packed:
+            if path.parent != Path('.git/objects/pack'):
+                continue
+            entry = packed[path]
+            replaced = packed | {path: (entry[0], 0, *entry[2:])}
+            recovery.recovery_files(packed, replaced, native=False)
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, 'changed GC recovery file'):
+                recovery.recovery_files(packed, replaced, native=True)
+        extra = after | {Path('.git/objects/pack/unlisted.rev'): after[Path('.git/config')]}
+        with self.assertRaisesRegex(AssertionError, 'wrong recovery pack files'):
+            recovery.recovery_files(packed, extra, native=False)
+
+    def test_only_published_tables_can_change_before_packing(self):
+        import gc_recovery as recovery
+        repo = self.repo
+        repo.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = '0'
+        before = gc_faults.physical(repo.root)
+        repo.git('update-ref refs/heads/next HEAD')
+        after = gc_faults.physical(repo.root)
+        recovery.recovery_files(before, after, native=True, packed=False)
+        manifest = Path('.git/reftable/tables.list')
+        retained = manifest.with_name(before[manifest][-1].splitlines()[0].decode())
+        obj = next((repo.dot/'objects').glob('??/*')).relative_to(repo.root)
+        for path in (retained, obj, Path('.git/objects'), Path('.git/config')):
+            entry = after[path]
+            changed = after | {path: (entry[0], 0, *entry[2:])}
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, 'changed GC recovery file'):
+                recovery.recovery_files(before, changed, native=True, packed=False)
+        for path in (Path('.git/reftable/leak.ref'), Path('.git/info/refs')):
+            with self.assertRaisesRegex(AssertionError, 'changed GC recovery file'):
+                recovery.recovery_files(before, after | {path: after[retained]}, native=True, packed=False)
+
     def test_recovery_copy_is_private_and_exact_before_maintenance(self):
         original = gc_faults.physical(self.repo.root)
         copy = shutil.copytree(self.repo.root, self.base/'copy')
