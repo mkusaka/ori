@@ -234,6 +234,14 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
     else:
         new = r.published
     split = split_publication(initial, clean, writer, tip, new)
+    if writer in ('commit-amend', 'import-checkpoint'):
+        names = (name, b'HEAD') if writer == 'commit-amend' else (name,)
+        for ref in names:
+            log = r.git(['reflog', '-2', '--format=%H', ref.decode()]).splitlines()
+            if log != ([new.encode(), tip.encode()] if writer == 'commit-amend' else [new.encode()]):
+                raise RuntimeError(('wrong first publication history', ref, log))
+        print('first publication', writer, site, 'tip', new, 'previous', tip if writer == 'commit-amend' else 'absent',
+              'ranges', [t['range'] for t in parts(before)], 'missing marks', missing_marks, flush=True)
     if before == clean:
         # fast-import runs another checkpoint at done, even if the explicit one failed.
         if writer == 'import-checkpoint' and any(path == site[2] for _, _, path in events[site[1]:]):
@@ -262,7 +270,14 @@ def check_maintenance(r, writer, clean, algorithm, before, expected):
     compacted = members(clean)
     if before != {k: v for k, v in clean.items() if k not in compacted} | expected:
         raise RuntimeError(('late error changed more than pending compaction', writer))
-    # Test maintenance on a copy, retaining the independent command retry check.
+    # Each maintenance client starts with the same unpublished compaction. Keep the fresh retry independent.
+    maintenance_copy(r, algorithm, before, expected, compacted, r.upstream)
+    if writer in ('commit-amend', 'import-checkpoint'):
+        maintenance_copy(r, algorithm, before, expected, compacted, r.exe)
+        print('verified Git and native maintenance only', writer, [t['range'] for t in parts(clean)], flush=True)
+
+
+def maintenance_copy(r, algorithm, before, expected, compacted, exe):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
@@ -271,7 +286,9 @@ def check_maintenance(r, writer, clean, algorithm, before, expected):
         initial = writers.retry_state(r, algorithm, base)
         if members(initial) != expected or initial['references'] != before['references']:
             raise RuntimeError('changed publication stack in maintenance copy')
-        r.git('pack-refs --auto', cwd=copy)
+        result = r.run('pack-refs --auto', exe=exe, cwd=copy)
+        if result.returncode:
+            raise RuntimeError(('maintenance failed', result.returncode, result.stderr[:200]))
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
         r.git('fsck --full --strict', cwd=copy)

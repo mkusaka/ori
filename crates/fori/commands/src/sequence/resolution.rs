@@ -6,7 +6,7 @@ use crate::{
     config::editor,
     effects::{
         hooks::{Hook, Outcome},
-        refs, sequence as state,
+        state::{self, CommitState, Replay},
     },
     revision, stage,
 };
@@ -265,6 +265,12 @@ pub(super) fn finish<H: HashKind>(
         return Err(Error::invalid("HEAD changed during replay"));
     }
     let old = revision::tree(objects, tip, &mut Vec::new())?;
+    let (merge, replay) = match &kind {
+        Kind::Merge(_, raw) => (Some(raw.as_slice()), None),
+        Kind::Replay(Action::Pick, source) => (None, Some(Replay::Pick(*source))),
+        Kind::Replay(Action::Revert, source) => (None, Some(Replay::Revert(*source))),
+    };
+    let state = CommitState::capture(ctx, store, merge, replay)?;
     let mut text = crate::effects::message::Message::merge_text(ctx)?;
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
@@ -335,12 +341,7 @@ pub(super) fn finish<H: HashKind>(
         follow: Follow::Dereference,
         message: &log,
     };
-    refs::publish_as_then(ctx, store, &[edit], &committer, || {
-        if let Kind::Replay(command, _) = kind {
-            state::finish_pick(ctx, store, command == super::Action::Pick)?;
-        }
-        state::finish_resolution(ctx, store)
-    })?;
+    state::commit(ctx, store, edit, &committer, None, state)?;
     if rerere {
         crate::rerere::record::<H>(ctx)?;
     }

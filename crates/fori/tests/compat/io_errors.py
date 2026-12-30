@@ -1375,8 +1375,11 @@ def effects(opts, trial):
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         import commit_retirement
+        import resolution_retirement
         from retirement import LEGACY, legacy_trials, relink_trials
         for writer, cases, trials in (('commit-staged', commit_retirement.CASES, commit_retirement.trials),
+                                      ('merge-pending', ('bare', 'merge'), resolution_retirement.trials),
+                                      ('cherry-pick', ('pick', 'revert', 'range'), resolution_retirement.trials),
                                       ('refs-migrate', LEGACY, legacy_trials),
                                       ('merge-driver', (True, False), relink_trials)):
             if writer not in opts.effects or (writer == 'merge-driver' and opts.fori == opts.upstream):
