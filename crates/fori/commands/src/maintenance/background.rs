@@ -168,15 +168,22 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
     }
 }
 
-pub(crate) fn release(log: Option<(&Path, Option<Stamp>)>) -> Result<Option<Lock>> {
+pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) -> Result<Option<Lock>> {
     // The parent waits through foreground work. This acknowledgement, not
     // the earlier re-exec, is the point where maintenance detaches.
     let _detach = log.is_none().then(|| fori_core::trace::region("maintenance", "detach"));
     let null = File::options().write(true).open("/dev/null").map_err(|e| Error::io("open", "/dev/null", e))?;
-    let lock = if let Some((path, previous)) = log {
+    let lock = if let Some((path, previous, pid)) = log {
         let lock = Lock::take(path, FileMode::Normal)?;
-        if Stamp::get(path)? != previous {
-            return Err(Error::invalid("gc.log changed before detach"));
+        let ready = Stamp::get(path).and_then(|current| {
+            if current != previous {
+                return Err(Error::invalid("gc.log changed before detach"));
+            }
+            pid.check()
+        });
+        if let Err(err) = ready {
+            lock.close_empty_sealed()?;
+            return Err(err);
         }
         Some(lock)
     } else {
@@ -195,6 +202,7 @@ pub(crate) fn finish(
     result: Result<ExitStatus>,
     path: &Path,
     previous: Option<Stamp>,
+    check_owner: impl FnOnce() -> Result<()>,
 ) -> Result<ExitStatus> {
     let status = match result {
         Ok(status) => status,
@@ -213,6 +221,8 @@ pub(crate) fn finish(
     } else {
         None
     };
+    // Even a clean worker must not retire a diagnostic after another collector takes over.
+    check_owner()?;
     match log {
         Some((lock, meta)) if meta.len() != 0 => {
             if let Some(old) = previous {

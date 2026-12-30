@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -572,10 +572,18 @@ fn finish_collection<H: HashKind>(
     } else {
         None
     };
+    // Direct GC owns the PID throughout; maintenance takes it only for background GC.
+    let check_owner = |pid: Option<&Guard>| -> Result<()> {
+        permit.check()?;
+        if let Some(pid) = pid {
+            pid.check()?;
+        }
+        Ok(())
+    };
     // A hook or another checkout can start a sequence after planning. A full
     // collection cannot switch to additive retention with an already prepared pack.
-    let check_roots = |ctx: &Context<'_>| -> Result<()> {
-        permit.check()?;
+    let check_roots = |ctx: &Context<'_>, pid: Option<&Guard>| -> Result<()> {
+        check_owner(pid)?;
         if precious && let Some(task) = invocation {
             return task.check_log_roots(ctx);
         }
@@ -584,7 +592,7 @@ fn finish_collection<H: HashKind>(
         }
         Ok(())
     };
-    check_roots(ctx)?;
+    check_roots(ctx, direct_pid.as_ref())?;
     if let Some((prepared, ..)) = &objects {
         prepared.check_sources()?;
     }
@@ -606,7 +614,7 @@ fn finish_collection<H: HashKind>(
     // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
     let failed = if invocation.is_some() { ExitStatus::Failure } else { ExitStatus::Fatal };
     if pack_refs {
-        permit.check()?;
+        check_owner(direct_pid.as_ref())?;
         let status = maintenance::pack_refs(ctx, opts.auto, invocation.map(|_| "gc"));
         if !matches!(status, Ok(ExitStatus::Success)) {
             eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
@@ -615,7 +623,7 @@ fn finish_collection<H: HashKind>(
     }
     if expire_logs {
         if pack_refs || companion.is_some() {
-            check_roots(ctx)?;
+            check_roots(ctx, direct_pid.as_ref())?;
         }
         let status = maintenance::expire_logs(ctx);
         if !matches!(status, Ok(ExitStatus::Success)) {
@@ -635,7 +643,7 @@ fn finish_collection<H: HashKind>(
             && plan_expiry != task.expires_with_gc()
             && let Some((prepared, ..)) = &mut objects
         {
-            check_roots(ctx)?;
+            check_roots(ctx, direct_pid.as_ref())?;
             prepared.check_sources()?;
             *prepared = prepare(ctx, false).map_err(|err| match err.reason() {
                 fori_core::Reason::Unsupported(_) => Error::invalid("repository changed during maintenance"),
@@ -643,11 +651,12 @@ fn finish_collection<H: HashKind>(
             })?;
         }
     }
-    permit.check()?;
+    check_owner(direct_pid.as_ref())?;
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
     } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
-        background::release(Some((&log, old_log)))?
+        let pid = direct_pid.as_ref().ok_or_else(|| Error::invalid("missing GC reservation"))?;
+        background::release(Some((&log, old_log, pid)))?
     } else {
         None
     };
@@ -699,26 +708,28 @@ fn finish_collection<H: HashKind>(
             }
         }
     };
+    let owned = || check_owner(Some(&pid));
     let result = (|| {
         if let Some((prepared, mut horizon, temporary)) = objects {
-            check_roots(ctx)?;
+            check_roots(ctx, Some(&pid))?;
             let status = prepared.run(ctx, Some(&mut horizon))?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
-            permit.check()?;
+            owned()?;
             if !retain && !external && opts.expiry != 0 {
                 let status = horizon.prune(ctx, opts.expiry)?;
                 if status != ExitStatus::Success {
                     return Ok(status);
                 }
+                owned()?;
                 for item in temporary {
                     item.prune(ctx, false, false)?;
                 }
             }
         }
         if worktrees.is_some() || rerere {
-            check_roots(ctx)?;
+            check_roots(ctx, Some(&pid))?;
         }
         if let Some(date) = worktrees {
             let status = prune_worktrees(ctx, date)?;
@@ -727,6 +738,7 @@ fn finish_collection<H: HashKind>(
             }
         }
         if rerere {
+            owned()?;
             let status = crate::maintenance::rerere(ctx, opts.auto)?;
             if status != ExitStatus::Success {
                 return Ok(status);
@@ -736,7 +748,7 @@ fn finish_collection<H: HashKind>(
             eprintln!("warning: There are too many unreachable loose objects; run 'git prune' to remove them.");
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
-        permit.check()?;
+        owned()?;
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {
             match e.reason() {
                 fori_core::Reason::Locked(_) if invocation.is_some() => {
@@ -749,7 +761,7 @@ fn finish_collection<H: HashKind>(
         }
         Ok(ExitStatus::Success)
     })();
-    let status = background::finish(log_lock, result, &log, old_log)?;
+    let status = background::finish(log_lock, result, &log, old_log, owned)?;
     if status != ExitStatus::Success {
         return Ok(status);
     }
@@ -812,11 +824,18 @@ enum Collector {
     Busy(Error),
 }
 
-struct Guard {
+pub(crate) struct Guard {
     path: PathBuf,
     stamp: Stamp,
 }
 impl Guard {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !self.stamp.matches(&self.path) {
+            return Err(Error::invalid("gc.pid changed during collection"));
+        }
+        Ok(())
+    }
+
     fn take(path: &Path, host: &[u8]) -> Result<Collector> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
         let previous = Stamp::get(path)?;
@@ -835,8 +854,15 @@ impl Guard {
         } else {
             lock.commit_new()?;
         }
-        let stamp =
-            Stamp::get(path)?.filter(|s| s.published_from(&meta)).ok_or_else(|| Error::invalid("gc.pid changed"))?;
+        let published = path.symlink_metadata().map_err(|e| Error::io("stat", path, e))?;
+        let stamp = Stamp::from_metadata(&published);
+        if !published.is_file() || published.nlink() != 1 || !stamp.published_from(&meta) {
+            return Err(Error::invalid("gc.pid changed"));
+        }
+        // Rename can change ctime. A peer may have restored mtime after rewriting the PID.
+        let mut expected = format!("{} ", std::process::id()).into_bytes();
+        expected.extend_from_slice(host);
+        fori_core::verify_file(path, &meta, &expected)?;
         Ok(Collector::Owned(Self { path: path.to_owned(), stamp }))
     }
 }
