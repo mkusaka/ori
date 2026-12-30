@@ -1,4 +1,4 @@
-"""Standalone native safety checks for peers changing state while am waits."""
+"""Standalone native safety checks for peer changes during am and apply."""
 import argparse
 import array
 import fcntl
@@ -119,6 +119,35 @@ def interactive(repo, client, action):
         assert not journal.exists()
     if action == 'quit':
         assert not journal.exists()
+
+
+def ancestor_guard(repo, client):
+    mail, _ = series(repo)
+    repo.write('held.lock', b'foreign lock\n')
+    repo.write('occupied', b'peer\n')
+    (repo.root / 'link').symlink_to('occupied')
+    for name in ('held', 'occupied', 'link', 'p', 'p/child', '.git/index', '../outside'):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['apply', '--index', '--apply', '--build-fake-ancestor=' + name], mail)
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (name, code, err)
+    before = repo.state(raw=True)
+    plain = b''.join(line for line in mail.splitlines(True) if not line.startswith(b'index '))
+    code, out, err = repo.call(client, ['apply', '--apply', '--index', '--build-fake-ancestor=old'], plain)
+    assert code == 128 and not out and b'information is lacking' in err and repo.state(raw=True) == before
+
+
+def ancestor_peer(repo, client, action):
+    mail, head = series(repo)
+    # The primary index publication hook runs before the auxiliary index is linked.
+    hook = repo.write('.git/hooks/post-index-change', b'#!/bin/sh\n' + action + b'\n')
+    hook.chmod(0o755)
+    code, out, err = repo.call(client, ['apply', '--index', '--apply', '--build-fake-ancestor=old'], mail)
+    assert code == 128 and not out and err and b'not supported' not in err, (action, code, err)
+    assert repo.setup('rev-parse', 'HEAD') == head and not (repo.root / '.git/index.lock').exists()
+    assert repo.setup('show', ':p') == (repo.root / 'p').read_bytes() == b'incoming\n'
+    peer, absent = ('old.lock', 'old') if action.endswith(b'.lock') else ('old', 'old.lock')
+    assert (repo.root / peer).read_bytes() == b'peer\n' and not (repo.root / absent).exists()
+    repo.setup('fsck', '--full', '--strict')
 
 
 def moved_link(repo, client, placeholder):
@@ -251,6 +280,9 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        ancestor_guard(Repo(Path(directory) / 'ancestor', args.upstream, 'sha1-files'), client)
+        for i, action in enumerate((b'echo peer >old', b'rm old.lock && echo peer >old.lock', b'echo peer >old.lock')):
+            ancestor_peer(Repo(Path(directory) / f'peer-{i}', args.upstream, 'sha256-reftable'), client, action)
         for placeholder in (False, True):
             moved_link(Repo(Path(directory) / f'link-{placeholder}', args.upstream, 'sha1-files'), client, placeholder)
         sparse_peer(Repo(Path(directory) / 'sparse', args.upstream, 'sha1-files'), client)

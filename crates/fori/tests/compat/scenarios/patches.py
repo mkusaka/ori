@@ -1051,6 +1051,102 @@ def ancestor_blob(r):
     yield step('apply', '--build-fake-ancestor=ancestor', data=patch)
 
 
+def ancestor_edit(r):
+    r.write('f', b'one\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'two\n')
+    patch = r.setup('diff', '--full-index')
+    r.setup('restore', 'f')
+    return patch
+
+
+def ancestor_check(r):
+    patch = ancestor_edit(r)
+    yield step('apply', '--build-fake-ancestor=check', '--check', '--stat', data=patch)
+    (r.root / 'f').unlink()
+    yield step('apply', '--index', '--check', '--build-fake-ancestor', 'missing', data=patch)
+    assert (r.root / 'f').read_bytes() == b'one\n'
+    assert (r.root / 'check').read_bytes() == (r.root / 'missing').read_bytes()
+
+
+def ancestor_write(r):
+    patch = ancestor_edit(r)
+    yield step('apply', '--apply', '--index', '--numstat', '--build-fake-ancestor=old', data=patch)
+    yield step('apply', '--apply', '-R', '--build-fake-ancestor=new', data=patch)
+    assert (r.root / 'old').read_bytes() != (r.root / 'new').read_bytes()
+    assert r.setup('show', ':f') == b'two\n' and (r.root / 'f').read_bytes() == b'one\n'
+
+
+def ancestor_cached(r):
+    patch = ancestor_edit(r)
+    r.write('f', b'unstaged\n')
+    yield step('apply', '--cached', '--apply', '--build-fake-ancestor=before', data=patch)
+    assert (r.root / 'f').read_bytes() == b'unstaged\n'
+    assert r.setup('show', ':f') == b'two\n'
+
+
+def ancestor_modes(r):
+    ancestor_edit(r)
+    r.write('other', b'text\n')
+    r.setup('add', 'other')
+    for name in ('f', 'other'):
+        (r.root / name).chmod(0o755)
+    modes = r.setup('diff')
+    r.setup('restore', '.')
+    yield step('apply', '--check', '--cached', '--build-fake-ancestor=modes', data=modes)
+    yield step('apply', '--index', '--apply', '--build-fake-ancestor=again', data=modes)
+    assert (r.root / 'modes').read_bytes() == (r.root / 'again').read_bytes()
+
+
+def ancestor_failed(r):
+    patch = ancestor_edit(r)
+    r.write('f', b'unrelated\n')
+    for flags in (('--check',), ('--apply', '--index')):
+        yield step('apply', '--build-fake-ancestor=failed', '--stat', *flags, data=patch)
+        assert not (r.root / 'failed').exists()
+
+
+def ancestor_metadata(r):
+    patch = ancestor_edit(r)
+    plain = b''.join(line for line in patch.splitlines(True) if not line.startswith(b'index '))
+    yield step('apply', '--check', '--build-fake-ancestor=bad', '--stat', data=plain)
+    missing = re.sub(rb'index [a-f0-9]+', b'index deadbeef', patch)
+    yield step('apply', '--build-fake-ancestor=bad', data=missing)
+    yield step('apply', '--build-fake-ancestor=bad', data=b'diff --git a/absent b/absent\nold mode 100644\nnew mode 100755\n')
+    assert not (r.root / 'bad').exists()
+
+
+def ancestor_filtered(r):
+    patch = ancestor_edit(r)
+    yield step('apply', '--check', '--exclude=f', '--stat', '--build-fake-ancestor=empty', data=patch)
+    yield step('apply', '--allow-empty', '--stat', '--build-fake-ancestor=unused', data=b'')
+    assert (r.root / 'empty').is_file() and not (r.root / 'unused').exists()
+
+
+def ancestor_operands(r):
+    patch = ancestor_edit(r)
+    r.write('first', patch)
+    r.write('second', patch.replace(b'a/f', b'a/g').replace(b'b/f', b'b/g'))
+    r.write('nothing', b'')
+    yield step('apply', '--build-fake-ancestor=selected', '--allow-empty', 'first', 'nothing')
+    yield step('apply', '--build-fake-ancestor=filtered', '--stat', '--exclude=g', 'first', 'second')
+    assert (r.root / 'selected').stat().st_size > (r.root / 'filtered').stat().st_size
+
+
+def ancestor_whitespace(r):
+    patch = ancestor_edit(r).replace(b'+two\n', b'+two \n')
+    yield step('apply', '--check', '--stat', '--whitespace=error', '--build-fake-ancestor=checked', data=patch)
+    assert (r.root / 'checked').is_file() and (r.root / 'f').read_bytes() == b'one\n'
+
+
+def ancestor_verbosity(r):
+    patch = ancestor_edit(r)
+    yield step('apply', '--quiet', '--stat', '--numstat', '--build-fake-ancestor=quiet', data=patch)
+    yield step('apply', '--check', '--apply', '-v', '--build-fake-ancestor=loud', data=patch)
+    assert (r.root / 'quiet').read_bytes() == (r.root / 'loud').read_bytes()
+
+
 def apply_ancestor(r):
     r.write('f', b'one\n')
     r.setup('add', 'f')
@@ -2691,6 +2787,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-torn-next': am_torn_next,
          'patches.am-torn-last': am_torn_last,
          'patches.am-abort': am_abort,
+         'patches.ancestor-check': ancestor_check,
+         'patches.ancestor-write': ancestor_write,
+         'patches.ancestor-cached': ancestor_cached,
+         'patches.ancestor-modes': ancestor_modes,
+         'patches.ancestor-failed': ancestor_failed,
+         'patches.ancestor-metadata': ancestor_metadata,
+         'patches.ancestor-filtered': ancestor_filtered,
+         'patches.ancestor-operands': ancestor_operands,
+         'patches.ancestor-whitespace': ancestor_whitespace,
+         'patches.ancestor-verbosity': ancestor_verbosity,
          'patches.apply-ancestor': apply_ancestor,
          'patches.ancestor-blob': ancestor_blob,
          'patches.apply-operands': apply_operands,

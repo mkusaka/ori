@@ -335,8 +335,9 @@ fn process(
     quote: bool,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     opts.quote = quote;
+    let combined = opts.ancestor.is_some() && (opts.apply || opts.check);
     if opts.ancestor.is_some()
-        && (ctx.is_none() || opts.apply || opts.three || opts.intent || opts.check || opts.reject)
+        && (ctx.is_none() || opts.three || opts.intent || opts.reject || combined && files.len() > 1)
     {
         return Err(Error::unsupported("combined fake ancestor request"));
     }
@@ -361,6 +362,8 @@ fn process(
         inputs.push((input, name));
     }
     let mut series = Vec::new();
+    let mut image = None;
+    let mut had_patches = false;
     for (input, name) in &inputs {
         let mut patches = match parse::named(input, &opts, name) {
             Ok(patches) => patches,
@@ -370,6 +373,11 @@ fn process(
                 return Ok((ExitStatus::Fatal, report));
             }
         };
+        // An allowed empty operand does nothing. A filtered operand still emits an empty image.
+        if patches.is_empty() {
+            continue;
+        }
+        had_patches = true;
         if !opts.prefix.is_empty() {
             patches.retain(|p| p.name().is_ok_and(|name| name.starts_with(&opts.prefix)));
         }
@@ -391,24 +399,32 @@ fn process(
                 })
             });
         }
-        if patches.is_empty() {
-            continue;
-        }
         if opts.reverse {
             patches.reverse();
         }
-        report.extend(opts.stats.render(&patches, quote)?);
-        if processing || opts.ancestor.is_some() {
+        if let (Some(ctx), Some(_)) = (ctx, &opts.ancestor)
+            && !combined
+        {
+            // Validate every operand before publishing the final independent image.
+            image = match ctx.repo.layout.format {
+                Format::Sha1 => index::ancestor_image(ctx, &ctx.objects::<Sha1>()?, None, &patches)?,
+                Format::Sha256 => index::ancestor_image(ctx, &ctx.objects::<Sha256>()?, None, &patches)?,
+            };
+            if image.is_none() {
+                return Ok((ExitStatus::Fatal, report));
+            }
+        }
+        if !opts.quiet {
+            report.extend(opts.stats.render(&patches, quote)?);
+        }
+        if processing && image.is_none() {
             series.extend(patches);
         }
     }
-    if let (Some(ctx), Some(path)) = (ctx, &opts.ancestor) {
-        let path = cwd.join(path);
-        match ctx.repo.layout.format {
-            Format::Sha1 => index::ancestor::<Sha1>(ctx, Some(&path), &series)?,
-            Format::Sha256 => index::ancestor::<Sha256>(ctx, Some(&path), &series)?,
-        }
-    } else if !series.is_empty() {
+    let whitespace_error = opts.rules.whitespace == Whitespace::Error;
+    if let (Some(ctx), Some(path), Some(bytes)) = (ctx, &opts.ancestor, image) {
+        index::ancestor(ctx, &cwd.join(path), &bytes)?;
+    } else if combined && had_patches || !series.is_empty() {
         let patches = series;
         status = if let Some(ctx) = ctx {
             match ctx.repo.layout.format {
@@ -424,6 +440,9 @@ fn process(
                 prepare::<Sha1>(cwd, None, None, &mut opts, &patches, styles, |patch, _, _| Source::local(cwd, patch))?;
             plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts, false).map(|_| ()))?
         };
+    }
+    if status != ExitStatus::Success && inputs.len() == 1 && !(status == ExitStatus::Fatal && whitespace_error) {
+        report.clear();
     }
     Ok((status, report))
 }
@@ -545,7 +564,7 @@ impl Plan {
             && (p.old.is_some() || add_add && (opts.mail_subject.is_none() || before.is_some()))
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), prior, opts, self)?
         {
-            if verbose && !opts.check {
+            if verbose && (!opts.check || opts.apply) {
                 p.progress(&mut self.results, b"Applied patch ", b" cleanly.\n", opts.quote);
             }
             self.errors = self.errors.saturating_add(merged.errors);
@@ -630,7 +649,7 @@ impl Plan {
             }
             rejects.extend_from_slice(hunk.raw);
         }
-        if verbose && !opts.check {
+        if verbose && (!opts.check || opts.apply) {
             if failed.is_empty() {
                 p.progress(&mut self.results, b"Applied patch ", b" cleanly.\n", opts.quote);
             } else {
@@ -927,6 +946,9 @@ fn execute<H: HashKind>(
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let target = options.target;
+    if options.ancestor.is_some() {
+        index::check_ancestor(ctx, &index, &options, patches)?;
+    }
     let sparse = sparse_plan(ctx, &index, &options, patches)?;
     if sparse.is_some() {
         index = crate::sparse_checkout::expand_snapshot(ctx, index)?.0;
@@ -1032,7 +1054,7 @@ fn execute<H: HashKind>(
     }
     // A failed reconstruction leaves the original ancestor available to am --retry.
     if plan.rejected_base {
-        index::ancestor::<H>(ctx, None, patches)?;
+        index::save_mail_ancestor(ctx, &store, patches)?;
     }
     if let Some(progress) = progress
         && !plan.failed
@@ -1054,6 +1076,17 @@ fn execute<H: HashKind>(
         return plan
             .finish(root, &options, |changes| index::publish_sparse(ctx, index, &store, &options, changes, &rules));
     }
+    // Prepare the auxiliary image before any checkout (even --check can restore a missing file).
+    let ancestor = if let Some(path) = &options.ancestor
+        && !plan.failed
+    {
+        let Some(bytes) = index::ancestor_image(ctx, &store, Some(&index), patches)? else {
+            return Ok(ExitStatus::Fatal);
+        };
+        Some(index::PendingAncestor::stage(ctx, ctx.cwd.join(path), &bytes)?)
+    } else {
+        None
+    };
     // Lock failure takes precedence over a dirty preimage, but no lock
     // may be created until every unsupported case has been ruled out.
     let mut locked = if (target != Target::Worktree || options.intent) && (!options.check || options.apply) {
@@ -1102,13 +1135,18 @@ fn execute<H: HashKind>(
         let updates = crate::working::Updates::for_image(held.base());
         held.check(ctx, updates)?.publish(ctx)?;
     }
-    plan.finish(root, &options, |changes| {
+    let status = plan.finish(root, &options, |changes| {
         index::publish(ctx, locked, &store, &options, changes, patches)?;
         if rerere {
             crate::rerere::record::<H>(ctx)?;
         }
         Ok(())
-    })
+    })?;
+    // Whitespace errors are reported after the independent ancestor output.
+    if let Some(ancestor) = ancestor {
+        ancestor.publish()?;
+    }
+    Ok(status)
 }
 fn check_links(
     patches: &[parse::Patch<'_>],

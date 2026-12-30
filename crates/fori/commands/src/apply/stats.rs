@@ -49,6 +49,10 @@ impl Output {
     }
 }
 fn stat(out: &mut Vec<u8>, patches: &[Patch<'_>], high: bool) -> Result<()> {
+    if patches.is_empty() {
+        out.extend_from_slice(b" 0 files changed\n");
+        return Ok(());
+    }
     let mut quoted = Vec::new();
     let (mut width, mut max, mut added, mut deleted) = (0, 0, 0, 0);
     for p in patches {
