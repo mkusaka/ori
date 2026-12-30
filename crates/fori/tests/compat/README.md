@@ -66,6 +66,22 @@ including a durability partition for shards 0–5, and uploads its original
 or upload does not suppress the second shard after successful client setup.
 A lost runner can still leave an incomplete pair.
 
+Use `python3 io_assignments.py DIRECTORY` before attributing a writer error
+to a job. Supply one run's complete `jobs.json` and `artifacts.json` API
+responses and the cached `writer-errors-*.zip` files. Use the matching
+shard layout. Job and artifact order are unrelated: `writer errors OS N`
+owns `writer-errors-OS-N`, and `writer errors macos-26 N and M` owns both
+numbered Mac archives. New trial and upload steps name their own shard;
+older jobs show only their combined status. Check the separate kernel and
+blob step outcomes for the volume job.
+
+The report checks run and head, unique ownership and each available ZIP
+digest. It refuses reruns because the manifest has no per-artifact attempt.
+A verified ZIP beside a queued job suggests stale metadata, not a pass.
+Exit 1 requests review of incomplete or unsuccessful assignments. Exit 2
+indicates invalid or ambiguous input. Exit 0 checks the handoff only, not
+the writer receipts, durability or recovery verdicts.
+
 Run `python3 replay_io.py DIRECTORY` here on the tested revision with the
 24 Mac ZIP files from one attempt. It checks log names, baseline order and
 writer totals against that revision's plan. Exit 1 requests review of failed

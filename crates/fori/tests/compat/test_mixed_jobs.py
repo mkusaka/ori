@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from itertools import combinations
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from io_assignments import assignments
 from mixed_jobs import KINDS, MAC_IO_SECONDS, SEQUENCE_COST, mac_io_pairs, native_shards, plan, series, series_order
 from replay_effects import replay as replay_effects, trials as effect_trials
 from replay_io import replay as replay_io
@@ -265,6 +267,91 @@ def io_rows(matrix):
             yield peer
 
 
+class WriterAssignments(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.rows = []
+        self.jobs = []
+        self.artifacts = []
+        for number, os_name, shards in [(400, 'ubuntu-24.04-arm', [4]), (900, 'macos-26', [7, 1]),
+                                        (800, 'ubuntu-24.04-arm', [1]), (600, 'ubuntu-24.04', ['volume'])]:
+            job = dict(id=number, run_id=2, run_attempt=1, head_sha='a' * 40, runner_id=3,
+                       name=f'writer errors {os_name} ' + ' and '.join(map(str, shards)),
+                       status='completed', conclusion='success', steps=[])
+            self.jobs.append(job)
+            for shard in shards:
+                self.rows.append(dict(os=os_name, shard=shard))
+                name = f'writer-errors-{os_name}-{shard}'
+                if shard != 'volume':
+                    job['steps'].append(dict(name='Trial ' + name, conclusion='success'))
+                job['steps'].append(dict(name='Publish ' + name, conclusion='success'))
+                path = self.root / (name + '.zip')
+                with ZipFile(path, 'w') as archive:
+                    archive.writestr('report.log', name)
+                self.artifacts.insert(0, dict(id=100 + len(self.rows), name=name,
+                    workflow_run=dict(id=2, head_sha=job['head_sha']),
+                    digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
+
+    def report(self):
+        for key, rows in [('jobs', self.jobs), ('artifacts', self.artifacts)]:
+            data = {'total_count': len(rows), key: rows}
+            (self.root / (key + '.json')).write_text(json.dumps(data))
+        with patch('io_assignments.io_jobs', return_value=self.rows), redirect_stdout(StringIO()) as output:
+            code = assignments(self.root)
+        return code, output.getvalue()
+
+    def test_numbered_shards_are_not_job_or_artifact_positions(self):
+        self.jobs[0]['steps'] = []
+        self.assertEqual(self.report()[0], 1)  # Missing both steps on one owner.
+        for job in self.jobs:  # Older runs did not name any trials or uploads.
+            job['steps'] = []
+        code, text = self.report()
+        self.assertEqual(code, 0)
+        self.assertIn('ubuntu-24.04-arm-1 job=800 state=success artifact=104', text)
+        self.assertIn('ubuntu-24.04-arm-4 job=400 state=success artifact=101', text)
+        self.assertIn('ubuntu-24.04-volume job=600', text)
+        self.assertIn('macos-26-1 job=900', text)
+        self.assertIn('macos-26-7 job=900', text)
+        self.assertIn('5/5 verified ZIPs', text)
+
+    def test_partial_or_stale_evidence_keeps_the_mapping_and_requests_review(self):
+        self.jobs[2].update(runner_id=0, conclusion=None, status='queued', steps=[
+            dict(name='Trial writer-errors-ubuntu-24.04-arm-', conclusion=None)])
+        code, text = self.report()
+        self.assertEqual(code, 1)
+        self.assertIn('arm-1 job=800 state=queued artifact=104 verified-zip', text)
+        self.jobs.pop(2)
+        self.assertIn('arm-1 job=- state=missing artifact=104', self.report()[1])
+        self.artifacts.pop(0)
+        self.assertIn('volume job=600 state=success artifact=- no-manifest', self.report()[1])
+
+    def test_each_half_needs_its_own_named_step_and_upload(self):
+        paired = self.jobs[1]
+        paired['steps'][0]['conclusion'] = 'failure'
+        code, text = self.report()
+        self.assertEqual(code, 1)
+        self.assertIn("'Trial': 'failure'", text)
+        paired['steps'][0]['conclusion'] = 'success'
+        del paired['steps'][2:]
+        self.assertEqual(self.report()[0], 1)
+        paired['steps'][0]['name'] = 'Trial writer-errors-macos-26-9'
+        with self.assertRaisesRegex(ValueError, 'unexpected'):
+            self.report()
+
+    def test_ambiguous_or_wrong_evidence_is_rejected(self):
+        for row, key, bad in [(self.jobs[0], 'run_attempt', 2), (self.jobs[0], 'head_sha', 'other'),
+                              (self.artifacts[0], 'digest', 'sha256:wrong'),
+                              (self.artifacts[0]['workflow_run'], 'id', 9),
+                              (self.artifacts[0], 'name', self.artifacts[1]['name'])]:
+            with self.subTest(key=key), patch.dict(row, {key: bad}), self.assertRaises(ValueError):
+                self.report()
+        self.jobs.append(dict(self.jobs[0], id=401))
+        with self.assertRaisesRegex(ValueError, 'duplicate owner'):
+            self.report()
+
+
 class PairedWriterJobs(unittest.TestCase):
     def test_pairs_fit_the_recorded_target_and_reject_a_substituted_id(self):
         rows = [dict(shard=i) for i in range(24)]
@@ -319,6 +406,10 @@ class PairedWriterJobs(unittest.TestCase):
         self.assertEqual(shared.count('timeout-minutes: 90'), 2)
         self.assertIn('if: *paired', shared)
         self.assertIn('run: *writer-trials', shared)
+        for shard in ('matrix.shard', 'matrix.peer.shard'):
+            name = 'writer-errors-${{ matrix.os }}-${{ ' + shard + ' }}'
+            for prefix in ('Trial ', 'Publish ', ''):
+                self.assertIn('name: ' + prefix + name, shared)
         self.assertIn('WRITERS: ${{ matrix.peer.writers }}', shared)
         self.assertIn('SHARD: ${{ matrix.peer.shard }}', shared)
         self.assertIn('name: writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}', shared)
