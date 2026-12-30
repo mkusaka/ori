@@ -1,7 +1,7 @@
 use super::{Names, parseopt};
-use crate::revision::REF_RULES;
+use crate::revision::{REF_RULES, ref_candidate};
 use fori_core::{HashKind, Result};
-use fori_refs::{RefName, RefStore};
+use fori_refs::RefStore;
 
 // A namespace iterator supplies a stripped name. Resolve that spelling, not
 // necessarily the ref that produced it (including remote symbolic defaults).
@@ -14,7 +14,7 @@ pub(super) fn group_name<H: HashKind>(
     let mut found = None;
     for &(prefix, suffix) in REF_RULES {
         let candidate = [prefix, name, suffix].concat();
-        let Ok(reference) = RefName::new(&candidate) else { continue };
+        let Some(reference) = ref_candidate(&candidate) else { continue };
         let resolved = store.resolve(reference)?;
         if resolved.id.is_none() {
             continue;
@@ -33,9 +33,6 @@ pub(super) fn group_name<H: HashKind>(
 }
 
 pub(super) fn shorten<H: HashKind>(store: &dyn RefStore<H>, name: &[u8], mode: Names) -> Result<Vec<u8>> {
-    if mode == Names::Loose {
-        return Ok(crate::update_ref::shorten(store, name)?.to_vec());
-    }
     // Strict shortening also checks rules later in the lookup order.
     'rule: for &(prefix, suffix) in REF_RULES.iter().rev() {
         let Some(short) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
@@ -44,8 +41,11 @@ pub(super) fn shorten<H: HashKind>(store: &dyn RefStore<H>, name: &[u8], mode: N
         }
         for &(other, end) in REF_RULES {
             let candidate = [other, short, end].concat();
+            if mode == Names::Loose && candidate == name {
+                break;
+            }
             if candidate != name
-                && let Ok(reference) = RefName::new(&candidate)
+                && let Some(reference) = ref_candidate(&candidate)
                 && store.resolve(reference)?.id.is_some()
             {
                 continue 'rule;

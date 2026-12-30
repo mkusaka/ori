@@ -267,14 +267,20 @@ impl<'a, H: HashKind> History<'a, H> {
 
     pub fn author_time(&mut self, pos: Position) -> Result<u64> {
         let id = self.get(pos)?.id;
+        if let Some(time) = self.rows.get(pos.0 as usize).and_then(Option::as_ref).and_then(|row| row.author) {
+            return Ok(time);
+        }
+        let time = self.read_author(id)?;
         let row = self
             .rows
             .get_mut(pos.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| Error::invalid("missing history row"))?;
-        if let Some(time) = row.author {
-            return Ok(time);
-        }
+        row.author = Some(time);
+        Ok(time)
+    }
+
+    pub(crate) fn read_author(&mut self, id: Id<H>) -> Result<u64> {
         if self.buffered_commit != Some(id) {
             let original = self.overrides.resolve(id)?;
             self.reads = self.reads.saturating_add(1);
@@ -284,9 +290,7 @@ impl<'a, H: HashKind> History<'a, H> {
             }
             self.buffered_commit = Some(id);
         }
-        let time = Commit::<H>::parse(&self.buffer)?.author_time();
-        row.author = Some(time);
-        Ok(time)
+        Ok(Commit::<H>::parse(&self.buffer)?.author_time())
     }
 
     pub(crate) fn tree_entries(&mut self, tree: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
@@ -464,10 +468,14 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(next - excluded)
     }
 
+    pub(crate) fn loaded(&self, pos: Position) -> bool {
+        self.rows.get(pos.0 as usize).is_some_and(Option::is_some)
+    }
+
     pub fn get(&mut self, pos: Position) -> Result<Parsed<'_, H>> {
         let id = self.id(pos)?;
         let index = pos.0 as usize;
-        if self.rows.get(index).is_none_or(Option::is_none) {
+        if !self.loaded(pos) {
             let checkpoint = self.edges.len();
             let row = self.read_row(id).inspect_err(|_| self.edges.truncate(checkpoint))?;
             self.rows.resize(self.names.ids.len(), None);

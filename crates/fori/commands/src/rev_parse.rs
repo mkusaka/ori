@@ -529,7 +529,9 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                         if is_path(ctx, &path, output_prefix.is_some()) {
                             continue;
                         }
-                        if !spec.contains(&b':') && !spec.windows(2).any(|s| s == b"@{") {
+                        if !spec.contains(&b':')
+                            && (revision::upstream_selector(spec) || !spec.windows(2).any(|s| s == b"@{"))
+                        {
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
                             if spec.starts_with(b"-") {
                                 return Err(Error::invalid(format!(

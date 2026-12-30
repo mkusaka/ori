@@ -28,6 +28,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) no_walk: Option<bool>,
     pub(crate) revs: Vec<&'a [u8]>,
     input_revs: std::ops::Range<usize>,
+    explicit_paths: bool,
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
@@ -235,7 +236,7 @@ impl<'a> Listing<'a> {
         let prefix = &ctx.repo.layout.prefix;
         let explicit = args.iter().any(|a| a == "--");
         let mut first_path = None;
-        let mut list = Self::default();
+        let mut list = Self { explicit_paths: explicit, ..Self::default() };
         let opts = &mut list.walk;
         let total = args.len();
         let mut args = args.iter().map(|s| s.as_bytes());
@@ -372,6 +373,29 @@ impl<'a> Listing<'a> {
             self.walk.ancestry_anchors.push(history.position(id)?);
         }
         Ok(())
+    }
+
+    fn range_error(&self, index: usize, arg: &[u8], err: Error) -> Error {
+        if revision::upstream_selector(arg)
+            && matches!(err.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision")
+        {
+            return self.invalid_revision(index, arg);
+        }
+        if self.exclude_promisor
+            && arg.windows(3).any(|w| w == b"...")
+            && let fori_core::Reason::Missing(id) = err.reason()
+        {
+            eprintln!("error: Could not read {id}\nerror: could not parse commit {id}");
+            return self.invalid_revision(index, arg);
+        }
+        err
+    }
+
+    fn invalid_revision(&self, index: usize, arg: &[u8]) -> Error {
+        if self.explicit_paths || self.input_revs.contains(&index) {
+            return Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)));
+        }
+        revision::unknown_argument(arg)
     }
 
     pub(crate) fn has_paths(&self) -> bool {
@@ -912,15 +936,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || incremental
             || list.verify
             || list.unpacked
-            || list.sides
             || list.has_paths()
-            || list.boundary
             || list.cherry_pick
             || list.cherry_mark
             || list.only_left.is_some()
             || list.walk.ancestry_path
             || list.walk.simplify_merges
-            || list.no_walk.is_some()
         {
             return Err(Error::unsupported("modified promisor exclusion walk"));
         }
@@ -1011,7 +1032,7 @@ fn show<H: HashKind>(
         Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history, boundary.as_ref())?)
     } else {
         let mut ignore_missing = false;
-        for &arg in &list.revs {
+        for (index, &arg) in list.revs.iter().enumerate() {
             if arg == b"--indexed-objects" {
                 continue;
             }
@@ -1033,7 +1054,7 @@ fn show<H: HashKind>(
                 return Ok(ExitStatus::Usage);
             }
             if list.patterns.is_some() || list.quiet {
-                range.add(ctx, &store, &mut history, arg)?;
+                range.add(ctx, &store, &mut history, arg).map_err(|err| list.range_error(index, arg, err))?;
             } else {
                 if let Err(err) = range.add_display_tip(ctx, &store, &mut history, arg) {
                     // Explicit trees and blobs, including tree:path, are not commit roots.
@@ -1044,7 +1065,7 @@ fn show<H: HashKind>(
                     {
                         continue;
                     }
-                    return Err(err);
+                    return Err(list.range_error(index, arg, err));
                 }
             }
         }

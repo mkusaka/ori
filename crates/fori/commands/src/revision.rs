@@ -115,6 +115,14 @@ pub(crate) fn upstream_selector(name: &[u8]) -> bool {
     })
 }
 
+// The first DWIM rule tries the literal name. Do not read repository
+// metadata as loose refs, including through a worktree qualifier.
+pub(crate) fn ref_candidate(bytes: &[u8]) -> Option<RefName<'_>> {
+    let name = RefName::new(bytes).ok()?;
+    let (_, local) = name.split_scope();
+    (local.is_root() || local.is_pseudo() || local.as_bytes().starts_with(b"refs/")).then_some(name)
+}
+
 // Git refs.c:ref_rev_parse_rules, in lookup order.
 pub(super) const REF_RULES: &[(&[u8], &[u8])] = &[
     (b"", b""),
@@ -157,6 +165,7 @@ fn base<H: HashKind>(
         name
     };
     let store = if display { display_refs::<H>(&ctx.repo.layout)? } else { refs::<H>(&ctx.repo.layout)? };
+    let mut shorthand = None;
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
         let mut parts = s.rsplitn(2, |c| *c == b'{');
         let suffix = parts.next()?;
@@ -196,28 +205,37 @@ fn base<H: HashKind>(
                         String::from_utf8_lossy(record.merge)
                     )));
                 }
+                // A local merge shorthand is a ref lookup, not necessarily a head.
+                // Keep the original selector for ambiguity diagnostics.
+                if record.shorthand() {
+                    shorthand = Some(record.merge);
+                }
                 record.target
             };
-            let target = store.resolve(RefName::new(&target)?)?;
-            return Ok(Revision { id: target.id.ok_or_else(missing)?, name: Some(target.name), mode: None });
-        }
-        let selector = reflog::Selector::parse(suffix)?;
-        if branch.ends_with(b"}") {
-            // Resolve one branch shorthand before consulting its reflog. Do
-            // not recurse through an unbounded chain of user selectors.
-            if branch.iter().filter(|&&c| c == b'{').count() != 1 {
-                return Err(missing());
+            if shorthand.is_none() {
+                let target = store.resolve(RefName::new(&target)?)?;
+                return Ok(Revision { id: target.id.ok_or_else(missing)?, name: Some(target.name), mode: None });
             }
-            let prior = base::<H>(ctx, branch, Hint::Any, false, source)?;
-            let full = prior.name.ok_or_else(missing)?;
-            let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?, warn_reflog)?;
-            return Ok(Revision { id, name: None, mode: None });
+            (name, None)
+        } else {
+            let selector = reflog::Selector::parse(suffix)?;
+            if branch.ends_with(b"}") {
+                // Resolve one branch shorthand before consulting its reflog. Do
+                // not recurse through an unbounded chain of user selectors.
+                if branch.iter().filter(|&&c| c == b'{').count() != 1 {
+                    return Err(missing());
+                }
+                let prior = base::<H>(ctx, branch, Hint::Any, false, source)?;
+                let full = prior.name.ok_or_else(missing)?;
+                let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?, warn_reflog)?;
+                return Ok(Revision { id, name: None, mode: None });
+            }
+            (branch, Some(selector))
         }
-        (branch, Some(selector))
     } else {
         (name, None)
     };
-    let key = match name {
+    let key = match shorthand.unwrap_or(name) {
         b"" | b"@" => b"HEAD".as_slice(),
         other => other,
     };
@@ -232,7 +250,7 @@ fn base<H: HashKind>(
             qualified = [prefix, key, suffix].concat();
             &qualified
         };
-        let Ok(reference) = RefName::new(candidate) else { continue };
+        let Some(reference) = ref_candidate(candidate) else { continue };
         let resolved = match store.resolve(reference) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -258,19 +276,22 @@ fn base<H: HashKind>(
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
             id = selector.select(&*store, id, name, log_ref, warn_reflog)?;
         }
-        if let Source::Parse(_, Some(ambiguous)) = source
+        let warn = shorthand.is_some() || display && matches!(hint, Hint::Committish);
+        if (matches!(source, Source::Parse(_, Some(_))) || warn)
             && log.is_none()
             && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
         {
             // Keep the winning resolution. Only later rules can make it ambiguous.
             for &(prefix, suffix) in rules {
                 let other = [prefix, key, suffix].concat();
-                if let Ok(reference) = RefName::new(&other)
+                if let Some(reference) = ref_candidate(&other)
                     && store.resolve(reference)?.id.is_some()
                 {
-                    **ambiguous = true;
-                    if report {
-                        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(key));
+                    if let Source::Parse(_, Some(ambiguous)) = source {
+                        **ambiguous = true;
+                    }
+                    if report || warn && !matches!(source, Source::Parse(..)) {
+                        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(name));
                     }
                     break;
                 }
@@ -278,7 +299,7 @@ fn base<H: HashKind>(
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
-    if log.is_none() {
+    if log.is_none() && shorthand.is_none() {
         let (digits, kind) = if key.iter().all(u8::is_ascii_hexdigit) {
             (key, hint)
         } else if let Some((before, hash)) = key.windows(2).rposition(|p| p == b"-g").map(|i| key.split_at(i))

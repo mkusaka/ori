@@ -250,8 +250,8 @@ pub(crate) fn show<H: HashKind>(
             }
             Ok(())
         };
-        if !targets.is_empty() || (all && ctx.repo.layout.common_dir.join("worktrees").is_dir()) {
-            return Err(Error::unsupported("combined or linked reflog walk"));
+        if !targets.is_empty() {
+            return Err(Error::unsupported("combined reflog walk"));
         }
         crate::ranges::ref_pages(refs, b"refs/", |page| {
             for row in page.rows() {
@@ -268,6 +268,7 @@ pub(crate) fn show<H: HashKind>(
         })?;
         if all {
             add(b"HEAD", true)?;
+            crate::ranges::other_heads(ctx, refs, |name, _| add(name, true))?;
         }
     } else {
         if targets.is_empty() {

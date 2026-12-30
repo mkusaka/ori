@@ -138,6 +138,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     saved: Vec<u8>,
     saved_id: Option<Id<H>>,
     missing: Option<Vec<Id<H>>>,
+    crossed_promise: bool,
     child_edges: Option<ChildEdges>,
     maximal: HashSet<Position>,
 }
@@ -321,6 +322,7 @@ impl<'a, H: HashKind> History<'a, H> {
             saved: Vec::new(),
             saved_id: None,
             missing: None,
+            crossed_promise: false,
             child_edges: None,
             maximal: HashSet::new(),
         };
@@ -353,6 +355,38 @@ impl<H: HashKind> Walk<'_, '_, H> {
     /// Graft and shallow parents apply before path simplification, including for diffs.
     pub fn graft_parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
         self.history.overrides.parents(id)
+    }
+
+    /// Read a boundary's effective ancestry and sort key from the same walk.
+    pub fn boundary_row(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<u64> {
+        let pos = self.history.position(id)?;
+        // A promised hole is still a named parent, but has no commit row.
+        let boundary = self.history.boundary(pos)?;
+        if boundary == WalkBoundary::Missing {
+            out.clear();
+            if self.options.order == Order::AuthorDate {
+                return Err(Error::invalid(format!("cannot read commit object {id}")));
+            }
+            return Ok(0);
+        }
+        // A first-parent walk names untouched side parents without parsing
+        // their ancestry. Reading an author date must not add dependencies.
+        if self.options.first_parent
+            && !self.history.loaded(pos)
+            && !(self.crossed_promise && boundary == WalkBoundary::Packed)
+        {
+            out.clear();
+            return if self.options.order == Order::AuthorDate { self.history.read_author(id) } else { Ok(0) };
+        }
+        self.rewritten_parents(id, out)?;
+        match self.options.order {
+            Order::AuthorDate => self.history.author_time(pos).map_err(|err| match err.reason() {
+                fori_core::Reason::Missing(_) => Error::invalid(format!("cannot read commit object {id}")),
+                _ => err,
+            }),
+            Order::Date => Ok(self.history.get(pos)?.time),
+            _ => Ok(0),
+        }
     }
 
     /// Get the parents used by the simplified walk, without changing
@@ -454,7 +488,17 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 
     fn discover(&mut self, pos: Position) -> Result<bool> {
-        Ok(self.seen.insert(pos) && self.history.boundary(pos)? == WalkBoundary::Follow)
+        if !self.seen.insert(pos) {
+            return Ok(false);
+        }
+        let boundary = self.history.boundary(pos)?;
+        // Checking a missing positive parent parses the packed promises. An
+        // absent ancestor below an exclusion doesn't expose those side rows.
+        self.crossed_promise |= boundary == WalkBoundary::Missing;
+        if boundary == WalkBoundary::Packed && self.options.first_parent && self.options.rewrite_parents {
+            self.history.get(pos)?;
+        }
+        Ok(boundary == WalkBoundary::Follow)
     }
 
     // A graph row lacks the author date. Check at exploration time, not
@@ -524,14 +568,27 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(())
     }
 
+    // Without generation numbers Git sorts the completed first-parent list.
+    // Side parents already selected by another tip still constrain that sort.
+    fn order_selected_parents(&self) -> bool {
+        self.options.first_parent
+            && self.history.graph().is_none()
+            && self.options.paths.is_empty()
+            && self.history.tree_filter.is_none()
+    }
+
     // Below this generation no commit can still contribute a child to a ready tip.
     fn count_children(&mut self, cutoff: u64) -> Result<()> {
+        let mut side_parents = Vec::new();
         while self.pending.peek().is_some_and(|&(level, _)| level >= cutoff) {
             let Some((_, pos)) = self.pending.pop() else { break };
             self.check_author(pos)?;
             let row = self.history.get(pos)?;
             if self.options.since.is_some_and(|min| row.time < min) {
                 continue;
+            }
+            if self.order_selected_parents() {
+                side_parents.extend(self.history.get(pos)?.parents.iter().skip(1).copied());
             }
             let choice = self.paths.choose(self.history, &self.options, pos)?;
             for i in choice.follow {
@@ -543,6 +600,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 if let Some(n) = self.children.get_mut(&parent) {
                     *n = n.saturating_add(1);
                 }
+            }
+        }
+        for parent in side_parents {
+            if let Some(n) = self.children.get_mut(&parent) {
+                *n = n.saturating_add(1);
             }
         }
         Ok(())
@@ -592,18 +654,25 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if let Some(edges) = &mut self.child_edges {
                 // First-parent limits traversal, not the edges of a merge
                 // whose other parents are also reached from explicit tips.
-                let range = if self.options.first_parent && !self.options.rewrite_parents {
-                    0..count
-                } else {
-                    choice.follow.clone()
-                };
+                let range =
+                    if self.options.first_parent && self.options.paths.is_empty() && self.history.tree_filter.is_none()
+                    {
+                        0..count
+                    } else {
+                        choice.follow.clone()
+                    };
                 let parents =
                     self.history.get(pos)?.parents.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
                 for &parent in parents {
                     edges.links.push((pos, edges.heads.insert(parent, edges.links.len())));
                 }
             }
-            for i in choice.follow.clone() {
+            let release = if !self.children.is_empty() && self.order_selected_parents() {
+                0..count
+            } else {
+                choice.follow.clone()
+            };
+            for i in release {
                 if self.tips_only {
                     break;
                 }
@@ -617,8 +686,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
                         self.enqueue(parent)?;
                         continue;
                     }
-                    // A stopped parent never entered the generation queue.
-                    if self.history.stops.is_some() && !self.children.contains_key(&parent) {
+                    // Stopped and unselected side parents never entered the queue.
+                    if !self.children.contains_key(&parent) {
                         continue;
                     }
                     let cutoff = self.history.get(parent)?.generation;

@@ -44,11 +44,14 @@ pub(super) fn show<H: HashKind>(
     };
     let mut raw = Vec::new();
     let mut scratch = Vec::new();
+    let unfiltered = !list.has_paths();
+    let order = list.walk.order;
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     if list.children && !list.count {
         walk.prepare_children()?;
     }
-    while let Some(id) = walk.next() {
+    while remaining != 0 || comparison.is_some() {
+        let Some(id) = walk.next() else { break };
         let id = id?;
         let side = left.contains(&id);
         if list.only_left.is_some_and(|wanted| side != wanted) {
@@ -107,15 +110,26 @@ pub(super) fn show<H: HashKind>(
             }
         }
     }
+    let mut deferred = None;
     if list.boundary {
-        crate::log::boundaries::sort(store, &mut edges, &shown, false)?;
-        if list.count {
+        let sorted = if unfiltered {
+            crate::log::boundaries::sort_with(&mut edges, &shown, order, |id, out| walk.boundary_row(id, out))
+        } else {
+            crate::log::boundaries::sort(store, &mut edges, &shown, false)
+        };
+        // Forward output precedes loading the boundary author dates.
+        if let Err(err) = sorted {
+            if reverse || list.count {
+                return Err(err);
+            }
+            deferred = Some(err);
+        } else if list.count {
             total += edges.len();
             if list.sides {
                 lhs += edges.iter().filter(|id| left.contains(id)).count();
             }
         } else {
-            rows.extend(edges.into_iter().map(|id| (id, b'-')));
+            rows.extend(edges.into_iter().rev().map(|id| (id, b'-')));
         }
     }
     if list.count {
@@ -142,6 +156,8 @@ pub(super) fn show<H: HashKind>(
             if list.parents || list.children {
                 if list.children {
                     walk.child_ids(id, &mut parents)?;
+                } else if mark == b'-' && unfiltered {
+                    walk.boundary_row(id, &mut parents)?;
                 } else {
                     walk.rewritten_parents(id, &mut parents)?;
                 }
@@ -152,5 +168,5 @@ pub(super) fn show<H: HashKind>(
             ctx.out.write_all(if list.nul { b"\0" } else { b"\n" }).map_err(output_error)?;
         }
     }
-    Ok(ExitStatus::Success)
+    deferred.map_or(Ok(ExitStatus::Success), Err)
 }
