@@ -184,9 +184,8 @@ class Expiry(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(RuntimeError):
                 gc.check_writes(rows[:i]+[row]+rows[i+1:], end)
         cut = ('write', 24, pack, errno.ENOSPC)
-        for tail in ([], [rows[23]]):
-            gc.check_writes(rows[:24]+tail, cut)
-        for tail in ([rows[24]], [rows[23]]*2, [('write:41', paths[23])]):
+        gc.check_writes(rows[:24], cut)
+        for tail in ([rows[23]], [rows[24]], [rows[23]]*2, [('write:41', paths[23])]):
             with self.assertRaisesRegex(RuntimeError, 'after GC failure'):
                 gc.check_writes(rows[:24]+tail, cut)
         with self.assertRaisesRegex(RuntimeError, 'after GC failure'):
@@ -562,6 +561,61 @@ class Expiry(unittest.TestCase):
                     recovery.next_gc(repo, 'gc --quiet', b'', self.once, 'sha1', source, gc.physical(source))
             repo.run.assert_not_called()
 
+    def test_gc_draft_schedule_is_disjoint_from_the_36_earlier_stops(self):
+        from collections import Counter
+        import gc_recovery as recovery
+        import io_delta
+        peers = {n: (ordinal, '.git/'+path) for n, _, ordinal, path in io_delta.gc_stops()}
+        peers.update({24: (17, '.git/objects/pack/tmp_pack_#'), 25: (21, '.git/objects/pack/tmp_rev_#'),
+                      26: (19, '.git/objects/pack/tmp_idx_#')})
+        counts = Counter()
+        for n in range(1, 32):
+            path = gc.TMP if n % 4 == 0 else gc.LOCK
+            if n >= 24:
+                path = {29: '.git/info/tmp', 30: '.git/objects/info/tmp'}.get(n, '.git/objects/pack/tmp')
+            for full, error in [(True, errno.ENOSPC), (False, errno.ENOSPC), (False, errno.EIO)]:
+                site = 'write', n, path, error
+                case = recovery.classification(site, full)
+                if n < 8 or n == 31 or (full and n >= 29):
+                    self.assertIsNone(case)
+                    continue
+                label, peer = case
+                counts[label] += 1
+                if n in (27, 28):
+                    self.assertEqual((label, peer), (recovery.PRIVATE, None))
+                else:
+                    self.assertEqual(peer, ('write', *peers[n], error))
+                with self.assertRaises(AssertionError):
+                    recovery.classification(('write', n, 'wrong', error), full)
+                self.assertIsNone(recovery.classification(('close', *site[1:]), full))
+                self.assertIsNone(recovery.classification((*site[:3], errno.EIO), True))
+                self.assertIsNone(recovery.classification((*site[:3], errno.EACCES), full))
+        self.assertEqual(counts, {recovery.EARLY: 36, recovery.EXPIRY: 16, recovery.DRAFT: 9, recovery.PRIVATE: 6})
+
+    def test_failed_git_drafts_bind_raw_diagnostic_and_normalized_image(self):
+        import gc_recovery as recovery
+        pack = Path('tmp_pack_abc123')
+        idx = Path('tmp_idx_def456')
+        rev = Path('tmp_rev_ghi789')
+        site = 'write', 21, '.git/objects/pack/tmp_rev_#', errno.EIO
+        drafts = {pack: (1, 2, 0o100444, 1, b'pack'), idx: (1, 3, 0o100444, 1, b'index'),
+                  rev: (1, 4, 0o100444, 1, b'')}
+        message = (b"fatal: sha1 file '.git/objects/pack/tmp_rev_ghi789' write error: "
+                   + os.strerror(errno.EIO).encode()+b'\nerror: failed to run (null)\n')
+        proc = SimpleNamespace(returncode=128, stdout=b'', stderr=message)
+        fields = recovery.draft_fields(proc, site, drafts)
+        self.assertEqual(fields, {'repo/.git/objects/pack/tmp_pack_<random>': [(0o100444, b'pack')],
+                                  'repo/.git/objects/pack/tmp_idx_<random>': [(0o100444, b'index')],
+                                  'repo/.git/objects/pack/tmp_rev_ghi789': (0o100444, b'')})
+        for bad in (drafts | {rev: (*drafts[rev][:4], b'extra')}, drafts | {pack: (*drafts[pack][:3], 2, b'pack')},
+                    drafts | {Path('other'): drafts[rev]}, drafts | {idx: (*drafts[idx][:4], b'')}):
+            with self.assertRaises(AssertionError):
+                recovery.draft_fields(proc, site, bad)
+        for error in (message+b'extra', message.replace(b'ghi789', b'abc123'), b'error: failed to run reflog\n'+message):
+            proc.stderr = error
+            with self.assertRaisesRegex(AssertionError, 'unexpected Git GC draft failure'):
+                recovery.draft_fields(proc, site, drafts)
+
     def test_only_the_36_one_shot_gc_stops_have_a_class(self):
         import gc_recovery as recovery
         import io_delta
@@ -587,9 +641,9 @@ class Expiry(unittest.TestCase):
         import gc_recovery as recovery
         from late_retry import Outcome, State
         logs = [name+b'@{0}:original' for name in tables.LOGS]
-        files = {'loose objects': [], 'installed pack': ('verified',), 'objects': {b'one': b'blob'}}
+        files = {'loose objects': [], 'installed pack': ('verified', (b'\xab',)), 'objects': {b'ab': b'blob'}}
         files.update({'repo/.git/'+name: (420, name.encode()) for name in gc.ADS})
-        loose = {'objects': files['objects'], 'loose objects': [('one', 0o100444)]}
+        loose = {'objects': files['objects'], 'loose objects': [('ab', 0o100444)]}
         initial = State({}, tables.members(self.initial), b'\n'.join(logs), loose)
         reference = State({}, tables.members(self.clean), b'', files)
         phase = 'append', gc.BASE+((5, 5),)
@@ -605,10 +659,14 @@ class Expiry(unittest.TestCase):
         git = Outcome(0, other, other, 0, replace(reference, layers=tables.assemble(self.clean, git_end)))
 
         def verify(left=native, right=git, expected=phase, match=peer, full=False):
-            recovery.check_early_stop(self.clean, reference, initial, expected, left, right, site, match, full)
+            return recovery.check_stop(self.clean, reference, initial, expected, left, right, site, match, full)
 
         verify()
-        with self.assertRaisesRegex(AssertionError, 'counterpart'):
+        for change in ({'objects': {}}, {'loose objects': [('ab', 0o100444)]}, {'installed pack': ('verified', ())}):
+            lost = replace(reference, outputs=files | change)
+            with self.assertRaisesRegex(AssertionError, 'object inventory'):
+                recovery.check_stop(self.clean, lost, initial, phase, native, git, site, peer, False)
+        with self.assertRaisesRegex(AssertionError, 'statuses'):
             verify(full=True)
         for wrong in (None, (*peer[:3], errno.EIO), ('write', 6, *peer[2:])):
             with self.assertRaisesRegex(AssertionError, 'counterpart'):
@@ -629,6 +687,32 @@ class Expiry(unittest.TestCase):
                             AssertionError, 'wrong GC stop state'):
                         verify(**{client: replace(outcome, **{stage: damaged})})
 
+        draft = {'repo/.git/objects/pack/tmp_pack_<random>': [(0o100444, b'')]}
+        before = replace(first, outputs=loose | draft)
+        after = replace(native.retry, outputs=files | draft)
+        blocked = Outcome(128, before, before, 0, after, drafts=draft)
+        self.assertEqual(verify(right=blocked, full=True), (recovery.EXPIRY, peer))
+        for bad in (replace(blocked, first=first), replace(blocked, maintenance=first),
+                    replace(blocked, retry=native.retry), replace(blocked, status=0),
+                    replace(blocked, drafts=None), replace(blocked, drafts=loose),
+                    replace(blocked, first=replace(before, logs=b''))):
+            with self.assertRaises(AssertionError):
+                verify(right=bad, full=True)
+        phase = 'objects', gc.BASE+((5, 7),)
+        _, complete = tables.gc(self.clean, phase[1])
+        end = replace(reference, layers=tables.assemble(self.clean, complete))
+        prefix = replace(reference, outputs=loose)
+        pin = Outcome(128, prefix, prefix, 0, end)
+        site = 'write', 27, '.git/objects/pack/tmp', errno.ENOSPC
+        self.assertEqual(recovery.check_stop(self.clean, reference, initial, phase, pin, None, site, None, True),
+                         (recovery.PRIVATE, None))
+        for bad in (replace(pin, first=reference), replace(pin, maintenance=reference),
+                    replace(pin, retry_status=1), replace(pin, retry=prefix), replace(pin, status=0)):
+            with self.assertRaises(AssertionError):
+                recovery.check_stop(self.clean, reference, initial, phase, bad, None, site, None, True)
+        with self.assertRaisesRegex(AssertionError, 'counterpart'):
+            recovery.check_stop(self.clean, reference, initial, phase, pin, blocked, site, peer, True)
+
         for n, target in ((29, '.git/info/tmp'), (30, '.git/objects/info/tmp')):
             cut = 'write', n, target, errno.EIO
             expected = 'objects', gc.BASE+((5, 7),)
@@ -644,10 +728,10 @@ class Expiry(unittest.TestCase):
             left = Outcome(128, one, one, 0, end)
             right = Outcome(0, two, two, 0, end)
             args = cut, recovery.stop_peer(cut, False), False
-            recovery.check_early_stop(self.clean, reference, initial, expected, left, right, *args)
+            recovery.check_stop(self.clean, reference, initial, expected, left, right, *args)
             with self.assertRaisesRegex(AssertionError, 'wrong GC stop state'):
-                recovery.check_early_stop(self.clean, reference, initial, expected, left,
-                                          replace(right, first=reference), *args)
+                recovery.check_stop(self.clean, reference, initial, expected, left,
+                                    replace(right, first=reference), *args)
 
     def test_supplement_never_replaces_ordinary_verdicts(self):
         import faults

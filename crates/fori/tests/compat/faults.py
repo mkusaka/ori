@@ -547,10 +547,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
         gc_inputs = gc_faults.Expiry(r, stack) if expiry else None
-        gc_initial = classified = None
+        gc_initial = gc_case = classified = None
         if gc_inputs and late and writer == 'gc-full':
             import gc_recovery
-            if gc_recovery.stop_peer(io_site, full):
+            gc_case = gc_recovery.classification(io_site, full)
+            if gc_case:
                 gc_initial = late_retry.state(r, opts.kind.split('-')[0], gc=True)
         loose_filter = None
         if (io and writer == 'filter-branch' and r.exe != opts.upstream and opts.kind.endswith('-files')
@@ -833,13 +834,18 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if (not any(path == '../marks.lock' for _, _, path in events)
                         or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
                     raise RuntimeError(('missed buffered marks failure', events, p.stderr[:200]))
+            drafts = None
             if gc_stop:
                 import gc_recovery
-                gc_recovery.git_diagnostic(p, io_site)
+                if gc_stop == gc_recovery.EARLY:
+                    gc_recovery.git_diagnostic(p, io_site)
+                else:
+                    drafts = gc_recovery.draft_fields(p, io_site, git_drafts)
             outcome = late_retry.counterpart(r, algorithm, p, args, data, env, writer, staged=staged_files,
                                              gc_stop=gc_stop)
             if git_drafts is not None:
                 gc_faults.check_git_retry(r, git_pack, git_drafts)
+                outcome.drafts = drafts
             return outcome
         if filter_dir and not io_site:
             filter_installed = io_errors.physical_tree(r.root)
@@ -1224,24 +1230,25 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             retry_tables.verify(r, writer, baseline, image, paired_stack)
                         if late:
                             reference, peer = late
-                            if peer is None:
+                            git = git_site = None
+                            if peer is not None:
+                                git_site = (*peer, io_site[3])
+                                git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True,
+                                                   staged_close=(peer_prefix, None) if staged_close else None, git_pack=git_pack,
+                                                   gc_stop=gc_case and gc_case[0])
+                                print('late counterpart', writer, io_site, 'Git', git_site, 'full', full, flush=True)
+                            elif not gc_case or gc_case[1] is not None:
                                 raise RuntimeError(('no equivalent Git fault', writer, io_site))
-                            git_site = (*peer, io_site[3])
-                            git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True,
-                                               staged_close=(peer_prefix, None) if staged_close else None, git_pack=git_pack,
-                                               gc_stop=gc_initial is not None)
                             images = (first_image, image) if cleanup or writer == 'pull' else None
                             if merge_pair:
                                 images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)
                             end = late_retry.state(r, algorithm, gc=writer == 'gc-full')
                             native = late_retry.Outcome(p.returncode, first, recovered, retry.returncode, end, images)
-                            print('late counterpart', writer, io_site, 'Git', git_site, 'full', full, flush=True)
-                            if gc_initial is not None:
+                            if gc_case:
                                 if not paired_stack:
                                     raise RuntimeError('missing same-state Git GC retry')
-                                gc_recovery.check_early_stop(baseline, reference, gc_initial, expiry[1], native, git,
-                                                             io_site, git_site, full)
-                                classified = ('GC stopped earlier', git_site)
+                                classified = gc_recovery.check_stop(baseline, reference, gc_initial, expiry[1], native,
+                                                                    git, io_site, git_site, full)
                             else:
                                 baseline = late_retry.compare(writer, baseline, reference, git, native, io_site, cleanup=cleanup)
                         if not classified and (not paired_stack or writer != 'bisect-start'):

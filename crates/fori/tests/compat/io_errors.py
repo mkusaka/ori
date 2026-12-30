@@ -2287,15 +2287,20 @@ def effects(opts, trial):
                                                   staged_close=staged.get(site[:3]), late=paired)
                         if expiry:
                             import gc_recovery
-                            stop = gc_recovery.stop_peer(site, full)
-                            if stop:
-                                if (code != 128 or diagnostics or not paired or paired[1] != stop[:3]
-                                        or retry_error != ('GC stopped earlier', stop)):
+                            case = gc_recovery.classification(site, full)
+                            if case:
+                                decision, stop = case
+                                if (code != 128 or diagnostics or not paired or paired[1] != (stop and stop[:3])
+                                        or retry_error != case):
                                     raise RuntimeError(('invalid GC stop verdict', site, retry_error))
                                 classified += 1
                                 late_counts['classified'] += 1
-                                print('GC stopped earlier', writer, label, site, 'Git', stop,
-                                      'status 128/0 retry 0/0 fsck clean', flush=True)
+                                if stop is None:
+                                    print(decision, writer, label, site, 'status 128 retry 0 fsck clean', flush=True)
+                                else:
+                                    status = '128/0' if decision == gc_recovery.EARLY else '128/128'
+                                    print(decision, writer, label, site, 'Git', stop, 'status', status,
+                                          'retry 0/0 fsck clean', flush=True)
                                 continue
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))

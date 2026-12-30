@@ -297,6 +297,7 @@ class Outcome:
     retry_status: int
     retry: State
     images: tuple | None = None
+    drafts: dict | None = None
 
 
 def counterpart(r, algorithm, result, args, data, env, writer, *, staged=None, gc_stop=False):

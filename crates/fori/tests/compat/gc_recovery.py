@@ -236,11 +236,65 @@ def stop_peer(site, full):
     return 'write', ordinal, target, error
 
 
-def check_early_stop(clean, reference, initial, phase, native, git, site, peer, full):
+EARLY = 'GC stopped earlier'
+EXPIRY = 'GC stopped before repack'
+DRAFT = 'GC draft retired'
+PRIVATE = 'GC no Git counterpart, failed before publication'
+
+
+def classification(site, full):
+    op, n, path, error = site
+    peer = stop_peer(site, full)
+    if peer:
+        return EARLY, peer
+    if op != 'write' or error not in (errno.EIO, errno.ENOSPC) or (full and error != errno.ENOSPC):
+        return None
+    if full and 8 <= n <= 23:
+        return EXPIRY, stop_peer(site, False)
+    if 24 <= n <= 28:
+        check(path == '.git/objects/pack/tmp', ('wrong GC draft path', site))
+        if n >= 27:
+            return PRIVATE, None
+        ordinal, role = ((17, 'pack'), (21, 'rev'), (19, 'idx'))[n-24]
+        return DRAFT, ('write', ordinal, '.git/objects/pack/tmp_'+role+'_#', error)
+    return None
+
+
+def draft_fields(proc, site, drafts):
+    # git_drafts has checked every byte against the uninterrupted Git pack.
+    # Bind the diagnostic and all three normalized images to those exact files.
+    from state import TEMP
+    check(proc.returncode == 128 and not proc.stdout and drafts, ('missing failed Git draft', site))
+    expiry_cut = site[1] < 17
+    count = 1 if expiry_cut else {17: 1, 19: 2, 21: 3}[site[1]]
+    roles = ('pack', 'idx', 'rev')[:count]
+    fields = {}
+    for role in roles:
+        leaf, = [p for p in drafts if re.fullmatch('tmp_'+role+r'_[a-zA-Z0-9]{6}', str(p))]
+        _, _, mode, links, data = drafts[leaf]
+        check(links == 1 and bool(data) == (role != roles[-1]), ('wrong Git draft prefix', site, role))
+        name = 'repo/.git/objects/pack/'+str(leaf)
+        if TEMP.search(name):
+            name = name[:-6]+'<random>'
+            fields[name] = [(mode, data)]
+        else:
+            fields[name] = mode, data
+    error = (b'. Out of diskspace' if site[3] == errno.ENOSPC else b': '+os.strerror(site[3]).encode())
+    prefix = b'error: failed to run reflog\n' if expiry_cut else b''
+    fatal = b"fatal: sha1 file '.git/objects/pack/"+os.fsencode(leaf)+b"' write error"+error
+    check(len(fields) == len(drafts) and proc.stderr == prefix+fatal+b'\nerror: failed to run (null)\n',
+          ('unexpected Git GC draft failure', site, proc.stderr[:200]))
+    return fields
+
+
+def check_stop(clean, reference, initial, phase, native, git, site, peer, full):
     # Neither a successful retry nor matching final objects prove the interrupted
     # states. Check both clients against their own predicted expiry sequences.
-    check(peer is not None and stop_peer(site, full) == peer, ('wrong GC stop counterpart', site, peer))
-    check((native.status, git.status, native.retry_status, git.retry_status) == (128, 0, 0, 0),
+    case = classification(site, full)
+    check(case and case[1] == peer and (git is None) == (case[0] == PRIVATE), ('wrong GC stop counterpart', site, peer))
+    label, _ = case
+    check((native.status, native.retry_status) == (128, 0)
+          and (git is None or (git.status, git.retry_status) == (0 if label == EARLY else 128, 0)),
           ('wrong GC stop statuses', site))
     check(reference.refs == clean['references'] and reference.layers == retry_tables.members(clean)
           and not reference.logs and reference.outputs and 'installed pack' in reference.outputs,
@@ -249,38 +303,53 @@ def check_early_stop(clean, reference, initial, phase, native, git, site, peer, 
           and initial.outputs and initial.outputs.get('loose objects') and 'installed pack' not in initial.outputs
           and {row.partition(b'@{')[0] for row in initial.logs.splitlines()} == set(retry_tables.LOGS),
           'wrong GC stop input')
+    # Even matching clean runs cannot authorize losing a loose input.
+    objects = initial.outputs['objects']
+    check(objects and reference.outputs['objects'] == objects and not reference.outputs['loose objects']
+          and [name.encode() for name, _ in initial.outputs['loose objects']] == sorted(objects)
+          and sorted(oid.hex().encode() for oid in reference.outputs['installed pack'][1]) == sorted(objects),
+          'wrong GC stop object inventory')
     # The clean trace fixes the exact prefix at each write, including split
     # layers whose last update number alone would also fit a compacted list.
     prefixes = [('append', ((5, 5),)), ('compact', ((5, 5), (6, 6))),
                 ('append', ((5, 6),)), ('compact', ((5, 6), (7, 7))), ('objects', ((5, 7),))]
-    action, suffix = prefixes[4 if site[1] in SERVER else (site[1]-8)//4]
+    action, suffix = prefixes[4 if site[1] >= 24 else (site[1]-8)//4]
     ranges = gc_faults.BASE + suffix
     check(phase == (action, ranges), ('wrong GC stop phase', site, phase))
     end = ranges[-1][1]
     stopped, retried = retry_tables.gc(clean, ranges)
     repaired, _ = retry_tables.gc(clean, gc_faults.BASE + ((5, end),))
-    other = git_layers(clean, phase)
-    # Only an append error leaves the skipped log live on Git. Native GC
-    # stops at the first error and cannot expire any subsequent log.
+    layers = stopped, repaired, retried
     expired = retry_tables.LOGS[:end-4]
-    git_expired = list(retry_tables.LOGS)
-    if action == 'append':
-        del git_expired[end-4]
-    git_files = reference.outputs.copy()
+    files = initial.outputs
     if site[1] in SERVER:
-        del git_files['repo/.git/'+SERVER[site[1]]]
         files = reference.outputs.copy()
         for name in gc_faults.ADS[site[1]-29:]:
             del files['repo/.git/'+name]
-    else:
-        files = initial.outputs
-    for outcome, layers, removed, outputs in ((native, (stopped, repaired, retried), expired, files),
-                                               (git, other, git_expired, git_files)):
+
+    def verify(outcome, sequence, removed, outputs, final):
         visible = expiry.visible_before_retry(initial.logs+b'\n', [(name, None) for name in removed]).rstrip(b'\n')
         for i, state in enumerate((outcome.first, outcome.maintenance, outcome.retry)):
-            expected = late_retry.State(reference.refs, retry_tables.assemble(clean, layers[i]),
-                                        b'' if i == 2 else visible, reference.outputs if i == 2 else outputs)
+            expected = late_retry.State(reference.refs, retry_tables.assemble(clean, sequence[i]),
+                                        b'' if i == 2 else visible, final if i == 2 else outputs)
             check(state == expected, ('wrong GC stop state', site, 'Git' if outcome is git else 'native', i))
+
+    verify(native, layers, expired, files, reference.outputs)
+    if label == EARLY:
+        git_expired = list(retry_tables.LOGS)
+        if action == 'append':
+            del git_expired[end-4]
+        git_files = reference.outputs.copy()
+        if site[1] in SERVER:
+            del git_files['repo/.git/'+SERVER[site[1]]]
+        verify(git, git_layers(clean, phase), git_expired, git_files, reference.outputs)
+    elif git is not None:
+        # Persistent errors also block subsequent expiry writes. Only the
+        # checked Git drafts may differ, and they must survive the retry.
+        check(git.drafts and not git.drafts.keys() & (files.keys() | reference.outputs.keys()),
+              ('missing or overlapping GC drafts', site))
+        verify(git, layers, expired, files | git.drafts, reference.outputs | git.drafts)
+    return case
 
 
 @contextmanager

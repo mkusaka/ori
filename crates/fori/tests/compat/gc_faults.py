@@ -409,11 +409,8 @@ def check_writes(rows, site):
         valid = re.fullmatch(r'write:[1-9][0-9]*', tag) if expected == pack else tag == 'write'
         if not valid:
             raise RuntimeError(('wrong GC write operation', n, tag))
-    # A buffered pack flush can be repeated once on drop, never redirected.
     if rows[nth:]:
-        if nth != 24 or rows[nth:] != [rows[nth-1]]:
-            raise RuntimeError(('unexpected writes after GC failure', site, rows[nth:nth+2]))
-        print('repeated private GC pack write after failure', site, flush=True)
+        raise RuntimeError(('unexpected writes after GC failure', site, rows[nth:nth+2]))
 
 
 def write_error(root, result, site, phase, ranges):
