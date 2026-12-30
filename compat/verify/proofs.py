@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
@@ -771,6 +772,23 @@ PROOFS = [
         ("header", INDEX_MERGE, "count.checked_add(1)?", "count.checked_add(2)?", "postcondition not satisfied"),
         ("header", INDEX_MERGE, "count.checked_add(1)?", "count", "postcondition not satisfied"),
         ("header", INDEX_MERGE, "count.checked_add(1)?", "count + 1", "possible arithmetic underflow/overflow"),
+    ]),
+    ("F32", "verus", "compat/verify/fori_frame.rs", set(), [
+        ("field", INDEX_FRAME, "data.split_at_checked(4)?", "data.split_at_checked(5)?", "postcondition not satisfied"),
+        ("field", INDEX_FRAME, "(bytes[0] as u32) * 0x1000000", "(bytes[0] as u32) * 0x10000", "postcondition not satisfied"),
+        ("field", INDEX_FRAME, "(bytes[1] as u32)", "(bytes[2] as u32)", "postcondition not satisfied"),
+        ("field", INDEX_FRAME, "bytes[3] as u32", "bytes[0] as u32", "postcondition not satisfied"),
+        ("field", INDEX_FRAME, "*data = rest;\n    Some(value", "*data = bytes;\n    Some(value", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "if bits > limit", "if bits >= limit", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "if bits > limit || words == 0", "if words == 0", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "|| words == 0 {", "{", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "words.checked_mul(8)?", "words.checked_mul(4)?", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "*data = rest;\n    let (trailer", "let (trailer", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "rest.split_at_checked(4)?", "rest.split_at_checked(5)?", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "trailer[2], trailer[3]", "trailer[3], trailer[2]", "assertion failed"),
+        ("read", INDEX_FRAME, "*data = tail;", "*data = rest;", "assertion failed"),
+        ("read", INDEX_FRAME, "Some(Frame { bits, words, encoded, last })", "Some(Frame { bits: words, words: bits, encoded, last })", "postcondition not satisfied"),
+        ("read", INDEX_FRAME, "Some(Frame { bits, words, encoded, last })", "Some(Frame { bits, words, encoded: rest, last })", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

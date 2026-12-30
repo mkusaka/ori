@@ -933,6 +933,28 @@ These local transitions assume correct path comparisons, decoded fields and
 ordered input streams. They do not establish cursor progress through the entire
 merge, completeness of replacement maps, byte encoding or final reparse.
 
+### F32 — index bitmap frames and trailer boundaries
+
+`compat/verify/fori_frame.rs` imports `crates/fori/index/src/bitmap/frame.rs`
+and F19's `bitmap/marker.rs`. The shared EWAH reader for split indexes, file
+system monitors and the untracked cache calls `frame::read` before expansion.
+The first two big-endian fields give the logical bit count and encoded word
+count. A frame fits exactly when the bit count is within the caller's limit,
+the word count is positive and the input has room for both fields, eight bytes
+per word and the four-byte final marker position. Extra bytes stay available
+for the next frame. This does not require a valid marker stream.
+
+The contract gives the exact borrowed word region, trailer bytes and remainder.
+On failure only complete fields have been consumed: a truncated word region is
+not consumed, and a partial trailer remains after a complete word region. The
+harness composes consecutive frames and checks the expansion capacity and final
+marker word offset against F19. Controls alter byte weights, sizes, limits,
+field order, trailer bytes and the cursor on both success and failure.
+
+Assumes slice length fits `usize`, native big-endian conversion of the trailer,
+and a nonempty word-aligned suffix at the final marker. The frame proof does
+not verify the entire expansion loop, allocation or the caller's choice of limit.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
