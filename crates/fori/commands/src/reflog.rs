@@ -237,22 +237,41 @@ fn prune<H: HashKind>(
     let mut stale_fix = false;
     let mut single = false;
     let mut names = Vec::new();
-    for arg in args {
-        match arg.as_bytes() {
+    let mut args = args.iter().map(|arg| arg.as_bytes());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--" => {
+                names.extend(args);
+                break;
+            }
             b"--all" if !delete => all = true,
             b"--single-worktree" if !delete => single = true,
             b"--no-all" if !delete => all = false,
             b"--no-single-worktree" if !delete => single = false,
             opt if drop_log && opt.starts_with(b"-") => return Ok(ExitStatus::Usage),
             b"--rewrite" => rewrite = true,
+            b"--no-rewrite" => rewrite = false,
             b"--updateref" => update = true,
+            b"--no-updateref" => update = false,
             b"--dry-run" | b"-n" => dry_run = true,
+            b"--no-dry-run" => dry_run = false,
             b"--verbose" => verbose = true,
+            b"--no-verbose" => verbose = false,
             b"--stale-fix" if !delete => stale_fix = true,
             b"--no-stale-fix" if !delete => stale_fix = false,
-            value if value.starts_with(b"--expire=") && !delete => expiry = value.strip_prefix(b"--expire="),
-            value if value.starts_with(b"--expire-unreachable=") && !delete => {
-                unreachable = value.strip_prefix(b"--expire-unreachable=")
+            option if !delete && option.starts_with(b"--expire") => {
+                let mut parts = option.splitn(2, |&b| b == b'=');
+                let (name, target) = match parts.next() {
+                    Some(b"--expire") => ("expire", &mut expiry),
+                    Some(b"--expire-unreachable") => ("expire-unreachable", &mut unreachable),
+                    _ => return Err(Error::unsupported("reflog expiry option")),
+                };
+                let Some(raw) = parts.next().or_else(|| args.next()) else {
+                    eprintln!("error: option `{name}' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                // A later override must not hide an invalid earlier cutoff.
+                *target = Some(expire::cutoff(raw, name)?);
             }
             opt if opt.starts_with(b"-") => return Err(Error::unsupported("reflog expiry option")),
             value => names.push(value),

@@ -1,6 +1,7 @@
 """Exercise control isolation without injecting a real process failure."""
 from collections import Counter
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,12 @@ class RecoveryControls(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-upkeep.yml').read_text()
         job = workflow.split('\n  recovery:', 1)[1].split('\n  stress:', 1)[0]
         self.assertIn("&run-recovery ${{ !cancelled() && steps.oracle.outcome == 'success' }}", job)
-        *steps, expiry, upload = job.split('\n      - name: ')[1:]
+        *steps, logs, expiry, upload = job.split('\n      - name: ')[1:]
+        self.assertIn('if: ${{ !cancelled() }}', logs)
+        self.assertIn('name: recovery-${{ matrix.kind }}', logs)
+        self.assertIn('if-no-files-found: error', logs)
+        paths = logs.split('path: |', 1)[1].split('if-no-files-found:', 1)[0].split()
+        self.assertCountEqual(paths, [name + '.log' for name in faults.COMMANDS])
         for step in (expiry, upload):
             self.assertIn("if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}", step)
         self.assertIn('upkeep_expiry.py" --kind \'${{ matrix.kind }}\' --evidence gc-expiry.jsonl', expiry)
@@ -27,19 +33,25 @@ class RecoveryControls(unittest.TestCase):
         for step in steps:
             name = step.splitlines()[0]
             self.assertIn('if: *run-recovery' if step != steps[0] else 'if: &run-recovery', step)
-            self.assertIn('upkeep_faults.py" --kind \'${{ matrix.kind }}\' --command ' + name, step)
+            self.assertIn('shell: bash', step)
+            self.assertIn('python3 -u "$SUITE/upkeep_faults.py" --kind \'${{ matrix.kind }}\' --command '
+                          + name + ' 2>&1 | tee ' + name + '.log', step)
 
     def test_failed_control_cannot_mask_candidate_effect(self):
         args = SimpleNamespace(kind='sha1-files', command='pack-refs', git_site=[1], site=[1],
                                error=['EIO'], list=False)
         targets = [('unlink', 1, 'refs', 'refs'), ('rename', 1, 'refs', 'refs')]
         effect = [('skip', 'refs.lock')]
+        diagnostic = b'synthetic control detail'
+        output = StringIO()
         # Even with the same executable on both sides, only a valid control can excuse an effect.
         with (TemporaryDirectory() as tmp, patch.object(faults, 'FORI', faults.GIT),
-              patch.object(faults, 'execute', side_effect=[targets, (2, b''), targets, None]),
+              patch.object(faults, 'execute', side_effect=[targets, (2, diagnostic), targets, None]),
               patch.object(faults, 'recover', return_value=effect) as recover):
-            with redirect_stdout(StringIO()), self.assertRaises(AssertionError) as failure:
+            with redirect_stdout(output), self.assertRaises(AssertionError) as failure:
                 faults.replay(Path(tmp).resolve(), {}, args)
+            self.assertNotIn(diagnostic.decode(), output.getvalue() + str(failure.exception))
+            self.assertIn('stderr-sha256 ' + hashlib.sha256(diagnostic).hexdigest(), output.getvalue())
             self.assertEqual(recover.call_count, 2)
             self.assertEqual(failure.exception.args[0][1], [
                 ('control', 1, 'EIO', 2), ('unpaired', 1, 'EIO', effect),
@@ -128,7 +140,7 @@ class TableRecovery(unittest.TestCase):
         self.repo.run = run
         self.repo.git = Mock()
         with (redirect_stdout(StringIO()), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1)):
-            faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=stacks)
+            faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=stacks, protected={})
 
     def test_same_table_count_is_not_retry_success(self):
         completed = (self.seed[0], list(reversed(self.seed[1])))
@@ -161,16 +173,47 @@ class RetryOwnership(unittest.TestCase):
         self.stage.write_bytes(b'staged')
         self.denied = SimpleNamespace(returncode=128, stderr=b'packed-refs.lock')
         self.blocked = SimpleNamespace(returncode=128, stderr=b'packed-refs.new')
+        self.log = self.root / 'HEAD'
+        self.log.write_bytes(b'original')
 
     def recover(self):
         with (redirect_stdout(StringIO()), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1)):
-            return faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=None)
+            return faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=None,
+                                  protected={self.log: b'original'})
+
+    def test_hidden_empty_log_stops_before_retry(self):
+        self.log.write_bytes(b'')
+        with self.assertRaisesRegex(AssertionError, 'changed protected file'):
+            self.recover()
+        self.repo.run.assert_not_called()
+        self.assertTrue(self.lock.exists())
+
+    def test_damaged_log_during_blocked_retry_stops_before_lock_removal(self):
+        def retry(*args, **kwargs):
+            self.log.write_bytes(b'changed')
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed protected file'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
 
     def test_only_unchanged_named_stage_can_be_a_matched_blocker(self):
         self.repo.run.side_effect = [self.denied, self.blocked]
         self.assertEqual(self.recover(), [('blocked-stage', 128)])
         self.assertFalse(self.lock.exists())
         self.assertEqual(self.stage.read_bytes(), b'staged')
+
+    def test_retry_classification_uses_messages_without_printing_control_text(self):
+        output = StringIO()
+        self.repo.run.side_effect = [self.denied, self.blocked]
+        with redirect_stdout(output), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1):
+            effects = faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1],
+                                     stacks=None, protected={self.log: b'original'})
+        self.assertEqual(effects, [('blocked-stage', 128)])
+        for result in (self.denied, self.blocked):
+            self.assertIn('stderr-sha256 ' + hashlib.sha256(result.stderr).hexdigest(), output.getvalue())
+        self.assertNotIn(self.blocked.stderr.decode(), output.getvalue())
 
     def test_same_inode_rewrite_is_not_the_original_obstruction(self):
         def retry(*args, **kwargs):

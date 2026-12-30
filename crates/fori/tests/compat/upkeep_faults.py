@@ -29,10 +29,17 @@ COMMANDS = {
 ERRORS = ('ENOSPC', 'EIO', 'EACCES', 'SIGKILL')
 
 
+def diagnostic(tool, stderr):
+    # Recovery logs are archived. Compare raw messages in memory only.
+    if tool == GIT:
+        return 'stderr-sha256 ' + hashlib.sha256(stderr).hexdigest()
+    return stderr[:240]
+
+
 def receipts(repo, tool, names):
     def read(command, data=b''):
         p = repo.run(command, data, exe=tool)
-        check(not p.returncode, (tool.name, command, p.returncode, p.stderr[:240]))
+        check(not p.returncode, (tool.name, command, p.returncode, diagnostic(tool, p.stderr)))
         return p.stdout
     return (read('symbolic-ref HEAD'), read('for-each-ref --format=%(refname):%(objectname):%(symref)'),
             read('reflog show --all --date=raw --format=%gD:%H:%gn:%ge:%gs'), read('cat-file --batch', names))
@@ -131,7 +138,7 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
         if killed and tool == FORI and command == COMMANDS['maintenance'] and op in ('unlink', 'rmdir') and re.fullmatch(
                 r'\.git/objects/[0-9a-f]{2}(/[0-9a-f]+)?', path):
             check(p.returncode == 128 and b'prune-packed failed: signal: 9' in err and not locks(repo),
-                  ('child death not supervised', p.returncode, err))
+                  ('child death not supervised', p.returncode, diagnostic(tool, err)))
         elif killed and tool == FORI and tool != GIT and command == COMMANDS['maintenance']:
             check(p.returncode == 128 and b'maintenance worker failed: signal: 9' in err,
                   ('pack worker death not supervised', target, p.returncode, err))
@@ -139,18 +146,18 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
             check(os.path.lexists(lock) == bool(lock_change), ('wrong maintenance lock ownership', target))
         elif tool == FORI and not killed and op == 'fsync' and path == '.git/objects/info/commit-graph.lock':
             check(p.returncode == 128 and b'sync graph' in err and not (repo.root / path).exists(),
-                  ('failed mandatory graph sync', p.returncode, err))
+                  ('failed mandatory graph sync', p.returncode, diagnostic(tool, err)))
         elif tool == GIT and killed:
             # The hit is created immediately before raise; a parent can catch a child failure.
-            check(p.returncode == -signal.SIGKILL or p.returncode >= 0 and p.returncode != 125, (target, err))
+            check(p.returncode == -signal.SIGKILL or p.returncode >= 0 and p.returncode != 125, (target, diagnostic(tool, err)))
         elif killed:
             check(p.returncode == -signal.SIGKILL, (target, error, p.returncode, err[:200]))
         elif p.returncode not in (0, 1, 128, 255):
             # Keep independent trials running, but never use a failed control as an allowance.
-            check(control and p.returncode != 125, (target, error, p.returncode, err[:200]))
-            return p.returncode, err[:200]
+            check(control and p.returncode != 125, (target, error, p.returncode, diagnostic(tool, err)))
+            return p.returncode, err
         return
-    check(not p.returncode, ('baseline', command, p.returncode, err[:240]))
+    check(not p.returncode, ('baseline', command, p.returncode, diagnostic(tool, err)))
     raw = log.read_bytes()
     counts = Counter()
     targets = []
@@ -290,7 +297,14 @@ def original_tables(repo):
     return {path: private_stamp(path) for path in (repo.dot / 'reftable').iterdir()}
 
 
-def recover(repo, tool, command, names, expected, done, *, stacks):
+def recover(repo, tool, command, names, expected, done, *, stacks, protected):
+    def check_state():
+        # An empty symbolic HEAD log may still display the branch's entries.
+        # Compare the original bytes before a retry can conceal any damage.
+        for path, contents in protected.items():
+            check(private_stamp(path)[-1] == contents, ('changed protected file', path))
+        verify(repo, names, expected)
+
     # The seed has no locks and the only writer group has exited. Snapshot
     # before even the first retry; a substituted lock must never be removed.
     dead = locks(repo)
@@ -302,9 +316,9 @@ def recover(repo, tool, command, names, expected, done, *, stacks):
         check(interrupted in stacks, ('torn interrupted table stack', interrupted))
         if residue:
             print('interrupted tables', tool.name, residue, flush=True)
-    verify(repo, names, expected)
+    check_state()
     retry = repo.run(command, exe=tool)
-    verify(repo, names, expected)
+    check_state()
     effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
@@ -316,19 +330,19 @@ def recover(repo, tool, command, names, expected, done, *, stacks):
         graph_lock = repo.dot / 'objects/info/commit-graph.lock'
         if command == COMMANDS['gc'] and graph_lock in dead:
             check(retry.returncode == 128 and os.fsencode(graph_lock.resolve()) in retry.stderr,
-                  ('GC ignored a blocked graph publication', retry.returncode, retry.stderr))
+                  ('GC ignored a blocked graph publication', retry.returncode, diagnostic(tool, retry.stderr)))
         if not retry.returncode or not any(os.fsencode(p.name) in retry.stderr for p in dead):
             for p in dead:
                 effects.append(('skip' if not retry.returncode else 'unnamed', pattern(p.name)))
-        print('dead', tool.name, retry.returncode, sorted(p.name for p in dead), retry.stderr[:160], flush=True)
+        print('dead', tool.name, retry.returncode, sorted(p.name for p in dead), diagnostic(tool, retry.stderr), flush=True)
         for path, stamp in dead.items():
             check(private_stamp(path) == stamp, 'lost dead lock ownership')
             path.unlink()
         retry = repo.run(command, exe=tool)
-        verify(repo, names, expected)
+        check_state()
         if command == COMMANDS['gc'] and graph_lock in dead:
             graph = graph_lock.with_suffix('')
-            check(not retry.returncode and graph.is_file(), ('missing graph after retry', retry.stderr))
+            check(not retry.returncode and graph.is_file(), ('missing graph after retry', diagnostic(tool, retry.stderr)))
             repo.git('commit-graph verify')
     check(not locks(repo), 'new lock after retry')
     repo.git('fsck --full --strict --no-dangling')
@@ -341,7 +355,7 @@ def recover(repo, tool, command, names, expected, done, *, stacks):
         named = (repo.dot / 'packed-refs.lock' in dead and retry.returncode and surviving is not None
                  and os.fsencode(stage.name) in retry.stderr)
         effects.append(('blocked-stage' if named else 'incomplete', retry.returncode))
-        print('retry', retry.returncode, retry.stderr[:180], flush=True)
+        print('retry', retry.returncode, diagnostic(tool, retry.stderr), flush=True)
     for path in repo.packs.iterdir():
         if path.suffix == '.keep':
             effects.append(('pin', path.suffix))
@@ -404,6 +418,10 @@ def replay(base, trace, args):
     shutil.copytree(r.root, saved)
     command = COMMANDS[args.command]
     check(not locks(r), 'lock in seed')
+    unchanged = [r.dot / 'index', *(r.root / name for name in ('one', 'two', 'three'))]
+    if refs == 'files':
+        unchanged.extend(r.dot / name for name in ('HEAD', 'logs/HEAD', 'logs/refs/heads/main', 'logs/refs/heads/witness'))
+    protected = {path: private_stamp(path)[-1] for path in unchanged}
     initial = table_inventory(r, clean=True)[0] if refs == 'reftable' else None
     stacks = None
     deadline = time.monotonic() + 480
@@ -478,7 +496,8 @@ def replay(base, trace, args):
                     original = original_tables(r)
                 unexpected = execute(r, trace, tool, command, target, error, control=control, rollback=rollback)
                 if unexpected is not None:
-                    print('FAILED CONTROL', number, error, target[:3], *unexpected, flush=True)
+                    print('FAILED CONTROL', number, error, target[:3], unexpected[0],
+                          diagnostic(tool, unexpected[1]), flush=True)
                     failures.append(('control', number, error, unexpected[0]))
                 if rollback:
                     active, residue = table_inventory(r)
@@ -489,7 +508,7 @@ def replay(base, trace, args):
                         failures.append(('table rollback', number, error, sorted(residue)))
                     else:
                         print('PASS table rollback before retry', number, error, flush=True)
-                effects = recover(r, tool, command, names, expected, done, stacks=stacks)
+                effects = recover(r, tool, command, names, expected, done, stacks=stacks, protected=protected)
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
                 if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':

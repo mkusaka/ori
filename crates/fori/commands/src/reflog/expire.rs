@@ -13,11 +13,19 @@ pub(crate) struct Policy<'a, H: HashKind> {
     patterns: Vec<(&'a [u8], [u64; 2])>,
 }
 
+fn current_time() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs())
+}
+
+pub(super) fn cutoff(raw: &[u8], option: &str) -> Result<u64> {
+    date(raw, current_time()?, Some(option))
+}
+
 fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
     match raw {
-        b"all" => return Ok(u64::MAX),
+        // Git's parse_expiry_date treats now as all, even for clock-skewed entries.
+        b"all" | b"now" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
-        b"now" => return Ok(now),
         _ => (),
     }
     let raw = raw.strip_prefix(b"@").unwrap_or(raw);
@@ -67,17 +75,14 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
 }
 
 impl<'a, H: HashKind> Policy<'a, H> {
-    pub(crate) fn new(ctx: &'a Context<'_>, args: [Option<&[u8]>; 2]) -> Result<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs();
+    pub(crate) fn new(ctx: &'a Context<'_>, explicit: [Option<u64>; 2]) -> Result<Self> {
+        let now = current_time()?;
         let mut policy = Self {
             objects: std::cell::OnceCell::new(),
-            explicit: [None; 2],
+            explicit,
             defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
             patterns: Vec::new(),
         };
-        for ((out, value), option) in policy.explicit.iter_mut().zip(args).zip(["expire", "expire-unreachable"]) {
-            *out = value.map(|s| date(s, now, Some(option))).transpose()?;
-        }
         for (_, key, value) in ctx.repo.config.entries() {
             let Some(key) = key.strip_prefix(b"gc.") else { continue };
             let (pattern, field) = key
