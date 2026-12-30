@@ -955,6 +955,29 @@ Assumes slice length fits `usize`, native big-endian conversion of the trailer,
 and a nonempty word-aligned suffix at the final marker. The frame proof does
 not verify the entire expansion loop, allocation or the caller's choice of limit.
 
+### F33 — index bitmap expansion
+
+`compat/verify/fori_expand.rs` imports `crates/fori/index/src/bitmap/expand.rs`
+alongside F32's `frame.rs` and F19's `marker.rs`. The shared bitmap decoder
+passes only the encoded word region to `expand`. Both the marker and literal
+loops terminate. On success the entire region decomposes into consecutive
+blocks. Each block consumes one control word, extends the previous output by
+the designated run of zero or all-one words, then appends the exact literal
+words in order. Literals are not interpreted as controls. Even an empty run
+with no literals advances the marker position.
+
+The last marker must match the trailer. The result has exactly the rounded-up
+word count and no set bits above the logical end. The harness composes the frame
+limit with this bound and proves acceptance for a nonempty sequence of zero
+controls with zero logical bits and the correct final position. Controls change
+fill, literal values, input progress, output accounting and final validation;
+an unconditional refusal also fails.
+
+The word callback must accept eight-byte slices. Interpreting the result as
+EWAH assumes accurate big-endian conversion of controls, literals and trailer.
+The general result describes successful expansions, not acceptance of every
+valid encoding, allocation success or the caller's choice of bit limit.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

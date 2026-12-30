@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
@@ -789,6 +790,24 @@ PROOFS = [
         ("read", INDEX_FRAME, "*data = tail;", "*data = rest;", "assertion failed"),
         ("read", INDEX_FRAME, "Some(Frame { bits, words, encoded, last })", "Some(Frame { bits: words, words: bits, encoded, last })", "postcondition not satisfied"),
         ("read", INDEX_FRAME, "Some(Frame { bits, words, encoded, last })", "Some(Frame { bits, words, encoded: rest, last })", "postcondition not satisfied"),
+    ]),
+    ("F33", "verus", "compat/verify/fori_expand.rs", set(), [
+        ("append", INDEX_EXPAND, "out.resize(end, fill);", "out.resize(end, 0);", "invariant not satisfied before loop"),
+        ("append", INDEX_EXPAND, "out.resize(end, fill);", "out.resize(0, fill);", "invariant not satisfied before loop"),
+        ("append", INDEX_EXPAND, "out.push(value);", "out.push(0);", "invariant not satisfied at end of loop body"),
+        ("append", INDEX_EXPAND, "out.push(value);", "", "invariant not satisfied at end of loop body"),
+        ("append", INDEX_EXPAND, "rest.split_at_checked(8)?", "rest.split_at_checked(4)?", "assertion failed"),
+        ("append", INDEX_EXPAND, "rest = tail;", "rest = word;", "invariant not satisfied at end of loop body"),
+        ("expand", INDEX_EXPAND, "let current = words - encoded.len() / 8;", "let current = 0;", "assertion failed"),
+        ("expand", INDEX_EXPAND, "encoded.split_at_checked(8)?", "encoded.split_at_checked(4)?", "assertion failed"),
+        ("expand", INDEX_EXPAND, "marker::decode(control, out.len()", "marker::decode(control, 0", "assertion failed"),
+        ("expand", INDEX_EXPAND, "append(&mut out, end, fill, literals", "append(&mut out, end, 0, literals", "assertion failed"),
+        ("expand", INDEX_EXPAND, "position = current;", "position = 0;", "invariant not satisfied at end of loop body"),
+        ("expand", INDEX_EXPAND, "encoded = next;", "encoded = rest;", "invariant not satisfied at end of loop body"),
+        ("expand", INDEX_EXPAND, "marker::complete(position, last,", "marker::complete(position, position,", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "marker::complete(position, last,", "marker::complete(0, last,", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "if !marker::complete", "if marker::complete", "postcondition not satisfied"),
+        ("expand", INDEX_EXPAND, "    Some(out)\n}", "    None\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

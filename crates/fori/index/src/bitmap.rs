@@ -4,6 +4,7 @@ use fori_core::{Error, Result};
 
 mod dirty;
 pub(super) mod evidence;
+mod expand;
 mod frame;
 pub(super) mod marker;
 pub(super) mod slot;
@@ -14,25 +15,11 @@ fn long(data: &mut &[u8]) -> Result<u64> {
 }
 
 pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
-    let frame::Frame { bits, words, mut encoded, last } = frame::read(data, limit).ok_or_else(bad)?;
-    let last = u32::from_be_bytes(last) as usize;
-    let capacity = marker::capacity(bits);
-    let mut result = Vec::new();
-    let mut position = 0;
-    while !encoded.is_empty() {
-        position = words - encoded.len() / 8;
-        let control = long(&mut encoded)?;
-        let (end, fill, literals, next) = marker::decode(control, result.len(), capacity, encoded).ok_or_else(bad)?;
-        result.resize(end, fill);
-        for &word in literals.as_chunks::<8>().0 {
-            result.push(u64::from_be_bytes(word));
-        }
-        encoded = next;
-    }
-    if !marker::complete(position, last, &result, bits) {
-        return Err(bad());
-    }
-    Ok(result)
+    let frame::Frame { bits, words, encoded, last } = frame::read(data, limit).ok_or_else(bad)?;
+    expand::expand(encoded, words, bits, u32::from_be_bytes(last) as usize, |bytes| {
+        Some(u64::from_be_bytes(bytes.try_into().ok()?))
+    })
+    .ok_or_else(bad)
 }
 
 pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
@@ -150,6 +137,27 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_markers_and_literal_words_keep_their_distinct_positions() -> Result<()> {
+        // A literal can itself look like a marker. The empty final marker still counts.
+        let literal = marker::pack(3, 2, true);
+        let encoded = [0, marker::pack(1, 2, true), literal, 7, marker::pack(1, 0, false), 0];
+        let mut data = Vec::new();
+        data.extend_from_slice(&256u32.to_be_bytes());
+        data.extend_from_slice(&6u32.to_be_bytes());
+        for word in encoded {
+            data.extend_from_slice(&word.to_be_bytes());
+        }
+        for wrong in [0u32, 1, 2, 3, 4, 6] {
+            let mut invalid = data.clone();
+            invalid.extend_from_slice(&wrong.to_be_bytes());
+            assert!(bitmap(&mut invalid.as_slice(), 256).is_err());
+        }
+        data.extend_from_slice(&5u32.to_be_bytes());
+        assert_eq!(bitmap(&mut data.as_slice(), 256)?, [u64::MAX, literal, 7, 0]);
+        Ok(())
+    }
 
     #[test]
     fn bitmap_frame_consumes_only_complete_fields() -> Result<()> {
