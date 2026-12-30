@@ -254,8 +254,8 @@ pub(crate) fn open_upload(
 }
 
 pub(super) enum Snapshot<'a> {
-    All { skip_tags: bool },
-    Single { name: Option<&'a [u8]>, no_tags: bool },
+    All { bare: bool, skip_tags: bool },
+    Single { bare: bool, name: Option<&'a [u8]>, no_tags: bool },
 }
 
 pub(super) enum Request<'a> {

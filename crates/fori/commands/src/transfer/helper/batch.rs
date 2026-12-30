@@ -280,7 +280,8 @@ impl Batch {
                 if follow && branch.hex.is_empty() {
                     return Err(Error::unsupported("unknown helper tag tip"));
                 }
-                if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true })) {
+                if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true, .. }))
+                {
                     continue;
                 }
                 if tags.is_none() || branch.peeled.is_some() {

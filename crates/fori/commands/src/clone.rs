@@ -818,14 +818,19 @@ fn prepare<'a>(
                     depth: opts.depth.as_ref(),
                     atomic: false,
                 },
-                snapshot: if !helper || opts.init.bare || opts.revision.is_some() {
+                snapshot: if !helper || opts.revision.is_some() {
                     None
                 } else if !opts.single {
                     Some(transfer::Snapshot::All {
-                        skip_tags: opts.no_tags && opts.branch.is_none() && remote.field(config, b".fetch")?.is_empty(),
+                        bare: opts.init.bare,
+                        // A mirror selects tags through refs/* even with implicit --no-tags.
+                        skip_tags: !opts.mirror
+                            && opts.no_tags
+                            && opts.branch.is_none()
+                            && remote.field(config, b".fetch")?.is_empty(),
                     })
                 } else if remote.field(config, b".fetch")?.is_empty() {
-                    Some(transfer::Snapshot::Single { name: opts.branch, no_tags: opts.no_tags })
+                    Some(transfer::Snapshot::Single { bare: opts.init.bare, name: opts.branch, no_tags: opts.no_tags })
                 } else {
                     None
                 },

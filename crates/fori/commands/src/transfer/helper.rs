@@ -259,6 +259,12 @@ impl Helper {
             Operation::Clone | Operation::Fetch { .. } => self.fetch,
             Operation::Push { .. } => self.push,
         };
+        // Bare clones already map branches to themselves. Only add distinct private destinations.
+        let selection = selection.filter(|intent| match intent {
+            Snapshot::All { bare, .. } | Snapshot::Single { bare, .. } => {
+                !bare || self.import && !batch && !self.private.is_empty()
+            }
+        });
         let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. })
             && self.import
             && (!self.mapped || selection.is_some() && !self.private.is_empty());

@@ -182,9 +182,13 @@ def check(root, client, fmt):
         assert names == ([MAIN, SIDE] if sent else []), (mode, names)
         if mode == 'wide':
             assert b'large private helper mapping' in result.stderr, result.stderr[:160]
-    for flags in (['--bare'], ['--mirror'], ['--revision=main']):
-        result, names = invoke(client, 'plain', flags)
-        assert result.returncode == 128 and not names and not (root/'copy').exists(), (flags, names)
+    # Valid mapped bare and mirror imports are paired in import_bare.py; incomplete streams still fail.
+    for flag in ('--bare', '--mirror'):
+        result, names = invoke(client, 'missing', [flag])
+        assert result.returncode == 128 and names == [MAIN, SIDE] and not (root/'copy').exists(), (flag, names)
+        assert b'imported refs do not match' in result.stderr, result.stderr[:160]
+    result, names = invoke(client, 'plain', ['--revision=main'])
+    assert result.returncode == 128 and not names and not (root/'copy').exists(), names
     result, names = invoke(client, 'plain', ['-c', 'remote.origin.fetch=+refs/heads/*:refs/private/custom/*'])
     assert result.returncode == 128 and not (root/'copy').exists() and b'additional mappings' in result.stderr
     setup('init', '-qb', 'start', '--object-format='+fmt, 'reader')
