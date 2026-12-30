@@ -1,6 +1,6 @@
 use super::{Context, Error, HashKind, Path, PathBuf, Result, fs, verify_pack};
 use fori_core::FileDigest;
-use std::io::Read;
+use std::io::{Read, Write, stderr};
 
 pub(super) fn location(ctx: &Context<'_>, path: &Path) -> PathBuf {
     let layout = &ctx.repo.layout;
@@ -38,7 +38,11 @@ pub(super) fn pack<H: HashKind>(ctx: &Context<'_>, path: &Path) -> Result<()> {
             if let Some(byte) = chunk.get(pos as usize) {
                 let kind = (byte >> 4) & 7;
                 if matches!(kind, 0 | 5) {
-                    eprintln!("error: unknown object type {kind} at offset {offset} in {}", display.display());
+                    let _ = writeln!(
+                        stderr().lock(),
+                        "error: unknown object type {kind} at offset {offset} in {}",
+                        display.display()
+                    );
                 }
             }
         }
@@ -47,10 +51,10 @@ pub(super) fn pack<H: HashKind>(ctx: &Context<'_>, path: &Path) -> Result<()> {
     let mut trailer = H::Bytes::default();
     file.read_exact(trailer.as_mut()).map_err(io)?;
     if hash.finish().as_bytes() != trailer.as_ref() {
-        eprintln!("error: {} pack checksum mismatch", display.display());
+        let _ = writeln!(stderr().lock(), "error: {} pack checksum mismatch", display.display());
     }
     if index.checksum().as_bytes() != trailer.as_ref() {
-        eprintln!("error: {} pack checksum does not match its index", display.display());
+        let _ = writeln!(stderr().lock(), "error: {} pack checksum does not match its index", display.display());
     }
     Ok(())
 }

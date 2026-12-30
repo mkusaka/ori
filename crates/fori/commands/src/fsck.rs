@@ -12,8 +12,7 @@ use fori_repo::{Layout, RefStorage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
-use std::io::Write;
+use std::io::{ErrorKind, Write, stderr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -344,7 +343,7 @@ fn diagnose_loose<H: HashKind>(path: &Path, display: &Path, id: Id<H>) {
         if decoder.decompress(chunk, &mut header, InflateFlush::NoFlush).is_err()
             && let Some(reason) = decoder.error_message()
         {
-            eprintln!("error: inflate: data stream error ({reason})");
+            let _ = writeln!(stderr().lock(), "error: inflate: data stream error ({reason})");
         }
         if let Some(bytes) = header.get(..decoder.total_out() as usize)
             && let Some(end) = bytes.iter().position(|&b| b == 0)
@@ -352,7 +351,8 @@ fn diagnose_loose<H: HashKind>(path: &Path, display: &Path, id: Id<H>) {
         {
             let name = raw.split(|&b| b == b' ').next().unwrap_or_default();
             if ObjectKind::from_name(name).is_none() {
-                eprintln!(
+                let _ = writeln!(
+                    stderr().lock(),
                     "error: unable to parse type from header '{}' of {}",
                     String::from_utf8_lossy(raw),
                     display.display()
@@ -361,14 +361,14 @@ fn diagnose_loose<H: HashKind>(path: &Path, display: &Path, id: Id<H>) {
                 body = true;
             }
         } else {
-            eprintln!("error: unable to unpack header of {}", display.display());
+            let _ = writeln!(stderr().lock(), "error: unable to unpack header of {}", display.display());
         }
     }
     if body {
-        eprintln!("error: corrupt loose object '{id}'");
-        eprintln!("error: unable to unpack contents of {}", display.display());
+        let _ = writeln!(stderr().lock(), "error: corrupt loose object '{id}'");
+        let _ = writeln!(stderr().lock(), "error: unable to unpack contents of {}", display.display());
     }
-    eprintln!("error: {id}: object corrupt or missing: {}", display.display());
+    let _ = writeln!(stderr().lock(), "error: {id}: object corrupt or missing: {}", display.display());
 }
 
 impl<H: HashKind> Inventory<H> {
@@ -380,7 +380,7 @@ impl<H: HashKind> Inventory<H> {
     }
 
     fn corrupt(&mut self, err: Error) {
-        eprintln!("error: {err}");
+        let _ = writeln!(stderr().lock(), "error: {err}");
         self.errors |= 1;
     }
 
@@ -397,12 +397,13 @@ impl<H: HashKind> Inventory<H> {
         let display = diagnose::location(ctx, path);
         match err.reason() {
             fori_core::Reason::Corrupt(message) if message == "garbage at end of loose object" => {
-                eprintln!("error: {message} '{id}'");
-                eprintln!("error: unable to unpack contents of {}", display.display());
-                eprintln!("error: {id}: object corrupt or missing: {}", display.display());
+                let mut err = stderr().lock();
+                let _ = writeln!(err, "error: {message} '{id}'");
+                let _ = writeln!(err, "error: unable to unpack contents of {}", display.display());
+                let _ = writeln!(err, "error: {id}: object corrupt or missing: {}", display.display());
             }
             fori_core::Reason::Corrupt(message) if err.is_hash_path_mismatch() => {
-                eprintln!("error: {message}, found at: {}", display.display());
+                let _ = writeln!(stderr().lock(), "error: {message}, found at: {}", display.display());
             }
             fori_core::Reason::Io { source, .. }
                 if matches!(source.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
@@ -525,7 +526,8 @@ impl<H: HashKind> Inventory<H> {
         if let Some(actual) = node.kind
             && actual != expected
         {
-            eprintln!("error: object {child} is a {}, not a {}", actual.name(), expected.name());
+            let _ =
+                writeln!(stderr().lock(), "error: object {child} is a {}, not a {}", actual.name(), expected.name());
             self.errors |= 1;
         }
         node.kind.get_or_insert(expected);
@@ -569,7 +571,7 @@ impl<H: HashKind> Inventory<H> {
             let boundary = shallow.contains(&id);
             if let Some(policy) = checker.as_mut() {
                 if opts.verbose {
-                    eprintln!("Checking {} {id}", kind.name());
+                    let _ = writeln!(stderr().lock(), "Checking {} {id}", kind.name());
                 }
                 let promisor = self.nodes.get(&id).is_some_and(|node| node.promisor_pack);
                 match policy.check(&id, kind, &bytes, |child, expected| {
@@ -598,7 +600,12 @@ impl<H: HashKind> Inventory<H> {
                         continue;
                     }
                     Err(err) => {
-                        eprintln!("error in {} {id}: {}", kind.name(), Inspection::<H>::diagnostic(&err, &bytes));
+                        let _ = writeln!(
+                            stderr().lock(),
+                            "error in {} {id}: {}",
+                            kind.name(),
+                            Inspection::<H>::diagnostic(&err, &bytes)
+                        );
                         self.errors |= 1;
                     }
                 }
@@ -617,7 +624,12 @@ impl<H: HashKind> Inventory<H> {
                     return Ok(());
                 }
                 let kind = self.nodes.get(&id).and_then(|node| node.kind).unwrap_or(ObjectKind::Blob);
-                eprintln!("error in {} {id}: {}", kind.name(), Inspection::<H>::diagnostic(&err, &[]));
+                let _ = writeln!(
+                    stderr().lock(),
+                    "error in {} {id}: {}",
+                    kind.name(),
+                    Inspection::<H>::diagnostic(&err, &[])
+                );
                 self.errors |= 1;
                 Ok(())
             })?;
@@ -668,8 +680,9 @@ impl<H: HashKind> Inventory<H> {
                 links(kind, &data, shallow.contains(&id), |child, expected| children.push((child, expected)))
             {
                 if kind == ObjectKind::Tree && empty_tree_name::<H>(&data) {
-                    eprintln!("error: empty filename in tree entry");
-                    eprintln!("error: could not parse tree {id}");
+                    let mut err = stderr().lock();
+                    let _ = writeln!(err, "error: empty filename in tree entry");
+                    let _ = writeln!(err, "error: could not parse tree {id}");
                     self.errors |= 1;
                 } else {
                     self.corrupt(err);
@@ -713,7 +726,11 @@ impl<H: HashKind> Inventory<H> {
 }
 
 pub(super) fn bitmap_error(ctx: &Context<'_>, path: &Path) {
-    eprintln!("error: bitmap file '{}' has invalid checksum", diagnose::location(ctx, path).display());
+    let _ = writeln!(
+        stderr().lock(),
+        "error: bitmap file '{}' has invalid checksum",
+        diagnose::location(ctx, path).display()
+    );
 }
 
 fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> Result<ExitStatus> {
@@ -730,7 +747,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     if opts.references
         && let Err(err) = crate::refs::verify_stores::<H>(ctx, false)
     {
-        eprintln!("error: {err}");
+        let _ = writeln!(stderr().lock(), "error: {err}");
         inventory.errors |= 8;
     }
     let mut names = Names::default();
@@ -781,7 +798,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             if let Root::Log(slot, _) = source
                 && !inventory.nodes.get(id).is_some_and(|node| node.present || node.promised)
             {
-                eprintln!("error: {}: invalid reflog entry {id}", names.get(*slot));
+                let _ = writeln!(stderr().lock(), "error: {}: invalid reflog entry {id}", names.get(*slot));
                 inventory.errors |= 2;
                 return false;
             }
@@ -822,8 +839,12 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         }
         if !node.present {
             match source {
-                Root::Argument => eprintln!("error: invalid reference to {id}"),
-                Root::Log(slot, _) => eprintln!("error: {}: invalid reflog entry {id}", names.get(slot)),
+                Root::Argument => {
+                    let _ = writeln!(stderr().lock(), "error: invalid reference to {id}");
+                }
+                Root::Log(slot, _) => {
+                    let _ = writeln!(stderr().lock(), "error: {}: invalid reflog entry {id}", names.get(slot));
+                }
                 Root::Reference(slot) => {
                     // Resolving HEAD distinguishes an unreadable loose header from an absent tip.
                     if names.raw(slot) == b"HEAD"
@@ -832,7 +853,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                     {
                         return Err(err);
                     }
-                    eprintln!("error: {}: invalid sha1 pointer {id}", names.get(slot));
+                    let _ = writeln!(stderr().lock(), "error: {}: invalid sha1 pointer {id}", names.get(slot));
                 }
             }
             inventory.errors |= 2;
@@ -842,7 +863,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             match reader.header(&id) {
                 Ok((kind, _)) => node.kind = Some(kind),
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    let _ = writeln!(stderr().lock(), "error: {err}");
                     inventory.errors |= 2;
                     continue;
                 }
@@ -852,14 +873,14 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             && let Root::Reference(slot) = source
             && names.get(slot).starts_with("refs/heads/")
         {
-            eprintln!("error: {}: not a commit", names.get(slot));
+            let _ = writeln!(stderr().lock(), "error: {}: not a commit", names.get(slot));
             inventory.errors |= 8;
         }
         have_refs |= !matches!(source, Root::Log(..));
         roots.push(id);
     }
     if tips.is_empty() && !have_refs {
-        eprintln!("notice: No default references");
+        let _ = writeln!(stderr().lock(), "notice: No default references");
     }
     if opts.cache {
         let layout = &ctx.repo.layout;
@@ -891,7 +912,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                     node.kind = Some(expected);
                     inventory.errors |= 2;
                 } else if !node.present || node.kind.is_some_and(|kind| kind != expected) {
-                    eprintln!("error: invalid {} {id} in index", expected.name());
+                    let _ = writeln!(stderr().lock(), "error: invalid {} {id} in index", expected.name());
                     inventory.errors |= 8;
                 } else {
                     node.kind = Some(expected);

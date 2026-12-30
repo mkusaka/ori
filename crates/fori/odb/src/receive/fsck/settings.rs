@@ -1,4 +1,5 @@
 use super::{Error, Fsck, HashKind, Id, Result};
+use std::io::{Write, stderr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -31,12 +32,12 @@ impl Fsck {
                 && !super::MESSAGES.iter().any(|id| name.eq_ignore_ascii_case(id.as_bytes()))
             {
                 let verb = if matches!(scope, FsckScope::Fetch) { "Skipping" } else { "skipping" };
-                eprintln!("warning: {verb} unknown msg id '{}'", String::from_utf8_lossy(name));
+                let _ = writeln!(stderr().lock(), "warning: {verb} unknown msg id '{}'", String::from_utf8_lossy(name));
                 continue;
             }
             let value = value.ok_or_else(|| {
                 let key = String::from_utf8_lossy(key);
-                eprintln!("error: missing value for '{key}'");
+                let _ = writeln!(stderr().lock(), "error: missing value for '{key}'");
                 Error::invalid(format!("unable to parse '{key}' from command-line config"))
             })?;
             self.setting::<H>(name, value, cwd)?;

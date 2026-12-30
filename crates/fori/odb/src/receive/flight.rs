@@ -5,6 +5,7 @@ use super::{Bases, Item, Resolver, Waiting, invalid, io_error};
 use fori_core::{HashKind, Id, Result};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{Write, stderr};
 use std::sync::{
     Mutex,
     mpsc::{SyncSender, sync_channel},
@@ -56,7 +57,8 @@ impl<H: HashKind> Pending<H> {
             let start = self.trace.then(Instant::now);
             let work = task.join().map_err(|_| invalid())??;
             if let Some(start) = start {
-                eprintln!(
+                let _ = writeln!(
+                    stderr().lock(),
                     "receive: objects={} send_ns={} recv_ns={} join_ns={}",
                     work.items.len(),
                     self.send.as_nanos(),

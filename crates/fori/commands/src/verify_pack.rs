@@ -3,7 +3,7 @@ use fori_core::{Error, Format, HashKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackStat, ReceiveOptions};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Write, stderr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -112,7 +112,7 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
             Err(err) => {
                 match err.reason() {
                     Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        eprintln!("fatal: early EOF");
+                        let _ = writeln!(stderr().lock(), "fatal: early EOF");
                     }
                     Reason::Corrupt(why)
                         if diagnostic.is_some()
@@ -120,9 +120,11 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
                     {
                         let ext = if why == "bad pack index" { "idx" } else { "rev" };
                         let path = Path::new(&pack).with_extension(ext);
-                        eprintln!("fatal: sha1 file '{}' validation error", path.display());
+                        let _ = writeln!(stderr().lock(), "fatal: sha1 file '{}' validation error", path.display());
                     }
-                    _ => eprintln!("fatal: {err}"),
+                    _ => {
+                        let _ = writeln!(stderr().lock(), "fatal: {err}");
+                    }
                 }
                 status = ExitStatus::Failure;
                 if !options.verbose && !options.stats {

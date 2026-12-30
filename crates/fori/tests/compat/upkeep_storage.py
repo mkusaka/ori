@@ -3552,6 +3552,128 @@ def wait_for(child, ready):
         sleep(.01)
 
 
+def disconnected_stderr(repo, tool, args, data=b''):
+    # A closed pipe can signal SIGPIPE instead of returning a write error.
+    sink, reader = socket.socketpair(type=socket.SOCK_DGRAM)
+    reader.close()
+    with sink:
+        return subprocess.run([tool, *args], cwd=repo.root, env=repo.env, input=data, stdout=subprocess.PIPE,
+                              stderr=sink, timeout=30)
+
+
+def check_inspection_stderr(repo, tool, case):
+    mode = case.removeprefix('inspect-stderr-')
+    git = repo.setup
+    objects_dir = repo.root / '.git/objects'
+    pack = objects_dir / 'pack'
+    args = ['fsck', '--full']
+    data = b''
+    expected = 0
+    if mode != 'empty':
+        seed(repo)
+        head = git('rev-parse', 'HEAD').strip()
+        blob = git('rev-parse', 'HEAD:a').strip()
+    if mode == 'verbose':
+        args.append('--verbose')
+    elif mode == 'recover':
+        args.extend(['--verbose', '--lost-found'])
+        body = b'recover this blob\n'
+        lost = git('hash-object', '-w', '--stdin', data=body).strip()
+    elif mode == 'config':
+        args = ['-c', 'fsck.missingEmail', 'fsck']
+        expected = 128
+    elif mode == 'argument':
+        args.append('1' * len(head))
+        expected = 2
+    elif mode in ('inflate', 'tail', 'mismatch', 'header'):
+        oid = git('hash-object', '-w', '--stdin', data=b'loose').strip().decode()
+        path = objects_dir / oid[:2] / oid[2:]
+        raw = path.read_bytes()
+        path.unlink()
+        path.write_bytes({'inflate': b'bad', 'tail': raw + b'tail', 'mismatch': zlib.compress(b'blob 1\0x'),
+                          'header': zlib.compress(b'unknown 1\0x')}[mode])
+        expected = 1
+    elif mode in ('tree', 'warn', 'receive', 'reject', 'trace'):
+        raw = b'0100644 a\0' + bytes.fromhex(blob.decode())
+        tree = git('hash-object', '-w', '--literally', '-t', 'tree', '--stdin', data=raw).strip()
+        if mode in ('receive', 'reject', 'trace'):
+            if mode == 'trace':
+                base = git('rev-parse', 'HEAD^{tree}').strip()
+                data = literal_delta_pack(repo, [base, tree], [0, 1], {1: 0}, {1}, 'tree')
+                repo.env['FORI_TRACE_RECEIVE'] = '1'
+            else:
+                data = git('pack-objects', '--stdout', data=tree + b'\n')
+            (objects_dir / tree[:2].decode() / tree[2:].decode()).unlink()
+            level = 'error' if mode == 'reject' else 'warn'
+            args = ['index-pack', '--stdin', '--threads=2', '--fsck-objects=zeroPaddedFilemode=' + level]
+            expected = 128 if mode == 'reject' else 0
+        else:
+            level = 'error' if mode == 'tree' else 'warn'
+            args = ['-c', 'fsck.zeroPaddedFilemode=' + level, 'fsck', '--strict']
+            expected = 1 if mode == 'tree' else 0
+    elif mode in ('tag', 'tag-input'):
+        tag = b'object ' + head + b'\ntype commit\ntag sample\n\nmessage\n'
+        if mode == 'tag':
+            git('hash-object', '--literally', '-w', '-t', 'tag', '--stdin', data=tag)
+        else:
+            args = ['mktag', '--no-strict']
+            data = tag
+    elif mode in ('verify', 'verify-index', 'verify-short', 'verify-next', 'pack', 'bitmap'):
+        git('repack', '-adbn' if mode == 'bitmap' else '-adn')
+        suffix = {'verify-index': 'idx', 'bitmap': 'bitmap'}.get(mode, 'pack')
+        path, = pack.glob('*.' + suffix)
+        if mode == 'verify-next':
+            # Keep the damaged copy out of the repository's duplicate-object lookup.
+            for ext in ('.idx', '.pack'):
+                source = path.with_suffix(ext)
+                shutil.copyfile(source, repo.root / ('second' + ext))
+                source.rename(repo.root / ('bad' + ext))
+            path = repo.root / 'bad.pack'
+        raw = path.read_bytes()
+        path.unlink()
+        path.write_bytes(raw[:8] if mode == 'verify-short' else raw[:-1] + bytes([raw[-1] ^ 1]))
+        if mode.startswith('verify'):
+            args = ['verify-pack', '-v', str(path.relative_to(repo.root))]
+            if mode == 'verify-next':
+                args.append('second.idx')
+            expected = 1
+        else:
+            expected = 1 if mode == 'bitmap' else 11
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in objects_dir.rglob('*') if p.is_file()}
+    before = image()
+    control = shutil.copytree(repo.root, repo.base / 'control')
+    normal = subprocess.run([tool, *args], cwd=control, env=repo.env, input=data, capture_output=True, timeout=30)
+    assert normal.returncode == expected and normal.stderr, (mode, normal.returncode, normal.stderr[:240])
+    if mode == 'trace' and tool != repo.git:
+        assert b'receive: objects=2 ' in normal.stderr, normal.stderr
+    if mode in ('receive', 'trace', 'reject', 'tree', 'warn'):
+        assert b'zeroPaddedFilemode' in normal.stderr, normal.stderr
+    result = disconnected_stderr(repo, tool, args, data)
+    assert (result.returncode, result.stdout) == (expected, normal.stdout), (mode, result.returncode, result.stdout[:100])
+    if mode in ('receive', 'trace'):
+        index, = pack.glob('*.idx')
+        git('verify-pack', str(index))
+        assert git('cat-file', 'tree', tree.decode()) == raw
+        git('-c', 'fsck.zeroPaddedFilemode=ignore', 'fsck', '--strict', '--full')
+    elif mode == 'tag-input':
+        assert git('cat-file', 'tag', result.stdout.strip().decode()) == data
+    elif mode == 'reject' and tool == repo.git:
+        after = image()
+        assert all(after[p] == state for p, state in before.items())
+        assert all(p.parent == pack and p.name.startswith('tmp_pack_') for p in after.keys() - before.keys())
+    else:
+        assert image() == before, mode
+    if mode == 'reject':
+        assert repo.call(repo.git, ['cat-file', '-e', tree.decode()])[0] != 0
+    elif mode == 'verify-next':
+        assert result.stdout.startswith(b'bad.pack: bad\n') and result.stdout.endswith(b'second.pack: ok\n'), result.stdout
+    elif mode == 'recover':
+        assert result.stdout == b'dangling blob ' + lost + b'\n'
+        assert (repo.root / '.git/lost-found/other' / lost.decode()).read_bytes() == body
+    assert not list(objects_dir.rglob('*.lock'))
+
+
 def check_storage_stderr(repo, tool, case):
     """A lost diagnostic stream must not abort storage work or mask its status."""
     mode = case.removeprefix('storage-stderr-')
@@ -3610,12 +3732,7 @@ def check_storage_stderr(repo, tool, case):
             assert warning.encode() in normal.stderr and normal.stderr.count(b'retained fori repack pin') == 1, normal.stderr
     else:
         assert normal.stderr, mode
-    # A closed pipe can signal SIGPIPE instead of returning a write error.
-    sink, reader = socket.socketpair(type=socket.SOCK_DGRAM)
-    reader.close()
-    with sink:
-        result = subprocess.run([tool, *args], cwd=repo.root, env=repo.env, input=b'', stdout=subprocess.PIPE,
-                                stderr=sink, timeout=30)
+    result = disconnected_stderr(repo, tool, args)
     assert (result.returncode, result.stdout) == (expected, normal.stdout), (mode, result.returncode, result.stdout[:100])
     if mode in ('gc', 'count'):
         assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in pins.items())
@@ -8723,6 +8840,28 @@ def main():
                   'rollup-limit-config',
                   'rollup-limit-config-bitmap',
                   'rollup-limit-fit',
+                  'inspect-stderr-empty',
+                  'inspect-stderr-verbose',
+                  'inspect-stderr-recover',
+                  'inspect-stderr-config',
+                  'inspect-stderr-argument',
+                  'inspect-stderr-inflate',
+                  'inspect-stderr-tail',
+                  'inspect-stderr-mismatch',
+                  'inspect-stderr-header',
+                  'inspect-stderr-tree',
+                  'inspect-stderr-warn',
+                  'inspect-stderr-receive',
+                  'inspect-stderr-reject',
+                  'inspect-stderr-trace',
+                  'inspect-stderr-tag',
+                  'inspect-stderr-tag-input',
+                  'inspect-stderr-verify',
+                  'inspect-stderr-verify-index',
+                  'inspect-stderr-verify-short',
+                  'inspect-stderr-verify-next',
+                  'inspect-stderr-pack',
+                  'inspect-stderr-bitmap',
                   'storage-stderr-gc',
                   'storage-stderr-count',
                   'storage-stderr-garbage',
@@ -9090,6 +9229,8 @@ def main():
                 check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
+            elif case.startswith('inspect-stderr-'):
+                check_inspection_stderr(repo, args.fori.resolve(), case)
             elif case.startswith('storage-stderr-'):
                 check_storage_stderr(repo, args.fori.resolve(), case)
             elif case.startswith('missing-order-'):

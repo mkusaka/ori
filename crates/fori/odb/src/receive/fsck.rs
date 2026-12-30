@@ -10,6 +10,7 @@ pub use settings::FsckScope;
 use special::Special;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Write, stderr};
 type CheckModules = fn(&[u8], &Fsck) -> Result<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,8 +98,7 @@ impl Fsck {
                 _ => name,
             })),
             Level::Warn => {
-                use std::io::Write;
-                let mut stderr = std::io::stderr().lock();
+                let mut stderr = stderr().lock();
                 if let Some(id) = &self.inspected_blob {
                     let _ = writeln!(stderr, "warning in blob {id}: {}", inspect::special_description(name));
                 } else {
@@ -202,11 +202,21 @@ impl<H: HashKind> Report<'_, H> {
         let Some((id, kind)) = self.object else { return self.policy.issue(name) };
         match self.policy.level(name) {
             Level::Ignore => (),
-            Level::Warn if self.received => eprintln!("warning: object {id}: {}", inspect::special_description(name)),
-            Level::Warn if id.is_null() && kind == ObjectKind::Tag => {
-                eprintln!("warning: tag input does not pass fsck: {}", inspect::description(name));
+            Level::Warn if self.received => {
+                let _ = writeln!(stderr().lock(), "warning: object {id}: {}", inspect::special_description(name));
             }
-            Level::Warn => eprintln!("warning in {} {id}: {}", kind.name(), inspect::special_description(name)),
+            Level::Warn if id.is_null() && kind == ObjectKind::Tag => {
+                let _ =
+                    writeln!(stderr().lock(), "warning: tag input does not pass fsck: {}", inspect::description(name));
+            }
+            Level::Warn => {
+                let _ = writeln!(
+                    stderr().lock(),
+                    "warning in {} {id}: {}",
+                    kind.name(),
+                    inspect::special_description(name)
+                );
+            }
             Level::Error => return Err(Error::corrupt(name)),
         }
         Ok(())
@@ -338,9 +348,9 @@ fn tag<H: HashKind>(
             if !policy.policy.levels.contains_key("extraheaderentry") {
                 return Err(error);
             }
-            eprintln!("error: tag input does not pass fsck: {diagnostic}");
+            let _ = writeln!(stderr().lock(), "error: tag input does not pass fsck: {diagnostic}");
         } else {
-            eprintln!("error in tag {inspected}: {diagnostic}");
+            let _ = writeln!(stderr().lock(), "error in tag {inspected}: {diagnostic}");
         }
     }
     if extra {
@@ -512,7 +522,8 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             .inspect_err(|error| {
                 if fsck && matches!(error.reason(), fori_core::Reason::Corrupt(_)) {
-                    eprintln!("error: object {id}: {}", Inspection::<H>::diagnostic(error, &data));
+                    let _ =
+                        writeln!(stderr().lock(), "error: object {id}: {}", Inspection::<H>::diagnostic(error, &data));
                 }
             })?;
         }
