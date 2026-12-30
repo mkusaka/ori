@@ -287,6 +287,51 @@ fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Re
 }
 
 #[test]
+fn fixed_headers_keep_both_edges_of_the_object_id_out_of_the_flags() -> Result<()> {
+    fn check<H: HashKind>() -> Result<()> {
+        for version in [3u32, 4] {
+            let mut bytes = b"DIRC".to_vec();
+            bytes.extend_from_slice(&version.to_be_bytes());
+            bytes.extend_from_slice(&2u32.to_be_bytes());
+            let mut previous = &[][..];
+            for (path, edge, extra) in [(b"a", 0, true), (b"b", H::LEN - 1, false)] {
+                let mut id = vec![0; H::LEN];
+                id[edge] = 0xff;
+                let row = Entry::<H> {
+                    path,
+                    mode: 0o100644,
+                    stage: 0,
+                    id: Id::from_bytes(&id).ok_or_else(bad)?,
+                    stat: StatData { size: u32::MAX, ..Default::default() },
+                    flags: Flags { assume_valid: true, skip_worktree: extra, ..Default::default() },
+                };
+                let start = bytes.len() + 40;
+                encode::entry(&mut bytes, row, version == 4, previous)?;
+                assert_eq!(&bytes[start..start + H::LEN], id);
+                let words = if extra { &[0xc0, 1, 0x40, 0][..] } else { &[0x80, 1][..] };
+                assert!(bytes[start + H::LEN..].starts_with(words));
+                previous = path;
+            }
+            encode::finish::<H>(&mut bytes, 0, false)?;
+            let index = Index::<H>::parse(bytes)?;
+            assert!(!index.layout.has_null);
+            assert_eq!(index.layout.extended, [0]);
+            for (i, edge) in [0, H::LEN - 1].into_iter().enumerate() {
+                let mut expected = vec![0; H::LEN];
+                expected[edge] = 0xff;
+                let row = index.row(i)?;
+                assert_eq!(row.id.as_bytes(), expected);
+                assert_eq!(row.stat.size, u32::MAX);
+                assert_eq!(row.flags.skip_worktree, i == 0);
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
+#[test]
 fn plain_name_padding_is_relative_to_each_entry_not_the_output_buffer() -> Result<()> {
     fn check<H: HashKind>() -> Result<()> {
         for extended in [false, true] {
