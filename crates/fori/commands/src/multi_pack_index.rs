@@ -372,18 +372,23 @@ fn layer_bitmap<H: HashKind>(
 ) -> Result<Option<Vec<u8>>> {
     let Some(maps) = maps else { return Ok(None) };
     let path = dir.join(format!("multi-pack-index-{sum}.bitmap"));
-    let bytes = maps.encode_layer(sum, rows, Some(cache))?;
-    if let Some(stamp) = Stamp::get(&path)?
-        && !matches_layer_file(&path, stamp, &bytes)?
-    {
-        // Older detached layers used full-length rows. Regenerate those
-        // from the verified graph, never trust a peer's claimed closure.
-        drop(bytes);
-        let legacy = maps.encode_layer(sum, rows, None)?;
-        verify_layer_file(&path, stamp, &legacy)?;
-        return Ok(Some(legacy));
+    use fori_odb::BitmapEncoding::{Full, Layer, SingleBaseLayer};
+    let bytes = maps.encode_layer(sum, rows, Layer, cache)?;
+    let Some(stamp) = Stamp::get(&path)? else { return Ok(Some(bytes)) };
+    if matches_layer_file(&path, stamp, &bytes)? {
+        return Ok(Some(bytes));
     }
-    Ok(Some(bytes))
+    // Only regenerate earlier layouts from the verified graph. Never use
+    // the peer's claimed XOR bases or membership as evidence of closure.
+    drop(bytes);
+    let single = maps.encode_layer(sum, rows, SingleBaseLayer, cache)?;
+    if matches_layer_file(&path, stamp, &single)? {
+        return Ok(Some(single));
+    }
+    drop(single);
+    let legacy = maps.encode_layer(sum, rows, Full, true)?;
+    verify_layer_file(&path, stamp, &legacy)?;
+    Ok(Some(legacy))
 }
 
 fn write_reverse() -> Result<bool> {

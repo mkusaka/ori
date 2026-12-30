@@ -181,7 +181,7 @@ pub fn encode_grouped_bitmap_layer<H: HashKind>(
     hashes: Option<&[u32]>,
     propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    encode_rows(checksum, (base, groups, false), kinds, commits, lookup, hashes, propagate)
+    encode_bitmap_rows(checksum, (base, groups, BitmapEncoding::Full), kinds, commits, lookup, hashes, propagate)
 }
 
 /// Encode the physical row lengths used by Git for a detached MIDX bitmap.
@@ -194,18 +194,31 @@ pub fn encode_midx_bitmap_layer<H: HashKind>(
     hashes: Option<&[u32]>,
     propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    encode_rows(checksum, (base, groups, true), kinds, commits, lookup, hashes, propagate)
+    encode_bitmap_rows(checksum, (base, groups, BitmapEncoding::Layer), kinds, commits, lookup, hashes, propagate)
 }
 
-fn encode_rows<H: HashKind>(
+/// Reproduce older layouts only when matching an existing detached layer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BitmapEncoding {
+    /// Full-length rows as used for standalone packs.
+    Full,
+    /// Compact rows with only the immediate predecessor eligible for XOR.
+    SingleBaseLayer,
+    /// Compact rows with Git's ten-entry XOR search.
+    Layer,
+}
+
+/// Encode type and reachability rows, including any group and lookup tables.
+pub fn encode_bitmap_rows<H: HashKind>(
     checksum: Id<H>,
-    (base, groups, compact): (usize, &[Vec<u32>], bool),
+    (base, groups, encoding): (usize, &[Vec<u32>], BitmapEncoding),
     kinds: &[ObjectKind],
     commits: &[u32],
     lookup: bool,
     hashes: Option<&[u32]>,
     mut propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
+    let compact = encoding != BitmapEncoding::Full;
     let total = base.checked_add(kinds.len()).ok_or_else(invalid)?;
     if commits.len() > kinds.len() || u32::try_from(total).is_err() {
         return Err(invalid());
@@ -218,7 +231,6 @@ fn encode_rows<H: HashKind>(
     let mut out = b"BITM\0\x01".to_vec();
     out.extend_from_slice(&options.to_be_bytes());
     let mut table = Vec::new();
-    let mut prior = None;
     put(&mut out, commits.len())?;
     out.extend_from_slice(checksum.as_bytes());
     let mut words = Vec::with_capacity(total.div_ceil(64));
@@ -236,10 +248,10 @@ fn encode_rows<H: HashKind>(
             ewah(&mut out, total, &words)?;
         }
     }
-    // Keep just one uncompressed predecessor across propagation batches.
-    // An XOR row refers to the decoded predecessor, never its encoded delta.
-    let mut previous = Vec::new();
-    let mut previous_bits = 0;
+    // Keep decoded closures (not deltas) across propagation batches. Reuse
+    // the oldest allocation once the window fills, independent of tip count.
+    let window = if encoding == BitmapEncoding::Layer { 10 } else { 1 };
+    let mut previous = std::collections::VecDeque::<(u32, usize, Vec<u64>)>::with_capacity(window);
     let mut delta = Vec::new();
     let mut encoded = Vec::new();
     let mut masks = vec![0u64; total];
@@ -261,26 +273,30 @@ fn encode_rows<H: HashKind>(
             }
             let bits = if compact { word_bits(&words) } else { total };
             closure(&mut out, bits, &words)?;
-            // Three 32-bit fields and one 64-bit header are the minimum.
-            if !previous.is_empty() && out.len() - start > 20 {
+            let mut chosen = None;
+            // Strict improvement, nearest first: ties prefer the absolute
+            // row, then the shortest reference distance among equal deltas.
+            for (back, (id, prior_bits, prior)) in previous.iter().enumerate() {
+                if out.len() - start == 20 {
+                    break; // Three 32-bit fields and one 64-bit header.
+                }
                 delta.clear();
-                delta.extend(words.iter().zip(&previous).map(|(&a, &b)| a ^ b));
+                delta.extend(words.iter().zip(prior).map(|(&a, &b)| a ^ b));
                 encoded.clear();
                 // XOR may have to clear bits beyond the end of the new row.
-                closure(&mut encoded, bits.max(previous_bits), &delta)?;
+                closure(&mut encoded, bits.max(*prior_bits), &delta)?;
                 if encoded.len() < out.len() - start {
-                    *out.get_mut(flags).ok_or_else(invalid)? = 1;
+                    *out.get_mut(flags).ok_or_else(invalid)? = (back + 1) as u8;
+                    chosen = Some(*id);
                     out.truncate(start);
                     out.extend_from_slice(&encoded);
                 }
             }
             if lookup {
-                let base = if *out.get(flags).ok_or_else(invalid)? == 0 { None } else { prior };
-                table.push((row, offset, base));
-                prior = Some(row);
+                table.push((row, offset, chosen));
             }
-            previous_bits = bits;
-            std::mem::swap(&mut previous, &mut words);
+            let spare = if previous.len() == window { previous.pop_back().ok_or_else(invalid)?.2 } else { Vec::new() };
+            previous.push_front((row, bits, std::mem::replace(&mut words, spare)));
         }
     }
     if !groups.is_empty() {
@@ -376,6 +392,48 @@ mod tests {
             rows = rest;
         }
         assert_eq!(rows.len(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_xor_uses_nearest_decoded_base_across_batches() -> fori_core::Result<()> {
+        use super::BitmapEncoding;
+        use fori_core::{Id, ObjectKind, Sha1};
+        let commits = (0..65u32).rev().collect::<Vec<_>>();
+        let encode = |encoding| {
+            super::encode_bitmap_rows(
+                Id::<Sha1>::null(),
+                (0, &[], encoding),
+                &[ObjectKind::Commit; 192],
+                &commits,
+                true,
+                None,
+                |batch, masks| {
+                    for (bit, &row) in batch.iter().enumerate() {
+                        for mask in masks.iter_mut().skip(row as usize % 2).step_by(3) {
+                            *mask |= 1 << bit;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let data = encode(BitmapEncoding::Layer)?;
+        let single = encode(BitmapEncoding::SingleBaseLayer)?;
+        // Each alternating literal row costs 44 bytes. Identical decoded
+        // closures two positions back reduce that to one 20-byte zero run.
+        assert_eq!(single.len() - data.len(), 63 * 24);
+        let table = &data[data.len() - 20 - 16 * commits.len()..data.len() - 20];
+        for (i, entry) in table.as_chunks::<16>().0.iter().enumerate() {
+            let offset = u64::from_be_bytes(entry[4..12].try_into().unwrap()) as usize;
+            let base = u32::from_be_bytes(entry[12..16].try_into().unwrap());
+            assert_eq!(&data[offset..offset + 4], &(i as u32).to_be_bytes());
+            if i >= 63 {
+                assert_eq!((data[offset + 4], base), (0, u32::MAX));
+            } else {
+                assert_eq!((data[offset + 4], base), (2, i as u32 + 2));
+            }
+        }
         Ok(())
     }
 

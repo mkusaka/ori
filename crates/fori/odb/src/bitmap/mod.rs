@@ -7,7 +7,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 pub use write::{
-    encode_bitmap, encode_bitmap_layer, encode_grouped_bitmap, encode_grouped_bitmap_layer, encode_midx_bitmap_layer,
+    BitmapEncoding, encode_bitmap, encode_bitmap_layer, encode_bitmap_rows, encode_grouped_bitmap,
+    encode_grouped_bitmap_layer, encode_midx_bitmap_layer,
 };
 
 /// Only the file checksum is checked by fsck. Readers must additionally
