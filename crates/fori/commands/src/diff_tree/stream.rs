@@ -14,8 +14,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut always = false;
     let mut flags = Vec::new();
     let mut paths = false;
-    let mut fmt = pretty::Format::default();
-    let mut encoding = None;
+    let mut fmt = pretty::Format { raw_mail_headers: true, ..Default::default() };
+    let mut charset = None;
     let mut notes = crate::log::notes::Selection::default();
     let select = |fmt: &mut pretty::Format, value: &[u8]| {
         fmt.select(&ctx.repo.config, value).map_err(|e| match e.reason() {
@@ -35,6 +35,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             continue;
         }
         match arg.as_bytes() {
+            b"--encode-email-headers" => fmt.raw_mail_headers = false,
+            b"--no-encode-email-headers" => fmt.raw_mail_headers = true,
             b"--parents" => fmt.show_parents = true,
             b"--expand-tabs" => fmt.tabs = Some(8),
             b"--no-expand-tabs" => fmt.tabs = Some(0),
@@ -66,7 +68,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     date_mode(value)?;
                     fmt.date = value.to_vec();
                 } else {
-                    encoding = Some(Encoding::parse(value)?);
+                    charset = Some(value);
                 }
             }
             b"--pretty" => select(&mut fmt, b"medium")?,
@@ -152,18 +154,30 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }) {
             notes.enabled.get_or_insert(true);
         }
-        if fmt.decorations() || matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
-            return Err(Error::unsupported("diff-tree stream decorations or mail"));
+        if fmt.decorations() {
+            return Err(Error::unsupported("diff-tree stream decorations"));
         }
         if fmt.mapped_identities() {
             fmt.map.load(ctx)?;
         }
     }
-    if fmt.style.is_empty() {
-        encoding = None;
-    } else if encoding.is_none() {
-        encoding = Some(Encoding::configured(&ctx.repo.config)?);
-    }
+    let encoding = if fmt.style.is_empty() {
+        None
+    } else {
+        let charset = charset
+            .or_else(|| ctx.repo.config.get("i18n.logoutputencoding"))
+            .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+            .unwrap_or(b"UTF-8");
+        if matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
+            // A charset is copied into MIME fields, not just used for conversion.
+            if charset.len() > 40 || !charset.iter().all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(c))
+            {
+                return Err(Error::invalid("invalid mail encoding name"));
+            }
+            fmt.mail_charset = Some(if charset.eq_ignore_ascii_case(b"none") { Vec::new() } else { charset.to_vec() });
+        }
+        Some(Encoding::parse(charset)?)
+    };
     let display = Display { fmt, notes, encoding };
     match ctx.repo.layout.format {
         Format::Sha1 => render::<Sha1>(ctx, &flags, always, display, quick, all_paths),
@@ -374,7 +388,7 @@ fn render<H: HashKind>(
                 };
                 let header = |parent| {
                     if let Some(entry) = &entry {
-                        heading(&fmt, entry, parent, supplied, opts.term())
+                        heading(&fmt, entry, parent, supplied, opts)
                     } else if fmt.abbrev || fmt.show_parents {
                         let mut bytes = Vec::new();
                         if marked {
@@ -392,7 +406,7 @@ fn render<H: HashKind>(
                                 hex.as_bytes()
                             });
                         }
-                        Ok(Header::Pretty { bytes, separator: false, gap: false, term: Some(opts.term()) })
+                        Ok(Header::Pretty { bytes, separator: false, gap: b"", term: Some(opts.term()) })
                     } else {
                         Ok(Header::Id(id, marked))
                     }
@@ -479,8 +493,17 @@ fn heading<H: HashKind>(
     entry: &pretty::Entry<'_, H>,
     parent: Option<Id<H>>,
     supplied: Option<&[Id<H>]>,
-    term: u8,
+    opts: &Options,
 ) -> Result<Header<H>> {
+    let mut gap: &[u8] = if opts.patch && opts.stat { b"---\n" } else { b"\n" };
+    if let Some(charset) = &fmt.mail_charset {
+        let bytes = crate::format_patch::stream_mail(fmt, entry, charset)?;
+        // Notes already opened the mail's diff section.
+        if !entry.notes.is_empty() {
+            gap = b"\n";
+        }
+        return Ok(Header::Pretty { bytes, separator: true, gap, term: None });
+    }
     let mut bytes = Vec::new();
     entry.render_with_parents(fmt, &mut bytes, supplied)?;
     if matches!(fmt.style.as_slice(), b"raw" | b"oneline") {
@@ -488,7 +511,7 @@ fn heading<H: HashKind>(
     }
     let empty = fmt.custom() == Some(b"");
     let separator = fmt.separator || fmt.multiline();
-    let term = (!separator && !empty).then_some(term);
+    let term = (!separator && !empty).then_some(opts.term());
     if let Some(parent) = parent
         && (fmt.multiline() || fmt.style == b"oneline")
     {
@@ -507,7 +530,10 @@ fn heading<H: HashKind>(
         .ok_or_else(|| Error::invalid("missing commit heading"))?;
         bytes.splice(offset..offset, [b" (from ".as_slice(), from, b")"].concat());
     }
-    Ok(Header::Pretty { bytes, separator, gap: !empty && fmt.style != b"oneline", term })
+    if empty || fmt.style == b"oneline" {
+        gap = b"";
+    }
+    Ok(Header::Pretty { bytes, separator, gap, term })
 }
 
 fn parent_tree<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, data: &mut Vec<u8>) -> Result<Id<H>> {

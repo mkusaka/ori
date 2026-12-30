@@ -26,6 +26,7 @@ mod search;
 mod text;
 use merges::Mode;
 use mime::{Disposition, Multipart};
+pub(crate) use text::stream_mail;
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
     filter: Option<crate::log::MessageFilter>,

@@ -51,10 +51,18 @@ fn hg_date(date: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let date = date.strip_prefix('+').unwrap_or(date);
     let end = date.bytes().take_while(u8::is_ascii_digit).count();
     let (stamp, zone) = date.split_at(end);
+    // With no digits glibc leaves errno clear, so Git diagnoses the unconsumed line.
+    if cfg!(all(target_os = "linux", target_env = "gnu")) && stamp.is_empty() {
+        return Err(invalid());
+    }
     let stamp = stamp.parse::<u64>().map_err(|_| Error::invalid("invalid timestamp"))?;
     let zone = zone.strip_prefix(' ').ok_or_else(invalid)?;
     let zone = zone.trim_ascii_start();
     let digits = zone.strip_prefix(['+', '-']).unwrap_or(zone);
+    if cfg!(all(target_os = "linux", target_env = "gnu")) && !digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return Err(invalid());
+    }
     if digits.bytes().next().is_some_and(|b| b.is_ascii_digit()) && !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid());
     }
@@ -188,6 +196,24 @@ mod tests {
     use super::*;
     fn parse(raw: Vec<u8>) -> Result<Letter> {
         Letter::parse(&raw, &super::super::Options::default(), &fori_repo::Config::default())
+    }
+    #[test]
+    fn hg_date_distinguishes_no_digits_from_overflow() {
+        let gnu = cfg!(all(target_os = "linux", target_env = "gnu"));
+        for (date, message) in [
+            ("bad", if gnu { "invalid Date line" } else { "invalid timestamp" }),
+            ("123 bad", if gnu { "invalid Date line" } else { "invalid timezone offset" }),
+            ("123 60s", "invalid Date line"),
+            ("18446744073709551616 0", "invalid timestamp"),
+            ("123 9223372036854775808", "invalid timezone offset"),
+        ] {
+            let mut out = Vec::new();
+            let result = hg_date(date.as_bytes(), &mut out);
+            assert!(
+                matches!(result.as_ref().map_err(Error::reason), Err(fori_core::Reason::Invalid(s)) if s == message)
+            );
+            assert!(out.is_empty());
+        }
     }
     #[test]
     fn alternate_envelopes_preserve_author_and_subject() -> Result<()> {

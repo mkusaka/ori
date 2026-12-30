@@ -4098,6 +4098,77 @@ def stream_parent_replacements(r):
     yield step('diff-tree', '--stdin', '-c', '--name-status', data=requests(merge, left))
 
 
+def stream_letters(r, messages):
+    _, left, right = width_merge(r)
+    header = r.setup('cat-file', 'commit', left).split(b'\n\n', 1)[0]
+    ids = []
+    for name, msg in messages:
+        raw = header.replace(b'author Test ', b'author ' + name + b' ') + b'\n\n' + msg
+        ids.append(r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip().decode())
+    return requests(*ids, 'literal', right, ids[0])
+
+
+def stream_mail_bodies(r):
+    data = stream_letters(r, [(b'Test', b'one\n\nFrom here\n>From here\n>>>From last'),
+                              (b'Test', b'two\n\nFromx line\nFrom\n From here\n\n\n'),
+                              (b'Test', b'\n\nfirst  \n second\n \n\nbody  \n\n')])
+    for style in ('email', 'mboxrd'):
+        for flags in (('-s',), ('--name-only',), ('--stat', '-p'), ('--raw', '-z'), ('--quiet',)):
+            yield step('diff-tree', '--stdin', '--pretty=' + style, '--line-prefix=|', *flags, data=data)
+
+
+def stream_mail_headers(r):
+    data = stream_letters(r, [(b'A. Example', b'title ' * 22 + b'\n\ntext'),
+                              ('André'.encode(), 'café\nsecond line\n\nbody\n'.encode()),
+                              (b'A, B', b'=? marker\n\nbody\n')])
+    for style in ('email', 'mboxrd'):
+        for flags in ((), ('--encode-email-headers',), ('--no-encode-email-headers',),
+                      ('--encode-email-headers', '--no-encode-email-headers'), ('--date=short', '--parents')):
+            yield step('diff-tree', '--stdin', '--format=' + style, '-s', *flags, data=data)
+
+
+def stream_mail_encoding(r):
+    data = stream_letters(r, [(b'Test', 'café\n\nbody\n'.encode()), (b'Test', 'subject\n\ncafé\n'.encode()),
+                              ('André'.encode(), b'plain message\n')])
+    for encoding in ('UTF-8', 'ISO-8859-1', 'windows-1252'):
+        for flags in ((), ('--encode-email-headers',), ('--no-encode-email-headers', '--line-prefix=>')):
+            yield step('diff-tree', '--stdin', '--encoding', encoding, '--pretty=email', '-s', *flags, data=data)
+
+
+def stream_mail_empty(r):
+    data = stream_letters(r, [(b'Test', b''), (b'Test', b'\n\n'), (b'Test', b'no trailing newline'),
+                              (b'Test', b'title\n\nlast line without newline')])
+    for flags in (('-s',), ('-s', '-z'), ('--stat',), ('--stat', '-p'), ('--name-status', '-z')):
+        yield step('diff-tree', '--stdin', '--pretty=email', '--line-prefix=|', *flags, data=data)
+
+
+def stream_mail_notes(r):
+    merge, left, right = width_merge(r)
+    r.setup('notes', 'add', '-m', 'side note', left)
+    r.setup('notes', '--ref=extra', 'add', '-m', 'other note', merge)
+    for notes in (('--notes',), ('--notes=extra',), ('--notes', '--notes=extra'), ('--notes', '--no-notes')):
+        for flags in (('-s',), ('--stat', '-p'), ('--name-status', '-z')):
+            yield step('diff-tree', '--stdin', '--pretty=mboxrd', '-m', *notes, *flags,
+                       data=requests(left, merge, right, left))
+
+
+def stream_mail_merges(r):
+    merge, left, right = width_merge(r)
+    data = requests(merge, left, 'literal', merge + ' ' + right, merge)
+    for mode in ('-m', '-c', '--cc'):
+        for flags in (('--parents', '--abbrev-commit', '--abbrev=6', '-s'), ('--raw', '-z'), ('--stat', '-p'),
+                      ('--no-commit-id', '--always', '--stat'), ('--diff-filter=A', '--name-only')):
+            yield step('diff-tree', '--stdin', mode, '--pretty=email', '--line-prefix=|', *flags, data=data)
+
+
+def stream_mail_alias(r):
+    r.setup('config', 'pretty.letter', 'mboxrd')
+    data = stream_letters(r, [(b'Test', b'topic\n\nFrom text\n'), (b'Test', b'two\n\nx\tend\n')])
+    for flags in (('--pretty=letter',), ('--pretty=email', '--format=%s'), ('--format=%s', '--pretty=letter'),
+                  ('--format=letter', '--expand-tabs=4'), ('--pretty=email', '--no-expand-tabs')):
+        yield step('diff-tree', '--stdin', '--name-status', *flags, data=data)
+
+
 def stream_parent_ids(r):
     merge, left, right = width_merge(r)
     base = r.setup('rev-parse', 'HEAD~2').strip().decode()
@@ -6212,6 +6283,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-merge-empty-side': stream_merge_empty_side,
          'patches.stream-octopus': stream_octopus,
          'patches.stream-parent-replacements': stream_parent_replacements,
+         'patches.stream-mail-bodies': stream_mail_bodies,
+         'patches.stream-mail-headers': stream_mail_headers,
+         'patches.stream-mail-encoding': stream_mail_encoding,
+         'patches.stream-mail-empty': stream_mail_empty,
+         'patches.stream-mail-notes': stream_mail_notes,
+         'patches.stream-mail-merges': stream_mail_merges,
+         'patches.stream-mail-alias': stream_mail_alias,
          'patches.stream-parent-ids': stream_parent_ids,
          'patches.stream-parent-labels': stream_parent_labels,
          'patches.stream-describe': stream_describe,

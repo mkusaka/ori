@@ -474,7 +474,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
 
 enum Header<H: HashKind> {
     Id(Id<H>, bool),
-    Pretty { bytes: Vec<u8>, separator: bool, gap: bool, term: Option<u8> },
+    Pretty { bytes: Vec<u8>, separator: bool, gap: &'static [u8], term: Option<u8> },
 }
 
 struct Output<'a, H: HashKind> {
@@ -650,8 +650,8 @@ impl<H: HashKind> Output<'_, H> {
                     }
                     self.out.write_all(&[term]).map_err(output_error)?;
                 }
-                if gap && with_diff && !opts.quiet {
-                    opts.write_output(self.out, if opts.patch && opts.stat { b"---\n" } else { b"\n" })?;
+                if with_diff && !opts.quiet && !gap.is_empty() {
+                    opts.write_output(self.out, gap)?;
                 }
             }
         }
