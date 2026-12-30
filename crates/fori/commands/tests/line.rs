@@ -705,6 +705,26 @@ echo post >>.git/seen"#,
         assert_eq!(self.setup(&["rev-parse", ":sub"])?.stdout, sub_head()?);
         self.driver(&["-c", "core.fsmonitor=true", "commit", "-m", "add sub"])?;
         self.setup(&["-C", "sub", "commit", "--allow-empty", "-qm", "two"])?;
+        // The editor runs after the prompt but before the parent index lock.
+        let before = fs::read(self.dir.join(".git/index"))?;
+        let reviewed = sub_head()?;
+        self.write("peer", b"test ! -e .git/index.lock && \"$FORI_GIT\" -C sub commit -qm peer --allow-empty\n")?;
+        let mut child = self
+            .command(true)?
+            .env("GIT_EDITOR", "sh peer")
+            .args(["add", "-p", "--no-auto-advance", "sub"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(&mut child.stdin.take().ok_or("missing input")?, b"e\nq\n")?;
+        let out = child.wait_with_output()?;
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("submodule HEAD changed"), "{out:?}");
+        assert_ne!(sub_head()?, reviewed);
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, before);
+        assert!(!self.dir.join(".git/index.lock").exists());
+        fs::remove_file(self.dir.join("peer"))?;
         self.driver(&["-c", "core.fsmonitor=true", "commit", "-am", "update sub"])?;
         assert_eq!(self.setup(&["rev-parse", "HEAD:sub"])?.stdout, sub_head()?);
         let id = sub_head()?;

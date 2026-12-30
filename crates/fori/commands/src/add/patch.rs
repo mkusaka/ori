@@ -69,8 +69,9 @@ impl Settings {
     }
 }
 
-struct Selection<'a> {
+struct Selection<'a, H: HashKind> {
     path: &'a [u8],
+    tip: Option<fori_core::Id<H>>,
     mode: u32,
     data: Vec<u8>,
     stat: fori_index::StatData,
@@ -179,8 +180,8 @@ pub(crate) fn plan<H: HashKind>(
             if let Some(tip) = super::gitlink::<H>(ctx, e.path)?
                 && tip != e.id
             {
-                if mode == Mode::Edit || manual {
-                    return Err(Error::unsupported("manual gitlink patch"));
+                if mode == Mode::Edit {
+                    return Err(Error::unsupported("standalone gitlink editor"));
                 }
                 files.push((e, file, Some(tip)));
             }
@@ -210,57 +211,39 @@ pub(crate) fn plan<H: HashKind>(
     let mut shown = false;
     let mut binary = false;
     let mut quit = false;
-    let mut links = Vec::new();
     for (e, file, tip) in files {
         if quit {
             break;
         }
-        if let Some(tip) = tip {
-            // Only the child HEAD is stageable. Never invent a blob for the
-            // synthetic 'Subproject commit' lines, or stage a dirty suffix.
-            shown = true;
-            let (mut header, a, b) = file_header(e.path, high);
-            writeln!(header, "index {:.7}..{:.7} 160000", e.id.hex().as_str(), tip.hex().as_str())
-                .map_err(output_error)?;
-            patch_labels(&mut header, Some(&a), Some(&b));
-            ctx.out.write_all(&header).map_err(output_error)?;
-            writeln!(ctx.out, "@@ -1 +1 @@\n-Subproject commit {}\n+Subproject commit {tip}", e.id)
-                .map_err(output_error)?;
-            let decision = answer(ctx.out, &mut input, b"(1/1) Stage this hunk [y,n,q,a,d,?]? ")?;
-            ctx.out.write_all(b"\n").map_err(output_error)?;
-            if matches!(decision, b'y' | b'a') {
-                let stat = file.as_ref().ok_or_else(|| Error::invalid("missing submodule"))?.stat;
-                links.push((e.path, tip, stat));
-            }
-            if decision == b'q' {
-                break;
-            }
-            continue;
-        }
         old.clear();
         new.clear();
         patch.clear();
-        if !e.flags.intent_to_add {
-            store.read(&e.id, &mut old)?;
-        }
-        let (work_mode, stat) = if let Some(f) = file {
-            let read = cleaner.read(e.path, f, &mut new)?;
-            (working::mode(&read.stat, Some(e.mode), policy)?, read.stat.stat)
+        let (work_mode, stat) = if let Some(tip) = tip {
+            old = gitlink_line(e.id);
+            new = gitlink_line(tip);
+            (e.mode, Default::default())
         } else {
-            (0, Default::default())
+            if !e.flags.intent_to_add {
+                store.read(&e.id, &mut old)?;
+            }
+            if let Some(f) = file {
+                let read = cleaner.read(e.path, f, &mut new)?;
+                (working::mode(&read.stat, Some(e.mode), policy)?, read.stat.stat)
+            } else {
+                (0, Default::default())
+            }
         };
         if old == new && work_mode == e.mode && !e.flags.intent_to_add {
             continue;
         }
-        if is_binary(&old) || is_binary(&new) {
+        if old != new && (is_binary(&old) || is_binary(&new)) {
             binary = true;
             continue;
         }
-        let id = hash_object::<H>(ObjectKind::Blob, &new)?;
-        let old_hex = e.id.hex();
-        let new_hex = id.hex();
-        let before = revision::abbreviated(&store, e.id, &old_hex, minimum)?;
-        let after = revision::abbreviated(&store, id, &new_hex, minimum)?;
+        let id = match tip {
+            Some(tip) => tip,
+            None => hash_object::<H>(ObjectKind::Blob, &new)?,
+        };
         workspace.unified(&old, &new, unified, &mut patch)?;
         let (mut header, a, b) = file_header(e.path, high);
         if file.is_none() {
@@ -269,43 +252,31 @@ pub(crate) fn plan<H: HashKind>(
         if e.flags.intent_to_add {
             writeln!(header, "new file mode {work_mode:o}").map_err(output_error)?;
         }
-        header.extend_from_slice(b"index ");
-        if e.flags.intent_to_add {
-            header.extend(std::iter::repeat_n(b'0', before.len()));
-        } else {
-            header.extend_from_slice(before);
-        }
-        header.extend_from_slice(b"..");
-        if file.is_none() {
-            header.extend(std::iter::repeat_n(b'0', after.len()));
-        } else {
-            header.extend_from_slice(after);
-        }
-        if file.is_some() && !e.flags.intent_to_add && work_mode == e.mode {
-            write!(header, " {:o}", e.mode).map_err(output_error)?;
-        }
-        header.push(b'\n');
-        // Empty additions and deletions have no @@ lines, but the file
-        // header is still a selectable change. Never infer assent from EOF.
-        if !manual && patch.is_empty() && (file.is_none() || e.flags.intent_to_add) && mode != Mode::Edit {
-            shown = true;
-            ctx.out.write_all(&header).map_err(output_error)?;
-            let prompt = if file.is_none() {
-                b"(1/1) Stage deletion [y,n,q,a,d,p,P,?]? "
+        if file.is_none() || e.flags.intent_to_add || old != new {
+            let old_hex = e.id.hex();
+            let new_hex = id.hex();
+            let before = revision::abbreviated(&store, e.id, &old_hex, minimum)?;
+            let after = revision::abbreviated(&store, id, &new_hex, minimum)?;
+            header.extend_from_slice(b"index ");
+            if e.flags.intent_to_add {
+                header.extend(std::iter::repeat_n(b'0', before.len()));
             } else {
-                b"(1/1) Stage addition [y,n,q,a,d,p,P,?]? "
-            };
-            let decision = answer(ctx.out, &mut input, prompt)?;
-            ctx.out.write_all(b"\n").map_err(output_error)?;
-            if decision == b'q' {
-                break;
+                header.extend_from_slice(before);
             }
-            if matches!(decision, b'y' | b'a') {
-                selected.push(Selection { path: e.path, mode: work_mode, data: Vec::new(), stat });
+            header.extend_from_slice(b"..");
+            if file.is_none() {
+                header.extend(std::iter::repeat_n(b'0', after.len()));
+            } else {
+                header.extend_from_slice(after);
             }
-            continue;
+            if file.is_some() && !e.flags.intent_to_add && work_mode == e.mode {
+                write!(header, " {:o}", e.mode).map_err(output_error)?;
+            }
+            header.push(b'\n');
         }
-        patch_labels(&mut header, (!e.flags.intent_to_add).then_some(&a), file.map(|_| b.as_slice()));
+        if !patch.is_empty() {
+            patch_labels(&mut header, (!e.flags.intent_to_add).then_some(&a), file.map(|_| b.as_slice()));
+        }
         shown = true;
         let mut chosen = Vec::new();
         let mut new_mode = e.mode;
@@ -328,7 +299,7 @@ pub(crate) fn plan<H: HashKind>(
             } else {
                 "Stage this hunk"
             };
-            let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some());
+            let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some() && !patch.is_empty());
             pieces.decorate(ctx, &paint, &mut header)?;
             if manual {
                 retained = retained.saturating_add(header.len()).saturating_add(patch.len());
@@ -349,6 +320,13 @@ pub(crate) fn plan<H: HashKind>(
             }
             ctx.out.write_all(&header).map_err(output_error)?;
             quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old))?;
+            if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) {
+                ctx.out.write_all(b"\n").map_err(output_error)?;
+                if pieces.any_selected() {
+                    selected.push(Selection { path: e.path, tip, mode: work_mode, data: Vec::new(), stat });
+                }
+                continue;
+            }
             chosen = pieces.assemble()?;
             if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
                 new_mode = work_mode;
@@ -374,7 +352,7 @@ pub(crate) fn plan<H: HashKind>(
         // Only the full, unchanged worktree image can vouch for stat data.
         // A partial or edited hunk must remain visible to diff-files.
         let stat = if mode != Mode::Edit && new_mode == work_mode && data == new { stat } else { Default::default() };
-        selected.push(Selection { path: e.path, mode: new_mode, data, stat });
+        selected.push(Selection { path: e.path, tip, mode: new_mode, data, stat });
     }
     drop(cleaner);
     if !pending.is_empty() {
@@ -385,22 +363,30 @@ pub(crate) fn plan<H: HashKind>(
             .write_all(if binary { b"Only binary files changed.\n" } else { b"No changes.\n" })
             .map_err(output_error)?;
     }
-    if selected.is_empty() && links.is_empty() {
+    if selected.is_empty() {
         return Ok(None);
     }
-    for &(path, tip, _) in &links {
-        if super::gitlink::<H>(ctx, path)? != Some(tip) {
-            return Err(Error::invalid("submodule HEAD changed during selection"));
+    // An edited synthetic hunk cannot nominate a different commit or become a blob.
+    for file in &selected {
+        if let Some(tip) = file.tip {
+            if file.data != gitlink_line(tip) {
+                return Err(Error::invalid("edited submodule patch does not match the selected HEAD"));
+            }
+            if super::gitlink::<H>(ctx, file.path)? != Some(tip) {
+                return Err(Error::invalid("submodule HEAD changed during selection"));
+            }
         }
     }
     let held = working::LockedIndex::reserve(ctx, &base)?;
     let mut tx = store.transaction();
     let mut updates = working::Updates::for_image(&base);
-    for (path, tip, stat) in links {
-        updates.push(path, working::Action::Stage(0, tip, 0o160000, stat, Default::default()));
-    }
+    let mut links = Vec::new();
     for file in selected {
-        let action = if file.mode == 0 {
+        let action = if let Some(tip) = file.tip {
+            links.push((file.path.to_vec(), tip));
+            // Applying a gitlink hunk does not refresh the directory's stat data.
+            working::Action::Stage(0, tip, 0o160000, Default::default(), Default::default())
+        } else if file.mode == 0 {
             working::Action::Remove
         } else {
             let id = tx.write(ObjectKind::Blob, &file.data)?;
@@ -409,7 +395,17 @@ pub(crate) fn plan<H: HashKind>(
         updates.push(file.path, action);
     }
     tx.commit()?;
-    held.bind(base)?.check(ctx, updates).map(Some)
+    let checked = held.bind(base)?.check(ctx, updates)?;
+    for (path, tip) in links {
+        if super::gitlink::<H>(ctx, &path)? != Some(tip) {
+            return Err(Error::invalid("submodule HEAD changed during selection"));
+        }
+    }
+    Ok(Some(checked))
+}
+
+fn gitlink_line<H: HashKind>(id: fori_core::Id<H>) -> Vec<u8> {
+    format!("Subproject commit {id}\n").into_bytes()
 }
 
 pub(crate) fn unchanged<H: HashKind>(

@@ -19,14 +19,20 @@ pub(super) fn choose<'a, H: HashKind>(
     ctx: &mut Context<'_>,
     mut files: Vec<Pending<'a, H>>,
     input: &mut impl BufRead,
-) -> Result<Vec<Selection<'a>>> {
+) -> Result<Vec<Selection<'a, H>>> {
     let store = ctx.objects::<H>()?;
     let mut old = Vec::new();
     let mut pos = 0usize;
     let count = files.len();
     while let Some(file) = files.get_mut(pos) {
         ctx.out.write_all(&file.header).map_err(output_error)?;
-        let Some(next) = file.pieces.visit(ctx, input, Edit::Manual(&store, file.old, &mut old), pos, count)? else {
+        let source = if file.mode == 0o160000 {
+            old = super::gitlink_line(file.old.ok_or_else(|| Error::invalid("missing gitlink base"))?);
+            Edit::Stage(&old)
+        } else {
+            Edit::Manual(&store, file.old, &mut old)
+        };
+        let Some(next) = file.pieces.visit(ctx, input, source, pos, count)? else {
             break;
         };
         pos = next;
@@ -37,8 +43,13 @@ pub(super) fn choose<'a, H: HashKind>(
             continue;
         }
         old.clear();
+        let tip = (file.mode == 0o160000).then_some(file.new);
         if let Some(id) = file.old {
-            store.read(&id, &mut old)?;
+            if tip.is_some() {
+                old = super::gitlink_line(id);
+            } else {
+                store.read(&id, &mut old)?;
+            }
         }
         let chosen = file.pieces.assemble()?;
         let data = crate::apply::selected(&old, &chosen, false, true)?
@@ -48,12 +59,13 @@ pub(super) fn choose<'a, H: HashKind>(
         } else {
             file.mode
         };
-        let stat = if mode == file.work_mode && hash_object::<H>(ObjectKind::Blob, &data)? == file.new {
+        let stat = if tip.is_none() && mode == file.work_mode && hash_object::<H>(ObjectKind::Blob, &data)? == file.new
+        {
             file.stat
         } else {
             Default::default()
         };
-        selected.push(Selection { path: file.path, mode, data, stat });
+        selected.push(Selection { path: file.path, tip, mode, data, stat });
     }
     Ok(selected)
 }

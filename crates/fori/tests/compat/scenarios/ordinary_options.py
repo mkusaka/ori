@@ -1495,6 +1495,92 @@ def rm_recursive_match(r):
     yield step('ls-files', '-z')
 
 
+def add_patch_link(r, action):
+    child = 'child tree'
+    r.setup('init', '-qb', 'main', '--object-format=' + r.algo, child)
+    r.setup('-C', child, 'commit', '-qm', 'first', '--allow-empty')
+    r.write('a', b'base\n')
+    r.setup('add', 'a', child)
+    r.setup('commit', '-qm', 'parent')
+    old = r.setup('rev-parse', 'HEAD:' + child)
+    r.setup('-C', child, 'commit', '-qm', 'second', '--allow-empty')
+    tip = r.setup('-C', child, 'rev-parse', 'HEAD')
+    dirty = r.write(child + '/untracked', b'keep\n')
+    if action == 'automatic':
+        yield step('-c', 'core.abbrev=12', 'add', '-p', data=b'p\nn\n')
+        assert r.setup('rev-parse', ':' + child) == old
+        yield step('stage', '-p', data=b'y\n')
+    elif action == 'mixed':
+        r.write('a', b'changed\n')
+        yield step('add', '-p', '--no-auto-advance', data=b'n\n>\ny\n<\ny\nq\n')
+        assert r.setup('show', ':a') == b'changed\n'
+    else:
+        yield step('add', '-p', '--no-auto-advance', data=b'y\nn\nq\n')
+        assert r.setup('rev-parse', ':' + child) == old
+        yield step('add', '-p', '--no-auto-advance', data=b'n\ny\nq\n')
+    assert r.setup('rev-parse', ':' + child) == tip != old
+    assert r.setup('ls-files', '--stage', child).startswith(b'160000 ')
+    assert dirty.read_bytes() == b'keep\n'
+    yield step('ls-files', '--stage', '-z')
+    yield step('diff', '--cached', '--raw', '-z')
+
+
+def add_patch_empty(r, manual):
+    gone = r.write('gone', b'')
+    r.setup('add', 'gone')
+    r.setup('commit', '-qm', 'empty')
+    gone.unlink()
+    r.write('new', b'')
+    r.setup('add', '-N', 'new')
+    if manual:
+        yield step('stage', '-p', '--no-auto-advance', data=b'y\nn\n>\nn\ny\nq\n')
+        assert r.setup('ls-files') == b'gone\nnew\n'
+        yield step('add', '-p', '--no-auto-advance', data=b'y\nq\n')
+    else:
+        yield step('add', '-p', data=b'n\n')
+        assert r.setup('diff', '--cached', '--name-only') == b''
+        yield step('add', '-p', data=b'p\ny\ny\n')
+    assert r.setup('ls-files') == b'new\n'
+    assert r.setup('diff', '--cached', '--name-only', '--no-renames') == b'gone\nnew\n'
+    yield step('ls-files', '--stage')
+
+
+def add_patch_binary_mode(r):
+    f = r.write('binary', b'a\0b')
+    r.setup('add', 'binary')
+    r.setup('commit', '-qm', 'plain')
+    f.chmod(0o755)
+    yield step('add', '-p', data=b'y\n')
+    assert r.setup('ls-files', '--stage').startswith(b'100755 ')
+    f.chmod(0o644)
+    yield step('add', '-p', '--no-auto-advance', data=b'y\nq\n')
+    assert r.setup('ls-files', '--stage').startswith(b'100644 ')
+    f.write_bytes(b'changed\0content')
+    yield step('add', '-p', data=b'y\n')
+    assert r.setup('show', ':binary') == b'a\0b'
+
+
+def add_patch_mode(r, manual):
+    f = r.write('script', b'original\n')
+    r.setup('add', 'script')
+    r.setup('commit', '-qm', 'plain')
+    f.chmod(0o755)
+    if manual:
+        yield step('add', '-p', '--no-auto-advance', data=b'y\nn\nq\n')
+        assert r.setup('ls-files', '--stage').startswith(b'100644 ')
+        yield step('stage', '-p', '--no-auto-advance', data=b'y\nq\n')
+    else:
+        yield step('add', '-p', data=b'p\ny\n')
+    assert r.setup('ls-files', '--stage').startswith(b'100755 ')
+    assert r.setup('show', ':script') == b'original\n'
+    f.chmod(0o644)
+    f.write_bytes(b'changed\n')
+    yield step('add', '-p', data=b'n\ny\n')
+    assert r.setup('ls-files', '--stage').startswith(b'100755 ')
+    assert r.setup('show', ':script') == b'changed\n'
+    yield step('diff', '--cached', '--raw')
+
+
 def add_patch_labels(r):
     names = ('a space', 'b \nline', 'c\ttab', 'd"quote', 'e\\slash', 'f-é')
     for name in names:
@@ -1518,7 +1604,7 @@ def add_patch_null_labels(r):
     (r.root / old).unlink()
     r.write(new, b'new\n')
     r.setup('add', '-N', new)
-    yield step('add', '-p', data=b'y\ny\n')
+    yield step('add', '-p', data=b'p\ny\ny\n')
     assert r.setup('ls-files', '-z') == new.encode() + b'\0'
     yield step('diff', '--cached', '--name-status', '-z')
 
@@ -3945,6 +4031,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.rm-recursive-match': rm_recursive_match,
          'ordinary.rm-cwd-replacement': rm_cwd_replacement,
          'ordinary.rm-attribute-dirty': rm_attribute_dirty,
+         'ordinary.add-patch-link': lambda r: add_patch_link(r, 'automatic'),
+         'ordinary.add-manual-link': lambda r: add_patch_link(r, 'manual'),
+         'ordinary.add-manual-mixed': lambda r: add_patch_link(r, 'mixed'),
+         'ordinary.add-patch-empty': lambda r: add_patch_empty(r, False),
+         'ordinary.add-manual-empty': lambda r: add_patch_empty(r, True),
+         'ordinary.add-patch-mode': lambda r: add_patch_mode(r, False),
+         'ordinary.add-patch-binary-mode': add_patch_binary_mode,
+         'ordinary.add-manual-mode': lambda r: add_patch_mode(r, True),
          'ordinary.add-patch-labels': add_patch_labels,
          'ordinary.add-patch-null-labels': add_patch_null_labels,
          'ordinary.menu-update': menu_update,

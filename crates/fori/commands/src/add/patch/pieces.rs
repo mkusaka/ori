@@ -117,7 +117,10 @@ impl Pieces {
         let has_mode = mode.is_some();
         let header_only = patch.is_empty()
             && !has_mode
-            && (prompt.starts_with("Apply ") || prompt.starts_with("Unstage ") || prompt.starts_with("Discard "));
+            && (matches!(prompt, "Stage addition" | "Stage deletion")
+                || prompt.starts_with("Apply ")
+                || prompt.starts_with("Unstage ")
+                || prompt.starts_with("Discard "));
         if let Some(text) = mode {
             hunks.push(Piece { text, display: None, answer: None, overlap: 0 });
         }
@@ -144,9 +147,21 @@ impl Pieces {
     }
     pub(super) fn decorate(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
         self.paint = paint.clone();
-        if !paint.enabled() {
-            return Ok(());
+        if paint.enabled() {
+            self.colour(ctx, paint, header)?;
         }
+        // Reprinting a deletion includes the file metadata, not the diff --git line.
+        if self.prompt == "Stage deletion"
+            && let Some(first) = self.hunks.first_mut()
+        {
+            let line = header.split_inclusive(|&b| b == b'\n').next().unwrap_or_default().len();
+            let mut display = header.split_off(line);
+            display.extend_from_slice(first.display.as_deref().unwrap_or(&first.text));
+            first.display = Some(display);
+        }
+        Ok(())
+    }
+    fn colour(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
         let mut rendered = paint.render(header);
         for hunk in &self.hunks {
             rendered.extend_from_slice(&paint.render(&hunk.text));
@@ -363,7 +378,8 @@ impl Pieces {
             }
             // A header-only addition has a decision but no hunk to print.
             let empty_addition = piece.text.is_empty()
-                && (self.prompt.starts_with("Apply addition")
+                && (self.prompt == "Stage addition"
+                    || self.prompt.starts_with("Apply addition")
                     || self.prompt.starts_with("Unstage addition")
                     || self.prompt.starts_with("Discard addition"));
             if !empty_addition {
