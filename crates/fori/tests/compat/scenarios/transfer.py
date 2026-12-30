@@ -7525,6 +7525,73 @@ def push_urls_option(r, veto=False):
     assert not r.setup('-C', '../second', 'for-each-ref')
 
 
+def push_child_mode(r, mode):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    modifier = '--recurse-submodules=only-is-on-demand'
+    args = [modifier]
+    if mode == 'reset':
+        args = ['--recurse-submodules=only', '--no-recurse-submodules', modifier]
+    elif mode == 'repeat':
+        args = ['--recurse-submodules=only', modifier, modifier]
+    elif mode == 'check':
+        args.insert(0, '--recurse-submodules=check')
+    elif mode == 'invalid':
+        r.setup('config', 'push.recurseSubmodules', 'only-is-on-demand')
+        args = ['--no-recurse-submodules']
+    elif mode in ('only', 'configured-check'):
+        r.setup('config', 'push.recurseSubmodules', mode.removeprefix('configured-'))
+    yield step('push', *args, 'origin', 'HEAD:main')
+    for src, dest, sent in [('.', '../parent.git', mode not in ('check', 'configured-check', 'invalid')),
+                            ('sub', '../child.git', mode in ('only', 'repeat'))]:
+        tip = r.setup('-C', src, 'rev-parse', 'HEAD' if sent else 'HEAD^')
+        assert r.setup('-C', dest, 'rev-parse', 'main') == tip
+        assert r.setup('-C', src, 'rev-parse', 'origin/main') == tip
+
+
+def push_child_options(r, mode):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    args = ['--recurse-submodules=on-demand']
+    parent = b'0||\n'
+    child = b'1|child|\n'
+    r.setup('-C', 'sub', 'config', 'push.pushOption', 'child')
+    if mode == 'reset':
+        for value in ('', 'last'):
+            r.setup('-C', 'sub', 'config', '--add', 'push.pushOption', value)
+        child = b'1|last|\n'
+    elif mode == 'local':
+        r.setup('-C', 'sub', 'config', '--add', 'push.pushOption', 'two words')
+        child = b'2|child|two words\n'
+    elif mode == 'override':
+        args.extend(['-o', 'explicit'])
+        parent = child = b'1|explicit|\n'
+    elif mode == 'inherited':
+        r.setup('config', 'push.pushOption', 'parent')
+        parent = child = b'1|parent|\n'
+    elif mode == 'only':
+        r.setup('-C', 'sub', 'config', 'push.recurseSubmodules', 'only')
+    elif mode == 'dry':
+        args.append('--dry-run')
+    for peer in ('../child.git', '../parent.git'):
+        if mode != 'unsupported' or peer == '../parent.git':
+            r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
+        r.write(peer + '/hooks/pre-receive', b'#!/bin/sh\ncat >input\n'
+                b'printf "%s|%s|%s\\n" "$GIT_PUSH_OPTION_COUNT" "$GIT_PUSH_OPTION_0" '
+                b'"$GIT_PUSH_OPTION_1" >receipt\n').chmod(0o755)
+    yield step('push', *args, 'origin', 'HEAD:main')
+    sent = mode not in ('dry', 'unsupported')
+    for src, peer, expected in [('sub', '../child.git', child), ('.', '../parent.git', parent)]:
+        receipt = r.root / peer / 'receipt'
+        if sent:
+            assert receipt.read_bytes() == expected
+        else:
+            assert not receipt.exists()
+        tip = r.setup('-C', src, 'rev-parse', 'HEAD' if sent else 'HEAD^')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == tip
+        assert r.setup('-C', src, 'rev-parse', 'origin/main') == tip
+
+
 def push_child_url_failure(r):
     from .nested import recursive_push
     # Stop after setup, before the fixture's first push.
@@ -9786,6 +9853,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.urls-option': push_urls_option,
          'push.urls-option-veto': lambda r: push_urls_option(r, veto=True),
          'push.urls-signed': push_urls_signed,
+         'push.child-mode-default': lambda r: push_child_mode(r, 'default'),
+         'push.child-mode-reset': lambda r: push_child_mode(r, 'reset'),
+         'push.child-mode-repeat': lambda r: push_child_mode(r, 'repeat'),
+         'push.child-mode-check': lambda r: push_child_mode(r, 'check'),
+         'push.child-mode-configured-check': lambda r: push_child_mode(r, 'configured-check'),
+         'push.child-mode-only': lambda r: push_child_mode(r, 'only'),
+         'push.child-mode-invalid': lambda r: push_child_mode(r, 'invalid'),
+         'push.child-options-reset': lambda r: push_child_options(r, 'reset'),
+         'push.child-options-local': lambda r: push_child_options(r, 'local'),
+         'push.child-options-override': lambda r: push_child_options(r, 'override'),
+         'push.child-options-inherited': lambda r: push_child_options(r, 'inherited'),
+         'push.child-options-only': lambda r: push_child_options(r, 'only'),
+         'push.child-options-dry': lambda r: push_child_options(r, 'dry'),
+         'push.child-options-unsupported': lambda r: push_child_options(r, 'unsupported'),
          'push.child-url-failure': push_child_url_failure,
          'push.legacy-partial-alias': push_legacy_partial_alias,
          'push.legacy-alias-order': push_legacy_alias_order,

@@ -168,7 +168,11 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
             b"--recurse-submodules" if !plumbing => {
                 let Some(mode) = value() else { return Ok(ExitStatus::Usage) };
-                recurse = push_recursion(Some(mode))?;
+                recurse = if mode == b"only-is-on-demand" {
+                    recurse.for_child(true)
+                } else {
+                    push_recursion("recurse-submodules", Some(mode))?
+                };
             }
             b"--no-push-option" => opts.push_options = None,
             b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
@@ -1144,7 +1148,13 @@ fn push_url<H: HashKind>(
             .filter(|r| !matches!(r.decision, Decision::Reject(_)) && !r.change.new.is_null())
             .map(|r| r.change.new)
             .collect();
-        Some(children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options)?)
+        match children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                session.finish().map_err(transfer::transport_error)?;
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -1286,7 +1296,7 @@ fn push_url<H: HashKind>(
         && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
     {
         session = before_send(session)?;
-        plan.publish(ctx, opts.dry)?;
+        session = checked(session, plan.publish(ctx, opts.dry))?;
         if opts.recursion == Recursion::Only {
             session.finish().map_err(transfer::transport_error)?;
             return Ok(ExitStatus::Success);
