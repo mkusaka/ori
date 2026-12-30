@@ -84,7 +84,8 @@ commands/src/transfer/receive.rs .persist
 commands/src/unpack_file.rs .persist_new TempFile::new
 commands/src/update_server_info.rs fs::remove_file
 commands/src/work_path.rs fs::mkdirat fs::unlinkat*2
-core/src/files.rs .commit_or_restore .create_new .persist_new*2 .unlink*4 .write*3 OFlags::CREATE OFlags::RDWR TempFile::create file.write fs::hard_link fs::remove_file fs::rename fs::unlinkat import:renameat_with*2 renameat_with*2 temp.write
+core/src/files.rs .commit_or_restore .create_new .persist_new*2 .release_private .unlink*4 .write*3 OFlags::CREATE OFlags::RDWR TempFile::create file.write fs::hard_link fs::remove_file fs::rename fs::unlinkat import:renameat_with*2 renameat_with*2 temp.write
+core/src/files/private_release.rs .release_private*2 TempFile::create TempFile::new*5 fs::create_dir*2 fs::hard_link*2 fs::remove_dir_all*5 fs::rename*3 fs::symlink fs::write temp.write_all
 core/src/sync.rs TempFile::new
 core/src/trace/target.rs .append*3 .create*2 .write File::create_new*2 file.write_all*2
 core/src/watch.rs DirBuilder::new

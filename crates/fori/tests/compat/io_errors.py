@@ -244,11 +244,13 @@ int main(int argc, char **argv) {
         if (fd < 0 || write(fd,"x",1) != 1 || close(fd)) return 2;
         return 125;
     }
-    if (argc == 3 && !strcmp(argv[1],"guard")) {
+    if (argc == 3 && (!strcmp(argv[1],"guard") || !strcmp(argv[1],"live-guard"))) {
+        int live = !strcmp(argv[1],"live-guard");
         int fd = open(argv[2],O_CREAT|O_WRONLY|O_EXCL,0600);
-        if (fd < 0 || unlink(argv[2])) return 2;
+        if (fd < 0 || (!live && unlink(argv[2]))) return 2;
         if (close(fd) != -1 || errno != EIO) return 3;
-        return fcntl(fd,F_GETFD) != -1 || errno != EBADF;
+        if (fcntl(fd,F_GETFD) != -1 || errno != EBADF) return 4;
+        return live && unlink(argv[2]);
     }
     if (argc == 3 && !strcmp(argv[1],"resolve")) {
         /* Statuses 1..128 mean a usable conflict image, not a failed driver. */
@@ -1524,6 +1526,17 @@ def effects(opts, trial):
             if result.returncode or events != [site[:3]] or path.exists():
                 raise RuntimeError(('failed child lock control', result.returncode, events))
             print('PASS child lock close control: unlinked exclusive guard, EIO, descriptor consumed')
+            # Keep the literal '/./' in both syscalls, not the decoded descriptor name.
+            root = base/'live-guard-control'
+            path = root/module_guard.LOCK
+            path.parent.mkdir(parents=True)
+            site = ('close', 1, module_guard.LOCK, errno.EIO)
+            result, events = run(opts.trace_env, root, root,
+                                 [opts.io_editor, 'live-guard', str(root) + '/' + module_guard.CHILD_LOCK],
+                                 os.environ, b'', site, 'module-fetch')
+            if result.returncode or events != [site[:3]] or os.path.lexists(path):
+                raise RuntimeError(('failed live child lock control', result.returncode, events))
+            print('PASS child lock close control: live dotted guard, EIO, descriptor consumed before unlink')
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)

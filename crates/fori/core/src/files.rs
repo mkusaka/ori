@@ -1,4 +1,6 @@
 mod ownership;
+#[cfg(test)]
+mod private_release;
 use crate::{Error, Reason, Result};
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM},
@@ -171,7 +173,6 @@ impl OwnedFile {
     }
 
     fn unlink(&self) -> io::Result<()> {
-        use rustix::fs::{AtFlags, statat};
         let Some(parent) = &self.parent else {
             self.check_identity()?;
             return fs::remove_file(&self.path);
@@ -188,6 +189,16 @@ impl OwnedFile {
             }
         };
         let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing lock name"))?;
+        self.check_at(dir, leaf)?;
+        Self::remove_at(dir, leaf)
+    }
+
+    fn remove_at(dir: &File, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        Ok(rustix::fs::unlinkat(dir, leaf, rustix::fs::AtFlags::empty())?)
+    }
+
+    fn check_at(&self, dir: &File, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        use rustix::fs::{AtFlags, statat};
         let inspect = || statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
         let stat = ownership::inspect(inspect(), |e| *e == rustix::io::Errno::IO, inspect)?;
         self.check_version((
@@ -201,7 +212,42 @@ impl OwnedFile {
         if !ownership::may_unlink(original, self.editable, || self.moved()) {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
-        Ok(rustix::fs::unlinkat(dir, leaf, AtFlags::empty())?)
+        Ok(())
+    }
+
+    fn release_private(
+        &mut self,
+        descriptor: &File,
+        mut unlink: impl FnMut(&File, &std::ffi::OsStr) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let stamp = descriptor.metadata()?;
+        if self.editable || !stamp.is_file() || (stamp.dev(), stamp.ino()) != self.id {
+            return Err(io::Error::other("private draft descriptor changed"));
+        }
+        // Ordinary temporary files do not reserve a parent descriptor. Pin one
+        // only for this release, including a possible second unlinkat.
+        let parent = self.path.parent().ok_or_else(|| io::Error::other("missing draft directory"))?;
+        let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing draft name"))?;
+        let dir = open_parent(parent)?;
+        let id = identity(dir.metadata()?);
+        if self.parent.as_ref().is_some_and(|p| p.id != id) {
+            return Err(io::Error::other("private draft directory changed"));
+        }
+        self.sealed = Some(Box::new(stamp));
+        self.check_at(&dir, leaf)?;
+        let first = unlink(&dir, leaf);
+        if let Err(err) = &first
+            && matches!(
+                err.raw_os_error(),
+                Some(nix::libc::EIO | nix::libc::ENOSPC | nix::libc::EACCES | nix::libc::EINTR)
+            )
+            && fs::metadata(parent).is_ok_and(|m| identity(m) == id)
+            && self.check_at(&dir, leaf).is_ok()
+        {
+            // Cleanup cannot turn the original failure into a successful write.
+            let _ = unlink(&dir, leaf);
+        }
+        first
     }
 
     fn cleanup(&self) {
@@ -452,6 +498,24 @@ impl TempFile {
     /// Check delayed errors before publishing data derived from this file.
     pub fn discard(self) -> Result<()> {
         self.close().map(drop)
+    }
+
+    /// Retire only this private staging name after the writer's checked close.
+    /// Keep the descriptor live across a bounded cleanup retry and report the first error.
+    pub fn release_private(self) -> Result<()> {
+        self.release_with(OwnedFile::remove_at)
+    }
+
+    fn release_with(self, unlink: impl FnMut(&File, &std::ffi::OsStr) -> io::Result<()>) -> Result<()> {
+        check_interrupt();
+        let Self { guard, file } = self;
+        let released = live().remove(&guard.1).ok_or_else(|| Error::invalid("unregistered private draft")).and_then(
+            |mut owner| {
+                owner.release_private(&file, unlink).map_err(|e| Error::io("release private draft", guard.path(), e))
+            },
+        );
+        let closed = crate::close(file).map_err(|e| Error::io("close", guard.path(), e));
+        released.and(closed)
     }
 
     pub fn persist(self, to: &Path) -> Result<()> {
