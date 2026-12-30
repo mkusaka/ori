@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from io_assignments import assignments
+from io_assignments import VOLUME_CHECKS, assignments
 from mixed_jobs import KINDS, MAC_IO_SECONDS, SEQUENCE_COST, mac_io_pairs, native_shards, plan, series, series_order
 from replay_effects import replay as replay_effects, trials as effect_trials
 from replay_arm_io import replay as replay_arm_io
@@ -473,7 +473,9 @@ class WriterAssignments(unittest.TestCase):
             for shard in shards:
                 self.rows.append(dict(os=os_name, shard=shard))
                 name = f'writer-errors-{os_name}-{shard}'
-                if shard != 'volume':
+                if shard == 'volume':
+                    job['steps'].extend(dict(name=check, conclusion='success') for check in VOLUME_CHECKS)
+                else:
                     job['steps'].append(dict(name='Trial ' + name, conclusion='success'))
                 job['steps'].append(dict(name='Publish ' + name, conclusion='success'))
                 path = self.root / (name + '.zip')
@@ -527,6 +529,36 @@ class WriterAssignments(unittest.TestCase):
         self.assertEqual(self.report()[0], 1)
         paired['steps'][0]['name'] = 'Trial writer-errors-macos-26-9'
         with self.assertRaisesRegex(ValueError, 'unexpected'):
+            self.report()
+
+    def test_volume_needs_all_four_successes_before_publication(self):
+        steps = self.jobs[-1]['steps']
+        self.assertEqual(self.report()[0], 0)
+        for step in steps[:-1]:
+            for outcome in ('failure', 'skipped', None):
+                with patch.dict(step, conclusion=outcome):
+                    code, text = self.report()
+                    self.assertEqual(code, 1)
+                    self.assertIn('incomplete volume steps', text)
+        for bad in (steps[1:], steps[::-1], steps + steps[:1], steps[-1:]):
+            with patch.dict(self.jobs[-1], steps=bad):
+                self.assertEqual(self.report()[0], 1)
+        placeholder = dict(name='Trial writer-errors-ubuntu-24.04-volume', conclusion='skipped')
+        steps.insert(-1, placeholder)
+        self.assertEqual(self.report()[0], 0)
+        placeholder['conclusion'] = 'success'
+        self.assertEqual(self.report()[0], 1)
+
+    def test_paired_publications_cannot_precede_their_trials_or_switch_owners(self):
+        steps = self.jobs[1]['steps']
+        for order in ((1, 0, 2, 3), (2, 3, 0, 1), (0, 2, 1, 3), (0, 1, 3, 2)):
+            with patch.dict(self.jobs[1], steps=[steps[i] for i in order]), self.assertRaisesRegex(ValueError, 'unexpected'):
+                self.report()
+
+    def test_agreeing_abbreviated_heads_do_not_prove_the_checkout(self):
+        for row in self.jobs + [a['workflow_run'] for a in self.artifacts]:
+            row['head_sha'] = 'a' * 8
+        with self.assertRaisesRegex(ValueError, 'exact head'):
             self.report()
 
     def test_ambiguous_or_wrong_evidence_is_rejected(self):
@@ -593,23 +625,30 @@ class PairedWriterJobs(unittest.TestCase):
         self.assertIn("!cancelled() && steps.io-clients.outcome == 'success' && matrix.os == 'macos-26'", shared)
         self.assertIn('id: io-clients', shared)
         self.assertEqual(shared.count('timeout-minutes: 90'), 2)
-        self.assertIn('if: *paired', shared)
+        self.assertIn("!cancelled() && steps.peer.outputs.dir != ''", shared)
+        self.assertIn("!cancelled() && (steps.primary.outputs.dir != '' || steps.volume.outputs.dir != '')", shared)
+        self.assertIn('id: primary', shared)
+        self.assertIn('id: peer', shared)
         self.assertIn('run: *writer-trials', shared)
         for shard in ('matrix.shard', 'matrix.peer.shard'):
             name = 'writer-errors-${{ matrix.os }}-${{ ' + shard + ' }}'
             for prefix in ('Trial ', 'Publish ', ''):
-                self.assertIn('name: ' + prefix + name, shared)
+                self.assertIn('name: ' + prefix + name,
+                              shared.replace('&io-publication ', '').replace('&io-artifact ', ''))
         self.assertIn('WRITERS: ${{ matrix.peer.writers }}', shared)
         self.assertIn('SHARD: ${{ matrix.peer.shard }}', shared)
         self.assertIn('name: writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}', shared)
-        self.assertIn("path: 'paired-logs/*.log'", shared)
+        self.assertIn('path: ${{ steps.peer.outputs.dir }}/*.log', shared)
+        self.assertIn('path: ${{ steps.primary.outputs.dir || steps.volume.outputs.dir }}/*.log', shared)
+        self.assertNotIn("path: '*.log'", shared)
         self.assertEqual(shared.count('if-no-files-found: error'), 2)
-        self.assertLess(shared.index('- &io-results'), shared.index('run: *writer-trials'))
+        self.assertLess(shared.index('&io-publication'), shared.index('run: *writer-trials'))
 
     def test_separate_shard_processes_keep_only_their_own_logs_and_exit_status(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
-        script = dedent(workflow.split('run: &writer-trials |\n', 1)[1].split('      - &io-results', 1)[0])
+        script = dedent(workflow.split('run: &writer-trials |\n', 1)[1].split('      - name:', 1)[0])
         stub = '''python3() {
+  case "$*" in *silent*) return 0 ;; esac
   printf '%s\\n' "$*"
   case "$*" in
     *durability.py*) return "$DURABILITY" ;;
@@ -621,27 +660,51 @@ class PairedWriterJobs(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='io reports ') as tmp:
             root = Path(tmp)
 
-            def trial(shard, writers, logs, durability=0):
-                env = dict(os.environ, FORI_GIT='git', FORI='fori', SUITE='trials', LOGS=logs,
-                           DURABILITY=str(durability), SHARD=str(shard), WRITERS=writers)
-                return subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=root,
-                                      env=env, capture_output=True, text=True).returncode
+            target = root / 'original'
+            target.write_text('untouched')
+            (root / 'sha1-files.log').symlink_to(target)
+            (root / 'unrelated.log').touch()
+            (root / 'paired-logs').mkdir()
+            (root / 'paired-logs/old.log').write_text('old')
 
-            self.assertEqual(trial(17, 'sha1-files broken\nsha256-files good', '.'), 1)
-            self.assertFalse((root / 'durability.log').exists())
-            self.assertIn('--effects good', (root / 'sha256-files.log').read_text())
-            self.assertEqual(trial(3, 'sha1-files first second', 'paired-logs'), 0)
-            peer = root / 'paired-logs'
+            def trial(shard, writers, status, durability=0, temp=root):
+                output = root / 'output'
+                output.write_text('')
+                env = dict(os.environ, FORI_GIT='git', FORI='fori', SUITE='trials', RUNNER_TEMP=str(temp),
+                           GITHUB_OUTPUT=str(output), DURABILITY=str(durability), SHARD=str(shard), WRITERS=writers)
+                proc = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=root,
+                                      env=env, capture_output=True, text=True)
+                if status is None:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(output.read_text(), '')
+                    return
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertTrue(output.read_text().startswith('dir='))
+                logs = Path(output.read_text().strip()[4:])
+                self.assertEqual(logs.parent, root)
+                return logs
+
+            first = trial(17, 'sha1-files broken\nsha256-files good', 1)
+            self.assertEqual(sorted(p.name for p in first.iterdir()), ['sha1-files.log', 'sha256-files.log'])
+            self.assertIn('--effects good', (first / 'sha256-files.log').read_text())
+            peer = trial(3, 'sha1-files first second', 0)
+            self.assertNotEqual(peer, first)
+            self.assertEqual(sorted(p.name for p in peer.iterdir()), ['durability.log', 'sha1-files.log'])
             self.assertIn('--shard 3', (peer / 'durability.log').read_text())
             self.assertEqual((peer / 'sha1-files.log').read_text().strip(),
                              '-u trials/faults.py --upstream git --fori fori --kind sha1-files --io-errors --effects first second')
-            self.assertIn('--effects broken', (root / 'sha1-files.log').read_text())
-            self.assertFalse((peer / 'sha256-files.log').exists())
-            self.assertNotEqual(trial(1, 'sha1-files stale', 'paired-logs'), 0)
-            self.assertNotIn('stale', (peer / 'sha1-files.log').read_text())
-            self.assertEqual(trial(0, 'sha1-files checked', 'failed-durability', 1), 1)
-            self.assertIn('--effects checked', (root / 'failed-durability/sha1-files.log').read_text())
-            self.assertNotEqual(trial('', '', 'missing'), 0)
+            self.assertIn('--effects broken', (first / 'sha1-files.log').read_text())
+            self.assertEqual(target.read_text(), 'untouched')
+            self.assertEqual((root / 'paired-logs/old.log').read_text(), 'old')
+            failed = trial(0, 'sha1-files checked', 1, durability=1)
+            self.assertIn('--effects checked', (failed / 'sha1-files.log').read_text())
+            trial('', '', None)
+            trial(1, 'sha1-files stale', None, temp=root / 'missing')
+            trial(7, 'sha1-files silent', 1)
+            trial(7, '../escape case', 1)
+            self.assertFalse((root / 'escape.log').exists())
+            duplicate = trial(7, 'sha1-files one\nsha1-files two', 1)
+            self.assertIn('--effects one', (duplicate / 'sha1-files.log').read_text())
 
 
 class VolumeTrials(unittest.TestCase):
@@ -654,7 +717,7 @@ class VolumeTrials(unittest.TestCase):
         tools = self.root / 'bin'
         tools.mkdir()
         # A private PATH keeps real privilege and filesystem tools out of reach.
-        for name in ('mktemp', 'mkdir', 'id', 'rm', 'rmdir', 'tee'):
+        for name in ('mktemp', 'mkdir', 'id', 'rm', 'rmdir', 'tee', 'wc'):
             (tools / name).symlink_to(shutil.which(name))
         mock = tools / 'mock'
         mock.write_text('''#!/bin/sh
@@ -668,7 +731,7 @@ case $name in
   mount) test "$1 $2" = '-o loop,nodev,nosuid'; test -f "$3"; test -d "$4"; echo "$4" >> mounts ;;
   mountpoint) test "$1" = -q; test -d "$2" ;;
   chown) test -d "$2" ;;
-  python3) printf '%s\\n' "$@" >> args; echo "$*" ;;
+  python3) printf '%s\\n' "$@" >> args; if [ "$FAIL" != silent ]; then echo "$*"; fi ;;
   umount) test -d "$1" ;;
   *) exit 2 ;;
 esac
@@ -677,7 +740,9 @@ if [ "$name" = "$FAIL" ]; then exit 17; fi
         mock.chmod(0o755)
         for name in ('truncate', 'mkfs.ext4', 'sudo', 'mountpoint', 'python3'):
             (tools / name).symlink_to(mock)
-        self.env = dict(PATH=str(tools), RUNNER_TEMP=str(self.root), FORI_GIT='upstream client',
+        self.logs = self.root / 'volume logs'
+        self.logs.mkdir()
+        self.env = dict(PATH=str(tools), RUNNER_TEMP=str(self.root), VOLUME_LOGS=str(self.logs), FORI_GIT='upstream client',
                         FORI='native client', SUITE='test suite')
 
     def trial(self, mode, fail=''):
@@ -695,6 +760,12 @@ if [ "$name" = "$FAIL" ]; then exit 17; fi
         self.assertIn("!cancelled() && steps.volume.outcome == 'success'", shared)
         self.assertEqual(shared.count('if: *on-volume'), len(commands))
         self.assertIn('      - *volume-setup\n', standalone)
+        self.assertIn('VOLUME_LOGS: ${{ steps.volume.outputs.dir }}', shared)
+        self.assertEqual(shared.count('env: *volume-logs'), len(commands))
+        self.assertIn("!cancelled() && steps.volume.outputs.dir != ''", standalone)
+        self.assertIn('path: ${{ steps.volume.outputs.dir }}/*.log', standalone)
+        for check in VOLUME_CHECKS:
+            self.assertIn('name: ' + check, shared)
         for mode in ['kernel', *commands]:
             self.assertIn(f'      - &volume-{mode}\n', shared)
             self.assertIn(f'run: bash crates/fori/ci/volume.sh {mode}\n', shared)
@@ -710,8 +781,24 @@ if [ "$name" = "$FAIL" ]; then exit 17; fi
         for mode, mount in zip(commands, mounts[1:]):
             expected.extend(['-u', 'test suite/blob_faults.py', '--only', mode, '--volume', mount])
         self.assertEqual((self.root / 'args').read_text().splitlines(), expected)
-        self.assertIn('full_volume.py', (self.root / 'volume.log').read_text())
-        self.assertEqual((self.root / 'blobs.log').read_text().count('blob_faults.py'), len(commands))
+        self.assertIn('full_volume.py', (self.logs / 'volume.log').read_text())
+        self.assertEqual((self.logs / 'blobs.log').read_text().count('blob_faults.py'), len(commands))
+
+    def test_empty_blob_trial_cannot_reuse_earlier_output(self):
+        self.assertEqual(self.trial('add').returncode, 0)
+        self.assertNotEqual(self.trial('commit', 'silent').returncode, 0)
+        self.assertEqual(self.trial('stash').returncode, 0)
+        self.assertEqual((self.logs / 'blobs.log').read_text().count('blob_faults.py'), 2)
+
+    def test_volume_rejects_missing_or_linked_output_before_mount(self):
+        original = self.root / 'volume.log'
+        original.write_text('untouched')
+        (self.logs / 'volume.log').symlink_to(original)
+        self.assertNotEqual(self.trial('kernel').returncode, 0)
+        del self.env['VOLUME_LOGS']
+        self.assertNotEqual(self.trial('add').returncode, 0)
+        self.assertFalse((self.root / 'events').exists())
+        self.assertEqual(original.read_text(), 'untouched')
 
     def test_split_commands_request_the_same_blob_sites_as_one_invocation(self):
         import blob_faults

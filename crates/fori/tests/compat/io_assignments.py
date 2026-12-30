@@ -9,6 +9,14 @@ import re
 from mixed_jobs import io_jobs
 
 
+VOLUME_CHECKS = (
+    'Recover from kernel ENOSPC on a private filesystem',
+    'Interrupt add blob workers and publication',
+    'Interrupt commit blob workers and publication',
+    'Interrupt stash blob workers and publication',
+)
+
+
 def snapshot(directory, key):
     data = json.loads((directory / (key + '.json')).read_text())
     rows = data[key]
@@ -25,12 +33,15 @@ def owners(jobs):
         match = re.fullmatch(r'writer errors (\S+) (volume|\d+)(?: and (\d+))?', job['name'])
         if not match or (match[3] and match[1] != 'macos-26'):
             raise ValueError(f"unexpected matrix job: {job['name']}")
-        names = {f'writer-errors-{match[1]}-{match[2]}'}
+        names = [f'writer-errors-{match[1]}-{match[2]}']
         if match[3]:
-            names.add(f'writer-errors-{match[1]}-{match[3]}')
-            if len(names) != 2:
+            if match[2] == match[3]:
                 raise ValueError('repeated Mac shard')
+            names.append(f'writer-errors-{match[1]}-{match[3]}')
         phases = {name: {} for name in names}
+        order = {(name, phase): 2*i + j for i, name in enumerate(names)
+                 for j, phase in enumerate(('Trial', 'Publish'))}
+        previous = -1
         for step in job['steps']:
             phase, _, name = step['name'].partition(' ')
             if phase not in ('Trial', 'Publish') or not name.startswith('writer-errors-'):
@@ -39,8 +50,10 @@ def owners(jobs):
             if (match[1] != 'macos-26' and name == f'writer-errors-{match[1]}-'
                     and step['conclusion'] in (None, 'skipped')):
                 continue
-            if name not in names or phase in phases[name]:
+            position = order.get((name, phase), -1)
+            if position <= previous:
                 raise ValueError(f"job {job['id']}: unexpected {step['name']}")
+            previous = position
             phases[name][phase] = step['conclusion'] or 'open'
         named = any(phases.values())
         for name in names:
@@ -57,7 +70,7 @@ def inputs(directory):
         raise ValueError('need one run, head and attempt')
     run, attempt, head = identities.pop()
     # Artifact metadata identifies a run but not which retry produced a ZIP.
-    if attempt != 1 or not head:
+    if attempt != 1 or not isinstance(head, str) or not re.fullmatch('[0-9a-f]{40}', head):
         raise ValueError('need original attempt and exact head')
     by_name = owners(jobs)
     artifacts = {}
@@ -89,6 +102,13 @@ def zip_evidence(name, files, artifact):
         yield 'verified-zip', stream
 
 
+def volume_complete(job, name):
+    # In the shared x64 matrix the numbered trial is skipped for the volume row.
+    expected = (*VOLUME_CHECKS, 'Publish ' + name)
+    actual = [(s['name'], s['conclusion']) for s in job['steps'] if s['name'] in expected]
+    return actual == [(step, 'success') for step in expected]
+
+
 def assignments(directory):
     run, attempt, head, by_name, artifacts, files = inputs(directory)
     observed = by_name.keys() | artifacts.keys() | files.keys()
@@ -114,9 +134,15 @@ def assignments(directory):
         if (state != 'success' or job.get('status') != 'completed' or not job.get('runner_id')
                 or evidence != 'verified-zip'):
             review = True
-        if named and (not phases or phases.get('Publish') != 'success' or
-                      (not name.endswith('-volume') and phases.get('Trial') != 'success')):
-            review = True
+        if named:
+            if not phases or phases.get('Publish') != 'success':
+                review = True
+            elif name.endswith('-volume'):
+                if not volume_complete(job, name) or phases.get('Trial', 'skipped') != 'skipped':
+                    print(name, 'incomplete volume steps')
+                    review = True
+            elif phases.get('Trial') != 'success':
+                review = True
         print(name, f"job={job.get('id', '-')} state={state} artifact={artifact.get('id', '-')}",
               evidence, phases if phases is not None else 'no named steps')
     print(f'{len(by_name)} assigned names, {verified}/{len(expected)} verified ZIPs')

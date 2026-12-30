@@ -30,8 +30,12 @@ class Platform(unittest.TestCase):
         for name, (row, owner, _) in schedule(platform).items():
             job = self.jobs.setdefault(owner, dict(id=len(self.jobs) + 1, name=owner, run_id=9,
                 run_attempt=1, head_sha=HEAD, runner_id=7, status='completed', conclusion='success', steps=[]))
-            for phase in ('Trial', 'Publish'):
-                job['steps'].append(dict(name=phase + ' ' + name, conclusion='success'))
+            # schedule() iterates shard numbers, not the order each pair runs.
+            phases = [dict(name=phase + ' ' + name, conclusion='success') for phase in ('Trial', 'Publish')]
+            if owner.endswith(f" and {row['shard']}"):
+                job['steps'].extend(phases)
+            else:
+                job['steps'][:0] = phases
             path = self.root / (name + '.zip')
             with ZipFile(path, 'w') as archive:
                 if row['shard'] < 6:
@@ -89,6 +93,7 @@ class Platform(unittest.TestCase):
         for job in self.jobs.values():
             prefix, first, _, last = job['name'].rsplit(' ', 3)
             job['name'] = f'{prefix} {last} and {first}'
+            job['steps'] = job['steps'][2:] + job['steps'][:2]
             break
         with self.assertRaisesRegex(ValueError, 'expected writer errors'):
             self.report(MAC)
