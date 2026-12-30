@@ -1,6 +1,7 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
 mod link;
 mod merge;
+mod rank;
 mod write;
 pub use write::SplitWrite;
 
@@ -51,7 +52,7 @@ impl<H: HashKind> Index<H> {
             Ok::<_, Error>((words, rest))
         })?
         .ok_or_else(bad)?;
-        let n = replaced.iter().map(|w| w.count_ones() as usize).sum();
+        let n = rank::count(&replaced);
         let mut changes = self.cursor();
         let mut additions = self.cursor();
         additions.seek(n)?;

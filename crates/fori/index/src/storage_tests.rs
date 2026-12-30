@@ -298,6 +298,40 @@ fn split_additions_interleave_conflict_stages_without_replacing_a_base_key() -> 
 }
 
 #[test]
+fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()> {
+    let base = two_word_image()?;
+    let mut link = base.checksum().as_bytes().to_vec();
+    bitmap::write(&mut link, &[])?;
+    // A full word followed by just file65; file64 is not a replacement.
+    bitmap::write(&mut link, &[u64::MAX, 2])?;
+    let expand = |updates: usize, add: bool| -> Result<Index<Sha1>> {
+        let mut rows = vec![(b"".as_slice(), 0); updates];
+        if add {
+            rows.push((b"file64a", 0));
+        }
+        let mut bytes = encoded(4, &rows)?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(b"link");
+        bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::<Sha1>::parse(bytes)?.expand_split(&base)
+    };
+    assert!(expand(64, false).is_err());
+    assert!(expand(64, true).is_err());
+    assert!(expand(66, false).is_err());
+    assert_eq!(expand(65, false)?.len(), 66);
+    let merged = expand(65, true)?;
+    let mut cursor = merged.cursor();
+    cursor.seek(64)?;
+    for path in [b"file64".as_slice(), b"file64a", b"file65"] {
+        assert_eq!(cursor.advance()?.ok_or_else(bad)?.path, path);
+    }
+    assert!(cursor.advance()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn split_replacements_use_original_slots_across_word_boundaries() -> Result<()> {
     let base = two_word_image()?;
     let delta = |removed: u64, second: &[u8]| -> Result<Index<Sha1>> {

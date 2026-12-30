@@ -1040,6 +1040,27 @@ The proof does not locate the start of the suffix, verify the checksum,
 model allocation failure, or check the caller's final slice operation or
 individual payload parsers.
 
+### F37 — split index replacement count and cursor boundary
+
+`compat/verify/fori_rank.rs` imports `crates/fori/index/src/split/rank.rs`,
+F20's `bitmap/slot.rs` and F24's `cursor.rs`. `Index::expand_at` uses `count`
+to seek past the replacement prefix before reading named additions. The loop
+terminates and sums the mathematical population counts of all words, using
+vstd's `u64::count_ones` specification. It requires a representable total.
+
+The harness derives that bound from the bitmap contracts: the bit length
+cannot exceed the base row count, the word count is rounded up exactly and
+unused high bits are clear. The rank before an original slot is the count
+through its word minus the bits still unvisited. It starts at zero and rises
+by one exactly at a set replacement bit, including across word boundaries.
+Missing words contribute nothing. At the base end the rank equals the total.
+
+The additions cursor can seek to that total exactly when the delta has enough
+rows. Starting at the correct rank, one slot decision either rejects an
+overlap, consumes no replacement, or reads the next replacement strictly
+before the additions. This step assumes a successful ordinal reader. It does
+not prove the caller's full merge loop, entry decoding, or output encoding.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
