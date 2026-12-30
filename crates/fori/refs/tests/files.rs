@@ -12,6 +12,9 @@ mod lifecycle;
 #[path = "support/drop.rs"]
 mod log_drop;
 #[cfg(unix)]
+#[path = "support/rewrite.rs"]
+mod rewrite;
+#[cfg(unix)]
 #[path = "support/transactions.rs"]
 mod transactions;
 
