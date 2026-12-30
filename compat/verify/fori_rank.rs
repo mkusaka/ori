@@ -1,5 +1,7 @@
 //! F37: replacement prefix length and original-slot accounting.
 #![feature(proc_macro_hygiene)]
+#[path = "../../crates/fori/index/src/split/base.rs"]
+mod base;
 #[path = "../../crates/fori/index/src/cursor.rs"]
 mod cursor;
 #[path = "../../crates/fori/index/src/split/rank.rs"]
@@ -57,6 +59,7 @@ proof fn step(words: Seq<u64>, p: usize)
 
 proof fn bounds(words: Seq<u64>, p: usize)
     ensures 0 <= before(words, p) <= p, before(words, p) <= total(words),
+        base::rank(words, p) == before(words, p),
     decreases p,
 {
     if p == 0 {
@@ -71,23 +74,29 @@ proof fn bounds(words: Seq<u64>, p: usize)
 }
 
 // F32 limits the bit count; F33 guarantees the exact word count and padding.
+proof fn padded(words: &[u64], bits: usize, base: usize)
+    requires bits <= base, words@.len() == (bits + 63) / 64,
+        bits % 64 == 0 || words@.last() >> (bits % 64) == 0,
+    ensures before(words@, base) == total(words@), base::rank(words@, base) == total(words@), total(words@) <= base,
+{
+    bounds(words@, base);
+    if base / 64 < words@.len() {
+        assert(words@.take(base as int / 64 + 1) =~= words@);
+        assert(words@[base as int / 64] == words@.last());
+        let w = words@.last();
+        let low = bits % 64;
+        let high = base % 64;
+        assert(w >> high == 0) by (bit_vector)
+            requires low <= high < 64, w >> low == 0;
+    }
+    assert(before(words@, base) == total(words@));
+}
+
 fn split(words: &[u64], bits: usize, base: usize, delta: usize)
     requires bits <= base, words@.len() == (bits + 63) / 64,
         bits % 64 == 0 || words@.last() >> (bits % 64) == 0,
 {
-    proof {
-        bounds(words@, base);
-        if base / 64 < words@.len() {
-            assert(words@.take(base as int / 64 + 1) =~= words@);
-            assert(words@[base as int / 64] == words@.last());
-            let w = words@.last();
-            let low = bits % 64;
-            let high = base % 64;
-            assert(w >> high == 0) by (bit_vector)
-                requires low <= high < 64, w >> low == 0;
-        }
-        assert(before(words@, base) == total(words@));
-    }
+    proof { padded(words, bits, base); }
     let n = rank::count(words);
     assert(n <= base);
     let mut additions = 0;
@@ -119,5 +128,86 @@ fn consume(deleted: &[u64], words: &[u64], pos: usize, mut changes: usize, delta
     }
     assert(changes == before(words@, (pos + 1) as usize));
     assert(changes <= total(words@));
+}
+
+// F58: collect the original ordinal and optional dense replacement index.
+type Rows = Vec<(usize, Option<usize>)>;
+
+fn original(i: usize) -> (r: Result<usize, ()>)
+    ensures r == Ok(i),
+{ Ok(i) }
+
+fn collect(v: Rows, i: usize, k: Option<usize>) -> (r: Result<Rows, ()>)
+    ensures r is Ok, (r->Ok_0)@ == v@.push((i, k)),
+{
+    let mut out = v;
+    out.push((i, k));
+    Ok(out)
+}
+
+spec fn clean(d: Seq<u64>, w: Seq<u64>, end: usize) -> bool {
+    forall|i: usize| i < end ==> !(#[trigger] slot::present(d, i) && slot::present(w, i))
+}
+
+spec fn kept(d: Seq<u64>, w: Seq<u64>, end: usize) -> Seq<(usize, Option<usize>)>
+    decreases end,
+{
+    if end == 0 { Seq::empty() }
+    else {
+        let i = (end - 1) as usize;
+        let prior = kept(d, w, i);
+        if slot::present(d, i) { prior }
+        else { prior.push((i, if slot::present(w, i) { Some(before(w, i) as usize) } else { None })) }
+    }
+}
+
+proof fn retained(d: Seq<u64>, w: Seq<u64>, end: usize, initial: Rows, out: Rows)
+    requires initial@.len() == 0, base::prefix(d, w, end, original, collect, initial, out),
+    ensures clean(d, w, end), out@ == kept(d, w, end),
+    decreases end,
+{
+    if end == 0 { assert(out@ =~= Seq::empty()); }
+    else {
+        let i = (end - 1) as usize;
+        if slot::present(d, i) {
+            retained(d, w, i, initial, out);
+        } else {
+            let (prior, row) = choose|v: Rows, n: usize| base::prefix(d, w, i, original, collect, initial, v) &&
+                original.ensures((i,), Ok(n)) && #[trigger] collect.ensures((v, n, base::update(w, i)), Ok(out));
+            retained(d, w, i, initial, prior);
+            bounds(w, i);
+            assert(row == i);
+            assert(out@ == prior@.push((i, base::update(w, i))));
+        }
+    }
+}
+
+fn expansion(d: &[u64], w: &[u64], bits: usize, len: usize)
+    requires bits <= len, w@.len() == (bits + 63) / 64,
+        bits % 64 == 0 || w@.last() >> (bits % 64) == 0,
+{
+    proof { padded(w, bits, len); }
+    let n = rank::count(w);
+    let initial = Vec::new();
+    let result = base::scan(len, d, w, initial, original, collect);
+    proof {
+        match &result {
+            Ok(Some((out, used))) => {
+                retained(d@, w@, len, initial, *out);
+                assert(clean(d@, w@, len) && *used == n && out@ == kept(d@, w@, len));
+            },
+            Ok(None) => {
+                let i = choose|i: usize| i < len && #[trigger] base::failed(d@, w@, i, original, collect, initial, None);
+                let prior = choose|v: Rows| #[trigger] base::prefix(d@, w@, i, original, collect, initial, v);
+                retained(d@, w@, i, initial, prior);
+                assert(clean(d@, w@, i) && slot::present(d@, i) && slot::present(w@, i));
+                assert(!clean(d@, w@, len));
+            },
+            Err(_) => {
+                let (i, e) = choose|i: usize, e: ()| i < len && #[trigger] base::failed(d@, w@, i, original, collect, initial, Some(e));
+                assert(false);
+            },
+        }
+    }
 }
 }

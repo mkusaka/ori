@@ -575,6 +575,56 @@ fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()
 }
 
 #[test]
+fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> {
+    let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 0), (b"d", 0), (b"f", 0), (b"h", 0)])?)?;
+    let additions = [b"a", b"c", b"e", b"g", b"i"];
+    for deleted in 0..16u64 {
+        for replaced in 0..16u64 {
+            if deleted & replaced != 0 {
+                continue;
+            }
+            let mut bytes = b"DIRC\0\0\0\x04".to_vec();
+            bytes.extend_from_slice(&(5 + replaced.count_ones()).to_be_bytes());
+            let mut expected = Vec::new();
+            for (i, path) in additions.iter().enumerate() {
+                expected.push((path.as_slice(), 0));
+                if i == base.len() || deleted & (1 << i) != 0 {
+                    continue;
+                }
+                let mut row = base.row(i)?;
+                let name = row.path;
+                if replaced & (1 << i) != 0 {
+                    row.path = b"";
+                    row.stat.size = 10 + i as u32;
+                    encode::entry(&mut bytes, row, true, b"")?;
+                }
+                expected.push((name, row.stat.size));
+            }
+            let mut previous = b"".as_slice();
+            for path in additions {
+                encode::entry(&mut bytes, Entry { path, ..base.row(0)? }, true, previous)?;
+                previous = path;
+            }
+            let mut link = base.checksum().as_bytes().to_vec();
+            for word in [deleted, replaced] {
+                bitmap::write(&mut link, &[word][..usize::from(word != 0)])?;
+            }
+            bytes.extend_from_slice(b"link");
+            bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(&link);
+            encode::finish::<Sha1>(&mut bytes, 0, false)?;
+            let merged = Index::<Sha1>::parse(bytes)?.expand_split(&base)?;
+            assert_eq!(merged.len(), expected.len());
+            for (i, key) in expected.into_iter().enumerate() {
+                let row = merged.row(i)?;
+                assert_eq!((row.path, row.stat.size), key, "deleted={deleted} replaced={replaced}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()> {
     let base = two_word_image()?;
     let mut link = base.checksum().as_bytes().to_vec();
