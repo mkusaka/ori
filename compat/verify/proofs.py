@@ -109,6 +109,7 @@ MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
+INDEX_STREAM = "crates/fori/index/src/bitmap/stream.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
@@ -1272,6 +1273,27 @@ PROOFS = [
         ("visit", INDEX_VISIT, "i += 1;", "i = pieces.len();", "invariant not satisfied at end of loop body"),
         ("visit", INDEX_VISIT, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
         ("visit", INDEX_VISIT, "i += 1;", "i += 2;", "possible arithmetic underflow/overflow"),
+    ]),
+    ("F59", "verus", "compat/verify/fori_stream.rs", set(), [
+        ("trim", INDEX_STREAM, "while n > 0", "while n > 1", "postcondition not satisfied"),
+        ("trim", INDEX_STREAM, "input[n - 1] == 0", "input[n - 1] != 0", "invariant not satisfied at end of loop body"),
+        ("trim", INDEX_STREAM, "n -= 1;", "n = 0;", "invariant not satisfied at end of loop body"),
+        ("trim", INDEX_STREAM, "&input[..n]", "input", "postcondition not satisfied"),
+        ("length", INDEX_STREAM, "return Some(0)", "return Some(1)", "postcondition not satisfied"),
+        ("length", INDEX_STREAM, "words.len() > marker::capacity", "words.len() >= marker::capacity", "postcondition not satisfied"),
+        ("length", INDEX_STREAM, "let zeros = last.leading_zeros();", "let zeros = 0u32;", "assertion failed"),
+        ("length", INDEX_STREAM, "as u64 * 64 - zeros", "as u64 * 64 + zeros", "postcondition not satisfied"),
+        ("length", INDEX_STREAM, "u32::try_from(words.len() as u64 * 64 - zeros as u64).ok()", "Some((words.len() as u64 * 64 - zeros as u64) as u32)", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "marker::pack(0, 0, false)", "marker::pack(1, 0, false)", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "if fill == 0 || fill == u64::MAX", "if fill == 0", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "words[run] == fill", "words[run] != fill", "invariant not satisfied at end of loop body"),
+        ("next", INDEX_STREAM, "run += 1;", "run += 0;", "decreases not satisfied at end of loop"),
+        ("next", INDEX_STREAM, "let rest = words.get(run..)?;", "let rest = words;", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "rest[n] != 0 && rest[n] != u64::MAX", "rest[n] != 0", "invariant not satisfied at end of loop body"),
+        ("next", INDEX_STREAM, "rest[n] != 0 && rest[n] != u64::MAX", "rest[n] != u64::MAX", "invariant not satisfied at end of loop body"),
+        ("next", INDEX_STREAM, "marker::pack(run, n, fill == u64::MAX)", "marker::pack(n, run, fill == u64::MAX)", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "marker::pack(run, n, fill == u64::MAX)", "marker::pack(run, n, false)", "postcondition not satisfied"),
+        ("next", INDEX_STREAM, "Some((control, literals, tail))", "Some((control, tail, literals))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

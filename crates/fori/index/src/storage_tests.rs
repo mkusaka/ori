@@ -606,9 +606,8 @@ fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> 
                 previous = path;
             }
             let mut link = base.checksum().as_bytes().to_vec();
-            for word in [deleted, replaced] {
-                bitmap::write(&mut link, &[word][..usize::from(word != 0)])?;
-            }
+            bitmap::write(&mut link, &[deleted])?;
+            bitmap::write(&mut link, &[replaced])?;
             bytes.extend_from_slice(b"link");
             bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
             bytes.extend_from_slice(&link);
