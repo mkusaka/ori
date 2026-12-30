@@ -1315,6 +1315,7 @@ fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion()
     let mut link = base.checksum().as_bytes().to_vec();
     bitmap::write(&mut link, &[0b10001])?;
     bitmap::write(&mut link, &[0b01100])?;
+    let retained = b"REUC\0\0\0\x04\0d\0yTREE\0\0\0\0";
     let expand = |stage| -> Result<Index<Sha1>> {
         // Both replacements inherit their names. The pending d:2 must pass d:1
         // and precede d:3, even though it tied the original second d slot.
@@ -1325,6 +1326,8 @@ fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion()
         bytes.extend_from_slice(b"link");
         bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&link);
+        bytes.extend_from_slice(b"IEOT\0\0\0\0");
+        bytes.extend_from_slice(retained);
         encode::finish::<Sha1>(&mut bytes, 0, true)?;
         let index = Index::<Sha1>::parse(bytes)?;
         let mut bytes = index.as_bytes()[..index.as_bytes().len() - Sha1::LEN].to_vec();
@@ -1355,14 +1358,30 @@ fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion()
     wire.truncate(wire.len() - Sha1::LEN);
     for (i, tag) in [3, 0, 4, 1, 5, 2, 6].into_iter().enumerate() {
         let at = plain.offset(i)?;
+        assert_eq!(merged.offset(i)?, at);
+        let row = merged.row(i)?;
+        assert_eq!(row.id.as_bytes(), &[tag; Sha1::LEN]);
+        assert_eq!(row.stat.size, u32::from(tag));
+        assert_eq!(row.mode, if i == 3 { 0o100755 } else { 0o100644 });
+        assert_eq!(row.flags.assume_valid, i == 3);
         wire[at + 39] = tag;
         wire[at + 40..at + 40 + Sha1::LEN].fill(tag);
     }
     let replacement = plain.offset(3)?;
     wire[replacement + 24..replacement + 28].copy_from_slice(&0o100755u32.to_be_bytes());
     wire[replacement + 60] |= 0x80;
+    // The two anonymous replacements are not the merged count. Stop after
+    // the seventh name, including both zero-length suffixes for d:2 and d:3.
+    let cut = wire.len();
+    wire.extend_from_slice(retained);
     encode::finish::<Sha1>(&mut wire, 0, false)?;
     assert_eq!(merged.as_bytes(), wire);
+    assert_eq!(merged.offset(merged.len())?, cut);
+    assert_eq!(merged.extensions[0].payload, cut + 8..cut + 12);
+    assert_eq!(merged.extension(b"REUC"), Some(b"\0d\0y".as_slice()));
+    assert_eq!(merged.extension(b"TREE"), Some(b"".as_slice()));
+    assert_eq!(merged.extension(b"IEOT"), None);
+    merged.verify_checksum()?;
     assert!(expand(1).is_err());
     assert!(expand(3).is_err());
     Ok(())

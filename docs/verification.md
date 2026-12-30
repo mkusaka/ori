@@ -2820,11 +2820,49 @@ An empty first payload still wins over later nonempty occurrences. The
 regression checks the public lookup on checksummed images with and without
 a surviving extended row, duplicate tags and gaps in the source table.
 
-The cut here comes from the writer, not a scan of the recovered history.
-F96 checks row cursor advancement separately for supplied logical rows.
-This proof does not validate the contents of the payloads, establish
-monitor freshness or prove that the complete `Layout::read` accepts the
-merged rows.
+F110 by itself uses the writer's cut. F96 checks row cursor advancement
+separately for supplied logical rows. F111 connects the recovered history
+to this extension reader without supplying a list of destination rows.
+
+### F111 — consume the merged count before reading extensions (F64 root)
+
+`compat/verify/merged_bytes.rs::scan` starts with the entire row region
+returned by `envelope::read`. Its executable inputs are that slice, the
+recovered count, the object ID width and whether the recovered version
+is 4. It receives neither an executable offset table nor the expected
+extension boundary. `peel` takes the last witness out of F109's patched
+history. `split_tail` shows that the shorter history is followed by the
+last row **and** the original unread suffix. Induction on the count
+therefore leaves the reader at the beginning of that row, even when
+several successive stages have the same name. Count zero consumes nothing.
+
+For each witness `selected_field` derives the name and ID constraints
+from the base or delta entry. An anonymous update has the base path but
+the replacement's ID and metadata. `compat/verify/merged_reader.rs` calls
+production `layout/header.rs::read`, `flags::decode` and `flags::expected`.
+It checks stat data, mode, ID, stage, assume-valid, skip-worktree and
+intent-to-add against that witness. The header reader's actual consumption
+determines the alignment argument to `layout/uncompressed.rs::read`.
+For v4, `layout/compressed.rs::read` gets the previous **decoded** length;
+F18's varint inverse and the first NUL identify the suffix. The retained
+prefix and suffix reconstruct the selected name. Only ghost arguments
+carry the expected field, path and following bytes.
+
+The final cursor must equal all and only the retained extension bytes.
+F110 calls `envelope::finish` with that cursor and must recover the same
+absolute cut. The regression checks seven rows from two replacements,
+four additions and three surviving base slots, then reads the relocated
+extensions. The replacement count is not the number of rows to decode.
+
+The scan assumes F108's inputs, a common ID width fitting `u8`, and
+NUL-free input paths each at most half `usize::MAX`. That last bound lets
+the v4 field reader use the preceding path length as local arena usage
+without overflow. Omitting the width keeps F110's unconditional framing
+check. The recursive driver and checked bytewise word and NUL callbacks
+are proof harnesses, not the production loop or native callbacks. This
+does not establish cumulative arena admission, path policy, checksum or
+extension payload validity, monitor freshness, or the enclosing parser
+and expansion closures.
 
 ## Properties
 

@@ -146,6 +146,7 @@ SURVIVORS = "compat/verify/survivors.rs"
 SPLIT_ORIGINS = "compat/verify/origins.rs"
 SPLIT_STREAM = "compat/verify/streaming.rs"
 MERGED_BYTES = "compat/verify/merged_bytes.rs"
+MERGED_READER = "compat/verify/merged_reader.rs"
 ADDITION_PROOF = "compat/verify/fori_additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
@@ -1592,6 +1593,22 @@ PROOFS = [
         ("get", INDEX_METADATA, "dispatch::first(rows, tag)?", "dispatch::first(&[], tag)?", "postcondition not satisfied"),
         ("get", INDEX_METADATA, "bytes.get(ext.payload.start..ext.payload.end)", "bytes.get(ext.payload.start..bytes.len())", "postcondition not satisfied"),
         ("compare", REPARSED, "metadata::get(out, decoded, tag)", "metadata::get(source, decoded, tag)", "assertion failed"),
+        ("scan", MERGED_BYTES, "return (rows, 0);", "return (&[], 0);", "postcondition not satisfied"),
+        ("scan", MERGED_BYTES, "scan(rows, count - 1, width, compressed", "scan(rows, 0, width, compressed", "precondition not satisfied"),
+        ("scan", MERGED_BYTES, "consume(disk, width, compressed, previous,", "consume(rows, width, compressed, previous,", "precondition not satisfied"),
+        ("scan", MERGED_BYTES, "consume(disk, width, compressed, previous,", "consume(disk, width, compressed, 0,", "precondition not satisfied"),
+        ("consume", MERGED_BYTES, "disk.len() - tail.len(), expected", "disk.len(), expected", "precondition not satisfied"),
+        ("seal", MERGED_BYTES, "scan(decoded.rows, decoded.count, size", "scan(decoded.body, decoded.count, size", "precondition not satisfied"),
+        ("seal", MERGED_BYTES, "scan(decoded.rows, decoded.count, size", "scan(decoded.rows, count, size", "precondition not satisfied"),
+        ("seal", MERGED_BYTES, "size, decoded.version == 4,", "size, decoded.version == 3,", "precondition not satisfied"),
+        ("fixed_fields", MERGED_READER, "width as usize, word", "20, word", "assertion failed"),
+        ("fixed_fields", MERGED_READER, "flags::expected(fields.bits)", "fields.bits as usize", "postcondition not satisfied"),
+        ("plain", MERGED_READER, "(cursor, got.unwrap())", "(tail, got.unwrap())", "postcondition not satisfied"),
+        ("v4", MERGED_READER, "(cursor, result.ok().unwrap().len)", "(cursor, previous)", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "*data = fields.tail;", "*data = fields.id;", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "*data = name::next(input, header, len)?;", "*data = &[];", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = suffix;", "postcondition not satisfied"),
+        ("expected", INDEX_FLAGS, "    (bits & 4095) as usize", "    (bits & 2047) as usize", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

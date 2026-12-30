@@ -27,6 +27,16 @@ mod flags;
 mod fixed;
 #[path = "../../crates/fori/index/src/varint.rs"]
 mod varint;
+mod varint_inverse;
+mod merged_reader;
+#[path = "../../crates/fori/index/src/layout/header.rs"]
+mod header;
+#[path = "../../crates/fori/index/src/layout/name.rs"]
+mod name;
+#[path = "../../crates/fori/index/src/layout/compressed.rs"]
+mod compressed;
+#[path = "../../crates/fori/index/src/layout/uncompressed.rs"]
+mod uncompressed;
 #[path = "../../crates/fori/index/src/compress.rs"]
 mod compress;
 #[path = "../../crates/fori/index/src/plain.rs"]
