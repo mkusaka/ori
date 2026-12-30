@@ -173,7 +173,10 @@ def check_retry(base, trace, kind):
             check_saved_hook(base/backend/event, kind, backend, event)
         for event in ('replace', 'remove', 'lock', 'rewrite', 'insert'):
             check_saved_receipt(base/backend/event, kind, backend, event)
+        check_saved_retirement(base/backend/'retire', kind, backend)
     check_checkout_hook(base/'checkout', kind)
+    for event in ('preparing', 'committed', 'lock', 'staged'):
+        check_forward_checkout(base/'pick-forward'/event, kind, event)
     for event in ('editor', 'current', 'forward'):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
@@ -295,6 +298,49 @@ def check_changed_checkout(base, kind, backend, event, action='--skip'):
     r.setup('fsck', '--strict')
 
 
+def check_forward_checkout(base, kind, event):
+    r = Repo(base, TOOLS[0], kind)
+    series(r, 'rebase')
+    r.setup('switch', '-q', 'main')
+    r.setup('reset', '--hard', 'topic~3')
+    before = r.setup('rev-parse', 'HEAD')
+    first = r.setup('rev-parse', 'topic~2')
+    r.setup('branch', 'peer', 'topic~2' if event == 'committed' else 'HEAD')
+    if event == 'lock':
+        lock = r.write('.git/HEAD.lock' if kind.endswith('-files') else '.git/reftable/tables.list.lock', b'peer')
+        inode = lock.stat().st_ino
+    elif event == 'staged':
+        r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = committed && grep -q ' %s refs/heads/main$' || exit 0
+echo peer >one && git add one
+''' % first.strip()).chmod(0o755)
+    else:
+        # A same-tip substitution must neither advance the peer nor let the next pick start.
+        target = b'HEAD' if event == 'preparing' else b'refs/heads/main'
+        r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = %s && grep -q ' %s %s$' || exit 0
+git symbolic-ref HEAD refs/heads/peer
+''' % (event.encode(), first.strip(), target)).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['cherry-pick', '--ff', 'HEAD..topic'])
+    assert code and not (r.root/'three').exists() and (r.root/'file').read_bytes() == b'base\n', err
+    if event == 'staged':
+        assert b'index changed' in err and r.setup('show', ':one') == b'peer\n', err
+        assert r.setup('rev-parse', 'HEAD') == first and (r.root/'.git/sequencer/abort-safety').read_bytes() == first
+        assert (r.root/'.git/sequencer/todo').read_bytes().splitlines()[0].endswith(b' second')
+        r.setup('fsck', '--strict')
+        return
+    if event == 'lock':
+        assert lock.stat().st_ino == inode and lock.read_bytes() == b'peer' and not (r.root/'one').exists()
+        lock.unlink()
+    else:
+        assert b'HEAD changed' in err and r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n', err
+        seq = r.root/'.git/sequencer'
+        assert (seq/'abort-safety').read_bytes() == before and (seq/'todo').read_bytes().splitlines()[0].endswith(b' first')
+    expected = first if event == 'committed' else before
+    assert r.setup('rev-parse', 'peer') == expected and r.setup('rev-parse', 'main') == expected
+    r.setup('fsck', '--strict')
+
+
 def check_reattach(base, kind, backend, action, detached=False):
     r = Repo(base, TOOLS[0], kind)
     args, data = series(r, backend)
@@ -401,6 +447,41 @@ def check_saved_receipt(base, kind, backend, event):
     else:
         assert receipt.read_bytes() == r.setup('rev-parse', 'stash')
         assert r.setup('show', 'stash:file') == b'peer edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_saved_retirement(base, kind, backend):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    apply = backend == 'apply'
+    journal = r.root/'.git'/('rebase-apply' if apply else 'rebase-merge')
+    r.write('file', b'private edit\n')
+    # A veto owns only the receipt, not other files created while the hook ran.
+    r.write('.git/hooks/pre-rebase', b'#!/bin/sh\necho peer >.git/'+journal.name.encode()+b'/other\nexit 1\n').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--apply' if apply else '--merge', '--autostash', 'topic'])
+    assert code and b'unexpected journal entry' in err and (journal/'other').read_bytes() == b'peer\n', err
+    assert (r.root/'file').read_bytes() == b'private edit\n'
+    original = (journal/'autostash').read_bytes().strip()
+    assert r.setup('show', original.decode()+':file') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+    # Even after --quit publishes the stash, a substituted receipt belongs to the peer.
+    r = Repo(base/'quit', TOOLS[0], kind)
+    args, data = series(r, backend)
+    r.write('one', b'peer edit\n')
+    peer = r.setup('stash', 'create').strip()
+    r.write('one', b'private edit\n')
+    args.insert(1, '--autostash')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    journal = r.root/'.git'/journal.name
+    original = (journal/'autostash').read_bytes().strip()
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = committed && grep -q ' refs/stash$' || exit 0
+echo %s >.git/%s/autostash
+''' % (peer, journal.name.encode())).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+    assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
+    assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
     r.setup('fsck', '--strict')
 
 

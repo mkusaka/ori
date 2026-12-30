@@ -3,7 +3,7 @@ use crate::effects::sequence::{Publication, ReplayFile, TodoFile};
 use crate::{Context, ExitStatus, effects::sequence as state, ranges};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, Need, Page};
-use fori_refs::{RefName, RefStore};
+use fori_refs::{RefName, RefStore, Resolved};
 use std::io::Write;
 
 pub(super) struct Todo<H: HashKind> {
@@ -48,31 +48,27 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
 
 /// Only a direct parent edge skips commit creation. Otherwise --ff still
 /// replays the patch, including the ordinary staged-change diagnostic.
-pub(super) fn forward<H: HashKind>(
+fn forward<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
-    tip: Option<Id<H>>,
+    head: &Resolved<H>,
     todo: &Todo<H>,
 ) -> Result<Option<ExitStatus>> {
-    use fori_refs::{Change, Edit, Expected, Follow};
-    let [(id, _)] = todo.steps.as_slice() else { return Err(Error::unsupported("fast-forward pick series")) };
-    if todo.persist {
-        return Err(Error::unsupported("fast-forward pick range"));
-    }
+    let [(id, _)] = todo.steps.as_slice() else { return Err(Error::invalid("missing pick")) };
     let mut raw = Vec::new();
     if machine.objects.read(id, &mut raw)? != fori_core::ObjectKind::Commit {
         return Err(Error::invalid("expected commit"));
     }
     let target = Commit::<H>::parse(&raw)?;
-    if super::plan::parent(machine.opts.mainline, &target)? != tip {
+    if super::plan::parent(machine.opts.mainline, &target)? != head.id {
         return Ok(None);
     }
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let from = if let Some(head) = tip {
-        let super::plan::Start::Ready(tree, _) = super::plan::start(ctx, machine, head, &image.index)? else {
+    let before = if let Some(tip) = head.id {
+        let super::plan::Start::Ready(tree, _) = super::plan::start(ctx, machine, tip, &image.index)? else {
             return Ok(None);
         };
-        Some(tree)
+        Some(Ready { tip, tree })
     } else {
         crate::merge::preflight::index(ctx, &image.index)?;
         if image.index.slots().next().is_some() {
@@ -80,18 +76,47 @@ pub(super) fn forward<H: HashKind>(
         }
         None
     };
-    if !crate::switch::fast_forward(ctx, machine.objects, from, target.tree, false)? {
-        return Ok(Some(ExitStatus::Failure));
+    advance(ctx, machine, &head.name, before, *id, target.tree)?;
+    Ok(Some(ExitStatus::Success))
+}
+
+fn advance<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    checkout: &[u8],
+    before: Option<Ready<H>>,
+    id: Id<H>,
+    tree: Id<H>,
+) -> Result<()> {
+    use fori_refs::{Change, Edit, Expected, Follow};
+    let name = RefName::new(b"HEAD")?;
+    let tip = before.as_ref().map(|r| r.tip);
+    let verify = || {
+        let current = machine.refs.resolve(name)?;
+        if current.name != checkout || current.id != tip {
+            return Err(Error::invalid("HEAD changed during fast-forward pick; inspect the checkout before recovery"));
+        }
+        Ok(())
+    };
+    super::check_checkout_locks(ctx, checkout)?;
+    verify()?;
+    if !crate::switch::fast_forward(ctx, machine.objects, before.map(|r| r.tree), tree, false)? {
+        return Err(Error::invalid("cherry-pick failed"));
     }
     let edit = Edit {
-        name: RefName::new(b"HEAD")?,
+        name,
         expected: tip.map_or(Expected::Missing, Expected::Id),
-        change: Change::Set(*id),
+        change: Change::Set(id),
         follow: Follow::Dereference,
         message: b"cherry-pick: fast-forward",
     };
-    crate::effects::refs::publish(ctx, machine.refs, &[edit], false)?;
-    Ok(Some(ExitStatus::Success))
+    // A preparing hook can redirect symbolic HEAD to a peer at the same tip.
+    crate::effects::refs::publish_with(ctx, machine.refs, &[edit], false, verify)?;
+    let after = machine.refs.resolve(name)?;
+    if after.name != checkout || after.id != Some(id) {
+        return Err(Error::invalid("HEAD changed after fast-forward pick; inspect the checkout before recovery"));
+    }
+    Ok(())
 }
 
 fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()> {
@@ -106,6 +131,7 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         ("keep-redundant-commits", (opts.redundant == super::Redundant::Keep).then_some(true)),
         ("signoff", opts.signoff.then_some(true)),
         ("record-origin", opts.origin.then_some(true)),
+        ("allow-ff", opts.forward.then_some(true)),
     ] {
         if let Some(v) = value {
             writeln!(body, "\t{key} = {v}").map_err(crate::output_error)?;
@@ -135,12 +161,31 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
 pub(super) fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
     replay: Replay<'_, H>,
-    tip: Id<H>,
+    head: Resolved<H>,
     mut todo: Todo<H>,
 ) -> Result<ExitStatus> {
     let machine = &replay;
+    if machine.opts.forward
+        && !todo.persist
+        && let Some(status) = forward(ctx, machine, &head, &todo)?
+    {
+        return Ok(status);
+    }
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let start = super::plan::start_with_body(ctx, machine, tip, &image.index, todo.first_body.as_ref())?;
+    let start = if let Some(tip) = head.id {
+        super::plan::start_with_body(ctx, machine, tip, &image.index, todo.first_body.as_ref())?
+    } else if machine.opts.forward && todo.persist {
+        crate::merge::preflight::index(ctx, &image.index)?;
+        if image.index.slots().next().is_some() {
+            super::plan::Start::Staged
+        } else {
+            let tree = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
+            super::plan::Start::Ready(tree, Default::default())
+        }
+    } else {
+        return Err(Error::unsupported("replay onto unborn branch"));
+    };
+    let tip = head.id.unwrap_or_else(Id::null);
     let super::plan::Start::Ready(tree, pending) = start else {
         if todo.persist {
             todo.visit(machine, |_, _, _| Ok(()))?;
@@ -167,6 +212,9 @@ pub(super) fn execute<H: HashKind>(
     let store = machine.objects;
     let mut machine = Replay { objects: inputs.as_ref().map_or(store, |i| &i.objects), ..replay };
     let mut batch = Batch::prepare(ctx, &machine, tree, pending, todo)?;
+    if tip.is_null() && batch.plans.first().and_then(|step| step.forward_parent) != Some(tip) {
+        return Err(Error::unsupported("non-root pick onto unborn branch"));
+    }
     let installed;
     if let Some(inputs) = &inputs {
         installed = inputs.install(ctx, store)?;
@@ -180,7 +228,7 @@ pub(super) fn execute<H: HashKind>(
     {
         return Err(lock_failure(&path, machine.action));
     }
-    batch.publish(ctx, &machine, Ready { tip, tree }, false)
+    batch.publish(ctx, &machine, &head.name, Ready { tip, tree }, false)
 }
 
 fn lock_failure(path: &std::path::Path, action: super::Action) -> Error {
@@ -259,6 +307,7 @@ impl<H: HashKind> Todo<H> {
 /// Keep only the source fields that publication can still observe. The
 /// commit buffer itself is reused while planning the rest of the batch.
 pub(super) struct Step<H: HashKind> {
+    forward_parent: Option<Id<H>>,
     pub plan: super::plan::Prepared<H>,
     pub author: Vec<u8>,
     pub initial: bool,
@@ -271,6 +320,7 @@ pub(super) struct Batch<H: HashKind> {
     plans: Vec<Step<H>>,
     todo: Todo<H>,
     defer: bool,
+    recheck_index: bool,
     refreshed: bool,
 }
 impl<H: HashKind> Batch<H> {
@@ -307,8 +357,16 @@ impl<H: HashKind> Batch<H> {
                 } else {
                     Vec::new()
                 };
+                let forward_parent = if machine.opts.forward && plan.base == ours {
+                    if stopped || plan.merged.root != commit.tree {
+                        return Err(Error::unsupported("nontrivial fast-forward pick strategy"));
+                    }
+                    Some(super::plan::parent(machine.opts.mainline, commit)?.unwrap_or_else(Id::null))
+                } else {
+                    None
+                };
                 ours = plan.merged.root;
-                plans.push(Step { initial: plan.base == commit.tree, plan, author, title });
+                plans.push(Step { forward_parent, initial: plan.base == commit.tree, plan, author, title });
             }
             Ok(())
         })?;
@@ -316,25 +374,28 @@ impl<H: HashKind> Batch<H> {
             && machine.opts.no_commit
             && plans.len() > 1
             && plans.iter().all(|p| p.plan.plain && p.plan.merged.plan.clean() && p.plan.output.is_empty());
-        if defer {
+        let mut recheck_index = false;
+        if defer || machine.opts.forward {
             let hooks = fori_repo::Hooks::new(&ctx.repo)?;
             for event in ["post-index-change", "reference-transaction"] {
                 if hooks.find(event).is_some() || hooks.configured(event)?.next().is_some() {
                     defer = false;
+                    recheck_index = machine.opts.forward;
                     break;
                 }
             }
         }
-        Ok(Self { initial, pending, plans, todo, defer, refreshed: false })
+        Ok(Self { initial, pending, plans, todo, defer, recheck_index, refreshed: false })
     }
     pub(super) fn publish(
         self,
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
+        checkout: &[u8],
         mut ready: Ready<H>,
         resuming: bool,
     ) -> Result<ExitStatus> {
-        let Self { initial, pending, plans, todo, defer, refreshed } = self;
+        let Self { initial, pending, plans, todo, defer, recheck_index, refreshed } = self;
         let defer = defer && !resuming;
         for id in initial {
             let bytes = pending.trees.get(&id).ok_or_else(|| Error::corrupt("missing index tree"))?;
@@ -359,6 +420,21 @@ impl<H: HashKind> Batch<H> {
             };
             if let Some(path) = blocked.take() {
                 return Err(lock_failure(&path, machine.action));
+            }
+            // A ref or index hook can stage an unrelated file that checkout would carry forward.
+            if recheck_index && !ready.tip.is_null() {
+                let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                if let super::plan::Start::Staged = super::plan::start(ctx, machine, ready.tip, &image.index)? {
+                    return Err(Error::invalid("index changed during cherry-pick; save staged edits before recovery"));
+                }
+            }
+            // Only publication knows the actual tip after a conflict resolution or a dropped pick.
+            if step.forward_parent == Some(ready.tip) {
+                let tree = step.plan.merged.root;
+                advance(ctx, machine, checkout, (!ready.tip.is_null()).then_some(ready), id, tree)?;
+                ready = Ready { tip: id, tree };
+                ReplayFile::AbortSafety.write(ctx, &[id.hex().as_bytes(), b"\n"].concat())?;
+                continue;
             }
             step.plan.install(machine.objects, &pending)?;
             if defer && number.saturating_add(1) < count {

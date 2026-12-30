@@ -69,11 +69,31 @@ struct Options {
     patch: Vec<OsString>,
     rerere_auto: Option<bool>,
     no_commit: bool,
+    forward: bool,
     origin: bool,
     reference: bool,
     mainline: Option<usize>,
     edit: Option<bool>,
     allow_empty: bool,
+}
+
+impl Options {
+    fn check_forward(&self, action: Action) -> Result<()> {
+        if self.forward {
+            for (set, flag) in [
+                (action != Action::Pick, "revert"),
+                (self.signoff, "--signoff"),
+                (self.no_commit, "--no-commit"),
+                (self.origin, "-x"),
+                (self.edit == Some(true), "--edit"),
+            ] {
+                if set {
+                    return Err(Error::invalid(format!("cherry-pick: {flag} cannot be used with --ff")));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn cherry_pick(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -93,6 +113,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], action: Action) -> Result<
 // Ref publication follows checkout. Refuse an already locked destination
 // before resetting a staged resolution, without treating any lock as ours.
 pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> {
+    check_checkout_locks(ctx, branch)?;
+    let layout = &ctx.repo.layout;
+    if layout.ref_storage == fori_repo::RefStorage::Files {
+        check_locks([layout.git_dir.join("CHERRY_PICK_HEAD.lock"), layout.git_dir.join("REVERT_HEAD.lock")])?;
+    }
+    Ok(())
+}
+
+fn check_checkout_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> {
     let layout = &ctx.repo.layout;
     let mut paths = vec![layout.index_file.with_added_extension("lock")];
     if layout.ref_storage == fori_repo::RefStorage::Reftable {
@@ -100,8 +129,6 @@ pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> 
         paths.push(layout.git_dir.join("reftable/tables.list.lock"));
     } else {
         paths.push(layout.git_dir.join("HEAD.lock"));
-        paths.push(layout.git_dir.join("CHERRY_PICK_HEAD.lock"));
-        paths.push(layout.git_dir.join("REVERT_HEAD.lock"));
         if branch.starts_with(b"refs/heads/") {
             paths.push(layout.common_dir.join(std::ffi::OsStr::from_bytes(branch)).with_added_extension("lock"));
         }
@@ -205,7 +232,6 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     };
     let mut args = args.iter().map(|arg| arg.as_bytes());
     let mut names = Vec::new();
-    let mut forward = false;
     while let Some(arg) = args.next() {
         match arg {
             b"--" => {
@@ -224,8 +250,8 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ if let Some(key) = arg.strip_prefix(b"-S").or_else(|| arg.strip_prefix(b"--gpg-sign=")) => {
                 opts.signing = Some(key.to_vec());
             }
-            b"--ff" if action == Action::Pick => forward = true,
-            b"--no-ff" if action == Action::Pick => forward = false,
+            b"--ff" if action == Action::Pick => opts.forward = true,
+            b"--no-ff" if action == Action::Pick => opts.forward = false,
             b"-e" | b"--edit" => opts.edit = Some(true),
             b"--no-edit" => opts.edit = Some(false),
             b"--cleanup=scissors" => opts.scissors = true,
@@ -282,19 +308,8 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         crate::working::check_write_config(ctx)?;
     }
     opts.allow_empty |= opts.redundant == Redundant::Keep;
-    if forward {
-        for (set, flag) in [
-            (opts.signoff, "--signoff"),
-            (opts.no_commit, "--no-commit"),
-            (opts.origin, "-x"),
-            (opts.edit == Some(true), "--edit"),
-        ] {
-            if set {
-                return Err(Error::invalid(format!("cherry-pick: {flag} cannot be used with --ff")));
-            }
-        }
-    }
-    let tip = refs.resolve(RefName::new(b"HEAD")?)?.id;
+    opts.check_forward(action)?;
+    let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let machine = Replay {
         objects: &objects,
         refs: &*refs,
@@ -305,11 +320,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         rerere: crate::rerere::enabled(ctx)?,
     };
     let todo = todo::plan(ctx, &machine, &names)?;
-    if forward && let Some(status) = todo::forward(ctx, &machine, tip, &todo)? {
-        return Ok(status);
-    }
-    let tip = tip.ok_or_else(|| Error::unsupported("replay onto unborn branch"))?;
-    todo::execute(ctx, machine, tip, todo)
+    todo::execute(ctx, machine, head, todo)
 }
 
 impl<H: HashKind> Ready<H> {
@@ -321,7 +332,7 @@ impl<H: HashKind> Ready<H> {
         prepared: todo::Step<H>,
     ) -> Result<Progress<H>> {
         let objects = machine.objects;
-        let todo::Step { plan, author, initial, title } = prepared;
+        let todo::Step { plan, author, initial, title, .. } = prepared;
         let plan::Prepared { merged, ancestor, label, text, output, .. } = plan;
         let clean = merged.plan.clean();
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {

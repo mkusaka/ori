@@ -74,6 +74,7 @@ fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
             b"signoff" => opts.signoff = value,
             b"allow-rerere-auto" => opts.rerere_auto = Some(value),
             b"record-origin" => opts.origin = value,
+            b"allow-ff" => opts.forward = value,
             b"no-commit" => opts.no_commit = value,
             b"allow-empty" => opts.allow_empty = value,
             b"allow-empty-message" => opts.empty_message = value,
@@ -177,9 +178,11 @@ pub(super) fn run<H: HashKind>(
         }
         return Err(Error::unsupported("replay onto unborn branch"));
     }
-    super::check_reset_locks(ctx, &refs.resolve(RefName::new(b"HEAD")?)?.name)?;
+    let checkout = refs.resolve(RefName::new(b"HEAD")?)?.name;
+    super::check_reset_locks(ctx, &checkout)?;
     super::check_replay_locks(ctx)?;
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
+    opts.check_forward(action)?;
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }
@@ -283,7 +286,7 @@ pub(super) fn run<H: HashKind>(
         tip
     };
     if let Some(batch) = batch {
-        batch.publish(ctx, &machine, Ready { tip, tree }, true)
+        batch.publish(ctx, &machine, &checkout, Ready { tip, tree }, true)
     } else {
         Ok(ExitStatus::Success)
     }
