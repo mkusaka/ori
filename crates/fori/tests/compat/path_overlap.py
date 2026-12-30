@@ -1139,7 +1139,58 @@ cp "$1" ../edited
         r.git('fsck --strict')
 
 
+def intent_patch_peers(base):
+    for case in ('writer', 'lock', 'replace', 'decline', 'protected'):
+        r = Repo(base/case, FORI, {}, False)
+        if case == 'protected':
+            r.git('config core.protectNTFS true')
+        name = 'gitmod~1' if case == 'protected' else 'intent'
+        path = r.root/name
+        path.write_bytes(b'placeholder\n')
+        r.git(['add', '-N', name])
+        path.unlink()
+        path.symlink_to('two')
+        index = r.dot/'index'
+        lock = r.dot/'index.lock'
+        original = index.read_bytes()
+        if case in ('decline', 'protected'):
+            result = r.run(['add', '-p', name], exe=FORI, data=b'n\n')
+            check(result.returncode == (128 if case == 'protected' else 0), (case, result.stderr))
+            check(index.read_bytes() == original and not lock.exists(), case)
+            check((b'Stage addition' in result.stdout) == (case == 'decline'), case)
+        else:
+            editor = r.base/'editor'
+            editor.write_text('''#!/bin/sh
+set -e
+test ! -e .git/index.lock
+cp "$1" ../guide
+case "$CASE" in
+    writer) "$PEER" add intent; cp .git/index ../published ;;
+    lock) printf peer >.git/index.lock ;;
+    replace) rm intent; printf replacement >intent ;;
+esac
+''')
+            editor.chmod(0o755)
+            r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT))
+            result = r.run(['add', '-e', name], exe=FORI)
+            guide = (r.base/'guide').read_bytes()
+            check(b'deleted file mode 100644' in guide and b'new file mode 120000' in guide, case)
+            if case == 'replace':
+                check(result.returncode == 0 and r.git('show :intent') == b'two', (case, result.stderr))
+                check(r.git('ls-files -s intent').startswith(b'120000 ') and path.read_bytes() == b'replacement', case)
+            else:
+                expected = (r.base/'published').read_bytes() if case == 'writer' else original
+                check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+                check((r.dot/'ADD_EDIT.patch').read_bytes() == guide, case)
+            check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        if case != 'replace':
+            check(os.readlink(path) == 'two', case)
+        check((r.root/'two').read_bytes() == b'two\n', case)
+        r.git('fsck --strict')
+
+
 def replaced_hunk(base):
+    intent_patch_peers(base/'intent')
     type_change_peers(base/'types')
     menu_refresh(base/'menu')
     edit_path_selection(base/'selection')

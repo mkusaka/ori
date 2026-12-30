@@ -442,7 +442,9 @@ fn round<H: HashKind>(
                 }
             }
             let diff = attrs.cleaner.indexed_attributes(change.path)?.get(b"diff");
-            let staged = Some(delta(ctx, &mut workspace, super::patch::diff_attribute(mode, diff), &old, &new)?);
+            let before = change.before.map_or(0, |item| item.mode);
+            let diff = super::patch::diff_attribute(before, mode, diff);
+            let staged = Some(delta(ctx, &mut workspace, diff, &old, &new)?);
             rows.insert(change.path.to_vec(), Row { head: change.before, staged, ..Row::empty() });
             Ok(())
         })?;
@@ -490,15 +492,20 @@ fn round<H: HashKind>(
             if !e.flags.intent_to_add {
                 store.read(&e.id, &mut old)?;
             }
-            if let Some(file) = actual {
+            let mode = if let Some(file) = actual {
                 let read = attrs.cleaner.read(e.path, file, &mut new)?;
-                if !e.flags.intent_to_add && old == new && working::mode(&read.stat, Some(e.mode), policy)? == e.mode {
-                    continue;
-                }
+                working::mode(&read.stat, Some(e.mode), policy)?
+            } else {
+                0
+            };
+            let diff =
+                super::patch::diff_attribute(e.mode, mode, attrs.cleaner.indexed_attributes(e.path)?.get(b"diff"));
+            // Diffstat omits an empty intent entry from the work column unless it is binary.
+            if old == new && mode == e.mode && !(e.flags.intent_to_add && diff == fori_repo::Attribute::Unset) {
+                continue;
             }
-            let diff = attrs.cleaner.indexed_attributes(e.path)?.get(b"diff");
             rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work =
-                Some(delta(ctx, &mut workspace, super::patch::diff_attribute(e.mode, diff), &old, &new)?);
+                Some(delta(ctx, &mut workspace, diff, &old, &new)?);
         }
     }
     let mut untracked = Vec::new();

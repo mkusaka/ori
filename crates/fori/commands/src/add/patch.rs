@@ -325,10 +325,13 @@ fn plan_with_draft<H: HashKind>(
             if f.mode & 0o170000 == 0o100000 {
                 attrs.cleaner.preflight(e.path)?;
             }
+            // Patch selection hides an intent entry; the standalone editor compares
+            // against its empty blob and must still see both halves of a type change.
+            if e.flags.intent_to_add && mode != Mode::Edit {
+                files.push((fori_index::Entry { mode: work_mode, ..e }, file, None, Part::Whole));
+                continue;
+            }
             if work_mode & 0o170000 != kind {
-                if e.flags.intent_to_add {
-                    return Err(Error::unsupported("interactive type change on intent entry"));
-                }
                 files.push((e, &None, None, Part::Remove));
                 // Like an intent addition, the second section starts with an empty image.
                 let mut new = e;
@@ -375,12 +378,12 @@ fn plan_with_draft<H: HashKind>(
             }
         };
         let create = part == Part::Create;
-        let addition = create || e.flags.intent_to_add && mode != Mode::Edit;
+        let addition = create || file.is_some() && e.flags.intent_to_add && mode != Mode::Edit;
         if old == new && work_mode == e.mode && !addition {
             continue;
         }
         let rules = cleaner.indexed_attributes(e.path)?;
-        let diff = diff_attribute(e.mode, rules.get(b"diff"));
+        let diff = diff_attribute(e.mode, work_mode, rules.get(b"diff"));
         let is_binary = old != new && crate::restore::patch::binary_change(ctx, diff, &old, &new)?;
         let mode_change = file.is_some() && !addition && work_mode != e.mode;
         if is_binary && part != Part::Whole {
@@ -461,7 +464,7 @@ fn plan_with_draft<H: HashKind>(
         let data = {
             let prompt = if file.is_none() {
                 "Stage deletion"
-            } else if e.flags.intent_to_add {
+            } else if addition {
                 "Stage addition"
             } else {
                 "Stage this hunk"
@@ -583,8 +586,12 @@ fn plan_with_draft<H: HashKind>(
 }
 
 // Git selects path-specific diff drivers only for regular files.
-pub(super) fn diff_attribute(mode: u32, diff: fori_repo::Attribute<'_>) -> fori_repo::Attribute<'_> {
-    if mode & 0o170000 == 0o100000 { diff } else { fori_repo::Attribute::Unspecified }
+pub(super) fn diff_attribute(before: u32, after: u32, diff: fori_repo::Attribute<'_>) -> fori_repo::Attribute<'_> {
+    if [before, after].iter().any(|mode| mode & 0o170000 == 0o100000) {
+        diff
+    } else {
+        fori_repo::Attribute::Unspecified
+    }
 }
 
 fn gitlink_line<H: HashKind>(id: fori_core::Id<H>) -> Vec<u8> {
