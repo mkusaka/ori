@@ -1042,6 +1042,132 @@ def registered_pin(base, trace):
     print('PASS submodule registration preserved concurrent pin change')
 
 
+def deinit_peer(base, trace, table, case, force, seed):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    first, second = r.root/'first', r.root/'second'
+    admin = r.dot/'modules/second'
+    draft = r.dot/('modules/first/index.lock' if case == 'draft-index' else 'modules/first/config.lock')
+    check(r.git('-C second rev-parse --show-ref-format') == seed.env['GIT_DEFAULT_REF_FORMAT'].encode(), case)
+    if force:
+        (first/'one').write_bytes(b'local\n')
+        (second/'extra').write_bytes(b'untracked\n')
+    if case == 'empty':
+        shutil.rmtree(first)
+        first.mkdir()
+    if case == 'missing':
+        shutil.rmtree(first)
+    saved = []
+    command = 'submodule deinit ' + ('-f ' if force else '') + '--all'
+
+    def image():
+        paths = [r.dot/'config', r.dot/'index', r.root/'.gitmodules']
+        for child in (first, second):
+            paths.extend((r.dot/'modules'/child.name/name for name in ('config', 'index')))
+            if child.is_dir():
+                paths.extend(sorted(child.iterdir()))
+        if case.startswith('draft'):
+            paths.append(draft)
+        return [(p, p.stat().st_ino, p.read_bytes()) for p in paths]
+
+    def peer():
+        check(not saved, 'duplicate deinit receipt')
+        if case.startswith('late-'):
+            check(not (first/'.git').exists() and (second/'.git').is_file(), 'not between siblings')
+        if case in ('file', 'gitfile', 'late-file', 'config-replace', 'late-config'):
+            path = {'gitfile': second/'.git', 'config-replace': admin/'config',
+                    'late-config': admin/'config'}.get(case, second/'one')
+            shutil.copy2(path, base/'copy')
+            (base/'copy').replace(path)
+        elif case in ('late-extra', 'during'):
+            ((first if case == 'during' else second)/'peer').write_bytes(b'late edit\n')
+        elif case in ('extra', 'empty', 'missing'):
+            child = first if case != 'extra' else second
+            child.mkdir(exist_ok=True)
+            (child/'peer').write_bytes(b'new\n')
+        elif case in ('head', 'late-head'):
+            r.git('-C second update-ref HEAD HEAD^')
+        elif case == 'attach':
+            r.git('-C second symbolic-ref HEAD refs/heads/peer')
+        elif case == 'parent':
+            r.git('update-ref HEAD HEAD^')
+        elif case == 'index':
+            r.git('update-index --cacheinfo 160000,' + r.a + ',second')
+        elif case == 'child-index':
+            shutil.copy2(admin/'index', base/'copy')
+            (base/'copy').replace(admin/'index')
+        elif case == 'manifest':
+            r.git('config -f .gitmodules submodule.second.path different')
+        elif case == 'config':
+            r.git('config test.peer saved')
+        elif case == 'child-config':
+            with (draft.parent/'config').open('ab') as out:
+                out.write(b'# peer\n')
+        elif case in ('draft', 'draft-index'):
+            with draft.open('r+b') as out:
+                out.write(b'# peer\n')
+        elif case == 'draft-replace':
+            shutil.copy2(draft, base/'copy')
+            (base/'copy').replace(draft)
+        elif case == 'permission':
+            second.chmod(0o555)
+        elif case == 'unrelated':
+            r.git('update-ref refs/heads/unrelated HEAD^')
+        else:
+            raise AssertionError(case)
+        saved.append(image())
+
+    if case == 'attach':
+        r.git('-C second branch peer HEAD')
+    if case == 'permission':
+        second.chmod(0o555)
+        denied = not os.access(second, os.W_OK)
+        second.chmod(0o755)
+        if not denied:
+            print('Cannot exercise deinit permission denial with writable mode 0555')
+            return
+    gate = 'modules/second/config.lock'
+    point = 'after-unlink git' if case.startswith('late-') else 'after-create ' + gate
+    if case == 'during':
+        point = 'after-unlink one'
+    try:
+        result = r.overlap(command, point, 'rev-parse HEAD', pause_candidate=True,
+                           held=[gate], receipt=peer, success=(case == 'unrelated', True))
+        check(len(saved) == 1 and not result[1], ('missed deinit gate', case, result, r.errors))
+        if case == 'unrelated':
+            check(not result[0] and not list(first.iterdir()) and not list(second.iterdir()), ('deinit control', r.errors))
+            check(r.oid('unrelated') == r.b, 'lost unrelated edit')
+        else:
+            if case == 'during':
+                check(result[0] == 128 and (first/'.git').is_file() and (first/'peer').read_bytes() == b'late edit\n',
+                      ('disconnected active checkout', result))
+            else:
+                check(result[0] == 128 and saved[0] == image(), ('partial deinit', case, result))
+            if case.startswith('draft'):
+                draft.unlink()
+        check(not r.errors and not list(r.dot.rglob('*.lock')), ('deinit lock', case, r.errors))
+    finally:
+        if case == 'permission':
+            second.chmod(0o755)
+    r.git('fsck --full --strict')
+    for name in ('first', 'second'):
+        r.git('--git-dir=.git/modules/' + name + ' fsck --full --strict')
+
+
+def deinit_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    seed.git('clone -q . ../origin')
+    for name in ('first', 'second'):
+        seed.git('-c protocol.file.allow=always submodule add -q ../origin ' + name)
+    seed.git('commit -qm register')
+    for force in (False, True):
+        for case in ('file', 'gitfile', 'extra', 'empty', 'missing', 'head', 'attach', 'parent', 'index',
+                     'child-index', 'manifest', 'config', 'child-config', 'draft', 'draft-replace',
+                     'draft-index', 'config-replace', 'late-config', 'late-head', 'late-file', 'late-extra',
+                     'during', 'permission', 'unrelated'):
+            deinit_peer(base/str(force)/case, trace, table, case, force, seed)
+
+
 def local_siblings(base, trace, table):
     backend = 'reftable' if table else 'files'
     cases = ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged')
@@ -2971,6 +3097,7 @@ def main():
             for backend in ('files', 'reftable'):
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
+                deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

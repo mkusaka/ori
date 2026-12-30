@@ -8,7 +8,9 @@ use crate::{
         index::{Action, LockedIndex, Updates},
         submodule::Deinit,
     },
-    output_error, rev_parse, revision, sparse_checkout, stage,
+    output_error,
+    prune_packed::Stamp,
+    rev_parse, revision, sparse_checkout, stage,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_repo::Repository;
@@ -40,8 +42,36 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper:
     }
 }
 
+struct ChildGuard<H: HashKind> {
+    index: crate::effects::index::Reservation,
+    layout: fori_repo::Layout,
+    head: fori_refs::Resolved<H>,
+    config: Option<Stamp>,
+}
+
+impl<H: HashKind> ChildGuard<H> {
+    fn check(&self) -> Result<()> {
+        self.index.check_deinit(&self.layout.index_file)?;
+        if revision::head::<H>(&self.layout)? != self.head
+            || Stamp::get(&self.layout.git_dir.join("config"))? != self.config
+        {
+            return Err(Error::invalid("submodule HEAD or config changed during deinit"));
+        }
+        Ok(())
+    }
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, force: bool) -> Result<ExitStatus> {
     let root = ctx.root()?;
+    let parent = super::fresh::Parent::capture(ctx)?;
+    let head = revision::head::<H>(&ctx.repo.layout)?;
+    let check_parent = || {
+        parent.check(&ctx.repo)?;
+        if revision::head::<H>(&ctx.repo.layout)? != head {
+            return Err(Error::invalid("superproject HEAD changed during deinit"));
+        }
+        Ok(())
+    };
     let (snapshot, _) = sparse_checkout::read_expanded::<H>(ctx)?;
     let manifest = mapping::load(ctx, &snapshot)?;
     let modules = mapping::by_path(&manifest)?;
@@ -49,7 +79,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let Some(links) = selection.gitlinks(&snapshot.index, paths)? else { return Ok(ExitStatus::Failure) };
     let mut staged = std::collections::HashSet::new();
     if !force {
-        let head = revision::head::<H>(&ctx.repo.layout)?;
         stage::changes(&ctx.objects::<H>()?, head.id, &snapshot.index, false, |change| {
             if modules.contains_key(change.path) {
                 staged.insert(change.path.to_vec());
@@ -88,6 +117,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             } else {
                 None
             };
+            let child_config = Stamp::get(&repo.layout.git_dir.join("config"))?;
             let (file, old) = if let Some(plan) = &migration {
                 let (target, bytes) = plan.deinit_target()?;
                 (target.join("config"), bytes.to_vec())
@@ -101,6 +131,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
+            let child_head = revision::head::<H>(&repo.layout)?;
             let (action, repo, image) = Removal::check(&dir, repo, entry.id, force, &display, ctx)?;
             if staged.contains(entry.path) {
                 // An embedded repository must survive even when the staged gitlink vetoes removal.
@@ -112,7 +143,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                     String::from_utf8_lossy(&display)
                 )));
             }
-            children.push((repo, dir.clone(), image, migration));
+            children.push((repo, dir.clone(), image, migration, child_head, child_config));
             action
         } else if dir.exists() {
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
@@ -143,19 +174,20 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
-            Removal::Empty
+            Removal::Empty(dir.clone(), identity(&dir)?)
         } else {
-            if !dir.parent().is_some_and(Path::is_dir) {
-                return Err(Error::unsupported("deinit missing parent directory"));
-            }
-            Removal::Create(dir.clone())
+            let parent = dir
+                .parent()
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| Error::unsupported("deinit missing parent directory"))?;
+            Removal::Create(dir.clone(), identity(parent)?)
         };
-        if !unset && !matches!(action, Removal::Create(_)) {
+        if !unset && !matches!(action, Removal::Create(..)) {
             warnings.extend_from_slice(b"warning: Could not unset core.worktree setting in submodule '");
             warnings.extend_from_slice(entry.path);
             warnings.extend_from_slice(b"'\n");
         }
-        if !quiet && !matches!(action, Removal::Create(_)) {
+        if !quiet && !matches!(action, Removal::Create(..)) {
             messages.extend_from_slice(b"Cleared directory '");
             messages.extend_from_slice(&display);
             messages.extend_from_slice(b"'\n");
@@ -186,8 +218,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
         edits.push((config_path, original, config));
     }
     // A peer can stage a change without touching any of the inventoried files.
-    let mut guards = Vec::new();
-    for (repo, dir, image, migration) in children {
+    let mut guards = std::collections::BTreeMap::new();
+    for (repo, dir, image, migration, child_head, mut child_config) in children {
         let mut sink = std::io::sink();
         let mut child = super::children::context(repo, dir.clone(), &[], &mut sink);
         if let Some(plan) = migration {
@@ -197,24 +229,41 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             let [Removal::Files { admin, files, .. }] = work.as_mut_slice() else {
                 return Err(Error::unsupported("mixed embedded deinit"));
             };
+            check_parent()?;
             *admin = plan.deinit_target()?.0.to_owned();
             plan.apply()?;
             child.repo = Repository::discover_child(&dir, &ctx.overrides)?;
             if child.repo.layout.git_dir != *admin || child.repo.layout.worktree.as_ref() != Some(&dir) {
                 return Err(Error::invalid("submodule changed during absorption"));
             }
+            child_config = Stamp::get(&admin.join("config"))?;
             let dot = dir.join(".git");
             files.push((OsString::from(".git"), dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?));
         }
-        guards.push(LockedIndex::reserve(&child, &image)?);
+        let index = LockedIndex::reserve(&child, &image)?;
+        index.check_deinit(&child.repo.layout.index_file)?;
+        guards.insert(dir, ChildGuard { index, layout: child.repo.layout, head: child_head, config: child_config });
     }
     let configs = Deinit::prepare(edits)?;
+    // Validate the whole batch before clearing even the first sibling.
+    for action in &work {
+        action.verify()?;
+    }
+    for guard in guards.values() {
+        guard.check()?;
+    }
+    configs.check()?;
     for action in work {
+        check_parent()?;
+        action.verify()?;
+        if let Removal::Files { path, .. } = &action {
+            guards.get(path).ok_or_else(|| Error::invalid("missing submodule reservation"))?.check()?;
+        }
         action.apply(&configs)?;
     }
     configs.publish()?;
-    for guard in guards {
-        guard.release_submodule()?;
+    for guard in guards.into_values() {
+        guard.index.release_submodule()?;
     }
     std::io::stderr().write_all(&warnings).map_err(output_error)?;
     ctx.out.write_all(&messages).map_err(output_error)?;
@@ -222,8 +271,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
 }
 
 enum Removal {
-    Create(PathBuf),
-    Empty,
+    Create(PathBuf, (u64, u64)),
+    Empty(PathBuf, (u64, u64)),
     Files { path: PathBuf, admin: PathBuf, dir: File, files: Vec<(OsString, std::fs::Metadata)> },
 }
 impl Removal {
@@ -332,14 +381,72 @@ impl Removal {
         let admin = child.repo.layout.git_dir.clone();
         Ok((Self::Files { path: path.to_owned(), admin, dir, files }, child.repo, image))
     }
+    fn verify(&self) -> Result<()> {
+        let changed = || Error::invalid("submodule directory changed during deinit");
+        match self {
+            Self::Create(path, expected) => {
+                let parent = path.parent().ok_or_else(changed)?;
+                if identity(parent)? != *expected
+                    || !path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(changed());
+                }
+                crate::worktree::writable(parent)?;
+            }
+            Self::Empty(path, expected) => {
+                if identity(path)? != *expected
+                    || path.read_dir().map_err(|e| Error::io("inspect", path, e))?.next().is_some()
+                {
+                    return Err(changed());
+                }
+            }
+            Self::Files { path, admin, dir, files } => {
+                if !crate::effects::registration::unchanged(path, dir)
+                    || Repository::resolve_child_git_dir(path)?.as_ref() != Some(admin)
+                {
+                    return Err(changed());
+                }
+                crate::worktree::writable(path)?;
+                check_count(path, dir, files.len())?;
+                for (name, meta) in files {
+                    Deinit::check_entry(dir, name, meta)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply(self, configs: &Deinit) -> Result<()> {
         match self {
-            Self::Create(path) => configs.create(path),
-            Self::Empty => Ok(()),
+            Self::Create(path, _) => configs.create(path),
+            Self::Empty(..) => Ok(()),
             Self::Files { path, admin, dir, files } => configs.clear(&path, &admin, dir, files),
         }
     }
 }
+
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let meta = path.symlink_metadata().map_err(|e| Error::io("inspect", path, e))?;
+    if !meta.is_dir() {
+        return Err(Error::invalid("expected submodule directory"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+pub(crate) fn check_count(path: &Path, dir: &File, expected: usize) -> Result<()> {
+    let inspect = |e: rustix::io::Errno| Error::io("inspect", path, e.into());
+    let mut count = 0;
+    for entry in fs::Dir::read_from(dir).map_err(inspect)? {
+        if !matches!(entry.map_err(inspect)?.file_name().to_bytes(), b"." | b"..") {
+            count += 1;
+        }
+    }
+    if count != expected {
+        return Err(Error::invalid("submodule contents changed during deinit"));
+    }
+    Ok(())
+}
+
 pub(crate) fn regular(dir: &File, name: &[u8]) -> Result<File> {
     let info = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| Error::io("inspect", OsStr::from_bytes(name), e.into()))?;

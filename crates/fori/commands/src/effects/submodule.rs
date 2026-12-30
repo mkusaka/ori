@@ -79,39 +79,66 @@ impl Deinit {
         let mut locks = Vec::new();
         for (path, before, after) in edits {
             let mut lock = Lock::take(&path, FileMode::Private)?;
+            lock.protect_empty()?;
             let (current, meta) = read(&path, CONFIG_LIMIT)?;
             if current != before {
                 return Err(Error::invalid("configuration changed during deinit"));
             }
-            lock.write_all(&after).map_err(|e| Error::io("write", &path, e))?;
-            lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", &path, e))?;
-            locks.push(PreparedConfig::close(&path, Image::new(&meta, &current)?, lock, &after)?);
+            let written = lock.write_all(&after).and_then(|()| lock.file().set_permissions(meta.permissions()));
+            let (lock, draft) = super::seal_draft(lock, &after, "inspect deinit config")?;
+            written.map_err(|e| Error::io("prepare deinit config", &path, e))?;
+            locks.push(PreparedConfig {
+                path,
+                original: Image::new(&meta, &current)?,
+                lock,
+                prepared: Image::new(&draft, &after)?,
+            });
         }
         Ok(Self(Configs(locks)))
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let Self(Configs(configs)) = self;
+        for config in configs {
+            config.prepared.check(config.lock.path())?;
+            config.original.check(&config.path)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn create(&self, path: PathBuf) -> Result<()> {
         std::fs::create_dir(&path).map_err(|e| Error::io("create", path, e))
     }
 
+    pub(crate) fn check_entry(dir: &File, name: &std::ffi::OsStr, before: &Metadata) -> Result<()> {
+        let now = crate::submodule::deinit::regular(dir, name.as_bytes())
+            .map_err(|_| Error::invalid("submodule changed during deinit"))?
+            .metadata()
+            .map_err(|e| Error::io("inspect", name, e))?;
+        if before.dev() != now.dev()
+            || before.ino() != now.ino()
+            || before.ctime() != now.ctime()
+            || before.ctime_nsec() != now.ctime_nsec()
+            || before.len() != now.len()
+        {
+            return Err(Error::invalid("submodule changed during deinit"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear(&self, path: &Path, admin: &Path, dir: File, files: Vec<(OsString, Metadata)>) -> Result<()> {
-        use crate::submodule::deinit::regular;
         use rustix::fs::{self, AtFlags};
         for (name, before) in files {
-            let now = regular(&dir, name.as_bytes())
-                .map_err(|_| Error::invalid("submodule changed during deinit"))?
-                .metadata()
-                .map_err(|e| Error::io("inspect", &name, e))?;
+            // The gitfile is last. Do not disconnect a newly populated checkout.
+            if name == ".git" {
+                crate::submodule::deinit::check_count(path, &dir, 1)?;
+            }
             if !super::registration::unchanged(path, &dir)
                 || fori_repo::Repository::resolve_child_git_dir(path)?.as_deref() != Some(admin)
-                || before.dev() != now.dev()
-                || before.ino() != now.ino()
-                || before.ctime() != now.ctime()
-                || before.ctime_nsec() != now.ctime_nsec()
-                || before.len() != now.len()
             {
                 return Err(Error::invalid("submodule changed during deinit"));
             }
+            Self::check_entry(&dir, &name, &before)?;
             fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(|e| Error::invalid(format!(
                 "cannot remove '{}': {e}; check remaining files before running 'git submodule deinit --force -- <path>'", path.join(&name).display()
             )))?;

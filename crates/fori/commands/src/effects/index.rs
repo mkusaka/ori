@@ -473,6 +473,11 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn check_deinit(&self, path: &std::path::Path) -> Result<()> {
+        self.lock.protect_empty()?;
+        self.original.check(path)
+    }
+
     pub(crate) fn release_submodule(self) -> Result<()> {
         super::submodule::unlock(self.lock)
     }

@@ -5302,6 +5302,25 @@ def module_foreach_layout(r):
     yield step('submodule', 'foreach', '-q', 'echo "$name:$GIT_DIR"')
 
 
+def module_deinit_batch(r):
+    registered_child(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'other')
+    r.setup('commit', '-qm', 'register sibling')
+    for name in ('other', 'sub'):
+        r.setup('-C', name, 'update-ref', 'refs/heads/saved', 'HEAD')
+        r.write(name + '/local', b'untracked\n')
+        r.write(name + '/a', b'staged\n')
+        r.setup('-C', name, 'add', 'a')
+    yield step('submodule', 'deinit', '--force', '--all')
+    for name in ('other', 'sub'):
+        assert not list((r.root / name).iterdir())
+        repo = '--git-dir=.git/modules/' + name
+        assert r.setup(repo, 'show', ':a').strip() == b'staged'
+        assert r.setup(repo, 'rev-parse', 'saved') == r.setup('rev-parse', ':' + name)
+        assert b'worktree =' not in (r.root / '.git/modules' / name / 'config').read_bytes()
+    yield step('submodule', 'status')
+
+
 def module_deinit_empty(r):
     import shutil
     registered_child(r)
@@ -6855,6 +6874,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.foreach-siblings': module_foreach_siblings,
          'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
+         'submodule.deinit-batch': module_deinit_batch,
          'submodule.status-index-flags': module_status_index_flags,
          'submodule.status-unborn': module_status_unborn,
          'submodule.status-missing-pin': module_status_missing_pin,
