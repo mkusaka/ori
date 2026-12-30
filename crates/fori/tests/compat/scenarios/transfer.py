@@ -10362,6 +10362,122 @@ def push_prune(r):
         b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
 
 
+def push_pattern_capture(r, mode):
+    upstream_peer(r)
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    peer = '../peer'
+    stale = b'refs/heads/gone-copy'
+    old = r.setup('rev-parse', 'main').strip()
+    r.setup('push', '-q', peer, 'main:'+stale.decode())
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'main').strip()
+    r.setup('branch', 'nested/topic')
+    r.setup('tag', 'v1')
+    main = b'refs/heads/main-copy'
+    branch = b'refs/heads/nested/topic-copy'
+    tag = b'refs/tags/v1-copy'
+    updates = {main, branch, tag}
+    spec = '*:*-copy'
+    args = []
+    if mode == 'partial':
+        spec = 'r*:r*-copy'
+    elif mode == 'suffix':
+        spec = '*main:*main-copy'
+        updates = {main}
+    elif mode == 'exclude':
+        updates.remove(tag)
+    elif mode == 'lease':
+        args.append('--force-with-lease='+main.decode()+':'+old.decode())
+        updates.remove(main)
+    elif mode in ('prune', 'atomic', 'protect'):
+        args.append('--prune')
+        if mode == 'atomic':
+            args.append('--atomic')
+    elif mode == 'mirror':
+        args.append('--mirror')
+    elif mode == 'dry':
+        args.append('--dry-run')
+    specs = [spec]
+    if mode in ('configured', 'mirror', 'single'):
+        r.setup('config', 'remote.origin.push', spec)
+        specs = []
+        if mode == 'single':
+            specs = ['main']
+            updates = {main}
+    elif mode == 'exclude':
+        specs.append('^'+tag.decode())
+    elif mode == 'protect':
+        specs.append('^'+stale.decode())
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\nexit '+(b'1' if mode == 'veto' else b'0')+b'\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    if mode == 'plumbing':
+        yield step('send-pack', '--helper-status', peer, *specs)
+        assert not (r.root/'rows').exists()
+    else:
+        yield step('push', '--porcelain', *args, 'origin', *specs)
+        rows = [row.split()[2] for row in (r.root/'rows').read_bytes().splitlines()]
+        assert sorted(rows) == sorted(updates | ({stale} if mode in ('prune', 'atomic') else set()))
+    sent = r.root/peer/'sent'
+    expected = {stale: old}
+    if mode in ('dry', 'veto'):
+        assert not sent.exists()
+    else:
+        expected.update(dict.fromkeys(updates, tip))
+        if mode in ('prune', 'atomic', 'mirror'):
+            del expected[stale]
+        commands = [row.split()[2] for row in sent.read_bytes().splitlines()]
+        assert sorted(commands) == sorted(updates | (set() if stale in expected else {stale}))
+    refs = r.setup('-C', peer, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert dict(row.split() for row in refs.splitlines()) == expected
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def push_pattern_operand(r, mode):
+    upstream_peer(r)
+    old = r.setup('rev-parse', 'main').strip()
+    dest = 'refs/heads/tags/main'
+    pattern = 'refs/heads/*:tags/*'
+    if mode == 'identity':
+        pattern, dest = '*:*', 'refs/heads/main'
+    elif mode == 'existing':
+        pattern, dest = '+refs/heads/*:release-*', 'refs/tags/release-main'
+        r.setup('push', '-q', '../peer', 'main:'+dest)
+    elif mode == 'tag':
+        pattern, dest = 'refs/tags/*:published-*', 'refs/tags/published-v1'
+    elif mode == 'exact':
+        pattern, dest = 'refs/heads/main:tags/main', 'refs/heads/tags/main'
+    r.setup('config', 'remote.origin.push', pattern)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'main').strip()
+    r.setup('tag', 'v1')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\n').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'v1' if mode == 'tag' else 'main')
+    rows = (r.root/'rows').read_bytes().splitlines()
+    previous = old if mode == 'existing' else b'0'*len(old)
+    assert len(rows) == 1 and rows[0].split()[1:] == [tip, dest.encode(), previous]
+    refs = r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert refs.split() == [dest.encode(), tip]
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_pattern_conflict(r, reserved):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.push', '+refs/heads/*:release-*')
+    tag = 'refs/tags/release-main'
+    if not reserved:
+        r.setup('push', '-q', '../peer', 'main:refs/heads/release-main', 'main:'+tag)
+    before = r.setup('-C', '../peer', 'for-each-ref')
+    r.setup('tag', 'v1')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ntouch sent\n').chmod(0o755)
+    earlier = ['v1:'+tag] if reserved else []
+    yield step('push', '--porcelain', 'origin', *earlier, 'main')
+    assert not (r.root/'ran').exists() and not (r.root/'../peer/sent').exists()
+    assert r.setup('-C', '../peer', 'for-each-ref') == before
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_prune_overlap(r, mode):
     upstream_peer(r)
     r.setup('config', '--unset-all', 'remote.origin.fetch')
@@ -11642,6 +11758,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.optional-blob': lambda r: push_optional_base(r, False),
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
+         'push.pattern-capture-all': lambda r: push_pattern_capture(r, 'all'),
+         'push.pattern-capture-partial': lambda r: push_pattern_capture(r, 'partial'),
+         'push.pattern-capture-suffix': lambda r: push_pattern_capture(r, 'suffix'),
+         'push.pattern-capture-configured': lambda r: push_pattern_capture(r, 'configured'),
+         'push.pattern-capture-single': lambda r: push_pattern_capture(r, 'single'),
+         'push.pattern-capture-prune': lambda r: push_pattern_capture(r, 'prune'),
+         'push.pattern-capture-mirror': lambda r: push_pattern_capture(r, 'mirror'),
+         'push.pattern-capture-exclude': lambda r: push_pattern_capture(r, 'exclude'),
+         'push.pattern-capture-protect': lambda r: push_pattern_capture(r, 'protect'),
+         'push.pattern-capture-atomic': lambda r: push_pattern_capture(r, 'atomic'),
+         'push.pattern-capture-lease': lambda r: push_pattern_capture(r, 'lease'),
+         'push.pattern-capture-dry': lambda r: push_pattern_capture(r, 'dry'),
+         'push.pattern-capture-veto': lambda r: push_pattern_capture(r, 'veto'),
+         'send-pack.pattern-capture': lambda r: push_pattern_capture(r, 'plumbing'),
+         'push.pattern-operand-short': lambda r: push_pattern_operand(r, 'short'),
+         'push.pattern-operand-existing': lambda r: push_pattern_operand(r, 'existing'),
+         'push.pattern-operand-tag': lambda r: push_pattern_operand(r, 'tag'),
+         'push.pattern-operand-identity': lambda r: push_pattern_operand(r, 'identity'),
+         'push.pattern-operand-exact': lambda r: push_pattern_operand(r, 'exact'),
+         'push.pattern-operand-ambiguous': lambda r: push_pattern_conflict(r, False),
+         'push.pattern-operand-reserved': lambda r: push_pattern_conflict(r, True),
          'push.prune-overlap-second': lambda r: push_prune_overlap(r, 'second'),
          'push.prune-overlap-matching': lambda r: push_prune_overlap(r, 'matching'),
          'push.prune-overlap-duplicate': lambda r: push_prune_overlap(r, 'duplicate'),

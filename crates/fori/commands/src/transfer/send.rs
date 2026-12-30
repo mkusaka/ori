@@ -76,9 +76,14 @@ impl<'a> Patterns<'a> {
     }
 
     pub(crate) fn check_prune(&self) -> Result<()> {
+        // A wildcard may carry the namespace itself, as in *:*-copy.
         if self.maps.iter().any(|spec| {
-            spec.destination != Some(spec.source)
-                && (!spec.source.starts_with(b"refs/") || !spec.destination.is_some_and(|d| d.starts_with(b"refs/")))
+            let dst = spec.destination.unwrap_or(spec.source);
+            if dst == spec.source || spec.source.starts_with(b"refs/") && dst.starts_with(b"refs/") {
+                return false;
+            }
+            let prefix = spec.source.split(|&b| b == b'*').next().unwrap_or_default();
+            !b"refs/".starts_with(prefix) || dst.strip_prefix(prefix).is_none_or(|tail| !tail.starts_with(b"*"))
         }) {
             return Err(Error::unsupported("unqualified prune pattern"));
         }
@@ -87,6 +92,16 @@ impl<'a> Patterns<'a> {
 
     pub(crate) fn excluded(&self, name: &[u8]) -> bool {
         self.excluded_names.contains(name) || self.excluded_patterns.iter().any(|p| p.matches(name))
+    }
+
+    fn substitute(spec: Spec<'_>, name: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        spec.expand_pattern(name, out)?;
+        if !out.starts_with(b"refs/") {
+            return Err(Error::unsupported("push pattern expands outside refs/"));
+        }
+        RefName::qualified(out)?;
+        Ok(())
     }
 
     fn reverse_sources(&self, dest: &[u8], sources: &mut Vec<Vec<u8>>) -> Result<()> {
@@ -100,7 +115,9 @@ impl<'a> Patterns<'a> {
                 if spec.matches(dest) {
                     sources.push(dest.to_vec());
                 }
-            } else if let Some(source) = reverse.mapped(dest)? {
+            } else if reverse.matches(dest) {
+                let mut source = Vec::new();
+                Self::substitute(reverse, dest, &mut source)?;
                 sources.push(source);
             }
         }
@@ -121,7 +138,7 @@ impl<'a> Patterns<'a> {
                     out.clear();
                     out.extend_from_slice(name);
                 } else {
-                    spec.expand(name, out)?;
+                    Self::substitute(spec, name, out)?;
                 }
                 return Ok(Some((spec.mode, false)));
             }
@@ -227,27 +244,23 @@ impl<H: HashKind> Plan<H> {
 
     // builtin/push.c:refspec_append_mapped. Explicit source-only names
     // select a single mapping, never all branches matching that wildcard.
-    fn remap(&mut self, index: usize, configured: &[&[u8]], ctx: &Context<'_>) -> Result<()> {
-        let Some(row) = self.rows.get(index) else { return Ok(()) };
-        let name = self.name(&row.source)?;
+    fn remap(name: &[u8], configured: &[&[u8]], ctx: &Context<'_>) -> Result<Option<(Vec<u8>, bool)>> {
         if !name.starts_with(b"refs/") {
-            return Ok(());
+            return Ok(None);
         }
-        let mut destination = Vec::new();
-        let mut force = false;
         for raw in configured {
             if !raw.contains(&b':') || matches!(*raw, b":" | b"+:") {
                 continue;
             }
             let spec = Spec::fetch(raw)?;
             if spec.matches(name) && spec.destination.is_some() {
-                spec.expand(name, &mut destination)?;
-                force = spec.mode == Mode::Force;
-                break;
+                let mut destination = Vec::new();
+                spec.expand_pattern(name, &mut destination)?;
+                RefName::new(&destination)?;
+                return Ok(Some((destination, spec.mode == Mode::Force)));
             }
         }
-        if destination.is_empty()
-            && matches!(ctx.repo.config.get("push.default"), Some(b"upstream" | b"tracking"))
+        if matches!(ctx.repo.config.get("push.default"), Some(b"upstream" | b"tracking"))
             && let Some(branch) = name.strip_prefix(b"refs/heads/")
             // Git remote.c:set_merge discards merge entries without a remote.
             && ctx.repo.config.branch_values(branch, b".remote").next().is_some()
@@ -256,19 +269,11 @@ impl<H: HashKind> Plan<H> {
             if let Some(target) = targets.next()
                 && targets.next().is_none()
             {
-                destination.extend_from_slice(target);
+                RefName::qualified(target)?;
+                return Ok(Some((target.to_vec(), false)));
             }
         }
-        if destination.is_empty() {
-            return Ok(());
-        }
-        RefName::qualified(&destination)?;
-        let start = self.names.len();
-        self.names.extend_from_slice(&destination);
-        let row = self.rows.get_mut(index).ok_or_else(|| Error::invalid("missing push row"))?;
-        row.dest = start..self.names.len();
-        row.force |= force;
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn mirror(
@@ -585,7 +590,13 @@ impl<H: HashKind> Plan<H> {
         if dst.is_none() && (!live()? || terminal.is_some() && !base.starts_with(b"refs/heads/")) {
             return Err(Error::invalid(format!("{} cannot be resolved to branch", String::from_utf8_lossy(source))));
         }
-        let dst = dst.unwrap_or(base);
+        // A configured mapping for a single operand becomes an explicit
+        // refspec: resolve its destination against the peer, not as a fetch.
+        let mapped = match remap {
+            Some(configured) => Self::remap(source, configured, ctx)?,
+            None => None,
+        };
+        let dst = mapped.as_ref().map_or(dst.unwrap_or(base), |(name, _)| name.as_slice());
         let target = match ref_match(dst, |name| {
             Ok((remote.contains_key(name) || self.claimed.contains(name)).then_some(()))
         })? {
@@ -608,10 +619,7 @@ impl<H: HashKind> Plan<H> {
             }
         };
         let index = self.rows.len();
-        self.add(source, &target, id, force)?;
-        if let Some(configured) = remap {
-            self.remap(index, configured, ctx)?;
-        }
+        self.add(source, &target, id, force || mapped.is_some_and(|(_, forced)| forced))?;
         // A later shorthand can name a destination introduced by this command.
         let name = &self.names[self.rows[index].dest.clone()];
         if !self.claimed.insert(name.to_vec()) {

@@ -4,6 +4,32 @@ use fori_net::session::push::Update;
 use std::{collections::HashMap, fs};
 
 #[test]
+fn push_patterns_preserve_captured_namespaces() -> Result<(), Box<dyn std::error::Error>> {
+    let src = b"refs/heads/a/b";
+    let mut out = Vec::new();
+    for pattern in [b"*:*-copy".as_slice(), b"ref*:ref*-copy", b"refs/*:refs/*-copy"] {
+        let mut patterns = Patterns::default();
+        patterns.parse::<Sha1>(pattern)?;
+        patterns.check_prune()?;
+        assert!(patterns.mapping(src, &mut out)?.is_some());
+        assert_eq!(out, b"refs/heads/a/b-copy");
+        let mut inverse = Vec::new();
+        patterns.reverse_sources(&out, &mut inverse)?;
+        assert_eq!(inverse, [src.to_vec()]);
+    }
+    for pattern in [b"refs/heads/*:tags/*".as_slice(), b"refs/heads/*:*", b"refs/heads/*:heads/*"] {
+        let mut patterns = Patterns::default();
+        patterns.parse::<Sha1>(pattern)?;
+        assert!(patterns.check_prune().is_err());
+        assert!(patterns.mapping(src, &mut out).is_err());
+    }
+    let mut invalid = Patterns::default();
+    invalid.parse::<Sha1>(b"*main:*")?;
+    assert!(invalid.mapping(b"refs/heads/main", &mut out).is_err());
+    Ok(())
+}
+
+#[test]
 fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-push-absence-{}", std::process::id()));
     fs::create_dir(&root)?;

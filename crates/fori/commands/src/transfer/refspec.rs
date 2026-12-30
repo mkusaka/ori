@@ -150,6 +150,14 @@ impl<'a> Spec<'a> {
                 out.extend_from_slice(b"refs/heads/");
             }
         }
+        self.expand_pattern(name, out)?;
+        RefName::qualified(out)?;
+        Ok(())
+    }
+
+    /// Append the literal substitution. Only fetch supplies a default namespace.
+    pub(crate) fn expand_pattern(self, name: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let dst = self.destination.ok_or_else(|| Error::invalid("missing refspec destination"))?;
         if let Some((left, right)) = parts(dst) {
             let middle = capture(self.source, name).ok_or_else(|| Error::invalid("source does not match refspec"))?;
             out.extend_from_slice(left);
@@ -158,7 +166,6 @@ impl<'a> Spec<'a> {
         } else {
             out.extend_from_slice(dst);
         }
-        RefName::qualified(out)?;
         Ok(())
     }
 }
@@ -174,6 +181,12 @@ mod tests {
         spec.expand(b"refs/heads/t-a/b-dev", &mut out)?;
         assert_eq!(out, b"refs/remotes/up/a/b");
         assert!(spec.expand(b"refs/heads/t-.bad-dev", &mut out).is_err());
+        let short = Spec::fetch(b"refs/heads/*:tags/*")?;
+        short.expand(b"refs/heads/a/b", &mut out)?;
+        assert_eq!(out, b"refs/tags/a/b");
+        out.clear();
+        short.expand_pattern(b"refs/heads/a/b", &mut out)?;
+        assert_eq!(out, b"tags/a/b");
         assert!(Spec::fetch(b"^refs/heads/private/*")?.matches(b"refs/heads/private/x"));
         for spec in [b"^".as_slice(), b"^a:", b"*:main", b"main:*", b"a*:b**", b"a:../x", b"refs/*"] {
             assert!(Spec::fetch(spec).is_err());
