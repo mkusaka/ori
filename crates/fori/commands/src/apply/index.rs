@@ -6,54 +6,183 @@ use crate::{
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_odb::{ObjectStore, Prefix};
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
 
-pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patches: &[Patch<'_>]) -> Result<()> {
-    let store = ctx.objects::<H>()?;
-    let edits = ancestor_entries(ctx, &store, patches)?;
-    let Some(path) = path else {
-        let trees = SparseTrees::new(&store);
-        let encoded = mail_index(&trees, &edits)?;
-        trees.commit()?;
-        return crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &encoded);
+pub(super) fn save_mail_ancestor<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    patches: &[Patch<'_>],
+) -> Result<()> {
+    let edits = ancestor_entries(ctx, store, None, patches)?;
+    let trees = SparseTrees::new(store);
+    let encoded = mail_index(&trees, &edits)?;
+    trees.commit()?;
+    crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &encoded)
+}
+
+pub(super) fn ancestor(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
+    lock.write_all(bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
+    sync_ancestor(ctx, lock.file(), path)?;
+    lock.commit()
+}
+
+fn sync_ancestor(ctx: &Context<'_>, file: &std::fs::File, path: &Path) -> Result<()> {
+    let storage = ctx.storage()?;
+    if storage.fsync_index {
+        fori_core::fsync_with(file, storage.fsync_method).map_err(|e| Error::io("sync ancestor index", path, e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_ancestor<H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    opts: &Options,
+    patches: &[Patch<'_>],
+) -> Result<()> {
+    let Some(name) = &opts.ancestor else { return Ok(()) };
+    let path = name.as_bytes();
+    fori_core::RepoPath::new(path)?;
+    if ctx.repo.layout.worktree.as_ref() != Some(&ctx.cwd)
+        || !opts.prefix.is_empty()
+        || path.contains(&b'/')
+        || base.index.has_sparse_directories()
+        || ctx.repo.layout.index_file.parent() == Some(&ctx.cwd)
+    {
+        return Err(Error::unsupported("combined ancestor requires an ordinary index and a worktree root filename"));
+    }
+    let mut lock = name.clone();
+    lock.push(".lock");
+    for leaf in [path, lock.as_bytes()] {
+        if patches
+            .iter()
+            .flat_map(Patch::paths)
+            .any(|p| p.split(|&b| b == b'/').next().is_some_and(|part| part.eq_ignore_ascii_case(leaf)))
+            || base.index.cursor().get(leaf, 0)?.is_some()
+        {
+            return Err(Error::unsupported("ancestor overlaps patch or index entry"));
+        }
+    }
+    if files::leaf(&ctx.cwd, path)?.is_some() {
+        return Err(Error::unsupported("combined ancestor requires a new file"));
+    }
+    if opts.apply && opts.target != Target::Worktree && patches.iter().any(|p| p.rename && p.index.is_none()) {
+        return Err(Error::unsupported("indexed rename without explicit ancestor id"));
+    }
+    Ok(())
+}
+
+// A peer can create the destination while the primary patch is being published.
+pub(super) struct PendingAncestor {
+    path: PathBuf,
+    lock: Option<fori_core::ClosedTemp>,
+    written: std::fs::Metadata,
+}
+impl PendingAncestor {
+    pub(super) fn stage(ctx: &Context<'_>, path: PathBuf, bytes: &[u8]) -> Result<Self> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let mut lock = fori_core::TempFile::create(name.into(), fori_core::FileMode::Normal)?;
+        lock.write_all(bytes).map_err(|e| Error::io("write ancestor index", &path, e))?;
+        sync_ancestor(ctx, lock.file(), &path)?;
+        let written = lock.file().metadata().map_err(|e| Error::io("stat ancestor lock", lock.path(), e))?;
+        Ok(Self { path, lock: Some(lock.close()?), written })
+    }
+    fn checked_lock(&mut self) -> Result<fori_core::ClosedTemp> {
+        let lock = self.lock.take().ok_or_else(|| Error::invalid("missing ancestor lock"))?;
+        let now = match std::fs::symlink_metadata(lock.path()) {
+            Ok(now) => now,
+            Err(e) => {
+                let error = Error::io("stat ancestor lock", lock.path(), e);
+                lock.keep();
+                return Err(error);
+            }
+        };
+        let old = &self.written;
+        if now.dev() != old.dev()
+            || now.ino() != old.ino()
+            || now.nlink() != 1
+            || now.len() != old.len()
+            || now.ctime() != old.ctime()
+            || now.ctime_nsec() != old.ctime_nsec()
+        {
+            // Even an in-place edit retains our inode, so disarm ordinary lock cleanup.
+            lock.keep();
+            return Err(Error::invalid("ancestor lock changed during apply"));
+        }
+        Ok(lock)
+    }
+    pub(super) fn publish(mut self) -> Result<()> {
+        self.checked_lock()?.persist_new(&self.path)
+    }
+}
+
+impl Drop for PendingAncestor {
+    fn drop(&mut self) {
+        // A failed primary write must not discard a peer's in-place edit either.
+        if self.lock.is_some() {
+            let _ = self.checked_lock();
+        }
+    }
+}
+
+pub(super) fn ancestor_image<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: Option<&Snapshot<H>>,
+    patches: &[Patch<'_>],
+) -> Result<Option<Vec<u8>>> {
+    let edits = match ancestor_entries(ctx, store, base, patches) {
+        Ok(edits) => edits,
+        Err(e) => {
+            let fori_core::Reason::Invalid(message) = e.reason() else { return Err(e) };
+            eprintln!("error: {message}");
+            return Ok(None);
+        }
     };
     let mut bytes = Vec::new();
     fori_index::Index::<H>::empty().splice(&edits, &Default::default())?.write(None, &mut bytes)?;
-    let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
-    lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
-    lock.commit()
+    Ok(Some(bytes))
 }
 
 fn ancestor_entries<'a, H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
+    base: Option<&Snapshot<H>>,
     patches: &'a [Patch<'_>],
 ) -> Result<Vec<fori_index::Edit<'a, H>>> {
-    use fori_index::Index;
     let mut entries = std::collections::BTreeMap::new();
-    let mut operand = None;
+    let mut fallback = None;
     for patch in patches {
-        // Each new input replaces the fake ancestor. Validate the previous
-        // image without publishing it ahead of a possible later refusal.
-        if operand.replace(patch.input).is_some_and(|prior| !std::ptr::eq(prior, patch.input)) {
-            Index::<H>::empty().splice(&entries.into_values().collect::<Vec<_>>(), &Default::default())?;
-            entries = std::collections::BTreeMap::new();
-        }
         let Some(name) = patch.old.as_deref() else { continue };
         let mode = patch.before.unwrap_or(0o100644);
         let id = if patch.gitlink() {
             patch.link_id::<H>(true)?
         } else if let Some((prefix, _)) = patch.index {
-            ancestor_blob(store, prefix)?
+            ancestor_blob(store, prefix, name)?
         } else if patch.hunks.is_empty() && patch.binary.is_none() {
-            Snapshot::<H>::read(&ctx.repo.layout.index_file)?
+            if base.is_none() && fallback.is_none() {
+                fallback = Some(Snapshot::<H>::read(&ctx.repo.layout.index_file)?);
+            }
+            let image = base.or(fallback.as_ref()).ok_or_else(|| Error::corrupt("missing ancestor index"))?;
+            image
                 .index
                 .cursor()
                 .get(name, 0)?
-                .ok_or_else(|| Error::invalid("missing mode change preimage"))?
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "mode change for {}, which is not in current HEAD",
+                        String::from_utf8_lossy(name)
+                    ))
+                })?
                 .id
         } else {
-            return Err(Error::invalid("missing patch preimage"));
+            return Err(missing_preimage(name));
         };
         if entries.insert(name, mail_entry(name, id, mode)).is_some() {
             return Err(Error::unsupported("duplicate ancestor path"));
@@ -62,11 +191,15 @@ fn ancestor_entries<'a, H: HashKind>(
     Ok(entries.into_values().collect())
 }
 
-fn ancestor_blob<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8]) -> Result<Id<H>> {
+fn missing_preimage(name: &[u8]) -> Error {
+    Error::invalid(format!("sha1 information is lacking or useless ({}).", String::from_utf8_lossy(name)))
+}
+
+fn ancestor_blob<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8], name: &[u8]) -> Result<Id<H>> {
     match store.find_prefix(prefix)? {
         Prefix::One(id) if store.header(&id)?.0 == ObjectKind::Blob => Ok(id),
         Prefix::One(_) => Err(Error::invalid("expected blob preimage")),
-        Prefix::None => Err(Error::invalid("unknown patch preimage")),
+        Prefix::None => Err(missing_preimage(name)),
         Prefix::Ambiguous => {
             let mut blob = None;
             for id in crate::revision::ambiguity::candidates(store, prefix)? {
@@ -693,7 +826,7 @@ pub(super) fn publish<H: HashKind>(
     // Git builds both patch-only trees even if the merge is clean or a no-op.
     let reconstruct = opts.mail_subject.is_some()
         && patches.iter().all(|p| !p.gitlink() && (p.old.is_none() || p.old == p.new && p.index.is_some()));
-    let ancestor = reconstruct.then(|| ancestor_entries(ctx, store, patches)).transpose()?;
+    let ancestor = reconstruct.then(|| ancestor_entries(ctx, store, None, patches)).transpose()?;
     if reconstruct {
         // Identical paths have no checkout edit but still belong to the incoming tree.
         let changed: std::collections::HashSet<_> = changes.iter().map(|c| c.name.as_slice()).collect();
