@@ -4,6 +4,40 @@ A failed job with no failed step is **not** a passing comparison. Keep the
 run red until all required results have been collected. Do not retry a test
 failure merely because another job lost contact.
 
+## Reconcile queue snapshots before counting demand
+
+A saved jobs response can still say `queued` after the run finished or was
+cancelled. Use the latest saved run listing and existing per-run cache:
+
+```sh
+python3 crates/fori/ci/runner_status.py --queue runs.json
+```
+
+`runs.json` is an array in `gh run list --json` format with `databaseId`,
+`headSha`, `workflowName`, `headBranch`, `status` and `conclusion`. Include
+`attempt` when available. Put each jobs response at `RUN_ID/jobs.json`
+beside the listing. Use one listing, not overlapping pages. Run and head
+must match exactly. A listing without attempt numbers cannot rule out a
+later rerun, even when each jobs file contains only one attempt.
+
+- `reconcile` excludes open job rows for terminal runs. An active run with
+  no assignments but matching entries in `RUN_ID/artifacts.json` also needs
+  review: the files may come from different observations or attempts. No
+  artifact proves a job verdict. `excluded-open` counts the omitted rows.
+- `no-open-snapshot` means an active run has no observed open jobs. Check
+  concurrency and downstream fan-out before inferring idle capacity.
+- Within each label set, `waiting` counts queued jobs without runner IDs;
+  `oldest-created` is a queue candidate, **not** a measured wait. Other
+  unassigned states stay separate. `progress` requires an assignment, start
+  and successful step; `assigned` lacks that evidence. Neither establishes
+  current occupancy. One run can mix queued and executing jobs.
+
+These counts cover only the supplied listing, not a synchronized fleet
+sample. Exit 1 flags active runs or inconsistent observations. Exit 0 means
+no open queue to investigate in this view, **not** that tests passed.
+Cancelled runs may have no jobs. Invalid inputs exit 2. Use the job-based
+modes separately for verdicts and elapsed time. Never retry from this view.
+
 ## Check the existing evidence first
 
 Use one complete Actions jobs response per run and attempt. Reuse saved

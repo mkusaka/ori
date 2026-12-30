@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from runner_status import classify, delay_for, inspect, job_times, native_times, peak
+from runner_status import classify, delay_for, inspect, job_times, native_times, peak, queue_report
 
 
 START = '2026-01-01T01:00:00Z'
@@ -15,6 +15,82 @@ OPEN = dict(started_at=START, completed_at=None, conclusion=None)
 JOB = dict(id=1, run_id=2, run_attempt=1, name='trial', labels=['linux'], runner_id=3,
            status='completed', conclusion='failure', created_at=START,
            started_at=START, completed_at=END, steps=[OPEN])
+
+
+class Queue(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.listing = Path(tmp.name) / 'runs.json'
+        self.run_info = dict(databaseId=2, workflowName='checks', headBranch='main',
+                             headSha='a' * 40, status='queued', conclusion='')
+        self.job = dict(JOB, head_sha=self.run_info['headSha'], runner_id=0, status='queued',
+                        started_at=END, completed_at=None, conclusion=None, steps=[])
+        self.source = self.listing.parent / '2/jobs.json'
+        self.source.parent.mkdir()
+
+    def report(self, jobs, *runs, count=None):
+        self.listing.write_text(json.dumps(runs or [self.run_info]))
+        if jobs is not None:
+            self.source.write_text(json.dumps(dict(jobs=jobs, total_count=len(jobs) if count is None else count)))
+        with redirect_stdout(StringIO()) as output:
+            status = queue_report(self.listing)
+        return status, output.getvalue()
+
+    def test_pool_counts_do_not_treat_synthetic_starts_as_pickups(self):
+        live = dict(self.job, runner_id=5, status='in_progress')
+        jobs = [dict(self.job, id=6, created_at=END), self.job, dict(live, id=3),
+                dict(live, id=4, steps=[dict(conclusion='success')]),
+                dict(self.job, id=5, labels=['mac'], status='waiting')]
+        code, text = self.report(jobs)
+        self.assertEqual(code, 1)
+        self.assertIn("pool linux {'waiting': 2, 'assigned': 1, 'progress': 1}", text)
+        self.assertIn(f'oldest-created={START} run=2 job=1', text)
+        self.assertIn("pool mac {'unassigned': 1}", text)
+
+    def test_terminal_runs_do_not_consume_slots_even_if_jobs_look_live(self):
+        for verdict in ('cancelled', 'failure', 'success'):
+            run = dict(self.run_info, status='completed', conclusion=verdict)
+            code, text = self.report([self.job, dict(self.job, id=7, runner_id=4)], run)
+            self.assertEqual(code, 1)
+            self.assertIn('reconcile open=2', text)
+            self.assertNotIn('pool ', text)
+            closed = dict(self.job, status='completed', conclusion=verdict)
+            self.assertEqual(self.report([closed], run)[0], 0)
+
+    def test_missing_or_empty_job_list_is_not_proof_of_idle_capacity(self):
+        self.assertIn('no open jobs observed', self.report(None)[1])
+        self.assertEqual(self.report([])[0], 1)
+        cancelled = dict(self.run_info, status='completed', conclusion='cancelled')
+        self.assertEqual(self.report([], cancelled)[0], 0)
+        self.assertEqual(self.report([], dict(cancelled, conclusion='success'))[0], 1)
+
+    def test_artifacts_without_any_assigned_jobs_need_reconciliation(self):
+        manifest = self.source.with_name('artifacts.json')
+        for number in (2, 3):
+            artifact = dict(workflow_run=dict(id=number, head_sha=self.job['head_sha']))
+            manifest.write_text(json.dumps(dict(artifacts=[artifact])))
+            if number == 2:
+                code, text = self.report([self.job])
+                self.assertEqual(code, 1)
+                self.assertIn('artifacts without assignments', text)
+                self.assertNotIn('pool ', text)
+            else:
+                with self.assertRaisesRegex(ValueError, 'artifact run'):
+                    self.report([self.job])
+
+    def test_refuse_wrong_snapshot_or_ambiguous_identity(self):
+        with self.assertRaisesRegex(ValueError, 'duplicate run'):
+            self.report([self.job], self.run_info, self.run_info)
+        with self.assertRaisesRegex(ValueError, 'duplicate job'):
+            self.report([self.job, self.job])
+        with self.assertRaisesRegex(ValueError, 'incomplete jobs'):
+            self.report([self.job], count=2)
+        with self.assertRaisesRegex(ValueError, 'attempt mismatch'):
+            self.report([self.job], dict(self.run_info, attempt=2))
+        for bad in (dict(head_sha='b' * 40), dict(run_id=9), dict(run_attempt=2), dict(created_at='bad')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.report([self.job, dict(self.job, id=3, **bad)])
 
 
 class Timings(unittest.TestCase):

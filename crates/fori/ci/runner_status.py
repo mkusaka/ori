@@ -245,6 +245,102 @@ def stagger_report(batches, limit):
           f'span={max(end for _, end in original):g}s->{max(end for _, end in placed):g}s')
 
 
+def saved_jobs(path, seen):
+    data = json.loads(path.read_text())
+    if data['total_count'] != len(data['jobs']):
+        raise ValueError(f'{path}: incomplete jobs response')
+    for job in data['jobs']:
+        if job['id'] in seen:
+            raise ValueError(f"duplicate job {job['id']}")
+        seen.add(job['id'])
+    return data['jobs']
+
+
+def queue_report(path):
+    """Reconcile a saved run listing with adjacent RUN_ID/jobs.json snapshots."""
+    runs = json.loads(path.read_text())
+    if not isinstance(runs, list) or not runs:
+        raise ValueError('need a nonempty run list')
+    seen_runs, seen_jobs = set(), set()
+    pools = {}
+    oldest = {}
+    totals = Counter()
+    for run in runs:
+        number = run['databaseId']
+        if type(number) is not int or number <= 0 or number in seen_runs:
+            raise ValueError(f'invalid or duplicate run {number}')
+        seen_runs.add(number)
+        head = run['headSha']
+        closed = run['status'] == 'completed'
+        if not isinstance(head, str) or not head or closed != bool(run['conclusion']):
+            raise ValueError(f'{number}: missing head or inconsistent run status')
+        source = path.parent / str(number) / 'jobs.json'
+        jobs = saved_jobs(source, seen_jobs) if source.is_file() else []
+        attempts = {j['run_attempt'] for j in jobs}
+        if any(j['run_id'] != number or j['head_sha'] != head for j in jobs):
+            raise ValueError(f'{number}: run or head mismatch')
+        if (any(type(n) is not int or n < 1 for n in attempts) or len(attempts) > 1
+                or (attempts and 'attempt' in run and run['attempt'] not in attempts)):
+            raise ValueError(f'{number}: attempt mismatch')
+        pending = [j for j in jobs if j['status'] != 'completed']
+        label = f"run {number} head={head} {run['workflowName']} {run['headBranch']}"
+        if closed:
+            # A completed run cannot still need a machine on that attempt.
+            # A rerun can also make the listing older than the jobs snapshot.
+            totals['terminal'] += 1
+            if run['conclusion'] == 'cancelled':
+                totals['cancelled'] += 1
+            if pending or (not jobs and run['conclusion'] != 'cancelled'):
+                totals['reconcile'] += 1
+                totals['excluded-open'] += len(pending)
+                print(label, run['conclusion'], 'reconcile', f'open={len(pending)} jobs={len(jobs)}')
+            continue
+        totals['active'] += 1
+        if not pending:
+            totals['no-open-snapshot'] += 1
+            print(label, run['status'], 'no open jobs observed', f'jobs={len(jobs)}')
+            continue
+        # Artifacts can outlive a rerun. Don't promote them to job verdicts,
+        # but flag an apparently untouched queue when outputs already exist.
+        manifest = source.with_name('artifacts.json')
+        if not any(j.get('runner_id') for j in jobs) and manifest.is_file():
+            artifacts = json.loads(manifest.read_text())['artifacts']
+            if any(a['workflow_run']['id'] != number or a['workflow_run']['head_sha'] != head
+                   for a in artifacts):
+                raise ValueError(f'{number}: artifact run or head mismatch')
+            if artifacts:
+                totals['reconcile'] += 1
+                totals['excluded-open'] += len(pending)
+                print(label, 'reconcile: artifacts without assignments', len(artifacts))
+                continue
+        states = Counter()
+        for job in pending:
+            pool = ','.join(sorted(job['labels'])) or 'unlabeled'
+            if job.get('runner_id'):
+                progress = job.get('started_at') and any(s['conclusion'] == 'success' for s in job['steps'])
+                state = 'progress' if progress else 'assigned'
+            elif job['status'] == 'queued':
+                state = 'waiting'
+                created = job['created_at']
+                if not isinstance(created, str) or len(created) != 20 or not created.endswith('Z'):
+                    raise ValueError(f"{job['id']}: expected UTC creation timestamp")
+                candidate = datetime.strptime(created, '%Y-%m-%dT%H:%M:%SZ'), number, job['id']
+                oldest[pool] = min(candidate, oldest.get(pool, candidate))
+            else:
+                state = 'unassigned'
+            states[state] += 1
+            pools.setdefault(pool, Counter())[state] += 1
+        print(label, run['status'], dict(states))
+    for pool, states in sorted(pools.items()):
+        detail = ''
+        if pool in oldest:
+            created, number, job = oldest[pool]
+            detail = f'oldest-created={created.isoformat()}Z run={number} job={job}'
+        print('pool', pool, dict(states), detail)
+    print('snapshot', len(runs), 'runs', dict(totals))
+    return int(bool(totals['active'] or totals['reconcile']))
+
+
 def inspect(paths, *, timings=False, stagger=None):
     seen = set()
     pools = {}
@@ -252,14 +348,9 @@ def inspect(paths, *, timings=False, stagger=None):
     batches = []
     review = False
     for path in paths:
-        data = json.loads(path.read_text())
-        if data['total_count'] != len(data['jobs']):
-            raise ValueError(f'{path}: incomplete jobs response')
+        snapshot = saved_jobs(path, seen)
         states = Counter()
-        for job in data['jobs']:
-            if job['id'] in seen:
-                raise ValueError(f"duplicate job {job['id']}")
-            seen.add(job['id'])
+        for job in snapshot:
             state = classify(job)
             if state == 'skipped':
                 continue
@@ -278,7 +369,7 @@ def inspect(paths, *, timings=False, stagger=None):
             if job['completed_at']:
                 pools.setdefault(label, []).append((job['started_at'], job['completed_at']))
         if timings or stagger is not None:
-            jobs = [j for j in data['jobs'] if j['conclusion'] != 'skipped']
+            jobs = [j for j in snapshot if j['conclusion'] != 'skipped']
             if len({(j['run_id'], j['run_attempt']) for j in jobs}) > 1:
                 raise ValueError(f'{path}: use one run attempt per timing snapshot')
             if stagger is not None:
@@ -306,13 +397,19 @@ def inspect(paths, *, timings=False, stagger=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--queue', action='store_true', help='reconcile one run list with saved job snapshots')
     parser.add_argument('--timings', action='store_true', help='show job and step seconds and combined peak')
     parser.add_argument('--stagger', type=int, metavar='LIMIT',
                         help='model delaying whole runs in input priority order to fit LIMIT machines')
     parser.add_argument('paths', type=Path, nargs='+')
     args = parser.parse_args()
     try:
-        result = inspect(args.paths, timings=args.timings, stagger=args.stagger)
-    except ValueError as error:
+        if args.queue:
+            if len(args.paths) != 1 or args.timings or args.stagger is not None:
+                parser.error('--queue requires one run list without --timings or --stagger')
+            result = queue_report(args.paths[0])
+        else:
+            result = inspect(args.paths, timings=args.timings, stagger=args.stagger)
+    except (ValueError, KeyError, TypeError, OSError) as error:
         parser.error(str(error))
     raise SystemExit(result)
