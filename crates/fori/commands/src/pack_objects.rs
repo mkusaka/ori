@@ -1024,6 +1024,70 @@ fn already_protected<H: HashKind>(
     Ok(false)
 }
 
+// Keep both the argument order and a membership table for bulk index scans.
+struct RootQueries<H: HashKind> {
+    ids: Vec<Id<H>>,
+    unique: HashSet<Id<H>>,
+}
+
+impl<H: HashKind> RootQueries<H> {
+    fn new(roots: impl Iterator<Item = Id<H>>) -> Self {
+        let mut unique = HashSet::new();
+        let ids = roots.filter(|id| unique.insert(*id)).collect();
+        Self { ids, unique }
+    }
+
+    fn visit(&self, index: &fori_odb::PackIndex<H>, mut hit: impl FnMut(Id<H>)) -> Result<()> {
+        // Avoid a roots x packs scan for a long argument list.
+        if self.ids.len() <= index.count() / 16 {
+            for &id in &self.ids {
+                if index.find(&id)?.is_some() {
+                    hit(id);
+                }
+            }
+        } else {
+            for row in 0..index.count() {
+                let id = index.id(row)?;
+                if self.unique.contains(&id) {
+                    hit(id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Git searches every packed source before any loose source. A lookup in
+// an earlier store prevents promotion in all later stores, even on MIDX hits.
+fn packed_roots<H: HashKind>(
+    store: &ObjectStore<H>,
+    roots: &[Id<H>],
+    dirs: &[&std::path::Path],
+) -> Result<Vec<Vec<Id<H>>>> {
+    let queries = RootQueries::new(roots.iter().copied());
+    let positions: HashMap<_, _> = dirs.iter().copied().enumerate().map(|(i, dir)| (dir, i)).collect();
+    let mut owners = HashMap::new();
+    let mut collect = || {
+        owners.clear();
+        store.visit_pack_indexes(|dir, index| {
+            let &position = positions.get(dir).ok_or_else(|| Error::invalid("unknown pack directory"))?;
+            queries.visit(index, |id| {
+                owners.entry(id).or_insert(position);
+            })
+        })
+    };
+    if !collect()? && !collect()? {
+        return Err(Error::invalid("pack directory changed during selection"));
+    }
+    let mut grouped = vec![Vec::new(); dirs.len()];
+    for id in roots {
+        if let Some(&position) = owners.get(id) {
+            grouped[position].push(*id);
+        }
+    }
+    Ok(grouped)
+}
+
 // Git parses revision arguments before testing tree and commit boundaries.
 // A lookup outside the MIDX promotes its owner ahead of newer packs.
 fn promote_roots<H: HashKind>(
@@ -1034,33 +1098,16 @@ fn promote_roots<H: HashKind>(
     movable: &HashSet<Id<H>>,
     marked: &mut HashSet<Id<H>>,
 ) -> Result<()> {
-    let mut hits: HashMap<_, Vec<usize>> =
-        roots.iter().filter(|id| movable.contains(id)).map(|id| (*id, Vec::new())).collect();
-    if hits.is_empty() {
+    let mut queries = RootQueries::new(roots.iter().copied().filter(|id| movable.contains(id)));
+    if queries.ids.is_empty() {
         return Ok(());
     }
-    // Look up small requests directly; switch to a linear scan when the
-    // root list would cost more probes than the index has rows.
-    let mut unique = HashSet::new();
-    let queries: Vec<_> = roots.iter().filter(|id| hits.contains_key(id) && unique.insert(*id)).collect();
+    let mut hits: HashMap<_, Vec<usize>> = HashMap::new();
     for (slot, pack) in packs.iter().enumerate() {
-        let index = &pack.catalog;
-        if queries.len() <= index.count() / 16 {
-            for &root in &queries {
-                if index.find(root)?.is_some() {
-                    hits.entry(*root).or_default().push(slot);
-                }
-            }
-        } else {
-            for row in 0..index.count() {
-                if let Some(slots) = hits.get_mut(&index.id(row)?) {
-                    slots.push(slot);
-                }
-            }
-        }
+        queries.visit(&pack.catalog, |id| hits.entry(id).or_default().push(slot))?;
     }
     let mut rank = vec![0; packs.len()];
-    for (position, root) in queries.into_iter().enumerate() {
+    for (position, root) in queries.ids.iter().enumerate() {
         if let Some(slots) = hits.get(root)
             && let Some(&slot) = slots.iter().max_by_key(|&&slot| rank[slot])
         {
@@ -1088,7 +1135,7 @@ fn promote_roots<H: HashKind>(
     let mut repeat_budget = roots.len().saturating_mul(64);
     for (position, root) in roots.iter().enumerate() {
         let Some(slots) = hits.get(root) else { continue };
-        let first = unique.remove(root);
+        let first = queries.unique.remove(root);
         if !first {
             // Bound repeated probes over heavily duplicated packs. Keep the
             // previous decision if replay would require a quadratic scan.
@@ -1124,7 +1171,9 @@ fn marked_members<H: HashKind>(
     let mut skip_empty = false;
     // Apply the lowest priority copies first. A local pack beats any
     // alternate; within one directory the newest pack wins outside MIDX.
-    for dir in store.dirs().collect::<Vec<_>>().into_iter().rev() {
+    let dirs: Vec<_> = store.dirs().collect();
+    let mut grouped = None;
+    for (position, &dir) in dirs.iter().enumerate().rev() {
         let mut packs = midx_catalogs::<H>(&dir.join("pack"))?;
         packs.sort_by_key(|pack| pack.seconds());
         // Two complete ordinary empty packs occupy both supported encodings.
@@ -1176,7 +1225,13 @@ fn marked_members<H: HashKind>(
         let mut indexed = false;
         let ordinary = markers.iter().any(Option::is_none);
         let mixed = ordinary && markers.iter().any(Option::is_some);
-        let promote = mixed && !roots.is_empty() && Some(dir) == store.dirs().next();
+        // Only a mixed alternate can need cross-directory routing. The
+        // primary already searches its own packs, and receives pass no roots.
+        if mixed && position != 0 && !roots.is_empty() && grouped.is_none() {
+            grouped = Some(packed_roots(store, roots, &dirs)?);
+        }
+        let roots = grouped.as_ref().map_or(roots, |groups| groups[position].as_slice());
+        let promote = mixed && !roots.is_empty();
         // Only roots and possible marked rows need tracking. A large ordinary
         // MIDX must not require another in-memory copy of all its names.
         let mut movable = HashSet::new();

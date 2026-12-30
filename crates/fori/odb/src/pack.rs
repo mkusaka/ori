@@ -434,6 +434,29 @@ impl<H: HashKind> ObjectStore<H> {
         *self.packs.catalog.write().map_err(|_| invalid())? = None;
         Ok(())
     }
+    /// Visit non-temporary indexes in object-directory priority order for
+    /// selection only. Discard results on error or false (directory changed);
+    /// never infer ownership for retirement from an index hit.
+    pub fn visit_pack_indexes(&self, mut visit: impl FnMut(&std::path::Path, &Index<H>) -> Result<()>) -> Result<bool> {
+        let mut catalog = self.catalog(false)?;
+        if catalog.changed() {
+            catalog = self.catalog(true)?;
+        }
+        for slot in &catalog.indexes {
+            if super::temporary_pack(&slot.path) {
+                continue;
+            }
+            let dir = slot.path.parent().and_then(std::path::Path::parent).ok_or_else(invalid)?;
+            if let Some(index) = slot.loaded() {
+                visit(dir, index)?;
+            } else if let Some(index) = Index::open(slot.path.clone(), &slot.path.with_extension("idx"))? {
+                // Keep at most one additional paged index open across stores.
+                visit(dir, &index)?;
+            }
+        }
+        Ok(!catalog.changed())
+    }
+
     pub(super) fn indexes(&self, refresh: bool) -> Result<Catalog<H>> {
         let mut catalog = self.catalog(refresh)?;
         if catalog.complete.get().is_none() {

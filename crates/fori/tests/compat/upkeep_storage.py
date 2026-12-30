@@ -2340,6 +2340,103 @@ def check_promisor_mru(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_alternate_mru(repo, tool, case):
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    blob, tree, base, tip = mixed_chain(repo, 2)
+    left, right, other = [git('hash-object', '-w', '--stdin', data=bytes([i])).strip() for i in range(3)]
+    primary = repo.root / '.git/objects'
+    near, far = repo.root / 'near', repo.root / 'far'
+    for directory in (near, far):
+        (directory / 'pack').mkdir(parents=True)
+    mode = case.removeprefix('pack-borrowed-')
+    donors = []
+
+    def donor(directory, ids, marked=False):
+        name = git('pack-objects', str(directory / 'pack/pack'), '--window=0', data=b'\n'.join(ids) + b'\n')
+        path = directory / 'pack' / f'pack-{name.strip().decode()}.pack'
+        os.utime(path, (1500000000 + len(donors),) * 2)
+        if marked:
+            path.with_suffix('.promisor').write_bytes(b'peer\n')
+        donors.append(path)
+        return path
+
+    # One alternate owns the duplicated tree. A second store may intercept
+    # either the promoting root or the tree, independently of marker status.
+    plain = mode.endswith('-plain')
+    older = [tree, left, tip]
+    if mode.startswith('lookup'):
+        older.extend(git('hash-object', '-w', '--stdin', data=bytes([i])).strip() for i in range(3, 17))
+    donor(far, older, not plain)
+    preferred = donor(far, [tree, right], plain)
+    unrelated = donor(far, [other])
+    if mode.startswith(('local-', 'near-')):
+        home = primary if mode.startswith('local-') else near
+        donor(home, [tree if 'tree' in mode else left, blob], 'marked' in mode)
+    if mode == 'interleaved':
+        second = git('mktree', data=b'100644 blob ' + blob + b'\tsecond\n').strip()
+        donor(near, [other, second], True)
+        donor(near, [second, blob])
+        (primary / second[:2].decode() / second[2:].decode()).unlink()
+    for oid in (tree, left, right, other, tip):
+        path = Path(oid[:2].decode()) / oid[2:].decode()
+        if (mode == 'loose-tree' and oid == tree) or (mode == 'loose-hit' and oid == left):
+            continue
+        if mode in ('loose-near', 'loose-same') and oid == left:
+            target = near if mode == 'loose-near' else far
+            (target / path.parent).mkdir(exist_ok=True)
+            (primary / path).rename(target / path)
+        else:
+            (primary / path).unlink()
+    if mode == 'nested':
+        repo.write('.git/objects/info/alternates', b'../../near\n')
+        repo.write('near/info/alternates', b'../far\n')
+    else:
+        repo.write('.git/objects/info/alternates', b'../../near\n../../far\n')
+    if mode in ('midx', 'chain', 'disabled'):
+        flags = ['--incremental'] if mode == 'chain' else []
+        git('multi-pack-index', '--object-dir=far', 'write', '--preferred-pack=' + preferred.name, *flags)
+        if mode == 'disabled':
+            git('config', 'core.multiPackIndex', 'false')
+    elif mode == 'partial':
+        git('multi-pack-index', '--object-dir=far', 'write', '--stdin-packs',
+            data=unrelated.with_suffix('.idx').name.encode() + b'\n')
+    elif mode == 'near-midx':
+        git('multi-pack-index', '--object-dir=near', 'write')
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for root in (primary, near, far)
+                for p in root.rglob('*') if p.is_file()}
+
+    before = inventory()
+
+    def check(roots, expected):
+        got = pack_members(repo, tool, '--exclude-promisor-objects-best-effort', data=b'\n'.join(roots) + b'\n')
+        assert got == sorted(expected), (mode, roots, got, expected)
+
+    shadow = mode.startswith(('local-', 'near-'))
+    fixed = mode in ('midx', 'chain')
+    initial = [tree, blob] if not plain else []
+    hit = initial if shadow or fixed else ([tree, blob] if plain else [])
+    check([tree], initial)
+    check([left, tree], [left, *hit])
+    check([tree, left], [left, *hit])
+    if mode == 'interleaved':
+        check([second, tree], [tree, second, blob])
+        check([left, other, tree, second], [left, other])
+        check([left, other, tree, second, right, tree], [left, other, right, tree, blob])
+    elif plain:
+        check([tip], [tip, base, tree, blob])
+    elif fixed or mode in ('local-tree', 'near-tree'):
+        check([tip], [tip, tree, blob])
+    else:
+        check([tip], [tip])
+    check([tree], initial)
+    assert inventory() == before
+    git('fsck', '--full', '--strict')
+
+
 def check_pack_promisor_order(repo, tool):
     plain, marked, tree, blob = duplicate_tree(repo)
     flag = '--exclude-promisor-objects-best-effort'
@@ -7051,6 +7148,27 @@ def main():
                   'index-promisor-boundary',
                   'pack-best-effort',
                   'index-promisor-owner',
+                  'pack-borrowed-marked',
+                  'pack-borrowed-plain',
+                  'pack-borrowed-loose-hit',
+                  'pack-borrowed-loose-tree',
+                  'pack-borrowed-loose-near',
+                  'pack-borrowed-loose-same',
+                  'pack-borrowed-local-hit',
+                  'pack-borrowed-local-marked',
+                  'pack-borrowed-local-tree',
+                  'pack-borrowed-near-hit',
+                  'pack-borrowed-near-marked',
+                  'pack-borrowed-near-tree',
+                  'pack-borrowed-near-midx',
+                  'pack-borrowed-midx',
+                  'pack-borrowed-chain',
+                  'pack-borrowed-disabled',
+                  'pack-borrowed-partial',
+                  'pack-borrowed-nested',
+                  'pack-borrowed-interleaved',
+                  'pack-borrowed-lookup',
+                  'pack-borrowed-lookup-plain',
                   'pack-mru-marked',
                   'pack-mru-plain',
                   'pack-mru-commit',
@@ -7449,6 +7567,8 @@ def main():
                 check_pack_best_effort(repo, args.fori.resolve())
             elif case == 'index-promisor-owner':
                 check_index_promisor_owner(repo, args.fori.resolve())
+            elif case.startswith('pack-borrowed-'):
+                check_alternate_mru(repo, args.fori.resolve(), case)
             elif case.startswith('pack-mru-'):
                 check_promisor_mru(repo, args.fori.resolve(), case)
             elif case == 'pack-promisor-order':

@@ -103,6 +103,64 @@ fn alternate_boundary_does_not_require_a_readable_seventh_link() -> Test {
 }
 
 #[test]
+fn pack_selection_visits_stores_in_order_and_rejects_a_changed_listing() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let local = Repo::new::<H>("selection-local")?;
+        let other = Repo::new::<H>("selection-borrowed")?;
+        let name = local.git(&["hash-object", "-w", "--stdin"], b"shared");
+        let id = Id::<H>::parse(name.trim_ascii())?;
+        other.git(&["hash-object", "-w", "--stdin"], b"shared");
+        for repo in [&local, &other] {
+            repo.git(&["pack-objects", ".git/objects/pack/pack"], &name);
+            repo.git(&["prune-packed"], &[]);
+        }
+        let dir = local.objects().join("pack");
+        let store = ObjectStore::<H>::open(
+            local.objects(),
+            &StoreOptions { alternates: vec![other.objects()], ..Default::default() },
+        )?;
+        assert!(store.stored(&id)?);
+        let expected = [local.objects().canonicalize()?, other.objects().canonicalize()?];
+        let mut seen = Vec::new();
+        assert!(store.visit_pack_indexes(|root, index| {
+            assert!(index.find(&id)?.is_some());
+            seen.push(root.to_owned());
+            Ok(())
+        })?);
+        assert_eq!(seen, expected);
+
+        // Publish a second real index during the visit. Set both directory
+        // times explicitly, including on filesystems with coarse timestamps.
+        let directory = fs::File::open(&dir)?;
+        directory.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))?;
+        let mut changed = false;
+        assert!(!store.visit_pack_indexes(|_, _| {
+            if !changed {
+                changed = true;
+                let next = local.git(&["hash-object", "-w", "--stdin"], b"next");
+                local.git(&["pack-objects", ".git/objects/pack/pack"], &next);
+                directory
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(200))
+                    .expect("directory time");
+            }
+            Ok(())
+        })?);
+        // A staging pair does not own the lookup, even if its index is not ready.
+        fs::write(dir.join(".tmp-1-pending.pack"), [])?;
+        fs::write(dir.join(".tmp-1-pending.idx"), [])?;
+        seen.clear();
+        assert!(store.visit_pack_indexes(|root, _| {
+            seen.push(root.to_owned());
+            Ok(())
+        })?);
+        assert_eq!(seen, [&expected[0], &expected[0], &expected[1]].map(Clone::clone));
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn prefix_matches_loose_and_packed_alternates() -> Test {
     let repo = Repo::new::<Sha1>("prefix")?;
     let other = Repo::new::<Sha1>("prefix-alt")?;
