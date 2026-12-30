@@ -218,6 +218,60 @@ enum Selection {
     Date(u64),
 }
 
+// Unlike display, delete tests for a decimal ordinal ending at the first
+// closing brace. A suffix must not turn that ordinal into a date.
+fn delete_selector(input: &[u8]) -> Result<Option<(&[u8], Selection)>> {
+    let Some(pos) = input.windows(2).position(|part| part == b"@{") else { return Ok(None) };
+    let name = &input[..pos];
+    let tail = &input[pos + 2..];
+    let end = tail.iter().position(|&c| c == b'}').ok_or_else(|| Error::invalid("invalid reflog selector"))?;
+    let value = &tail[..end];
+    let ordinal = value.trim_ascii_start();
+    let digits = ordinal.strip_prefix(b"+").unwrap_or(ordinal);
+    let selection = if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        let index = revision::number(digits)?;
+        if i32::try_from(index).is_err() {
+            return Err(Error::unsupported("reflog deletion ordinal"));
+        }
+        Selection::Index(index)
+    } else {
+        if end + 1 != tail.len() || value.is_empty() || value.contains(&b'{') {
+            return Err(Error::unsupported("compound reflog deletion date"));
+        }
+        Selection::Date(delete_date(value)?)
+    };
+    Ok(Some((name, selection)))
+}
+
+fn delete_date(value: &[u8]) -> Result<u64> {
+    // Git passes the closing brace to approxidate. This is not the exact
+    // object-header syntax accepted by expire, and now is not the all sentinel.
+    match value {
+        b"now" | b"@0" | b"@00" | b"@0 +0000" | b"@0 -0000" => return crate::rev_list::approximate("now", false),
+        b"never" => return Ok(0),
+        _ => (),
+    }
+    let unsupported = || Error::unsupported("reflog deletion date");
+    if let Some(raw) = value.strip_prefix(b"@") {
+        if !raw.first().is_some_and(u8::is_ascii_digit) {
+            return Err(unsupported());
+        }
+        return crate::prune::expiry_timestamp(raw)?.ok_or_else(unsupported);
+    }
+    let text = std::str::from_utf8(value).map_err(|_| unsupported())?;
+    let mut words = text.split(['.', ' ']);
+    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next())
+        && fori_repo::unit_seconds(unit.strip_suffix('s').unwrap_or(unit).as_bytes()).is_some()
+    {
+        if !amount.bytes().all(|c| c.is_ascii_digit()) || (amount.starts_with('0') && amount.len() > 2) {
+            return Err(unsupported());
+        }
+        crate::prune::expiry_quantity(amount.as_bytes())?;
+        return crate::rev_list::approximate(text, false);
+    }
+    absolute_date(value)
+}
+
 impl Selection {
     fn index<H: HashKind>(&self, log: &Reflog<H>) -> Result<usize> {
         match *self {
@@ -394,12 +448,16 @@ fn prune<H: HashKind>(
             status = ExitStatus::Negative;
             continue;
         }
-        let (name, pos, before) = if delete { selector(input, absolute_date)? } else { (input, None, None) };
-        if delete && pos.is_none() && before.is_none() {
-            eprintln!("error: not a reflog: {}", String::from_utf8_lossy(input));
-            status = ExitStatus::Negative;
-            continue;
-        }
+        let (name, selection) = if delete {
+            let Some((name, selection)) = delete_selector(input)? else {
+                eprintln!("error: not a reflog: {}", String::from_utf8_lossy(input));
+                status = ExitStatus::Negative;
+                continue;
+            };
+            (name, Some(selection))
+        } else {
+            (input, None)
+        };
         let Some(full) = edit_log(ctx, refs, name)? else {
             if delete {
                 eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
@@ -416,11 +474,10 @@ fn prune<H: HashKind>(
         if delete {
             last_delete.insert(full.clone(), work.len());
         }
-        let cut = match (pos, before, &policy) {
-            (Some(index), None, None) => Plan::Delete(Selection::Index(index)),
-            (None, Some(time), None) => Plan::Delete(Selection::Date(time)),
-            (None, None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
-            (None, None, None) if drop_log => {
+        let cut = match (selection, &policy) {
+            (Some(selection), None) => Plan::Delete(selection),
+            (None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
+            (None, None) if drop_log => {
                 if work.iter().any(|(_, name, _, _)| *name == full) {
                     eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
                     status = ExitStatus::Negative;
