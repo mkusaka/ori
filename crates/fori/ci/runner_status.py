@@ -45,11 +45,14 @@ def stage(name):
         return 'native'
     if name.startswith(('Run actions/cache', 'Post Run actions/cache', 'Post Run ./crates/fori/ci')):
         return 'cache/post'
-    if name.startswith(('Run actions/download-artifact@', 'Run actions/upload-artifact@', 'Publish writer-errors-')):
+    if name.startswith(('Run actions/download-artifact@', 'Run actions/upload-artifact@',
+                        'Publish writer-errors-', 'Publish concurrent seed ')):
         return 'artifacts'
-    if name.startswith(('Set up ', 'Run actions/checkout@', 'Post Run actions/checkout@', 'Complete ')):
+    if name.startswith(('Set up ', 'Run actions/checkout@', 'Post Run actions/checkout@', 'Complete ',
+                        'Reserve fresh race evidence directories')):
         return 'setup'
-    if name.startswith(('Trial writer-errors-', 'Run cargo test ', 'Run cargo clippy ', 'Run cargo fmt ',
+    if name.startswith(('Trial writer-errors-', 'Trial concurrent seed ', 'Verify stopped stash for seed ',
+                        'Check shared race controls', 'Run cargo test ', 'Run cargo clippy ', 'Run cargo fmt ',
                         'Run sh compat/verify/ci.sh run ', 'Run python3 -B -m unittest ',
                         'Run bash crates/fori/ci/compare.sh ', 'Run FORI="$FORI_GIT" bash crates/fori/ci/compare.sh ')):
         return 'checks'

@@ -173,14 +173,25 @@ jobs:
           test -x "$work/fori"
           if [[ $RUNNER_OS == Linux ]]; then bash crates/fori/ci/static.sh "$work/fori"; fi
           echo "FORI=$work/fori" >> "$GITHUB_ENV"
+      - &trace
+        if: runner.os == 'Linux'
+        run: command -v strace || sudo apt-get install -y strace
+      - id: prepared
+        name: Reserve fresh race evidence directories
+        shell: bash
+        run: |
+          mkdir 2002 2001 || exit 1
+          # Never upload a pre-existing directory if setup failed or was skipped.
+          printf 'packed=2002/\nordinary=2001/\n' >> "$GITHUB_OUTPUT"
       - if: runner.os == 'Linux' && matrix.kind == 'sha256-reftable'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
       - if: matrix.kind == 'sha256-reftable'
+        name: Verify stopped stash for seed 2002
+        timeout-minutes: 5
         shell: bash
         run: |
-          mkdir -p 2002
           stopped="$FORI"
           if [[ $RUNNER_OS == Linux ]]; then
             dir="$HOME/fori-work/stopped"
@@ -190,34 +201,45 @@ jobs:
             [[ -f $stopped && -x $stopped && ! -L $stopped && ! $stopped -ef $FORI ]] || exit 1
           fi
           python3 "$SUITE/concurrent_mixed.py" --stopped-stash --kind sha256-reftable --upstream "$FORI_GIT" --fori "$stopped" --log 2002/stopped.jsonl
-      - &trace
-        if: runner.os == 'Linux'
-        run: command -v strace || sudo apt-get install -y strace
-      - shell: bash
+      - id: race_controls
+        name: Check shared race controls
+        if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+        shell: bash
         run: |
           args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
           python3 -B "$SUITE/test_mixed_receipts.py"
           python3 "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --controls
-          mkdir -p 2002 2001
+      - name: Trial concurrent seed 2002
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
           python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2002 --pack-race --log 2002/receipts.jsonl --seconds 600 2>&1 | tee 2002/run.log
           python3 -B "$SUITE/mixed_receipts.py" 2002 '${{ matrix.kind }}' 2002
       - if: ${{ !cancelled() }}
+        name: Publish concurrent seed 2002
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           if-no-files-found: error
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2002
-          path: 2002/
-      - shell: bash
+          path: ${{ steps.prepared.outputs.packed }}
+      # Separate repositories: a packed trial or upload failure must not skip this seed.
+      - name: Trial concurrent seed 2001
+        if: ${{ !cancelled() && steps.race_controls.outcome == 'success' }}
+        timeout-minutes: 25
+        shell: bash
         run: |
           args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
           python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2001 --log 2001/receipts.jsonl --seconds 600 2>&1 | tee 2001/run.log
           python3 -B "$SUITE/mixed_receipts.py" 2001 '${{ matrix.kind }}' 2001
       - if: ${{ !cancelled() && hashFiles('2001/run.log') != '' }}
+        name: Publish concurrent seed 2001
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           if-no-files-found: error
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2001
-          path: 2001/
+          path: ${{ steps.prepared.outputs.ordinary }}
   races-arm:
     needs: [plan, writer-arm-tools, stopped-arm-tools]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.writer-arm-tools.result == 'success' && needs.plan.outputs.races_arm != '' }}

@@ -170,7 +170,20 @@ Inspect `writer-errors-ubuntu-24.04-volume` separately from the numbered writer 
 
 Race and interruption jobs share one regular release per selected platform. On Linux, selecting the SHA-256/reftable race also starts `stopped-*-tools` in parallel. Only that race downloads `stopped.tar` for the stopped-stash checkpoint. It must pass the loader probe; the dynamic executable never replaces the release used by the timed seeds or interruptions. macOS uses its native release for both. Interruption jobs need only `writer-*-tools` and can start before the checkpoint build finishes.
 
-If a whole platform is missing receipts, check its `writer-*-tools` job first. A missing checkpoint artifact fails the affected race rather than falling back to the static executable. Check `stopped.jsonl` in the seed 2002 archive separately from the timed receipts.
+If a whole platform is missing receipts, check its `writer-*-tools` job first.
+The two timed seeds need a verified release client, Linux tracing tools where
+applicable, fresh evidence directories and successful shared controls.
+A missing checkpoint artifact fails the affected race rather than falling
+back to the static executable. Check `stopped.jsonl` in the seed 2002 archive
+separately from the timed receipts.
+
+Each seed runs in new disposable repositories. The packed seed (2002) requires
+the stopped checkpoint on SHA-256/reftable. The ordinary seed (2001) can still
+run after a failed checkpoint, packed trial, receipt check or upload. Such a
+failure keeps the job red. Inspect both `Trial concurrent seed` steps and
+both publications: an archive may contain only failure diagnostics. Each
+ten-minute trial has a 25-minute step limit. Job cancellation, runner loss or
+the shared 60-minute timeout can still prevent later evidence.
 
 Dispatch `fori-mixed.yml` with `part` set to `races`, `kills`, `series`, `all` (those three), `sequence` or `effects`. `systems` and `kinds` accept space-separated runner labels and kind names; empty means all three systems and all four kinds. `seeds` is the series count per kind on each chosen system, starting at zero. The default 170 creates 36 series jobs across the full matrix. Each race job runs seeds 2002 and 2001 for ten minutes each with separate artifacts. Each interruption job requests 250 recovered kills.
 

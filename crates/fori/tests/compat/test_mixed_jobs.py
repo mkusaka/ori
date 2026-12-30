@@ -158,6 +158,126 @@ raise SystemExit(3 if seed == 54 else 0)
                 audit(broken, members)
 
 
+class RaceSeeds(unittest.TestCase):
+    workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+    steps = workflow.split('steps: &race-steps\n', 1)[1].split('\n  races-arm:', 1)[0]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='race seeds ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.output = self.root / 'outputs'
+        self.env = dict(os.environ, FORI_GIT='pinned Git', FORI='release client', SUITE=str(self.root),
+                        GITHUB_OUTPUT=str(self.output))
+        (self.root / 'concurrent_mixed.py').write_text('''from pathlib import Path
+import os
+import sys
+
+args = sys.argv[1:]
+assert args[:6] == ['--upstream', 'pinned Git', '--fori', 'release client', '--kind', 'sha256-reftable']
+if '--controls' in args:
+    assert args[6:] == ['--log', 'receipts.jsonl', '--controls']
+    sys.exit(int(os.environ['FAIL'] == 'controls'))
+seed = args[7]
+assert seed in ('2001', '2002')
+assert args[6:] == (['--seed', seed] + (['--pack-race'] if seed == '2002' else []) +
+                    ['--log', seed + '/receipts.jsonl', '--seconds', '600'])
+with Path(seed, 'receipts.jsonl').open('x') as out:
+    print(seed, file=out)
+print('trial', seed)
+sys.exit(int(os.environ['FAIL'] == seed))
+''')
+        (self.root / 'test_mixed_receipts.py').write_text('')
+        (self.root / 'mixed_receipts.py').write_text('''from pathlib import Path
+import os
+import sys
+
+seed, kind, number = sys.argv[1:]
+assert seed == number and kind == 'sha256-reftable'
+assert Path(seed, 'receipts.jsonl').read_text().strip() == number
+sys.exit(int(os.environ['FAIL'] == 'check-' + seed))
+''')
+
+    def step(self, title, fail='', success=True):
+        block = self.steps.split('name: ' + title + '\n', 1)[1].split('\n      - ', 1)[0]
+        script = dedent(block.split('run: |\n', 1)[1]).replace('${{ matrix.kind }}', 'sha256-reftable')
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
+                                env=dict(self.env, FAIL=fail), capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+
+    def test_setup_precedes_optional_stash_and_controls_gate_both_seeds(self):
+        order = ['&restore-writers', '&trace', 'id: prepared', 'name: stopped-tools-', '--stopped-stash',
+                 'id: race_controls', '--controls', 'Trial concurrent seed 2002', 'Publish concurrent seed 2002',
+                 'Trial concurrent seed 2001', 'Publish concurrent seed 2001']
+        positions = [self.steps.index(text) for text in order]
+        self.assertEqual(positions, sorted(positions))
+        controls, rest = self.steps.split('id: race_controls', 1)[1].split('Trial concurrent seed 2002', 1)
+        self.assertIn("if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}", controls)
+        packed, ordinary = rest.split('Trial concurrent seed 2001', 1)
+        self.assertNotIn('if:', packed.split('shell: bash', 1)[0])
+        self.assertIn("- if: ${{ !cancelled() }}\n        name: Publish concurrent seed 2002", packed)
+        self.assertIn("- if: ${{ !cancelled() && hashFiles('2001/run.log') != '' }}\n"
+                      "        name: Publish concurrent seed 2001", ordinary)
+        self.assertIn("if: ${{ !cancelled() && steps.race_controls.outcome == 'success' }}", ordinary)
+        self.assertNotIn('continue-on-error', self.steps)
+        self.assertEqual(self.steps.count('timeout-minutes: 25'), 2)
+        self.assertEqual(self.workflow.count('steps: *race-steps'), 2)
+        for section, output, seed in [(packed, 'packed', 2002), (ordinary, 'ordinary', 2001)]:
+            self.assertIn('path: ${{ steps.prepared.outputs.' + output + ' }}', section)
+            self.assertIn('if-no-files-found: error', section)
+            self.assertIn('name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-' + str(seed), section)
+
+    def test_packed_failure_is_red_and_ordinary_uses_its_own_receipts(self):
+        self.step('Reserve fresh race evidence directories')
+        self.assertEqual(self.output.read_text(), 'packed=2002/\nordinary=2001/\n')
+        self.step('Check shared race controls')
+        self.step('Trial concurrent seed 2002', '2002', success=False)
+        self.step('Trial concurrent seed 2001')
+        for seed in ('2002', '2001'):
+            self.assertEqual((self.root / seed / 'run.log').read_text(), f'trial {seed}\n')
+            self.assertEqual((self.root / seed / 'receipts.jsonl').read_text(), f'{seed}\n')
+
+    def test_receipt_failure_stays_with_its_seed(self):
+        for seed in ('2002', '2001'):
+            self.assertIn('"$SUITE/mixed_receipts.py" ' + seed + " '${{ matrix.kind }}' " + seed, self.steps)
+        self.step('Reserve fresh race evidence directories')
+        self.step('Check shared race controls')
+        self.step('Trial concurrent seed 2002', 'check-2002', success=False)
+        self.step('Trial concurrent seed 2001', 'check-2002')
+        self.assertEqual((self.root / '2001/run.log').read_text(), 'trial 2001\n')
+
+    def test_failed_controls_and_failed_second_trial_are_not_masked(self):
+        self.step('Reserve fresh race evidence directories')
+        self.step('Check shared race controls', 'controls', success=False)
+        self.assertFalse((self.root / '2001/run.log').exists())
+        self.step('Check shared race controls')
+        self.step('Trial concurrent seed 2002')
+        self.step('Trial concurrent seed 2001', '2001', success=False)
+        self.assertEqual((self.root / '2001/run.log').read_text(), 'trial 2001\n')
+
+    def test_stale_evidence_and_directory_links_never_supply_upload_paths(self):
+        outside = self.root / 'other'
+        outside.mkdir()
+        marker = outside / 'run.log'
+        marker.write_text('old')
+        for seed in ('2001', '2002'):
+            for link in (True, False):
+                with self.subTest(seed=seed, link=link):
+                    path = self.root / seed
+                    if link:
+                        path.symlink_to(outside, target_is_directory=True)
+                    else:
+                        path.mkdir()
+                    self.step('Reserve fresh race evidence directories', success=False)
+                    self.assertFalse(self.output.exists())
+                    self.assertEqual(marker.read_text(), 'old')
+                    for folder in (self.root / '2001', self.root / '2002'):
+                        if folder.is_symlink():
+                            folder.unlink()
+                        elif folder.exists():
+                            folder.rmdir()
+
+
 class StoppedClients(unittest.TestCase):
     workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
 
@@ -206,8 +326,9 @@ Path(args[-1]).write_text(Path(args[6]).read_text())
         build = self.workflow.split('steps: &stopped-build', 1)[1].split('      - uses: actions/upload', 1)[0]
         self.pack = build.split('        run: |\n', 1)[1]
         race = self.workflow.split("      - if: matrix.kind == 'sha256-reftable'\n", 1)[1]
-        self.probe = race.split('        run: |\n', 1)[1].split('      - &trace', 1)[0]
+        self.probe = race.split('        run: |\n', 1)[1].split('      - id: race_controls', 1)[0]
         self.log = self.root / '2002/stopped.jsonl'
+        self.log.parent.mkdir()
 
     def step(self, script, client, *, system='Linux', success=True):
         env = dict(os.environ, HOME=str(self.root), FORI=str(client), FORI_GIT='pinned Git',
