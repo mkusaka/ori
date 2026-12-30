@@ -546,16 +546,16 @@ fn select<H: HashKind>(
     let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
     if expand
         && let Some(rules) = &rules
-        && files.iter().any(|file| rules.includes(&file.name))
+        && files.iter().flatten().any(|file| rules.includes(&file.name))
     {
         return Err(Error::unsupported("mixed interactive sparse patch"));
     }
-    if expand && work.is_some() && (files.len() > 1 || files.iter().any(|file| file.stat.is_some())) {
+    if expand && work.is_some() && (files.len() > 1 || files.iter().flatten().any(|file| file.stat.is_some())) {
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
     let advise = expand && crate::sparse_checkout::advise_expansion(ctx)?;
-    if files.is_empty() {
-        ctx.line(b"No changes.")?;
+    if files.iter().all(Option::is_none) {
+        ctx.line(if files.is_empty() { b"No changes." } else { b"Only binary files changed." })?;
         return Ok(ExitStatus::Success);
     }
     let choices = interact(ctx, &objects, files, destination, unified, manual).map_err(after_input)?;
@@ -694,6 +694,29 @@ pub(crate) fn stash<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
+fn binary_change(ctx: &Context<'_>, diff: fori_repo::Attribute<'_>, before: &[u8], after: &[u8]) -> Result<bool> {
+    use fori_repo::Attribute;
+    let configured = match diff {
+        Attribute::Set => Some(false),
+        Attribute::Unset => Some(true),
+        Attribute::Value(driver) => {
+            let config = &ctx.repo.config;
+            let value = if let Ok(name) = std::str::from_utf8(driver) {
+                config.raw(&format!("diff.{name}.binary"))
+            } else {
+                let key = [b"diff.".as_slice(), driver, b".binary"].concat();
+                config.entries().rev().find(|(_, k, _)| *k == key).map(|(_, _, v)| v)
+            };
+            value.map(fori_repo::config_boolean).transpose()?
+        }
+        Attribute::Unspecified => None,
+    };
+    Ok(configured.unwrap_or_else(|| before.len().max(after.len()) > 512 << 20 || is_binary(before) || is_binary(after)))
+}
+
+// A skipped binary still occupies a position for manual file navigation.
+type Slots<H> = Vec<Option<File<H>>>;
+
 fn collect<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -702,7 +725,7 @@ fn collect<H: HashKind>(
     destination: Destination,
     spec: Pathspec,
     tree: Option<Id<H>>,
-) -> Result<(Vec<File<H>>, Updates<H>)> {
+) -> Result<(Slots<H>, Updates<H>)> {
     working::check_write_config(ctx)?;
     let mut updates = Updates::for_image(snapshot);
     let roots = crate::checkout_index::promised(ctx, objects, || Ok(tree.into_iter().collect()))?;
@@ -848,7 +871,16 @@ fn collect<H: HashKind>(
             objects.read(&new.id, &mut after)?;
         }
         let empty_addition = destination.forward() && old.is_some() && new.is_none() && before.is_empty();
-        if is_binary(&before) || is_binary(&after) || before == after && !empty_addition {
+        let binary = if destination == Destination::Stash {
+            is_binary(&before) || is_binary(&after)
+        } else {
+            binary_change(ctx, cleaner.indexed_attributes(name)?.get(b"diff"), &before, &after)?
+        };
+        if binary && destination != Destination::Stash && old.is_some() && new.is_some() {
+            files.push(None);
+            continue;
+        }
+        if binary || before == after && !empty_addition {
             return Err(Error::unsupported("interactive binary or empty change"));
         }
         let index = if matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
@@ -865,7 +897,7 @@ fn collect<H: HashKind>(
             std::mem::swap(&mut old, &mut new);
             std::mem::swap(&mut before, &mut after);
         }
-        files.push(File { name: name.to_vec(), old, new, stat, recipe, index, before, after });
+        files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, before, after }));
     }
     Ok((files, updates))
 }
@@ -873,15 +905,17 @@ fn collect<H: HashKind>(
 fn interact<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
-    files: Vec<File<H>>,
+    files: Slots<H>,
     destination: Destination,
-    unified: Unified<'_>,
+    mut unified: Unified<'_>,
     manual: bool,
 ) -> Result<Vec<Replacement<H>>> {
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
     let mut input = io::stdin().lock();
     let mut workspace = Workspace::default();
     let mut choices = Vec::new();
+    // Collection already applied diff attributes, which can force text even with NULs.
+    unified.force_text = true;
     let mut prepare = |file: &File<H>| -> Result<_> {
         let mut patch = Vec::new();
         workspace.unified(&file.before, &file.after, unified, &mut patch)?;
@@ -916,10 +950,17 @@ fn interact<H: HashKind>(
     // patches only after the final visit, from the same observed file images.
     let mut pending = Vec::new();
     if manual {
-        pending = files.iter().map(&mut prepare).collect::<Result<Vec<_>>>()?;
+        pending = files.iter().map(|file| file.as_ref().map(&mut prepare).transpose()).collect::<Result<Vec<_>>>()?;
         let mut pos = 0;
-        while let Some(file) = files.get(pos) {
-            let (header, pieces, _) = pending.get_mut(pos).ok_or_else(|| Error::invalid("missing patch selection"))?;
+        while let Some(slot) = files.get(pos) {
+            let Some(file) = slot else {
+                pos += 1;
+                continue;
+            };
+            let (header, pieces, _) = pending
+                .get_mut(pos)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| Error::invalid("missing patch selection"))?;
             ctx.out.write_all(header).map_err(output_error)?;
             let Some(next) = pieces.visit(ctx, &mut input, Edit::<H>::Restore(&file.before), pos, files.len())? else {
                 break;
@@ -927,8 +968,8 @@ fn interact<H: HashKind>(
             pos = next;
         }
     }
-    let mut pending = pending.into_iter();
-    for file in files {
+    let mut pending = pending.into_iter().flatten();
+    for file in files.into_iter().flatten() {
         let path = &file.name;
         let (header, mut pieces, empty) = match pending.next() {
             Some(prepared) => prepared,

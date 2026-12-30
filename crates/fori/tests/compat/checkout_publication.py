@@ -21,10 +21,12 @@ def path_inputs(base, trace, kind):
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
+           'patch-binary': 'restore -p -- one picture two',
            'hard': 'reset --hard HEAD'}[kind]
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
+               'patch-binary': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     names = ('one', 'two')
@@ -37,7 +39,9 @@ def path_inputs(base, trace, kind):
         seed.git('commit -qm additions')
     if kind in ('index', 'hard'):
         (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
-    extra = {'patch-options': '-U1', 'patch-manual': '--no-auto-advance'}.get(kind)
+    extra = {'patch-options': '-U1', 'patch-manual': '--no-auto-advance', 'patch-binary': 'picture'}.get(kind)
+    if kind == 'patch-binary':
+        (seed.dot/'info/attributes').write_bytes(b'picture -diff\n')
     if kind.startswith('overlay-'):
         extra = 'added'
     if extra:
@@ -75,7 +79,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', 'one'), ('close', 'two')])
-    if kind in ('patch', 'patch-options', 'patch-manual'):
+    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -188,6 +192,57 @@ def check_index_stop(r, status, hit, peer_stat):
         # A replaced index must stop publication before the armed rename.
         check(not hit.exists() and b'fatal: index changed while locked' in r.gated_stderr, r.gated_stderr)
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
+
+
+def binary_patch_inputs(base, trace):
+    for command in ('checkout', 'restore', 'reset'):
+        for case in ('text', 'driver', 'delete', 'invalid', 'only'):
+            r = Repo(base/command/case, FORI, trace, command == 'reset',
+                     algorithm='sha256' if command == 'reset' else 'sha1')
+            one, two = r.root/'one', r.root/'two'
+            rules = r.dot/'info/attributes'
+            if case == 'text':
+                rules.write_bytes(b'two diff\n')
+            if case in ('driver', 'invalid'):
+                rules.write_bytes(b'two diff=image\n')
+            original = b'base\0bytes\n'
+            edited = b'edited\0bytes\n'
+            two.write_bytes(original)
+            r.git('add two')
+            r.git('commit -qm original')
+            one.write_bytes(b'first edit\n')
+            if case == 'delete':
+                two.unlink()
+            else:
+                two.write_bytes(edited)
+            if command == 'reset':
+                r.git('add -A')
+            before = (r.dot/'index').read_bytes()
+            first = one.stat()
+            second = two.stat() if two.exists() else None
+            paths = 'one two' if case in ('delete', 'invalid') else 'two'
+            if case in ('driver', 'invalid'):
+                r.git('config diff.image.binary ' + ('false' if case == 'driver' else 'invalid'))
+            p = r.run(f'{command} -p -- {paths}', b'y\ny\n', exe=FORI)
+            if case == 'invalid':
+                r.git('config --unset diff.image.binary')
+            check(os.path.samestat(first, one.stat()) and one.read_bytes() == b'first edit\n', case)
+            if case in ('text', 'driver'):
+                check(not p.returncode and p.stdout.count(b'this hunk') == 1, (command, case, p))
+                check(two.read_bytes() == (edited if command == 'reset' else original), case)
+                check(r.git('show :two') == original.rstrip(b'\n'), case)
+            else:
+                if case == 'only':
+                    check((p.returncode, p.stdout, p.stderr) == (0, b'Only binary files changed.\n', b''), p)
+                else:
+                    check(p.returncode == 128 and not p.stdout, (command, case, p))
+                check((r.dot/'index').read_bytes() == before, case)
+                if second:
+                    check(os.path.samestat(second, two.stat()) and two.read_bytes() == edited, case)
+                else:
+                    check(not two.exists(), case)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
 
 
 def reset_patch_inputs(base, trace, table, manual=False):
@@ -2277,9 +2332,11 @@ if __name__ == '__main__':
         for table in (False, True):
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
+        binary_patch_inputs(root/'binary-patch', trace)
+        print('Interactive checkout, restore and reset preserved binary inputs and applied forced text')
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
-                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-manual'):
+                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-manual', 'patch-binary'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
         path_inputs(root/'paths-hard', trace, 'hard')

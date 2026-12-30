@@ -460,6 +460,36 @@ def read_tree_publication(base, trace):
             r.git('fsck --strict')
 
 
+def binary_patch_peers(base, trace):
+    for command in ('checkout', 'reset', 'restore'):
+        reset = command == 'reset'
+        r = Repo(base/command, FORI, trace, reset, algorithm='sha256' if reset else 'sha1')
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'binary\0edit\n')
+        two.write_bytes(b'local edit\n')
+        if reset:
+            r.git('add one two')
+        index = r.dot/'index'
+        before = index.read_bytes()
+        receipt = []
+
+        def replace():
+            check(index.read_bytes() == before and two.read_bytes() == b'local edit\n', command)
+            peer = r.root/'peer'
+            peer.write_bytes(b'peer\0replacement\n')
+            peer.replace(one)
+            receipt.append(one.stat())
+
+        r.overlap(f'{command} -p -- one two', 'after-create index.lock', 'rev-parse HEAD',
+                  stdin=b'y\n', pause_candidate=True, held=['index.lock'], receipt=replace)
+        check(not r.errors and len(receipt) == 1, (command, r.errors))
+        check(os.path.samestat(receipt[0], one.stat()) and one.read_bytes() == b'peer\0replacement\n', command)
+        check(r.git('show :one') == (b'binary\0edit' if reset else b'one'), command)
+        check(two.read_bytes() == (b'local edit\n' if reset else b'two\n') and r.git('show :two') == b'two', command)
+        check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), command)
+        r.git('fsck --strict')
+
+
 def manual_patch_peers(base, trace):
     for command in ('checkout', 'reset'):
         for case in ('index', 'control', 'worktree'):
@@ -956,6 +986,8 @@ def main():
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        binary_patch_peers(root/'binary-patch', trace)
+        print('Interactive patches left peer replacements of skipped binary files intact')
         manual_patch_peers(root/'manual-patch', trace)
         print('Manual checkout and reset preserved disputed files and indexes after revisiting hunks')
         patch_filters(root/'patch-filters', trace)

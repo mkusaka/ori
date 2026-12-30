@@ -195,6 +195,61 @@ def pin_replaced(fn, *, name='a'):
     return run
 
 
+def binary_patch(command, case):
+    @pin_replaced
+    def scenario(r):
+        binary = 'nested/b' if case == 'indexed' else 'b'
+        names = ('a', binary, 'c')
+        plain = case in ('attribute', 'driver', 'indexed', 'macro')
+        before = b'base\n' if plain or case == 'new' else b'base\0bytes\n'
+        after = b'unstaged edits\n' if plain or case == 'old' else b'local\0edits\n'
+        if case == 'indexed':
+            r.write('nested/.gitattributes', b'b -diff\n')
+        if case == 'driver':
+            r.setup('config', 'diff.Photo.binary', 'true')
+        rule = {'attribute': '-diff', 'driver': 'diff=Photo', 'macro': 'binary'}.get(case)
+        if rule:
+            r.write('.gitattributes', f'b {rule}\n'.encode())
+        for name in names:
+            os.utime(r.write(name, before if name == binary else b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        for name in names:
+            os.utime(r.write(name, after if name == binary else b'local edits\n'), (1577880010,) * 2)
+        both = case == 'both'
+        if command == 'reset' or both:
+            r.setup('add', '.')
+        if case == 'indexed':
+            (r.root / 'nested/.gitattributes').unlink()
+        original = (r.root / binary).stat()
+        paths = names
+        options = ()
+        selected = ('a',)
+        answers = b'y\nn\n'
+        if both and command != 'reset':
+            options = ('HEAD',) if command == 'checkout' else ('-SW',)
+        if case == 'only':
+            paths, selected = (binary,), ()
+        if case.startswith('manual'):
+            options = ('--no-auto-advance',)
+            if case == 'manual-single':
+                paths, answers = names[:2], b'y\n>\nn\nq\n'
+            else:
+                # Moving back from c lands on b, then skips forward to c again.
+                answers = b'n\n>\nn\n<\ny\nq\n'
+                selected = ('c',)
+        yield step(command, '-p', *options, '--', *paths, data=answers)
+        assert os.path.samestat(original, (r.root / binary).stat())
+        assert (r.root / binary).read_bytes() == after
+        assert r.setup('show', ':' + binary) == (after if command == 'reset' or both else before)
+        for name in ('a', 'c'):
+            restored = name in selected
+            work = b'base\n' if restored and command != 'reset' else b'local edits\n'
+            staged = b'local edits\n' if not restored and (command == 'reset' or both) else b'base\n'
+            assert (r.root / name).read_bytes() == work and r.setup('show', ':' + name) == staged
+    return scenario
+
+
 def manual_patch(command, case):
     @pin_replaced
     def scenario(r):
@@ -5921,6 +5976,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         **{f'{cmd}.patch-binary-{case}': binary_patch(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('only', 'old', 'new', 'attribute', 'driver', 'macro', 'indexed', 'both')},
+         **{f'{cmd}.patch-binary-{case}': binary_patch(cmd, case)
+            for cmd in ('checkout', 'reset') for case in ('manual-single', 'manual-skip')},
          **{f'{cmd}.manual-{case}': manual_patch(cmd, case)
             for cmd in ('checkout', 'reset')
             for case in ('revisit', 'wrap', 'retract', 'eof', 'quit', 'single', 'help', 'before', 'late',
