@@ -382,6 +382,21 @@ An absent loose group in smoke mode is unknown, not zero. The one-behind
 fixture expects unpack-objects and full connectivity; a different receive
 path needs a new comparison, not a relabeled index-pack interval.
 
+`hour_compare.py --by-cpu transfer BEFORE AFTER` checks both clients
+before splitting by CPU, including jobs with no match. For current
+receiver profiles, both timelines and the PID check must be present.
+The reader recomputes all three intersections from the intervals, checks
+that pack-objects runs inside upload-pack, and validates per-kind request
+and byte totals. All little-fetch jobs in one run must have the same
+probe generation. Older panels may have just the replay, or neither probe.
+
+Read the replay's emitted count and distinct offsets separately from the
+receiver's actual `rev-list` tree and blob requests. Do not sum unique
+counts across phases: the same object can occur in several. Compare Git's
+logical tree totals with the native verified walk, not with receiver
+`pread64` bytes. Unmatched CPU models retain those counts but omit durations
+and intersections.
+
 For `fetch-ssh-little`, `transfer_profile.py` restores the fori receiver
 again for a separate `FORI_TRACE_PACK_RANGES=1` Trace2 probe. It checks the
 new tip, the ordinary and batched counts and ordered read totals against
@@ -1010,13 +1025,28 @@ candidate digest and history across jobs, then group by CPU. Intervals
 resample jobs and then adjacent reversed block pairs, with 2,000 draws.
 A single-job interval cannot capture differences between machines.
 
+For a local cache containing `artifacts.json` and the five named ZIPs,
+use `python3 bench/count_depth.py --cached RUN_DIRECTORY` instead of
+extracting the files. It verifies the manifest digests, common run and
+revision, distinct artifact IDs and replica numbers against the filenames
+before applying the same checks as `--summary`. Compare the printed run
+and revision with the requested build. Digest agreement among the five
+samples does not establish the producer handoff; check that separately.
+
 Read the signed differences within each block. The native 129 minus 1
 contrast estimates incremental traversal, not the cost of every commit.
 The one-commit case still does repository setup and a real commit read;
 version and HEAD are controls, not additive phase clocks. If even the
 one-commit case exceeds Git's full count divided by 1.2, reducing only
 the additional 128 commits to zero cost would still miss that budget.
-Do not add medians or substitute these diagnostics for the hour score.
+The four `budget gap` rows compare the version control and successive
+increments on each client, subtracting the corresponding Git cost divided
+by 1.2. They sum to the full shortfall within a block. A negative increment
+offsets a positive one elsewhere. The halved-walk residual keeps the native
+one-commit cost and half the measured 129 minus 1 difference, including
+negative differences. A positive residual means even this hypothetical
+speedup falls short. Do not add medians or substitute these diagnostics
+for the hour score.
 `python3 bench/count_depth.py --check --fori "$FORI"` uses a local
 25-commit fixture without downloads or timings.
 

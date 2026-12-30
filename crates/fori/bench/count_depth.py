@@ -13,6 +13,7 @@ import tempfile
 
 import bench
 import cases
+import client_receipt
 import hour_compare
 import join
 from revision_count import PAIRS, REPLICAS
@@ -120,6 +121,9 @@ def validate(jobs):
 def contrasts(pairs, metric):
     scale = 1e-3 if metric == 'wall_ns' else 1e6
     a, b = ({label: pairs[label][side][metric] * scale for label in LABELS} for side in 'ab')
+    # Compare corresponding increments within the same block. The four
+    # contributions telescope before resampling, not after taking medians.
+    gap = {label: b[label] - a[label] / 1.2 for label in LABELS}
     return {
         'Git 129 − 1': a['full'] - a['one'],
         'fori version': b['version'],
@@ -128,15 +132,36 @@ def contrasts(pairs, metric):
         'fori 65 − 1': b['middle'] - b['one'],
         'fori 129 − 65': b['full'] - b['middle'],
         'fori 129 − 1': b['full'] - b['one'],
-        'fori 129 − Git 129 / 1.2': b['full'] - a['full'] / 1.2,
+        'budget gap: version': gap['version'],
+        'budget gap: HEAD − version': gap['head'] - gap['version'],
+        'budget gap: 1 − HEAD': gap['one'] - gap['head'],
+        'budget gap: 129 − 1': gap['full'] - gap['one'],
+        'fori 129 − Git 129 / 1.2': gap['full'],
+        'residual if 129 − 1 halved': gap['full'] - (b['full'] - b['one']) / 2,
         'fori 1 − Git 129 / 1.2': b['one'] - a['full'] / 1.2,
     }
 
 
-def report(jobs):
+def cached(root):
+    expected = {f'revision-depth-{i}': i for i in range(1, REPLICAS + 1)}
+    run, files = hour_compare.archives(root, 'revision-depth-', expected)
+    jobs = []
+    for replica, path in zip(expected.values(), files, strict=True):
+        job = json.loads(join.read_archive(path, 'depth.json'), object_pairs_hook=client_receipt.unique_fields)
+        if job['replica'] != replica:
+            raise ValueError('depth replica differs from artifact name')
+        jobs.append(job)
+    return run, jobs
+
+
+def report(jobs, run=None):
     validate(jobs)
+    if run:
+        print(f'Run {run[0]} at {run[1]}: {len(jobs)} depth ZIP digests verified.')
     print(f"Candidate SHA-256: {hour_compare.candidate(jobs)}. Warm controls only; not a DESIGN panel.")
-    print('Positive final residual: even matching one-commit cost misses the full-count budget. '
+    print('Budget gap = fori increment − Git increment / 1.2. Do not add the medians. '
+          'Halving the incremental walk is a model, not a measured speedup. '
+          'Positive final residual: even matching one-commit cost misses the full-count budget. '
           'A single job captures no between-job variation.')
     for cpu in sorted({hour_compare.model([j]) for j in jobs}):
         group = [j for j in jobs if hour_compare.model([j]) == cpu]
@@ -171,10 +196,15 @@ def main():
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--replica', type=int, choices=range(1, REPLICAS + 1))
     mode.add_argument('--summary', type=Path)
+    mode.add_argument('--cached', type=Path, help='verify and summarize locally cached depth ZIPs and artifacts.json')
     parser.add_argument('--fori', type=Path)
     args = parser.parse_args()
+    if args.cached:
+        run, jobs = cached(args.cached)
+        return report(jobs, run)
     if args.summary:
-        return report([json.loads(p.read_bytes()) for p in sorted(args.summary.glob('*/depth.json'))])
+        return report([json.loads(p.read_bytes(), object_pairs_hook=client_receipt.unique_fields)
+                       for p in sorted(args.summary.glob('*/depth.json'))])
     if not args.fori:
         parser.error('supply --fori')
     if bench.TINY and not args.check:

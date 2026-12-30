@@ -12,12 +12,14 @@ from datetime import datetime
 import statistics
 
 import bench
+import client_receipt
+import fetch_structure
 import join
 import shards
 
 
 def archives(root, prefix, expected):
-    artifacts = json.loads((root / 'artifacts.json').read_bytes())['artifacts']
+    artifacts = json.loads((root / 'artifacts.json').read_bytes(), object_pairs_hook=client_receipt.unique_fields)['artifacts']
     indexed = {}
     for item in artifacts:
         name = item['name']
@@ -32,6 +34,9 @@ def archives(root, prefix, expected):
     for name in expected:
         item = indexed[name]
         run = item['workflow_run']
+        if (type(item['id']) is not int or item['id'] <= 0 or type(run['id']) is not int or run['id'] <= 0
+                or not isinstance(run['head_sha'], str) or not re.fullmatch('[0-9a-f]{40}', run['head_sha'])):
+            raise ValueError('invalid artifact or workflow identity')
         runs.add((run['id'], run['head_sha']))
         path = root / (name + '.zip')
         with path.open('rb') as stream:
@@ -530,9 +535,10 @@ def transfer(root):
     rows = {}
     evidence = set()
     overlaps = set()
+    structures = set()
     for path, size in zip(files, expected.values()):
         missing = {(op, side) for op in transfer_profile.operations(size) for side in ('git', 'fori')}
-        job = json.loads(join.read_archive(path, f'transfer-{size}.json'))
+        job = json.loads(join.read_archive(path, f'transfer-{size}.json'), object_pairs_hook=client_receipt.unique_fields)
         for row in job:
             key = row['op'], row['client']
             if row['size'] != size or key not in missing:
@@ -545,7 +551,12 @@ def transfer(root):
         if missing:
             raise ValueError(f'missing transfer rows for {size}: {sorted(missing)}')
         model(job)
+        little = rows.get(size + '/fetch-ssh-little')
+        if little:
+            structures.add(fetch_structure.check_pair(little['git'][1], little['fori'][1]))
         for row in job:
+            if row['op'] != 'fetch-ssh-little' and row.keys() & {'receiver', 'timeline', 'connectivity'}:
+                raise ValueError('unexpected one-behind fetch evidence')
             receiver(row)  # Check both clients, even for unmatched CPU models.
             if (row['op'], row['client']) == ('fetch-ssh-little', 'fori'):
                 if 'walk_work' in row:
@@ -572,7 +583,7 @@ def transfer(root):
                 preads = row['calls'].get('pread64', 0)
                 if type(preads) is not int or preads < sum(p['calls'] for p in parts):
                     raise ValueError('receiver calls exceed process preads or invalid count')
-    if len(evidence) > 1 or len(overlaps) > 1:
+    if len(evidence) > 1 or len(overlaps) > 1 or len(structures) > 1:
         raise ValueError('inconsistent receiver evidence across fetch rows')
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for arms in rows.values() for _, row in arms.values()))
     return run, rows
@@ -729,9 +740,9 @@ def range_report(work, counts_only):
 
 def compare_transfer(before, after, *, counts_only=False):
     if counts_only:
-        print('Unmatched fetch jobs: fori work counters only, not elapsed estimates.\n')
+        print('Unmatched fetch jobs: work counters only, not elapsed estimates.\n')
     else:
-        print('Full transfer medians, five starts per client, not paired. Counts below are fori diagnostics.\n')
+        print('Full transfer medians, five starts per client, not paired. Table counters describe fori.\n')
     timing = '' if counts_only else 'Old ×|New ×|Git ms old → new|fori ms old → new|'
     print(f'|Operation|{timing}pread64 old → new|Visits old → new|'
           'Receiver pack calls/B old → new|Index calls/B old → new|Repeated B (pack/index) old → new|'
@@ -753,6 +764,9 @@ def compare_transfer(before, after, *, counts_only=False):
     for name in sorted(before):
         for side, rows in [('old', before), ('new', after)]:
             row = rows[name]['fori'][1]
+            if 'git' in rows[name] and 'connectivity' in rows[name]['git'][1]:
+                print(f'\n{side} {name} restored fetch probes:')
+                fetch_structure.report(rows[name]['git'][1], row, counts_only)
             if 'pack_overlap' in row:
                 print(f'\n{side} {name} pack probe calls/B/within-stream repeats B: {overlap_report(row)}')
             if 'parse_work' in row:

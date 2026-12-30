@@ -374,7 +374,7 @@ class Measurement(unittest.TestCase):
                     path = root / (name + '.zip')
                     with zipfile.ZipFile(path, 'w') as archive:
                         archive.writestr('samples.json', json.dumps(rows))
-                    items.append(dict(name=name, id=len(items), workflow_run=dict(id=123, head_sha='a' * 40),
+                    items.append(dict(name=name, id=len(items) + 1, workflow_run=dict(id=123, head_sha='a' * 40),
                                       digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
 
             def load(artifacts):
@@ -392,7 +392,8 @@ class Measurement(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'two count starts'):
                     load(items)
             for broken in [items[:-1], items + items[:1], [dict(items[0], digest=''), *items[1:]],
-                           [dict(items[0], id=1), *items[1:]],
+                           [dict(items[0], id=2), *items[1:]],
+                           [dict(items[0], id=0), *items[1:]],
                            [dict(items[0], workflow_run=dict(id=123, head_sha='b' * 40)), *items[1:]]]:
                 with self.assertRaises(ValueError):
                     load(broken)
@@ -787,6 +788,49 @@ class Measurement(unittest.TestCase):
                     expected.extend([(argv, boundary)] * 2)
             self.assertEqual(calls, expected)
 
+    def test_cached_depth_identity(self):
+        import count_depth as depth
+        import hashlib
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = []
+            manifest = root / 'artifacts.json'
+
+            def store(i, raw):
+                item = items[i - 1]
+                path = root / (item['name'] + '.zip')
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('depth.json', raw)
+                item['digest'] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest.write_text(json.dumps(dict(artifacts=items[::-1])))
+
+            for i in range(1, 6):
+                items.append(dict(id=i, name=f'revision-depth-{i}', workflow_run=dict(id=123, head_sha='a' * 40)))
+                store(i, json.dumps(dict(replica=i)))
+            run, jobs = depth.cached(root)
+            self.assertEqual(run, (123, 'a' * 40))
+            self.assertEqual([j['replica'] for j in jobs], list(range(1, 6)))
+            with self.assertRaisesRegex(ValueError, 'missing candidate'):
+                depth.report(jobs, run)
+            for field, value in [('id', True), ('id', -1), ('head_sha', 'bad')]:
+                with patch.dict(items[1]['workflow_run'], {field: value}):
+                    store(1, '{"replica":1}')
+                    with self.assertRaisesRegex(ValueError, 'invalid artifact'):
+                        depth.cached(root)
+            store(1, '{"replica":1,"replica":1}')
+            with self.assertRaisesRegex(ValueError, 'duplicate JSON'):
+                depth.cached(root)
+            # Swapping two complete jobs passes a plain set-of-replicas check.
+            store(1, '{"replica":2}')
+            store(2, '{"replica":1}')
+            with self.assertRaisesRegex(ValueError, 'differs from artifact'):
+                depth.cached(root)
+            (root / 'revision-depth-2.zip').write_bytes(b'wrong bytes')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                depth.cached(root)
+
     def test_count_depth_report(self):
         import count_depth as depth
         import join
@@ -816,6 +860,16 @@ class Measurement(unittest.TestCase):
         self.assertIn('|fori 129 − 1|+225.00 [+225.00, +225.00]|+112.50', text)
         self.assertIn('|fori 1 − Git 129 / 1.2|+10.00', text)
         self.assertIn('|fori 129 − Git 129 / 1.2|+235.00', text)
+        self.assertIn('|residual if 129 − 1 halved|+122.50', text)
+        controls = copy.deepcopy(jobs[0]['blocks'][0]['pairs'])
+        for label, us in zip(depth.LABELS, [600, 720, 1080, 1140, 1200]):
+            controls[label]['a'] = arm(us)
+        for metric, scale in [('wall_ns', 1), ('cpu_s', .5)]:
+            values = depth.contrasts(controls, metric)
+            gaps = [v for k, v in values.items() if k.startswith('budget gap:')]
+            for actual, expected in zip(gaps, [300, -50, -140, 125], strict=True):
+                self.assertAlmostEqual(actual, expected * scale)
+            self.assertAlmostEqual(sum(gaps), values['fori 129 − Git 129 / 1.2'])
         # Contrasts must be calculated inside blocks, not by subtracting
         # independent medians. The middle block changes both endpoints.
         for block, one, full in zip(jobs[-1]['blocks'], [800, 950, 1300] * 7, [1300, 1000, 1350] * 7):
@@ -1771,6 +1825,76 @@ class Measurement(unittest.TestCase):
         self.assertEqual(result['install_check_us'], 0)
         with self.assertRaises(ValueError):
             fetch_structure.timeline(native[:-1], True)
+
+    def test_transfer_receiver_evidence(self):
+        import fetch_structure as fs
+        import hour_compare as hc
+        import transfer_profile as tp
+
+        sizes = ('small', 'go', 'go-200')
+        data = {size: [dict(size=size, op=op, client=side, calls={}, host=dict(cpu='A'),
+                            full=[dict(wall_ns=1000)] * 5)
+                       for op in tp.operations(size) for side in ('git', 'fori')] for size in sizes}
+        little = {(size, row['client']): row for size in sizes for row in data[size] if row['op'] == 'fetch-ssh-little'}
+        git = little['go', 'git']
+        native = little['go', 'fori']
+        server = {'fetch': [0, 100], 'upload-pack': [5, 45], 'pack-objects': [15, 40]}
+        oracle = dict(server, **{'consume_refs': [68, 99], 'unpack-objects': [42, 60], 'rev-list': [70, 90]})
+        candidate = dict(server, verify_received=[36, 39], install_loose=[41, 43],
+                         walk_objects=[44, 77], boundary_parse=[80, 96])
+        objects = {name: {} for name in fs.PACKED}
+        objects['rev-list'] = dict(tree_requests=3, tree_unique=2, tree_bytes=11, tree_unique_bytes=8)
+        objects['loose-fetch'] = dict(blob_requests=1, blob_unique=1, blob_bytes=0, blob_unique_bytes=0)
+        replay = dict(emitted=3, pack_accesses=27, distinct_offsets=26)
+        with (patch.object(hc, 'archives', return_value=((1, 'a' * 40), sizes)),
+              patch.object(hc.join, 'read_archive', side_effect=lambda s, m: json.dumps(data[s])),
+              contextlib.redirect_stdout(io.StringIO())):
+            _, old = hc.transfer(None)
+            git['receiver'] = dict(pid_checked=False, objects={})
+            with self.assertRaisesRegex(ValueError, 'per-process'):
+                hc.transfer(None)
+            del git['receiver']
+            for size in ('go', 'small'):
+                little[size, 'git']['connectivity'] = replay
+            hc.transfer(None)  # Replay predates receiver attribution.
+            for size in ('go', 'small'):
+                little[size, 'git'].update(receiver=dict(pid_checked=True, objects=objects),
+                                           timeline=fs.intersections(oracle, False))
+                little[size, 'fori']['timeline'] = fs.intersections(candidate, True)
+                if size == 'go':
+                    with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                        hc.transfer(None)
+            _, current = hc.transfer(None)
+            for counts_only in (True, False):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    hc.compare_transfer(old, current, counts_only=counts_only)
+                text = out.getvalue()
+                self.assertIn('Git replay emitted/packed requests/distinct offsets: 3/27/26', text)
+                self.assertIn('rev-list: tree 3/2/11/8', text)
+                self.assertIn('loose-fetch: blob 1/1/0/0', text)
+                self.assertEqual('install/check: 3/0/0' in text, not counts_only)
+                self.assertEqual('install/check: 5/1/0' in text, not counts_only)
+                self.assertEqual('boundary_parse 16' in text, not counts_only)
+            for target, change in [(git, dict(timeline=None)), (native, dict(receiver={})),
+                                   (data['go-200'][0], dict(connectivity=replay)),
+                                   (native['timeline'], dict(server_check_us=True)),
+                                   (git['timeline'], dict(server_install_us=22)),
+                                   (oracle, {'fetch': [1, 100]}), (oracle, {'rev-list': [80, 101]}),
+                                   (oracle, {'pack-objects': [2, 40]}), (oracle, {'consume_refs': [68, 99.0]}),
+                                   (candidate, dict(walk_objects=[42, 77])), (candidate, dict(install_loose=[1, 2])),
+                                   (replay, dict(emitted=4)), (replay, dict(distinct_offsets=28)),
+                                   (replay, dict(pack_accesses=True)), (git['receiver'], dict(pid_checked=1)),
+                                   (objects, {'rev-list': {}}), (objects, {'loose-fetch': {}}),
+                                   (objects, {'made-up': {}}), (objects['rev-list'], dict(tree_bytes=17)),
+                                   (objects['rev-list'], dict(tree_unique=4)), (objects['rev-list'], dict(tag_bytes=0)),
+                                   (objects['rev-list'], dict(tree_unique=1)), (objects['rev-list'], dict(tree_bytes=-1)),
+                                   (objects['rev-list'], dict(tree_unique_bytes=True))]:
+                with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                    hc.transfer(None)
+            with patch.dict(objects):
+                del objects['before']
+                with self.assertRaisesRegex(ValueError, 'incomplete receiver phases'):
+                    hc.transfer(None)
 
     def test_fetch_process_accesses(self):
         import fetch_structure
