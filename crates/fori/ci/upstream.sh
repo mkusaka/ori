@@ -31,8 +31,8 @@ if [[ ${1:-} == --verify ]]; then
   exit
 fi
 if [[ $OSTYPE == darwin* ]]; then
-  # Only the build needs PCRE2; the TLS test fixtures use the OpenSSL command.
-  for dep in pcre2 openssl@3; do
+  # Only the build needs PCRE2 and libintl; TLS fixtures use the OpenSSL command.
+  for dep in pcre2 gettext openssl@3; do
     brew list --versions "$dep" || brew install "$dep"
   done
 else

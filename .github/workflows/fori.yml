@@ -408,6 +408,7 @@ jobs:
             import-private.txt
             import-namespaces.txt
             import-tag-checkout.txt
+            import-bare.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -534,7 +535,8 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             result=0
             for suite in helper_options helper_ref_bytes export_branches import_selected import_default \
-                         import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout; do
+                         import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout \
+                         import_bare; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
                 python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1

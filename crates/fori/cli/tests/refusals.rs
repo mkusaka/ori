@@ -6,12 +6,13 @@ use std::{fs, io, process::Command};
 fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io::Result<()> {
     let root = std::env::temp_dir().join(format!("fori-refusals-{}", std::process::id()));
     fs::create_dir(&root)?;
-    for (args, reason) in [
-        (&["help", "--unknown=private"][..], "help --unknown"),
-        (&["help", "-w", "status"], "help --web: help.htmlPath is not configured"),
-        (&["difftool", "--dir-diff"], "difftool --dir-diff"),
-        (&["bugreport", "--suffix=../outside"], "--suffix: directory component"),
-        (&["web--browse", "--browser=firefox", "private"], "web--browse --browser=firefox"),
+    let unsupported = |reason: &str| format!("fatal: not supported by fori yet: {reason}; nothing was changed\n");
+    for (args, expected) in [
+        (&["help", "--unknown=private"][..], unsupported("help --unknown")),
+        (&["help", "-w", "status"], unsupported("help --web: help.htmlPath is not configured")),
+        (&["difftool", "--dir-diff"], "fatal: difftool requires worktree or --no-index\n".to_owned()),
+        (&["bugreport", "--suffix=../outside"], unsupported("--suffix: directory component")),
+        (&["web--browse", "--browser=firefox", "private"], unsupported("web--browse --browser=firefox")),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_fori"))
             .current_dir(&root)
@@ -20,14 +21,12 @@ fn preflight_names_the_setting_without_printing_values_or_starting_tools() -> io
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_EDITOR", "echo started > marker")
+            .env("GIT_DIFFTOOL_EXTCMD", "echo started > marker")
             .args(args)
             .output()?;
         assert_eq!(result.status.code(), Some(128));
         assert!(result.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&result.stderr),
-            format!("fatal: not supported by fori yet: {reason}; nothing was changed\n")
-        );
+        assert_eq!(result.stderr, expected.as_bytes());
         assert!(fs::read_dir(&root)?.next().is_none());
     }
     fs::remove_dir(root)

@@ -29,17 +29,18 @@ DEFAULT_TEST_TARGET = prove
 EOF
 if test "$(uname -s)" = Darwin
 then
-	# Expose only the static PCRE2 archive to -lpcre2-8, not a builder's dylib directory.
+	# NO_GETTEXT also disables Git's HTTP language fallback. Keep it with static libintl.
 	pcre=$(brew --prefix pcre2)
-	mkdir -p "$dst/portable-pcre2"
-	cp "$pcre/lib/libpcre2-8.a" "$dst/portable-pcre2/"
+	intl=$(brew --prefix gettext)
+	mkdir -p "$dst/portable-libs"
+	cp "$pcre/lib/libpcre2-8.a" "$intl/lib/libintl.a" "$dst/portable-libs/"
 	cat >>"$dst/config.mak" <<EOF
 NO_HOMEBREW = YesPlease
-NO_GETTEXT = YesPlease
+MSGFMT = $intl/bin/msgfmt
 CURL_CONFIG = /usr/bin/curl-config
 CURL_LDFLAGS = -lcurl
-CFLAGS += -I$pcre/include
-LDFLAGS += -L$dst/portable-pcre2
+CFLAGS += -I$pcre/include -I$intl/include
+LDFLAGS += -L$dst/portable-libs -framework CoreFoundation
 EOF
 fi
 

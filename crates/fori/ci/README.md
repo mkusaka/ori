@@ -262,8 +262,16 @@ If both log sources exist their handoff markers and completion evidence must
 agree. Use the embedded job name, never the archive member number. Example:
 
 ```sh
-python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
+python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY --require-hosted
 ```
+
+For ordinary `hour`, `hour-macos` and `transfer` panels, `--require-hosted`
+requires the producer and each measured job to have a runner assignment in
+GitHub Actions group 0 and exactly the expected label (`ubuntu-24.04-arm`
+or `macos-26`). A queued job's requested label alone does not establish
+placement. The untimed plan and unrelated panels can run elsewhere. Without
+this option the reader checks handoffs, not placement; use that mode to
+review the intentional pool pilot.
 
 For the Linux hour placement pilot, compare `fori-ci/bench-hour-pilot-hosted-1`
 with `fori-ci/bench-hour-pilot-pool-1` at the same revision. Both build on

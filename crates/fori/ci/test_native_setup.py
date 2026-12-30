@@ -67,13 +67,22 @@ python3() { echo "python3 $*"; }
     def test_macos_and_verify_do_not_run_linux_setup(self):
         for flag in ('', 'true'):
             mac = self.setup_git(flag, platform='darwin')
-            self.assertEqual(mac[:2], ['brew list --versions pcre2', 'brew list --versions openssl@3'])
-            self.assertTrue(mac[2].startswith('python3 -B compat/upstream/mac_libraries.py '))
-            self.assertTrue(mac[2].endswith('/upstream-install/bin/git'))
+            self.assertEqual(mac[:3], ['brew list --versions pcre2', 'brew list --versions gettext',
+                                      'brew list --versions openssl@3'])
+            self.assertTrue(mac[3].startswith('python3 -B compat/upstream/mac_libraries.py '))
+            self.assertTrue(mac[3].endswith('/upstream-install/bin/git'))
             self.assertTrue(self.setup_git(flag, platform='darwin', verify=True)[0].startswith('python3 -B '))
             out = self.setup_git(flag, verify=True)
             self.assertTrue(out[0].startswith('git version '))
             self.assertFalse(any('apt-get' in line or 'brew' in line for line in out))
+
+    def test_macos_keeps_http_locale_fallback_without_dynamic_gettext(self):
+        build = (ROOT / 'compat/upstream/build.sh').read_text()
+        self.assertNotRegex(build, r'(?m)^\s*NO_GETTEXT\s*=')
+        self.assertIn('"$intl/lib/libintl.a" "$dst/portable-libs/"', build)
+        self.assertIn('MSGFMT = $intl/bin/msgfmt', build)
+        self.assertIn('-L$dst/portable-libs -framework CoreFoundation', build)
+        self.assertNotIn('-L$intl/lib', build)
 
     def test_macos_producer_checks_the_oracle_and_every_archived_binary(self):
         with TemporaryDirectory() as tmp:

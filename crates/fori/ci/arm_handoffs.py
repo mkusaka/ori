@@ -86,7 +86,7 @@ def evidence(stream, run, head):
     return name, events, bool(end and bound and not errors)
 
 
-def job_logs(root, run, head, jobs, panel, selected):
+def job_logs(root, run, head, jobs, panel, selected, *, require_hosted=False):
     # A newer log archive can contain jobs missing from an earlier API snapshot.
     saved = {}
     if (root / 'logs.zip').exists():
@@ -126,6 +126,12 @@ def job_logs(root, run, head, jobs, panel, selected):
         if events is None:
             raise ValueError(f'excess handoff markers: {name}')
         assigned = job and job['status'] == 'completed' and job['conclusion'] == 'success' and job.get('runner_id')
+        if require_hosted and assigned:
+            label = 'macos-26' if panel == 'hour-macos' else 'ubuntu-24.04-arm'
+            hosted = (job.get('labels') == [label] and job.get('runner_group_name') == 'GitHub Actions'
+                      and type(job.get('runner_group_id')) is int and job['runner_group_id'] == 0)
+            print(f'{key} job={number} required label={label} hosted={hosted}')
+            assigned = hosted
         logs[key] = number, events, closed, bool(assigned)
     return logs
 
@@ -152,7 +158,9 @@ def upload(items, name):
     return [('upload', name), ('sent', digest), ('final', name, str(number)), ('url', str(number))]
 
 
-def check(root, panel):
+def check(root, panel, *, require_hosted=False):
+    if require_hosted and panel == 'upkeep':
+        raise ValueError('hosted placement requires an hour or transfer panel')
     run, head, jobs = original_jobs(root)
     items = manifest(root / 'artifacts.json', run, head)
     producer, client, trials = plan(panel)
@@ -164,7 +172,8 @@ def check(root, panel):
         raise ValueError(f'unplanned results: {sorted(extra)}')
     print(f'run={run} head={head} panel={panel}')
     pairs = UPKEEP_PAIRS if panel == 'upkeep' else {}
-    logs = job_logs(root, run, head, jobs, panel, trials.keys() | {producer} | pairs.keys())
+    logs = job_logs(root, run, head, jobs, panel, trials.keys() | {producer} | pairs.keys(),
+                    require_hosted=require_hosted)
     owners = {}
     if logs.keys() & pairs.keys():
         for owner, keys in pairs.items():
@@ -237,8 +246,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('panel', choices=['hour', 'hour-macos', 'transfer', 'upkeep'])
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--require-hosted', action='store_true',
+                        help='require hosted placement for the hour or transfer producer and all consumers')
     args = parser.parse_args()
     try:
-        raise SystemExit(check(args.directory, args.panel))
+        raise SystemExit(check(args.directory, args.panel, require_hosted=args.require_hosted))
     except (BadZipFile, ValueError, TypeError, OSError, KeyError, RuntimeError) as error:
         parser.error(str(error))

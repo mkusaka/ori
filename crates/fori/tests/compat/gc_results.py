@@ -2,11 +2,15 @@
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
-from zipfile import BadZipFile
+import re
+from zipfile import BadZipFile, ZipFile
 
 import gc_faults
+import io_assignments
 import io_delta
+import io_platform
 from late_retry import GC_OUTPUTS
 
 
@@ -16,7 +20,31 @@ TARGETS = 'site targets gc-full '
 PHASES = dict(start=13, append=60, compact=52, idle=2, objects=60) | {'pack-refs': 2}
 
 
-def compare(events, verdicts, evidence, totals):
+def storage_targets(events, kind):
+    # The expiry checker fixes the prefix through the last manifest. Do not
+    # let the archive itself choose the subsequent publication schedule.
+    tmp = '.git/objects/pack/tmp'
+    graph = '.git/objects/info/commit-graph'
+    width = {'sha1-reftable': 40, 'sha256-reftable': 64}[kind]
+    links = [path for op, n, path in events if op == 'link' and n == 6]
+    if len(links) != 1 or not re.fullmatch(r'\.git/objects/pack/pack-[0-9a-f]{%d}\.pack' % width, links[0]):
+        raise ValueError('wrong GC pack name or object format')
+    stem = links[0].removesuffix('.pack')
+    expected = [('write', n, tmp) for n in (24, 25, 26)]
+    for n in (1, 2, 3):
+        expected.extend([('fsync', n, tmp), ('close', n+19, tmp)])
+    expected.extend([('write', 27, tmp), ('write', 28, tmp), ('close', 23, tmp)])
+    expected.extend(('link', n, stem + suffix) for n, suffix in enumerate(('.pack', '.keep', '.rev', '.idx'), 6))
+    for n, directory, name in ((29, '.git/info/', 'refs'), (30, '.git/objects/info/', 'packs')):
+        expected.extend([('write', n, directory+'tmp'), ('close', n-5, directory+'tmp'),
+                         ('rename', n-22, directory+name)])
+    expected.extend([('write', 31, graph+'.lock'), ('fsync', 4, graph+'.lock'),
+                     ('close', 26, graph+'.lock'), ('rename', 9, graph)])
+    if events[-len(expected):] != expected:
+        raise ValueError('wrong GC storage targets or publication order')
+
+
+def compare(events, verdicts, evidence, totals, *, report_kind=None):
     phases = gc_faults.phases(events)
     counts = Counter()
     failures = paired = late_failures = 0
@@ -26,10 +54,6 @@ def compare(events, verdicts, evidence, totals):
     git = {n: (ordinal, path) for n, _, ordinal, path in io_delta.gc_stops()}
     for n, ordinal in ((24, 17), (25, 21), (26, 19), (31, 27)):
         git[n] = ordinal, GC_OUTPUTS[n]
-    writes = {n: path for op, n, path in phases if op == 'write'}
-    if ([writes.get(n) for n in range(24, 29)] != ['.git/objects/pack/tmp'] * 5
-            or writes.get(31) != '.git/objects/info/commit-graph.lock'):
-        raise ValueError('wrong GC pack or graph write targets')
     for event, (phase, ranges) in phases.items():
         op, n, _ = event
         modes = [('ENOSPC', 28), ('EIO', 5)]
@@ -61,7 +85,10 @@ def compare(events, verdicts, evidence, totals):
                 rows.insert(0, f"{DISK}{site} before status 128 {{'packs': {packs}, 'indexes': {packs}}}")
                 if passed:
                     rows.append(f"{DISK}{site} after status 0 {{'packs': 1, 'indexes': 1}}")
-            if evidence.get(key) != rows:
+            complete = evidence.get(key) == rows
+            if report_kind and op == 'close' and n in (20, 21):
+                print(report_kind, 'pack close', n, mode, f'prefix={complete}', verdicts[key])
+            if not complete:
                 incomplete.append(f'{mode} {site}: {verdicts[key]}')
             counts[phase] += 1
             failures += not passed
@@ -77,7 +104,7 @@ def compare(events, verdicts, evidence, totals):
     return sum(counts.values()), paired, failures
 
 
-def review(lines, kind):
+def review(lines, kind, *, report_closes=False):
     targets, markers, evidence, totals = [], [], {}, {}
 
     def collect():
@@ -106,26 +133,71 @@ def review(lines, kind):
         raise ValueError('missing GC baseline')
     raw, = targets
     events = [tuple(e) for e in json.loads(raw)]
-    result = compare(events, sites, evidence, totals.get('gc-full'))
+    storage_targets(events, kind)
+    result = compare(events, sites, evidence, totals.get('gc-full'), report_kind=kind if report_closes else None)
     io_delta.gc_recovery(sites, markers)
     return result
 
 
-def audit(directory, platform):
-    remaining = {key for key, writers in io_delta.writer_plan(platform).items()
-                 if key[1].endswith('-reftable') and 'gc-full' in writers}
-    if len(remaining) != 2:
+def saved_log(inputs, name, kind, owner):
+    run, attempt, head, owners, artifacts, files = inputs
+    job, phases = owners.get(name, ({}, None))
+    artifact = artifacts.get(name)
+    if not job or not artifact:
+        raise ValueError('missing job or manifest entry')
+    branch = job['head_branch']
+    if (job['workflow_name'] != 'fori mixed' or not branch.startswith('fori-ci/mixed-io-')
+            or artifact['workflow_run']['head_branch'] != branch):
+        raise ValueError('wrong GC workflow or branch')
+    if job['name'] != owner:
+        raise ValueError(f'wrong GC assignment: expected {owner}')
+    restore = 'Restore interposable clients and install runtime dependencies'
+    trial, publish = 'Trial '+name, 'Publish '+name
+    status = phases.get('Trial') if phases else None
+    steps = [(s['name'], s['conclusion']) for s in job['steps'] if s['name'] in (restore, trial, publish)]
+    if (job['status'] != 'completed' or job['conclusion'] not in ('success', 'failure') or not job['runner_id']
+            or status not in ('success', 'failure') or status == 'failure' and job['conclusion'] != 'failure'
+            or steps != [(restore, 'success'), (trial, status), (publish, 'success')]):
+        raise ValueError('need completed GC trial after restore and successful publication')
+    with io_assignments.zip_evidence(name, files, artifact) as (state, stream):
+        if stream is None or os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
+            raise ValueError(f'{state}: missing or wrong size GC archive')
+        print(f"run={run} attempt={attempt} head={head} job={job['id']} artifact={artifact['id']} "
+              f"trial={status} job result={job['conclusion']}")
+        with ZipFile(stream) as archive:
+            member = kind + '.log'
+            if archive.namelist().count(member) != 1:
+                raise ValueError(f'need one {member}')
+            yield from io_delta.member(archive, member)
+
+
+def audit(directory, platform, head=None):
+    assigned = sorted(key for key, writers in io_delta.writer_plan(platform).items()
+                      if key[1].endswith('-reftable') and 'gc-full' in writers)
+    if sorted(kind for _, kind in assigned) != ['sha1-reftable', 'sha256-reftable']:
         raise ValueError('need both reftable GC assignments')
+    if head is not None:
+        if (directory/'jobs.json').stat().st_size > 8 << 20:
+            raise ValueError('oversized job snapshot')
+        inputs = io_assignments.inputs(directory)
+        if str(inputs[0]) != directory.name or inputs[2] != head:
+            raise ValueError('wrong GC run or head')
+        schedule = io_platform.schedule(platform)
+        logs = ((name, platform, kind, saved_log(inputs, name[:-4], kind, schedule[name[:-4]][1]))
+                for name, kind in assigned)
+    else:
+        logs = io_delta.logs(directory)
+    remaining = set(assigned)
     valid = True
-    for name, system, kind, lines in io_delta.logs(directory):
+    for name, system, kind, lines in logs:
         if system != platform or (name, kind) not in remaining:
             continue
         remaining.remove((name, kind))
         try:
-            prefixes, pairs, failures = review(lines, kind)
+            prefixes, pairs, failures = review(lines, kind, report_closes=True)
             print(name, kind, 'prefixes', prefixes, 'paired retries', pairs, 'ordinary failures', failures)
             valid &= failures == 0
-        except (ValueError, RuntimeError) as exc:
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, BadZipFile) as exc:
             print(name, kind, 'incomplete:', exc)
             valid = False
     for name, kind in sorted(remaining):
@@ -137,8 +209,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('platform', choices=io_delta.SYSTEMS)
+    parser.add_argument('--head', help='require matching original jobs and artifact digests at this full revision')
     args = parser.parse_args()
     try:
-        raise SystemExit(not audit(args.directory, args.platform))
-    except (OSError, ValueError, BadZipFile) as exc:
+        raise SystemExit(not audit(args.directory, args.platform, args.head))
+    except (OSError, KeyError, TypeError, ValueError, BadZipFile) as exc:
         parser.error(str(exc))

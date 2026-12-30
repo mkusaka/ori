@@ -9,7 +9,7 @@ import zipfile
 from overlap import Repo, compare
 from names_pairs import PAIRS
 from overlap_results import (CASES, audit, export_branches, folded, helper_archive, helper_exports, helper_imports,
-                             helper_options, helper_ref_bytes, import_branches, import_default, import_duplex,
+                             helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_namespaces, import_private, import_selected, import_tag_checkout, import_tags,
                              interruptions, pairs, paths,
                              recursive_clone, reference_pairs, stopped_branches,
@@ -139,6 +139,28 @@ def tag_rows():
             if native:
                 rows.extend([f'{fmt} eleven refused tag snapshots without publication or replay',
                              f"{fmt} plain ('--single-branch',) paired"])
+    return rows
+
+
+def bare_rows():
+    rows = []
+    bare, mirror, single = '--bare', '--mirror', '--single-branch'
+    no_tags, tables = '--no-tags', '--ref-format=reftable'
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, *args in [('heads', bare), ('heads', mirror), ('heads', bare, single, '-b', 'topic'),
+                                ('plain', mirror), ('plain', bare), ('plain', bare, no_tags),
+                                ('plain', bare, '-b', 'topic'), ('fallback', bare, single),
+                                ('plain', bare, single, '-b', 'topic', tables), ('fallback', mirror, tables),
+                                ('plain', bare, single, '-b', 'base', no_tags), ('plain', mirror, single, '-b', 'topic')]:
+                rows.append(f'{fmt} {mode} {tuple(args)} paired')
+            if native:
+                for flag in (bare, mirror):
+                    rows.append(f'{fmt} {flag} six invalid snapshots refused without publication or replay')
+                    rows.append(f'{fmt} plain {(flag,)} paired')
+                for flag, backend in ((bare, 'files'), (mirror, 'reftable')):
+                    rows.append(f'{fmt} {flag} {backend} peer retained without partial publication')
+                    rows.append(f"{fmt} plain {(flag, '--ref-format='+backend)} paired")
     return rows
 
 
@@ -412,7 +434,8 @@ class Evidence(unittest.TestCase):
                                      (import_tags, tag_rows(), (18, 20)),
                                      (import_private, private_rows(), (16, 20)),
                                      (import_namespaces, private_rows(tags=True), (16, 20)),
-                                     (import_tag_checkout, checkout_rows(), (22, 24))):
+                                     (import_tag_checkout, checkout_rows(), (22, 24)),
+                                     (import_bare, bare_rows(), (24, 32))):
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
             for i in range(len(rows)):
                 for replacement in ([], [rows[i], rows[i]], [rows[(i+1) % len(rows)]]):
@@ -704,7 +727,8 @@ class Evidence(unittest.TestCase):
                     'import-default.txt': snapshot_rows(True), 'import-branches.txt': snapshot_rows(False),
                     'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
-                    'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows()}
+                    'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
+                    'import-bare.txt': bare_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -715,7 +739,7 @@ class Evidence(unittest.TestCase):
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
-                         'import-tag-checkout.txt'):
+                         'import-tag-checkout.txt', 'import-bare.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)

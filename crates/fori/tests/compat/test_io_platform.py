@@ -89,6 +89,21 @@ class Platform(unittest.TestCase):
             self.assertEqual(assignments(self.root), 1)
         self.assertIn('6 assigned names, 6/31 verified ZIPs', output.getvalue())
 
+    def test_cancelled_placeholder_can_finish_one_second_before_creation(self):
+        self.build(ARM)
+        job = self.cancelled_matrix()
+        job['completed_at'] = '2025-12-31T23:59:59Z'
+        self.assertEqual(self.report()[0], 0)
+        status, text = self.report(MAC)
+        self.assertEqual(status, 1)
+        self.assertIn('archives=0/24 successful-handoffs=0/24', text)
+        for field, value in [('completed_at', '2025-12-31T23:59:58Z'), ('completed_at', '2026-01-01T00:00:01Z'),
+                             ('completed_at', None), ('completed_at', 'invalid'), ('runner_id', 1),
+                             ('steps', [{'name': 'Set up job'}]), ('labels', ['macos-26'])]:
+            self.jobs[MAC_MATRIX] = job | {field: value}
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'matrix cancellation'):
+                self.report()
+
     def test_only_an_unassigned_cancelled_placeholder_is_ignored(self):
         self.build(ARM)
         job = self.cancelled_matrix()

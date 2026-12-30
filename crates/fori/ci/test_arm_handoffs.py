@@ -77,12 +77,48 @@ class Handoffs(unittest.TestCase):
         text = log(name, 1, 5, source='\n2026-01-01T10:00:02.1234567Z '.join(events))
         (self.root / f'{number}.log').write_text(text)
 
-    def run_check(self):
+    def run_check(self, *, require_hosted=False):
         for key, rows in [('jobs', self.jobs), ('artifacts', self.items)]:
             (self.root / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows}))
         with redirect_stdout(StringIO()) as output:
-            status = check(self.root, self.panel)
+            status = check(self.root, self.panel, require_hosted=require_hosted)
         return status, output.getvalue()
+
+    def test_placement_checks_only_the_selected_producer_and_consumers(self):
+        for panel in ('hour', 'hour-macos', 'transfer'):
+            self.build(panel)
+            label = 'macos-26' if panel == 'hour-macos' else 'ubuntu-24.04-arm'
+            for row in self.jobs:
+                row.update(labels=[label], runner_group_name='GitHub Actions', runner_group_id=0)
+            self.jobs.append(job(99, 'plan') | dict(labels=['pool'], runner_group_name='Default', runner_group_id=1))
+            status, text = self.run_check(require_hosted=True)
+            self.assertEqual(status, 0, text)
+            self.assertEqual(text.count('hosted=True'), len(self.jobs)-1)
+            for index in (0, 1, -2):
+                original = self.jobs[index]
+                for change in [dict(labels=['pool']), dict(labels=[label, 'pool']), dict(labels=[]),
+                               dict(runner_group_name='Default'), dict(runner_group_id=1),
+                               dict(runner_group_id=False), dict(runner_group_id=None)]:
+                    self.jobs[index] = original | change
+                    with self.subTest(panel=panel, index=index, change=change):
+                        status, text = self.run_check(require_hosted=True)
+                        self.assertEqual(status, 1, text)
+                        self.assertIn(f"job={original['id']} required label={label} hosted=False", text)
+                self.jobs[index] = original
+
+    def test_pool_receipts_prove_handoffs_not_hosted_placement(self):
+        self.build('hour')
+        for i, row in enumerate(self.jobs):
+            row.update(labels=['pool'] if i else ['ubuntu-24.04-arm'], runner_group_id=int(bool(i)),
+                       runner_group_name='Default' if i else 'GitHub Actions')
+        self.assertEqual(self.run_check()[0], 0)
+        status, text = self.run_check(require_hosted=True)
+        self.assertEqual(status, 1)
+        self.assertIn('receipts=10/10', text)
+        self.assertIn('logged=10/10 archives=10/10 handoffs=0/10', text)
+        self.build('upkeep')
+        with self.assertRaisesRegex(ValueError, 'hour or transfer'):
+            self.run_check(require_hosted=True)
 
     def test_macos_hour_requires_the_darwin_producer_restore_and_receipt(self):
         self.build('hour-macos')

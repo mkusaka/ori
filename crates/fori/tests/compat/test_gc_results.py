@@ -1,11 +1,13 @@
 """Independent publication, retry and supplementary evidence in a saved GC log."""
 from collections import Counter
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import gc_faults
@@ -18,26 +20,27 @@ from test_io_delta import gc_log
 KIND = 'sha1-reftable'
 
 
-def log():
+def log(kind=KIND):
     events = test_gc_faults.Expiry.expiry_trace()[:-1]
     tmp, graph = '.git/objects/pack/tmp', '.git/objects/info/commit-graph.lock'
     events.extend(('write', n, tmp) for n in range(24, 27))
     for n in range(1, 4):
         events.extend([('fsync', n, tmp), ('close', n+19, tmp)])
     events.extend([('write', 27, tmp), ('write', 28, tmp), ('close', 23, tmp)])
-    events.extend(('link', n, '.git/objects/pack/pack-' + 'a'*40 + suffix)
+    width = 40 if kind == KIND else 64
+    events.extend(('link', n, '.git/objects/pack/pack-' + 'a'*width + suffix)
                   for n, suffix in enumerate(('.pack', '.keep', '.rev', '.idx'), 6))
     for n, directory, name in [(29, '.git/info/', 'refs'), (30, '.git/objects/info/', 'packs')]:
         events.extend([('write', n, directory+'tmp'), ('close', n-5, directory+'tmp'), ('rename', n-22, directory+name)])
     events.extend([('write', 31, graph), ('fsync', 4, graph), ('close', 26, graph), ('rename', 9, graph[:-5])])
-    markers, _ = gc_log(KIND)
+    markers, _ = gc_log(kind)
     peers = {}
     for row in markers[1:37]:
         site, peer = row.removeprefix('GC recovery stops earlier than Git ').split(' Git ')
         peers[site] = peer.removesuffix(' full False')
     phases = gc_faults.phases(events)
     counts = dict(Counter(e[0] for e in events))
-    lines = markers + [f'gc-full {KIND} baseline {counts}', 'site targets gc-full ' + json.dumps(events),
+    lines = markers + [f'gc-full {kind} baseline {counts}', 'site targets gc-full ' + json.dumps(events),
                        'site trials gc-full 189']
     for mode, error in [('full disk', 28), ('single', 0)]:
         full = mode == 'full disk'
@@ -90,12 +93,40 @@ class GCResults(unittest.TestCase):
             root = Path(tmp)
             for shard, kind in enumerate((KIND, 'sha256-reftable')):
                 with ZipFile(root / f'writer-errors-{system}-{shard}.zip', 'w') as z:
-                    z.writestr(kind + '.log', '\n'.join(log()).replace(KIND, kind))
+                    z.writestr(kind + '.log', '\n'.join(log(kind)))
                 with redirect_stdout(StringIO()) as output:
                     self.assertFalse(gc_results.audit(root, system))
                 text = output.getvalue()
                 self.assertEqual(text.count('prefixes 189 paired retries 30 ordinary failures 42'), shard + 1)
                 self.assertEqual(text.count('missing GC log'), 1 - shard)
+
+    def test_targets_and_all_receipts_can_agree_on_the_wrong_publication(self):
+        lines = log()
+        for source, replacement in [('.keep', '.other'), ('.rev', '.idx2'),
+                                    ('a'*40+'.idx', 'b'*40+'.idx'), ('a'*40, 'a'*64),
+                                    ('a'*40, 'x'*40), ('.git/objects/info/commit-graph', '.git/graph'),
+                                    ('.git/objects/info/packs', '.git/objects/info/other')]:
+            changed = [line.replace(source, replacement) for line in lines]
+            with self.subTest(source=source):
+                self.assertNotEqual(changed, lines)
+                self.assertEqual(len(io_delta.read_log(changed, KIND)[1]), 189)
+                with self.assertRaisesRegex(ValueError, 'wrong GC (storage|pack)'):
+                    gc_results.review(changed, KIND)
+
+    def test_all_pack_close_and_sync_positions_are_fixed(self):
+        events = [tuple(e) for e in json.loads(next(line[len(gc_results.TARGETS):] for line in log()
+                                                    if line.startswith(gc_results.TARGETS)))]
+        gc_results.storage_targets(events, KIND)
+        for i in range(len(events)-26, len(events)):
+            with self.subTest(event=events[i]):
+                op, n, path = events[i]
+                changed = events[:i] + [(op, n, path+'.other')] + events[i+1:]
+                with self.assertRaises(ValueError):
+                    gc_results.storage_targets(changed, KIND)
+                if i+1 < len(events):
+                    swapped = events[:i] + [events[i+1], events[i]] + events[i+2:]
+                    with self.assertRaises(ValueError):
+                        gc_results.storage_targets(swapped, KIND)
 
     def test_same_summary_and_matching_pair_are_insufficient(self):
         lines = log()
@@ -151,3 +182,99 @@ class GCResults(unittest.TestCase):
         for first in ([], [lines[i]]*2, [lines[i].replace('write', 'rename')]):
             with self.assertRaisesRegex(ValueError, 'publication'):
                 gc_results.review(lines[:i] + first + lines[i+1:], KIND)
+
+
+class SavedGC(unittest.TestCase):
+    head = 'c'*40
+    platform = 'ubuntu-24.04-arm'
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)/'123'
+        self.directory.mkdir()
+        self.jobs, self.artifacts = [], []
+        for n, kind in enumerate((KIND, 'sha256-reftable')):
+            name = f'writer-errors-{self.platform}-{n}'
+            path = self.directory/(name+'.zip')
+            with ZipFile(path, 'w') as archive:
+                archive.writestr(kind+'.log', '\n'.join(log(kind)))
+            source = dict(id=123, head_sha=self.head, head_branch='fori-ci/mixed-io-test')
+            self.artifacts.append(dict(name=name, id=100+n, workflow_run=source,
+                                       size_in_bytes=path.stat().st_size,
+                                       digest='sha256:'+sha256(path.read_bytes()).hexdigest()))
+            steps = [dict(name='Restore interposable clients and install runtime dependencies', conclusion='success'),
+                     dict(name='Trial '+name, conclusion='failure'), dict(name='Publish '+name, conclusion='success')]
+            self.jobs.append(dict(name=f'writer errors {self.platform} {n}', id=200+n, run_id=123, runner_id=1,
+                                  status='completed', conclusion='failure', steps=steps, run_attempt=1,
+                                  workflow_name='fori mixed', head_branch=source['head_branch'], head_sha=self.head))
+
+    def save(self):
+        for key, rows in [('jobs', self.jobs), ('artifacts', self.artifacts)]:
+            (self.directory/(key+'.json')).write_text(json.dumps({key: rows, 'total_count': len(rows)}))
+
+    def audit(self):
+        self.save()
+        with redirect_stdout(StringIO()) as output:
+            self.assertFalse(gc_results.audit(self.directory, self.platform, self.head))
+        return output.getvalue()
+
+    def test_complete_failed_trials_are_reviewed_not_credited(self):
+        text = self.audit()
+        self.assertEqual(text.count('prefixes 189 paired retries 30 ordinary failures 42'), 2)
+        for kind in (KIND, 'sha256-reftable'):
+            for n in (20, 21):
+                for mode in ('EIO', 'ENOSPC'):
+                    self.assertEqual(text.count(f'{kind} pack close {n} {mode} prefix=True passed'), 1)
+        for i in range(2):
+            self.assertIn(f'job={200+i} artifact={100+i} trial=failure', text)
+        with self.assertRaisesRegex(ValueError, 'run or head'):
+            gc_results.audit(self.directory, self.platform, 'd'*40)
+        for job in self.jobs:
+            job['run_attempt'] = 2
+        with self.assertRaisesRegex(ValueError, 'original attempt'):
+            self.audit()
+
+    def test_incomplete_or_misassigned_trial_does_not_hide_other_hash(self):
+        job, artifact = self.jobs[0], self.artifacts[0]
+        steps = job['steps']
+        for target, change in [(job, dict(status='in_progress')), (job, dict(conclusion='cancelled')),
+                               (job, dict(conclusion='success')), (job, dict(runner_id=0)),
+                               (job, dict(workflow_name='other')), (job, dict(head_branch='fori-ci/mixed-io-other')),
+                               (job, dict(steps=[steps[1], steps[0], steps[2]])),
+                               (job, dict(steps=steps[1:])), (artifact, dict(size_in_bytes=1)),
+                               (artifact, dict(digest='sha256:'+'f'*64)),
+                               *((s, dict(conclusion='skipped')) for s in steps)]:
+            with self.subTest(change=change), patch.dict(target, change):
+                text = self.audit()
+                self.assertIn('sha1-reftable incomplete:', text)
+                self.assertIn('sha256-reftable prefixes 189', text)
+
+    def test_mac_shards_require_the_planned_peer_not_just_the_log_name(self):
+        self.platform = 'macos-26'
+        for i, (shard, peer) in enumerate(((8, 1), (9, 15))):
+            job, artifact = self.jobs[i], self.artifacts[i]
+            old = artifact['name']
+            name = f'writer-errors-macos-26-{shard}'
+            artifact['name'] = name
+            (self.directory/(old+'.zip')).rename(self.directory/(name+'.zip'))
+            job['name'] = f'writer errors macos-26 {shard} and {peer}'
+            for step in job['steps']:
+                step['name'] = step['name'].replace(old, name)
+        self.assertEqual(self.audit().count('prefixes 189'), 2)
+        self.jobs[0]['name'] = 'writer errors macos-26 8 and 2'
+        self.assertIn('wrong GC assignment: expected writer errors macos-26 8 and 1', self.audit())
+
+    def test_read_verified_stream_not_replacement_path(self):
+        first = self.directory/(self.artifacts[0]['name']+'.zip')
+        original = gc_results.ZipFile
+
+        def replace(stream):
+            if not first.with_suffix('.old').exists():
+                first.rename(first.with_suffix('.old'))
+                first.write_bytes(b'not an archive')
+            return original(stream)
+
+        with patch.object(gc_results, 'ZipFile', side_effect=replace):
+            self.assertEqual(self.audit().count('prefixes 189'), 2)
+        self.assertIn('digest mismatch', self.audit())

@@ -450,6 +450,24 @@ def import_tag_checkout(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_bare(lines):
+    pairs = ["heads ('--bare',)", "heads ('--mirror',)", "heads ('--bare', '--single-branch', '-b', 'topic')",
+             "plain ('--mirror',)", "plain ('--bare',)", "plain ('--bare', '--no-tags')",
+             "plain ('--bare', '-b', 'topic')", "fallback ('--bare', '--single-branch')",
+             "plain ('--bare', '--single-branch', '-b', 'topic', '--ref-format=reftable')",
+             "fallback ('--mirror', '--ref-format=reftable')",
+             "plain ('--bare', '--single-branch', '-b', 'base', '--no-tags')",
+             "plain ('--mirror', '--single-branch', '-b', 'topic')"]
+    guards = []
+    for flag in ('--bare', '--mirror'):
+        guards.extend([f'{flag} six invalid snapshots refused without publication or replay',
+                       f"plain ('{flag}',) paired"])
+    for flag, backend in (('--bare', 'files'), ('--mirror', 'reftable')):
+        guards.extend([f'{flag} {backend} peer retained without partial publication',
+                       f"plain ('{flag}', '--ref-format={backend}') paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def import_private(lines):
     pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
              "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
@@ -510,7 +528,7 @@ def audit(path, runner_os='Linux'):
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,
                         'import-duplex.txt': import_duplex, 'import-tags.txt': import_tags,
                         'import-private.txt': import_private, 'import-namespaces.txt': import_namespaces,
-                        'import-tag-checkout.txt': import_tag_checkout})
+                        'import-tag-checkout.txt': import_tag_checkout, 'import-bare.txt': import_bare})
     failures = []
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

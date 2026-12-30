@@ -152,7 +152,11 @@ The native reftable fixture collapses four pack drafts to the same `tmp` site. B
 
 For a failed native close 20 or 21, also require the remaining drafts to close in order after unlink. `OV_IO_GC_DRAFTS=close` tracks the three original writable descriptors, device and inode, name and size. Only after the injected close fails may the tracer emit `close:unlinked` with the original name. It requires zero links and the exact descriptor path (on Linux, the original name plus the procfs ` (deleted)` suffix). A literal suffixed name, an unverified cleanup or a missing tail is not evidence.
 
-Run `python3 -B gc_results.py DIRECTORY PLATFORM` on the saved writer archives after verifying their digests. It checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence **or** ordinary failures.
+Run `python3 -B gc_results.py RUN_ID PLATFORM --head FULL_SHA` from the tested revision with `jobs.json`, `artifacts.json` and the two assigned writer ZIPs in the numbered run directory. The reader verifies the original attempt, workflow, revision, shard ownership, client restore, trial and publication order, size and SHA-256 before reading each log from the same open file. A failed trial with a successful upload can still show where recovery stopped. A missing or damaged archive does not establish the other hash's result. Without `--head`, verify the job and archive provenance separately.
+
+The reader checks the 26 storage operations after expiry against the expected schedule, not just the trace printed by the same run. Require `prefix=True passed` on each of the four ENOSPC and EIO results for closes 20 and 21 per hash. A verified prefix by itself does not prove recovery. The pack, keep, reverse index and index links must publish in that order and name the same pack, with a 40- or 64-digit ID as appropriate. The server files and commit graph follow the pack.
+
+The reader checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence **or** ordinary failures.
 
 `io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.
 
@@ -298,7 +302,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 24 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 25 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -405,6 +409,7 @@ Check the Linux-only client runs in order: Git against itself, then Git against 
 | `import-default.txt` | 16 | 18 | Per hash, ten rejected snapshots without publication or replay |
 | `import-branches.txt` | 14 | 16 | Ordinary bundle, refusal of invalid, incomplete and selective snapshots, then a clean full retry |
 | `import-tags.txt` | 18 | 20 | Single-branch tag selection and full imports without tags, eleven refused snapshots per hash and a clean retry |
+| `import-bare.txt` | 24 | 32 | Per hash, six refused snapshots each for bare and mirror clones, a retained files branch and a retained reftable private tag, each group followed by a clean retry |
 | `import-tag-checkout.txt` | 22 | 24 | Per hash, distinguish a selected tag from a same-named branch, then verify 15 refused selections and a clean fallback retry |
 | `import-namespaces.txt` | 16 | 20 | Per hash, 17 invalid imports, then a retained peer tag and clean retry for both files and reftable |
 | `import-private.txt` | 16 | 20 | Per hash, 21 failed clones and a refused mapped fetch, then a preserved private peer and clean retry on each backend |
@@ -490,8 +495,11 @@ Use the separate site, durability and retirement reviews for coverage.
 
 If the Mac build was cancelled before fan-out, the jobs response can include
 a single cancelled matrix expression instead of numbered jobs. The readers
-report this unassigned row without giving it any shard or time. ARM review
-can still proceed. Mac coverage remains missing and the full handoff cannot
+report this unassigned row without giving it any shard or time. Its creation
+and start must coincide. Completion can match that instant or precede it by
+one second, as seen in the cancelled matrices for runs 52749984632 and
+52761800335. There must be no runner, labels or steps. ARM review can still
+proceed. Mac coverage remains missing and the full handoff cannot
 pass. A conflicting Mac assignment or archive is not a valid substitute.
 
 The `mixed-io-*` volume check needs Linux x64. When Linux writers use ARM, the volume job builds its own x64 client alongside the native producers. When they use x64, the volume is listed first in the single-slot Linux matrix to avoid waiting behind all six writer shards. Matrix order is a scheduling preference, not proof of pickup. Check actual job starts.

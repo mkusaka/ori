@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
@@ -28,6 +29,18 @@ def snapshot(directory, key):
 MAC_MATRIX = 'writer errors ${{ matrix.os }} ${{ matrix.shard }} and ${{ matrix.peer.shard }}'
 
 
+def cancellation_times(job):
+    # An unexpanded matrix can be marked complete one second before its synthetic start.
+    stamp = '%Y-%m-%dT%H:%M:%SZ'
+    try:
+        created = datetime.strptime(job['created_at'], stamp)
+        completed = datetime.strptime(job['completed_at'], stamp)
+    except (TypeError, ValueError):
+        return False
+    return (job['created_at'] == job['started_at']
+            and created - completed in (timedelta(0), timedelta(seconds=1)))
+
+
 def owners(jobs):
     result = {}
     cancelled = None
@@ -40,8 +53,7 @@ def owners(jobs):
             if (cancelled is not None or not job['id'] or job['status'] != 'completed'
                     or job['conclusion'] != 'cancelled'
                     or job['runner_id'] not in (None, 0) or job.get('runner_name') or job['labels'] != []
-                    or job['steps'] != [] or not job['created_at']
-                    or not job['created_at'] == job['started_at'] == job['completed_at']):
+                    or job['steps'] != [] or not cancellation_times(job)):
                 raise ValueError('unexpected Mac matrix cancellation')
             cancelled = job['id']
             continue
