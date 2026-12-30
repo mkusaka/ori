@@ -187,6 +187,52 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
+def reset_patch_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    names = ('one', 'two', '-U1', '--hard', '--no-auto-advance')
+    for name in names:
+        (seed.root/name).write_bytes(b'staged\n')
+    seed.git('add -- ' + ' '.join(names))
+    for name in names:
+        (seed.root/name).write_bytes(b'local edits\n')
+    before = (seed.dot/'index').read_bytes()
+    p = seed.run('reset -p one --no-auto-advance', b'y\ny\n', exe=FORI)
+    check(p.returncode == 128 and b'manual interactive reset' in p.stderr, p.stderr)
+    check((seed.dot/'index').read_bytes() == before, 'manual option changed index')
+    writers.check_locks(seed)
+    cmd = 'reset -p one -U1 two'
+    answers = b'y\ny\ny\n'
+    args = argv(FORI, cmd)
+    control = Repo(base/'control', FORI, trace, table, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(p.returncode == 0, p.stderr)
+    check(control.git('show :one') == b'one' and control.git('show :two') == b'two', 'wrong patch selection')
+    check(control.git('show :-U1') == control.git('show :--hard') == b'staged', 'option selected a file')
+    for op, leaf in [('write', '.git/index.lock'), ('close', '.git/index.lock'), ('rename', '.git/index')]:
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/op, FORI, trace, table, seed=seed)
+        index = r.dot/'index'
+        before = index.read_bytes()
+        original = [(r.root/name).stat() for name in names]
+        head = r.oid()
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and index.read_bytes() == before, (site, p.stderr))
+
+        def unchanged():
+            writers.check_locks(r)
+            check(r.oid() == head, (site, 'HEAD'))
+            for name, old in zip(names, original):
+                path = r.root/name
+                check(os.path.samestat(old, path.stat()) and path.read_bytes() == b'local edits\n', (site, name))
+
+        unchanged()
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(r.git('ls-files -s') == control.git('ls-files -s'), (site, 'retry'))
+        unchanged()
+        r.git('fsck --strict')
+
+
 def overlay_preflight(base, trace):
     for kind in ('directory', 'file', 'untracked'):
         r = Repo(base/kind, FORI, trace, False)
@@ -2220,6 +2266,8 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
         path_list_preflight(root/'path-list-preflight', trace)
+        for table in (False, True):
+            reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options'):

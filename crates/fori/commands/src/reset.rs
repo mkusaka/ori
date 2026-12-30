@@ -50,12 +50,14 @@ fn report_ref(name: &str, error: &Error) {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some((option, rest)) = args.split_first()
-        && matches!(option.as_bytes(), b"-p" | b"--patch")
-        && !has_path_file(rest)
-    {
-        fori_core::trace::mode("patch-interactive");
-        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, rest);
+    let mut options = args.iter().take_while(|arg| *arg != "--");
+    let patch = options.clone().any(|arg| match arg.as_bytes() {
+        b"--patch" => true,
+        [b'-', short @ ..] => short.iter().find(|&&c| !matches!(c, b'q' | b'N')) == Some(&b'p'),
+        _ => false,
+    });
+    if patch && !options.any(path_input) {
+        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, args);
     }
     crate::add::patch::check_standalone(args)?;
     match ctx.repo.layout.format {
@@ -64,11 +66,36 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+fn path_input(arg: &OsString) -> bool {
+    matches!(arg.as_bytes(), b"--pathspec-from-file" | b"--pathspec-file-nul")
+        || arg.as_bytes().starts_with(b"--pathspec-from-file=")
+}
+
 pub(super) fn has_path_file(args: &[OsString]) -> bool {
-    args.iter().take_while(|arg| *arg != "--").any(|arg| {
-        matches!(arg.as_bytes(), b"--pathspec-from-file" | b"--pathspec-file-nul" | b"--no-pathspec-file-nul")
-            || arg.as_bytes().starts_with(b"--pathspec-from-file=")
-    })
+    args.iter().take_while(|arg| *arg != "--").any(|arg| path_input(arg) || arg == "--no-pathspec-file-nul")
+}
+
+pub(super) fn patch_option(flag: &[u8]) -> Result<bool> {
+    match flag {
+        b"--hard" | b"--mixed" | b"--soft" | b"--merge" | b"--keep" => {
+            Err(Error::invalid("options '--patch' and '--{hard,mixed,soft}' cannot be used together"))
+        }
+        // These control the ordinary reset that patch mode bypasses.
+        b"q"
+        | b"--quiet"
+        | b"--no-quiet"
+        | b"N"
+        | b"--intent-to-add"
+        | b"--no-intent-to-add"
+        | b"--refresh"
+        | b"--no-refresh"
+        | b"--recurse-submodules"
+        | b"--no-recurse-submodules"
+        | b"--auto-advance"
+        | b"--no-pathspec-file-nul" => Ok(true),
+        b"--no-auto-advance" => Err(Error::unsupported("manual interactive reset")),
+        _ => Ok(false),
+    }
 }
 
 fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result<Options<'a>> {
@@ -110,6 +137,14 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
         }
         args = rest;
     }
+    let (rev, paths) = operands::<H>(ctx, args)?;
+    Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths })
+}
+
+pub(super) fn operands<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    mut args: &'a [OsString],
+) -> Result<(&'a [u8], &'a [OsString])> {
     let mut rev = b"HEAD".as_slice();
     if let Some((arg, rest)) = args.split_first() {
         if arg == "--" {
@@ -157,7 +192,7 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             }
         }
     }
-    Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths: args })
+    Ok((rev, args))
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

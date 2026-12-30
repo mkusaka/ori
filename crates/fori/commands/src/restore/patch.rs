@@ -277,100 +277,90 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     let mut staged = false;
     let mut worktree = false;
     let mut operands = Vec::new();
-    let paths = if target == Target::Reset {
-        let mut settings = crate::add::patch::Settings::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            if arg == "--" {
-                break;
+    fori_core::trace::mode(if target == Target::Reset { "patch-interactive" } else { "patch" });
+    let mut context = -1;
+    let mut inter_hunk = -1;
+    // Only the separator ends option parsing. A late option must never select a same-named file.
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (before, literal) = args.split_at(end);
+    let mut flags = Flags::with_dash_operand(before);
+    let mut patch = false;
+    while let Some(arg) = flags.next() {
+        let flag = match arg {
+            Argument::Flag(flag) => flag,
+            Argument::Operand(path) => {
+                operands.push(path.clone());
+                continue;
             }
-            if !settings.option(arg.as_bytes(), &mut args)? {
-                if arg.as_bytes().starts_with(b"-") {
-                    return Err(Error::unsupported("interactive checkout option"));
-                }
-                positional = Some(arg);
-                break;
+        };
+        match flag {
+            b"p" | b"--patch" => patch = true,
+            flag if target == Target::Reset && crate::reset::patch_option(flag)? => (),
+            flag if target != Target::Reset
+                && let Some(value) = super::overlay_option(flag) =>
+            {
+                overlay = value
             }
-        }
-        settings.apply(&mut unified);
-        args.as_slice()
-    } else {
-        fori_core::trace::mode("patch");
-        let mut context = -1;
-        let mut inter_hunk = -1;
-        // Only the separator ends option parsing. A late option must never select a same-named file.
-        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-        let (before, literal) = args.split_at(end);
-        let mut flags = Flags::with_dash_operand(before);
-        let mut patch = false;
-        while let Some(arg) = flags.next() {
-            let flag = match arg {
-                Argument::Flag(flag) => flag,
-                Argument::Operand(path) => {
-                    operands.push(path.clone());
-                    continue;
-                }
-            };
-            match flag {
-                b"p" | b"--patch" => patch = true,
-                flag if let Some(value) = super::overlay_option(flag) => overlay = value,
-                b"S" | b"--staged" if target == Target::Restore => staged = true,
-                b"W" | b"--worktree" if target == Target::Restore => worktree = true,
-                b"s" | b"--source" if target == Target::Restore => {
-                    let Some(value) = flags.value() else { return Ok(ExitStatus::Usage) };
-                    source = Some(value);
-                }
-                value if target == Target::Restore && value.starts_with(b"--source=") => {
-                    source = value.strip_prefix(b"--source=")
-                }
-                _ => {
-                    let mut parts = flag.splitn(2, |&b| b == b'=');
-                    let slot = match parts.next() {
-                        Some(b"U" | b"--unified") => &mut context,
-                        Some(b"--inter-hunk-context") => &mut inter_hunk,
-                        _ => {
-                            eprintln!("error: unknown interactive checkout option '{}'", String::from_utf8_lossy(flag));
-                            return Ok(ExitStatus::Usage);
-                        }
-                    };
-                    let Some(value) = parts.next().or_else(|| flags.value()) else {
-                        eprintln!("error: option '{}' requires a value", String::from_utf8_lossy(flag));
+            b"S" | b"--staged" if target == Target::Restore => staged = true,
+            b"W" | b"--worktree" if target == Target::Restore => worktree = true,
+            b"s" | b"--source" if target == Target::Restore => {
+                let Some(value) = flags.value() else { return Ok(ExitStatus::Usage) };
+                source = Some(value);
+            }
+            value if target == Target::Restore && value.starts_with(b"--source=") => {
+                source = value.strip_prefix(b"--source=")
+            }
+            _ => {
+                let mut parts = flag.splitn(2, |&b| b == b'=');
+                let slot = match parts.next() {
+                    Some(b"U" | b"--unified") => &mut context,
+                    Some(b"--inter-hunk-context") => &mut inter_hunk,
+                    _ => {
+                        eprintln!("error: unknown interactive checkout option '{}'", String::from_utf8_lossy(flag));
                         return Ok(ExitStatus::Usage);
-                    };
-                    let Some(n) = std::str::from_utf8(value).ok().and_then(|v| v.parse::<i32>().ok()) else {
-                        eprintln!("error: option '{}' expects a number", String::from_utf8_lossy(flag));
-                        return Ok(ExitStatus::Usage);
-                    };
-                    *slot = n;
-                }
-            }
-        }
-        if !patch {
-            return Err(Error::unsupported("missing interactive checkout option"));
-        }
-        // Checkout uses -1 to restore the configured value, even after a prior override.
-        for (value, slot, flag) in [
-            (context, &mut unified.context, "--unified"),
-            (inter_hunk, &mut unified.inter_hunk, "--inter-hunk-context"),
-        ] {
-            if value < -1 {
-                return Err(Error::invalid(format!("'{flag}' cannot be negative")));
-            }
-            if let Ok(n) = usize::try_from(value) {
+                    }
+                };
+                let Some(value) = parts.next().or_else(|| flags.value()) else {
+                    eprintln!("error: option '{}' requires a value", String::from_utf8_lossy(flag));
+                    return Ok(ExitStatus::Usage);
+                };
+                let Some(n) = std::str::from_utf8(value).ok().and_then(|v| v.parse::<i32>().ok()) else {
+                    eprintln!("error: option '{}' expects a number", String::from_utf8_lossy(flag));
+                    return Ok(ExitStatus::Usage);
+                };
                 *slot = n;
             }
         }
-        if target == Target::Checkout && !literal.is_empty() && operands.len() > 1 {
-            return Err(Error::invalid(format!("only one reference expected, {} given.", operands.len())));
+    }
+    if !patch {
+        return Err(Error::unsupported("missing interactive checkout option"));
+    }
+    // A final -1 restores the configured value, even after a prior override.
+    for (value, slot, flag) in
+        [(context, &mut unified.context, "--unified"), (inter_hunk, &mut unified.inter_hunk, "--inter-hunk-context")]
+    {
+        if value < -1 {
+            return Err(Error::invalid(format!("'{flag}' cannot be negative")));
         }
-        if target == Target::Checkout && !operands.is_empty() {
-            operands.extend_from_slice(literal);
-            positional = operands.first();
-            &operands[1..]
+        if let Ok(n) = usize::try_from(value) {
+            *slot = n;
+        }
+    }
+    if target == Target::Checkout && !literal.is_empty() && operands.len() > 1 {
+        return Err(Error::invalid(format!("only one reference expected, {} given.", operands.len())));
+    }
+    let paths = if target == Target::Checkout && !operands.is_empty() {
+        operands.extend_from_slice(literal);
+        positional = operands.first();
+        &operands[1..]
+    } else {
+        // Reset disambiguates its revision with the separator still present.
+        operands.extend_from_slice(if target == Target::Reset {
+            literal
         } else {
-            operands.extend_from_slice(literal.get(1..).unwrap_or_default());
-            &operands
-        }
+            literal.get(1..).unwrap_or_default()
+        });
+        &operands
     };
     if overlay {
         return Err(Error::invalid("options '-p' and '--overlay' cannot be used together"));
@@ -397,57 +387,36 @@ fn parse<'a, H: HashKind>(
     let mut paths = paths;
     let mut by_path = Vec::new();
     let mut tree = None;
-    if let Some(value) = positional {
-        if target == Target::Reset {
-            let explicit = paths.first().is_some_and(|s| s == "--");
-            let name = value.as_bytes();
-            let exists = !explicit && ctx.cwd.join(value).symlink_metadata().is_ok();
-            if matches!(name, b"HEAD" | b"@") {
-                if explicit {
-                    paths = paths.get(1..).unwrap_or_default();
-                }
-            } else if let Ok(rev) = revision::resolve::<H>(ctx, name) {
-                if exists {
-                    return Err(Error::unsupported("ambiguous interactive path and revision"));
-                }
-                let objects = ctx.objects::<H>()?;
-                tree = Some(
-                    fori_history::peel(&objects, rev.id, fori_history::Peel::To(ObjectKind::Tree), &mut Vec::new())
-                        .map_err(|_| Error::invalid(format!("Could not parse object '{}'.", value.to_string_lossy())))?
-                        .0,
-                );
-                if explicit {
-                    paths = paths.get(1..).unwrap_or_default();
-                }
-            } else if exists {
-                by_path.push(value.clone());
-                by_path.extend_from_slice(paths);
-                paths = &by_path;
-            } else if name.iter().all(u8::is_ascii_hexdigit) && !explicit {
-                return Err(Error::invalid(format!(
-                    "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                    value.to_string_lossy()
-                )));
-            } else {
-                return Err(Error::unsupported("interactive reset source or path"));
+    if target == Target::Reset {
+        let (name, selected) = crate::reset::operands::<H>(ctx, paths)?;
+        paths = selected;
+        if !matches!(name, b"HEAD" | b"@") {
+            let rev = revision::resolve::<H>(ctx, name)?;
+            let objects = ctx.objects::<H>()?;
+            tree = Some(
+                fori_history::peel(&objects, rev.id, fori_history::Peel::To(ObjectKind::Tree), &mut Vec::new())
+                    .map_err(|_| {
+                        Error::invalid(format!("Could not parse object '{}'.", String::from_utf8_lossy(name)))
+                    })?
+                    .0,
+            );
+        }
+    } else if let Some(value) = positional {
+        // Before `--`, checkout tries the previous branch before falling back to a literal dash.
+        let name = if value == "-" { b"@{-1}".as_slice() } else { value.as_bytes() };
+        let explicit = paths.first().is_some_and(|s| s == "--");
+        if explicit || name.windows(3).any(|w| w == b"...") || revision::resolve::<H>(ctx, name).is_ok() {
+            if !explicit && ctx.cwd.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().is_ok() {
+                return Err(Error::unsupported("ambiguous interactive path and revision"));
+            }
+            source = Some(name);
+            if explicit {
+                paths = paths.get(1..).unwrap_or_default();
             }
         } else {
-            // Before `--`, checkout tries the previous branch before falling back to a literal dash.
-            let name = if value == "-" { b"@{-1}".as_slice() } else { value.as_bytes() };
-            let explicit = paths.first().is_some_and(|s| s == "--");
-            if explicit || name.windows(3).any(|w| w == b"...") || revision::resolve::<H>(ctx, name).is_ok() {
-                if !explicit && ctx.cwd.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().is_ok() {
-                    return Err(Error::unsupported("ambiguous interactive path and revision"));
-                }
-                source = Some(name);
-                if explicit {
-                    paths = paths.get(1..).unwrap_or_default();
-                }
-            } else {
-                by_path.push(value.clone());
-                by_path.extend_from_slice(paths);
-                paths = &by_path;
-            }
+            by_path.push(value.clone());
+            by_path.extend_from_slice(paths);
+            paths = &by_path;
         }
     }
     if let Some(name) = source {

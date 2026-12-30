@@ -3686,6 +3686,80 @@ def stash_exchange(r):
     yield step('stash', 'list')
 
 
+def reset_patch_options(case):
+    def scenario(r):
+        names = ('a', 'b', '-U1', '-p', '--', '--hard', '--soft', '--mixed', '--keep', '--merge',
+                 '--unknown', '-q', '-N', '--no-refresh', '--recurse-submodules', '--unified=1')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        for name in names:
+            os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+        r.setup('add', '.')
+        original = {name: r.write(name, b'local edits\n').stat() for name in names}
+        head = r.setup('rev-parse', 'HEAD')
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        modes = ('hard', 'soft', 'mixed', 'merge', 'keep')
+        args = {
+            'late': ('a', 'b', '--patch'),
+            'between': ('a', '-p', 'b'),
+            'repeat': ('-p', 'a', '-p'),
+            'context': ('-p', 'a', '-U1', '--unified=1'),
+            'before': ('--inter-hunk-context', '2', 'a', '-p'),
+            'cluster': ('-pU1', 'a'),
+            'quiet': ('-qp', 'a'),
+            'intent': ('-Np', 'a'),
+            'controls': ('-p', 'a', '-q', '-N', '--no-refresh', '--recurse-submodules'),
+            'default': ('-U0', 'a', '-p', '--unified=-1', '--inter-hunk-context=-1'),
+            'source': ('HEAD', '-U1', '-p', '--', 'a'),
+            'at': ('@', '-p', '--', 'a'),
+            'source-after': ('-p', 'HEAD', '-U1', '--', 'a'),
+            'literal': ('-p', '--', '-p', '--', '--hard', '-U1'),
+            'glob': ('-p', 'a*'),
+            'magic': ('-p', ':(glob)a*'),
+            'top': ('-p', ':(top)a'),
+            'cancel-nul': ('-p', '--no-pathspec-file-nul', 'a'),
+            'unknown': ('-p', 'a', '--unknown'),
+            'negative': ('-p', 'a', '--inter-hunk-context=-2'),
+            'bad-number': ('-p', 'a', '-Utwo'),
+            'path-file': ('-p', 'a', '--pathspec-from-file=-'),
+            **{mode: ('-p', 'a', '--' + mode) for mode in modes},
+        }[case]
+        yield step('reset', *args, data=b'y\n' * len(names))
+        if case in (*modes, 'unknown', 'negative', 'bad-number', 'path-file'):
+            selected = ()
+            assert index.read_bytes() == before
+        elif case == 'literal':
+            selected = args[2:]
+        elif case in ('late', 'between'):
+            selected = ('a', 'b')
+        else:
+            selected = ('a',)
+        changed = set(r.setup('diff', '--cached', '--name-only', '-z').rstrip(b'\0').split(b'\0'))
+        assert changed == {name.encode() for name in names if name not in selected}
+        assert r.setup('rev-parse', 'HEAD') == head and not (r.root / '.git/index.lock').exists()
+        for name, old in original.items():
+            path = r.root / name
+            assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'local edits\n'
+    return scenario
+
+
+def reset_patch_ambiguous(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.write('topic', b'staged\n')
+    r.setup('add', 'topic')
+    path = r.write('topic', b'unsaved\n')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    yield step('reset', 'topic', '-p', data=b'y\n')
+    assert index.read_bytes() == before and path.read_bytes() == b'unsaved\n'
+    yield step('reset', 'topic', '-p', '--', 'topic', data=b'y\n')
+    assert not r.setup('ls-files', '--', 'topic') and path.read_bytes() == b'unsaved\n'
+
+
 def reset_patch_source(r):
     seed(r)
     r.write('a', b'second\n')
@@ -5859,6 +5933,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'commit.verify-order': commit_verify,
          'commit.home-program': commit_program,
          'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
+         'reset.patch-options-ambiguous': reset_patch_ambiguous,
+         **{f'reset.patch-options-{case}': reset_patch_options(case)
+            for case in ('late', 'between', 'repeat', 'context', 'before', 'cluster', 'quiet', 'intent', 'controls',
+                         'default', 'source', 'at', 'source-after', 'literal', 'glob', 'magic', 'top', 'cancel-nul',
+                         'unknown', 'negative', 'bad-number', 'path-file', 'hard', 'soft', 'mixed', 'merge', 'keep')},
          'stash.nested-untracked': stash_nested_untracked,
          'switch.sparse-index': lambda r: sparse_transition(r, True, 'switch'),
          'switch.sparse-full': lambda r: sparse_transition(r, False, 'switch'),
