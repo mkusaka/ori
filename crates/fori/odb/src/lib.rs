@@ -7,7 +7,7 @@ mod binary_patch;
 pub use binary_patch::BinaryPatch;
 mod bitmap;
 pub use bitmap::{
-    encode_bitmap, encode_bitmap_layer, encode_grouped_bitmap, encode_grouped_bitmap_layer,
+    encode_bitmap, encode_bitmap_layer, encode_grouped_bitmap, encode_grouped_bitmap_layer, encode_midx_bitmap_layer,
     verify_checksum as verify_bitmap_checksum,
 };
 mod compat;

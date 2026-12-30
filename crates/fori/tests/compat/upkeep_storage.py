@@ -3173,6 +3173,63 @@ def check_incremental_midx(repo, tool):
     assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
 
 
+def check_detached_bitmap(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    grouped = case == 'detached-bitmap-groups'
+    compact = case in ('detached-bitmap-compact', 'detached-bitmap-compact-cache')
+    if case == 'detached-bitmap-compact-cache':
+        git('config', 'pack.writeBitmapHashCache', 'true')
+        git('config', 'pack.writeBitmapLookupTable', 'true')
+    if case == 'detached-bitmap-wide':
+        for i in range(65):
+            repo.write(f'base-{i}', bytes([i]))
+        git('add', '.')
+    if grouped:
+        git('config', 'bitmapPseudoMerge.tags.pattern', 'refs/tags/')
+    if case == 'detached-bitmap-lookup' or grouped:
+        git('config', 'pack.writeBitmapLookupTable', 'true')
+    repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    for i in range(3):
+        repo.write('changed', bytes([i]))
+        git('add', 'changed')
+        git('commit', '-qm', str(i))
+        git('repack', '-dn')
+        if i < 2 or compact:
+            git(*write)
+    if grouped:
+        git('tag', 'fresh')
+    if compact:
+        names = chain.read_text().splitlines()
+        write = ['multi-pack-index', 'compact', '--incremental', '--bitmap', *names[1:]]
+    before = chain.read_bytes()
+    detached = [*write, '--no-write-chain-file']
+    name = git(*detached).strip().decode()
+    files = {p: p.read_bytes() for p in directory.glob('multi-pack-index-' + name + '.*')}
+    assert {p.suffix for p in files} == {'.midx', '.bitmap', '.rev'}
+    bitmap = directory / f'multi-pack-index-{name}.bitmap'
+    assert bool(files[bitmap][7] & 32) == grouped
+    if compact:
+        assert files[bitmap][7] & 20 == (20 if case == 'detached-bitmap-compact-cache' else 0)
+    if case == 'detached-bitmap-fresh':
+        for path in files:
+            path.unlink()
+    code, out, err = repo.call(tool, detached)
+    assert not code and out == (name + '\n').encode(), (code, out, err)
+    assert chain.read_bytes() == before
+    assert all(p.read_bytes() == data for p, data in files.items())
+    candidate(repo, tool, *write)
+    assert chain.read_text().splitlines()[-1] == name
+    assert all(p.read_bytes() == data for p, data in files.items())
+    git('multi-pack-index', 'verify')
+    for depth in range(3):
+        git('rev-list', '--test-bitmap', f'HEAD~{depth}')
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_reverse(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -4953,6 +5010,13 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'detached-bitmap-fresh',
+                  'detached-bitmap-adopt',
+                  'detached-bitmap-lookup',
+                  'detached-bitmap-groups',
+                  'detached-bitmap-compact',
+                  'detached-bitmap-compact-cache',
+                  'detached-bitmap-wide',
                   'layer-reverse',
                   'layer-reverse-adopt',
                   'layer-cache',
@@ -5327,6 +5391,10 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case in ('detached-bitmap-fresh', 'detached-bitmap-adopt', 'detached-bitmap-lookup',
+                          'detached-bitmap-groups', 'detached-bitmap-compact', 'detached-bitmap-compact-cache',
+                          'detached-bitmap-wide'):
+                check_detached_bitmap(repo, args.fori.resolve(), case)
             elif case in ('layer-reverse', 'layer-reverse-adopt'):
                 check_layer_reverse(repo, args.fori.resolve(), case)
             elif case in ('layer-cache', 'layer-cache-off', 'layer-cache-snapshot'):
