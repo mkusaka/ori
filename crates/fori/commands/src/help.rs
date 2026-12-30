@@ -18,7 +18,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("start a working area (see also: git help tutorial)", "clone init"),
     ("work on the current change (see also: git help everyday)", "add mv restore rm"),
     ("examine the history and state (see also: git help revisions)", "bisect diff grep log show status"),
-    ("grow, mark and tweak your common history", "branch commit merge rebase reset switch tag"),
+    ("grow, mark and tweak your common history", "backfill branch commit history merge rebase reset switch tag"),
     ("collaborate (see also: git help workflows)", "fetch pull push"),
 ];
 const TRAILER: &str = "'git help -a' and 'git help -g' list available subcommands and some\nconcept guides. See 'git help <command>' or 'git help <concept>'\nto read about a specific subcommand or concept.\nSee 'git help git' for an overview of the system.\n";
@@ -128,42 +128,58 @@ fn completions(out: &mut dyn Write, sections: bool) -> Result<()> {
     Ok(())
 }
 
-fn entries(out: &mut dyn Write, names: &str) -> Result<()> {
+fn entries(out: &mut dyn Write, names: &str, width: usize) -> Result<()> {
     for word in names.split_ascii_whitespace() {
         let about = match word {
-            "clone" => "Copy a repository into a new directory",
-            "init" => "Initialize a repository",
-            "add" => "Stage worktree contents",
-            "commit" => "Record the staged snapshot",
-            "log" => "Show commit history",
-            "fetch" => "Download objects and refs",
-            "status" => "Show staged and worktree changes",
-            "diff" => "Compare snapshots and files",
-            "rm" => "Remove tracked files",
-            "mv" => "Move tracked files",
-            "push" => "Update remote refs",
-            "pull" => "Fetch and integrate changes",
-            "branch" => "List or change branch names",
-            "tag" => "List or change tags",
-            "switch" => "Change branches",
-            "merge" => "Join histories",
-            "rebase" => "Replay commits on a new base",
-            "grep" => "Search tracked contents",
-            "reset" => "Reset the current branch or index",
-            "restore" => "Restore paths",
-            "show" => "Show objects",
-            "bisect" => "Find a change by binary search",
+            "clone" => "Clone a repository into a new directory",
+            "init" => "Create an empty Git repository or reinitialize an existing one",
+            "add" => "Add file contents to the index",
+            "mv" => "Move or rename a file, a directory, or a symlink",
+            "restore" => "Restore working tree files",
+            "rm" => "Remove files from the working tree and from the index",
+            "bisect" => "Use binary search to find the commit that introduced a bug",
+            "diff" => "Show changes between commits, commit and working tree, etc",
+            "grep" => "Print lines matching a pattern",
+            "log" => "Show commit logs",
+            "show" => "Show various types of objects",
+            "status" => "Show the working tree status",
+            "backfill" => "Download missing objects in a partial clone",
+            "branch" => "List, create, or delete branches",
+            "commit" => "Record changes to the repository",
+            "history" => "EXPERIMENTAL: Rewrite history",
+            "merge" => "Join two or more development histories together",
+            "rebase" => "Reapply commits on top of another base tip",
+            "reset" => "Set `HEAD` or the index to a known state",
+            "switch" => "Switch branches",
+            "tag" => "Create, list, delete or verify tags",
+            "fetch" => "Download objects and refs from another repository",
+            "pull" => "Fetch from and integrate with another repository or a local branch",
+            "push" => "Update remote refs along with associated objects",
             _ => "",
         };
-        writeln!(out, "   {word:<20} {about}").map_err(output_error)?;
+        writeln!(out, "   {word:<width$} {about}").map_err(output_error)?;
     }
     Ok(())
 }
+// Git git.c: git_usage_string, shared by the overview and global parse errors.
+const GLOBAL_USAGE: &str = "usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
+           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]
+           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]
+           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]
+           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]
+           <command> [<args>]";
+
+pub(super) fn global_error(reason: &str) -> Result<ExitStatus> {
+    writeln!(std::io::stderr().lock(), "{reason}\n{GLOBAL_USAGE}").map_err(output_error)?;
+    Ok(ExitStatus::Usage)
+}
+
 pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
-    writeln!(out,"usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--git-dir=<path>] [--work-tree=<path>] <command> [<args>]\n\nThese are common Git commands used in various situations:\n").map_err(output_error)?;
+    writeln!(out, "{GLOBAL_USAGE}\n\nThese are common Git commands used in various situations:\n")
+        .map_err(output_error)?;
     for &(title, names) in GROUPS {
         writeln!(out, "{title}").map_err(output_error)?;
-        entries(out, names)?;
+        entries(out, names, 10)?;
         writeln!(out).map_err(output_error)?;
     }
     out.write_all(TRAILER.as_bytes()).map_err(output_error)?;
@@ -234,7 +250,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                         .map_err(output_error)?;
                     for &(heading, topics) in SECTIONS {
                         writeln!(out, "\n{heading}").map_err(output_error)?;
-                        entries(out, topics)?;
+                        entries(out, topics, 20)?;
                     }
                 } else {
                     list(out, b"builtins")?;
@@ -260,11 +276,11 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
             b"-g" | b"--guides" => {
                 writeln!(out, "The Git concept guides are:").map_err(output_error)?;
-                entries(out, GUIDES)?;
+                entries(out, GUIDES, 20)?;
                 write!(out, "\n{TRAILER}").map_err(output_error)?;
             }
-            b"--user-interfaces" => entries(out, INTERFACES)?,
-            b"--developer-interfaces" => entries(out, DEVELOPER)?,
+            b"--user-interfaces" => entries(out, INTERFACES, 20)?,
+            b"--developer-interfaces" => entries(out, DEVELOPER, 20)?,
             b"-c" | b"--config" => {
                 writeln!(out, "{CONFIG_KEYS}\n'git help config' for more information").map_err(output_error)?;
             }

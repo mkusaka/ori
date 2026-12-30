@@ -1,4 +1,4 @@
-use crate::{COMMANDS, Context, ExitStatus, Needs, Standalone};
+use crate::{COMMANDS, Context, ExitStatus, Needs, Standalone, help::global_error};
 use fori_core::{Error, Result};
 use fori_repo::{DiscoverOptions, Repository};
 use std::{
@@ -124,6 +124,17 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     Ok(Some((found, !negative)))
 }
 
+pub(super) fn directory_error(path: &OsStr, error: &std::io::Error) -> Result<ExitStatus> {
+    let reason = error.to_string();
+    let reason = reason.split(" (os error ").next().unwrap_or(&reason);
+    let mut err = std::io::stderr().lock();
+    err.write_all(b"fatal: cannot change to '")
+        .and_then(|_| err.write_all(path.as_bytes()))
+        .and_then(|_| writeln!(err, "': {reason}"))
+        .map_err(crate::output_error)?;
+    Ok(ExitStatus::Fatal)
+}
+
 fn config_env(pair: &[u8], current: impl FnOnce(&[u8]) -> Result<Option<OsString>>) -> Result<OsString> {
     let mut parts = pair.rsplitn(2, |&b| b == b'=');
     let variable = parts.next().unwrap_or_default();
@@ -235,6 +246,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     let mut no_replace_objects = false;
     let mut shallow_file = None;
     let mut attr_source = None;
+    let mut attached_source = None;
     let mut pathspec = fori_repo::PathspecDefaults::default();
     let (name, driver) = loop {
         let Some(arg) = args.next() else {
@@ -276,17 +288,11 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             value if value.starts_with(b"--exec-path=") => {
                 exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
             }
-            b"--trace" | b"--shallow-file" if name == b"--trace" || args.as_slice().is_empty() => {
-                let reason = if name == b"--trace" {
-                    "unknown option: --trace"
-                } else {
-                    "no file given for '--shallow-file' option"
-                };
-                eprintln!(
-                    "{reason}\nusage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]\n           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]\n           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]\n           <command> [<args>]"
-                );
-                return Ok(ExitStatus::Usage);
+            b"--shallow-file" if args.as_slice().is_empty() => {
+                return global_error("no file given for '--shallow-file' option");
             }
+            b"--namespace" if args.as_slice().is_empty() => return global_error("no namespace given for --namespace"),
+            b"--namespace" => return Err(Error::unsupported("global option")),
             b"--man-path" | b"--info-path" | b"--html-path" => {
                 crate::trace::early(&cwd, options, "_query_")?;
                 let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
@@ -325,8 +331,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 let separate = value == b"--config-env";
                 let Some(pair) = value.strip_prefix(b"--config-env=").or_else(|| args.next().map(|a| a.as_bytes()))
                 else {
-                    eprintln!("no config key given for --config-env");
-                    return Ok(ExitStatus::Usage);
+                    return global_error("no config key given for --config-env");
                 };
                 read_advice |= pair.ends_with(b"=GIT_ADVICE");
                 read_lazy |= pair.ends_with(b"=GIT_NO_LAZY_FETCH");
@@ -343,6 +348,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                         b"GIT_DIR" => git_dir.clone(),
                         b"GIT_WORK_TREE" => worktree.as_deref().map(|p: &Path| p.as_os_str().to_owned()),
                         b"GIT_EXEC_PATH" => exec_path.clone(),
+                        b"GIT_ATTR_SOURCE" => attr_source.clone(),
                         b"GIT_CONFIG_PARAMETERS" if !overrides.is_empty() => {
                             // Reading the quoted list into itself can grow exponentially.
                             if overrides.iter().map(|arg| arg.len()).sum::<usize>() > 1 << 20 {
@@ -360,17 +366,17 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 overrides.push(setting);
             }
             b"-C" => {
-                let Some(dir) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(dir) = args.next() else { return global_error("no directory given for '-C' option") };
                 if !dir.is_empty() {
-                    let path = cwd.join(dir);
-                    cwd = path.canonicalize().map_err(|e| Error::io("change directory to", &path, e))?;
-                    if !cwd.is_dir() {
-                        return Err(Error::invalid("not a directory"));
-                    }
+                    cwd = match cwd.join(dir).canonicalize() {
+                        Ok(path) if path.is_dir() => path,
+                        Ok(_) => return directory_error(dir, &rustix::io::Errno::NOTDIR.into()),
+                        Err(e) => return directory_error(dir, &e),
+                    };
                 }
             }
             b"-c" => {
-                let Some(v) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(v) = args.next() else { return global_error("-c expects a configuration string") };
                 if seen.is_empty() {
                     let end = original.len() - args.len();
                     config_args.push(end - 2..end);
@@ -387,7 +393,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 shallow_file = args.next().cloned();
             }
             b"--git-dir" | b"--work-tree" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = args.next() else {
+                    return global_error(&format!("no directory given for '{}' option", arg.to_string_lossy()));
+                };
                 if arg == "--git-dir" {
                     git_dir = Some(value.clone())
                 } else {
@@ -400,10 +408,16 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             bytes if bytes.starts_with(b"--work-tree=") => {
                 worktree = bytes.strip_prefix(b"--work-tree=").map(|v| Path::new(OsStr::from_bytes(v)).to_owned())
             }
-            value if value.starts_with(b"--attr-source=") => {
-                let mut source = OsString::from("--source=");
-                source.push(OsStr::from_bytes(value.strip_prefix(b"--attr-source=").unwrap_or_default()));
-                attr_source = Some(source);
+            value if value == b"--attr-source" || value.starts_with(b"--attr-source=") => {
+                let Some(tree) = value.strip_prefix(b"--attr-source=").or_else(|| args.next().map(|a| a.as_bytes()))
+                else {
+                    return global_error("no attribute source given for --attr-source");
+                };
+                attr_source = Some(OsStr::from_bytes(tree).to_owned());
+                // git.c also sets attr.c's explicit tree only for the attached form.
+                if value != b"--attr-source" {
+                    attached_source.clone_from(&attr_source);
+                }
             }
             b"--glob-pathspecs" => pathspec.glob = true,
             b"--noglob-pathspecs" => pathspec.noglob = true,
@@ -444,7 +458,13 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             b"--no-replace-objects" => no_replace_objects = true,
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
-            bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
+            bytes if bytes.starts_with(b"-") => {
+                // Do not echo attached values on unknown or unsupported switches.
+                if bytes.contains(&b'=') || bytes.starts_with(b"-c") || bytes.starts_with(b"-C") {
+                    return Err(Error::unsupported("global option"));
+                }
+                return global_error(&format!("unknown option: {}", arg.to_string_lossy()));
+            }
             b"branch" if matches!(args.as_slice(), [arg] if arg == "-h") => return crate::branch::usage(out),
             name @ (b"update-ref" | b"symbolic-ref") if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") =>
             {
@@ -737,12 +757,15 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     trace(&repo.config, Some(&repo.layout), args.as_slice());
     // Git git.c:run_builtin normalizes argv after discovery, using the local policy.
     let mut sourced;
+    let mut attr_source = attached_source.or(attr_source);
     let diff_source = if name == b"diff" { attr_source.take() } else { None };
     let words = if let Some(source) = attr_source {
         if name != b"check-attr" {
             return Err(Error::refused("grep with --attr-source"));
         }
-        sourced = vec![source];
+        let mut option = OsString::from("--source=");
+        option.push(source);
+        sourced = vec![option];
         sourced.extend_from_slice(args.as_slice());
         &sourced[..]
     } else {
@@ -774,9 +797,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             paging,
         };
         if let Some(source) = &diff_source {
-            let tree =
-                source.as_bytes().strip_prefix(b"--source=").ok_or_else(|| Error::invalid("bad --attr-source"))?;
-            return crate::diff_tree::sourced_diff(&mut ctx, &args, tree);
+            return crate::diff_tree::sourced_diff(&mut ctx, &args, source.as_bytes());
         }
         if let Some(file) = shallow_file {
             let path = Some(std::path::Path::new(&file));

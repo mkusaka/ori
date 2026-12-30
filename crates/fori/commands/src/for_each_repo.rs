@@ -104,7 +104,8 @@ fn execute(
     if repos.is_empty() {
         return Ok(ExitStatus::Success);
     }
-    if !matches!(args, [flag] if flag == "-v" || flag == "--version")
+    if !args.is_empty()
+        && !matches!(args, [flag] if matches!(flag.as_bytes(), b"-v" | b"--version" | b"-h" | b"--help"))
         && !args.first().is_some_and(|name| COMMANDS.iter().any(|(key, _)| *key == name.as_bytes()))
     {
         return Err(Error::unsupported("for-each-repo requires a registered command"));
@@ -127,15 +128,9 @@ fn execute(
         let status = match fori_core::child::status(cmd.args(args), "for-each-repo") {
             Ok(status) => status,
             Err(e) if !cwd.join(&repo).is_dir() => {
-                let reason = e.to_string();
-                let reason = reason.split(" (os error ").next().unwrap_or(&reason);
-                let mut err = io::stderr().lock();
-                err.write_all(b"fatal: cannot change to '")
-                    .and_then(|_| err.write_all(repo.as_os_str().as_bytes()))
-                    .and_then(|_| writeln!(err, "': {reason}"))
-                    .map_err(crate::output_error)?;
+                let status = options::directory_error(repo.as_os_str(), &e)?;
                 if !keep {
-                    return Ok(ExitStatus::Fatal);
+                    return Ok(status);
                 }
                 result = ExitStatus::Failure;
                 continue;
