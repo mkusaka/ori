@@ -27,7 +27,7 @@ pub(crate) struct Rewrite {
     stamp: fs::Metadata,
 }
 
-fn generation(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn generation(path: &Path) -> Result<Option<fs::Metadata>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(Some(meta)),
         Ok(_) => Err(Error::invalid(format!("expected regular file: {}", path.display()))),
@@ -36,7 +36,7 @@ fn generation(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn unchanged(path: &Path, expected: Option<&fs::Metadata>) -> Result<()> {
+pub(crate) fn unchanged(path: &Path, expected: Option<&fs::Metadata>) -> Result<()> {
     match (generation(path)?, expected) {
         (None, None) => Ok(()),
         (Some(now), Some(old)) if same_generation(&now, old) => Ok(()),

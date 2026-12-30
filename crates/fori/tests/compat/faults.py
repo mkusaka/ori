@@ -18,6 +18,7 @@ import tempfile
 import time
 
 import diagnostic_zip
+import filter_files
 import io_errors
 import module_guard
 import module_retirement
@@ -539,6 +540,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
+        loose_filter = None
+        if (io and writer == 'filter-branch' and r.exe != opts.upstream and opts.kind.endswith('-files')
+                and volume is None):
+            loose_filter = filter_files.Rewrite(r, opts.kind.split('-')[0], stack)
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
         if filter_phase:
@@ -722,6 +727,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
+        if loose_filter:
+            if io_site:
+                loose_filter.failed(p, io_site, events)
+            else:
+                filter_files.inventory(events)
+                loose_filter.success(p)
         if removal:
             removal.failed(p, list(io_errors.records(base/'io.log', r.root)), stack)
         trace = '' if probe or mac or io else log.read_text(errors='replace')
@@ -928,6 +939,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if loose_filter:
+                        loose_filter.success(retry)
                     if writer == trailer_faults.WRITER:
                         trailer_faults.success(out, originals, retry)
                     if removal:

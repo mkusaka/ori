@@ -1794,6 +1794,7 @@ def effects(opts, trial):
                         compare_image = (op == 'write' or staged_mail or staged_archive or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
                                          or writer == trailer_faults.WRITER
+                                         or (writer == 'filter-branch' and refs == 'files' and opts.fori != opts.upstream)
                                          or tool_output or record or absorb or guard
                                          or (opts.fori != opts.upstream and module_retirement.selected(writer, op, path))
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
