@@ -244,7 +244,6 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     // A positional repository takes precedence over push --repo.
     let requested = rest.next().or(repo);
     let mut specs = rest.collect::<Vec<_>>();
-    let mut lines = Vec::new();
     if plumbing && requested.is_none() {
         return crate::help::usage_error(b"send-pack");
     }
@@ -256,19 +255,10 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     if opts.stateless {
         return Err(Error::unsupported("stateless send-pack"));
     }
+    let lines;
     if opts.stdin {
-        use std::io::Read;
-        const MAX: u64 = 64 << 20;
-        let size =
-            io::stdin().lock().take(MAX + 1).read_to_end(&mut lines).map_err(|e| Error::io("read", "stdin", e))?;
-        if size as u64 > MAX {
-            return Err(Error::invalid("send-pack input too large"));
-        }
-        for line in lines.split_inclusive(|&b| b == b'\n') {
-            let spec = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-            validate::<H>(spec)?;
-            specs.push(spec);
-        }
+        lines = plumbing::read_specs::<H>(io::stdin().lock(), 64 << 20)?;
+        specs.extend(lines.split_inclusive(|&b| b == b'\n').map(plumbing::spec_line));
     }
     if plumbing && (opts.mirror && opts.all || (opts.all || opts.mirror) && !specs.is_empty()) {
         return crate::help::usage_error(b"send-pack");

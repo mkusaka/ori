@@ -9908,6 +9908,49 @@ def send_invalid_options(r):
         assert r.setup('-C', '../peer', 'for-each-ref') == before
 
 
+def send_stdin_record(r, case):
+    from . import Pipe
+    upstream_peer(r)
+    peer = '../peer'
+    flags = ['--stdin', '--helper-status', '--remote=origin', '--exec=./receiver']
+    args = []
+    records = b'main:refs/heads/one\r\n'
+    expected = []
+    if case in ('blank', 'crlf', 'bare-cr', 'double-cr', 'wildcard', 'negative', 'bad-first'):
+        records += {'blank': b'\n', 'crlf': b'\r\n', 'bare-cr': b'main:refs/heads/two\r',
+                    'double-cr': b'main:refs/heads/two\r\r\n', 'wildcard': b'main:refs/heads/*\n',
+                    'negative': b'^main:next\n', 'bad-first': b'bad..name\nsecond..error\n'}[case]
+    elif case in ('all', 'mirror', 'remote'):
+        flags.append('--remote=other' if case == 'remote' else '--'+case)
+        records += b'invalid..ref\n'
+    elif case == 'argv':
+        args.append('bad..argument')
+        records += b'bad..input\n'
+    else:
+        expected = ['one', 'two']
+        if case == 'argv-first':
+            args.append('main:refs/heads/two')
+        elif case == 'disabled':
+            flags.append('--no-stdin')
+            args.append('main:refs/heads/one')
+            records = b'bad..input\n'
+            expected = ['one']
+        else:
+            if case == 'reenabled':
+                flags.extend(['--no-stdin', '--stdin'])
+            records += b'main:refs/heads/two' + (b'' if case == 'final' else b'\n')
+    r.write('receiver', b'#!/bin/sh\necho call >>calls\nexec git receive-pack "$@"\n').chmod(0o755)
+    yield step('send-pack', *flags, peer, *args, data=Pipe(records, bytewise=True))
+    if expected:
+        assert (r.root/'calls').read_bytes() == b'call\n'
+    else:
+        assert not (r.root/'calls').exists()
+    for repo, prefix in ((peer, 'refs/heads/'), ('.', 'refs/remotes/origin/')):
+        names = r.setup('-C', repo, 'for-each-ref', '--format=%(refname)', prefix)
+        assert names.splitlines() == [(prefix+name).encode() for name in expected]
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def send_stdin_lines(r):
     upstream_peer(r)
     r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 1\n').chmod(0o755)
@@ -16121,6 +16164,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.send-remote-partial': send_remote_partial,
          'push.send-invalid-options': send_invalid_options,
          'push.send-stdin-lines': send_stdin_lines,
+         'send-pack.record-blank': lambda r: send_stdin_record(r, 'blank'),
+         'send-pack.record-crlf': lambda r: send_stdin_record(r, 'crlf'),
+         'send-pack.record-bare-cr': lambda r: send_stdin_record(r, 'bare-cr'),
+         'send-pack.record-double-cr': lambda r: send_stdin_record(r, 'double-cr'),
+         'send-pack.record-wildcard': lambda r: send_stdin_record(r, 'wildcard'),
+         'send-pack.record-negative': lambda r: send_stdin_record(r, 'negative'),
+         'send-pack.record-bad-first': lambda r: send_stdin_record(r, 'bad-first'),
+         'send-pack.record-all': lambda r: send_stdin_record(r, 'all'),
+         'send-pack.record-mirror': lambda r: send_stdin_record(r, 'mirror'),
+         'send-pack.record-remote': lambda r: send_stdin_record(r, 'remote'),
+         'send-pack.record-argv': lambda r: send_stdin_record(r, 'argv'),
+         'send-pack.record-argv-first': lambda r: send_stdin_record(r, 'argv-first'),
+         'send-pack.record-disabled': lambda r: send_stdin_record(r, 'disabled'),
+         'send-pack.record-reenabled': lambda r: send_stdin_record(r, 'reenabled'),
+         'send-pack.record-final': lambda r: send_stdin_record(r, 'final'),
          'push.send-remote-literal': send_remote_literal,
          'push.invalid-server-config': push_invalid_server_config,
          'push.reset-selections': push_reset_selections,

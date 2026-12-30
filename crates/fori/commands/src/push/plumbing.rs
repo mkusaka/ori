@@ -22,6 +22,50 @@ pub(super) fn option<'a>(
     true
 }
 
+pub(super) fn spec_line(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line)
+}
+
+// Reject a complete bad record without waiting for its producer to close the pipe.
+// Keep the bytes together so refspecs borrow one buffer after the last append.
+pub(super) fn read_specs<H: fori_core::HashKind>(input: impl std::io::BufRead, limit: u64) -> Result<Vec<u8>> {
+    use std::io::BufRead;
+    let mut input = input.take(limit + 1);
+    let mut lines = Vec::new();
+    loop {
+        let start = lines.len();
+        if input.read_until(b'\n', &mut lines).map_err(|e| Error::io("read", "stdin", e))? == 0 {
+            return Ok(lines);
+        }
+        if input.limit() == 0 {
+            return Err(Error::invalid("send-pack input too large"));
+        }
+        let spec = spec_line(&lines[start..]);
+        // Explicit sources can be revision expressions, not necessarily ref names.
+        if spec.contains(&0) {
+            return Err(transfer::refspec::invalid(spec));
+        }
+        super::validate::<H>(spec)?;
+    }
+}
+
+#[test]
+fn stdin_stops_at_the_first_invalid_record() -> Result<()> {
+    use fori_core::Sha1;
+    use std::io::Cursor;
+    let prefix = b"main\r\ninvalid..ref\n";
+    let mut input = Cursor::new(b"main\r\ninvalid..ref\ntrailing\n");
+    assert!(read_specs::<Sha1>(&mut input, 64).is_err());
+    assert_eq!(input.position(), prefix.len() as u64);
+    let data = b"main\r\nnext";
+    let limit = data.len() as u64;
+    assert_eq!(read_specs::<Sha1>(&data[..], limit)?, data);
+    assert!(read_specs::<Sha1>(&data[..], limit - 1).is_err());
+    assert!(read_specs::<Sha1>(&b"main\r\nnext\n"[..], limit).is_err());
+    assert!(read_specs::<Sha1>(&b"main\0:refs/heads/new\n"[..], 64).is_err());
+    Ok(())
+}
+
 /// The name authorizes tracking via a fetch URL, never redirection to a push URL.
 pub(super) fn destination<'a>(
     config: &'a Config,
