@@ -1,6 +1,6 @@
 use super::{Rules, cone::Cone, metadata::Update, pattern_lines, read_rules, reapply};
 use crate::{Context, ExitStatus, hash_object::unquote, revision, stage::Snapshot};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -17,6 +17,39 @@ pub(super) enum Operation {
     Add,
     Disable,
     Reapply,
+}
+
+// The pattern lock excludes cooperating writers, not editors or checkout hooks.
+pub(super) enum Patterns {
+    Unused,
+    Absent,
+    Present(Id<Sha256>),
+}
+
+impl Patterns {
+    fn read(file: &std::path::Path) -> Result<Option<Vec<u8>>> {
+        if file.parent().is_some_and(|p| p.is_symlink()) {
+            return Err(Error::invalid("symbolic sparse-checkout metadata"));
+        }
+        match std::fs::symlink_metadata(file) {
+            Ok(meta) if meta.is_file() => read_rules(file).map(Some),
+            Ok(_) => Err(Error::invalid("expected a regular sparse-checkout metadata file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io("stat", file, e)),
+        }
+    }
+
+    pub(super) fn verify(&self, ctx: &Context<'_>) -> Result<()> {
+        if matches!(self, Self::Unused) {
+            return Ok(());
+        }
+        let current = Self::read(&ctx.repo.layout.git_dir.join("info/sparse-checkout"))?;
+        match (self, current) {
+            (Self::Absent, None) => Ok(()),
+            (Self::Present(before), Some(data)) if hash_object(ObjectKind::Blob, &data)? == *before => Ok(()),
+            _ => Err(Error::invalid("sparse checkout patterns changed during update")),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -113,20 +146,17 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     };
     let fold = config.boolean("core.ignorecase", false)?;
     if op == Operation::Disable {
-        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), None, update, conversion);
+        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), Patterns::Unused, update, conversion);
     }
     let file = ctx.repo.layout.git_dir.join("info/sparse-checkout");
-    if file.is_symlink() || file.parent().is_some_and(|p| p.is_symlink()) {
-        return Err(Error::invalid("symbolic sparse-checkout metadata"));
-    }
-    let old = match read_rules(&file) {
-        Ok(data) => Some(data),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => return Err(e),
+    let old = Patterns::read(&file)?;
+    let patterns = match &old {
+        Some(data) => Patterns::Present(hash_object(ObjectKind::Blob, data)?),
+        None => Patterns::Absent,
     };
     if op == Operation::Reapply || (op == Operation::Init && old.is_some()) {
         let data = old.as_deref().ok_or_else(|| Error::invalid("missing sparse-checkout rules"))?;
-        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), Some(data), update, conversion);
+        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), patterns, update, conversion);
     }
     let mut input = Vec::new();
     if opts.stdin {
@@ -191,7 +221,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         base
     };
     update.patterns(file, old, data);
-    reapply::apply(ctx, base, &rules, None, update, conversion)
+    reapply::apply(ctx, base, &rules, patterns, update, conversion)
 }
 
 fn validate<H: HashKind>(

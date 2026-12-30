@@ -43,8 +43,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("invalid sparse-checkout cone"));
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &cone, &patterns, dry, verbose),
-        Format::Sha256 => execute::<Sha256>(ctx, &cone, &patterns, dry, verbose),
+        Format::Sha1 => execute::<Sha1>(ctx, &cone, &patterns, dry, force, verbose),
+        Format::Sha256 => execute::<Sha256>(ctx, &cone, &patterns, dry, force, verbose),
     }
 }
 
@@ -53,6 +53,7 @@ fn execute<H: HashKind>(
     cone: &super::Cone,
     patterns: &[u8],
     dry: bool,
+    force: bool,
     verbose: bool,
 ) -> Result<ExitStatus> {
     let (base, sparse) = read_expanded::<H>(ctx)?;
@@ -135,7 +136,16 @@ fn execute<H: HashKind>(
         };
         cleanup.include(&mut removals, Vec::new())?;
         let held = LockedIndex::reserve(ctx, &base)?;
-        let verify = || super::verify_patterns(ctx, Some(patterns), "sparse clean");
+        let verify = || {
+            let config = super::cleanup::current_repo(ctx)?.config;
+            if !config.boolean("core.sparsecheckout", false)?
+                || !config.boolean("core.sparsecheckoutcone", false)?
+                || !force && config.boolean("clean.requireforce", true)?
+            {
+                return Err(Error::invalid("sparse clean settings changed during checkout"));
+            }
+            super::verify_patterns(ctx, Some(patterns), "sparse clean")
+        };
         verify()?;
         cleanup.save(ctx, &mut tree, &removals)?;
         let result = tree

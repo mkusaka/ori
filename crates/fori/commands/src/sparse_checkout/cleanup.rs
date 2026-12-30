@@ -1,15 +1,45 @@
 use super::{Matcher, Rules};
 use crate::{Context, stage::Snapshot};
-use fori_core::{Error, HashKind, RepoPath, Result};
-use fori_repo::Ignore;
+use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result, Sha256, hash_object};
+use fori_repo::{DiscoverOptions, Ignore, Repository, Scope};
 use fori_work::{FileStat, checkout::Worktree};
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
+
+pub(super) fn current_repo(ctx: &Context<'_>) -> Result<Repository> {
+    let layout = &ctx.repo.layout;
+    let options = DiscoverOptions {
+        git_dir: Some(&layout.git_dir),
+        worktree: layout.worktree.as_deref(),
+        overrides: &ctx.overrides,
+    };
+    let fresh = Repository::discover_with(&ctx.cwd, &options)?;
+    if fresh.layout.common_dir != layout.common_dir
+        || fresh.layout.index_file != layout.index_file
+        || fresh.config.boolean("core.ignorecase", false)? != ctx.repo.config.boolean("core.ignorecase", false)?
+    {
+        return Err(Error::invalid("repository settings changed during sparse checkout"));
+    }
+    Ok(fresh)
+}
+
+fn exclusions(repo: &Repository, sources: &mut Vec<(Scope, Id<Sha256>)>) -> Result<Ignore> {
+    Ignore::open_with(repo, |scope, _, bytes| {
+        sources.push((scope, hash_object(ObjectKind::Blob, bytes)?));
+        Ok(())
+    })
+}
+
+fn fingerprint(data: Option<&[u8]>) -> Result<Option<Id<Sha256>>> {
+    data.map(|bytes| hash_object(ObjectKind::Blob, bytes)).transpose()
+}
 
 #[derive(Default)]
 pub(super) struct Cleanup {
     pub(super) names: Vec<Vec<u8>>,
     pub(super) before: Vec<FileStat>,
     pub(super) warnings: Vec<u8>,
+    sources: Vec<(Scope, Id<Sha256>)>,
+    layers: BTreeMap<Vec<u8>, (Option<Id<Sha256>>, bool)>,
 }
 
 pub(super) fn excluded<'a>(cone: &super::Cone, path: &'a [u8]) -> Option<&'a [u8]> {
@@ -61,6 +91,7 @@ impl Cleanup {
             children.clear();
             tree.displace(root, &mut children)?;
             let start = result.names.len();
+            let mut layers = BTreeMap::new();
             let mut tracked = false;
             let mut untracked = false;
             for (child, actual) in children.drain(..) {
@@ -71,10 +102,21 @@ impl Cleanup {
                 }
                 if actual.mode & 0o170000 != 0o040000 {
                     if ignore.is_none() {
-                        ignore = Some(Ignore::open(&ctx.repo)?);
+                        ignore = Some(exclusions(&ctx.repo, &mut result.sources)?);
                     }
                     let global = ignore.as_ref().ok_or_else(|| Error::invalid("missing ignore rules"))?;
-                    if !tree.ignored(global, name, false)? {
+                    if !tree.ignored_with(global, name, false, |base, data| {
+                        let digest = fingerprint(data)?;
+                        if let Some((previous, _)) = layers.get(base).or_else(|| result.layers.get(base)) {
+                            if *previous != digest {
+                                return Err(Error::invalid("ignore rules changed during sparse checkout"));
+                            }
+                        } else {
+                            let inside = base == root.as_bytes() || base.starts_with(dir);
+                            layers.insert(base.to_vec(), (digest, inside));
+                        }
+                        Ok(())
+                    })? {
                         untracked = true;
                         break;
                     }
@@ -93,6 +135,7 @@ impl Cleanup {
                 result.names.truncate(start);
                 result.before.truncate(start);
             } else {
+                result.layers.extend(layers);
                 result.names.push(root.as_bytes().to_vec());
                 result.before.push(stat);
             }
@@ -135,6 +178,30 @@ impl Cleanup {
             return Err(Error::unsupported("unobserved or linked special file in sparse cleanup"));
         }
         crate::restore::save_displaced(ctx, tree, plan, self.names.iter().map(Vec::as_slice))
+    }
+
+    pub(super) fn verify_exclusions(&self, ctx: &Context<'_>, tree: &Worktree, removed: bool) -> Result<()> {
+        if self.layers.is_empty() {
+            return Ok(());
+        }
+        let fresh = current_repo(ctx)?;
+        let changed = || Error::invalid("ignore rules changed during sparse checkout");
+        if fresh.config.raw("core.excludesfile") != ctx.repo.config.raw("core.excludesfile") {
+            return Err(changed());
+        }
+        let mut sources = Vec::new();
+        exclusions(&fresh, &mut sources)?;
+        if sources != self.sources {
+            return Err(changed());
+        }
+        // Ignore files inside retired directories moved with their siblings.
+        for (base, &(digest, inside)) in &self.layers {
+            let expected = if removed && inside { None } else { digest };
+            if fingerprint(tree.ignore_file(base)?.as_deref())? != expected {
+                return Err(changed());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify(&self, tree: &Worktree) -> Result<()> {

@@ -1587,6 +1587,37 @@ def reset_directory(r):
     assert not (r.root / 'outside').exists()
 
 
+def cleanup_layers(r):
+    for name in ('p/keep', 'p/ignored', 'p/protected', 'p/self'):
+        r.write(name + '/tracked', b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'p/keep')
+    r.write('.git/info/exclude', b'local\n')
+    r.write('p/.gitignore', b'!protected/local\n')
+    r.write('p/self/.gitignore', b'*\n')
+    for name in ('p/ignored', 'p/protected', 'p/self'):
+        r.write(name + '/local', b'private\n')
+    yield step('sparse-checkout', 'reapply')
+    assert (r.root/'p/protected/local').read_bytes() == b'private\n'
+    assert not (r.root/'p/ignored').exists() and not (r.root/'p/self').exists()
+    assert (r.root/'p/.gitignore').read_bytes() == b'!protected/local\n'
+
+
+def clean_force(r):
+    r.write('outside/tracked', b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
+    r.setup('config', 'clean.requireForce', 'true')
+    r.write('outside/untracked', b'private\n')
+    yield step('-c', 'clean.requireForce=false', 'sparse-checkout', 'clean')
+    assert not (r.root/'outside').exists()
+    r.write('outside/untracked', b'private\n')
+    yield step('sparse-checkout', 'clean', '--force')
+    assert not (r.root/'outside').exists()
+
+
 def cleanup_aliases(clean):
     def scenario(r):
         r.write('keep/file', b'keep\n')
@@ -1724,6 +1755,8 @@ cases['sparse.stash-create-index'] = stash_create(True)
 cases['sparse.apply-outside'] = apply_outside
 cases['sparse.reapply-staged'] = reapply_staged
 cases['sparse.clean-aliases'] = cleanup_aliases(True)
+cases['sparse.cleanup-layers'] = cleanup_layers
+cases['sparse.clean-force'] = clean_force
 cases['sparse.reapply-aliases'] = cleanup_aliases(False)
 cases.update({f'sparse.add-inside.v{v}': add_inside(v) for v in (2, 4)})
 cases.update({f'sparse.status-conversion.v{v}': status_conversion(v) for v in (2, 4)})

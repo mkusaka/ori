@@ -288,6 +288,107 @@ def read_tree_patterns(base, trace):
         check(not r.errors, r.errors)
 
 
+def sparse_exclusions(base, trace):
+    seed = Repo(base/'seed', FORI, trace, True, algorithm='sha256')
+    for name in ('p/out', 'p/in', 'incoming'):
+        d = seed.root/name
+        d.mkdir(parents=True)
+        (d/'tracked').write_bytes(name.encode() + b'\n')
+    seed.git('add p incoming')
+    seed.git('commit -qm sparse')
+    seed.git('sparse-checkout set --no-sparse-index p/in')
+    for kind in ('info', 'global', 'ancestor', 'new', 'config', 'patterns', 'absent', 'symlink', 'retired'):
+        for early in (True, False):
+            r = Repo(base/f'{kind}-{early}', FORI, trace, True, seed=seed)
+            d = r.root/'p/out'
+            d.mkdir()
+            local = d/'local'
+            local.write_bytes(b'private\n')
+            original = local.lstat()
+            before = (r.dot/'index').read_bytes()
+            info, patterns = r.dot/'info/exclude', r.dot/'info/sparse-checkout'
+            ancestor = r.root/'p/.gitignore'
+            source = info
+            peer = b'!local\n'
+            cmd = 'sparse-checkout reapply'
+            if kind in ('patterns', 'absent', 'symlink'):
+                cmd = 'sparse-checkout add incoming' if kind == 'patterns' else 'sparse-checkout set incoming p/in'
+                info.write_bytes(b'local\n')
+                source, peer = patterns, b'/*\n'
+                if kind == 'absent':
+                    patterns.unlink()
+            else:
+                patterns.write_bytes(b'/*\n!/*/\n/p/\n!/p/*/\n/p/in/\n/incoming/\n')
+                if kind in ('global', 'config'):
+                    source = r.dot/'global-ignore'
+                    r.git('config core.excludesFile .git/global-ignore')
+                elif kind == 'ancestor':
+                    source = ancestor
+                source.write_bytes(b'local\n')
+                if kind == 'new':
+                    source = ancestor
+                if kind == 'retired':
+                    source = d/'.gitignore'
+                    source.write_bytes(b'*\n')
+                if kind == 'config':
+                    source = r.dot/'config'
+                    peer = source.read_bytes() + b'\n[core]\n excludesFile = .git/other-ignore\n'
+
+            def edit():
+                check(local.exists() == early, (kind, early))
+                if kind == 'symlink':
+                    source.rename(source.with_name('saved'))
+                    source.symlink_to('saved')
+                else:
+                    if kind == 'retired' and not early:
+                        d.mkdir()
+                    source.write_bytes(peer)
+
+            point = 'after-create index.lock' if early else 'create tracked'
+            held = ['index.lock']
+            if not early and kind in ('patterns', 'absent', 'symlink'):
+                held.append('info/sparse-checkout.lock')
+            status = r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True,
+                               held=held, receipt=edit, success=(False, True))
+            check(status == (128, 0) and not r.errors, (kind, early, status, r.errors))
+            check(source.is_symlink() if kind == 'symlink' else source.read_bytes() == peer, kind)
+            if kind == 'retired' and not early:
+                saved = list(r.dot.glob('.fori-stage-*/*'))
+                check(not local.exists() and sorted(f.read_bytes() for f in saved) == [b'*\n', b'private\n'], kind)
+                check(all(os.fsencode(f) in r.gated_stderr for f in saved), kind)
+            else:
+                check(local.read_bytes() == b'private\n' and os.path.samestat(original, local.lstat()), kind)
+                check(not list(r.dot.glob('.fori-stage-*')), kind)
+            check((r.dot/'index').read_bytes() == before and not (r.root/'incoming/tracked').exists(), kind)
+            r.verify()
+            check(not r.errors, r.errors)
+
+
+def sparse_clean_config(base, trace):
+    for kind, setting in [('force', b'[clean]\nrequireForce = true'), ('case', b'[core]\nignoreCase = false'),
+                          ('cone', b'[core]\nsparseCheckoutCone = false'), ('disable', b'[core]\nsparseCheckout = false')]:
+        r = Repo(base/kind, FORI, trace, False)
+        d = r.root/'outside'
+        d.mkdir()
+        (d/'tracked').write_bytes(b'tracked\n')
+        r.git('add outside')
+        r.git('commit -qm outside')
+        r.git('sparse-checkout set --no-sparse-index inside')
+        r.git('config core.ignoreCase true')
+        r.git('config clean.requireForce false')
+        d.mkdir()
+        for name in ('first', 'second'):
+            (d/name).write_bytes(name.encode() + b' edit\n')
+        config = r.dot/'config.worktree'
+        peer = config.read_bytes() + b'\n' + setting + b'\n'
+        before = (r.dot/'index').read_bytes()
+        retirement_editor(r, 'sparse-checkout clean', lambda: config.write_bytes(peer), False, d)
+        check(config.read_bytes() == peer and (r.dot/'index').read_bytes() == before, kind)
+        check((d/'first').read_bytes() == b'first edit\n' and (d/'second').read_bytes() == b'second edit\n', kind)
+        r.verify()
+        check(not r.errors, r.errors)
+
+
 def sparse_patterns(base, trace):
     for i, cmd in enumerate(('sparse-checkout clean -f', 'sparse-checkout reapply')):
         for late in (False, True):
@@ -366,6 +467,9 @@ def main():
         trace = build_trace(root)
         for exe in (FORI, GIT):
             require_dynamic(exe, trace, root)
+        sparse_clean_config(root/'clean-config', trace)
+        sparse_exclusions(root/'exclusions', trace)
+        print('Sparse cleanup rechecked ignore sources and preserved concurrent pattern edits')
         sparse_patterns(root/'patterns', trace)
         print('Sparse cleanup kept excluded files when patterns changed before or during removal')
         directory_editor(root/'directories', trace)
