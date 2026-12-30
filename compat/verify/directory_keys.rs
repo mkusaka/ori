@@ -51,7 +51,7 @@ proof fn ordered(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>, i: int, j:
     }
 }
 
-fn compare(a: &[u8], b: &[u8]) -> (order: Ordering)
+pub(super) fn compare(a: &[u8], b: &[u8]) -> (order: Ordering)
     ensures order == Ordering::Equal ==> a@ == b@,
         order == Ordering::Less ==> less(a@, b@),
         order == Ordering::Greater ==> less(b@, a@),
@@ -81,7 +81,7 @@ fn compare(a: &[u8], b: &[u8]) -> (order: Ordering)
     Ordering::Equal
 }
 
-proof fn strict(a: Seq<u8>, b: Seq<u8>)
+pub(super) proof fn strict(a: Seq<u8>, b: Seq<u8>)
     requires less(a, b),
     ensures a != b, !less(b, a),
 {

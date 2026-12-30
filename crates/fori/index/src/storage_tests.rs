@@ -1241,6 +1241,30 @@ fn every_directory_prefix_remains_searchable_after_its_stack_entry_closes() -> R
 }
 
 #[test]
+fn compact_and_full_order_agree_on_stage_ties_and_prefix_resets() -> Result<()> {
+    for first in 0..=3 {
+        for second in 0..=3 {
+            let bytes = encoded(4, &[(b"a/deep/a", 0), (b"a/deep/b", first), (b"a/deep/b", second), (b"b", 0)])?;
+            let valid = first != 0 && first < second;
+            let full = Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false);
+            let compact = Image::<Sha1>::open_for_diff(bytes);
+            for result in [full, compact] {
+                assert_eq!(result.is_ok(), valid, "stages {first}, {second}");
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("unordered index entries"), "{error}");
+                }
+            }
+        }
+    }
+    for next in [b"a/deep/a".as_slice(), b"a/deep", b"a-/z"] {
+        let bytes = encoded(4, &[(b"a/deep/b", 1), (next, 3)])?;
+        assert!(Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false).is_err());
+        assert!(Image::<Sha1>::open_for_diff(bytes).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {

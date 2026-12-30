@@ -149,6 +149,7 @@ INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
 DIRECTORY_COVERAGE = "compat/verify/coverage.rs"
+ROW_ORDER = "compat/verify/row_order.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1750,6 +1751,18 @@ PROOFS = [
         ("select", DIRECTORY_COVERAGE, "lookup::range(dirs, found,", "lookup::range(dirs, Err(at),", "assertion failed"),
         ("select", DIRECTORY_COVERAGE, "range.start <= row && row < range.end", "range.start < row && row < range.end", "assertion failed"),
         ("select", DIRECTORY_COVERAGE, "range.start <= row && row < range.end", "range.start <= row && row <= range.end", "assertion failed"),
+        ("ordered", INDEX_VALIDATE, "stage(old) < stage(current)", "stage(old) > stage(current)", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "stage(old) != 0", "stage(current) != 0", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "(stage(old) != 0) &", "(stage(old) != 0) |", "postcondition not satisfied"),
+        ("stage", INDEX_VALIDATE, "((flags >> 12) & 3) as u8", "((flags >> 13) & 3) as u8", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "prefix != 0 && !shared(prefix)", "prefix > 2 && !shared(prefix)", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "return 0;", "return 1;", "postcondition not satisfied"),
+        ("pair", ROW_ORDER, "same(prev, path, n)", "same(prev, prev, n)", "unable to prove post-condition of closure"),
+        ("pair", ROW_ORDER, "return prev.is_empty();", "return true;", "postcondition not satisfied"),
+        ("pair", ROW_ORDER, "validate::ordered(order, Some(old_bits), bits)", "validate::ordered(order, None, bits)", "postcondition not satisfied"),
+        ("pair", ROW_ORDER, "validate::ordered(order, Some(old_bits), bits)", "validate::ordered(order, Some(bits), old_bits)", "postcondition not satisfied"),
+        ("scan", ROW_ORDER, "return Some(i);", "return Some(0);", "postcondition not satisfied"),
+        ("agree", ROW_ORDER, "let last = validate::stage(flags[j]);", "let last = validate::stage(flags[i]);", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

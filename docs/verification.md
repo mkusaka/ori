@@ -2234,6 +2234,30 @@ with no records, not a compact layout with omitted records. As in F84–86,
 these claims concern a successful full scan of supplied paths, not index
 admission, normalization or search library internals.
 
+### F89 — global row order from adjacent comparisons (F83 root)
+
+`compat/verify/row_order.rs` connects the order check in `Layout::read`
+to the `intervals::sorted` predicate used by F85–88. `pair` calls production
+`layout/prefix.rs::reuse` with a verified bytewise equality callback. For
+any saved length within the preceding path, a retained prefix is shared
+and a mismatch restarts comparison at zero. Removing the shared prefix
+preserves strict byte order in both directions and equality. The harness
+feeds the resulting tail comparison to production `validate::ordered`.
+
+`scan` accepts exactly when every earlier/later pair is in order. Paths
+are nondecreasing, and equal nonempty names have strictly increasing
+nonzero stages, even for nonadjacent rows. Empty split replacement names
+may repeat without a stage constraint but cannot follow a named row.
+`agree` shows that zero saved lengths and any admissible compact lengths
+agree on success or the first offending ordinal. Stage extraction uses
+the production flag decoder, not a comparison of entire flag words.
+
+This is a composition proof over supplied paths, flags and saved lengths.
+The loop and empty-name branch are harness witnesses; the native slice
+operations, `Layout::read` closure, source of saved lengths, split link
+admission, sparse overlap and precedence of other parse failures are not
+proved here. A successful ordering check alone does not admit an index.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

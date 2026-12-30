@@ -12,7 +12,10 @@ mod validate;
 mod bounds;
 #[path = "../../crates/fori/index/src/layout/lookup.rs"]
 mod lookup;
+#[path = "../../crates/fori/index/src/layout/prefix.rs"]
+mod prefix;
 mod ancestors;
+mod row_order;
 mod coverage;
 mod intervals;
 mod directory_keys;

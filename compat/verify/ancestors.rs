@@ -25,7 +25,7 @@ pub(super) open spec fn shared(prev: Seq<u8>, path: Seq<u8>, n: int) -> bool {
     0 <= n <= prev.len() && n <= path.len() && prev.take(n) == path.take(n)
 }
 
-fn same(prev: &[u8], path: &[u8], n: usize) -> (result: bool)
+pub(super) fn same(prev: &[u8], path: &[u8], n: usize) -> (result: bool)
     ensures result == shared(prev@, path@, n as int),
 {
     if n > prev.len() || n > path.len() { return false; }
