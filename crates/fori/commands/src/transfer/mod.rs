@@ -206,7 +206,7 @@ pub(crate) fn open_push(
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
         let quote_high = config.boolean("core.quotepath", true)?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects), version)?;
-        return helper.open(helper::Operation::Push { thin, quote_high }, controls, family);
+        return helper.open(helper::Operation::Push { thin, quote_high }, controls, family, None);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -255,7 +255,7 @@ pub(crate) fn open_upload(
 
 pub(super) enum Request<'a> {
     List,
-    Clone { controls: Controls<'a>, all_branches: bool },
+    Clone { controls: Controls<'a>, all_branches: bool, single_branch: Option<&'a [u8]> },
     Fetch(Controls<'a>, bool),
 }
 
@@ -276,10 +276,12 @@ pub(super) fn contact<'a>(
     depth: Option<u8>,
     request: impl Into<Request<'a>>,
 ) -> Result<Option<Peer>> {
-    let (operation, controls) = match request.into() {
-        Request::List => (helper::Operation::List, Controls::default()),
-        Request::Clone { controls, all_branches } => (helper::Operation::Clone { all_branches }, controls),
-        Request::Fetch(controls, follow_tags) => (helper::Operation::Fetch { follow_tags }, controls),
+    let (operation, controls, single_branch) = match request.into() {
+        Request::List => (helper::Operation::List, Controls::default(), None),
+        Request::Clone { controls, all_branches, single_branch } => {
+            (helper::Operation::Clone { all_branches }, controls, single_branch)
+        }
+        Request::Fetch(controls, follow_tags) => (helper::Operation::Fetch { follow_tags }, controls, None),
     };
     let vcs = config::vcs_url(config, alias, url)?;
     let (mut endpoint, mut ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;
@@ -313,7 +315,7 @@ pub(super) fn contact<'a>(
             return Err(Error::unsupported("custom service or lazy fetch with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, None, version)?;
-        return match helper.open(operation, controls, family)? {
+        return match helper.open(operation, controls, family, single_branch)? {
             Peer::Wire(peer) => wire(peer),
             peer => Ok(Some(peer)),
         };

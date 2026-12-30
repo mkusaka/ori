@@ -72,7 +72,7 @@ impl Helper {
         }
         Ok((progress || controls.progress.is_none()) && (verbose || verbosity == 1))
     }
-    fn option(&mut self, value: impl AsRef<[u8]>, required: bool) -> Result<bool> {
+    pub(super) fn option(&mut self, value: impl AsRef<[u8]>, required: bool) -> Result<bool> {
         if !self.option {
             return if required { Err(Error::unsupported("remote helper options")) } else { Ok(false) };
         }
@@ -244,23 +244,31 @@ impl Batch {
         Ok((self.helper, self.format))
     }
 
-    pub(super) fn snapshot(mut self) -> Result<crate::bundle::Source> {
+    pub(super) fn snapshot(mut self, single_branch: Option<&[u8]>) -> Result<crate::bundle::Source> {
         let refs = std::mem::take(&mut self.refs);
         let head = refs
             .iter()
             .find(|r| r.name == b"HEAD")
             .and_then(|r| r.symref.as_deref())
             .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
-        let multiple = refs.len() > 2;
+        let multiple = refs.len() > 2 && single_branch.is_none();
         if multiple && !matches!(self.operation, Operation::Clone { all_branches: true }) {
             return Err(Error::unsupported("selective multi-branch import"));
         }
+        if !refs.iter().any(|r| r.name == head && r.symref.is_none()) {
+            return Err(Error::invalid("missing helper HEAD target"));
+        }
+        let selected = single_branch.map(|short| [b"refs/heads/".as_slice(), short].concat());
+        let checkout = selected.as_deref().unwrap_or(head);
         let mut expected = HashMap::new();
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
             if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() || multiple && branch.hex.is_empty()
             {
                 return Err(Error::unsupported("remote import branch"));
+            }
+            if selected.is_some() && branch.name != checkout {
+                continue;
             }
             expected.insert(branch.name.as_slice(), branch.hex.as_slice());
             request.extend_from_slice(b"import ");
@@ -271,8 +279,8 @@ impl Batch {
                 return Err(Error::unsupported("large remote import batch"));
             }
         }
-        if !expected.contains_key(head) {
-            return Err(Error::invalid("missing helper HEAD target"));
+        if expected.is_empty() {
+            return Err(Error::invalid("requested helper branch not found"));
         }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
@@ -282,9 +290,9 @@ impl Batch {
         if matches!(self.operation, Operation::Clone { .. }) {
             self.helper.option("cloning true", false)?;
         }
-        let mut source = self.helper.import(head, &request, self.format)?;
+        let mut source = self.helper.import(checkout, &request, self.format)?;
         let mismatch = || Error::invalid("imported refs do not match helper list");
-        if source.header.format != self.format || source.header.refs.len() != refs.len() {
+        if source.header.format != self.format || source.header.refs.len() != expected.len() + 1 {
             return Err(mismatch());
         }
         let mut target = None;
@@ -298,15 +306,19 @@ impl Batch {
             if !tip.is_empty() && !id.eq_ignore_ascii_case(tip) {
                 return Err(mismatch());
             }
-            if name == head {
+            if name == checkout {
                 target = Some(id);
             }
         }
         if !expected.is_empty() || target.is_none() || target != current {
             return Err(mismatch());
         }
-        // A bundle records the HEAD ID but cannot distinguish branches sharing that ID.
-        source.helper_head = Some(head.to_vec());
+        if checkout == head {
+            source.helper_head = Some(head.to_vec());
+        } else {
+            // The scratch HEAD is not the remote default, even if both branches share a tip.
+            source.header.refs.retain(|(name, _)| name != b"HEAD");
+        }
         Ok(source)
     }
 

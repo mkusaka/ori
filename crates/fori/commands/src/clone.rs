@@ -819,6 +819,15 @@ fn prepare<'a>(
                     atomic: false,
                 },
                 all_branches: !opts.single && opts.revision.is_none() && !opts.init.bare,
+                single_branch: if helper
+                    && opts.single
+                    && !opts.init.bare
+                    && remote.field(config, b".fetch")?.is_empty()
+                {
+                    opts.branch
+                } else {
+                    None
+                },
             },
         )?
         .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;

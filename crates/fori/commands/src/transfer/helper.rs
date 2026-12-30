@@ -220,6 +220,7 @@ impl Helper {
         operation: Operation,
         controls: Controls<'_>,
         family: Option<fori_net::process::Family>,
+        single_branch: Option<&[u8]>,
     ) -> Result<Peer> {
         let thin = match operation {
             Operation::Push { thin, .. } => Some(thin),
@@ -233,8 +234,16 @@ impl Helper {
         let snapshot =
             matches!(operation, Operation::Clone { .. } | Operation::Fetch { .. }) && self.import && !self.mapped;
         let export = thin.is_some() && self.export;
-        if self.connect.is_some() || batch || family.is_some() {
-            let accepted = self.standard_options(&controls, family, thin)?;
+        let negotiate = self.connect.is_some() || batch || family.is_some();
+        let accepted = if negotiate || snapshot || export && self.option {
+            self.standard_options(&controls, family, thin)?
+        } else {
+            true
+        };
+        if single_branch.is_some() {
+            self.option("followtags true", false)?;
+        }
+        if negotiate {
             if self.try_connect(operation)? {
                 let peer = match self.connect {
                     Some(Connect::Stateless) => Negotiated::stateless(self.into_upload()),
@@ -251,18 +260,14 @@ impl Helper {
             if self.connect.is_some() && !snapshot && !export {
                 return Err(Error::unsupported("remote helper declined connect"));
             }
-        } else if snapshot || export && self.option {
-            // Keep legacy optionless exports and quiet imports working.
-            if !self.standard_options(&controls, None, thin)? && (controls.progress.is_some() || controls.verbose != 0)
-            {
-                return Err(Error::unsupported("helper snapshot progress or verbosity"));
-            }
+        } else if !accepted && (controls.progress.is_some() || controls.verbose != 0) {
+            return Err(Error::unsupported("helper snapshot progress or verbosity"));
         }
         if snapshot {
             if controls.depth.is_some() {
                 return Err(Error::unsupported("shallow helper snapshot"));
             }
-            return self.list(operation, controls)?.snapshot().map(Peer::Bundle);
+            return self.list(operation, controls)?.snapshot(single_branch).map(Peer::Bundle);
         }
         if export {
             let (helper, format) = self.list(operation, controls)?.empty_export()?;
