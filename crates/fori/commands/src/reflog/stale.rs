@@ -2,7 +2,7 @@
 use crate::{Context, fsck, ranges};
 use fori_core::{HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
-use fori_refs::{LogCut, RefName, RefStore};
+use fori_refs::{LogCut, RefName, RefStore, Reflog};
 use std::collections::HashSet;
 
 pub(super) struct Check<H: HashKind> {
@@ -60,10 +60,10 @@ impl<H: HashKind> Check<H> {
         }
     }
 
-    pub(super) fn cut(&mut self, refs: &dyn RefStore<H>, name: RefName<'_>, expiry: LogCut<H>) -> Result<LogCut<H>> {
+    pub(super) fn cut(&mut self, log: &Reflog<H>, expiry: LogCut<H>) -> Result<LogCut<H>> {
         let mut broken = HashSet::new();
         let mut checked = HashSet::new();
-        for entry in refs.reflog(name)?.checked_entries() {
+        for entry in log.checked_entries() {
             let entry = entry?;
             for id in [entry.old, entry.new] {
                 if !id.is_null() && checked.insert(id) && !self.complete(id)? {

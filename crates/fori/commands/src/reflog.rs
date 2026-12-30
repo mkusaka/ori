@@ -107,12 +107,24 @@ fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]
     if input.is_empty() {
         return Ok(None);
     }
+    // A FIFO or symlink is not a missing operand: continuing could publish
+    // another edit before the writer discovers the invalid path.
+    let exists = |name: RefName<'_>| {
+        if ctx.repo.layout.ref_storage != fori_repo::RefStorage::Files {
+            return refs.reflog_exists(name);
+        }
+        match refs.reflog_for_edit(name) {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
     let previous;
     let input = if input == b"@" {
         b"HEAD".as_slice()
     } else if let Some(count) = input.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
         let Some(index) = revision::number(count).ok().and_then(|n| n.checked_sub(1)) else { return Ok(None) };
-        if !refs.reflog_exists(RefName::new(b"HEAD")?)? {
+        if !exists(RefName::new(b"HEAD")?)? {
             return Ok(None);
         }
         // Substitute the checkout name, not its object ID: an earlier DWIM rule may own the log.
@@ -148,10 +160,10 @@ fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]
         if target.id.is_none() {
             continue;
         }
-        if refs.reflog_exists(name)? {
+        if exists(name)? {
             return Ok(Some(full));
         }
-        if target.name != full && refs.reflog_exists(RefName::new(&target.name)?)? {
+        if target.name != full && exists(RefName::new(&target.name)?)? {
             return Ok(Some(target.name));
         }
     }
@@ -435,7 +447,7 @@ fn prune<H: HashKind>(
                 // Preserve opaque files rather than treating them as empty logs.
                 // A partly damaged log still fails closed during validation.
                 if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-                    let log = store.reflog(key)?;
+                    let log = store.reflog_for_edit(key)?;
                     if log.checked_entries().next().is_some_and(|entry| entry.is_err())
                         && log.entries().next().is_none()
                     {
@@ -537,12 +549,28 @@ fn prune<H: HashKind>(
     if stale_fix && verbose {
         ctx.line(b"Marking reachable objects...")?;
     }
-    // Preflight every distinct log before writing any of them. Only repeated
-    // selectors need a full witness of the rows left by the preceding command.
+    let files = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files;
+    let select =
+        |refs: &dyn RefStore<H>, name: RefName<'_>, selection: &Selection, last: Option<&Deleted<H>>| -> Result<_> {
+            let target = (!dry_run && update && !verbose).then(|| refs.read(name)).transpose()?;
+            let log = refs.reflog_for_edit(name)?;
+            if let Some(last) = last {
+                last.check(&log, files)?;
+            }
+            let index = selection.index(&log)?;
+            let mut cut = log.delete_cut(index)?;
+            if let Some(target) = target {
+                // A clean append may survive ordinal deletion, but it must
+                // explain the locked tip before --updateref can write it.
+                cut = cut.with_append_witness(&log, target);
+            }
+            Ok((cut, log, index))
+        };
+    // Preflight every distinct log before writing any of them.
     let mut prior = std::collections::HashMap::<Vec<u8>, Deleted<H>>::new();
     for (step, (refs, name, plan, _)) in work.iter_mut().enumerate() {
         // Check the files writer's namespace before an earlier edit can be published.
-        if !dry_run && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files && !name.starts_with(b"refs/") {
+        if !dry_run && files && !name.starts_with(b"refs/") {
             let key = RefName::new(name)?;
             if !key.is_root() && !key.is_branch_slot() {
                 return Err(Error::unsupported("special reflog"));
@@ -552,9 +580,8 @@ fn prune<H: HashKind>(
         if prior.contains_key(name) {
             continue;
         }
-        let log = refs.reflog(RefName::new(name)?)?;
-        let index = selection.index(&log)?;
-        *plan = Plan::Ready(log.delete_cut(index)?);
+        let (cut, log, index) = select(*refs, RefName::new(name)?, selection, None)?;
+        *plan = Plan::Ready(cut);
         if !dry_run && last_delete.get(name) != Some(&step) {
             prior.insert(name.clone(), Deleted::new(log, index, rewrite));
         }
@@ -566,50 +593,55 @@ fn prune<H: HashKind>(
         // Reselecting a repeated ordinal or resolving a shorthand can fail
         // after an earlier edit, even before the next writer is called.
         let cut = (|| -> Result<_> {
-            let cut = match plan {
+            let mut cut = match plan {
                 Plan::Ready(cut) => cut,
                 Plan::Delete(selection) => {
-                    let log = refs.reflog(name)?;
                     let last = prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
-                    last.check(&log, ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)?;
-                    let index = selection.index(&log)?;
-                    let cut = log.delete_cut(index)?;
+                    let (cut, log, index) = select(refs, name, &selection, Some(&last))?;
                     if last_delete.get(name.as_bytes()) != Some(&step) {
                         prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
                     }
                     cut
                 }
             };
-            let mut cut = match &mut stale {
-                Some(check) => check.cut(refs, name, cut)?,
-                None => cut,
-            };
-            if verbose && refs.reflog_exists(name)? {
-                // A peer can advance a branch and restore the same rows while
-                // stdout blocks. Bind both observations to the locked edit.
-                let target = (!dry_run).then(|| refs.read(name)).transpose()?;
-                let log = refs.reflog(name)?;
-                let mut previous = fori_core::Id::null();
-                for (pos, entry) in log.checked_entries().enumerate() {
-                    let mut entry = entry?;
-                    if rewrite && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
-                        entry.old = previous;
-                    }
-                    let status: &[u8] = if !cut.removes(pos, &entry) {
-                        if !dry_run {
-                            previous = entry.new;
+            // A peer can advance a branch and restore the same rows. Capture
+            // the target and log before stale-fix walks or output can block.
+            let destructive = update || rewrite || stale_fix || !matches!(cut, LogCut::Before(0));
+            let witness = !dry_run && (verbose || (!delete && destructive));
+            if witness || verbose || stale.is_some() {
+                // Plain --all must not scan packed-refs once per log.
+                let target = (witness && (verbose || update)).then(|| refs.read(name)).transpose()?;
+                let log = refs.reflog_for_edit(name)?;
+                if let Some(check) = &mut stale {
+                    cut = check.cut(&log, cut)?;
+                }
+                if verbose {
+                    let mut previous = fori_core::Id::null();
+                    for (pos, entry) in log.checked_entries().enumerate() {
+                        let mut entry = entry?;
+                        if rewrite && files {
+                            entry.old = previous;
                         }
-                        b"keep "
-                    } else if dry_run {
-                        b"would prune "
-                    } else {
-                        b"prune "
-                    };
-                    ctx.line(&[status, entry.message].concat())?;
+                        let status: &[u8] = if !cut.removes(pos, &entry) {
+                            if !dry_run {
+                                previous = entry.new;
+                            }
+                            b"keep "
+                        } else if dry_run {
+                            b"would prune "
+                        } else {
+                            b"prune "
+                        };
+                        ctx.line(&[status, entry.message].concat())?;
+                    }
+                    if !dry_run {
+                        ctx.out.flush().map_err(crate::output_error)?;
+                    }
                 }
                 if let Some(target) = target {
-                    ctx.out.flush().map_err(crate::output_error)?;
                     cut = cut.with_witness(log, target);
+                } else if witness {
+                    cut = cut.with_log_witness(log);
                 }
             }
             if !dry_run

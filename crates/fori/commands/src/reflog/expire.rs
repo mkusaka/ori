@@ -126,7 +126,7 @@ impl<'a, H: HashKind> Policy<'a, H> {
         }
         let [total, unreachable] = self.limits(head);
         let mut data = Vec::new();
-        for row in refs.reflog(head)?.checked_entries() {
+        for row in refs.reflog_for_edit(head)?.checked_entries() {
             let row = row?;
             if row.timestamp < total
                 || (row.timestamp < unreachable
@@ -163,7 +163,7 @@ impl<'a, H: HashKind> Policy<'a, H> {
         if total >= unreachable || !refs.reflog_exists(name)? {
             return Ok(LogCut::Before(total));
         }
-        let log = refs.reflog(name)?;
+        let log = refs.reflog_for_edit(name)?;
         let mut candidates = std::collections::BTreeSet::new();
         for entry in log.checked_entries() {
             let entry = entry?;

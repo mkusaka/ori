@@ -347,6 +347,9 @@ jobs:
       - name: Check previous checkout log selection across worktrees and concurrent switches
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_previous.py" --kind '${{ matrix.kind }}' --race
+      - name: Check nonverbose reflog edits against concurrent writers
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_reflog_lock.py" --kind '${{ matrix.kind }}' --native
       - name: Check verbose reflog output before expiry and deletion
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_reflog_report.py" --kind '${{ matrix.kind }}' --native

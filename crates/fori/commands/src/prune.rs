@@ -198,7 +198,7 @@ fn plan_roots<H: HashKind>(
                     continue;
                 }
                 let cut = policy.cut_with_history(ctx, refs.as_ref(), key, &mut history)?;
-                let log = refs.reflog(key)?;
+                let log = refs.reflog_for_edit(key)?;
                 for (pos, entry) in log.checked_entries().rev().enumerate() {
                     let entry = entry?;
                     if !cut.removes(pos, &entry) {
