@@ -1095,7 +1095,6 @@ def check_index_duplicate(repo, tool, case):
         incoming.remove(commits[0])
     data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
     digest = data[-hashlib.new(repo.algo).digest_size:].hex()
-    primary = directory / f'pack-{digest}.idx'
     protected = set(commits[:-1])
     if empty:
         protected.add(tree)
@@ -1116,8 +1115,22 @@ def check_index_duplicate(repo, tool, case):
             (directory.parent / name[:2] / name[2:]).unlink()
         if case == 'index-duplicate-fresh':
             protected.clear()
-    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, tree if empty else None)
+
+
+def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, empty_tree=None):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+    primary = directory / f'pack-{digest}.idx'
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+    before = inventory()
     args = ['index-pack', '--stdin', '--promisor=original']
+    if case.startswith('index-tag-'):
+        args.append('--rev-index')
     for attempt in range(2):
         code, out, err = repo.call(tool, args, data)
         assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
@@ -1136,17 +1149,21 @@ def check_index_duplicate(repo, tool, case):
             elif idx not in before:
                 assert idx.with_suffix('.promisor').read_bytes() == b''
                 extra.append(ids)
-        if empty and attempt and tool == repo.git:
+        if empty_tree and attempt and tool == repo.git:
             # Git also repacks its virtual tree by itself on the second write.
-            assert len(extra) == 2 and {tree} in extra and protected in extra, extra
+            assert len(extra) == 2 and {empty_tree} in extra and protected in extra, extra
         else:
             assert extra == ([protected] if protected else []), (case, attempt, extra, protected)
-        assert not list(directory.glob('*.keep')) and not list(directory.glob('*.lock'))
+        after = inventory()
+        assert all(p.suffix in ('.idx', '.rev', '.pack', '.promisor') for p in after.keys() - before.keys())
+        if case not in ('index-tag-packed', 'index-tag-marked'):
+            assert not list(directory.glob('*.keep'))
+        assert not list(directory.glob('*.lock'))
         if not attempt:
-            first = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+            first = after
             git('prune-packed')
         elif tool != repo.git:
-            assert {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()} == first
+            assert after == first
         assert objects(repo) == set(entries)
         git('fsck', '--strict', '--full')
 
@@ -1572,6 +1589,99 @@ def check_pack_promisor_boundaries(repo, tool):
                         disabled, flag, '--all') == sorted([tip, parent, tree, blob])
     assert marker.read_bytes() == b'peer\n'
     git('fsck', '--full', '--strict')
+
+
+def check_index_tag_validation(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+
+    def loose(oid):
+        return directory / oid[:2].decode() / oid[2:].decode()
+
+    target = git('hash-object', '-w', '--stdin', data=b'correct').strip()
+    donor = loose(target)
+    saved = donor.stat().st_ino, donor.read_bytes()
+    args = ['index-pack', '--stdin', '--promisor=original']
+    for kind in (b'commit', b'blob'):
+        body = (b'object ' + target + b'\ntype ' + kind + b'\ntag test\n'
+                b'tagger A <a@example.org> 1700000000 +0000\n\nmsg\n')
+        tag = git('hash-object', '-w', '-t', 'tag', '--literally', '--stdin', data=body).strip()
+        data = git('pack-objects', '--stdout', data=tag + b'\n' + target + b'\n')
+        loose(tag).unlink()
+        # First the tag names the wrong type. Then the type matches, but the
+        # local bytes no longer match the incoming copy at the same name.
+        if kind == b'blob':
+            donor.rename(repo.root / 'saved')
+            loose(git('hash-object', '-w', '--stdin', data=b'incorrect').strip()).rename(donor)
+        image = donor.stat().st_ino, donor.read_bytes()
+        code, out, err = repo.call(tool, args, data)
+        assert code == 128 and not out, (code, out, err)
+        assert (donor.stat().st_ino, donor.read_bytes()) == image
+        assert not list((directory / 'pack').glob('pack-*'))
+        if tool != repo.git:
+            assert not list((directory / 'pack').iterdir())
+    (repo.root / 'saved').replace(donor)
+    assert (donor.stat().st_ino, donor.read_bytes()) == saved
+    check_duplicate_receipts(repo, tool, 'index-tag-validation', data, [tag, target], [tag, target], {target})
+
+
+def check_index_tag_copy(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    blob = git('hash-object', '-w', '--stdin', data=b'tagged content').strip()
+    entries = [blob]
+    if case in ('index-tag-commit', 'index-tag-tree', 'index-tag-shared'):
+        other = git('hash-object', '-w', '--stdin', data=b'untagged').strip()
+        tree = git('mktree', data=b'100644 blob ' + blob + b'\ta\n100644 blob ' + other + b'\tb\n').strip()
+        entries.extend([other, tree])
+        if case != 'index-tag-tree':
+            entries.append(git('commit-tree', tree.decode(), '-m', 'tagged').strip())
+
+    def annotate(name, target):
+        git('tag', '-a', name, '-m', name, target.decode())
+        oid = git('rev-parse', 'refs/tags/' + name).strip()
+        git('update-ref', '-d', 'refs/tags/' + name, oid.decode())
+        entries.append(oid)
+        return oid
+
+    target = entries[-1]
+    inner = annotate('inner', target)
+    protected = {target}
+    if case in ('index-tag-chain', 'index-tag-tree', 'index-tag-external'):
+        annotate('outer', inner)
+        protected.add(inner)
+        if case == 'index-tag-tree':
+            # The inner tag is explicit, but the now-marked tree stops the walk.
+            protected.remove(target)
+    if case == 'index-tag-shared':
+        # The same blob is both a tree entry and the target of two tags.
+        annotate('one', blob)
+        annotate('two', blob)
+        protected.add(blob)
+    incoming = entries.copy()
+    if case == 'index-tag-external':
+        incoming.remove(blob)
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case == 'index-tag-fresh':
+        name = blob.decode()
+        (directory.parent / name[:2] / name[2:]).unlink()
+        protected.clear()
+    if case in ('index-tag-marked', 'index-tag-packed'):
+        # Use a distinct source pack so the incoming name cannot be adopted.
+        peer = git('hash-object', '-w', '--stdin', data=b'peer').strip()
+        entries.append(peer)
+        source = git('pack-objects', '.git/objects/pack/pack', data=blob + b'\n' + peer + b'\n').strip().decode()
+        pack = directory / f'pack-{source}.pack'
+        os.utime(pack, (1500000000, 1500000000))
+        pack.with_suffix('.keep').write_bytes(b'peer pin\n')
+        if case == 'index-tag-marked':
+            pack.with_suffix('.promisor').write_bytes(b'peer promise\n')
+            protected.clear()
+        git('prune-packed')
+
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected)
 
 
 def check_index_promisor_tag(repo, tool):
@@ -5837,6 +5947,16 @@ def main():
                   'pack-promisor-alternate',
                   'pack-promisor-boundaries',
                   'index-promisor-tag',
+                  'index-tag-validation',
+                  'index-tag-blob',
+                  'index-tag-chain',
+                  'index-tag-commit',
+                  'index-tag-tree',
+                  'index-tag-shared',
+                  'index-tag-external',
+                  'index-tag-fresh',
+                  'index-tag-packed',
+                  'index-tag-marked',
                   'index-promisor-errors',
                   'geometric-promisor-overlap',
                   'gc-promisor-members',
@@ -5981,6 +6101,10 @@ def main():
                 check_pack_promisor_alternate(repo, args.fori.resolve())
             elif case == 'pack-promisor-boundaries':
                 check_pack_promisor_boundaries(repo, args.fori.resolve())
+            elif case == 'index-tag-validation':
+                check_index_tag_validation(repo, args.fori.resolve())
+            elif case.startswith('index-tag-'):
+                check_index_tag_copy(repo, args.fori.resolve(), case)
             elif case == 'index-promisor-tag':
                 check_index_promisor_tag(repo, args.fori.resolve())
             elif case == 'index-promisor-errors':

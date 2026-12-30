@@ -2064,6 +2064,62 @@ def index_duplicate(r):
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
 
 
+@case('index-tag-protection')
+@case('index-tag-incoming')
+def index_tag_promise(r):
+    blob = r.git('hash-object -w --stdin', b'tag target')
+    r.git('tag -a annotated -m tag ' + blob.decode())
+    tag = r.git('rev-parse annotated')
+    pack = r.run('pack-objects --stdout', tag + b'\n' + blob + b'\n')
+    pack.check_returncode()
+    digest = pack.stdout[-len(tag)//2:].hex()
+    primary = r.packs / f'pack-{digest}.idx'
+    native = r.exe != GIT
+    late = native and r.name == 'index-tag-incoming'
+    saved = []
+
+    def replace():
+        check(not primary.exists(), 'published incoming index too early')
+        if native:
+            pin, = r.packs.glob('*.keep')
+            check(pin.with_suffix('.idx').exists() == late, 'wrong protection stage')
+            check(pin.with_suffix('.promisor').read_bytes() == b'', 'missing tag protection')
+        idx = pin.with_suffix('.idx') if native and not late else primary
+        marker = idx.with_suffix('.promisor')
+        check(marker.read_bytes() == (b'original\n' if idx == primary else b''), 'wrong marker at gate')
+        marker.rename(r.base / 'saved-tag-marker')
+        marker.write_bytes(b'peer\n')
+        saved.append((marker, marker.stat().st_ino))
+
+    cmd = 'index-pack --stdin --promisor=original --rev-index'
+    receipt = b'pack\t' + digest.encode() + b'\n'
+    # Git publishes the incoming pack first. For native, stop on either
+    # side of protection publication, before the corresponding index link.
+    status, _ = r.overlap(cmd, 'after-link .idx' if late else 'after-link .rev', 'branch peer',
+                          pause_candidate=True, stdin=pack.stdout, receipt=None if late else replace,
+                          next_gate=('.rev', replace) if late else None, success=(not native, True),
+                          expected_stdout=b'' if native else receipt)
+    marker, inode = saved[0]
+    if native:
+        check(status == 128 and not primary.exists(), 'accepted replaced promise')
+        check(not marker.with_suffix('.idx').exists(), 'indexed replaced marker')
+        check(not list(r.packs.glob('*.keep')), 'left failed protection pin')
+        prior = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+        check(len(list(r.packs.glob('*.idx'))) == int(late), 'wrong published protection count')
+        retry = r.run(cmd, pack.stdout, r.exe)
+        check(not retry.returncode and retry.stdout == receipt, 'tag retry failed')
+        check(all((p.stat().st_ino, p.read_bytes()) == old for p, old in prior.items()), 'retry replaced receipt')
+    check(marker.stat().st_ino == inode and marker.read_bytes() == b'peer\n', 'lost peer marker')
+    check(primary.exists() and primary.with_suffix('.pack').read_bytes() == pack.stdout, 'changed incoming pack')
+    check(primary.with_suffix('.promisor').read_bytes() == (b'peer\n' if marker == primary.with_suffix('.promisor')
+                                                          else b'original\n'), 'wrong incoming marker')
+    extra, = set(r.packs.glob('*.idx')) - {primary}
+    check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong dependency marker')
+    rows = r.git('show-index', extra.read_bytes()).splitlines()
+    check(len(rows) == 1 and rows[0].split()[1] == blob, 'wrong tag protection membership')
+    check(not list(r.packs.glob('*.keep')), 'left tag protection pin')
+
+
 @case('index-promise-lock')
 @case('index-promise-peer')
 def index_promise(r):

@@ -429,7 +429,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
         let mut all_local = !local.is_empty();
-        let mut check = |links: &mut C, source: Option<&Id<H>>, id, expected| {
+        let mut check = |links: &mut C, kind, source: &Id<H>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
@@ -437,23 +437,21 @@ impl<H: HashKind> Resolver<'_, H> {
                 if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
                     return Err(Error::corrupt("object link type mismatch"));
                 }
-                // A missing target can refresh Git's pack list. Only reproduce
-                // duplicate roots when all internal non-blob targets were local.
-                if all_local && expected != ObjectKind::Blob {
+                // A missing target can refresh Git's pack list. A tag's blob
+                // is an explicit lookup, unlike a tree's direct blob entry.
+                if all_local && (kind == ObjectKind::Tag || expected != ObjectKind::Blob) {
                     let copy = local.get_mut(index).ok_or_else(invalid)?;
                     if matches!(copy, CopyState::Absent) {
                         all_local = false;
-                    } else if source.is_some() && (expected == ObjectKind::Commit || id == store.empty_tree) {
-                        // The child walk emits explicit parents but stops at marked
-                        // trees, except for the virtual empty tree.
+                    } else if kind != ObjectKind::Tree && (expected != ObjectKind::Tree || id == store.empty_tree) {
+                        // The child walk emits explicit parents and tag targets
+                        // but stops at marked trees, except the virtual empty tree.
                         *copy = CopyState::Protect;
                     }
                 }
                 Ok(())
-            } else if let Some(commit) = source
-                && expected == ObjectKind::Commit
-            {
-                links.check_parent(commit, &id)
+            } else if kind == ObjectKind::Commit && expected == ObjectKind::Commit {
+                links.check_parent(source, &id)
             } else {
                 match links.check(&id, expected) {
                     Err(e)
@@ -476,8 +474,7 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             let data = self.reconstruct(items, key)?;
             links.received(id, kind, Some(&data));
-            let source = (kind == ObjectKind::Commit).then_some(&id);
-            let mut link = |target, expected| check(links, source, target, expected);
+            let mut link = |target, expected| check(links, kind, &id, target, expected);
             let policy = &Report { policy, object: Some((&id, kind)), received: true };
             match kind {
                 ObjectKind::Tree => tree(&data, policy, &mut special, &mut link),
