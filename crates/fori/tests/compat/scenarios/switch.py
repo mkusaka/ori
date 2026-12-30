@@ -2552,6 +2552,54 @@ def worktree_orphan(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_tracking(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    for option in ('--track=direct', '--track=inherit', '--no-track=direct', '--track='):
+        yield step('worktree', 'add', '-q', option, '-b', 'topic', '../trial', 'origin/topic')
+        assert not (r.base / 'trial').exists()
+        assert not r.setup('for-each-ref', 'refs/heads/topic')
+    yield step('worktree', 'add', '-q', '--track', '--no-track', '-bplain', '../plain', 'origin/topic')
+    yield step('worktree', 'add', '-qbtopic', '../trial', '--tra', 'origin/topic')
+    yield step('for-each-ref', '--format=%(refname) %(upstream)', 'refs/heads')
+
+
+def worktree_add_clusters(r):
+    seed(r)
+    yield step('worktree', 'add', '-qd', '--lock', '--reason=one', '--rea=two words', '--', '-linked', 'HEAD')
+    yield step('worktree', 'add', '-dq', '--no-detach', '-bfirst', '-bsecond', '../other')
+    yield step('worktree', 'add', '-qBfresh', '--no-checkout', '--checkout', '../fresh', 'HEAD')
+    yield step('worktree', 'add', '-q', '--orphan', '--no-orphan', '--lock', '--reason', 'old',
+               '--no-reason', '--no-lock', '--det', '../detached')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_add_force_reset(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--lock', '--detach', '../missing')
+    (r.base / 'missing').rename(r.base / 'moved')
+    admin = r.root / '.git/worktrees/missing'
+    original = (admin / 'locked').read_bytes()
+    for flags in (('-qff', '--no-force'), ('--force', '--no-force', '-qf')):
+        yield step('worktree', 'add', *flags, '--detach', '../missing')
+        assert (admin / 'locked').read_bytes() == original
+        assert not (r.base / 'missing').exists()
+    yield step('worktree', 'add', '-qffd', '../missing')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_add_usage(r):
+    seed(r)
+    for args in [('-h',), ('--help-all',), (), ('-qb',), ('-B',), ('--reason',), ('--re',),
+                 ('--no-r',), ('--no-reason=x',), ('--lock=no',), ('--unknown',), ('-qdx',),
+                 ('--reason=held',), ('-bfirst', '-Bsecond', '../bad'), ('-dbnew', '../bad'),
+                 ('--orphan', '--no-checkout', '../bad'), ('-qd', '--no-track', '../bad', 'HEAD'),
+                 ('-q', '../bad', 'HEAD', 'extra')]:
+        yield step('worktree', 'add', *args)
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_options(r):
     branches(r)
     r.setup('tag', '-am', 'tagged', 'version', 'topic')
@@ -3728,6 +3776,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.list-expiry': worktree_list_expiry,
          'worktree.prune-boundary': worktree_prune_boundary,
          'worktree.expiry-options': worktree_expiry_options,
+         'worktree.add-tracking': worktree_add_tracking, 'worktree.add-clusters': worktree_add_clusters,
+         'worktree.add-force-reset': worktree_add_force_reset, 'worktree.add-usage': worktree_add_usage,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
     'worktree.bare-common': worktree_bare_common, 'worktree.bad-head': worktree_bad_head,
          'update-ref.linked': linked_transaction,

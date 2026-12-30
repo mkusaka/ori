@@ -135,11 +135,35 @@ fn registration_name(basename: &OsStr) -> Vec<u8> {
     name
 }
 
+const USAGE: &str = "usage: git worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]
+                        [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]
+
+    -f, --[no-]force      checkout <branch> even if already checked out in other worktree
+    -b <branch>           create a new branch
+    -B <branch>           create or reset a branch
+    --[no-]orphan         create unborn branch
+    -d, --[no-]detach     detach HEAD at named commit
+    --[no-]checkout       populate the new working tree
+    --[no-]lock           keep the new working tree locked
+    --[no-]reason <string>
+                          reason for locking
+    -q, --[no-]quiet      suppress progress reporting
+    --[no-]track          set up tracking mode (see git-branch(1))
+    --[no-]guess-remote   try to match the new branch name with a remote-tracking branch
+    --[no-]relative-paths use relative paths for worktrees
+
+";
+
+fn usage() -> Result<ExitStatus> {
+    eprint!("{USAGE}");
+    Ok(ExitStatus::Usage)
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut detach, mut replace, mut checkout, mut quiet) = (false, false, true, false);
     let mut create = None;
-    let mut path = None;
-    let mut rev = None;
+    let mut operands = Vec::new();
+    let mut conflicting_branches = false;
     let mut locked = false;
     let mut orphan = false;
     let mut force = 0u8;
@@ -148,44 +172,108 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let mut guess = ctx.repo.config.boolean("worktree.guessremote", false)?;
     let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
     let mut args = args.iter();
+    let mut help = || {
+        ctx.out.write_all(USAGE.as_bytes()).map_err(super::output_error)?;
+        Ok(ExitStatus::Success)
+    };
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--detach" | b"-d" => detach = true,
-            b"--orphan" => orphan = true,
-            b"--relative-paths" => relative = true,
-            b"--no-relative-paths" => relative = false,
-            b"--force" | b"-f" => force = force.saturating_add(1),
-            b"-ff" => force = 2,
-            b"--checkout" => checkout = true,
-            b"--guess-remote" => guess = true,
-            b"--no-guess-remote" => guess = false,
-            b"--track" | b"--track=direct" | b"--track=inherit" | b"--no-track" => track = Some(arg.clone()),
-            b"-q" | b"--quiet" => quiet = true,
-            b"--no-checkout" => checkout = false,
-            b"--lock" => locked = true,
-            b"--reason" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                reason = Some(value.as_bytes());
+            b"--" => {
+                operands.extend(args);
+                break;
             }
-            b"-" if path.is_some() && rev.is_none() => rev = Some(arg.as_os_str()),
-            b"-b" | b"-B" => {
-                if create.is_some() && replace != (arg == "-B") {
-                    return Err(Error::invalid("options '-b', '-B', and '--detach' cannot be used together"));
+            b"--help-all" => return help(),
+            [b'-', b'-', long @ ..] => {
+                let mut parts = long.splitn(2, |&b| b == b'=');
+                let name = parts.next().unwrap_or_default();
+                let value = parts.next();
+                let key = name.strip_prefix(b"no-").unwrap_or(name);
+                let positive = key == name;
+                let prefix = if positive { "" } else { "no-" };
+                let mut matches = [
+                    "force",
+                    "orphan",
+                    "detach",
+                    "checkout",
+                    "lock",
+                    "reason",
+                    "quiet",
+                    "track",
+                    "guess-remote",
+                    "relative-paths",
+                ]
+                .into_iter()
+                .filter(|option| !key.is_empty() && option.as_bytes().starts_with(key));
+                let Some(option) = matches.next() else {
+                    eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
+                    return usage();
+                };
+                if let Some(other) = matches.next() {
+                    eprintln!(
+                        "error: ambiguous option: {} (could be --{prefix}{option} or --{prefix}{other})",
+                        String::from_utf8_lossy(long)
+                    );
+                    return usage();
                 }
-                replace = arg == "-B";
-                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
-                create = Some(name.as_os_str());
+                if option == "reason" && positive {
+                    let Some(text) = value.or_else(|| args.next().map(|arg| arg.as_bytes())) else {
+                        eprintln!("error: option `reason' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    reason = Some(text);
+                    continue;
+                }
+                if value.is_some() {
+                    eprintln!("error: option `{prefix}{option}' takes no value");
+                    return Ok(ExitStatus::Usage);
+                }
+                match option {
+                    "force" => force = if positive { force.saturating_add(1) } else { 0 },
+                    "orphan" => orphan = positive,
+                    "detach" => detach = positive,
+                    "checkout" => checkout = positive,
+                    "lock" => locked = positive,
+                    "reason" => reason = None,
+                    "quiet" => quiet = positive,
+                    "track" => track = Some(OsString::from(if positive { "--track" } else { "--no-track" })),
+                    "guess-remote" => guess = positive,
+                    "relative-paths" => relative = positive,
+                    _ => return usage(),
+                }
             }
-            s if s.starts_with(b"-") => return Err(Error::unsupported("worktree add option")),
-            b"" if path.is_none() => return Err(Error::invalid("invalid worktree name")),
-            _ if path.is_none() => path = Some(ctx.cwd.join(arg)),
-            _ if rev.is_none() => rev = Some(arg.as_os_str()),
-            _ => return Ok(ExitStatus::Usage),
+            [b'-', flags @ ..] if !flags.is_empty() => {
+                for (i, &flag) in flags.iter().enumerate() {
+                    match flag {
+                        b'h' => return help(),
+                        b'q' => quiet = true,
+                        b'd' => detach = true,
+                        b'f' => force = force.saturating_add(1),
+                        b'b' | b'B' => {
+                            conflicting_branches |= create.is_some() && replace != (flag == b'B');
+                            replace = flag == b'B';
+                            let tail = &flags[i + 1..];
+                            create = if tail.is_empty() {
+                                args.next().map(OsString::as_os_str)
+                            } else {
+                                Some(OsStr::from_bytes(tail))
+                            };
+                            if create.is_none() {
+                                eprintln!("error: switch `{}' requires a value", char::from(flag));
+                                return Ok(ExitStatus::Usage);
+                            }
+                            break;
+                        }
+                        _ => {
+                            eprintln!("error: unknown switch `{}'", char::from(flag));
+                            return usage();
+                        }
+                    }
+                }
+            }
+            _ => operands.push(arg),
         }
     }
-    let Some(path) = path else { return Ok(ExitStatus::Usage) };
-    let basename = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
-    if detach && create.is_some() {
+    if conflicting_branches || detach && create.is_some() {
         return Err(Error::invalid("options '-b', '-B', and '--detach' cannot be used together"));
     }
     if orphan {
@@ -194,19 +282,29 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 return Err(Error::invalid(format!("options '--orphan' and '{flag}' cannot be used together")));
             }
         }
-        if rev.is_some() {
+        if operands.len() == 2 {
             return Err(Error::invalid("option '--orphan' and commit-ish cannot be used together"));
         }
     }
+    if reason.is_some() && !locked {
+        return Err(Error::invalid("the option '--reason' requires '--lock'"));
+    }
+    let [path, rest @ ..] = operands.as_slice() else { return usage() };
+    if rest.len() > 1 {
+        return usage();
+    }
+    if path.is_empty() {
+        return Err(Error::invalid("invalid worktree name"));
+    }
+    let mut rev = rest.first().map(|arg| arg.as_os_str());
+    let path = ctx.cwd.join(path);
+    let basename = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
     let registration = registration_name(basename);
     if basename.as_bytes().eq_ignore_ascii_case(b".git")
         || basename.as_bytes().iter().any(u8::is_ascii_control)
         || registration.is_empty()
     {
         return Err(Error::unsupported("unsafe worktree name"));
-    }
-    if reason.is_some() && !locked {
-        return Err(Error::invalid("the option '--reason' requires '--lock'"));
     }
     let relative = link_format(ctx, relative)?;
     let inherited = inherited_config(ctx)?;
@@ -270,7 +368,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     if track.is_some() && create.is_none() {
-        return Err(Error::invalid("--track requires a new branch"));
+        return Err(Error::invalid("--[no-]track can only be used if a new branch is created"));
     }
     if !orphan && start == "HEAD" && store.resolve(RefName::new(b"HEAD")?)?.id.is_none() {
         let local = has_refs(&*store, b"refs/heads/")?;
@@ -374,6 +472,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     if let Some(name) = create {
+        if name.as_bytes().starts_with(b"-") || start.as_bytes().starts_with(b"-") {
+            return Err(Error::invalid("invalid worktree branch argument"));
+        }
         let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
         RefName::new(&full)?;
         let mut branch_args = Vec::new();
