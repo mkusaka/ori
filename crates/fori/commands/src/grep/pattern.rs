@@ -363,6 +363,54 @@ fn parentheses() -> Error {
     posix_error("parentheses not balanced", r"Unmatched ( or \(")
 }
 
+// POSIX interval syntax and platform limits differ from Rust's repetition syntax.
+fn interval(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, basic: bool, out: &mut String) -> Result<()> {
+    let invalid = || posix_error("invalid repetition count(s)", r"Invalid content of \{\}");
+    let number = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Result<Option<u32>> {
+        let mut value = None;
+        while let Some(c) = chars.next_if(char::is_ascii_digit) {
+            let n = value.unwrap_or(0) * 10 + u32::from(c) - u32::from('0');
+            if n > if cfg!(target_os = "macos") { 255 } else { 32767 } {
+                return Err(posix_error("maximum repetition exceeds 255", "Regular expression too big"));
+            }
+            value = Some(n);
+        }
+        Ok(value)
+    };
+    let min = number(chars)?;
+    let comma = chars.next_if_eq(&',').is_some();
+    let max = if comma { number(chars)? } else { None };
+    if chars.peek().is_none() {
+        return Err(posix_error("braces not balanced", r"Unmatched \{"));
+    }
+    if min.is_none() && (!comma || cfg!(target_os = "macos"))
+        || basic && chars.next() != Some('\\')
+        || chars.next() != Some('}')
+        || max.is_some_and(|n| n < min.unwrap_or(0))
+    {
+        return Err(invalid());
+    }
+    out.push('{');
+    out.push_str(&min.unwrap_or(0).to_string());
+    if comma {
+        out.push(',');
+        if let Some(n) = max {
+            out.push_str(&n.to_string());
+        }
+    }
+    out.push('}');
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Previous {
+    Start,
+    Alternative,
+    Anchor,
+    Atom,
+    Repeat,
+}
+
 fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> {
     if !message && !text.is_ascii() {
         return Err(Error::unsupported("locale-dependent regular expression"));
@@ -370,27 +418,53 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
     let basic = syntax == Syntax::Basic;
     let mut out = String::new();
     let mut chars = text.chars().peekable();
-    let mut repeated = false;
+    use Previous::*;
+    let darwin = cfg!(target_os = "macos");
+    let empty = || Error::invalid("empty (sub)expression");
+    let mut state = Start;
     let mut depth = 0usize;
-    while let Some(c) = chars.next() {
-        if basic && c == '*' && (out.is_empty() || out == "^") {
-            out.push_str(r"\*");
+    while let Some(mut c) = chars.next() {
+        let prev = std::mem::replace(&mut state, Atom);
+        let start = matches!(prev, Start | Alternative);
+        // In BRE, grouping and interval operators are introduced by a backslash.
+        let operator = if basic {
+            if c == '\\'
+                && let Some(op) = chars.next_if(|op| "+?|(){".contains(*op))
+            {
+                c = op;
+                true
+            } else {
+                c == '*'
+            }
+        } else {
+            true
+        };
+        if operator && matches!(c, '*' | '+' | '?' | '{') {
+            if c == '{' && !basic && darwin && !chars.peek().is_some_and(char::is_ascii_digit) {
+                out.push_str(r"\{");
+                continue;
+            }
+            if c == '{' {
+                interval(&mut chars, basic, &mut out)?;
+            }
+            if basic && c != '{' && (start || prev == Anchor) {
+                out.push('\\');
+                out.push(c);
+                continue;
+            }
+            if start || prev == Anchor || darwin && prev == Repeat {
+                return Err(posix_error("repetition-operator operand invalid", "Invalid preceding regular expression"));
+            }
+            if c != '{' {
+                out.push(c);
+            }
+            state = Repeat;
             continue;
         }
-        let quantifier = c == '*' || !basic && matches!(c, '+' | '?');
-        if quantifier && (out.is_empty() || cfg!(target_os = "macos") && repeated) {
-            return Err(posix_error("repetition-operator operand invalid", "Invalid preceding regular expression"));
-        }
-        repeated = quantifier;
         match c {
             '\\' => {
                 let next = chars.next().ok_or_else(|| posix_error(r"trailing backslash (\)", "Trailing backslash"))?;
-                if basic && next == '(' {
-                    depth = depth.saturating_add(1);
-                } else if basic && next == ')' {
-                    depth = depth.checked_sub(1).ok_or_else(parentheses)?;
-                }
-                if basic && "+?|(){}".contains(next) || !basic && matches!(next, 'p' | 'P') {
+                if !basic && matches!(next, 'p' | 'P') {
                     out.push(next);
                 } else if ".*+?()[]{}\\^$|".contains(next) {
                     out.push('\\');
@@ -464,9 +538,7 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
                         });
                         continue;
                     }
-                    if inner == '[' && matches!(chars.peek(), Some('.' | '='))
-                        || inner == '\\' && (range.is_some() || !chars.peek().is_some_and(char::is_ascii_alphanumeric))
-                    {
+                    if inner == '[' && matches!(chars.peek(), Some('.' | '=')) {
                         return Err(Error::unsupported("complex bracket expression"));
                     }
                     if let Some(start) = range.take() {
@@ -489,33 +561,60 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
                     }
                 }
             }
-            // BSD treats a nonnumeric opening brace as literal; GNU rejects the interval.
-            '{' if !basic && chars.peek().is_some_and(char::is_ascii_alphabetic) => {
-                if !cfg!(target_os = "macos") {
-                    return Err(Error::invalid("Invalid content of \\{\\}"));
-                }
-                out.push_str(r"\{");
-            }
-            '(' if message && chars.peek() == Some(&'?') => return Err(Error::invalid("invalid ERE group")),
-            '(' if !basic => {
+            '(' if operator => {
                 depth = depth.saturating_add(1);
+                state = Start;
                 out.push(c);
             }
-            ')' if !basic => {
+            ')' if operator => {
                 if depth == 0 {
+                    if basic {
+                        return Err(parentheses());
+                    }
                     out.push('\\');
+                } else if darwin && prev == Alternative {
+                    return Err(empty());
                 }
                 depth = depth.saturating_sub(1);
                 out.push(c);
             }
-            '^' if !message && !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
-            '$' if !message && chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
+            '|' if operator => {
+                if darwin && start {
+                    if !basic {
+                        return Err(empty());
+                    }
+                    out.push('\\');
+                } else {
+                    state = Alternative;
+                }
+                out.push(c);
+            }
+            '^' | '$' => {
+                let anchor = !basic
+                    || if c == '^' {
+                        start
+                    } else {
+                        let mut tail = chars.clone();
+                        tail.peek().is_none()
+                            || tail.next() == Some('\\')
+                                && (tail.peek() == Some(&')') || !darwin && tail.peek() == Some(&'|'))
+                    };
+                if anchor {
+                    state = Anchor;
+                } else {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
             '+' | '?' | '(' | ')' | '{' | '}' | '|' if basic => {
                 out.push('\\');
                 out.push(c);
             }
             _ => out.push(c),
         }
+    }
+    if darwin && state == Alternative {
+        return Err(empty());
     }
     if depth != 0 {
         return Err(parentheses());
@@ -599,9 +698,6 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
             '(' => depth = depth.saturating_add(1),
             ')' => depth = depth.checked_sub(1).ok_or_else(parentheses)?,
             '*' | '+' | '?' | '{' => {
-                if text.get(..at).is_some_and(|p| p.ends_with('(')) {
-                    return Err(Error::unsupported("ambiguous regular expression"));
-                }
                 multiple |= variable;
                 variable = true;
             }
@@ -726,7 +822,10 @@ fn posix_class_backslash_is_literal() -> Result<()> {
         assert_eq!(class.find(br"123d", 0)?, Some(3..4));
         assert_eq!(class.find(br"\", 0)?, Some(0..1));
         assert!(Pattern::compile(br"[a-\d]", settings).is_err());
-        assert!(Pattern::compile(br"[\]]", settings).is_err());
+        // The backslash is a member, the first ] closes the set, and the second is literal.
+        let closing = Pattern::compile(br"[\]]", settings)?;
+        assert_eq!(closing.find(br"x\]", 0)?, Some(1..3));
+        assert_eq!(closing.find(b"]", 0)?, None);
     }
     Ok(())
 }

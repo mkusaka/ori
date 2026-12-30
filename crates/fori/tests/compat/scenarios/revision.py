@@ -1040,6 +1040,73 @@ def search_brackets(r):
     yield step('grep', '-E', 'a)')
 
 
+def regex_history(r):
+    seed(r)
+    r.write('a', b'a\nb\naa\naaa\na$b\na^b\n^a\na$\n*\n+\n?\n(\n\\\n\\]\n]\n|\na{\na{}\n')
+    r.setup('commit', '-qam', 'a^b')
+    r.setup('commit', '--allow-empty', '-qm', 'a$b')
+
+
+def search_anchors(r):
+    regex_history(r)
+    for expr in ('a^b', 'a$b', '^^a', 'a$$', '^a$|^b$', '(^a|b$)', 'a$|b'):
+        for mode in ('-G', '-E'):
+            yield step('grep', mode, '-n', '-e', expr, '--', 'a')
+    for expr in (r'\(^a$\)', r'\(a$\)', r'a\|^b', r'a$\|b'):
+        yield step('grep', '-G', '-n', '-e', expr, '--', 'a')
+
+
+def search_anchor_messages(r):
+    regex_history(r)
+    for expr in ('a^b', 'a$b', '^first$|^a', '(^first$)', '^^a', 'b$$'):
+        yield step('log', '--format=%s', '--grep=' + expr)
+        yield step('rev-list', '--count', '-E', '--grep=' + expr, 'HEAD')
+    yield step('log', '-E', '--format=%s', '--author=^Nobody$|^.*<')
+
+
+def search_repetition(r):
+    regex_history(r)
+    for expr in ('^*', '^+', '^?', '$*', '(^*)', '(+)', 'a|*', 'a|?', 'a|+', '^{2}'):
+        yield step('grep', '-E', '-e', expr, '--', 'a')
+    yield step('log', '-E', '--author=^*')
+    yield step('rev-list', '-E', '--grep=$+', 'HEAD')
+    yield step('grep', '-E', '-f', '-', data=b'first\n^?\n')
+
+
+def search_basic_operators(r):
+    regex_history(r)
+    for expr in (r'\(^*\)', r'\(*\)', r'\+', r'\?', r'^\+', r'^\?', 'a+', 'a?', 'a{2}'):
+        yield step('grep', '-G', '-n', '-e', expr, '--', 'a')
+    for expr in (r'\(*', r'\(+', r'\(?'):
+        yield step('grep', '-E', '-n', '-e', expr, '--', 'a')
+
+
+def search_backslash_sets(r):
+    regex_history(r)
+    for expr in (r'[a\]', r'[\]]', r'[\-]', r'[A-\]', r'[\-z]', r'[\[]', r'[^\]', r'[\|]', r'[\$]'):
+        for mode in ('-G', '-E'):
+            yield step('grep', mode, '-n', '-e', expr, '--', 'a')
+    yield step('log', '--format=%s', '--grep=' + r'[\$]')
+    yield step('rev-list', '--count', '--grep=' + r'[\^]', 'HEAD')
+
+
+def search_intervals(r):
+    regex_history(r)
+    for expr in ('a{1', 'a{3,2}', 'a{1,x}', 'a{256}', 'a{,3}', 'a{1,}', 'a{02}', 'a{0}', 'a{}'):
+        yield step('grep', '-E', '-n', '-e', expr, '--', 'a')
+    for expr in (r'a\{1', r'a\{3,1\}', r'a\{256\}', r'a\{,2\}', r'a\{1,2\}', r'a\{x\}'):
+        yield step('grep', '-G', '-n', '-e', expr, '--', 'a')
+    yield step('log', '-E', '--grep=a{2,1}')
+    yield step('rev-list', '--grep=' + r'a\{1', 'HEAD')
+
+
+def search_empty_branches(r):
+    regex_history(r)
+    for expr in ('a||b', '|b', 'a|', '()', 'a|()', '()|b'):
+        yield step('grep', '-E', '-n', '-e', expr, '--', 'a')
+        yield step('log', '-E', '--format=%s', '--grep=' + expr)
+
+
 def grep_sources(r):
     seed(r)
     r.write('b', b'second\n')
@@ -2865,6 +2932,13 @@ cases = {
     'revision.grep-origins': grep_origins,
     'revision.search-errors': search_errors,
     'revision.search-brackets': search_brackets,
+    'revision.search-anchors': search_anchors,
+    'revision.search-anchor-messages': search_anchor_messages,
+    'revision.search-repetition': search_repetition,
+    'revision.search-basic-operators': search_basic_operators,
+    'revision.search-backslash-sets': search_backslash_sets,
+    'revision.search-intervals': search_intervals,
+    'revision.search-empty-branches': search_empty_branches,
     'revision.grep-sources': grep_sources,
     'revision.grep-standalone-attributes': grep_standalone_attributes,
     'revision.grep-directory-attributes': grep_directory_attributes,
