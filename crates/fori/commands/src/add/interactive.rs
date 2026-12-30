@@ -62,15 +62,71 @@ fn delta(workspace: &mut Workspace, old: &[u8], new: &[u8]) -> String {
     }
     format!("+{plus}/-{minus}")
 }
-fn prompt(out: &mut dyn Write, message: &[u8]) -> Result<Vec<u8>> {
+fn prompt(out: &mut dyn Write, message: &[u8]) -> Result<Option<Vec<u8>>> {
     out.write_all(message).and_then(|()| out.flush()).map_err(output_error)?;
     let mut line = Vec::new();
     io::stdin().lock().take(65537).read_until(b'\n', &mut line).map_err(|e| Error::io("read choice", "stdin", e))?;
     if line.len() > 65536 {
         return Err(Error::invalid("choice too long"));
     }
-    Ok(line)
+    if line.is_empty() {
+        writeln!(out).map_err(output_error)?;
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    Ok(Some(line))
 }
+
+fn separator(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',')
+}
+
+fn tokens(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(separator).filter(|arg| !arg.is_empty())
+}
+
+fn range(arg: &[u8], count: usize) -> Option<std::ops::Range<usize>> {
+    if arg == b"*" {
+        return Some(0..count);
+    }
+    let number = |raw: &[u8]| {
+        if !raw.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(raw).ok()?.parse::<usize>().ok()
+    };
+    let mut pair = arg.splitn(2, |&b| b == b'-');
+    let start = number(pair.next()?)?;
+    let end = match pair.next() {
+        None => start,
+        Some(b"") => count,
+        Some(text) => number(text)?,
+    };
+    Some(start.checked_sub(1)?..end)
+}
+
+fn huh(palette: &crate::colour::Palette, token: &[u8]) -> Result<()> {
+    let mut err = io::stderr().lock();
+    for part in [palette.slot("error", b"\x1b[1;31m"), b"Huh (", token, b")?", palette.reset(), b"\n"] {
+        err.write_all(part).map_err(output_error)?;
+    }
+    Ok(())
+}
+
+fn help(out: &mut dyn Write, palette: &crate::colour::Palette, lines: &[&str]) -> Result<()> {
+    for line in lines {
+        for part in [palette.slot("help", b"\x1b[1;31m"), line.as_bytes(), palette.reset(), b"\n"] {
+            out.write_all(part).map_err(output_error)?;
+        }
+    }
+    Ok(())
+}
+
 const COMMANDS: [&str; 8] = ["status", "update", "revert", "add untracked", "patch", "diff", "quit", "help"];
 
 fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Option<Choice>> {
@@ -91,15 +147,19 @@ fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Opt
         menu.extend_from_slice(part);
     }
     loop {
-        let answer = prompt(out, &menu)?;
-        let key = answer.trim_ascii();
-        if key.is_empty() && !answer.is_empty() {
-            continue;
-        }
-        let command = match key {
-            [n @ b'1'..=b'8'] => Some(usize::from(n - b'1')),
-            b"" => Some(6),
-            _ => COMMANDS.iter().position(|cmd| cmd.as_bytes().starts_with(key)),
+        let Some(answer) = prompt(out, &menu)? else {
+            writeln!(out, "Bye.").map_err(output_error)?;
+            return Ok(None);
+        };
+        let Some(token) = tokens(&answer).next() else { continue };
+        let key = token.strip_prefix(b"-").unwrap_or(token);
+        // The command prompt accepts the first item only, and ranges must be singletons.
+        let command = if let Some(items) = range(key, COMMANDS.len()) {
+            (items.len() == 1).then_some(items.start)
+        } else if key.is_empty() {
+            None
+        } else {
+            COMMANDS.iter().position(|cmd| cmd.as_bytes().starts_with(key))
         };
         match command {
             Some(0) => return Ok(Some(Choice::Status)),
@@ -109,43 +169,36 @@ fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Opt
             Some(4) => return Ok(Some(Choice::Patch)),
             Some(5) => return Ok(Some(Choice::Diff)),
             Some(6) => {
-                if answer.is_empty() {
-                    writeln!(out).map_err(output_error)?;
-                }
                 writeln!(out, "Bye.").map_err(output_error)?;
                 return Ok(None);
             }
-            Some(7) => {
-                for line in [
+            Some(7) => help(
+                out,
+                palette,
+                &[
                     "status        - show paths with changes",
                     "update        - add working tree state to the staged set of changes",
                     "revert        - revert staged set of changes back to the HEAD version",
                     "patch         - pick hunks and update selectively",
                     "diff          - view diff between HEAD and index",
                     "add untracked - add contents of untracked files to the staged set of changes",
-                ] {
-                    for part in [palette.slot("help", b"\x1b[1;31m"), line.as_bytes(), palette.reset(), b"\n"] {
-                        out.write_all(part).map_err(output_error)?;
-                    }
-                }
-            }
-            _ if key == b"?" => {
-                out.write_all(b"Prompt help:\n1          - select a numbered item\nfoo        - select item based on unique prefix\n           - (empty) select nothing\n").map_err(output_error)?;
-            }
-            _ => {
-                let token = key.split(u8::is_ascii_whitespace).next().unwrap_or_default();
-                let mut err = io::stderr().lock();
-                for part in [palette.slot("error", b"\x1b[1;31m"), b"Huh (", token, b")?", palette.reset(), b"\n"] {
-                    err.write_all(part).map_err(output_error)?;
-                }
-            }
+                ],
+            )?,
+            _ if answer == b"?" => help(
+                out,
+                palette,
+                &[
+                    "Prompt help:",
+                    "1          - select a numbered item",
+                    "foo        - select item based on unique prefix",
+                    "           - (empty) select nothing",
+                ],
+            )?,
+            _ => huh(palette, key)?,
         }
     }
 }
 
-fn number(raw: &[u8]) -> Option<usize> {
-    std::str::from_utf8(raw).ok()?.parse().ok()
-}
 fn header(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<()> {
     for part in [palette.slot("header", b"\x1b[1m"), b"           staged     unstaged path", palette.reset(), b"\n"] {
         out.write_all(part).map_err(output_error)?;
@@ -160,7 +213,7 @@ fn prefix(paths: &[&[u8]], i: usize, name: &[u8]) -> usize {
     }
     for len in 1..=4 {
         let Some(key) = name.get(..len) else { break };
-        if !key.is_ascii() || key.iter().any(|b| b.is_ascii_whitespace() || *b == b',') {
+        if !key.is_ascii() || key.iter().any(separator) {
             break;
         }
         if !i.checked_sub(1).and_then(|j| paths.get(j)).is_some_and(|p| p.starts_with(key))
@@ -182,6 +235,15 @@ fn pick<'a, H: HashKind>(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    let label = match action {
+        Choice::Revert => "Revert",
+        Choice::Update => "Update",
+        Choice::Add => "Add untracked",
+        Choice::Patch => "Patch update",
+        Choice::Diff => "Review diff",
+        Choice::Status => return Err(Error::invalid("status has no file prompt")),
+    };
+    let message = [palette.slot("prompt", b"\x1b[1;34m"), label.as_bytes(), palette.reset(), b">> "].concat();
     let mut picked = vec![false; paths.len()];
     loop {
         header(out, palette)?;
@@ -206,64 +268,54 @@ fn pick<'a, H: HashKind>(
             }
             out.write_all(tail).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
         }
-        let answer = prompt(
-            out,
-            match action {
-                Choice::Revert => b"Revert>> ",
-                Choice::Update => b"Update>> ",
-                Choice::Add => b"Add untracked>> ",
-                Choice::Patch => b"Patch update>> ",
-                Choice::Diff => b"Review diff>> ",
-                Choice::Status => return Err(Error::invalid("status has no file prompt")),
-            },
-        )?;
+        let Some(answer) = prompt(out, &message)? else { break };
         if answer.is_empty() {
-            writeln!(out).map_err(output_error)?;
             break;
         }
-        if answer.trim_ascii().is_empty() {
-            break;
-        }
-        if answer.trim_ascii() == b"?" {
-            out.write_all(b"Prompt help:\n1          - select a single item\n3-5        - select a range of items\n2-3,6-9    - select multiple ranges\nfoo        - select item based on unique prefix\n-...       - unselect specified items\n*          - choose all items\n           - (empty) finish selecting\n").map_err(output_error)?;
+        if answer == b"?" {
+            help(
+                out,
+                palette,
+                &[
+                    "Prompt help:",
+                    "1          - select a single item",
+                    "3-5        - select a range of items",
+                    "2-3,6-9    - select multiple ranges",
+                    "foo        - select item based on unique prefix",
+                    "-...       - unselect specified items",
+                    "*          - choose all items",
+                    "           - (empty) finish selecting",
+                ],
+            )?;
             continue;
         }
-        for token in answer.split(|&b| b == b',' || b.is_ascii_whitespace()).filter(|s| !s.is_empty()) {
+        for token in tokens(&answer) {
             let arg = token.strip_prefix(b"-").unwrap_or(token);
             let state = arg.len() == token.len();
-            if arg == b"*" {
-                picked.fill(state);
-                continue;
-            }
-            let mut pair = arg.splitn(2, |&b| b == b'-');
-            if let Some(start) = pair.next().and_then(number) {
-                let end = match pair.next() {
-                    None => start,
-                    Some(b"") => paths.len(),
-                    Some(text) => number(text).unwrap_or_default(),
-                };
-                if let Some(begin) = start.checked_sub(1)
-                    && begin < paths.len()
-                {
-                    if let Some(range) = picked.get_mut(begin..end.min(paths.len())) {
+            if let Some(items) = range(arg, paths.len()) {
+                if items.start < paths.len() {
+                    if let Some(range) = picked.get_mut(items.start..items.end.min(paths.len())) {
                         range.fill(state);
                     }
                     continue;
                 }
             } else {
                 let index = paths.partition_point(|p| *p < arg);
-                if paths.get(index).is_some_and(|p| p.starts_with(arg))
-                    && !paths.get(index.saturating_add(1)).is_some_and(|p| p.starts_with(arg))
+                if !arg.is_empty()
+                    && let Some(name) = paths.get(index)
+                    && name.starts_with(arg)
+                    && (*name == arg || !paths.get(index + 1).is_some_and(|p| p.starts_with(arg)))
                     && let Some(flag) = picked.get_mut(index)
                 {
                     *flag = state;
                     continue;
                 }
             }
-            writeln!(std::io::stderr().lock(), "Huh ({})?", String::from_utf8_lossy(arg)).map_err(output_error)?;
+            huh(palette, arg)?;
             break;
         }
-        if action == Choice::Diff || answer.trim_ascii() == b"*" {
+        // A leading star finishes the list after any following exclusions.
+        if action == Choice::Diff || answer.split(separator).next() == Some(b"*") {
             break;
         }
     }
