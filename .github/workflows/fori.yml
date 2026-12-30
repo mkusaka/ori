@@ -89,7 +89,8 @@ jobs:
         env: &functional
           FORI_FUNCTIONAL_ONLY: 'true'
         with:
-          mode: tests
+          # Keep the normal optimized test profile on PRs, dedicated and daily checks.
+          mode: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'fast-tests' || 'tests' }}
       # Main keeps its early independent verdict; PRs keep their check names.
       - id: mutations
         name: &control-name Run bash crates/fori/ci/compare.sh controls
