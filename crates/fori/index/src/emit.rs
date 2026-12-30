@@ -61,18 +61,16 @@ impl<H: HashKind> Splice<'_, H> {
                     if let Some(m) = self.monitor {
                         m.copy(&mut dirty, range.start, piece.first, range.len());
                     }
-                    let mut cursor = range.start;
-                    while cursor < range.end {
-                        let ordinal = piece.first + (cursor - range.start);
-                        let mut end = range.end;
+                    super::offsets::walk::runs(range.start, range.end, piece.first, |pos, ordinal, remaining| {
+                        let mut end = pos + remaining;
                         let mut was_restart = false;
                         if self.compressed && index.version == 4 && !self.old_blocks.is_empty() {
-                            let i = self.old_blocks.partition_point(|&n| raw::before(n, cursor));
-                            (end, was_restart) = raw::clip(&self.old_blocks, i, cursor, end);
+                            let i = self.old_blocks.partition_point(|&n| raw::before(n, pos));
+                            (end, was_restart) = raw::clip(&self.old_blocks, i, pos, end);
                         }
-                        let (len, restart) = blocks.run(ordinal, end - cursor, out.len() - start)?;
-                        let mut first = cursor;
-                        cursor += len;
+                        let (len, restart) = blocks.run(ordinal, end - pos, out.len() - start)?;
+                        let mut first = pos;
+                        let cursor = pos + len;
                         if self.compressed != (index.version == 4) {
                             for n in first..cursor {
                                 if let Some(v) = &mut offsets {
@@ -82,7 +80,7 @@ impl<H: HashKind> Splice<'_, H> {
                                 encode::entry_at(out, e, self.compressed, previous, restart && n == first)?;
                                 previous = e.path;
                             }
-                            continue;
+                            return Ok::<_, fori_core::Error>(len);
                         }
                         if self.compressed {
                             let old = if first == 0 { b"".as_slice() } else { index.row(first - 1)?.path };
@@ -104,7 +102,8 @@ impl<H: HashKind> Splice<'_, H> {
                             raw::relocate(rows, |span| span.offset, from, base, v).ok_or_else(bad)?;
                         }
                         out.extend_from_slice(index.bytes.get(from..to).ok_or_else(bad)?);
-                    }
+                        Ok(len)
+                    })?;
                 }
             }
         }

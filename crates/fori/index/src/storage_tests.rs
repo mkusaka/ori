@@ -915,6 +915,47 @@ fn relocated_offsets_stop_at_the_first_unrepresentable_row() {
 }
 
 #[test]
+fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
+    let mut calls = Vec::new();
+    let result = offsets::walk::runs(3, 11, 1, |pos, ordinal, remaining| {
+        calls.push((pos, ordinal, remaining));
+        if ordinal == 4 { Err(pos) } else { Ok(3) }
+    });
+    assert_eq!(result, Err(6));
+    assert_eq!(calls, [(3, 1, 8), (6, 4, 5)]);
+
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let rows: &[(&[u8], u8)] = &[
+        (b"dir/a", 0),
+        (b"dir/b", 0),
+        (b"dir/c", 0),
+        (b"dir/d", 0),
+        (b"dir/e", 0),
+        (b"dir/f", 0),
+        (b"dir/g", 0),
+        (b"dir/h", 0),
+    ];
+    for (source, target) in [(2, 4), (4, 2)] {
+        let original = entries(source, rows)?;
+        let edits = [Edit::Remove(b"dir/a"), Edit::Remove(b"dir/b")];
+        let plan = original.splice(&edits, &options)?.with_version(target)?.with_acceleration(true, 3);
+        let mut out = Vec::new();
+        let offsets = plan.write_with_offsets(None, &mut out)?;
+        let mut fresh = Vec::new();
+        entries(target, &rows[2..])?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut fresh)?;
+        assert_eq!(out, fresh);
+        let index = Index::<Sha1>::parse(out)?;
+        assert_eq!(index.blocks()?, [0, 2, 4]);
+        assert_eq!(offsets.len(), 6);
+        for (i, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(offset as usize, index.offset(i)?);
+            assert_eq!(index.row(i)?.path, rows[i + 2].0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_offsets_follow_reencoded_prefixes_relative_to_the_appended_index() -> Result<()> {
     let options = WriteOptions { allow_null: true, ..Default::default() };
     let rows: &[(&[u8], u8)] =

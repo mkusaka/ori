@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_WALK = "crates/fori/index/src/offsets/walk.rs"
 INDEX_EOIE = "crates/fori/index/src/offsets/eoie.rs"
 INDEX_RECORDS = "crates/fori/index/src/offsets/records.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
@@ -1147,6 +1148,20 @@ PROOFS = [
         ("write", INDEX_EOIE, "&[b'E', b'O', b'I', b'E',", "&[b'I', b'E', b'O', b'T',", "assertion failed"),
         ("write", INDEX_EOIE, "a, b, c, d, e, f, g, h]", "e, f, g, h, a, b, c, d]", "postcondition not satisfied"),
         ("write", INDEX_EOIE, "out.extend_from_slice(digest)", "out.extend_from_slice(&[])", "assertion failed"),
+    ]),
+    ("F52", "verus", "compat/verify/fori_runs.rs", set(), [
+        ("runs", INDEX_WALK, "let mut cursor = start", "let mut cursor = end", "invariant not satisfied before loop"),
+        ("runs", INDEX_WALK, "while cursor < end", "while cursor < end && end - cursor > 1", "assertion failed"),
+        ("runs", INDEX_WALK, "while cursor < end", "while cursor <= end", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("runs", INDEX_WALK, "let ordinal = first + (cursor - start)", "let ordinal = cursor", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("runs", INDEX_WALK, "let ordinal = first + (cursor - start)", "let ordinal = first", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("runs", INDEX_WALK, "step(cursor, ordinal, end - cursor)", "step(start, ordinal, end - cursor)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("runs", INDEX_WALK, "step(cursor, ordinal, end - cursor)", "step(cursor, ordinal, end - start)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("runs", INDEX_WALK, "Ok(n) => n,", "Ok(n) => 1,", "assertion failed"),
+        ("runs", INDEX_WALK, "return Err(e);", "return Ok(());", "postcondition not satisfied"),
+        ("runs", INDEX_WALK, "cursor += len;", "cursor = end;", "invariant not satisfied at end of loop body"),
+        ("runs", INDEX_WALK, "cursor += len;", "cursor += 1;", "invariant not satisfied at end of loop body"),
+        ("runs", INDEX_WALK, "cursor += len;", "cursor += len - 1;", "decreases not satisfied at end of loop"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
