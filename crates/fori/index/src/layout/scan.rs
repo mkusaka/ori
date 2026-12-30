@@ -22,6 +22,13 @@ pub(super) fn admit(available: usize, width: usize, count: usize) -> Option<u32>
 
 #[cfg(verus_only)]
 verus! {
+    // The cursor may own the name arena. Only the proof needs its old value.
+    fn snapshot<S>(s: &S) -> (ret: Ghost<S>)
+        ensures ret@ == *s,
+    {
+        Ghost(*s)
+    }
+
     pub(super) open spec fn last<T>(rows: Seq<T>) -> Option<T> {
         if rows.len() == 0 { None } else { Some(rows.last()) }
     }
@@ -57,7 +64,7 @@ verus! {
             #[trigger] permits(read, final(rows)@, prior, *final(cursor), Err(ret->Err_0)),
 ))]
 #[inline(always)]
-pub(super) fn collect<T: Copy, S: Copy, E>(
+pub(super) fn collect<T: Copy, S: Clone, E>(
     count: u32,
     rows: &mut Vec<T>,
     cursor: &mut S,
@@ -74,20 +81,20 @@ pub(super) fn collect<T: Copy, S: Copy, E>(
     ))]
     while i < count {
         #[cfg(verus_only)]
-        let prior = *cursor;
+        let prior = snapshot(cursor);
         let result = next(i, previous, cursor);
         #[cfg(verus_only)]
         proof! {
-            assert(permits(read, rows@, prior, *cursor, result)) by { reveal(permits); }
+            assert(permits(read, rows@, prior@, *cursor, result)) by { reveal(permits); }
         }
         let row = result?;
         #[cfg(verus_only)]
         proof! {
             reveal_with_fuel(chain, 2);
-            assert(chain(read, rows@, *old(cursor), prior));
+            assert(chain(read, rows@, *old(cursor), prior@));
             assert(rows@.push(row).drop_last() =~= rows@);
             assert(rows@.push(row).last() == row);
-            assert(permits(read, rows@, prior, *cursor, Ok(row)));
+            assert(permits(read, rows@, prior@, *cursor, Ok(row)));
             assert(exists|s: S| chain(read, rows@, *old(cursor), s) &&
                 #[trigger] permits(read, rows@, s, *cursor, Ok(row)));
             assert(chain(read, rows@.push(row), *old(cursor), *cursor));

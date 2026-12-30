@@ -46,7 +46,7 @@ fn validate(names: &[u8], at: usize, len: usize, last: Last, h: header::Header)
     -> (ret: Result<Last, Error>)
     requires at + len == names.len(), valid(names@.take(at as int), last),
     ensures policy(names@.take(at as int), names@, last, h, len, ret),
-        ret is Ok ==> valid(names@, ret->Ok_0),
+        ret is Ok ==> valid(names@, ret->Ok_0) && ret->Ok_0.len == len,
 {
     let prior = name::path(names, at - last.len, last.len).unwrap();
     let path = name::path(names, at, len).unwrap();
@@ -117,6 +117,8 @@ fn read(data: &mut &[u8], names: &mut Vec<u8>, width: u8, limit: usize, last: La
     requires old(names).len() <= limit, valid(old(names)@, last), copies(copy, limit),
     ensures transition(((*old(data))@, old(names)@, last), width, limit, (*final(data))@, final(names)@, ret),
         final(names).len() <= limit, ret is Ok ==> valid(final(names)@, ret->Ok_0),
+        ret is Ok ==> final(names).len() == old(names).len() + ret->Ok_0.len &&
+            final(names)@.take(old(names)@.len() as int) == old(names)@,
 {
     let h = match header::read(data, width as usize, word) {
         Err(e) => return Err(Stop::Header(e)),
@@ -220,5 +222,175 @@ fn check(data: &mut &[u8], names: &mut Vec<u8>, width: u8, limit: usize, count: 
         i += 1;
     }
     Some(Ok(last))
+}
+
+// F106: carry the arena through the actual driver, not a second cursor model.
+type Cursor<'a> = (u8, usize, &'a [u8], Vec<u8>);
+
+#[derive(Clone, Copy)]
+struct Record {
+    ordinal: u32,
+    start: usize,
+    last: Last,
+}
+
+spec fn prior(p: Option<Record>) -> Last {
+    match p {
+        Some(r) => r.last,
+        None => Last { len: 0, bits: 0, saved: 0, level: 0, sparse: false },
+    }
+}
+
+spec fn state(c: Cursor, p: Option<Record>) -> State {
+    (c.2@, c.3@, prior(p))
+}
+
+spec fn ready(c: Cursor, p: Option<Record>) -> bool {
+    c.3.len() <= c.1 && valid(c.3@, prior(p))
+}
+
+// A checked witness for the native prefix copy, with no overlapping borrows.
+fn append(names: &mut Vec<u8>, range: Range<usize>)
+    requires range.start <= range.end <= old(names).len(),
+        old(names).len() + range.end - range.start <= usize::MAX,
+    ensures final(names)@ == old(names)@ + old(names)@.subrange(range.start as int, range.end as int),
+{
+    let mut i = range.start;
+    while i < range.end
+        invariant range.start <= i <= range.end <= old(names).len(),
+            old(names).len() + range.end - range.start <= usize::MAX,
+            names@ == old(names)@ + old(names)@.subrange(range.start as int, i as int),
+        decreases range.end - i,
+    {
+        let b = names[i];
+        assert(b == old(names)@[i as int]);
+        names.push(b);
+        i += 1;
+        assert(names@ =~= old(names)@ + old(names)@.subrange(range.start as int, i as int));
+    }
+}
+
+// As in F105 the generic callback must also handle unreachable arguments.
+fn next(i: u32, p: Option<Record>, c: &mut Cursor) -> (ret: Result<Record, Option<(u32, Stop)>>)
+    ensures final(c).0 == old(c).0, final(c).1 == old(c).1,
+        ready(*old(c), p) ==> final(c).3.len() <= old(c).1 && match ret {
+            Ok(r) => {
+                &&& r.ordinal == i && r.start == old(c).3.len()
+                &&& ready(*final(c), Some(r))
+                &&& link(state(*old(c), p), state(*final(c), Some(r)), old(c).0, old(c).1)
+                &&& final(c).3.len() == r.start + r.last.len
+                &&& final(c).3@.take(r.start as int) == old(c).3@
+            },
+            Err(e) => e is Some && (e->Some_0).0 == i && transition(state(*old(c), p),
+                old(c).0, old(c).1, final(c).2@, final(c).3@, Err((e->Some_0).1)),
+        },
+{
+    let start = c.3.len();
+    let last = match p {
+        Some(r) => r.last,
+        None => Last { len: 0, bits: 0, saved: 0, level: 0, sparse: false },
+    };
+    if start > c.1 || last.len > start { return Err(None); }
+    let path = name::path(&c.3, start - last.len, last.len).unwrap();
+    assert(path@ =~= c.3@.skip(start - last.len));
+    let Ok((end, depth)) = super::components::scan(path, 0, 0, super::find) else { return Err(None); };
+    if end != last.saved || depth != last.level { return Err(None); }
+    match read(&mut c.2, &mut c.3, c.0, c.1, last, append) {
+        Err(e) => Err(Some((i, e))),
+        Ok(last) => Ok(Record { ordinal: i, start, last }),
+    }
+}
+
+spec fn spans(rows: Seq<Record>, names: Seq<u8>, j: int) -> bool {
+    let r = rows[j];
+    &&& r.ordinal == j
+    &&& r.start == if j == 0 { 0int } else { rows[j-1].start + rows[j-1].last.len }
+    &&& r.start + r.last.len <= names.len()
+    &&& walk(names.subrange(r.start as int, r.start + r.last.len), 0, 0, 0) == Ok((r.last.saved, r.last.level))
+}
+
+proof fn trace(initial: Cursor, rows: Seq<Record>, current: Cursor)
+    requires initial.3.len() == 0, rows.len() <= u32::MAX, scan::chain(next, rows, initial, current),
+    ensures current.0 == initial.0, current.1 == initial.1, ready(current, scan::last(rows)),
+        prefix(initial.2@, initial.0, initial.1, rows.len() as int, state(current, scan::last(rows))),
+        rows.len() == 0 ==> current.3.len() == 0,
+        rows.len() > 0 ==> current.3.len() == rows.last().start + rows.last().last.len,
+        forall|j: int| 0 <= j < rows.len() ==> #[trigger] spans(rows, current.3@, j),
+    decreases rows.len(),
+{
+    reveal_with_fuel(scan::chain, 2);
+    if rows.len() == 0 {
+        let first = state(initial, None);
+        assert(initial.3@ =~= Seq::<u8>::empty());
+        assert(chain(initial.2@, initial.0, initial.1, 0, first, seq![first]));
+        return;
+    }
+    let earlier = rows.drop_last();
+    let r = rows.last();
+    let before = choose|s| scan::chain(next, earlier, initial, s) &&
+        #[trigger] scan::permits(next, earlier, s, current, Ok(r));
+    trace(initial, earlier, before);
+    reveal(scan::permits);
+    let a = state(before, scan::last(earlier));
+    let b = state(current, Some(r));
+    assert(link(a, b, initial.0, initial.1));
+    advance(initial.2@, initial.0, initial.1, earlier.len() as int, a, b);
+    assert forall|j: int| 0 <= j < rows.len() implies #[trigger] spans(rows, current.3@, j) by {
+        if j > 0 { assert(earlier[j-1] == rows[j-1]); }
+        if j < earlier.len() {
+            assert(spans(earlier, before.3@, j));
+            let old_row = earlier[j];
+            assert(old_row == rows[j]);
+            let lo = old_row.start as int;
+            let hi = lo + old_row.last.len;
+            assert(current.3@.subrange(lo, hi) =~= before.3@.subrange(lo, hi));
+        } else {
+            assert(current.3@.subrange(r.start as int, r.start + r.last.len) =~=
+                current.3@.skip(current.3@.len() - r.last.len));
+        }
+    }
+}
+
+fn driver(input: &[u8], width: u8, limit: usize, count: usize, j: usize)
+    requires input.len() <= u32::MAX,
+{
+    let Some(total) = scan::admit(input.len(), width as usize, count) else {
+        assert(count * (42 + width) > input.len());
+        return;
+    };
+    let mut c = (width, limit, input, Vec::<u8>::new());
+    let ghost initial = c;
+    let mut rows = Vec::new();
+    let result = scan::collect(total, &mut rows, &mut c, next);
+    proof {
+        let n = rows@.len() as int;
+        match &result {
+            Ok(()) => {
+                trace(initial, rows@, c);
+                assert(n == count);
+                assert(prefix(input@, width, limit, n, state(c, scan::last(rows@))));
+            },
+            Err(error) => {
+                let e = *error;
+                let before = choose|s| scan::chain(next, rows@, initial, s) &&
+                    #[trigger] scan::permits(next, rows@, s, c, Err(e));
+                trace(initial, rows@, before);
+                reveal(scan::permits);
+                assert(e is Some && (e->Some_0).0 == n < count);
+                let cause = (e->Some_0).1;
+                let a = state(before, scan::last(rows@));
+                assert(transition(a, width, limit, c.2@, c.3@, Err(cause)));
+                assert(stopped(input@, width, limit, n, c.2@, c.3@, cause));
+            },
+        }
+        assert(c.3.len() <= limit);
+    }
+    if result.is_ok() && j < rows.len() {
+        assert(spans(rows@, c.3@, j as int));
+        let r = rows[j];
+        let path = name::path(&c.3, r.start, r.last.len).unwrap();
+        assert(r.ordinal == j);
+        assert(walk(path@, 0, 0, 0) == Ok((r.last.saved, r.last.level)));
+    }
 }
 }

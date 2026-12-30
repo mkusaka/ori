@@ -2651,6 +2651,30 @@ The input bounds and witnesses are F103's. This verifies the actual driver
 with the proof adapter, not `Layout::read`'s enclosing closure, allocation,
 full directory ranges or the mutable v4 arena.
 
+### F106 — v4 validation with an owned driver cursor (F82 root)
+
+`layout/scan.rs::collect` now takes a `Clone` rather than `Copy` cursor.
+The pre-read snapshot is a verified ghost value. The production loop
+neither clones the cursor nor copies the arena. The stale-cursor and
+error-rollback controls clone the cursor in deliberately broken copies.
+
+`compat/verify/v4_validation.rs::driver` passes the unread slice and a
+single owned `Vec<u8>` through the production collector. The callback
+uses F104's interleaved reader, with a checked bytewise prefix copy.
+As in F105, it rechecks predecessor state for arbitrary callback inputs;
+`trace` proves the invalid-state exit unreachable from the empty arena.
+Each accepted record carries its ordinal and a contiguous arena span.
+Later appends preserve earlier paths and their directory boundary and
+depth. On success an arbitrary stored span can be read with `name::path`.
+
+The successful prefix satisfies F104's transition chain. On error the
+next ordinal, remaining input and transient arena satisfy its first-error
+contract. A policy failure can leave the rejected path in the arena but
+never adds its record. The supplied width, count and budget, input bound
+and allocation assumptions are F104's. This verifies the driver with a
+checked adapter, not the enclosing `Layout::read` closure (which captures
+its arena), native prefix copying, full directory ranges or extensions.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

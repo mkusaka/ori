@@ -448,6 +448,25 @@ fn compressed_compact_scan_checks_the_last_length_before_stage_order_and_later_f
 }
 
 #[test]
+fn collection_keeps_the_owned_arena_and_failed_cursor_without_appending_a_row() {
+    let fields = b"\0dir/aa\0\0\0\x02b\0\x05z\0\x02bad\0";
+    let mut cursor = (fields.as_slice(), Vec::new());
+    let mut rows = Vec::new();
+    let result = scan::collect(5, &mut rows, &mut cursor, |i, prev: Option<(usize, usize)>, (data, names)| {
+        let previous = prev.map_or(0, |(_, len)| len);
+        compressed(data, names, previous, 24, [6, 6, 5, 1, 3][i as usize])
+    });
+    assert!(matches!(result, Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_))));
+    assert_eq!(cursor.0, b"bad\0");
+    assert_eq!(cursor.1, b"dir/aadir/aadir/bz");
+    assert_eq!(rows, [(0, 6), (6, 6), (12, 5), (17, 1)]);
+    for (i, expected) in [(3, b"z".as_slice()), (1, b"dir/aa"), (2, b"dir/b"), (0, b"dir/aa")] {
+        let (start, len) = rows[i];
+        assert_eq!(name::path(&cursor.1, start, len), Some(expected));
+    }
+}
+
+#[test]
 fn compressed_scan_keeps_each_stage_id_and_uses_only_the_last_length() -> Result<()> {
     use fori_core::Sha1;
 
