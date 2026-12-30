@@ -8,12 +8,13 @@ inputs:
     description: Install the HTTP and TLS helpers alongside the selected CLI
     default: 'false'
   mode:
-    description: lint, tests, fast-tests, controls, release or interpose (Linux dynamic clients only)
+    description: lint, tests, fast-tests, controls, oracle (Git only), release or interpose (Linux dynamic clients only)
     default: release
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: inputs.mode != 'oracle'
+      shell: bash
       run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal ${{ inputs.mode == 'lint' && '--component rustfmt,clippy' || '' }}
     # The installed Git embeds its absolute helper and template directories.
     - if: inputs.mode != 'lint'
@@ -28,7 +29,7 @@ runs:
     - if: inputs.mode != 'lint'
       shell: bash
       run: bash crates/fori/ci/upstream.sh
-    - if: inputs.mode != 'controls'
+    - if: inputs.mode != 'controls' && inputs.mode != 'oracle'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: |

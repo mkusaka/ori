@@ -85,11 +85,11 @@ def job_times(job):
     return times, longest
 
 
-def native_times(path):
+def native_times(path, invocations=1):
     # Nested composite steps are only visible in full job logs. Require a
     # following group boundary; a truncated last command has no duration.
     times = Counter()
-    if not path.is_file():
+    if not path.is_file() or path.stat().st_size > 128 << 20:
         return times
     commands = {'rustup toolchain install': 'rustup', 'echo "key=': 'prefix',
                 'actions/cache@': 'restore', 'bash crates/fori/ci/upstream.sh': 'git',
@@ -97,7 +97,9 @@ def native_times(path):
     previous = None
     cache_key = outcome = installed = None
     with path.open(encoding='utf-8-sig', errors='replace') as lines:
-        for line in lines:
+        while line := lines.readline(1 << 20):
+            if not line.endswith('\n') and len(line) == 1 << 20:
+                break
             stamp, _, message = line.partition(' ')
             if len(stamp) not in (20, 27, 28) or not stamp.endswith('Z'):
                 continue
@@ -136,9 +138,14 @@ def native_times(path):
             times[label] += (instant - start).total_seconds()
             cache_key = outcome = installed = None
             label = next((v for k, v in commands.items() if command.startswith(k)), None)
+            # A second setup may follow lint. Exclude everything between the two.
             if not label:
-                break
-            previous = label, instant
+                invocations -= 1
+                if invocations <= 0:
+                    break
+                if command == './crates/fori/ci':
+                    label = 'wrapper'
+            previous = (label, instant) if label else None
     return times
 
 
@@ -162,7 +169,9 @@ def timing_report(path, jobs):
         detail = ' '.join(f'{key}={value:g}' for key, value in times.most_common())
         print(f"job {job['id']} wait={wait:g} run={elapsed:g} {detail} longest={longest:g}s {name} | {job['name']}")
         if times['native']:
-            nested = native_times(path.with_name(f"{job['id']}.log"))
+            invocations = sum(stage(step['name']) == 'native' and step['conclusion'] != 'skipped'
+                              for step in job['steps'])
+            nested = native_times(path.with_name(f"{job['id']}.log"), invocations)
             if nested and sum(nested.values()) <= times['native'] + 2:
                 print('  nested estimates:', ' '.join(f'{k}={v:.1f}' for k, v in nested.items()))
     coverage = 'partial' if len(closed) != len(jobs) else 'closed'

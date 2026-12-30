@@ -27,7 +27,7 @@ env:
 jobs:
   lint:
     if: &check github.event_name != 'workflow_dispatch'
-    timeout-minutes: 20
+    timeout-minutes: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 55 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +46,7 @@ jobs:
            matrix.os == 'macos-26' && vars.FORI_MACOS) || matrix.os }}
     steps:
       - &checkout
+        id: source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -69,32 +70,17 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
         run: python3 -B -m unittest discover -s crates/fori/ci -p test_control_jobs.py -v
-  tests:
-    if: *check
-    # Keep the original test budget in addition to the controls and upload.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && 80 || 45 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: &systems >-
-          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-              (vars.FORI_LINUX_X64 && '["ubuntu-24.04"]' || '["ubuntu-24.04-arm"]') ||
-              (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 &&
-              '["ubuntu-24.04","macos-26"]' || '["ubuntu-24.04-arm","ubuntu-24.04","macos-26"]') }}
-    runs-on: *platform
-    steps:
-      - *checkout
-      - id: native
+      # Keep the main workspace test path short. Run controls even after lint failures.
+      - id: oracle
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.source.outcome == 'success' }}
         uses: ./crates/fori/ci
         env: &functional
           FORI_FUNCTIONAL_ONLY: 'true'
         with:
-          # Keep the normal optimized test profile on PRs, dedicated and daily checks.
-          mode: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'fast-tests' || 'tests' }}
-      # Main keeps its early independent verdict; PRs keep their check names.
+          mode: oracle
       - id: mutations
         name: &control-name Run bash crates/fori/ci/compare.sh controls
-        if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         timeout-minutes: 30
         run: &mutations |
           if [[ -e controls.txt || -L controls.txt ]]; then
@@ -112,6 +98,33 @@ jobs:
           name: controls-${{ matrix.os }}
           if-no-files-found: error
           path: controls.txt
+  tests:
+    if: *check
+    # Keep the original test budget in addition to the controls and upload.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && 80 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: &systems >-
+          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              (vars.FORI_LINUX_X64 && '["ubuntu-24.04"]' || '["ubuntu-24.04-arm"]') ||
+              (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 &&
+              '["ubuntu-24.04","macos-26"]' || '["ubuntu-24.04-arm","ubuntu-24.04","macos-26"]') }}
+    runs-on: *platform
+    steps:
+      - *checkout
+      - id: native
+        uses: ./crates/fori/ci
+        env: *functional
+        with:
+          # Keep the normal optimized test profile on PRs, dedicated and daily checks.
+          mode: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'fast-tests' || 'tests' }}
+      - id: mutations
+        name: *control-name
+        if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
+        timeout-minutes: 30
+        run: *mutations
+      - *publish-controls
       - id: workspace
         timeout-minutes: 45
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
@@ -517,7 +530,8 @@ jobs:
           if-no-files-found: error
           path: ${{ steps.compare.outputs.report }}
   controls:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Preserve the standalone pull request check and hosted routing.
+    if: github.event_name == 'pull_request'
     timeout-minutes: 30
     strategy:
       fail-fast: false

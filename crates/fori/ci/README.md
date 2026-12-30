@@ -72,21 +72,34 @@ disk diagnostics before attributing a loss to resource exhaustion.
 
 ## Find mutation controls in a check run
 
-On a dedicated `fori-ci/check*` push or a scheduled check, look in **tests**
-for each platform's `Run bash crates/fori/ci/compare.sh controls` step and
-its `controls-<os>` artifact. The standalone controls job is intentionally
-skipped. Main pushes and pull requests still run the separate controls job.
-Manual work counts run neither. Compare the logical OS and head revision,
-not just the number of completed jobs.
+Find `Run bash crates/fori/ci/compare.sh controls` and `controls-<os>` at
+**the exact head revision**. The owner depends on the event:
 
-Controls run before workspace tests and have their own 30-minute step and
-five-minute upload limit. A failed control can still produce a partial
-`controls.txt`. Require a successful step and upload; neither a green
-workspace test nor the mere presence of a file proves detection. Conversely,
-check workspace and optional HTTP test results even if controls failed.
-An unsuccessful shared native setup leaves both controls and workspace
-coverage missing. The Linux configuration diagnostic is for setup or
-workspace failures, not a control mismatch or artifact delivery failure.
+- A push to `main` starts two primary Linux jobs. **lint** runs controls
+  after its checks, in parallel with the independent **tests** job. Its
+  second native action (`oracle`) installs the pinned Git and runtime
+  dependencies without reinstalling Rust or restoring the Rust cache.
+  An ordinary lint failure does not skip controls. A checkout failure,
+  failed Git setup, cancellation or loss of this runner can leave them
+  missing. A failed combined job is not necessarily a compiler failure.
+- Dedicated `fori-ci/check*` pushes and scheduled runs keep controls in
+  **tests**, before the workspace command on each selected platform.
+  A failed shared native setup leaves both kinds of evidence missing.
+- Pull requests retain the standalone hosted **controls** check. Manual
+  work counts run no mutation controls.
+
+The shared jobs reserve a 30-minute control step and five-minute upload.
+A failed control can still produce a partial `controls.txt`. Require a
+successful step and upload; neither a green workspace test nor a file alone
+proves detection. Check workspace and optional HTTP results independently.
+The Linux configuration diagnostic is for setup or workspace failures,
+not a control mismatch or artifact delivery failure.
+
+When comparing old and new main runs, include time waiting for assignment
+and the last job to finish. A later control result can be hidden behind a
+longer workspace run. `runner_status.py --timings` uses the number of native
+steps in the job snapshot to distinguish the two setup intervals in a saved
+lint log. It does not charge intervening lint commands to Git setup.
 
 ## Read a failed compatibility job
 
