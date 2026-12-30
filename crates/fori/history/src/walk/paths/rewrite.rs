@@ -9,12 +9,14 @@ use crate::walk::Visited;
 #[cfg(test)]
 mod tests;
 
+const LINEAR_LIMIT: usize = 8;
+
 fn unique_parents(parents: &mut Vec<Position>, candidates: impl Iterator<Item = Position>) {
     parents.clear();
     let mut seen = None;
     for parent in candidates {
         // Most rewritten merges collapse to one or two representatives.
-        let fresh = if parents.len() < 8 {
+        let fresh = if parents.len() < LINEAR_LIMIT {
             #[cfg(test)]
             tests::SCANNED.set(tests::SCANNED.get() + parents.len());
             !parents.contains(&parent)
@@ -24,6 +26,31 @@ fn unique_parents(parents: &mut Vec<Position>, candidates: impl Iterator<Item = 
         if fresh {
             parents.push(parent);
         }
+    }
+}
+
+#[derive(Default)]
+struct Targets(HashMap<Position, usize>);
+
+impl Targets {
+    fn index(&mut self, edges: &mut Vec<Position>, start: usize, target: Position) -> usize {
+        // Hidden chains point into this row's output, not an earlier row
+        // that happened to reach the same target.
+        if self.0.is_empty() {
+            let row = &edges[start..];
+            if row.len() < LINEAR_LIMIT {
+                if let Some(i) = row.iter().position(|&p| p == target) {
+                    return start + i;
+                }
+                edges.push(target);
+                return edges.len() - 1;
+            }
+            self.0.extend(row.iter().enumerate().map(|(i, &p)| (p, start + i)));
+        }
+        *self.0.entry(target).or_insert_with(|| {
+            edges.push(target);
+            edges.len() - 1
+        })
     }
 }
 
@@ -74,9 +101,10 @@ impl<H: HashKind> Paths<H> {
     ) -> Result<()> {
         let start = self.edges.len();
         let mut chain = Vec::new();
-        let mut targets = HashMap::new();
+        let mut targets = Targets::default();
         for i in choice.follow.clone() {
             let mut p = *row.parents(history)?.get(i).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+            let mut first_hidden = None;
             chain.clear();
             let target = loop {
                 if !self.bottoms.is_empty() && (self.irrelevant.contains(&p) || self.bottoms.contains(&p))
@@ -96,8 +124,12 @@ impl<H: HashKind> Paths<H> {
                 if parent.show || parent.follow.len() > 1 {
                     break Some(p);
                 }
-                chain.push(p);
-                if chain.len() > self.choices.len() {
+                if first_hidden.is_none() {
+                    first_hidden = Some(p);
+                } else {
+                    chain.push(p);
+                }
+                if chain.len() >= self.choices.len() {
                     return Err(Error::corrupt("cycle in history"));
                 }
                 let Some(&next) = step.parents(history)?.get(parent.follow.start) else { break None };
@@ -109,16 +141,13 @@ impl<H: HashKind> Paths<H> {
                         self.edges.push(p);
                         start
                     } else {
-                        *targets.entry(p).or_insert_with(|| {
-                            self.edges.push(p);
-                            self.edges.len() - 1
-                        })
+                        targets.index(&mut self.edges, start, p)
                     };
                     index..index + 1
                 }
                 None => start..start,
             };
-            for &hidden in &chain {
+            for hidden in first_hidden.into_iter().chain(chain.iter().copied()) {
                 self.rewritten.insert(hidden, index.clone());
             }
         }
@@ -147,7 +176,7 @@ impl<H: HashKind> Paths<H> {
                 for &id in tips.iter().rev() {
                     stack.push(history.position(id)?);
                 }
-                let mut seen = HashSet::new();
+                let mut seen = Visited::default();
                 while let Some(pos) = stack.pop() {
                     if excluded.contains(&pos)
                         || !seen.insert(pos)

@@ -578,6 +578,111 @@ fn interleaved_history_pages_keep_edges_dates_and_failed_slots_separate() -> Tes
     check::<Sha256>()
 }
 
+fn projected_lines<H: HashKind>(walk: &mut fori_history::Walk<'_, '_, H>) -> Test<String> {
+    let mut parents = Vec::new();
+    let mut actual = String::new();
+    while let Some(row) = walk.next() {
+        let id = row?;
+        write!(actual, "{id}")?;
+        assert!(walk.rewritten_parents(id, &mut parents)?);
+        for parent in &parents {
+            write!(actual, " {parent}")?;
+        }
+        actual.push('\n');
+    }
+    Ok(actual)
+}
+
+#[test]
+fn stopped_path_rewrites_keep_hidden_chains_separate_across_merges() -> Test {
+    use fori_history::WalkBoundary;
+    let repo = Repo::init::<Sha1>()?;
+    let mut input = String::new();
+    // The first merge shares two unchanged chains. The second has an
+    // unchanged root on one side, so that side has no visible target.
+    for (mark, parents, content) in [
+        (1, &[][..], Some('a')),
+        (2, &[1][..], None),
+        (3, &[2][..], None),
+        (4, &[3][..], None),
+        (5, &[1][..], None),
+        (6, &[4, 5][..], Some('b')),
+        (7, &[][..], None),
+        (8, &[7][..], None),
+        (9, &[6, 8][..], Some('c')),
+    ] {
+        writeln!(
+            input,
+            "commit refs/heads/p{mark}\nmark :{mark}\ncommitter A <a@b> {} +0000\ndata 1\nx",
+            1700000000 + mark
+        )?;
+        if let Some((first, rest)) = parents.split_first() {
+            writeln!(input, "from :{first}")?;
+            for parent in rest {
+                writeln!(input, "merge :{parent}")?;
+            }
+        }
+        if let Some(c) = content {
+            writeln!(input, "M 100644 inline file\ndata 1\n{c}")?;
+        }
+        input.push('\n');
+    }
+    repo.git(&["fast-import", "--quiet"], &input)?;
+    let ids = repo.list::<Sha1>(&["rev-parse", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"])?;
+    let store = repo.store::<Sha1>()?;
+    for first_parent in [false, true] {
+        let options = Options {
+            paths: vec![b"file".to_vec()],
+            full_history: true,
+            rewrite_parents: true,
+            first_parent,
+            ..Options::default()
+        };
+        let mut history = History::new(&store, Overrides::default());
+        history.stop_at(false, |_| Ok(WalkBoundary::Follow));
+        let mut walk = history.walk(&[ids[8]], options)?;
+        let mut parents = Vec::new();
+        let actual = projected_lines(&mut walk)?;
+        let mut args = vec!["rev-list", "--full-history", "--parents"];
+        if first_parent {
+            args.push("--first-parent");
+        }
+        args.extend(["p9", "--", "file"]);
+        assert_eq!(actual, repo.git(&args, "")?);
+        for &hidden in &ids[1..4] {
+            assert!(walk.rewritten_parents(hidden, &mut parents)?);
+            assert_eq!(parents, [ids[0]]);
+        }
+        if !first_parent {
+            for &hidden in &ids[6..8] {
+                assert!(walk.rewritten_parents(hidden, &mut parents)?);
+                assert!(parents.is_empty());
+            }
+        }
+    }
+    let options =
+        Options { paths: vec![b"file".to_vec()], full_history: true, rewrite_parents: true, ..Options::default() };
+    let mut history = History::new(&store, Overrides::default());
+    let packed = ids[2];
+    history.stop_at(false, move |id| Ok(if id == packed { WalkBoundary::Packed } else { WalkBoundary::Follow }));
+    let mut walk = history.walk(&[ids[5]], options.clone())?;
+    assert_eq!(walk.next().transpose()?, Some(ids[5]));
+    let mut parents = Vec::new();
+    assert!(walk.rewritten_parents(ids[5], &mut parents)?);
+    assert_eq!(parents, [packed, ids[0]]);
+    assert!(walk.rewritten_parents(ids[3], &mut parents)?);
+    assert_eq!(parents, [packed]);
+
+    let mut grafts = Overrides::default();
+    grafts.graft(ids[1], vec![ids[3]]);
+    let mut cyclic = History::new(&store, grafts);
+    cyclic.stop_at(false, |_| Ok(WalkBoundary::Follow));
+    let mut walk = cyclic.walk(&[ids[5]], options)?;
+    let err = walk.next().ok_or("missing cycle error")?.expect_err("accepted hidden cycle");
+    assert!(err.to_string().contains("cycle in history"));
+    Ok(())
+}
+
 #[test]
 fn wide_path_rewrites_preserve_order_and_distinguish_cycles_from_shared_parents() -> Test {
     fn check<H: HashKind>() -> Test {
@@ -620,6 +725,18 @@ fn wide_path_rewrites_preserve_order_and_distinguish_cycles_from_shared_parents(
             args.extend(["--", "file"]);
             let expected = repo.git(&args, "")?;
             assert_eq!(expected.lines().next().ok_or("missing merge")?.split_whitespace().count(), 11);
+            // A stop callback selects on-demand rewriting. The two hidden
+            // arms reach the same target on opposite sides of map promotion.
+            let mut stopped = History::new(&store, Overrides::default());
+            stopped.stop_at(false, |_| Ok(fori_history::WalkBoundary::Follow));
+            let negative = if exclude { &ids[1..2] } else { &[] };
+            let mut walk = stopped.excluding(&ids[..1], negative, options.clone())?;
+            let mut parents = Vec::new();
+            assert_eq!(projected_lines(&mut walk)?, expected);
+            for hidden in repo.list::<H>(&["rev-parse", "b12", "b13"])? {
+                assert!(walk.rewritten_parents(hidden, &mut parents)?);
+                assert_eq!(parents, [ids[2]]);
+            }
             for gap in [0u32, 256] {
                 let mut history = History::new(&store, Overrides::default());
                 history.position(ids[0])?;
@@ -628,20 +745,8 @@ fn wide_path_rewrites_preserve_order_and_distinguish_cycles_from_shared_parents(
                     name.as_mut()[..4].copy_from_slice(&i.to_be_bytes());
                     history.position(Id::from_bytes(name.as_ref()).ok_or("bad name")?)?;
                 }
-                let negative = if exclude { &ids[1..2] } else { &[] };
                 let mut walk = history.excluding(&ids[..1], negative, options.clone())?;
-                let mut actual = String::new();
-                let mut parents = Vec::new();
-                while let Some(row) = walk.next() {
-                    let id = row?;
-                    write!(actual, "{id}")?;
-                    assert!(walk.rewritten_parents(id, &mut parents)?);
-                    for parent in &parents {
-                        write!(actual, " {parent}")?;
-                    }
-                    actual.push('\n');
-                }
-                assert_eq!(actual, expected);
+                assert_eq!(projected_lines(&mut walk)?, expected);
             }
         }
         let mut grafts = Overrides::default();

@@ -1,8 +1,46 @@
-use super::{Position, Visited, unique_parents};
+use super::{Position, Targets, Visited, unique_parents};
 use std::collections::{BTreeSet, HashSet};
 
 thread_local! {
     pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn narrow_merge_targets_need_no_hash_table() {
+    let mut edges = vec![Position(1), Position(0)];
+    let start = edges.len();
+    let mut targets = Targets::default();
+    for i in 0..256 {
+        let p = Position(i % 3);
+        assert_eq!(targets.index(&mut edges, start, p), start + p.0 as usize);
+    }
+    assert_eq!(edges.len(), start + 3);
+    eprintln!("256 edges, 3 distinct targets: hash capacity {}", targets.0.capacity());
+    assert_eq!(targets.0.capacity(), 0);
+}
+
+#[test]
+fn merge_target_indexes_stay_absolute_across_growth_and_promotion() {
+    let mut edges = Vec::new();
+    for width in [0, 1, 2, 7, 8, 9, 10, 65, 129, 2] {
+        let start = edges.len();
+        let mut targets = Targets::default();
+        let mut expected = Vec::new();
+        for i in (0..width).chain((0..width).rev()).chain(0..width) {
+            let p = Position(u32::MAX - i * 17);
+            let relative = expected.iter().position(|&v| v == p).unwrap_or_else(|| {
+                expected.push(p);
+                expected.len() - 1
+            });
+            let index = targets.index(&mut edges, start, p);
+            assert_eq!(index, start + relative);
+            assert_eq!(edges.get(index), Some(&p));
+        }
+        assert_eq!(edges.get(start..), Some(expected.as_slice()));
+        if width > 8 {
+            assert_eq!(targets.0.len(), width as usize);
+        }
+    }
 }
 
 #[test]
