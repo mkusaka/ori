@@ -265,10 +265,11 @@ def index_stage_refresh(base, trace):
 
 
 def index_sparse_refresh(base, trace):
-    for collapsed in (False, True):
+    for collapsed, unmerged in ((False, False), (True, False), (True, True)):
         flag = '--sparse-index' if collapsed else '--no-sparse-index'
         for case in ('early', 'late', 'expect', 'disable', 'same'):
-            r = Repo(base/flag/case, FORI, trace, collapsed, algorithm='sha256' if collapsed else 'sha1')
+            folder = 'unmerged' if unmerged else flag
+            r = Repo(base/folder/case, FORI, trace, collapsed, algorithm='sha256' if collapsed else 'sha1')
             outside = r.root/'outside'
             outside.mkdir()
             (outside/'b').write_bytes(b'cached\n')
@@ -276,6 +277,11 @@ def index_sparse_refresh(base, trace):
             r.git('add .')
             r.git('commit -qm base')
             r.git(f'sparse-checkout set --cone {flag} inside')
+            if unmerged:
+                rows = b''.join(f'100644 {r.oid(":" + name)} {stage}\tconflict\n'.encode()
+                                for stage, name in enumerate(('one', 'two'), 2))
+                r.git('update-index --index-info', rows)
+                check(r.git('ls-files --sparse -u') == rows.rstrip(), case)
             check((b'outside/' in r.git('ls-files --sparse').splitlines()) == collapsed, flag)
             outside.mkdir()
             one, b = r.root/'one', outside/'b'
@@ -308,6 +314,9 @@ def index_sparse_refresh(base, trace):
             if success:
                 check(one.read_bytes() == b'one\n' and b.read_bytes() == b'cached\n', case)
                 check(index.read_bytes() != before, case)
+                if unmerged:
+                    check(r.git('ls-files --sparse -u') == rows.rstrip(), case)
+                    check(b'S outside/c' in r.git('ls-files --sparse -t').splitlines(), case)
             else:
                 check(b'changed during checkout-index' in r.gated_stderr, r.gated_stderr)
                 check(os.path.samestat(identity, index.stat()) and index.read_bytes() == before, case)

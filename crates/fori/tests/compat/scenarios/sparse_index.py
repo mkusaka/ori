@@ -920,6 +920,75 @@ def checkout_refresh(collapsed, mode):
     return scenario
 
 
+def checkout_unmerged(version, mode):
+    def scenario(r):
+        for path in ('inside/a', 'away/x', 'away/y', 'far/z', 'one', 'two'):
+            os.utime(r.write(path, path.encode() + b'\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        ids = [r.setup('rev-parse', ':' + name).strip() for name in ('one', 'two')]
+        names = ['one'] if mode != 'many' else ['one', 'p', 'q', 'r', 's', 't']
+        rows = b''.join(b'100644 ' + oid + f' {stage}\t{name}\n'.encode()
+                        for name in names for stage, oid in enumerate(ids, 2))
+        r.setup('update-index', '--force-remove', 'one')
+        r.setup('update-index', '--index-info', data=rows)
+        listing = ('-c', 'sparse.expectFilesOutsideOfPatterns=true', 'ls-files', '--sparse')
+        assert b'away/' in r.setup(*listing).splitlines()
+        assert r.setup(*listing, '-u') == rows
+        calls = r.root / '.git/calls'
+        r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>.git/calls\n').chmod(0o755)
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        outside = r.root / 'away/x'
+        if mode in ('present', 'unselected'):
+            r.write('away/x', b'local edits\n')
+        ignore = '--ignore-skip-worktree-bits'
+        if mode == 'present':
+            yield step('checkout-index', '-fu', '--stage=3', 'one')
+        elif mode == 'unselected':
+            r.write('inside/a', b'dirty\n')
+            yield step('checkout-index', '-fu', 'inside/a')
+            assert (r.root / 'inside/a').read_bytes() == b'inside/a\n'
+        elif mode == 'stage':
+            yield step('checkout-index', '-afu', '--stage=3', ignore)
+        elif mode == 'all':
+            yield step('checkout-index', '-afu', ignore)
+        elif mode == 'partial':
+            yield step('checkout-index', '-fuz', '--stdin', ignore, data=b'away/x\0missing\0')
+        elif mode == 'skipped':
+            yield step('checkout-index', '-fu', 'away/x')
+        elif mode == 'existing':
+            yield step('checkout-index', '-fnu', ignore, 'away/x')
+        elif mode == 'many':
+            yield step('-c', 'advice.sparseIndexExpanded=false', 'checkout-index', '-fu', ignore, 'away/x')
+        elif mode == 'read-only':
+            yield step('checkout-index', '-f', ignore, 'away/x')
+        else:
+            yield step('checkout-index', '-fu', ignore, 'away/x')
+        assert (r.root / 'one').read_bytes() == (b'two\n' if mode in ('stage', 'present') else b'one\n')
+        if mode in ('stage', 'existing', 'skipped'):
+            assert not outside.exists()
+        elif mode in ('present', 'unselected'):
+            assert outside.read_bytes() == b'local edits\n'
+        else:
+            assert outside.read_bytes() == b'away/x\n'
+        for path in ('away/y', 'far/z'):
+            assert (r.root / path).exists() == (mode == 'all')
+        assert r.setup(*listing, '-u') == rows
+        if mode in ('partial', 'skipped', 'read-only'):
+            assert not calls.exists() and index.read_bytes() == before
+            return
+        assert calls.read_bytes() == b'0 0\n'
+        # Even the untouched far directory is expanded while TREE cannot be built.
+        flags = r.setup(*listing, '-t').splitlines()
+        assert b'S far/z' in flags and b'S away/y' in flags
+        assert (b'H away/x' if mode in ('present', 'unselected') else b'S away/x') in flags
+        yield step(*listing, '-t')
+    return scenario
+
+
 def staged_conversion(version, collapsed):
     def scenario(r):
         for path in ('top', 'in/file', 'out/file', 'other/file'):
@@ -1902,6 +1971,11 @@ cases.update({
     f'sparse.checkout-refresh.{mode}.{form}': checkout_refresh(form == 'collapsed', mode)
     for form in ('full', 'collapsed')
     for mode in ('included', 'partial', 'ignore', 'all', 'present', 'unselected', 'expect', 'blocked')
+})
+cases.update({
+    f'sparse.checkout-unmerged.v{v}.{mode}': checkout_unmerged(v, mode)
+    for v in (2, 4)
+    for mode in ('selected', 'stage', 'all', 'present', 'unselected', 'partial', 'skipped', 'existing', 'many', 'read-only')
 })
 cases.update({f'split.path.v{v}': shared_path(v) for v in (2, 4)})
 cases.update({f'split.merge.v{v}': split_merge(v) for v in (2, 4)})

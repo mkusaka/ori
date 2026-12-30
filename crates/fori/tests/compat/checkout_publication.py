@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import io_errors
 import writers
-from overlap import FORI, Repo, argv, build_trace, check, require_dynamic
+from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
@@ -188,15 +188,60 @@ def index_stdin_preflight(base, trace):
     r.git('fsck --strict')
 
 
+def index_expansion_receipts(base, trace):
+    for table in (False, True):
+        folder = base/str(table)
+        seed = Repo(folder/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+        outside = seed.root/'outside'
+        outside.mkdir()
+        (outside/'file').write_bytes(b'excluded\n')
+        seed.git('add .')
+        seed.git('commit -qm sparse')
+        seed.git('update-index --index-version=4')
+        seed.git('sparse-checkout set --cone --sparse-index inside')
+        ids = [seed.oid(':' + name).encode() for name in ('one', 'two')]
+
+        def stages(paths):
+            return [(name, stage, oid) for name in paths for stage, oid in enumerate(ids, 2)]
+
+        def install(entries):
+            rows = b''.join(b'100644 ' + oid + b' %d\t' % stage + name + b'\0' for name, stage, oid in entries)
+            seed.git('update-index -z --index-info', rows)
+            return rows
+
+        undo = install(stages([b'resolved']))
+        (seed.root/'resolved').write_bytes(b'resolution\n')
+        seed.git('add resolved')
+        check(seed.git('ls-files --resolve-undo -z') == undo, 'missing resolve-undo fixture')
+        # Diagnostics name the raw path, not its quoted ls-files representation.
+        entries = stages([b'conflict\t%d' % i for i in range(6)])
+        conflicts = install(entries)
+        check(b'outside/' in seed.git('ls-files --sparse').splitlines(), 'fixture expanded early')
+        lines = b''.join(name + b': unmerged (' + oid + b')\n' for name, _, oid in entries[:10]) + b'...\n'
+        for label, exe in (('reference', GIT), ('candidate', FORI)):
+            r = Repo(folder/label, exe, trace, table, seed=seed)
+            r.git('config advice.sparseIndexExpanded false')
+            p = r.run('checkout-index -u --ignore-skip-worktree-bits outside/file', exe=exe)
+            check((p.returncode, p.stdout, p.stderr) == (0, b'', lines * 2), (label, p.returncode, p.stderr))
+            check((r.root/'outside/file').read_bytes() == b'excluded\n', label)
+            listing = '-c sparse.expectFilesOutsideOfPatterns=true ls-files --sparse '
+            check(r.git(listing + '-u -z') == conflicts, label)
+            check(r.git(listing + '--resolve-undo -z') == undo, label)
+            check(b'S outside/file' in r.git(listing + '-t').splitlines(), label)
+            r.git('fsck --strict')
+
+
 def index_inputs(base, trace, kind):
-    table = kind in ('aliases', 'partial', 'stdin', 'collapsed', 'stage-refresh')
+    refresh_stage = kind in ('stage-refresh', 'stage-expand')
+    table = refresh_stage or kind in ('aliases', 'partial', 'stdin', 'collapsed')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
            'full': 'checkout-index -afu', 'collapsed': 'checkout-index -afu',
            'stage': 'checkout-index -f --stage=2 -- one two', 'stdin': 'checkout-index -fuz --stdin',
            'stage-refresh': 'checkout-index -fu --stage 2 -- one two',
+           'stage-expand': 'checkout-index -afu --stage=2 --ignore-skip-worktree-bits',
            'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
-    if kind in ('full', 'collapsed'):
+    if kind in ('full', 'collapsed', 'stage-expand'):
         (seed.root/'outside').mkdir()
         (seed.root/'outside/b').write_bytes(b'base\n')
         seed.git('add .')
@@ -208,13 +253,15 @@ def index_inputs(base, trace, kind):
         oid = seed.oid(':one')
         seed.git('update-index --force-remove one two')
         seed.git('update-index --index-info', f'100644 {oid} 2\tone\n100644 {oid} 2\ttwo\n'.encode())
-    if kind == 'stage-refresh':
+    if refresh_stage:
         rows = [f'100644 {seed.oid(":" + name)} {stage}\t{name}\n'.encode()
                 for name in ('one', 'two') for stage in (1, 2, 3)]
         seed.git('update-index --force-remove one two')
         seed.git('update-index --index-info', b''.join(rows))
     args = argv(FORI, cmd)
-    links = kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed', 'stage-refresh')
+    if kind == 'stage-expand':
+        check(b'outside/' in seed.git('ls-files --sparse').splitlines(), kind)
+    links = refresh_stage or kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed')
     data = b'two\0one\0' if kind == 'stdin' else b''
 
     def prepare(key):
@@ -237,11 +284,16 @@ def index_inputs(base, trace, kind):
     p, sites = io_errors.run(trace, control.base, control.root, args, control.env, data, None, 'checkout-index')
     check(p.returncode == int(kind == 'partial') and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
     check([x.read_bytes() for x in outputs] == [b'one\n', b'one\n' if kind == 'stage' else b'two\n'], cmd)
-    if kind == 'stage-refresh':
+    if kind == 'stage-expand':
+        check(b'S outside/b' in control.git('ls-files --sparse -t').splitlines(), cmd)
+    if refresh_stage:
         check(control.git('ls-files -u') == b''.join(rows).rstrip(), cmd)
         sizes = [int(line.split()[1]) for line in control.git('ls-files --debug').splitlines()
                  if line.startswith(b'  size:')]
-        check(sizes == [0, 4, 0, 0, 4, 0], sizes)
+        expected = [0, 4, 0, 0, 4, 0]
+        if kind == 'stage-expand':
+            expected.insert(3, 0)  # outside/b remains skipped
+        check(sizes == expected, sizes)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
     check((first[2], second[2]) == ('0', '1'), sites)
     targets = [(second, errno.EIO), (next(s for s in sites if s[0] == 'write' and s[2] == 'one'), errno.ENOSPC),
@@ -249,7 +301,7 @@ def index_inputs(base, trace, kind):
     if links:
         targets.extend([(second, errno.ENOSPC),
                         (next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'), errno.EIO)])
-    if kind == 'stage-refresh':
+    if refresh_stage:
         targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), error)
                        for op, error in (('write', errno.ENOSPC), ('close', errno.EIO)))
     if kind == 'partial':
@@ -2078,7 +2130,10 @@ if __name__ == '__main__':
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
         index_stdin_preflight(root/'stdin-preflight', trace)
-        for kind in ('aliases', 'plain', 'stage', 'stage-refresh', 'partial', 'restore', 'stdin', 'full', 'collapsed'):
+        index_expansion_receipts(root/'index-expansion', trace)
+        print('Unmerged sparse expansion kept conflict rows, resolve-undo and bounded raw diagnostics')
+        for kind in ('aliases', 'plain', 'stage', 'stage-refresh', 'stage-expand', 'partial', 'restore', 'stdin',
+                     'full', 'collapsed'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for update in (False, True):

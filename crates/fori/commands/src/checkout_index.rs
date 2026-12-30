@@ -183,6 +183,23 @@ fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Resu
     Ok(())
 }
 
+// Git tries to rebuild TREE both before and after expanding. Conflicts
+// prevent caching a tree, not checking out an individual index entry.
+fn report_unmerged<H: HashKind>(index: &fori_index::Image<H>) -> Result<()> {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    for (n, slot) in index.conflicts().enumerate() {
+        if n == 10 {
+            writeln!(err, "...").map_err(crate::output_error)?;
+            break;
+        }
+        let entry = index.entry(slot)?;
+        err.write_all(entry.path).map_err(crate::output_error)?;
+        writeln!(err, ": unmerged ({})", entry.id.hex().as_str()).map_err(crate::output_error)?;
+    }
+    Ok(())
+}
+
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let names = if opts.stdin {
@@ -225,13 +242,13 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
         }
         if expand {
-            if opts.update && snapshot.index.conflicts().len() != 0 {
-                return Err(Error::unsupported("checkout-index refresh of an unmerged sparse directory"));
-            }
             snapshot = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0;
-            if crate::sparse_checkout::advise_expansion(ctx)? {
+            let advice = crate::sparse_checkout::advise_expansion(ctx)?;
+            report_unmerged(&snapshot.index)?;
+            if advice {
                 crate::sparse_checkout::expansion_advice(ctx);
             }
+            report_unmerged(&snapshot.index)?;
         }
     }
     let base = &snapshot;
@@ -469,8 +486,10 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             for (path, entry) in restage {
                 updates.push(path, refresh(entry, entry.stat));
             }
+            // Like convert_to_sparse(), keep the full index while conflicts remain.
+            let collapse = expand && base.index.conflicts().len() == 0;
             held.bind(snapshot).and_then(|lock| lock.check(ctx, updates)).and_then(|mut checked| {
-                if expand && let Some((rules, _)) = &rules {
+                if collapse && let Some((rules, _)) = &rules {
                     checked.recollapse(ctx, rules)?;
                 } else if let Some(cache) = cache {
                     checked.prime(ctx, &cache)?;
