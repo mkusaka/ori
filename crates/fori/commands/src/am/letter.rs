@@ -3,8 +3,9 @@ use fori_core::{Error, Result};
 
 pub(super) struct Letter {
     pub info: mail::Mail,
+    pub empty_input: bool,
     pub message: Vec<u8>,
-    pub author: Vec<u8>,
+    pub author: Option<Vec<u8>>,
     pub script: Vec<u8>,
     pub committer_date: bool,
 }
@@ -14,61 +15,101 @@ fn quote(script: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     super::state::quote(script, value);
     script.push(b'\n');
 }
-pub(super) fn convert(data: &[u8], format: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut lines = data.split_inclusive(|&b| b == b'\n');
-    let first = lines.next().unwrap_or_default().trim_ascii();
-    let hg = first == b"# HG changeset patch";
-    if format == b"hg" || format.is_empty() && hg {
-        if !hg {
-            return Err(Error::invalid("invalid changeset patch"));
+pub(super) fn detect(data: &[u8]) -> Option<&'static [u8]> {
+    let lines = data.split(|&b| b == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let mut probe = lines.clone();
+    let first = probe.find(|line| !line.is_empty())?;
+    if first.starts_with(b"From ") || first.starts_with(b"From: ") {
+        return Some(b"mbox");
+    }
+    if first.starts_with(b"# This series applies on GIT commit") {
+        return Some(b"stgit-series");
+    }
+    if first == b"# HG changeset patch" {
+        return Some(b"hg");
+    }
+    if probe.next() == Some(b"")
+        && probe.next().is_some_and(|line| {
+            line.starts_with(b"From:") || line.starts_with(b"Author:") || line.starts_with(b"Date:")
+        })
+    {
+        return Some(b"stgit");
+    }
+    // The mail fallback checks the original header block, including folded lines.
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            continue;
         }
-        let mut out = Vec::new();
-        let mut lines = lines.peekable();
-        while let Some(line) = lines.next_if(|line| line.starts_with(b"#")) {
+        mail::header_field(line)?;
+    }
+    Some(b"mbox")
+}
+
+fn hg_date(date: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let invalid = || Error::invalid("invalid Date line");
+    let date = std::str::from_utf8(date.trim_ascii_start()).map_err(|_| invalid())?;
+    let date = date.strip_prefix('+').unwrap_or(date);
+    let end = date.bytes().take_while(u8::is_ascii_digit).count();
+    let (stamp, zone) = date.split_at(end);
+    let stamp = stamp.parse::<u64>().map_err(|_| Error::invalid("invalid timestamp"))?;
+    let zone = zone.strip_prefix(' ').ok_or_else(invalid)?;
+    let zone = zone.trim_ascii_start();
+    let digits = zone.strip_prefix(['+', '-']).unwrap_or(zone);
+    if digits.bytes().next().is_some_and(|b| b.is_ascii_digit()) && !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let zone = zone.parse::<i32>().map_err(|_| Error::invalid("invalid timezone offset"))?;
+    let minutes = zone.unsigned_abs() / 60;
+    if minutes >= 1440 {
+        return Err(invalid());
+    }
+    let sign = if zone >= 60 { '-' } else { '+' };
+    let raw = format!("{stamp} {sign}{:02}{:02}", minutes / 60, minutes % 60);
+    out.extend_from_slice(b"Date: ");
+    crate::for_each_ref::object::date_value(raw.as_bytes(), b"rfc", out)
+}
+
+pub(super) fn convert(data: &[u8], format: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let stgit = format == b"stgit";
+    let mut subject = false;
+    let mut rest = data;
+    for raw in data.split_inclusive(|&b| b == b'\n') {
+        rest = &rest[raw.len()..];
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        if !stgit && line.starts_with(b"# ") {
             if let Some(user) = line.strip_prefix(b"# User ") {
                 out.extend_from_slice(b"From: ");
                 out.extend_from_slice(user);
             } else if let Some(date) = line.strip_prefix(b"# Date ") {
-                let invalid = || Error::invalid("invalid changeset date");
-                let (stamp, zone) = std::str::from_utf8(date.trim_ascii())
-                    .map_err(|_| invalid())?
-                    .split_once(' ')
-                    .ok_or_else(invalid)?;
-                let stamp = stamp.parse::<u64>().map_err(|_| invalid())?;
-                let zone = zone.parse::<i32>().map_err(|_| invalid())?;
-                let minutes = zone.unsigned_abs() / 60;
-                if minutes >= 1440 {
-                    return Err(invalid());
-                }
-                let sign = if zone > 0 { '-' } else { '+' };
-                out.extend_from_slice(
-                    format!("Date: @{stamp} {sign}{:02}{:02}\n", minutes / 60, minutes % 60).as_bytes(),
-                );
-            }
-        }
-        out.extend_from_slice(b"Subject: ");
-        out.extend(lines.flatten());
-        return Ok(Some(out));
-    }
-    if format == b"stgit"
-        || format.is_empty()
-            && !first.contains(&b':')
-            && !first.starts_with(b"From ")
-            && lines.clone().next().is_some_and(|line| line.trim_ascii().is_empty())
-            && lines.clone().nth(1).is_some_and(|line| line.starts_with(b"From: ") || line.starts_with(b"Author: "))
-    {
-        let mut out = [b"Subject: ".as_slice(), first, b"\n"].concat();
-        for line in lines.skip_while(|s| s.trim_ascii().is_empty()) {
-            if let Some(author) = line.strip_prefix(b"Author: ") {
-                out.extend_from_slice(b"From: ");
-                out.extend_from_slice(author);
+                hg_date(date, &mut out)?;
             } else {
-                out.extend_from_slice(line);
+                continue;
             }
+        } else if stgit && line.trim_ascii().is_empty() {
+            continue;
+        } else if stgit && let Some(author) = line.strip_prefix(b"Author:") {
+            out.extend_from_slice(b"From:");
+            out.extend_from_slice(author);
+        } else if stgit && (line.starts_with(b"From") || line.starts_with(b"Date")) {
+            out.extend_from_slice(line);
+        } else if stgit && !subject {
+            out.extend_from_slice(b"Subject: ");
+            out.extend_from_slice(line);
+            subject = true;
+        } else {
+            out.push(b'\n');
+            out.extend_from_slice(line);
+            out.push(b'\n');
+            out.extend_from_slice(rest);
+            break;
         }
-        return Ok(Some(out));
+        out.push(b'\n');
+        if out.len() > super::MAIL_BYTES {
+            return Err(Error::invalid("converted mail too large"));
+        }
     }
-    Ok(None)
+    Ok(out)
 }
 impl Letter {
     pub(super) fn parse(raw: &[u8], opts: &super::Options<'_>, config: &fori_repo::Config) -> Result<Self> {
@@ -76,14 +117,11 @@ impl Letter {
         if info.flowed {
             eprintln!("warning: Patch sent with format=flowed; space at the end of lines might be lost.");
         }
-        let field = |prefix: &[u8]| {
-            info.metadata
-                .split(|&b| b == b'\n')
-                .find_map(|line| line.strip_prefix(prefix))
-                .ok_or_else(|| Error::unsupported("missing mail header"))
-        };
-        let name = field(b"Author: ")?;
-        let email = field(b"Email: ")?;
+        let field = |prefix: &[u8]| info.metadata.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(prefix));
+        let name = field(b"Author: ").unwrap_or_default();
+        let email = field(b"Email: ").unwrap_or_default();
+        // Preserve the empty script for recovery, but never synthesize a committable author.
+        let missing = name.is_empty() && email.is_empty();
         // A missing Date is passed to the identity parser as an empty date.
         let date = field(b"Date: ").unwrap_or_default();
         let title = info
@@ -92,8 +130,7 @@ impl Letter {
             .filter_map(|s| s.strip_prefix(b"Subject: "))
             .collect::<Vec<_>>()
             .join(&b'\n');
-        if name.is_empty()
-            || email.is_empty()
+        if name.is_empty() != email.is_empty()
             || name.iter().chain(email).any(|c| matches!(c, b'<' | b'>' | b'\0' | b'\n'))
         {
             return Err(Error::invalid("invalid mail author"));
@@ -108,7 +145,7 @@ impl Letter {
             std::str::from_utf8(date).map_err(|_| Error::invalid("invalid mail date"))?
         };
         let date = fori_repo::parse_date(date)?;
-        let author = [name, b" <", email, b"> ", date.as_bytes()].concat();
+        let author = (!missing).then(|| [name, b" <", email, b"> ", date.as_bytes()].concat());
         let mut message = title;
         if !message.is_empty() {
             message.push(b'\n');
@@ -127,7 +164,8 @@ impl Letter {
             message.extend_from_slice(text);
             message.push(b'\n');
         }
-        let mut letter = Self { info, message, author, script, committer_date: opts.committer_date };
+        let mut letter =
+            Self { info, empty_input: raw.is_empty(), message, author, script, committer_date: opts.committer_date };
         if opts.signoff {
             letter.signoff(config)?;
         }
@@ -157,8 +195,9 @@ mod tests {
             b"topic\n\nAuthor: A <a@example.com>\nDate: @1234567890 -0700\n\nbody\n".as_slice(),
             b"# HG changeset patch\n# User A <a@example.com>\n# Date 1234567890 25200\ntopic\n\nbody\n",
         ] {
-            let letter = parse(convert(data, b"")?.ok_or_else(|| Error::invalid("expected alternate format"))?)?;
-            assert_eq!(letter.author, b"A <a@example.com> 1234567890 -0700");
+            let format = detect(data).ok_or_else(|| Error::invalid("expected alternate format"))?;
+            let letter = parse(convert(data, format)?)?;
+            assert_eq!(letter.author.as_deref(), Some(b"A <a@example.com> 1234567890 -0700".as_slice()));
             assert_eq!(letter.message, b"topic\n\nbody\n");
         }
         Ok(())
@@ -167,7 +206,7 @@ mod tests {
     fn recovers_mail_author_and_body() -> Result<()> {
         let mail=b"From abc Mon Sep 17 00:00:00 2001\nFrom: O'Neil <o@host>\nDate: Fri, 13 Feb 2009 23:31:30 +0000\nSubject: [PATCH 01/20] title\n\nbody\n\n---\n+one\n";
         let letter = parse(mail.to_vec())?;
-        assert_eq!(letter.author, b"O'Neil <o@host> 1234567890 +0000");
+        assert_eq!(letter.author.as_deref(), Some(b"O'Neil <o@host> 1234567890 +0000".as_slice()));
         assert_eq!(letter.message, b"title\n\nbody\n");
         assert!(letter.script.starts_with(b"GIT_AUTHOR_NAME='O'\\''Neil'\n"));
         let mut seed = 4317u32;

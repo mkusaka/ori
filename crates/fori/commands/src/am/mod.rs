@@ -132,13 +132,19 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
                 opts.empty = value;
                 continue;
             }
+            b"--no-patch-format" => {
+                opts.format = b"";
+                continue;
+            }
             s if s.starts_with(b"--patch-format=") || s == b"--patch-format" => {
                 let Some(value) = s.strip_prefix(b"--patch-format=").or_else(|| args.next().map(|s| s.as_bytes()))
                 else {
+                    eprintln!("error: option `patch-format' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
                 if !matches!(value, b"mbox" | b"mboxrd" | b"stgit" | b"stgit-series" | b"hg") {
-                    return Err(Error::unsupported("am patch format"));
+                    eprintln!("error: invalid value for '--patch-format': '{}'", String::from_utf8_lossy(value));
+                    return Ok(ExitStatus::Usage);
                 }
                 opts.format = value;
                 continue;
@@ -242,7 +248,9 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
     let files = opts.files.as_slice();
     let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
     let mut letters = Vec::new();
-    let mut append = |raw| -> Result<()> {
+    let mut converted = crate::bounded::Budget::new(MAIL_BYTES);
+    let mut append = |raw: Vec<u8>| -> Result<()> {
+        converted.charge(raw.len())?;
         if letters.len() >= MAX_LETTERS {
             return Err(Error::invalid("too many am letters"));
         }
@@ -253,13 +261,31 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
     let stdin = OsString::from("-");
     let default = [&stdin];
     let inputs = if files.is_empty() { &default[..] } else { files };
-    for (index, &file) in inputs.iter().enumerate() {
+    let split_error = || Error::invalid("Failed to split patches.");
+    let series_error = || {
+        eprintln!("error: Only one StGIT patch series can be applied at once");
+        split_error()
+    };
+    let mut format = opts.format;
+    if format == b"stgit-series" && files.len() != 1 {
+        return Err(series_error());
+    }
+    for &file in inputs {
         let data;
         if file == "-" {
+            if format.is_empty() {
+                format = b"mbox";
+            }
+            if format == b"stgit-series" {
+                return Err(Error::invalid("expected a named StGit series file"));
+            }
             data = budget.stdin()?;
         } else {
             let path = ctx.cwd.join(file);
-            if path.is_dir() {
+            if path.is_dir() && matches!(format, b"" | b"mbox" | b"mboxrd") {
+                if format.is_empty() {
+                    format = b"mbox";
+                }
                 if !mail::maildir(&ctx.cwd, std::path::Path::new(file), |input, entry, size, verify| {
                     use std::io::Read;
                     budget.charge(usize::try_from(size).map_err(|_| Error::invalid("mail too large"))?)?;
@@ -269,7 +295,7 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
                         return Err(Error::invalid("Maildir message changed"));
                     }
                     verify()?;
-                    for raw in mail::messages(&bytes, opts.keep_cr, opts.format == b"mboxrd", true) {
+                    for raw in mail::messages(&bytes, opts.keep_cr, format == b"mboxrd", true) {
                         append(raw)?;
                     }
                     Ok(())
@@ -279,23 +305,40 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
                 }
                 continue;
             }
-            data = budget.file(&path)?;
-            if data.trim_ascii().is_empty() {
-                if index == 0 && opts.format.is_empty() {
-                    return Ok(None);
+            data = budget.file(&path).map_err(|err| {
+                let Reason::Io { source, .. } = err.reason() else { return err };
+                if !err.is_not_found() {
+                    return err;
                 }
+                let text = source.to_string();
+                let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+                let name = file.to_string_lossy();
+                let message = format!("could not open '{name}' for reading: {reason}");
+                if format.is_empty() {
+                    return Error::invalid(message);
+                }
+                if matches!(format, b"mbox" | b"mboxrd") {
+                    eprintln!("error: cannot stat {name}: {reason}");
+                } else {
+                    eprintln!("error: {message}");
+                }
+                split_error()
+            })?;
+            if format.is_empty() {
+                let Some(detected) = letter::detect(&data) else { return Ok(None) };
+                format = detected;
+            }
+            if matches!(format, b"mbox" | b"mboxrd") && data.trim_ascii().is_empty() {
                 let name = file.to_string_lossy();
                 eprintln!("error: empty mbox: '{name}'\nerror: cannot split patches from {name}");
                 return Err(Error::invalid("Failed to split patches."));
             }
         }
-        if opts.format == b"stgit-series"
-            || opts.format.is_empty() && data.starts_with(b"# This series applies on GIT commit")
-        {
+        if format == b"stgit-series" {
             use rustix::fs::{Mode, OFlags, openat};
             use std::io::Read;
-            if files.len() != 1 || file == "-" {
-                return Err(Error::invalid("expected a single StGit series file"));
+            if files.len() != 1 {
+                return Err(series_error());
             }
             let path = ctx.cwd.join(file);
             let dir = path.parent().ok_or_else(|| Error::invalid("missing series directory"))?;
@@ -324,16 +367,21 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
                 if patch.len() != size {
                     return Err(Error::invalid("series patch changed"));
                 }
-                append(letter::convert(&patch, b"stgit")?.ok_or_else(|| Error::invalid("invalid series patch"))?)?;
+                append(letter::convert(&patch, b"stgit")?)?;
             }
             if letters.is_empty() {
                 return Err(Error::invalid("empty StGit series"));
             }
             break;
-        } else if let Some(converted) = letter::convert(&data, opts.format)? {
-            append(converted)?;
+        } else if matches!(format, b"stgit" | b"hg") {
+            let raw = letter::convert(&data, format).map_err(|err| {
+                let Reason::Invalid(reason) = err.reason() else { return err };
+                eprintln!("error: {reason}\nerror: could not parse patch '{}'", file.to_string_lossy());
+                split_error()
+            })?;
+            append(raw)?;
         } else {
-            for message in mail::messages(&data, opts.keep_cr, opts.format == b"mboxrd", false) {
+            for message in mail::messages(&data, opts.keep_cr, format == b"mboxrd", false) {
                 append(message)?;
             }
         }
@@ -563,7 +611,7 @@ fn execute<'a, H: HashKind>(
         let retry = n == 0 && opts.action == Action::Retry;
         let patch = if n == 0 && matches!(opts.action, Action::Continue | Action::AllowEmpty) {
             Step::Resume
-        } else if letter.author.starts_with(b"Mail System Internal Data <") {
+        } else if letter.author.as_ref().is_some_and(|a| a.starts_with(b"Mail System Internal Data <")) {
             Step::FolderMetadata
         } else if letter.info.invalid_subject {
             Step::Empty
@@ -1154,9 +1202,10 @@ impl<H: HashKind> Session<'_, H> {
                 ctx.line(b"No changes - recorded it as an empty commit.")?;
             }
         }
+        let author = letter.author.as_deref().ok_or_else(|| Error::invalid("empty ident name (for <>) not allowed"))?;
         let mut committer = ctx.repo.config.committer()?;
         if letter.committer_date {
-            let date = crate::pretty::Person::parse(&letter.author, b"").date;
+            let date = crate::pretty::Person::parse(author, b"").date;
             committer.truncate(committer.len() - crate::pretty::Person::parse(&committer, b"").date.len());
             committer.extend_from_slice(date);
         }
@@ -1165,7 +1214,7 @@ impl<H: HashKind> Session<'_, H> {
             return Err(Error::invalid("failed to write commit object"));
         }
         let encoding = ctx.repo.config.get("i18n.commitencoding").filter(|s| mail::latin1(s));
-        let mut bytes = fori_history::Commit::prefix(tree, self.head.iter().copied(), &letter.author, &committer);
+        let mut bytes = fori_history::Commit::prefix(tree, self.head.iter().copied(), author, &committer);
         if let Some(label) = encoding {
             bytes.extend_from_slice(b"\nencoding ");
             bytes.extend_from_slice(label);

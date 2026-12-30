@@ -494,6 +494,121 @@ def series(r):
     yield step('am', data=mail)
 
 
+AM_EDIT = b'diff --git a/p b/p\n--- a/p\n+++ b/p\n@@ -1 +1 @@\n-base\n+changed\n'
+AM_AUTHOR = b'Author: A <a@example.org>\nDate: Fri, 13 Feb 2009 23:31:30 +0000\n'
+AM_HG = b'# User A <a@example.org>\n# Date 1234567890 25200\n# Node ID abc\n'
+
+
+def foreign_base(r):
+    r.write('p', b'base\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'base')
+    return AM_EDIT.replace(b'-base\n+changed', b'-changed\n+last')
+
+
+def am_stgit_headers(r):
+    second = foreign_base(r)
+    r.write('one', b'\narea: first\n\n' + AM_AUTHOR.replace(b'Author: ', b'Author:') + b'\nbody\n\n' + AM_EDIT)
+    r.write('two', AM_AUTHOR + b'\nsecond\n \nnext body\n\n' + second)
+    yield step('am', '--patch-format=mbox', '--no-patch-format', 'one', 'two')
+    yield step('cat-file', 'commit', 'HEAD^')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
+def am_stgit_series(r):
+    second = foreign_base(r)
+    r.write('stack/series', b'# This series applies on GIT commit base\nfirst\n# more\nsub/second\n')
+    r.write('stack/first', AM_AUTHOR + b'\nfirst\n\nBody\n\n' + AM_EDIT)
+    r.write('stack/sub/second', b'second\n\n' + AM_AUTHOR + b'Body\n\n' + second)
+    yield step('am', 'stack/series')
+    yield step('cat-file', 'commit', 'HEAD')
+    yield step('show', ':p')
+
+
+def am_stgit_date(r):
+    foreign_base(r)
+    author, date = AM_AUTHOR.splitlines(keepends=True)
+    r.write('in', b'first\n\n' + date + b'\n' + author + b'\nbody\n\n' + AM_EDIT)
+    yield step('am', 'in')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
+def am_hg_series(r):
+    second = foreign_base(r)
+    r.write('one', b'# HG changeset patch\n' + AM_HG + b'first\ncontinued\n\nBody\n\n' + AM_EDIT)
+    r.write('two', AM_HG.replace(b'25200', b'-19800') + b'second\n\n' + second)
+    yield step('am', 'one', 'two')
+    yield step('cat-file', 'commit', 'HEAD^')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
+def am_hg_recovery(r):
+    foreign_base(r)
+    mail = AM_HG + b'subject\ncontinued\n\nbody\n\n' + AM_EDIT.replace(b'-base', b'-wrong')
+    yield step('am', '--patch-format=hg', data=mail)
+    yield step('am', '--show-current-patch=raw')
+    yield step('am', '--show-current-patch=diff')
+    r.write('p', b'resolved\n')
+    r.setup('add', 'p')
+    yield step('am', '--continue')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
+def am_stdin_format(r):
+    foreign_base(r)
+    for fmt, mail in [('stgit', b'first\n\n' + AM_AUTHOR), ('hg', b'# HG changeset patch\n' + AM_HG + b'first\n')]:
+        data = mail + b'\nbody\n\n' + AM_EDIT
+        yield step('am', data=data)
+        yield step('show', ':p')
+        yield step('am', '--show-current-patch=raw')
+        yield step('am', '--abort')
+        yield step('am', '--patch-format', fmt, data=data)
+        r.setup('reset', '--hard', 'HEAD^')
+
+
+def am_detect_errors(r):
+    foreign_base(r)
+    yield step('am', 'missing')
+    yield step('am', '--patch-format=mbox', 'missing')
+    yield step('am', '--patch-format=hg', 'missing')
+    yield step('am', '--patch-format=unknown')
+    yield step('am', '--patch-format')
+    yield step('am', '--patch-format=stgit-series')
+    yield step('am', '--patch-format=stgit-series', 'a', 'b')
+    for prefix in (b'', b'X-Header: value\nbroken\n\n', b'not a message\n'):
+        r.write('in', prefix + AM_EDIT)
+        yield step('am', 'in')
+    r.write('in', b'X-Header: value\n folded\nFrom: A <a@example.org>\nSubject: first\n' +
+            AM_AUTHOR.splitlines(keepends=True)[1] + b'\n' + AM_EDIT)
+    yield step('am', 'in')
+
+
+def am_hg_dates(r):
+    second = foreign_base(r)
+    r.write('one', b'# HG changeset patch\n' + AM_HG + b'first\n\n' + AM_EDIT)
+    for date in (b'bad', b'1234567890', b'1234567890.0 0', b'1234567890 bad', b'1234567890 60s'):
+        r.write('two', AM_HG.replace(b'1234567890 25200', date) + b'second\n\n' + second)
+        yield step('am', 'one', 'two')
+    yield step('show', ':p')
+
+
+def am_folded_headers(r):
+    foreign_base(r)
+    data = (b'From: A <a@example.org>\nSubject: first\n folded\nDate: Fri, 13 Feb 2009 23:31:30 +0000\n'
+            b'\t\n\n\t\nBody\n\n' + AM_EDIT.replace(b'-base', b'-wrong'))
+    yield step('mailinfo', 'msg', 'patch', data=data)
+    yield step('am', data=data)
+    yield step('am', '--show-current-patch=raw')
+    yield step('am', '--abort')
+
+
+def am_empty_conversion(r):
+    foreign_base(r)
+    for fmt, data in [('stgit', b' \n\n'), ('hg', b'# HG changeset patch\n')]:
+        yield step('am', '--patch-format=' + fmt, data=data)
+        yield step('am', '--abort')
+
+
 def am_no_letters(r):
     yield step('am', data=b'')
     assert (r.root / '.git/index').is_file()
@@ -3415,6 +3530,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,
          'patches.am-no-letters': am_no_letters,
+         'patches.am-stgit-headers': am_stgit_headers,
+         'patches.am-stgit-series': am_stgit_series,
+         'patches.am-stgit-date': am_stgit_date,
+         'patches.am-hg-series': am_hg_series,
+         'patches.am-hg-recovery': am_hg_recovery,
+         'patches.am-hg-dates': am_hg_dates,
+         'patches.am-stdin-format': am_stdin_format,
+         'patches.am-detect-errors': am_detect_errors,
+         'patches.am-empty-conversion': am_empty_conversion,
+         'patches.am-folded-headers': am_folded_headers,
          'patches.am-empty-dirty': am_empty_dirty,
          'patches.am-maildir-member': am_maildir_member,
          'patches.am-bare-member': am_bare_member,
