@@ -96,6 +96,13 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             pos
         };
         let mut capacity = if scan { SCAN } else { PAGE };
+        let distant_scan = scan
+            && w.previous
+                .as_ref()
+                .is_some_and(|(other, bytes)| bytes.len() > PAGE && other.abs_diff(start) > (2 * SCAN) as u64);
+        // A jump between disjoint promoted spans can alternate indefinitely.
+        // Reuse the second slot unless it already serves a distant scan.
+        let keep_jump = scan && promoted && !sequential && !backward && !distant_scan;
         if backward && small_tail {
             // The whole pack fits. Keep the tail and read only its missing prefix.
             capacity = w.start as usize;
@@ -106,13 +113,9 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             start = SCAN as u64;
             capacity = self.region.end as usize - SCAN;
             w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
-        } else if scan && !keep_scan {
+        } else if scan && !keep_scan && !keep_jump {
             // Advancing one stream need not evict a distant second stream.
-            if !w
-                .previous
-                .as_ref()
-                .is_some_and(|(other, bytes)| bytes.len() > PAGE && other.abs_diff(start) > (2 * SCAN) as u64)
-            {
+            if !distant_scan {
                 w.previous = None;
             }
         } else if keep_scan
@@ -305,6 +308,76 @@ fn independent_streams_advance_without_evicting_each_other() -> io::Result<()> {
     }
     assert_eq!((window.start, window.bytes.len()), (370_000, 65536));
     assert_eq!(window.previous.as_ref().map(|(start, bytes)| (*start, bytes.len())), Some((69_800, 65536)));
+    Ok(())
+}
+
+#[test]
+fn nearby_disjoint_scans_do_not_reload_each_other() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 600_000;
+    let left = 80_000;
+    for distance in [65536 + 4096, 100_000, 2 * 65536] {
+        let right = left + distance;
+        let mut window = Window::<Sha1>::default();
+        for pos in [left - 4096, left, right, left + 7, right + 19, left + 65_500, right] {
+            let mut expected = [0; 32];
+            let mut actual = [0; 32];
+            file.read_exact_at(&mut expected, pos)?;
+            window.cursor(Id::null(), Region { file: &file, pos, end }).read_exact(&mut actual)?;
+            assert_eq!(actual, expected);
+            if pos > left {
+                let (active, other) = if pos >= right { (right, left) } else { (left, right) };
+                assert_eq!((window.start, window.bytes.len()), (active, 65536));
+                assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((other, 65536)));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disjoint_jumps_keep_distant_scans_and_plain_streams_use_one_slot() -> io::Result<()> {
+    use fori_core::Sha1;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 700_000;
+    let mut window = Window::<Sha1>::default();
+    for pos in [12, 4200, 69736, 139367] {
+        window.cursor(Id::null(), Region { file: &file, pos, end }).fill_buf()?;
+        // Exact continuation and a gap one byte short of a page are scans.
+        assert!(window.previous.is_none());
+    }
+    for pos in [500_000, 504_000, 600_000] {
+        window.cursor(Id::null(), Region { file: &file, pos, end }).fill_buf()?;
+        assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((139367, 65536)));
+    }
+    assert_eq!((window.start, window.bytes.len()), (600_000, 65536));
+    Ok(())
+}
+
+#[test]
+fn a_backward_jump_keeps_the_clipped_scan_until_the_pack_changes() -> io::Result<()> {
+    use fori_core::Sha256;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = 220_000;
+    let mut window = Window::<Sha256>::default();
+    for pos in [175_904, 180_000, 80_000, 219_990] {
+        let mut expected = [0; 10];
+        file.read_exact_at(&mut expected, pos)?;
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+        assert_eq!(cursor.fill_buf()?.first_chunk(), Some(&expected));
+    }
+    assert_eq!((window.start, window.bytes.len()), (180_000, 40_000));
+    assert_eq!(window.previous.as_ref().map(|(p, b)| (*p, b.len())), Some((80_000, 65536)));
+    let pack = Id::from_bytes(&[1; 32]).ok_or(io::ErrorKind::InvalidData)?;
+    let mut cursor = window.cursor(pack, Region { file: &file, pos: 80_000, end: 80_001 });
+    assert_eq!(cursor.fill_buf()?.len(), 1);
+    assert!(window.previous.is_none());
     Ok(())
 }
 
