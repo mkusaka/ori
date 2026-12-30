@@ -52,6 +52,9 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         line.clear();
         input.by_ref().take(131073).read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))?;
         if line.is_empty() || line == b"\n" {
+            if let Some((_, listing)) = refs {
+                listing.finish().map_err(transfer::transport_error)?;
+            }
             return Ok(ExitStatus::Success);
         }
         if line.len() > 131072 || line.pop() != Some(b'\n') || line.iter().any(u8::is_ascii_control) {
@@ -81,42 +84,32 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let push = line == b"list for-push";
             let list = push || line == b"list";
             // Only the last service is cached. Never reuse receiver refs for upload negotiation.
-            if refs.as_ref().is_some_and(|(previous, _)| *previous != push) {
-                refs = None;
+            if let Some((_, previous)) = refs.take_if(|(previous, _)| *previous != push) {
+                previous.finish().map_err(transfer::transport_error)?;
             }
-            if refs.is_none() && (list || !matches!(version, fori_net::process::Version::V2)) {
+            let listing = if let Some((_, listing)) = refs.take() {
+                listing
+            } else {
                 let settings = transfer::http::authenticated(config, cwd, url)?;
                 let target = transfer::anonymize(url);
-                let discovered = if push {
+                if push {
                     settings.list_for_push(cwd, &target, version, normal_ref)
                 } else {
                     settings.list_refs(cwd, &target, version)
                 }
-                .map_err(transfer::transport_error)?;
-                refs = Some((push, discovered));
-            }
-            let (_, listing) = refs.get_or_insert_default();
+                .map_err(transfer::transport_error)?
+            };
             if list {
                 listing.write(out, object_format).map_err(output_error)?;
-            } else {
-                if !listing.legacy() {
-                    if !matches!(version, fori_net::process::Version::V2) {
-                        return Err(Error::invalid("unexpected protocol version"));
-                    }
-                    let settings = transfer::http::authenticated(config, cwd, url)?;
-                    let target = transfer::anonymize(url);
-                    let connected = if line.ends_with(b"git-upload-archive") {
-                        settings.stateless_archive(cwd, &target, &mut input, out, listing)
-                    } else {
-                        settings.stateless_connect(cwd, &target, &mut input, out, listing)
-                    }
-                    .map_err(transfer::transport_error)?;
-                    if connected {
-                        return Ok(ExitStatus::Success);
-                    }
-                }
+            } else if listing.legacy() {
                 out.write_all(b"fallback\n").map_err(output_error)?;
+            } else {
+                listing
+                    .connect(line.ends_with(b"git-upload-archive"), &mut input, out)
+                    .map_err(transfer::transport_error)?;
+                return Ok(ExitStatus::Success);
             }
+            refs = Some((push, listing));
         } else {
             // Bind each operation to the explicit command-line URL. A line
             // read from stdin cannot select another host or replace a file.
@@ -127,6 +120,9 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 .ok_or_else(|| Error::invalid("expected get <same-url> <filename>"))?;
             if name.is_empty() || name.contains(&b'/') || matches!(name, b"." | b"..") {
                 return Err(Error::invalid("expected a filename in the current directory"));
+            }
+            if let Some((_, listing)) = refs.take() {
+                listing.finish().map_err(transfer::transport_error)?;
             }
             let file = cwd.join(OsStr::from_bytes(name));
             let options = transfer::http::authenticated(config, cwd, url)?;

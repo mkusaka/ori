@@ -38,6 +38,7 @@ struct Request {
 pub struct HttpRefs {
     format: Option<fori_core::Format>,
     lines: Vec<u8>,
+    pending: Option<(Channel, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,6 +59,39 @@ impl HttpRefs {
 
     pub fn legacy(&self) -> bool {
         self.format.is_some()
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        if let Some((channel, _)) = self.pending {
+            channel.finish()?;
+        }
+        Ok(())
+    }
+
+    /// The private service selector is separate from the caller's packet stream.
+    pub fn connect(self, archive: bool, input: &mut impl BufRead, out: &mut dyn Write) -> io::Result<()> {
+        let Some((mut channel, greeting)) = self.pending else {
+            return Err(crate::invalid("expected protocol v2 discovery"));
+        };
+        out.write_all(if archive { b"\n" } else { &greeting })?;
+        drop(greeting);
+        out.flush()?;
+        if !archive && input.fill_buf()?.is_empty() {
+            return channel.finish();
+        }
+        let Channel::Stateless(response, _) = &mut channel else {
+            return Err(crate::invalid("expected HTTP response"));
+        };
+        response.get_mut().inner_mut().input.write_all(&[if archive { 3 } else { 0 }])?;
+        if archive {
+            let mut channel = channel.streaming_pack();
+            channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
+            archive_packets(&mut channel, out, false)?;
+            channel.finish()?;
+            out.write_all(b"0002")?;
+            return out.flush();
+        }
+        channel.relay_requests(input, out)
     }
 
     fn record<H: fori_core::HashKind>(
@@ -160,7 +194,7 @@ fn discover_refs(
         Packet::Data(line) if line.iter().position(|&b| b == b' ') == Some(64) => Format::Sha256,
         _ => Format::Sha1,
     };
-    let mut refs = HttpRefs { format: Some(format), lines: Vec::new() };
+    let mut refs = HttpRefs { format: Some(format), ..HttpRefs::default() };
     let mut caps = super::Capabilities::default();
     let mut stage = ListingStage::First;
     while let Packet::Data(line) = packet {
@@ -256,9 +290,20 @@ fn pack_packets(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Resul
 
 impl crate::http_settings::Settings {
     pub fn list_refs(self, cwd: &Path, url: &[u8], version: Version) -> io::Result<HttpRefs> {
-        let mut channel = Channel::http(cwd, url, version, false, self)?;
-        let refs = discovery(Reader::new(&mut channel), &mut io::sink())?;
-        channel.finish()?;
+        let service = if matches!(version, Version::V2) { 4 } else { 0 };
+        let mut channel = Channel::start(cwd, url, version, service, self)?;
+        let mut greeting = Vec::new();
+        let mut refs = discovery(Reader::new(&mut channel), &mut greeting)?;
+        if channel.read(&mut [0])? != 0 {
+            return Err(crate::invalid("trailing HTTP response data"));
+        }
+        if refs.legacy() {
+            channel.finish()?;
+        } else if service == 4 {
+            refs.pending = Some((channel, greeting));
+        } else {
+            return Err(crate::invalid("unexpected protocol version"));
+        }
         Ok(refs)
     }
 
@@ -282,64 +327,31 @@ impl crate::http_settings::Settings {
         }
         Ok(refs)
     }
+}
 
-    fn discover_service(
-        self,
-        cwd: &Path,
-        url: &[u8],
-        service: u8,
-        out: &mut dyn Write,
-        fallback: &mut HttpRefs,
-    ) -> io::Result<Option<Channel>> {
-        let mut channel = Channel::start(cwd, url, Version::V2, service, self)?;
-        let refs = discovery(Reader::new(&mut channel), out)?;
-        if channel.read(&mut [0])? != 0 {
-            return Err(crate::invalid("trailing HTTP response data"));
-        }
-        if refs.legacy() {
-            channel.finish()?;
-            *fallback = refs;
-            return Ok(None);
-        }
-        Ok(Some(channel))
-    }
-
-    /// False returns control to the helper command loop for legacy discovery.
-    pub fn stateless_connect(
-        self,
-        cwd: &Path,
-        url: &[u8],
-        input: &mut impl BufRead,
-        out: &mut dyn Write,
-        fallback: &mut HttpRefs,
-    ) -> io::Result<bool> {
-        let Some(mut channel) = self.discover_service(cwd, url, 0, out, fallback)? else { return Ok(false) };
-        out.flush()?;
+impl Channel {
+    fn relay_requests(mut self, input: &mut impl BufRead, out: &mut dyn Write) -> io::Result<()> {
         while !input.fill_buf()?.is_empty() {
             let mut request = Request::default();
-            channel.send(|body| {
+            self.send(|body| {
                 request = relay(Reader::new(input.by_ref().take(64 << 20)), body)?;
                 Ok(())
             })?;
-            let Channel::Stateless(response, _) = &mut channel else {
+            let Channel::Stateless(response, _) = &mut self else {
                 return Err(crate::invalid("expected HTTP response"));
             };
             reply(response, out, request)?;
-            if channel.read(&mut [0])? != 0 {
+            if self.read(&mut [0])? != 0 {
                 return Err(crate::invalid("trailing HTTP response data"));
             }
             out.write_all(b"0002")?;
             out.flush()?;
         }
-        channel.finish()?;
-        Ok(true)
+        self.finish()
     }
+}
 
-    /// The v2 capability listing belongs to upload-pack, not to the archive client.
-    fn archive_channel(self, cwd: &Path, url: &[u8], fallback: &mut HttpRefs) -> io::Result<Option<Channel>> {
-        Ok(self.discover_service(cwd, url, 3, &mut io::sink(), fallback)?.map(Channel::streaming_pack))
-    }
-
+impl crate::http_settings::Settings {
     pub fn archive<T>(
         self,
         cwd: &Path,
@@ -347,33 +359,20 @@ impl crate::http_settings::Settings {
         request: &[u8],
         receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut channel = self
-            .archive_channel(cwd, url, &mut HttpRefs::default())?
-            .ok_or_else(|| unsupported("stateless-connect requires protocol v2"))?;
+        let mut channel = Channel::start(cwd, url, Version::V2, 3, self)?;
+        let refs = discovery(Reader::new(&mut channel), &mut io::sink())?;
+        if channel.read(&mut [0])? != 0 {
+            return Err(crate::invalid("trailing HTTP response data"));
+        }
+        if refs.legacy() {
+            channel.finish()?;
+            return Err(unsupported("stateless-connect requires protocol v2"));
+        }
+        let mut channel = channel.streaming_pack();
         channel.send(|body| body.write_all(request))?;
         let result = receive(&mut channel)?;
         channel.finish()?;
         Ok(result)
-    }
-
-    /// Unlike upload-pack there is one request, then ACK/flush and sidebands/flush.
-    pub fn stateless_archive(
-        self,
-        cwd: &Path,
-        url: &[u8],
-        input: &mut impl BufRead,
-        out: &mut dyn Write,
-        fallback: &mut HttpRefs,
-    ) -> io::Result<bool> {
-        let Some(mut channel) = self.archive_channel(cwd, url, fallback)? else { return Ok(false) };
-        out.write_all(b"\n")?;
-        out.flush()?;
-        channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
-        archive_packets(&mut channel, out, false)?;
-        channel.finish()?;
-        out.write_all(b"0002")?;
-        out.flush()?;
-        Ok(true)
     }
 
     /// Download a single resource without service discovery or a Git preamble.

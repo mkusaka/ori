@@ -210,6 +210,15 @@ impl Rpc {
         Ok(Self { client, target, prefix, body, speed })
     }
 
+    /// Archive uses the same discovery, effective repository and authenticated client.
+    pub fn into_archive(mut self) -> io::Result<Self> {
+        let target = self.target.to_string();
+        let base = target.strip_suffix("/git-upload-pack").ok_or_else(|| invalid("expected upload discovery"))?;
+        self.target = format!("{base}/git-upload-archive").parse().map_err(io::Error::other)?;
+        self.client = self.client.smart(Service::Archive, Protocol::V2);
+        Ok(self)
+    }
+
     pub fn finish(self) -> io::Result<()> {
         block_on(self.client.save_cookies())
     }

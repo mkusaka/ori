@@ -20,11 +20,19 @@ class Peer(BaseHTTPRequestHandler):
     def respond(self, kind, data):
         self.send_response(200)
         self.send_header('Content-Type', 'application/x-git-'+self.server.service+'-'+kind)
+        if kind == 'advertisement' and getattr(self.server, 'redirects', 0):
+            self.send_header('Set-Cookie', 'route=fixture; Path=/repo')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == '/alias/info/refs?service=git-upload-pack':
+            self.server.redirects += 1
+            self.send_response(301)
+            self.send_header('Location', '/repo/info/refs?service=git-upload-pack')
+            self.end_headers()
+            return
         assert self.path == '/repo/info/refs?service=git-upload-pack'
         self.server.service = 'upload-pack'
         self.server.discoveries += 1
@@ -34,6 +42,9 @@ class Peer(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path in ('/repo/git-upload-pack', '/repo/git-upload-archive')
         self.server.service = self.path.split('git-')[-1]
+        if self.server.redirects:
+            assert self.headers.get('Cookie') == 'route=fixture'
+        self.server.posts.append((self.path, self.headers.get('Content-Type'), self.headers.get('Accept')))
         body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.seen.append(body)
         self.respond('result', self.server.replies[len(self.server.seen)-1])
@@ -196,18 +207,28 @@ def check(root, tool, peer):
 
     def run(client, name, rounds, bad=False):
         peer.advert = adv
+        peer.discoveries = 0
+        peer.redirects = 0
+        peer.posts = []
         peer.seen = []
         peer.replies = [answer for _, answer in rounds]
         is_archive = name.startswith('archive')
         service = b'git-upload-archive' if is_archive else b'git-upload-pack'
-        intro = b'\n'+(b'' if is_archive else adv)
+        cached = 'cached' in name
+        redirected = 'redirect' in name
+        target = url.replace('/repo', '/alias') if redirected else url
+        prefix = b'list\noption object-format true\nlist\n' if cached else b''
+        intro = (b'\nok\n\n' if cached else b'')+b'\n'+(b'' if is_archive else adv)
         trace = root/(name+'.trace')
         settings = dict(env, GIT_TRACE_PACKET=str(trace)) if client != git else env
-        with sp.Popen([client, '-c', 'protocol.version=2', 'remote-http', 'origin', url],
+        options = ['-c', 'http.cookieFile=routes'] if redirected else []
+        if redirected:
+            (root/'routes').write_bytes(b'')
+        with sp.Popen([client, '-c', 'protocol.version=2', *options, 'remote-http', 'origin', target],
                       stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, cwd=root, env=settings) as proc:
             try:
                 # Wait for the helper to switch from line input to the packet stream.
-                proc.stdin.write(b'stateless-connect '+service+b'\n')
+                proc.stdin.write(prefix+b'stateless-connect '+service+b'\n')
                 proc.stdin.flush()
                 received = bytearray()
                 while len(received) < len(intro):
@@ -220,7 +241,10 @@ def check(root, tool, peer):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+        assert peer.discoveries == 1 and peer.redirects == int(redirected), (name, peer.discoveries, peer.redirects)
         assert peer.seen == [req for req, _ in rounds], (name, peer.seen, err[:120])
+        media = 'application/x-'+service.decode()
+        assert peer.posts == [('/repo/'+service.decode(), media+'-request', media+'-result')]*len(rounds), peer.posts
         if bad:
             assert proc.returncode != 0 and not output.endswith(b'0002'), (name, proc.returncode, output[-24:])
         else:
@@ -240,15 +264,66 @@ def check(root, tool, peer):
         ('rounds', [(listing, refs), (negotiate, nak), (negotiate, ready+head+stream)]),
         ('repeat', [(banded+done, head+stream), (listing, refs)]),
         ('archive', [(archive, ack+stream)]),
+        ('cached-empty', []),
+        ('cached-list', [(listing, refs)]),
+        ('cached-rounds', [(listing, refs), (negotiate, nak), (negotiate, ready+head+stream)]),
+        ('archive-cached', [(archive, ack+stream)]),
+        ('cached-redirect', [(listing, refs)]),
+        ('archive-cached-redirect', [(archive, ack+stream)]),
     ]:
         assert run(git, name, rounds) == run(tool, name, rounds)
         print(name, 'paired', flush=True)
     if tool == git:
         return
+    peer.redirects = 0
+    # No v2 greeting or acceptance line may escape before a complete HTTP entity.
+    for broken in [adv[:-1], adv+b'0000', adv[:-4]+b'0002', adv[:-4]+pkt(b'bad key\n')+b'0000']:
+        peer.advert = broken
+        for request in (b'list', b'stateless-connect git-upload-pack', b'stateless-connect git-upload-archive'):
+            peer.discoveries = 0
+            peer.seen = []
+            result = sp.run([tool, 'remote-http', 'origin', url], input=request+b'\n', env=env, cwd=root,
+                            capture_output=True, timeout=15)
+            assert peer.discoveries == 1 and not peer.seen, request
+            assert result.returncode and not result.stdout, (request, result.stdout[:80])
+    print('incomplete or malformed discoveries refused before acceptance')
+
+    # Service 4 is private IPC: one selector, not a prefix of a Git packet or another service number.
+    peer.advert = adv
+    address = url.encode()
+    header = bytes([4, 2, 0]) + (1 << 20).to_bytes(8, 'big') + bytes(16+3+16)
+    header += len(address).to_bytes(4, 'big')+address+bytes(4)
+    for suffix in (b'', b'\x01', b'\x02', b'\x04', b'\xff', b'\x00', b'\x03', b'\x03\x00\x00'):
+        peer.discoveries = 0
+        peer.seen = []
+        result = sp.run([tool.with_name('fori-http')], input=header+suffix, capture_output=True,
+                        env=env, cwd=root, timeout=15)
+        assert peer.discoveries == 1 and not peer.seen and result.stdout.startswith(b'\0'), suffix
+        assert (result.returncode == 0) == (not suffix), (suffix, result.returncode, result.stderr[:80])
+    print('discovery EOF accepted; invalid selectors and truncated requests refused without POST')
+
+    # A list is not the end of the worker session. Propagate late persistence errors
+    # before reporting success or starting a different service.
+    jar = root/'jar'
+    lock = root/'jar.lock'
+    jar.write_bytes(b'# existing\n')
+    command = [tool, '-c', 'http.cookieFile=jar', '-c', 'http.saveCookies=true', 'remote-http', 'origin', url]
+    for end in (b'', b'\n', b'list for-push\n', b'get '+url.encode()+b' file\n'):
+        peer.discoveries = 0
+        lock.write_bytes(b'peer')
+        result = sp.run(command, input=b'list\n'+end, capture_output=True, env=env, cwd=root, timeout=15)
+        assert result.returncode != 0 and result.stdout == b'\n', (end, result.returncode, result.stderr[:80])
+        assert peer.discoveries == 1 and not peer.seen and not (root/'file').exists()
+        assert jar.read_bytes() == b'# existing\n' and lock.read_bytes() == b'peer'
+        lock.unlink()
+    result = sp.run(command, input=b'list\n\n', capture_output=True, env=env, cwd=root, timeout=15)
+    assert result.returncode == 0 and jar.read_bytes().startswith(b'# Netscape') and not lock.exists()
+    print('four pending worker failures preserved peer lock; save retry passed')
     for name, body in [('cut', head+stream[:-1]), ('early-end', head+b'0002'),
                        ('trailing', head+stream+b'0000'), ('bad-band', head+pkt(b'\x04fixture-fatal')+b'0000'),
                        ('delimiter', head+b'0001'+stream), ('archive-bad', ack+pkt(b'\x04bad')+b'0000'),
-                       ('archive-cut', ack+stream[:-1]), ('archive-extra', ack+stream+b'0000')]:
+                       ('archive-cut', ack+stream[:-1]), ('archive-extra', ack+stream+b'0000'),
+                       ('cached-cut', head+stream[:-1]), ('archive-cached-cut', ack+stream[:-1])]:
         run(tool, name, [(archive if name.startswith('archive') else banded+done, body)], bad=True)
         print(name, 'refused without response-end', flush=True)
     uri = pkt(b'\x01packfile-uris\n') + pkt(b'\x01'+b'1'*40+b' https://example.invalid/fixture-uri\n')

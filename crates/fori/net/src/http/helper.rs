@@ -81,8 +81,10 @@ fn run(optional: &mut bool) -> io::Result<()> {
     let [service, version] = header;
     let settings = fori_net::http_settings::Settings::receive(&mut input)?;
     let bad = || io::Error::other("invalid HTTP helper request");
+    let mut select = service == 4;
     let service = match service {
         0 => Some(Service::Upload),
+        4 if version == 2 => Some(Service::Upload),
         1 => Some(Service::Receive),
         2 if version == 0 => None,
         3 if version == 2 => Some(Service::Archive),
@@ -116,6 +118,16 @@ fn run(optional: &mut bool) -> io::Result<()> {
         let mut input = io::stdin().lock();
         if service.is_none() || input.fill_buf()?.is_empty() {
             return rpc.finish();
+        }
+        if select {
+            let mut choice = [0];
+            input.read_exact(&mut choice)?;
+            match choice[0] {
+                0 => (),
+                3 => rpc = rpc.into_archive()?,
+                _ => return Err(bad()),
+            }
+            select = false;
         }
         let (request, length) = if matches!(service, Some(Service::Receive)) {
             receive(&mut input)?
