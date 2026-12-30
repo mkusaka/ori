@@ -1345,7 +1345,7 @@ def partial_upgrade(r):
     r.setup('-C', '../upgrade', 'fsck', '--full', '--strict')
 
 
-def refetch(r, full=False):
+def refetch(r, full=False, staged=False):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
@@ -1372,6 +1372,8 @@ def refetch(r, full=False):
     else:
         yield step('-C', dest, 'fetch', '-q', 'origin')
         assert len(missing()) > len(before)
+        if staged:
+            (r.root/dest/'.git/modules').mkdir()
         yield step('-C', dest, 'fetch', '-q', '--filter=blob:limit=999', '--refetch', 'origin')
         assert not missing()
     assert r.setup('-C', dest, 'config', 'remote.origin.partialclonefilter').strip() == b'blob:none'
@@ -2640,25 +2642,98 @@ def negotiation_alternate(r):
         r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def refetch_changed(r):
+def refetch_changed(r, staged=False):
     seed(r)
     r.setup('branch', 'stable')
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', '.', '../client')
     r.setup('-C', '../client', 'remote', 'set-url', 'origin', '../repo')
     r.setup('commit', '-qm', 'next', '--allow-empty')
+    if staged:
+        (r.root/'../client/.git/modules').mkdir()
     packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '--refetch', 'origin')
     wants = [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line]
     assert wants == [r.setup('rev-parse', 'main').strip()], wants
 
 
-def fetch_want_order(r):
+def refetch_alias(r, staged=False):
+    seed(r)
+    r.setup('branch', 'stable')
+    r.setup('config', 'uploadpack.allowRefInWant', 'true')
+    r.setup('clone', '-q', '--no-local', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('branch', 'fresh')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    new = r.setup('rev-parse', 'HEAD')
+    if staged:
+        (r.root/'../client/.git/modules').mkdir()
+    # Move both aliases between ls-refs and fetch. Only fresh was selected.
+    r.write('../client/move', b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git -C "$1" update-ref refs/heads/stable HEAD
+git -C "$1" update-ref refs/heads/fresh HEAD
+exec git upload-pack --stateless-rpc "$@"
+''').chmod(0o755)
+    packets = yield from fetch_packets(r, *client, 'fetch', '--refetch', '--upload-pack=./move', 'origin')
+    wants = [line.split(b'fetch> ')[1] for line in packets.splitlines() if b'fetch> want' in line]
+    assert wants == [b'want-ref refs/heads/fresh', b'want-ref refs/heads/main'], wants
+    assert b'fetch> have ' not in packets
+    assert r.setup(*client, 'rev-parse', 'origin/fresh') == new
+    assert r.setup(*client, 'rev-parse', 'origin/stable') == old
+    assert r.setup('rev-parse', 'stable') == new
+    assert not list((r.root/'../client/.git/objects/pack').glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def refetch_sources(r, staged=False):
+    seed(r)
+    r.setup('branch', 'alias')
+    r.setup('clone', '-q', '--no-local', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    if staged:
+        (r.root/'../client/.git/modules').mkdir()
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    for args, count in [((), 2), (('main', 'main'), 1), (('main', tip.decode()), 2)]:
+        packets = yield from fetch_packets(r, *client, 'fetch', '--refetch', 'origin', *args)
+        wants = [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line]
+        assert wants == [tip]*count and b'fetch> have ' not in packets, wants
+    r.setup('config', 'uploadpack.allowRefInWant', 'true')
+    packets = yield from fetch_packets(r, *client, 'fetch', '--refetch', 'origin', 'main', tip.decode())
+    wants = [line.split(b'fetch> ')[1] for line in packets.splitlines() if b'fetch> want' in line]
+    assert wants == [b'want-ref refs/heads/main', b'want '+tip], wants
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def refetch_repair(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    git = r.root/'../client/.git'
+    (git/'modules').mkdir()
+    blob = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    (git/'objects'/blob[:2]/blob[2:]).unlink()
+    assert r.call(r.git, [*client, 'cat-file', '-e', blob])[0] != 0
+    packets = yield from fetch_packets(r, *client, 'fetch', '--refetch', 'origin')
+    assert b'fetch> have ' not in packets and b'fetch> want ' in packets
+    assert r.setup(*client, 'cat-file', 'blob', blob) == (r.root/'a').read_bytes()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def fetch_want_order(r, staged=False):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
     ids = sorted(r.setup('rev-parse', 'HEAD', 'HEAD^').splitlines(), reverse=True)
     for name, oid in zip(('alpha', 'beta'), ids):
         r.setup('branch', name, oid.decode())
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
+    if staged:
+        (r.root/'../client/.git/modules').mkdir()
     packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '../repo', 'beta', 'alpha')
     assert [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line] == ids
 
@@ -9080,6 +9155,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.readonly': fetch_readonly,
          'fetch.renamed-default': fetch_renamed_default,
          'fetch.refetch-changed': refetch_changed,
+         'fetch.refetch-staged-changed': lambda r: refetch_changed(r, True),
+         'fetch.refetch-staged-filter': lambda r: refetch(r, staged=True),
+         'fetch.refetch-alias': refetch_alias,
+         'fetch.refetch-staged-alias': lambda r: refetch_alias(r, True),
+         'fetch.refetch-sources': refetch_sources,
+         'fetch.refetch-staged-sources': lambda r: refetch_sources(r, True),
+         'fetch.refetch-repair': refetch_repair,
+         'fetch.staged-want-order': lambda r: fetch_want_order(r, True),
          'pull.orphan-index': pull_orphan_index,
          'fetch.parallel-receipts': parallel_receipts,
          'fetch.custom-prune': custom_prune,

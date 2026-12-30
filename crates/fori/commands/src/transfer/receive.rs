@@ -246,12 +246,7 @@ pub(crate) fn fetch_with_haves<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     haves: &Haves<H>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    match receive(options, session, depth, refs, store, (tips.collect(), &mut []), haves)? {
-        Receipt::Success(receipt) => Ok(receipt.into_pack()),
-        Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
-        Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
-        Receipt::Incomplete(error) => Err(error),
-    }
+    receive(options, session, depth, refs, store, (tips.collect(), Vec::new()), haves)?.into_pack()
 }
 
 pub(crate) enum Installation<H: HashKind> {
@@ -260,22 +255,24 @@ pub(crate) enum Installation<H: HashKind> {
     InstalledPack(ReceivedPack<H>),
 }
 
-impl<H: HashKind> Installation<H> {
-    // Callers staging recursive fetches need only the pack keep, not the
-    // storage choice for loose objects or already-local requests.
-    fn into_pack(self) -> Option<ReceivedPack<H>> {
-        match self {
-            Self::AlreadyHere | Self::InstalledLoose => None,
-            Self::InstalledPack(pack) => Some(pack),
-        }
-    }
-}
-
 pub(crate) enum Receipt<H: HashKind> {
     Success(Installation<H>),
     Shallow(Installation<H>, Vec<Id<H>>),
     MissingPrerequisites,
     Incomplete(Error),
+}
+
+impl<H: HashKind> Receipt<H> {
+    // Staged and by-ID fetches need the pack keep, not the storage choice.
+    pub(crate) fn into_pack(self) -> Result<Option<ReceivedPack<H>>> {
+        match self {
+            Self::Success(Installation::InstalledPack(pack)) => Ok(Some(pack)),
+            Self::Success(Installation::AlreadyHere | Installation::InstalledLoose) => Ok(None),
+            Self::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
+            Self::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
+            Self::Incomplete(error) => Err(error),
+        }
+    }
 }
 
 pub(crate) fn report_want<H: HashKind>(store: &ObjectStore<H>, name: &[u8], id: &Id<H>) -> Result<()> {
@@ -298,15 +295,17 @@ pub(crate) fn try_fetch<H: HashKind>(
     haves: &Haves<H>,
 ) -> Result<Receipt<H>> {
     // fetch-pack sorts by advertised name; keep the update and FETCH_HEAD order intact.
-    let mut wanted: Vec<_> = rows.iter().filter(|row| !row.virtual_tree(empty)).collect();
+    let mut wanted: Vec<_> = rows.iter_mut().filter(|row| !row.virtual_tree(empty)).collect();
     // transport_fetch_refs skips unchanged destinations, but sends the whole
     // map if all destinations match (notably an explicit filter refresh).
     if options.refetch && wanted.iter().any(|row| row.old != Some(row.new)) {
         wanted.retain(|row| row.old != Some(row.new));
     }
     wanted.sort_unstable_by_key(|row| row.source);
-    let tips = wanted.into_iter().map(|row| row.new).collect();
-    receive(options, session, depth, refs, store, (tips, rows), haves)
+    // Keep the selected names through want-ref negotiation: an unchanged alias
+    // of a wanted object is not itself a request to follow that alias.
+    let tips = wanted.chunk_by(|a, b| a.source == b.source).map(|group| group[0].new).collect();
+    receive(options, session, depth, refs, store, (tips, wanted), haves)
 }
 
 pub(crate) struct Haves<H: HashKind> {
@@ -353,15 +352,18 @@ fn receive<H: HashKind>(
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
+    (mut wants, rows): (Vec<Id<H>>, Vec<&mut super::updates::Mapped<'_, H>>),
     Haves { seeds, restricted, include }: &Haves<H>,
 ) -> Result<Receipt<H>> {
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
     // the order by hash also changes the server's pack traversal.
     if !rows.is_empty() || matches!(options.source, Source::Clone | Source::RejectShallow) {
-        let mut seen = std::collections::HashSet::with_capacity(wants.len());
-        wants.retain(|id| seen.insert(*id));
+        // fetch-pack sends one want per distinct source on a full wire refresh.
+        if !options.refetch || !matches!(session, Download::Wire(_)) {
+            let mut seen = std::collections::HashSet::with_capacity(wants.len());
+            wants.retain(|id| seen.insert(*id));
+        }
     } else {
         wants.sort_unstable();
         wants.dedup();
@@ -511,7 +513,7 @@ fn receive<H: HashKind>(
                 literal.insert(row.new);
             }
         }
-        wants.retain(|id| literal.contains(id));
+        wants.retain(|id| literal.remove(id));
     }
     if options.receive.fix_thin {
         session.request_thin();
@@ -599,9 +601,12 @@ fn receive<H: HashKind>(
         for row in rows {
             if let Some(hex) = stream.wanted(row.source) {
                 row.new = Id::parse(hex)?;
+                row.check_tracking()?;
                 wants.push(row.new);
             }
         }
+    }
+    if named || options.refetch {
         wants.sort_unstable();
         wants.dedup();
     }
