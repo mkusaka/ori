@@ -46,7 +46,7 @@ def serve(mode):
             elif cmd.startswith(OPTION):
                 assert listed
                 options += 1
-                if mode == 'decline' or mode == 'second' and options == 2:
+                if mode in ('decline', 'export') or mode == 'second' and options == 2:
                     out.write(b'unsupported\n')
                 elif mode == 'error':
                     out.write(b'error private-reply\n')
@@ -172,10 +172,9 @@ def check(root, client, fmt):
     for mode in ('decline', 'second', 'error', 'bad', 'cut', 'switch', 'export', 'optionless'):
         result, calls, options, pushes, refs = invoke(client, mode, [b'private-value', b'two', b'three'])
         assert result.returncode == 128 and not refs and not pushes and b'export' not in calls, (mode, calls, result.stderr)
-        # Export is a wire session: its capability failure follows the normal pre-push hook.
-        assert hook.exists() == (mode == 'export'), (mode, calls, result.stderr[:180])
+        assert not hook.exists(), (mode, calls, result.stderr[:180])
         assert b'private-value' not in result.stderr and b'private-reply' not in result.stderr, (mode, result.stderr[:180])
-        count_sent = 0 if mode in ('switch', 'export', 'optionless') else 2 if mode == 'second' else 1
+        count_sent = 0 if mode in ('switch', 'optionless') else 2 if mode == 'second' else 1
         assert options == [b'private-value', b'two', b'three'][:count_sent], (mode, calls)
     for flag in ('--dry-run', '--signed', '--recurse-submodules=check'):
         result, calls, options, pushes, refs = invoke(client, 'plain', [b'private-value'], flags=[flag])
@@ -184,7 +183,7 @@ def check(root, client, fmt):
     assert result.returncode and not any(calls) and not refs and not hook.exists(), calls
     result, calls, options, pushes, refs = invoke(client, 'current', [b'unneeded'])
     assert result.returncode == 0 and not options and not pushes, (calls, result.stderr)
-    print(fmt, 'eleven pre-hook refusals, export refused before dispatch and no options on a no-op', flush=True)
+    print(fmt, 'twelve pre-hook refusals and no options on a no-op', flush=True)
     script.write_text('#!/bin/sh\ncat >>"$HOME/hook"\nexit 1\n')
     result, calls, options, pushes, refs = invoke(client, 'fallback', [b'check'], two=True)
     assert result.returncode and hook.exists() and not pushes and not refs, (calls, result.stderr[:180])

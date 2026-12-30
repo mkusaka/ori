@@ -313,7 +313,12 @@ impl Helper {
         }
         if export {
             let (helper, format) = self.list(operation, controls)?.empty_export()?;
-            return Ok(Peer::Wire(Negotiated::empty_export(helper.into_upload(), format, export_branches)));
+            let options = helper.option;
+            let mut peer = Negotiated::empty_export(helper.into_upload(), format, export_branches);
+            if options && let Operation::Push { quote_high, .. } = operation {
+                peer = peer.with_export_options(quote_high, batch::push_options);
+            }
+            return Ok(Peer::Wire(peer));
         }
         Err(Error::unsupported("remote helper without connect"))
     }

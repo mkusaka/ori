@@ -43,6 +43,16 @@ def serve(mode):
                 return
             if cmd.startswith(b'option '):
                 decline = mode == 'decline' and cmd == b'option object-format true'
+                if cmd.startswith(b'option push-option '):
+                    assert listed
+                    if mode == 'cut-value':
+                        out.write(b'ok')
+                        return
+                    if mode == 'bad-value':
+                        out.write(b'error private-reply\n')
+                        out.flush()
+                        continue
+                    decline = mode == 'declined-value' or mode == 'declined-second' and cmd.endswith(b' second')
                 out.write(b'unsupported\n' if decline else b'ok\n')
             elif cmd == b'connect git-receive-pack':
                 out.write(b'\n' if listed and mode == 'switch' else b'fallback\n')

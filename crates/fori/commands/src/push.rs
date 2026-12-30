@@ -1034,12 +1034,18 @@ fn push_url<H: HashKind>(
     if matches!(&session, Download::Helper(_)) && !shallow.is_empty() {
         return Err(Error::unsupported("shallow helper push"));
     }
+    let helper_options =
+        !opts.plumbing && !opts.dry && !opts.preview && opts.depth == 0 && opts.recursion == Recursion::No;
+    let export_options = helper_options
+        && opts.signed == Signing::Off
+        && shallow.is_empty()
+        && matches!(&session, Download::Wire(wire) if wire.supports_export_options());
     let capability_error = if nonce.is_none() && opts.signed == Signing::Required {
         Some("the receiving end does not support --signed push")
     } else if !push_options.is_empty()
         && !matches!(&session, Download::Wire(wire) if wire.supports_push_options())
-        && !matches!(&session, Download::Helper(batch) if batch.supports_push_options()
-            && !opts.plumbing && !opts.dry && !opts.preview && opts.depth == 0 && opts.recursion == Recursion::No)
+        && !export_options
+        && !matches!(&session, Download::Helper(batch) if helper_options && batch.supports_push_options())
     {
         Some("the receiving end does not support push options")
     } else {
@@ -1272,11 +1278,16 @@ fn push_url<H: HashKind>(
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
-    if !push_options.is_empty()
-        && let Download::Helper(batch) = &mut session
-        && rows.iter().any(|r| r.decision.send())
-    {
-        batch.push_options(push_options)?;
+    let mut push_options = push_options;
+    if !push_options.is_empty() && rows.iter().any(|r| r.decision.send()) {
+        match &mut session {
+            Download::Helper(batch) => batch.push_options(push_options)?,
+            Download::Wire(wire) if export_options => {
+                wire.prepare_export_options(push_options)?;
+                push_options = &[];
+            }
+            _ => (),
+        }
     }
     if let Some(saved) = preview.as_deref_mut() {
         session = checked(session, saved.verify(ctx, &rows, &bases, &advertised, opts.preview))?;

@@ -1,7 +1,7 @@
 use super::{Helper, Snapshot, line, native, transport_error};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::{
-    process::Family,
+    process::{Family, Upload},
     protocol::{Depth, Reference},
     session::push::{Reports, Status, Update},
 };
@@ -76,13 +76,7 @@ impl Helper {
         if !self.option {
             return if required { Err(Error::unsupported("remote helper options")) } else { Ok(false) };
         }
-        self.upload.input.write_all(&[b"option ", value.as_ref(), b"\n"].concat()).map_err(transport_error)?;
-        let mut input = BufReader::new(&mut self.upload.output);
-        let reply = line(&mut input)?;
-        if !input.buffer().is_empty() || reply != b"ok" && (required || reply != b"unsupported") {
-            return Err(Error::unsupported("remote helper declined requested option"));
-        }
-        Ok(reply == b"ok")
+        option(&mut self.upload, value.as_ref(), required)
     }
 
     // Like clone's initialize_repository_version, switch only after the full advertisement.
@@ -225,6 +219,28 @@ impl Helper {
         }
         Ok(Box::new(Batch { helper: self, refs, format, operation, force: HashSet::new() }))
     }
+}
+
+fn option(upload: &mut Upload, value: &[u8], required: bool) -> Result<bool> {
+    upload.input.write_all(&[b"option ", value, b"\n"].concat()).map_err(transport_error)?;
+    let mut input = BufReader::new(&mut upload.output);
+    let reply = line(&mut input)?;
+    if !input.buffer().is_empty() || reply != b"ok" && (required || reply != b"unsupported") {
+        return Err(Error::unsupported("remote helper declined requested option"));
+    }
+    Ok(reply == b"ok")
+}
+
+pub(super) fn push_options(upload: &mut Upload, quote_high: bool, values: &[&[u8]]) -> Result<()> {
+    for value in values {
+        if value.contains(&0) || value.contains(&b'\n') {
+            return Err(Error::invalid("invalid push option"));
+        }
+        let mut command = b"push-option ".to_vec();
+        fori_diff::quote_path(&mut command, value, quote_high);
+        option(upload, &command, true)?;
+    }
+    Ok(())
 }
 
 impl Batch {
@@ -514,15 +530,10 @@ impl Batch {
         // Resolve the second connect before disclosing options. Do not probe again at dispatch.
         self.confirm_batch()?;
         self.helper.connect = None;
-        for value in values {
-            if value.contains(&0) || value.contains(&b'\n') {
-                return Err(Error::invalid("invalid push option"));
-            }
-            let mut option = b"push-option ".to_vec();
-            fori_diff::quote_path(&mut option, value, quote_high);
-            self.helper.option(option, true)?;
+        if !self.helper.option {
+            return Err(Error::unsupported("remote helper options"));
         }
-        Ok(())
+        push_options(&mut self.helper.upload, quote_high, values)
     }
 
     pub(crate) fn push<H: HashKind>(

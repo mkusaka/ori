@@ -19,6 +19,9 @@ mod object_info;
 pub mod push;
 pub use fetch::{Pack, Progress};
 
+/// Negotiate values with an export helper before dispatching its stream.
+pub type ExportOptions = fn(&mut Upload, bool, &[&[u8]]) -> fori_core::Result<()>;
+
 #[derive(Default)]
 struct Capabilities {
     format: Option<Format>,
@@ -50,6 +53,7 @@ struct Capabilities {
     ofs_delta: bool,
     include_tag: bool,
     export: Option<push::Export>,
+    export_options: Option<(bool, ExportOptions)>,
     report: bool,
     report_v2: bool,
     push_options: bool,
@@ -324,6 +328,13 @@ impl Negotiated {
         }
     }
 
+    pub fn with_export_options(mut self, quote_high: bool, send: ExportOptions) -> Self {
+        if self.caps.export.is_some() {
+            self.caps.export_options = Some((quote_high, send));
+        }
+        self
+    }
+
     pub fn start(mut upload: Upload) -> io::Result<Self> {
         // Keep read-ahead with the stream when switching packet readers or entering the pack.
         upload.output = Box::new(BufReader::new(upload.output));
@@ -569,6 +580,19 @@ impl<H: HashKind> Session<H> {
         }
         self.upload.end_response()?;
         Ok(lines)
+    }
+
+    pub fn supports_export_options(&self) -> bool {
+        self.caps.export_options.is_some()
+    }
+
+    /// These are helper commands, not receive-pack push-options packets.
+    pub fn prepare_export_options(&mut self, values: &[&[u8]]) -> fori_core::Result<()> {
+        let (Channel::Stream(upload), Some((quote_high, send))) = (&mut self.upload, self.caps.export_options.take())
+        else {
+            return Err(fori_core::Error::unsupported("helper export options"));
+        };
+        send(upload, quote_high, values)
     }
 
     pub fn http_legacy(&self) -> bool {
