@@ -55,6 +55,20 @@ Pushes to `fori-ci/mixed-series-*` run only series on Linux (170 seeds per kind)
 
 The `mixed-io-*` volume check needs Linux x64. When Linux writers use ARM, the volume job builds its own x64 client alongside the native producers. When they use x64, the volume is listed first in the single-slot Linux matrix to avoid waiting behind all six writer shards. Matrix order is a scheduling preference, not proof of pickup. Check actual job starts.
 
+The Mac I/O matrix runs 24 numbered shards in 12 jobs. The planner pairs
+long and short shards by measured trial time. Each runs its own controls,
+including a durability partition for shards 0–5, and uploads its original
+`writer-errors-macos-26-N` archive before continuing. A failed first step
+or upload does not suppress the second shard after successful client setup.
+A lost runner can still leave an incomplete pair.
+
+Run `python3 replay_io.py DIRECTORY` here on the tested revision with the
+24 Mac ZIP files from one attempt. It checks log names, baseline order and
+writer totals against that revision's plan. Exit 1 requests review of failed
+baselines or trials; exit 2 indicates missing or inconsistent evidence.
+Exit 0 does not certify the durability policies, job outcomes or artifact
+provenance. Check those separately, along with Linux and volume results.
+
 Inspect `writer-errors-ubuntu-24.04-volume` separately from the numbered writer archives. `volume.log` covers kernel ENOSPC and `blobs.log` covers add, commit and stash. Each step uses a fresh private loop filesystem. A failed step leaves the job red but does not suppress later trials after successful setup. Require all four outcomes and actual recovery records; a partial archive is not a pass. Keep the volume checks on CI machines, not a local worktree or a shared filesystem.
 
 Race and interruption jobs share one regular release per selected platform. On Linux, selecting the SHA-256/reftable race also starts `stopped-*-tools` in parallel. Only that race downloads `stopped.tar` for the stopped-stash checkpoint. It must pass the loader probe; the dynamic executable never replaces the release used by the timed seeds or interruptions. macOS uses its native release for both. Interruption jobs need only `writer-*-tools` and can start before the checkpoint build finishes.
