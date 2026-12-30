@@ -754,9 +754,6 @@ fn push_url<H: HashKind>(
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
     let partial = crate::fsck::has_promisor(ctx)?;
-    if opts.depth != 0 && opts.signed != Signing::Off {
-        return Err(Error::unsupported("recursive signed push"));
-    }
     if partial && opts.preview && opts.depth == 0 {
         return Err(Error::unsupported("partial push in a group"));
     }

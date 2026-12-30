@@ -247,7 +247,9 @@ From `crates/fori`, run `python3 -B tests/compat/push_exit.py --upstream "$FORI_
 
 From `crates/fori`, run `python3 -B tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` with Git 2.98.0, the candidate binary and an OpenSSH `ssh-keygen` that supports signing. Repeat with `--kind sha256-reftable` to check the longer object IDs.
 
-The probe uses disposable keys. Because signatures, timestamps and nonces vary, the receiver checks the signature and nonce instead of comparing certificate files byte for byte. Both clients must sign the exact parent command and push option in `check` and `on-demand` modes. A separate candidate check moves the child tracking tip during signing. It must block the parent without undoing the child update or the tracking edit.
+The probe uses disposable keys. Because signatures, timestamps and nonces vary, the receiver checks the signature and nonce instead of comparing certificate files byte for byte. Both clients must sign the exact parent command and push option in `check` and `on-demand` modes. When the child also requests signing, each receiver trusts only its own key. In `only` mode the child signs but the parent sends nothing.
+
+Separate candidate checks change the child policy, signing program or receiver capability from the parent hook. The push must stop without invoking either child program. Moving the child tracking tip during parent signing must block the parent without undoing the child update or the tracking edit.
 
 ## Audit saved push faults
 

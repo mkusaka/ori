@@ -11329,6 +11329,74 @@ def push_recursive_signing(r, mode, case):
         r.setup('-C', peer, 'fsck', '--strict')
 
 
+def push_child_signing(r, mode, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, child = '../parent.git', '../child.git'
+    if case == 'covered':
+        r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    if case != 'fallback':
+        r.setup('-C', child, 'config', 'receive.certNonceSeed', 'child')
+    r.setup('-C', parent, 'config', 'receive.certNonceSeed', 'parent')
+    for dest in (parent, child):
+        r.setup('-C', dest, 'config', 'receive.advertisePushOptions', 'true')
+        r.write(dest+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\ntest -z "$GIT_PUSH_CERT"\n').chmod(0o755)
+    for repo, path, event in (('.', '', 'parent'), ('sub', 'sub/', 'child')):
+        r.setup('-C', repo, 'config', 'user.signingKey', event)
+        r.setup('-C', repo, 'config', 'gpg.program', './decline')
+        log = '../events' if path else 'events'
+        hook = f'#!/bin/sh\ncat >feed\necho {event} >>{log}\n'
+        if case == event+'-veto':
+            hook += 'exit 1\n'
+        r.write(path+'.git/hooks/pre-push', hook.encode()).chmod(0o755)
+        # Keep the deterministic command, not the timestamp or the receiver nonce.
+        signer = f'#!/bin/sh\ntail -1 >command\necho sign-{event} >>{log}\nexit 1\n'
+        r.write(path+'decline', signer.encode()).chmod(0o755)
+    prefix = []
+    if case == 'override':
+        prefix = ['-c', 'push.gpgSign=true']
+    else:
+        policy = 'if-asked' if case in ('optional', 'fallback') else 'true'
+        r.setup('-C', 'sub', 'config', 'push.gpgSign', policy)
+        if case == 'reset':
+            prefix = ['-c', 'push.gpgSign=false']
+    flags = ['--recurse-submodules='+mode]
+    if case in ('override', 'unsigned'):
+        flags.append('--no-signed')
+    elif case == 'both':
+        flags.append('--signed')
+    elif case in ('dry', 'porcelain', 'no-verify'):
+        flags.append('--dry-run' if case == 'dry' else '--'+case)
+    elif case == 'option':
+        flags.extend(['-o', 'review'])
+    yield step(*prefix, 'push', *flags, 'origin', 'HEAD:main')
+
+    parent_hook = case != 'no-verify'
+    child_hook = case not in ('parent-veto', 'covered')
+    sign = child_hook and case not in ('child-veto', 'dry', 'fallback', 'reset')
+    events = (['parent'] if parent_hook else []) + (['child'] if child_hook else [])
+    if sign:
+        events.append('sign-child')
+    assert (r.root/'events').read_text().splitlines() == events
+    assert (r.root/'feed').exists() == parent_hook
+    assert (r.root/'sub/feed').exists() == child_hook
+    assert not (r.root/'command').exists()
+    assert (r.root/'sub/command').exists() == sign
+    if sign:
+        old = r.setup('-C', 'sub', 'rev-parse', 'HEAD^').strip()
+        new = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+        assert (r.root/'sub/command').read_bytes() == old+b' '+new+b' refs/heads/main\n'
+    sent = case in ('fallback', 'reset')
+    for source, peer, updated in (('.', parent, mode != 'only' and (sent or case == 'covered')),
+                                  ('sub', child, sent)):
+        assert (r.root/peer/'input').exists() == updated
+        tip = updated or source == 'sub' and case == 'covered'
+        expected = r.setup('-C', source, 'rev-parse', 'HEAD' if tip else 'HEAD^')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == expected
+        assert r.setup('-C', source, 'rev-parse', 'origin/main') == expected
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_child_options(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -15223,6 +15291,24 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-mode-configured-check': lambda r: push_child_mode(r, 'configured-check'),
          'push.child-mode-only': lambda r: push_child_mode(r, 'only'),
          'push.child-mode-invalid': lambda r: push_child_mode(r, 'invalid'),
+         'push.child-sign-required': lambda r: push_child_signing(r, 'on-demand', 'required'),
+         'push.child-sign-optional': lambda r: push_child_signing(r, 'on-demand', 'optional'),
+         'push.child-sign-fallback': lambda r: push_child_signing(r, 'on-demand', 'fallback'),
+         'push.child-sign-unsigned': lambda r: push_child_signing(r, 'on-demand', 'unsigned'),
+         'push.child-sign-both': lambda r: push_child_signing(r, 'on-demand', 'both'),
+         'push.child-sign-override': lambda r: push_child_signing(r, 'on-demand', 'override'),
+         'push.child-sign-reset': lambda r: push_child_signing(r, 'on-demand', 'reset'),
+         'push.child-sign-option': lambda r: push_child_signing(r, 'on-demand', 'option'),
+         'push.child-sign-dry': lambda r: push_child_signing(r, 'on-demand', 'dry'),
+         'push.child-sign-porcelain': lambda r: push_child_signing(r, 'on-demand', 'porcelain'),
+         'push.child-sign-no-verify': lambda r: push_child_signing(r, 'on-demand', 'no-verify'),
+         'push.child-sign-parent-veto': lambda r: push_child_signing(r, 'on-demand', 'parent-veto'),
+         'push.child-sign-child-veto': lambda r: push_child_signing(r, 'on-demand', 'child-veto'),
+         'push.child-sign-covered': lambda r: push_child_signing(r, 'on-demand', 'covered'),
+         'push.child-sign-only': lambda r: push_child_signing(r, 'only', 'required'),
+         'push.child-sign-only-both': lambda r: push_child_signing(r, 'only', 'both'),
+         'push.child-sign-only-dry': lambda r: push_child_signing(r, 'only', 'dry'),
+         'push.child-sign-only-fallback': lambda r: push_child_signing(r, 'only', 'fallback'),
          'push.recursive-sign-check': lambda r: push_recursive_signing(r, 'check', 'decline'),
          'push.recursive-sign-check-dry': lambda r: push_recursive_signing(r, 'check', 'dry'),
          'push.recursive-sign-check-missing': lambda r: push_recursive_signing(r, 'check', 'missing'),
