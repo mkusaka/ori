@@ -214,17 +214,19 @@ pub(crate) fn setup_dir<'a>(layout: &'a fori_repo::Layout, cwd: &'a Path) -> &'a
 }
 
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
-    open_remote_with_family(config, cwd, remote, None)
+    let upload = remote.service(config, b".uploadpack")?;
+    open_named(config, cwd, remote, upload, None, None)
 }
 
-pub(crate) fn open_remote_with_family(
+pub(crate) fn open_named(
     config: &Config,
     cwd: &Path,
     remote: &config::Remote<'_>,
+    upload: Option<&OsStr>,
     family: Option<Family>,
+    depth: Option<u8>,
 ) -> Result<Peer> {
-    let upload = remote.service(config, b".uploadpack")?;
-    contact(config, cwd, (remote.name, &remote.url), upload, family, None, Controls::default())?
+    contact(config, cwd, (remote.name, &remote.url), upload, family, depth, Controls::default())?
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
@@ -237,18 +239,7 @@ pub(crate) fn open_upload(
     upload: Option<&OsStr>,
     family: Option<Family>,
 ) -> Result<Peer> {
-    open_at_depth(config, cwd, url, upload, family, None)
-}
-
-pub(crate) fn open_at_depth(
-    config: &Config,
-    cwd: &Path,
-    url: &[u8],
-    upload: Option<&OsStr>,
-    family: Option<Family>,
-    depth: Option<u8>,
-) -> Result<Peer> {
-    contact(config, cwd, (url, url), upload, family, depth, Controls::default())?
+    contact(config, cwd, (url, url), upload, family, None, Controls::default())?
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 

@@ -1,6 +1,6 @@
 //! On-demand object retrieval for explicit readers and checkout. A lazy fetch
 //! can initialize an absent filter but never replaces one or updates refs or FETCH_HEAD.
-use super::{config, open_at_depth, receive, transport_error};
+use super::{config, open_named, receive, transport_error};
 use crate::{Context, effects::refs};
 use fori_core::{Error, HashKind, Id, Reason, Result};
 use fori_odb::ObjectStore;
@@ -308,8 +308,7 @@ pub(crate) fn download_from<H: HashKind>(
         let remote = config::fetch_remote(config, Some(layout), Some(name))?;
         let upload = remote.service(config, b".uploadpack")?;
         let connect = || {
-            let peer =
-                open_at_depth(config, super::setup_dir(layout, &ctx.cwd), &remote.url, upload, None, Some(depth))?;
+            let peer = open_named(config, super::setup_dir(layout, &ctx.cwd), &remote, upload, None, Some(depth))?;
             peer.list::<H>(|_| Ok(())).map_err(transport_error)
         };
         let session = fori_core::trace::with_packet_identity("fetch", connect);

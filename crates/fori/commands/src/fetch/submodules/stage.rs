@@ -263,7 +263,7 @@ pub(super) fn prepare<H: HashKind>(
         args.push(OsString::from_vec(remote.name.to_vec()));
         args.extend(required.iter().map(|id| OsString::from(id.to_string())));
         fori_core::trace::builtin("fetch", &args);
-        let peer = super::open_fetch(ctx, &remote, &opts)?;
+        let peer = opts.open_fetch(ctx, &remote)?;
         let (extra, session) = Listing::<H>::read(peer)?;
         if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
             && crate::fetch::refused_ids(&extra, &store, required.iter().copied(), false)?

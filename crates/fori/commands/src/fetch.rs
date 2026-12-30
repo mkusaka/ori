@@ -237,6 +237,9 @@ fn execute_for<H: HashKind>(
             | b"--negotiation-tip"
             | b"--negotiation-include"
             | b"--negotiate-only"
+            | b"--upload-pack"
+            | b"--server-option"
+            | b"o"
             | b"--ipv4"
             | b"--ipv6"
             | b"4"
@@ -496,12 +499,14 @@ fn execute_for<H: HashKind>(
                 return Err(Error::invalid("invalid remote name"));
             }
             // Reject unsupported transports before fetch_many clears the shared receipt.
-            let (endpoint, _) = transfer::connection(config, &remote.url)?;
-            if opts.family.is_some()
-                && (matches!(endpoint, Endpoint::Helper { .. })
-                    || config::vcs_url(config, remote.name, &remote.url)?.is_some())
-            {
-                return Err(Error::unsupported("address family with remote helper"));
+            let vcs = config::vcs_url(config, remote.name, &remote.url)?;
+            let endpoint = transfer::check_remote_url(config, remote.name, vcs.as_deref().unwrap_or(&remote.url))?;
+            if remote.service(config, b".uploadpack")?.is_some() {
+                match endpoint {
+                    Endpoint::Helper { .. } => return Err(Error::unsupported("custom service with remote helper")),
+                    Endpoint::Http | Endpoint::Https => return Err(Error::unsupported("custom HTTP upload service")),
+                    _ => (),
+                }
             }
             if let Some(value) = remote.field(config, b".partialclonefilter")?.last()
                 && *value != b"auto"
@@ -539,7 +544,7 @@ fn execute_for<H: HashKind>(
         }
         let tips: Vec<_> = opts.restrict.iter().map(Vec::as_slice).collect();
         let include: Vec<_> = opts.include.iter().map(Vec::as_slice).collect();
-        let output = transfer::negotiate::only::<H>(ctx, &remote, &tips, &include, opts.family)?;
+        let output = transfer::negotiate::only::<H>(ctx, &tips, &include, || opts.open_fetch(ctx, &remote))?;
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
@@ -558,7 +563,6 @@ fn execute_for<H: HashKind>(
     opts.upstream_head = set_upstream.then_some(head);
     if set_upstream && !remote.configured(config) {
         // The upstream stores the original argument, not its insteadOf replacement.
-        use fori_net::endpoint::Endpoint;
         let sensitive = match Endpoint::parse_user(remote.name)? {
             Endpoint::Local(_) => false,
             Endpoint::External { .. } | Endpoint::Helper { .. } => true,
@@ -625,10 +629,7 @@ fn execute_for<H: HashKind>(
         }
     }
     let maintenance = maintenance_options(ctx, &opts)?;
-    let upload = match opts.upload.as_deref() {
-        Some(program) => Some(program),
-        None => remote.service(config, b".uploadpack")?,
-    };
+    let upload = opts.service(config, &remote)?;
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let follow = opts.follow_head::<H>(ctx, &remote, &specs, &configured)?;
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
@@ -731,14 +732,22 @@ impl Options {
                 return Ok(None);
             }
         }
+        self.open_fetch(ctx, remote)?.list::<H>(|_| Ok(())).map(Some).map_err(transfer::transport_error)
+    }
+
+    fn service<'a>(&'a self, config: &'a fori_repo::Config, remote: &Remote<'_>) -> Result<Option<&'a OsStr>> {
+        match self.upload.as_deref() {
+            Some(program) => Ok(Some(program)),
+            None => remote.service(config, b".uploadpack"),
+        }
+    }
+
+    fn open_fetch(&self, ctx: &Context<'_>, remote: &Remote<'_>) -> Result<transfer::source::Peer> {
         let config = &ctx.repo.config;
         let server = transfer::server::Options::select(config, remote.name, &self.server)?;
         let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
-        let peer = match self.upload.as_deref() {
-            Some(program) => transfer::open_upload(config, cwd, &remote.url, Some(program), self.family)?,
-            None => transfer::open_remote_with_family(config, cwd, remote, self.family)?,
-        };
-        server.apply(peer)?.list::<H>(|_| Ok(())).map(Some).map_err(transfer::transport_error)
+        let upload = self.service(config, remote)?;
+        server.apply(transfer::open_named(config, cwd, remote, upload, self.family, None)?)
     }
 
     fn follow_head<H: HashKind>(

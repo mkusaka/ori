@@ -1122,11 +1122,21 @@ def family_preflight(base, cli, trace, table):
         assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
         assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
         r.env['GIT_SSH_VARIANT'] = 'ssh'
+    # An alias-selected helper cannot bypass the same group preflight by
+    # advertising an ordinary SSH address as its URL.
     r.git('remote set-url second fixture:src')
-    result = r.run('-c remote.second.vcs=testhelper fetch -4 --multiple first second', exe=cli)
-    assert result.returncode == 128 and b'remote helper' in result.stderr, result
-    assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
-    assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
+    for command in ('-c remote.second.vcs=testhelper fetch --all',
+                    '-c remote.second.vcs=testhelper fetch -4 --multiple first second'):
+        result = r.run(command, exe=cli)
+        assert result.returncode == 128 and b'remote helper' in result.stderr, result
+        assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
+        assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
+    r.git('remote set-url second http://127.0.0.1:1/source')
+    for command in ('fetch --all', 'fetch -4 --multiple first second'):
+        result = r.run('-c remote.second.uploadpack=custom '+command, exe=cli)
+        assert result.returncode == 128 and b'custom HTTP upload service' in result.stderr, result
+        assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
+        assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
     retry = r.run('fetch -4 first', exe=cli)
     assert retry.returncode == 0 and r.git('rev-parse first/main') == r.b.encode(), retry
     assert b' -4 fixture ' in (base/'calls').read_bytes() and receipt.read_bytes().startswith(r.b.encode())

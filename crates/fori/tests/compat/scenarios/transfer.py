@@ -3771,11 +3771,95 @@ def family_backfill(r, staged):
     r.setup(*client, 'remote', 'add', 'origin', 'ssh://fixture:2222/src')
     if staged:
         (r.base/'client/.git/modules').mkdir()
-    yield step(*client, 'fetch', '-6', '--depth=2', '--upload-pack=custom', 'origin')
+    yield step(*client, '-c', 'remote.ssh://fixture:2222/src.vcs=testhelper', 'fetch', '-6', '--depth=2',
+               '--upload-pack=custom', 'origin')
     assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL -6 -p 2222 fixture custom '/src'"]*2
     for name, ref in [('origin/main', 'HEAD'), ('base', 'base')]:
         assert r.setup(*client, 'rev-parse', name) == r.setup('rev-parse', ref)
     r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def named_probe(r):
+    seed(r)
+    calls = family_ssh(r)
+    r.setup('remote', 'add', 'origin', 'fixture:src')
+    r.setup('config', 'remote.origin.uploadpack', 'configured')
+    r.setup('config', 'remote.origin.serverOption', 'default')
+    receipt = r.root/'.git/FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    refs = r.setup('for-each-ref')
+    for flags, service, values in [
+            (['--upload-pack=custom'], 'custom', [b'default']),
+            (['--server-option=first', '-osecond'], 'configured', [b'first', b'second']),
+            (['--upload-pack=custom', '-o', 'one'], 'custom', [b'one']),
+            (['--upload-pack=custom', '--no-upload-pack', '-oone', '--no-server-option'],
+             'configured', [b'default']),
+            (['--server-option='], 'configured', [b''])]:
+        calls.write_bytes(b'')
+        packets = yield from fetch_packets(r, 'fetch', '-6', '--negotiate-only', '--negotiation-restrict=HEAD',
+                                           *flags, 'origin')
+        assert calls.read_text().splitlines() == [f"-o SendEnv=GIT_PROTOCOL -6 fixture {service} 'src'"]
+        assert fetch_server_values(packets) == values
+        assert b'have ' + r.setup('rev-parse', 'HEAD').strip() in packets and b'want ' not in packets
+        assert receipt.read_bytes() == b'previous\n' and r.setup('for-each-ref') == refs
+
+
+def named_lazy(r):
+    client, ids, dot = promisor_without_default(r)
+    calls = family_ssh(r)
+    r.setup(*client, 'remote', 'set-url', 'origin', 'fixture:src')
+    r.setup(*client, 'config', 'remote.origin.uploadpack', 'custom')
+    r.setup(*client, 'config', 'remote.origin.serverOption', 'ordinary')
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    # An unrelated remote named like the URL must not choose the lazy transport.
+    packets = yield from fetch_packets(r, *client, '-c', 'remote.fixture:src.vcs=testhelper',
+                                       'cat-file', '-p', ids[0])
+    assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL fixture custom 'src'"]
+    assert b'want '+ids[0].encode() in packets and b'server-option=ordinary' not in packets
+    assert r.setup(*client, '--no-lazy-fetch', 'cat-file', '-p', ids[0]) == b'first\n'
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def named_http(r, mode):
+    from .smart_http import backend, peer
+    peer(r)
+    r.requests = []
+    with backend(r) as url:
+        url = url.replace('127.0.0.1', 'localhost')
+        names = ['origin'] if mode in ('single', 'pull', 'probe', 'mismatch') else ['origin', 'other']
+        for name in names:
+            r.setup('remote', 'add', name, url)
+            r.setup('config', 'remote.'+name+'.serverOption', name)
+        if mode in ('all', 'staged'):
+            # Group preflight must honor each named override, not the shadowed default.
+            r.setup('config', 'http.proxy', 'http://127.0.0.1:1/bad')
+            for name in names:
+                r.setup('config', 'remote.'+name+'.proxy', '')
+        if mode in ('probe', 'mismatch'):
+            receipt = r.root/'.git/FETCH_HEAD'
+            receipt.write_bytes(b'previous\n')
+            if mode == 'probe':
+                yield step('fetch', '-4', '--negotiate-only', '--negotiation-restrict=HEAD', '-otest', 'origin')
+                assert len(r.requests) == 1 and b'server-option=test' in r.requests[0]
+                assert b'server-option=origin' not in r.requests[0] and b'want ' not in r.requests[0]
+            else:
+                # The fixture listens on IPv4 only. Use a hostname so resolution honors the family.
+                yield step('fetch', '--append', '--ipv6', '--all')
+                assert not r.requests
+            assert receipt.read_bytes() == b'previous\n' and not r.setup('for-each-ref', 'refs/remotes')
+            return
+        r.setup('config', 'branch.main.remote', 'origin')
+        r.setup('config', 'branch.main.merge', 'refs/heads/main')
+        if mode == 'staged':
+            (r.root/'.git/modules').mkdir()
+        args = ['--multiple', *names] if mode == 'multiple' else ['--all']
+        yield step('pull' if mode == 'pull' else 'fetch', '-4', '--jobs=1', *args)
+        assert len(r.requests) == len(names), r.requests
+        for name in names:
+            assert sum(b'server-option='+name.encode() in data for data in r.requests) == 1
+            assert r.setup('rev-parse', name+'/main') == r.setup('rev-parse', 'HEAD')
+        assert not list((r.root/'.git').rglob('*.lock'))
 
 
 def family_multiple(r, staged):
@@ -12057,6 +12141,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.branch-prune': branch_prune,
          'fetch.relative': relative_fetch,
          'fetch.negotiation-include': negotiation_include,
+         'fetch.named-probe': named_probe,
+         'fetch.named-lazy': named_lazy,
+         'http.fetch-named-single': lambda r: named_http(r, 'single'),
+         'http.fetch-named-all': lambda r: named_http(r, 'all'),
+         'http.fetch-named-multiple': lambda r: named_http(r, 'multiple'),
+         'http.fetch-named-staged': lambda r: named_http(r, 'staged'),
+         'http.fetch-named-pull': lambda r: named_http(r, 'pull'),
+         'http.fetch-named-probe': lambda r: named_http(r, 'probe'),
+         'http.fetch-named-mismatch': lambda r: named_http(r, 'mismatch'),
          'fetch.family': lambda r: fetch_family(r, 'fetch'),
          'pull.family': lambda r: fetch_family(r, 'pull'),
          'fetch.family-invalid': lambda r: family_invalid(r, 'fetch'),

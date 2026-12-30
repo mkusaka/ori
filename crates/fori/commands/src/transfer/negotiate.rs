@@ -154,14 +154,12 @@ impl Queue {
 /// The probe has no wants, FETCH_HEAD, reference transaction or maintenance.
 pub(crate) fn only<H: HashKind>(
     ctx: &crate::Context<'_>,
-    remote: &super::config::Remote<'_>,
     tips: &[&[u8]],
     include: &[&[u8]],
-    family: Option<fori_net::process::Family>,
+    open: impl FnOnce() -> Result<super::source::Peer>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    let cwd = super::setup_dir(&ctx.repo.layout, &ctx.cwd);
-    for id in probe_with_family::<H>(ctx, cwd, remote, tips, include, &[], family)? {
+    for id in probe_with::<H>(ctx, tips, include, &[], open)? {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -231,19 +229,20 @@ pub(crate) fn probe<H: HashKind>(
     include: &[&[u8]],
     outgoing: &[Id<H>],
 ) -> Result<std::collections::BTreeSet<Id<H>>> {
-    probe_with_family(ctx, cwd, remote, tips, include, outgoing, None)
+    probe_with(ctx, tips, include, outgoing, || {
+        let config = &ctx.repo.config;
+        let options = super::server::Options::select(config, remote.name, &[])?;
+        options.apply(super::open_remote(config, cwd, remote)?)
+    })
 }
 
-fn probe_with_family<H: HashKind>(
+fn probe_with<H: HashKind>(
     ctx: &crate::Context<'_>,
-    cwd: &std::path::Path,
-    remote: &super::config::Remote<'_>,
     tips: &[&[u8]],
     include: &[&[u8]],
     outgoing: &[Id<H>],
-    family: Option<fori_net::process::Family>,
+    open: impl FnOnce() -> Result<super::source::Peer>,
 ) -> Result<std::collections::BTreeSet<Id<H>>> {
-    let config = &ctx.repo.config;
     let layout = &ctx.repo.layout;
     let algorithm = Algorithm::parse(ctx)?;
     if algorithm == Algorithm::Noop {
@@ -266,8 +265,7 @@ fn probe_with_family<H: HashKind>(
     }
     let extra: std::collections::BTreeSet<_> =
         resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
-    let options = super::server::Options::select(config, remote.name, &[])?;
-    let peer = options.apply(super::open_remote_with_family(config, cwd, remote, family)?)?;
+    let peer = open()?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
     if !peer.is_v2() {
         // Git transport.c: negotiate-only protocol diagnostic.

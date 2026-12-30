@@ -128,13 +128,6 @@ fn task_args(opts: &Options, mode: Mode) -> Vec<OsString> {
     args
 }
 
-fn open_fetch(ctx: &Context<'_>, remote: &config::Remote<'_>, opts: &Options) -> Result<transfer::source::Peer> {
-    let config = &ctx.repo.config;
-    let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
-    let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
-    server.apply(transfer::open_remote_with_family(config, cwd, remote, opts.family)?)
-}
-
 struct Task<H: HashKind> {
     repo: Repository,
     overrides: Vec<OsString>,
@@ -184,7 +177,7 @@ impl<H: HashKind> Task<H> {
             let configured = configured_specs::<H>(config, &remote, &opts)?;
             let follow = opts.follow_head::<H>(&ctx, &remote, &[], &configured)?;
             let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
-            let mut peer = open_fetch(&ctx, &remote, &opts)?;
+            let mut peer = opts.open_fetch(&ctx, &remote)?;
             super::automatic_filter(config, &mut opts, &mut peer)?;
             // A leaf's second, by-ID fetch needs no descendant preflight. Run it
             // after publication, against the objects the first fetch installed.
@@ -297,7 +290,7 @@ fn fetch_gitlinks<H: HashKind>(
     let specs = missing.iter().map(|id| super::Spec::fetch(id.as_bytes())).collect::<Result<_>>()?;
     let remote = config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
     opts.negotiation_defaults(&ctx.repo.config, &remote)?;
-    let peer = open_fetch(ctx, &remote, &opts)?;
+    let peer = opts.open_fetch(ctx, &remote)?;
     let request = Request {
         action: &action,
         opts,
@@ -510,7 +503,7 @@ pub(super) fn multiple<H: HashKind>(
         let action = super::action(b"fetch", &args);
         let follow = child.follow_head::<H>(ctx, &remote, &[], &configured)?;
         let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
-        let mut peer = open_fetch(ctx, &remote, &child)?;
+        let mut peer = child.open_fetch(ctx, &remote)?;
         super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {
             follow,
