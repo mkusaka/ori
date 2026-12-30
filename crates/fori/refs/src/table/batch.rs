@@ -197,6 +197,10 @@ impl<H: HashKind> RefStore<H> for Display<H> {
         }
     }
 
+    fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        self.backend.reflog_for_edit(name)
+    }
+
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
         if self.tables.is_none() {
             return Ok(Vec::new());

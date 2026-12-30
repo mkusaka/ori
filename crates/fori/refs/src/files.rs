@@ -405,6 +405,18 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)
     }
+    fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        let path = self.path(name, true)?;
+        crate::publish::check_path(&path, name, true)?;
+        let read = |e| Error::io("read reflog", &path, e);
+        let (file, stamp) = fori_core::open_regular(&path).map_err(read)?;
+        let mut bytes = Vec::new();
+        file.take(stamp.len().saturating_add(1)).read_to_end(&mut bytes).map_err(read)?;
+        if bytes.len() as u64 != stamp.len() {
+            return Err(Error::invalid("reflog changed while reading"));
+        }
+        Ok(crate::Reflog::from_bytes(bytes))
+    }
     fn first_descendant(
         &self,
         names: &[RefName<'_>],

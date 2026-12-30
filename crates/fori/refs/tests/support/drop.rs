@@ -93,6 +93,14 @@ fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
         Ok(())
     };
 
+    let append = || -> fori_core::Result<_> {
+        let target = store.read(name)?;
+        let log = store.reflog_for_edit(name)?;
+        Ok(log.delete_cut(0)?.with_append_witness(&log, target))
+    };
+    let rows = |cut: LogCut<H>| -> fori_core::Result<_> { Ok(cut.with_log_witness(store.reflog_for_edit(name)?)) };
+    reject(rows(LogCut::All)?, true, "reflog target")?;
+
     // A log-only peer changes neither the branch nor the selected entry.
     let tip = repo.git(&["rev-parse", "main"]);
     let tip = std::str::from_utf8(tip.trim_ascii())?;
@@ -103,24 +111,33 @@ fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
 
     // Git finishes an append after the command's last read, before the backend takes its lock.
     let expire = report(LogCut::All)?;
+    let expire_rows = rows(LogCut::All)?;
+    let drop_rows = rows(LogCut::Drop)?;
     let drop_log = report(LogCut::Drop)?;
     let selected = report(store.reflog(name)?.delete_cut(0)?)?;
     let stale = LogCut::Stale { expiry: Box::new(report(LogCut::Before(0))?), broken: Default::default() };
     repo.git(&["update-ref", "-m", "peer", "refs/heads/topic", "side"]);
-    for cut in [expire, drop_log, selected, stale] {
+    for cut in [expire, drop_log, selected, stale, expire_rows, drop_rows] {
         reject(cut, false, "reflog changed")?;
     }
 
     // The visible rows can be restored byte-for-byte without restoring the tip.
     let remove = report(store.reflog(name)?.delete_cut(0)?)?;
+    let original = append()?;
+    let keep = rows(LogCut::Before(0))?;
     repo.git(&["update-ref", "-m", "advance", "refs/heads/topic", "main"]);
     repo.git(&["reflog", "delete", "topic@{0}"]);
     reject(remove, true, "reflog target changed")?;
+    reject(original, true, "reflog target changed")?;
+    store.prune_log(name, keep, false)?;
+    assert_eq!(store.resolve(name)?.id, store.resolve(RefName::new(b"refs/heads/main")?)?.id);
     for target in ["refs/heads/main", "refs/heads/twin"] {
         let expire = report(LogCut::All)?;
+        let entry = append()?;
         repo.git(&["symbolic-ref", "-m", "redirect", "refs/heads/topic", target]);
         repo.git(&["reflog", "delete", "topic@{0}"]);
         reject(expire, true, "reflog target changed")?;
+        reject(entry, true, "reflog target changed")?;
     }
     let drop_log = report(LogCut::Drop)?;
     repo.git(&["update-ref", "--no-deref", "-m", "direct", "refs/heads/topic", "main"]);
@@ -129,12 +146,16 @@ fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
 
     // An edit to an unselected row matters, even with identical tip, count and selected entry.
     let first = report(store.reflog(name)?.delete_cut(1)?)?;
+    let original = append()?;
+    let original_rows = rows(LogCut::Drop)?;
     let replaced = store.reflog(name)?.delete_cut(0)?;
     repo.git(&["reflog", "delete", "topic@{0}"]);
     repo.git(&["update-ref", "-m", "replacement", "refs/heads/topic", "side"]);
     repo.git(&["update-ref", "-m", "advance", "refs/heads/topic", "main"]);
     repo.git(&["reflog", "delete", "topic@{0}"]);
     reject(first, true, "reflog changed")?;
+    reject(original, true, "reflog changed")?;
+    reject(original_rows, false, "reflog changed")?;
     // A fresh report cannot authorize a stale selection made before it.
     reject(report(replaced)?, true, "reflog entry changed")?;
 
@@ -149,7 +170,9 @@ fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
     assert!(store.reflog_exists(name)?);
     assert_eq!(store.reflog(name)?.entries().count(), 0);
     let disappeared = report(LogCut::All)?;
+    let empty = rows(LogCut::All)?;
     store.prune_log(name, report(LogCut::Drop)?, false)?;
+    reject(empty, false, "reflog")?;
     assert!(!store.reflog_exists(name)?);
     reject(disappeared, false, "reflog")?;
     assert!(!store.reflog_exists(name)?);
@@ -164,6 +187,35 @@ fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
     repo.git(&["branch", "topic"]);
     repo.git(&["reflog", "delete", "topic@{0}"]);
     reject(orphan, true, "reflog target changed")?;
+
+    // A suffix ending at the right tip is insufficient if it skips a transition.
+    let original = append()?;
+    let side = repo.git(&["rev-parse", "side"]);
+    let side = std::str::from_utf8(side.trim_ascii())?;
+    repo.git(&["reflog", "write", "refs/heads/topic", side, tip, "gap"]);
+    reject(original, true, "reflog changed")?;
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    let original = append()?;
+    repo.git(&["reflog", "write", "refs/heads/topic", tip, side, "no tip update"]);
+    reject(original, true, "reflog target changed")?;
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+
+    // A repeated selector keeps its first selection, not the peer's new tip.
+    repo.git(&["update-ref", "-m", "selected", "refs/heads/topic", side]);
+    let original = append()?;
+    let stale = LogCut::Stale { expiry: Box::new(append()?), broken: Default::default() };
+    let strict_expiry = LogCut::All.with_append_witness(&store.reflog_for_edit(name)?, store.read(name)?);
+    repo.git(&["update-ref", "-m", "peer", "refs/heads/topic", tip]);
+    reject(stale, true, "cannot combine stale expiry")?;
+    reject(strict_expiry, true, "reflog changed")?;
+    store.prune_log_update(name, original, true)?;
+    assert_eq!(repo.git(&["reflog", "show", "--format=%gs", "topic"]).trim_ascii(), b"peer\norphan");
+    assert_eq!(store.resolve(name)?.id, store.resolve(RefName::new(b"refs/heads/main")?)?.id);
+    let original = append()?;
+    repo.git(&["update-ref", "-m", "next", "refs/heads/topic", side]);
+    repo.git(&["update-ref", "-m", "last", "refs/heads/topic", tip]);
+    store.prune_log_update(name, original, true)?;
+    assert_eq!(repo.git(&["reflog", "show", "--format=%gs", "topic"]).trim_ascii(), b"last\nnext\norphan");
     repo.git(&["fsck", "--full", "--strict"]);
     Ok(())
 }
@@ -174,6 +226,72 @@ fn reported_reflog_and_immediate_target_must_match_under_lock() -> Test {
         witnessed::<Sha1>("sha1", tables)?;
         witnessed::<Sha256>("sha256", tables)?;
     }
+    Ok(())
+}
+
+#[test]
+fn log_only_edits_do_not_open_packed_refs() -> Test {
+    let repo = fixture("sha1", false, "log-only")?;
+    let dir = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&dir, &dir);
+    let name = RefName::new(b"refs/heads/side")?;
+    let packed = dir.join("packed-refs");
+    let saved = dir.join("saved");
+    fs::rename(&packed, &saved)?;
+    fs::create_dir(&packed)?;
+    assert!(store.read(name).is_err());
+    let log = store.reflog_for_edit(name)?;
+    assert_eq!(log.entries().count(), 1);
+    let expire = LogCut::Stale { expiry: Box::new(LogCut::All.with_log_witness(log)), broken: Default::default() };
+    store.prune_log(name, expire, false)?;
+    let empty = store.reflog_for_edit(name)?;
+    assert_eq!(empty.entries().count(), 0);
+    store.prune_log(name, LogCut::Drop.with_log_witness(empty), false)?;
+    store.prune_log(name, LogCut::Before(0), false)?;
+    assert!(!store.reflog_exists(name)?);
+    fs::remove_dir(&packed)?;
+    fs::rename(saved, packed)?;
+    assert!(store.read(name)?.is_some());
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_reads_reject_redirects_and_nonregular_logs() -> Test {
+    use std::os::unix::fs::symlink;
+    let repo = fixture("sha1", false, "edit-read")?;
+    let dir = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&dir, &dir);
+    let name = RefName::new(b"refs/heads/main")?;
+    let path = dir.join("logs/refs/heads/main");
+    let saved = dir.join("saved");
+    fs::rename(&path, &saved)?;
+    let bytes = fs::read(&saved)?;
+    symlink(&saved, &path)?;
+    assert_eq!(store.reflog(name)?.entries().count(), 2);
+    assert!(store.reflog_for_edit(name).is_err());
+    assert!(store.prune_log(name, LogCut::All, false).is_err());
+    assert_eq!(fs::read(&saved)?, bytes);
+    fs::remove_file(&path)?;
+    assert!(std::process::Command::new("mkfifo").arg(&path).status()?.success());
+    assert!(store.reflog_for_edit(name).is_err());
+    assert!(store.prune_log(name, LogCut::All, false).is_err());
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    assert!(store.reflog_for_edit(name).is_err());
+    fs::remove_dir(&path)?;
+    fs::rename(&saved, &path)?;
+    let heads = dir.join("logs/refs/heads");
+    fs::rename(&heads, &saved)?;
+    symlink(&saved, &heads)?;
+    assert!(store.reflog_for_edit(name).is_err());
+    fs::remove_file(&heads)?;
+    fs::rename(&saved, &heads)?;
+    assert_eq!(store.reflog_for_edit(name)?.entries().count(), 2);
+    assert!(!dir.join("refs/heads/main.lock").exists());
+    assert!(!dir.join("logs/refs/heads/main.lock").exists());
+    repo.git(&["fsck", "--full", "--strict"]);
     Ok(())
 }
 

@@ -99,6 +99,10 @@ pub trait RefStore<H: HashKind> {
     /// Empty logs and symbolic references leave the ref unchanged.
     fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
+    /// Read a log for edit planning without accepting display-only redirects.
+    fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        self.reflog(name)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
 
     /// First raw child under any of these refs, excluding only exact planned

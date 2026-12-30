@@ -100,6 +100,9 @@ impl<H: HashKind> RefStore<H> for Display<H> {
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.files.reflog(name)
     }
+    fn reflog_for_edit(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        self.files.reflog_for_edit(name)
+    }
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
         self.files.reflog_names()
     }

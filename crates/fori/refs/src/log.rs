@@ -22,12 +22,19 @@ impl<H: HashKind> SelectedEntry<H> {
 }
 
 #[derive(Debug)]
+pub enum WitnessTarget<H: HashKind> {
+    LogOnly,
+    Exact(Option<Target<H>>),
+    Append(Id<H>),
+}
+
+#[derive(Debug)]
 pub enum LogCut<H: HashKind> {
     Entry(SelectedEntry<H>),
     Witnessed {
         cut: Box<Self>,
         reported: Vec<u8>,
-        target: Option<Target<H>>,
+        target: WitnessTarget<H>,
     },
     Before(u64),
     All,
@@ -48,7 +55,22 @@ impl<H: HashKind> LogCut<H> {
     /// Bind a reported decision to the exact visible log and immediate ref under the writer lock.
     /// Pass `RefStore::read`, not a resolved tip: even an equal-ID redirect changes the target.
     pub fn with_witness(self, log: Reflog<H>, target: Option<Target<H>>) -> Self {
-        Self::Witnessed { cut: Box::new(self), reported: log.0, target }
+        Self::Witnessed { cut: Box::new(self), reported: log.0, target: WitnessTarget::Exact(target) }
+    }
+
+    /// Guard the rows alone for edits that never update the reference.
+    pub fn with_log_witness(self, log: Reflog<H>) -> Self {
+        Self::Witnessed { cut: Box::new(self), reported: log.0, target: WitnessTarget::LogOnly }
+    }
+
+    /// For a nonverbose deletion, a peer may append after selection. Capture the
+    /// immediate target before reading `log`; keep the log for repeated selectors.
+    pub fn with_append_witness(self, log: &Reflog<H>, target: Option<Target<H>>) -> Self {
+        let target = match (&self, target) {
+            (Self::Entry(selected), Some(Target::Direct(id, _))) if !selected.stash => WitnessTarget::Append(id),
+            (_, target) => WitnessTarget::Exact(target),
+        };
+        Self::Witnessed { cut: Box::new(self), reported: log.0.clone(), target }
     }
 
     pub(crate) fn witnessed(&self) -> bool {
@@ -62,27 +84,59 @@ impl<H: HashKind> LogCut<H> {
     pub(crate) fn verify_witness<'a>(
         &self,
         lines: impl Iterator<Item = &'a [u8]> + Clone,
-        current: Option<&Target<H>>,
+        update: bool,
+        current: impl Fn() -> Result<Option<Target<H>>>,
     ) -> Result<&Self> {
         match self {
             Self::Witnessed { cut, reported, target } => {
-                if !lines.clone().eq(reported.split_inclusive(|&b| b == b'\n')) {
-                    return Err(Error::invalid("reflog changed before update"));
+                let changed = || Error::invalid("reflog changed before update");
+                let mut remaining = lines.clone();
+                let mut count = 0;
+                for line in reported.split_inclusive(|&b| b == b'\n') {
+                    if remaining.next() != Some(line) {
+                        return Err(changed());
+                    }
+                    count += 1;
                 }
-                // Packing can add or discard a cached peel without changing the ref.
-                let same = match (target.as_ref(), current) {
-                    (Some(Target::Direct(a, _)), Some(Target::Direct(b, _))) => a == b,
-                    (Some(Target::Symbolic(a)), Some(Target::Symbolic(b))) => a == b,
-                    (None, None) => true,
-                    _ => false,
+                if !matches!(target, WitnessTarget::Append(_)) && remaining.next().is_some() {
+                    return Err(changed());
+                }
+                let same = match target {
+                    WitnessTarget::LogOnly => !update,
+                    // Packing may change a cached peel without changing the reference.
+                    WitnessTarget::Exact(expected) => match (expected, current()?) {
+                        (Some(Target::Direct(a, _)), Some(Target::Direct(b, _))) => *a == b,
+                        (Some(Target::Symbolic(a)), Some(Target::Symbolic(b))) => *a == b,
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    WitnessTarget::Append(start) => {
+                        // Only remove an original row. Every appended row must survive,
+                        // and the surviving suffix must lead to the locked direct tip.
+                        if !matches!(&**cut, Self::Entry(s) if !s.stash && s.ordinal < count) {
+                            return Err(changed());
+                        }
+                        let mut tip = *start;
+                        for line in remaining {
+                            let entry = Reflog::<H>::checked(line)?;
+                            if entry.old != tip || entry.new.is_null() {
+                                return Err(changed());
+                            }
+                            tip = entry.new;
+                        }
+                        matches!(current()?, Some(Target::Direct(id, _)) if id == tip)
+                    }
                 };
                 if !same {
                     return Err(Error::invalid("reflog target changed before update"));
                 }
-                cut.verify_witness(lines, current)
+                cut.verify_witness(lines, update, current)
             }
             Self::Stale { expiry, .. } => {
-                expiry.verify_witness(lines, current)?;
+                // Stale expiry can remove additional rows, including a peer's suffix.
+                if matches!(expiry.verify_witness(lines, update, current)?, Self::Entry(_)) {
+                    return Err(Error::invalid("cannot combine stale expiry with selected deletion"));
+                }
                 Ok(self)
             }
             _ => Ok(self),
@@ -262,8 +316,8 @@ impl<H: HashKind> Files<H> {
         let mut locked = None;
         let cut = if cut.witnessed() {
             let lock = output_lock()?;
-            let log = self.reflog(name)?;
-            let action = cut.verify_witness(log.0.split_inclusive(|&b| b == b'\n'), self.read(name)?.as_ref())?;
+            let log = self.reflog_for_edit(name)?;
+            let action = cut.verify_witness(log.0.split_inclusive(|&b| b == b'\n'), update, || self.read(name))?;
             locked = Some((lock, log));
             action
         } else {
@@ -290,7 +344,7 @@ impl<H: HashKind> Files<H> {
         }
         let (mut output, log) = match locked {
             Some(pair) => pair,
-            None => match self.reflog(name) {
+            None => match self.reflog_for_edit(name) {
                 Ok(log) => (output_lock()?, log),
                 Err(e) if e.is_not_found() && !matches!(cut, LogCut::Entry(_)) => return Ok(()),
                 Err(e) => return Err(e),

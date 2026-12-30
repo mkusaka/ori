@@ -716,7 +716,9 @@ impl<H: HashKind> Reftable<H> {
             let entry = crate::log::parse::<H>(line)?;
             (!entry.old.is_null() || !entry.new.is_null()).then_some(line.as_slice())
         });
-        let cut = cut.verify_witness(visible.clone(), snapshot.refs.get(name).map(|(_, target)| target))?;
+        let cut = cut.verify_witness(visible.clone(), update, || {
+            Ok(snapshot.refs.get(name).map(|(_, target)| target.clone()))
+        })?;
         let cleanup = cut.check_locked(crate::RefName::new(name)?, visible, || {
             Ok(match snapshot.refs.get(name) {
                 Some((_, Target::Direct(id, _))) => Some(*id),
