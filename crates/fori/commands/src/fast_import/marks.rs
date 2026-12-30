@@ -163,21 +163,18 @@ impl<H: HashKind> Marks<H> {
         {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
-        let mut draft = Draft::new(path, self.exported.as_ref())?;
-        {
-            let mut writer = BufWriter::new(&mut draft);
-            if let Some(run) = self.runs.last_mut() {
-                for row in run.iter::<H>()? {
-                    let (mark, id) = row?;
-                    writeln!(writer, ":{mark} {id}").map_err(fail)?;
-                }
-            } else {
-                for (mark, id) in self.rows() {
-                    writeln!(writer, ":{mark} {id}").map_err(fail)?;
-                }
-            }
-            writer.flush().map_err(fail)?;
+        let draft = Draft::new(path, self.exported.as_ref())?;
+        let mut writer = BufWriter::new(draft);
+        let mut write = |(mark, id)| writeln!(writer, ":{mark} {id}").map_err(fail);
+        let result = if let Some(run) = self.runs.last_mut() {
+            run.iter::<H>()?.try_for_each(|row| write(row?))
+        } else {
+            self.rows().try_for_each(write)
         }
+        .and_then(|()| writer.flush().map_err(fail));
+        // Dropping a BufWriter retries buffered bytes even after a failed flush.
+        let (draft, _) = writer.into_parts();
+        result?;
         self.exported = Some(draft.publish()?);
         Ok(())
     }

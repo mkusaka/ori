@@ -97,8 +97,17 @@ def checkpoint(opts, exe, expected=None, change=None, site=None, full=False, ali
                     or (alias and os.readlink(path) != 'saved')):
                 raise RuntimeError(('wrong complete marks export', result.returncode, result.stderr[:180]))
             return current, events
-        if result.returncode != 128 or b'marks' not in result.stderr:
+        if full:
+            errors = [line for line in result.stderr.splitlines() if line.startswith(b'error: ')]
+            if (result.returncode != 1 or len(errors) != 2 or not errors[1].startswith(b'error: cannot write marks ')
+                    or b'automatic reftable compaction failed' not in result.stderr):
+                raise RuntimeError(('lost checkpoint or marks error', site, result.returncode, errors))
+        elif result.returncode != 128 or b'marks' not in result.stderr:
             raise RuntimeError(('ignored failed export', site, result.returncode, result.stderr[:180]))
+        if site[0] == 'write':
+            writes = [event for event in events if event[0::2] == ('write', '../marks.lock')]
+            if not writes or writes[-1] != events[-1] or (not full and writes[-1] != site[:3]) or (full and len(writes) != 1):
+                raise RuntimeError(('unexpected writes after failed marks export', site, events))
         # The two writes in a checkpoint stream are different generations, not retries.
         previous = [event for event in events[:site[1]-1] if event[2] == site[2]]
         if full or not previous:

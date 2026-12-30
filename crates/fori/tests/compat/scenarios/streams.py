@@ -195,6 +195,26 @@ def import_identity(r):
             b'tagger Stream <s@example.org> 1234567200 +0000\ndata 3\ntag\ndone\n'))
 
 
+def import_failures(ending):
+    def scenario(r):
+        r.write('base', b'base\n')
+        r.setup('add', 'base')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'imported/sub')
+        old = r.setup('rev-parse', 'refs/heads/imported/sub')
+        # A ref namespace conflict and an obstructed export directory fail
+        # independently. Neither failure may replace the existing inputs.
+        blocker = r.write('blocked', b'local\n')
+        inode = blocker.stat().st_ino
+        yield step('fast-import', '--quiet', '--export-marks=blocked/marks', data=(
+            b'commit refs/heads/imported\nmark :1\ncommitter Test <test@example.org> 1750000000 +0000\n'
+            b'data 4\ntext\n\n' + ending))
+        assert blocker.read_bytes() == b'local\n' and blocker.stat().st_ino == inode
+        assert r.setup('rev-parse', 'refs/heads/imported/sub') == old
+        yield step('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/imported')
+    return scenario
+
+
 def checkpoint(r):
     yield step('fast-import', '--quiet', '--import-marks-if-exists=.git/prior',
                '--export-marks=.git/prior', data=b'''feature alias
@@ -585,6 +605,7 @@ cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, '
          'streams.import-edges': import_edges,
          'streams.gitlink': import_gitlink,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
+         'streams.import-failures-eof': import_failures(b''), 'streams.import-failures-done': import_failures(b'done\n'),
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
          'streams.replay': replay,

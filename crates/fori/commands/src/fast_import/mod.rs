@@ -184,17 +184,21 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
         reply,
         failed: false,
     };
-    loop {
-        let Some(line) = input.next()? else {
-            if state.opts.done {
-                return Err(Error::invalid("stream ends early: expected done"));
-            }
-            break;
+    let status = loop {
+        let line = match input.next()? {
+            None if state.opts.done => return Err(Error::invalid("stream ends early: expected done")),
+            None => b"done".as_slice(),
+            Some(line) => line,
         };
         match line {
-            b"done" => break,
-            b"checkpoint" => {
-                state.checkpoint(ctx)?;
+            b"done" | b"checkpoint" => {
+                let done = line == b"done";
+                if let Some(status) = state.checkpoint(ctx)? {
+                    break status;
+                }
+                if done {
+                    break if state.failed { ExitStatus::Failure } else { ExitStatus::Success };
+                }
                 input.optional_lf()?;
             }
             b"alias" => {
@@ -257,9 +261,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
             _ if state.query(ctx, line, None)? => (),
             _ => return Err(Error::invalid(format!("unsupported command: {}", String::from_utf8_lossy(line)))),
         }
-    }
-    state.checkpoint(ctx)?;
-    // The final checkpoint also opens a fresh, empty pack.
+    };
+    // Even a failed marks export leaves a fresh, empty pack. Discard it
+    // explicitly rather than letting its buffered header flush on drop.
     state.objects.pack.finish_import(&state.opts.install, 0)?;
     if let (Some(file), Some(path)) = (state.edges, &state.opts.edges) {
         fori_core::close(file).map_err(|e| Error::io("close pack edges", path, e))?;
@@ -273,7 +277,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
             stats.packs
         );
     }
-    Ok(if state.failed { ExitStatus::Failure } else { ExitStatus::Success })
+    Ok(status)
 }
 
 fn branch_name(name: &[u8]) -> Result<Vec<u8>> {
@@ -353,7 +357,8 @@ impl<H: HashKind> Import<'_, H> {
         }
         Err(Error::invalid("tag chain too deep"))
     }
-    fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
+    // A terminal status stops the stream without another checkpoint at EOF.
+    fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<Option<ExitStatus>> {
         let mut next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
         next.reuse_import_sources(Some(&mut self.objects.pack));
         next.check_import_sources()?;
@@ -389,6 +394,7 @@ impl<H: HashKind> Import<'_, H> {
         stats.loose.clear();
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
+        let mut ref_error = false;
         for (name, branch) in branches {
             let tip = branch.tip.filter(|tip| {
                 let keep = name.strip_prefix(b"refs/replace/") != Some(tip.id.hex().as_bytes());
@@ -430,7 +436,7 @@ impl<H: HashKind> Import<'_, H> {
             self.objects.pack.check_import_sources()?;
             if let Err(e) = refs::publish_named(ctx, &*refs, edit, false) {
                 eprintln!("error: {e}");
-                self.failed = true;
+                ref_error = true;
             }
         }
         if !self.tags.is_empty() {
@@ -449,14 +455,24 @@ impl<H: HashKind> Import<'_, H> {
             self.objects.pack.check_import_sources()?;
             if let Err(e) = refs::publish(ctx, &*refs, &edits, false) {
                 eprintln!("error: {e}");
-                self.failed = true;
+                ref_error = true;
             }
         }
+        self.failed |= ref_error;
         self.objects.pack.check_import_sources()?;
-        if let Some(path) = &self.opts.export {
-            self.marks.save(path)?;
+        if let Some(path) = &self.opts.export
+            && let Err(e) = self.marks.save(path)
+        {
+            // Keep this checkpoint's transaction failure and both diagnostics.
+            // A peer dispute or a failed generation check is still fatal.
+            if ref_error && matches!(e.reason(), fori_core::Reason::Io { action: "write marks", .. }) {
+                eprintln!("error: {e}");
+                return Ok(Some(ExitStatus::Failure));
+            }
+            eprintln!("fatal: {e}");
+            return Ok(Some(ExitStatus::Fatal));
         }
-        Ok(())
+        Ok(None)
     }
     fn query(&mut self, ctx: &Context<'_>, line: &[u8], current: Option<&mut Tree<H>>) -> Result<bool> {
         if let Some(mark) = line.strip_prefix(b"get-mark ") {

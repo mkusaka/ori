@@ -220,10 +220,16 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
             raise RuntimeError('failed update changed the initial stack')
         return
     missing_marks = writer == 'import-checkpoint' and full
-    status = 1 if writer == 'import-checkpoint' and not full else 128
+    status = 1 if writer == 'import-checkpoint' else 128
     if tracking:
         status = 0
-    if result.returncode != status or (missing_marks and b'fatal: cannot write marks ' not in result.stderr):
+    if missing_marks:
+        errors = [line for line in result.stderr.splitlines() if line.startswith(b'error: ')]
+        writes = [e for e in events if e[0::2] == ('write', '../marks.lock')]
+        if (len(errors) != 2 or not errors[1].startswith(b'error: cannot write marks ')
+                or len(writes) != 1 or writes[0][1] <= site[1]):
+            raise RuntimeError(('wrong transaction and marks failure', site, errors, writes))
+    if result.returncode != status:
         raise RuntimeError(('unexpected late transaction error', result.returncode, result.stderr[:200]))
     if writer == 'import-checkpoint':
         new = clean['references'][name][1].decode()
