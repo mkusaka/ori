@@ -63,7 +63,9 @@ def evidence(streams, lock, hit, *, report=False):
     parent, name = lock.rsplit('/', 1)
     relative = re.compile(r'unlinkat\(\d+<' + re.escape(parent) + '>, "' + re.escape(name) + r'", 0\)\s+= 0$')
     marker = re.compile(r'mkdir(?:at)?\(' + cwd + '"' + re.escape(hit) + r'", 0700\)\s+= 0$')
-    target = re.compile(r'(\d+)<' + re.escape(lock) + r'( \(deleted\))?>')
+    target = re.compile(r'(\d+)<' + re.escape(lock) + r'(?: \(deleted\))?>')
+    # strace 6.8 prints the deletion flag after the closing angle bracket.
+    closed = re.compile(r'close\(\d+<' + re.escape(lock) + r'(?: \(deleted\)>|>\(deleted\))\)\s+= 0')
     owner = fd = flags = None
     order = []
     writes = total = 0
@@ -83,10 +85,14 @@ def evidence(streams, lock, hit, *, report=False):
                     r'(?:close|p?write\w*|dup\w*|fcntl|ftruncate)\(' + fd + r'[,)]', line)):
                 raise RuntimeError('lost descriptor identity while tracking child lock')
             elif match := target.search(line):
+                op = line.partition('(')[0]
+                if report and op == 'close':
+                    print('module-fetch kernel close', 'tid', tid, line, flush=True)
                 if tid != owner or match[1] != fd or 'close' in order:
                     raise RuntimeError('different or reused child lock descriptor')
-                op = line.partition('(')[0]
-                if op == 'close' and match[2] and re.search(r'\)\s+= 0$', line):
+                if op == 'close':
+                    if not closed.fullmatch(line):
+                        raise RuntimeError(('expected successful close of deleted child lock', line))
                     order.append('close')
                 elif op in ('write', 'writev', 'pwrite64', 'pwritev', 'pwritev2'):
                     length = re.search(r'\)\s+= (\d+)$', line)
@@ -120,7 +126,16 @@ def controls():
     evidence({1: valid}, lock, 'hit')
     pinned = f'unlinkat(9<{lock.rsplit("/", 1)[0]}>, "HEAD.lock", 0) = 0'
     evidence({1: [start, pinned, mark, end]}, lock, 'hit')
-    for bad in ([start, pinned.replace('origin>', 'other>'), mark, end],
+    outside = f'close(7<{lock}>(deleted)) = 0'
+    evidence({1: [start, pinned, mark, outside, 'fcntl(7, F_GETFD) = -1 EBADF']}, lock, 'hit')
+    for bad in ([start, remove, mark, outside.replace(' = 0', ' = -1 EIO')],
+                [start, remove, mark, outside.replace('7<', '8<')],
+                [start, remove, mark, outside.replace('>(deleted)', '> (deleted)')],
+                [start, remove, mark, outside.replace('>(deleted)', ' (deleted)>(deleted)')],
+                [start, remove, mark, outside, outside],
+                [start, remove, f'write(7<{lock}>(deleted), "x", 1) = 1', mark, outside],
+                [start, mark, remove, outside],
+                [start, pinned.replace('origin>', 'other>'), mark, end],
                 [start, f'write(7<{lock}>, "a", 1) = 1', *valid[1:]],
                 [start, f'close(7<{lock}>) = 0', *valid], [start, *valid],
                 [start, 'close(7) = 0', *valid[1:]], [start, 'write(7, "a", 1) = 1', *valid[1:]],
@@ -135,6 +150,6 @@ def controls():
     try:
         evidence({1: valid[:-1], 2: [end]}, lock, 'hit')
     except RuntimeError:
-        print('PASS child lock trace controls: writes, reuse, wrong process and shifted close rejected')
+        print('PASS child lock trace controls: both deleted forms; writes, reuse, wrong process and shifted close rejected')
     else:
         raise RuntimeError('accepted another process closing the child lock')

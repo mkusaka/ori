@@ -117,38 +117,40 @@ impl<H: HashKind> CommitState<H> {
     }
 
     fn check(&self, store: &dyn RefStore<H>) -> Result<()> {
+        self.check_operation(store, self.replay, self.auto)
+    }
+
+    fn check_operation(&self, store: &dyn RefStore<H>, replay: Option<Replay<H>>, auto: Option<Id<H>>) -> Result<()> {
         for marker in &self.markers {
             let lock = marker.path.with_extension("lock");
             if Stamp::get(&lock)?.is_some() {
                 return Err(fori_core::Reason::Locked(lock).into());
             }
         }
-        self.check_heads(store, self.replay, self.auto)?;
+        self.check_heads(store, replay, auto)?;
         self.check_journal()
     }
 
     fn finish(&self, ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
         self.check(store)?;
         if let Some(action) = self.replay {
-            sequence::finish_pick_checked(
-                ctx,
-                store,
-                matches!(action, Replay::Pick(_)),
-                || self.check(store),
-                || {
-                    self.check_heads(store, None, self.auto)?;
-                    self.check_journal()
-                },
-            )?;
+            sequence::clear_pick_head(ctx, store, matches!(action, Replay::Pick(_)), || self.check(store))?;
+            self.check_operation(store, None, self.auto)?;
         }
         // Do not recreate a repository moved by concurrent absorption.
         if !ctx.repo.layout.git_dir.is_dir() {
             return Err(Error::invalid("repository moved during commit"));
         }
+        // As in sequencer_post_commit_cleanup, AUTO_MERGE hooks see both the journal and merge files.
         let removed =
-            refs::cleanup_auto_merge_checked(ctx, store, committer, || self.check_heads(store, None, self.auto))?;
+            refs::cleanup_auto_merge_checked(ctx, store, committer, || self.check_operation(store, None, self.auto))?;
+        let auto = if removed { None } else { self.auto };
+        if self.replay.is_some() {
+            self.check_operation(store, None, auto)?;
+            sequence::finish_pick_journal(ctx, || self.check_operation(store, None, auto))?;
+        }
         let paths = self.markers.iter().filter(|m| m.image.is_some()).map(|m| m.path.clone());
-        sequence::remove_checked(paths, || self.check_heads(store, None, if removed { None } else { self.auto }))
+        sequence::remove_checked(paths, || self.check_heads(store, None, auto))
     }
 }
 

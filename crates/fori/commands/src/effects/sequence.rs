@@ -294,25 +294,21 @@ pub(crate) fn begin(ctx: &Context<'_>) -> Result<()> {
     std::fs::create_dir(&dir).map_err(|e| fori_core::Error::io("create", dir, e))
 }
 
-/// An ordinary commit consumes the operation ref, not the remaining
-/// series. Only the replay loop updates abort-safety after a step.
-pub(crate) fn finish_pick<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, pick: bool) -> Result<()> {
-    finish_pick_checked(ctx, store, pick, || Ok(()), || Ok(()))
-}
-
-pub(super) fn finish_pick_checked<H: HashKind>(
+pub(super) fn clear_pick_head<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     pick: bool,
-    before: impl FnOnce() -> Result<()>,
-    after: impl Fn() -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let name: &[u8] = if pick { b"CHERRY_PICK_HEAD" } else { b"REVERT_HEAD" };
     // Preserve the zero old-ID hook input; validate the observed ID under the prepared reservation.
-    refs::publish_with(ctx, store, &[operation_edit(name, None)?], false, before)?;
-    after()?;
+    refs::publish_with(ctx, store, &[operation_edit(name, None)?], false, check)
+}
+
+/// Only the replay loop advances abort-safety for a remaining series.
+pub(super) fn finish_pick_journal(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
     if todo::last_pick(ctx)? {
-        forget_checked(ctx, after)?;
+        forget_checked(ctx, check)?;
     }
     Ok(())
 }
