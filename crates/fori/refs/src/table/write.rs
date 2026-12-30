@@ -736,7 +736,16 @@ impl<H: HashKind> Reftable<H> {
             && let Some(id) = previous.filter(|id| !id.is_null())
             && matches!(snapshot.refs.get(name), Some((_, Target::Direct(..))))
         {
-            delta.refs.insert(name.to_vec(), (next, Some(Target::Direct(id, Peel::Unknown))));
+            // A concurrent append can change which entry survives the cut.
+            let peel = if let crate::LogCut::Entry(selected) = &cut
+                && let Some((tag, target)) = selected.peeled
+                && tag == id
+            {
+                Peel::Peeled(target)
+            } else {
+                Peel::Unknown
+            };
+            delta.refs.insert(name.to_vec(), (next, Some(Target::Direct(id, peel))));
         }
         let data = delta.encode(next, next, self.settings)?;
         let publication = stage(&backend.dir, next, next, &data, self.settings.sync)?;

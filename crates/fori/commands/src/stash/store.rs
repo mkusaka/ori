@@ -1,6 +1,6 @@
 use super::{
-    Change, Context, Error, ExitStatus, Expected, Follow, HashKind, Id, ObjectKind, OsStrExt, OsString, Recovery,
-    RefName, RefStore, Result, STASH, refs, revision,
+    Change, Context, Error, ExitStatus, Expected, Follow, HashKind, Id, OsStrExt, OsString, Recovery, RefName,
+    RefStore, Result, STASH, refs, revision,
 };
 use fori_refs::{Edit, Target};
 
@@ -159,20 +159,7 @@ pub(super) fn run<H: HashKind>(
         Err(err) => return Err(err),
     };
     let objects = ctx.objects::<H>()?;
-    let mut buf = Vec::new();
-    let kind = objects.read(&id, &mut buf)?;
-    if kind != ObjectKind::Commit {
-        eprintln!("error: object {id} is a {}, not a commit", kind.name());
-        return Err(Error::invalid(format!("'{id}' is not a stash-like commit")));
-    }
-    let commit = super::Commit::<H>::parse(&buf)?;
-    let mut parents = commit.parents();
-    let (Some(base), Some(index)) = (parents.next(), parents.next()) else {
-        return Err(Error::invalid(format!("'{id}' is not a stash-like commit")));
-    };
-    let mut parent = Vec::new();
-    super::exchange::read(&objects, base, &mut parent)?;
-    super::exchange::read(&objects, index, &mut parent)?;
+    super::validate(&objects, id, None)?;
     publish(ctx, store, previous, id, message.unwrap_or(b"Created via \"git stash store\"."))?;
     Ok(ExitStatus::Success)
 }

@@ -2375,6 +2375,89 @@ def stash_show_changes(r):
     r.setup('stash', 'push', '-uq', '-m', 'both')
 
 
+def tagged_stash(r):
+    stash_show_changes(r)
+    r.setup('tag', '-am', 'entry', 'entry', 'refs/stash')
+    r.setup('tag', '-am', 'nested', 'nested', 'entry')
+    r.setup('tag', '-am', 'other', 'other', 'HEAD')
+
+
+def stash_show_tags(r):
+    tagged_stash(r)
+    for name in ('entry', 'nested', 'nested^{}', 'refs/tags/entry'):
+        yield step('stash', 'show', '--name-only', '-u', name)
+        yield step('stash', 'show', '--only-untracked', '-p', name)
+    yield step('stash', 'show', '--stat', 'other')
+
+
+def stash_store_tags(r):
+    tagged_stash(r)
+    for name in ('entry', 'nested', 'other'):
+        yield step('stash', 'store', '-m', 'tagged', name)
+        yield step('rev-parse', 'refs/stash')
+        yield step('stash', 'show', '--name-status', '-u')
+    yield step('stash', 'drop')
+    yield step('rev-parse', 'refs/stash')
+
+
+def stash_drop_tags(r):
+    tagged_stash(r)
+    r.setup('stash', 'store', 'entry')
+    r.setup('stash', 'store', 'nested')
+    yield step('stash', 'drop', '2')
+    yield step('rev-parse', 'refs/stash')
+    r.setup('stash', 'store', 'entry^{}')
+    yield step('stash', 'drop', '1')
+    yield step('rev-parse', 'refs/stash')
+    yield step('stash', 'drop')
+    yield step('rev-parse', 'refs/stash')
+    yield step('stash', 'show', '-u', '--name-only')
+    yield step('stash', 'drop')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_list_tags(r):
+    tagged_stash(r)
+    r.setup('stash', 'store', 'entry')
+    yield step('stash', 'list')
+    yield step('stash', 'list', '--format=%gd %H', 'HEAD')
+    yield step('stash', 'list', '--max-count=0')
+    r.setup('stash', 'store', '-m', 'direct', 'entry^{}')
+    yield step('stash', 'list', '--format=%gd %H %gs')
+    yield step('stash', 'list', '--skip=1', '-1', '--format=%gD %s')
+    yield step('stash', 'show', '1', '--name-status', '-u')
+
+
+def stash_apply_tags(r):
+    tagged_stash(r)
+    yield step('stash', 'apply', '-q', 'nested')
+    r.setup('reset', '--hard', '-q')
+    r.setup('clean', '-fdq')
+    r.setup('stash', 'store', 'entry')
+    yield step('stash', 'pop', '-q')
+    yield step('rev-parse', 'refs/stash')
+
+
+def stash_show_invalid(r):
+    stash_show_changes(r)
+    blob = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    for name in ('HEAD', '@', 'HEAD^{tree}', 'HEAD:a', blob, 'stash^2', 'stash^3',
+                 'refs/stash@{0}^1', 'not-found', '', '9', 'stash@{9}'):
+        yield step('stash', 'show', name)
+    for action in ('apply', 'drop', 'pop'):
+        yield step('stash', action, 'HEAD')
+
+
+def stash_show_without_log(r):
+    stash_show_changes(r)
+    item = r.setup('rev-parse', 'refs/stash').strip().decode()
+    r.setup('stash', 'clear')
+    r.setup('update-ref', 'refs/stash', item)
+    for args in ((), ('0',), ('1',), ('refs/stash@{0}',), ('stash',), ('refs/stash',)):
+        yield step('stash', 'show', '-u', '--name-only', *args)
+    yield step('stash', 'list')
+
+
 def stash_show_status(r):
     stash_show_changes(r)
     for flags in [('--exit-code',), ('--quiet',), ('--check',), ('--check', '--exit-code'),
@@ -2997,6 +3080,13 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
+         'ordinary.stash-show-tags': stash_show_tags,
+         'ordinary.stash-store-tags': stash_store_tags,
+         'ordinary.stash-list-tags': stash_list_tags,
+         'ordinary.stash-drop-tags': stash_drop_tags,
+         'ordinary.stash-apply-tags': stash_apply_tags,
+         'ordinary.stash-show-invalid': stash_show_invalid,
+         'ordinary.stash-show-without-log': stash_show_without_log,
          'ordinary.stash-exchange-help': stash_exchange_help,
          'ordinary.stash-export-options': stash_export_options,
          'ordinary.stash-export-errors': stash_export_errors,

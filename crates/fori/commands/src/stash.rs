@@ -177,7 +177,13 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             let objects = ctx.display_objects::<H>()?;
             let mut buf = Vec::new();
             // Validate the tip even when --max-count=0 skips every record.
+            let mut target = tip;
             let valid = match objects.reader().read_display(&tip, &mut buf) {
+                Ok(ObjectKind::Tag) => {
+                    let (id, kind) = fori_history::peel(&objects, tip, fori_history::Peel::Tags, &mut buf)?;
+                    target = id;
+                    kind == ObjectKind::Commit && objects.reader().read_display(&id, &mut buf)? == ObjectKind::Commit
+                }
                 Ok(kind) => kind == ObjectKind::Commit,
                 Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => false,
                 Err(err) => return Err(err),
@@ -212,7 +218,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             options.push("refs/stash".into());
             options.push("--".into());
-            return crate::log::show_stash(ctx, &*store, &options);
+            return crate::log::show_stash(ctx, &*store, &options, target != tip);
         }
         b"clear" => return store::clear(ctx, &*store, args),
         b"store" => return store::run(ctx, &*store, args),
@@ -243,6 +249,7 @@ fn select<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     argument: Option<&[u8]>,
+    remove: bool,
 ) -> Result<Option<Selection<H>>> {
     let selector = argument.unwrap_or(b"0");
     let short = selector.strip_prefix(b"refs/").unwrap_or(selector);
@@ -253,40 +260,82 @@ fn select<H: HashKind>(
     if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
         let n = revision::number(digits)?;
         let name = RefName::new(STASH)?;
-        if store.resolve(name)?.id.is_some() {
+        let exists = store.resolve(name)?.id.is_some();
+        if exists && store.reflog_exists(name)? {
             let log = store.reflog(name)?;
             if let Some(entry) = log.entries().rev().nth(n) {
-                return Ok(Some((entry.new, Some((n, log.stash_cut(n)?)))));
+                let mut cut = log.stash_cut(n)?;
+                if remove
+                    && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+                    && let fori_refs::LogCut::Entry(selected) = &mut cut
+                    && let Some((_, next)) = log.entries().rev().enumerate().find(|(position, _)| *position != n)
+                    && let Some(target) = refs::cached_peel(&ctx.objects::<H>()?, next.new, &mut Vec::new())?
+                {
+                    selected.cache_peel(next.new, target);
+                }
+                return Ok(Some((entry.new, Some((n, cut)))));
             }
             let label = if selector.starts_with(b"stash@{") { "stash" } else { "refs/stash" };
             return Err(Error::invalid(format!("log for '{label}' only has {} entries", log.entries().count())));
+        } else if !exists && argument.is_none() {
+            eprintln!("No stash entries found.");
+            return Ok(None);
         }
-    } else {
+    } else if !selector.is_empty() {
         match revision::resolve::<H>(ctx, selector) {
             Ok(object) => return Ok(Some((object.id, None))),
             Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {}
             Err(e) => return Err(e),
         }
     }
-    match argument {
-        None => eprintln!("No stash entries found."),
-        Some(value) if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
-            eprintln!("error: refs/stash@{{{}}} is not a valid reference", String::from_utf8_lossy(value));
-        }
-        Some(value) => eprintln!("error: {} is not a valid reference", String::from_utf8_lossy(value)),
-    }
+    eprintln!("error: {} is not a valid reference", selector_label(selector));
     Ok(None)
 }
 
-fn validate<'a, H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &'a mut Vec<u8>) -> Result<Commit<'a, H>> {
-    if objects.read(&id, buf)? != ObjectKind::Commit {
-        return Err(Error::invalid("not a stash-like commit"));
-    }
-    let commit = Commit::<H>::parse(buf)?;
-    if commit.parents().count() < 2 {
-        return Err(Error::invalid(format!("'{}' is not a stash-like commit", id.hex().as_str())));
-    }
-    Ok(commit)
+fn selector_label(selector: &[u8]) -> std::borrow::Cow<'_, str> {
+    let label = String::from_utf8_lossy(selector);
+    if selector.iter().all(u8::is_ascii_digit) { format!("refs/stash@{{{label}}}").into() } else { label }
+}
+
+struct Validated<H: HashKind> {
+    tree: Id<H>,
+    parent: Id<H>,
+    base: Id<H>,
+    staged: Id<H>,
+    extra: Option<Id<H>>,
+}
+
+// Peel only for inspection. The original ID identifies the slot for store and drop.
+fn validate<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, selector: Option<&[u8]>) -> Result<Validated<H>> {
+    let invalid = || {
+        let label = selector.map_or_else(|| id.to_string().into(), selector_label);
+        Error::invalid(format!("'{label}' is not a stash-like commit"))
+    };
+    let mut buf = Vec::new();
+    let kind = objects.read(&id, &mut buf)?;
+    let commit = match kind {
+        ObjectKind::Commit => Commit::<H>::parse(&buf)?,
+        ObjectKind::Tag => {
+            let target = exchange::peel(objects, id, &mut buf)?.ok_or_else(invalid)?;
+            exchange::read(objects, target, &mut buf)?
+        }
+        _ => {
+            if !selector.is_some_and(|name| name.contains(&b':')) {
+                eprintln!("error: object {id} is a {}, not a commit", kind.name());
+            }
+            return Err(invalid());
+        }
+    };
+    let mut parents = commit.parents();
+    let (Some(parent), Some(index)) = (parents.next(), parents.next()) else { return Err(invalid()) };
+    let mut scratch = Vec::new();
+    Ok(Validated {
+        tree: commit.tree,
+        parent,
+        base: exchange::read(objects, parent, &mut scratch)?.tree,
+        staged: exchange::read(objects, index, &mut scratch)?.tree,
+        extra: parents.next(),
+    })
 }
 pub(crate) fn save<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>, message: &[u8]) -> Result<()> {
     store::publish(ctx, store, store::tip(store)?, id, message)

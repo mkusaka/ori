@@ -58,7 +58,7 @@ enum Walk {
     RevList,
     Reflog,
     Log,
-    Stash,
+    Stash { tag_tip: bool },
 }
 
 pub(crate) fn show<H: HashKind>(
@@ -82,8 +82,9 @@ pub(crate) fn show_stash<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
+    tag_tip: bool,
 ) -> Result<ExitStatus> {
-    display(ctx, refs, args, Walk::Stash)
+    display(ctx, refs, args, Walk::Stash { tag_tip })
 }
 
 fn display<H: HashKind>(
@@ -93,7 +94,7 @@ fn display<H: HashKind>(
     walk: Walk,
 ) -> Result<ExitStatus> {
     let rev_list = walk == Walk::RevList;
-    let stash_list = walk == Walk::Stash;
+    let stash_list = matches!(walk, Walk::Stash { .. });
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
     let path_args = paths;
     let paths = if let [_, paths @ ..] = paths
@@ -372,6 +373,9 @@ fn display<H: HashKind>(
             targets.push(b"HEAD");
         }
         for input in targets {
+            if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
+                continue;
+            }
             let previous;
             let input = if input.starts_with(b"@{-") {
                 previous = crate::refs::branch_name(ctx, input)?;
@@ -496,7 +500,8 @@ fn display<H: HashKind>(
             Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
             result => result?,
         };
-        if kind != ObjectKind::Commit {
+        // A tag is a valid stash selector but not a commit record in the walk.
+        if kind != ObjectKind::Commit || (stash_list && id != record.new) {
             continue;
         }
         store.read(&id, &mut raw)?;

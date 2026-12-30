@@ -455,7 +455,29 @@ fi
     print('PASS post-save cleanup failure named the saved stash and retained the peer lock', flush=True)
 
 
-def stash_slot_peers(base):
+def stash_cut_peer(base, trace):
+    for peer in ('peer', 'peer^{}'):
+        r = Repo(base/peer, FORI, trace, True)
+        for label in ('original', 'selected', 'peer'):
+            (r.root/'two').write_text(label + '\n')
+            r.git('stash push -qm ' + label)
+            r.git('tag -am ' + label + ' ' + label + ' refs/stash')
+        r.git('stash clear')
+        r.git('stash store original')
+        r.git('stash store selected^{}')
+        tip, peeled = r.oid(peer), r.oid('peer^{}')
+        check(peeled != r.oid('original^{}'), 'indistinguishable tag targets')
+        r.overlap('stash drop', 'create tables.list.lock', 'stash store ' + peer, pause_candidate=True)
+        check(not r.errors and not list(r.dot.rglob('*.lock')), (peer, r.errors))
+        check(r.oid('refs/stash') == tip and r.oid('refs/stash@{1}') == r.oid('original'), 'lost peer stash')
+        expected = [tip + ' refs/stash']
+        if tip != peeled:
+            expected.append(peeled + ' refs/stash^{}')
+        check(r.git('show-ref -d refs/stash').decode().splitlines() == expected, 'stale stash peel')
+        r.git('fsck --strict')
+
+
+def stash_slot_peers(base, trace):
     for table in (False, True):
         for case in ('store', 'clear', 'push', 'missing', 'changed', 'committed', 'interactive'):
             r = Repo(base/str(table)/case, FORI, {}, table)
@@ -478,6 +500,25 @@ def stash_slot_peers(base):
                     finally:
                         aside.rename(obj)
                     check(r.oid('refs/stash') == old, (suffix, 'stored incomplete stash'))
+                # A syntactically valid parent ID is not evidence the commit exists.
+                before = r.git('reflog show --format=%H:%gs refs/stash')
+                index = (r.dot/'index').read_bytes()
+                for suffix in ('^1', '^2'):
+                    parent = r.oid(old + suffix)
+                    obj = r.dot/'objects'/parent[:2]/parent[2:]
+                    aside = r.base/'saved-parent'
+                    obj.rename(aside)
+                    try:
+                        for verb in ('show', 'drop', 'apply', 'pop'):
+                            result = r.run('stash ' + verb, exe=FORI)
+                            check(result.returncode == 128 and parent.encode() in result.stderr,
+                                  (suffix, verb, result.stderr))
+                    finally:
+                        aside.rename(obj)
+                    check(r.oid('refs/stash') == old and r.git('reflog show --format=%H:%gs refs/stash') == before,
+                          (suffix, 'removed incomplete stash'))
+                    check((r.dot/'index').read_bytes() == index and (r.root/'two').read_bytes() == b'pending\n',
+                          (suffix, 'changed live state'))
             phase = 'preparing'
             action = 'symbolic-ref refs/stash refs/heads/peer'
             if case == 'clear':
@@ -516,6 +557,7 @@ fi
                 check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
             r.git('fsck --strict')
         stash_exchange_peers(base/str(table)/'exchange', table)
+    stash_cut_peer(base/'cut', trace)
     print('PASS stash publication retained peer slots and hook observations', flush=True)
 
 
@@ -1365,7 +1407,7 @@ def main():
             archive_list_peer(base/'archive-list', trace)
             special_rule_sources(base/'rule-sources')
             saved_stash_cleanup(base/'stash-cleanup')
-            stash_slot_peers(base/'stash-slots')
+            stash_slot_peers(base/'stash-slots', trace)
             stash_cleanup_peers(base/'stash-peers')
             stash_reservation_closes(base/'stash-closes')
             replaced_hunk(base/'hunk')

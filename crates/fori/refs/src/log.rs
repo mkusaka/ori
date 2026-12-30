@@ -5,15 +5,25 @@ use std::{fs, io::Write, marker::PhantomData};
 /// An append changes the reverse index, but neither the ordinal nor the
 /// original bytes. Only a reader of the log can construct this evidence.
 #[derive(Debug)]
-pub struct SelectedEntry {
+pub struct SelectedEntry<H: HashKind> {
     ordinal: usize,
     line: Vec<u8>,
     stash: bool,
+    pub(crate) peeled: Option<(Id<H>, Id<H>)>,
+}
+
+impl<H: HashKind> SelectedEntry<H> {
+    /// A hint for the surviving stash tip, not evidence authorizing deletion.
+    pub fn cache_peel(&mut self, tag: Id<H>, target: Id<H>) {
+        if self.stash {
+            self.peeled = Some((tag, target));
+        }
+    }
 }
 
 #[derive(Debug)]
 pub enum LogCut<H: HashKind> {
-    Entry(SelectedEntry),
+    Entry(SelectedEntry<H>),
     Before(u64),
     All,
     /// Remove the log itself, including any empty marker, but never the reference.
@@ -160,7 +170,7 @@ impl<H: HashKind> Reflog<H> {
         }
         let ordinal = count.checked_sub(n).and_then(|v| v.checked_sub(1)).ok_or_else(missing)?;
         let line = self.0.split_inclusive(|&b| b == b'\n').nth(ordinal).ok_or_else(missing)?;
-        Ok(LogCut::Entry(SelectedEntry { ordinal, line: line.to_vec(), stash }))
+        Ok(LogCut::Entry(SelectedEntry { ordinal, line: line.to_vec(), stash, peeled: None }))
     }
 
     pub fn at_index(&self, n: usize) -> Option<Id<H>> {

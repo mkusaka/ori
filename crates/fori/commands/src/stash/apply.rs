@@ -126,7 +126,7 @@ pub(super) fn run<H: HashKind>(
         }
     }
     let name = RefName::new(STASH)?;
-    let Some((id, position)) = super::select(ctx, store, selector)? else {
+    let Some((id, position)) = super::select(ctx, store, selector, verb != b"apply")? else {
         return Ok(ExitStatus::Fatal);
     };
     let selector = selector.unwrap_or(b"0");
@@ -136,21 +136,14 @@ pub(super) fn run<H: HashKind>(
         .filter(|_| verb == b"pop")
         .map(|(n, _)| super::Recovery::new(&format!("stash@{{{n}}} (entry kept)"), id));
     let objects = ctx.objects::<H>()?;
-    let mut buf = Vec::new();
-    let commit = validate(&objects, id, &mut buf)?;
+    let commit = validate(&objects, id, Some(selector))?;
     if matches!(verb, b"pop" | b"drop") && position.is_none() {
         eprintln!("error: '{}' is not a stash reference", String::from_utf8_lossy(selector));
         return Ok(ExitStatus::Failure);
     }
     if verb != b"drop" {
-        let mut parents = commit.parents();
-        let (Some(parent), Some(saved)) = (parents.next(), parents.next()) else {
-            return Err(Error::invalid("missing stash parents"));
-        };
-        let extra = parents.next().map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?;
-        let mut scratch = Vec::new();
-        let base = revision::tree(&objects, parent, &mut scratch)?;
-        let staged = revision::tree(&objects, saved, &mut scratch)?;
+        let super::Validated { parent, base, staged, extra, .. } = commit;
+        let extra = extra.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?;
         let mut local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         if local.index.conflicts().len() > 0 {
             crate::stage::needs_merge(ctx.out, &local.index)?;

@@ -88,10 +88,21 @@ pub(super) fn run<H: HashKind>(
     if super::too_many_revisions(args) {
         return Ok(ExitStatus::Fatal);
     }
-    let Some((id, _)) = super::select(ctx, store, selector)? else { return Ok(ExitStatus::Fatal) };
+    let id = match selector {
+        Some(name @ (b"stash" | b"refs/stash")) => {
+            let Some(tip) = store.resolve(fori_refs::RefName::new(super::STASH)?)?.id else {
+                eprintln!("error: {} is not a valid reference", String::from_utf8_lossy(name));
+                return Ok(ExitStatus::Fatal);
+            };
+            tip
+        }
+        _ => {
+            let Some((id, _)) = super::select(ctx, store, selector, false)? else { return Ok(ExitStatus::Fatal) };
+            id
+        }
+    };
     let objects = ctx.objects::<H>()?;
-    let mut buf = Vec::new();
-    let commit = super::validate(&objects, id, &mut buf)?;
+    let commit = super::validate(&objects, id, Some(selector.unwrap_or(b"0")))?;
     if options.is_empty() {
         if ctx.repo.config.boolean("stash.showstat", true)? {
             options.push("--stat".into());
@@ -186,9 +197,8 @@ pub(super) fn run<H: HashKind>(
         Err(err) => return diff_tree::option_error(err),
     };
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-    let mut parents = commit.parents();
-    let base = parents.next().ok_or_else(|| Error::invalid("missing stash base"))?;
-    let trees = match (untracked, parents.nth(1)) {
+    let base = commit.base;
+    let trees = match (untracked, commit.extra) {
         (Untracked::Only, None) => return Ok(ExitStatus::Success),
         (Untracked::Only, Some(extra)) => (None, revision::tree(&objects, extra, &mut Vec::new())?, None),
         (Untracked::Include, Some(extra)) => {

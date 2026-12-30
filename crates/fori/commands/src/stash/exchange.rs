@@ -146,7 +146,7 @@ fn resolve<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Id<H>>>
     }
 }
 
-fn peel<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+pub(super) fn peel<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
     let (id, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, buf)?;
     if kind != ObjectKind::Commit {
         eprintln!("error: object {id} is a {}, not a commit", kind.name());
