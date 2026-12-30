@@ -585,7 +585,8 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
                 return Err(Error::invalid(format!("bad tree object {id}")));
             }
-            if !matches!(self.missing, Missing::Print | Missing::Info) || emit {
+            // Git list-objects.c:process_tree only checks promises for shown trees.
+            if emit {
                 self.report.link(store, id, ObjectKind::Tree, &self.path)?;
             }
             return Ok(());

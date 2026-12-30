@@ -1038,13 +1038,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if missing != objects::Missing::Error
         && (list.sides
             || list.has_paths()
-            || (list.walk.order != Order::Default || children)
-                && (list.no_walk.is_some()
-                    || list.header.is_some()
-                    || list.search.is_some()
-                    || list.unpacked
-                    || list.in_order
-                    || filtered)
+            || (list.walk.order != Order::Default || children) && (list.header.is_some() || list.unpacked)
             || !list.objects
                 && (physical || list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary))
     {
@@ -1111,10 +1105,8 @@ fn show<H: HashKind>(
     }
     let boundary = list.exclude_promisor.then(|| promisor::Boundary::load(ctx, &store)).transpose()?;
     let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
-    // A cached tree and committer date suffice for display, never for a
-    // physical object check or a request that needs the commit message.
-    let graph_rows = (boundary.is_some()
-        || list.missing != objects::Missing::Error && list.header.is_none() && list.search.is_none())
+    // A graph row can schedule a message search, but matching still reads the body.
+    let graph_rows = (boundary.is_some() || list.missing != objects::Missing::Error && list.header.is_none())
         && !checking
         && history.graph().is_some()
         && !ctx
@@ -1379,9 +1371,12 @@ fn show<H: HashKind>(
     } else {
         (0, usize::MAX)
     };
-    let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
     let collect_gaps = list.missing != objects::Missing::Error && !list.exclude_promisor;
-    let ordered = collect_gaps && list.walk.order != Order::Default;
+    // A reverse search must finish matching before it can publish even one row.
+    let reverse_selected =
+        (skip != 0 || remaining != usize::MAX || search && collect_gaps) && std::mem::take(&mut list.walk.reverse);
+    let tips_only = list.no_walk.filter(|_| range.negative.is_empty());
+    let ordered = collect_gaps && tips_only.is_none() && list.walk.order != Order::Default;
     let prewalk = ordered || collect_gaps && list.children;
     let mut reverse_missing = !prewalk && list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
@@ -1390,9 +1385,7 @@ fn show<H: HashKind>(
             return Err(Error::unsupported("ordered missing walk with physical graph checks"));
         }
         history.ordered_with_gaps(&range.tips, &range.negative, list.walk, list.children)?
-    } else if range.negative.is_empty()
-        && let Some(sorted) = list.no_walk
-    {
+    } else if let Some(sorted) = tips_only {
         history.tip_walk(&range.tips, list.walk, sorted)?
     } else {
         history.excluding(&range.tips, &range.negative, list.walk)?
@@ -1437,10 +1430,20 @@ fn show<H: HashKind>(
         plain.style = b"raw".to_vec();
         plain.body_only = true;
     }
+    let message_error = |err: Error| {
+        if search
+            && collect_gaps
+            && let fori_core::Reason::Missing(id) = err.reason()
+        {
+            return Error::invalid(format!("cannot read commit object {id}"));
+        }
+        err
+    };
     if reverse_selected && let Some(search) = list.search.take() {
         walk.reverse_matching(skip, remaining, |raw| {
             search.matches(raw, fori_history::Commit::<H>::parse(raw)?.message(), &plain, &mut grep_line)
-        })?;
+        })
+        .map_err(message_error)?;
     }
     let short = match (&list.pretty, list.abbrev) {
         (None, _) => 0,
@@ -1476,7 +1479,10 @@ fn show<H: HashKind>(
         Ok(())
     };
     let mut checked = if prewalk { walk.missing_parents().len() } else { 0 };
-    while remaining != 0 && walk.read_page(need, limit, &mut page)? {
+    if search && reverse_selected && !prewalk {
+        parents(&mut objects, &mut report, walk.missing_parents())?;
+    }
+    while remaining != 0 && walk.read_page(need, limit, &mut page).map_err(message_error)? {
         let gap = gaps && page.ids().first().is_some_and(|&id| walk.ordered_gap(id));
         if gap && matches!(list.missing, objects::Missing::Allow | objects::Missing::Promisor) {
             parents(&mut objects, &mut report, page.ids())?;

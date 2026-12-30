@@ -321,6 +321,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut all = false;
     let mut object_search = false;
     let mut show_trees = false;
+    let mut show_walk = false;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         let arg = a.as_bytes();
@@ -356,6 +357,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             b"--end-of-options" => end_options = true,
             b"--exclude-promisor-objects" => {
                 return Err(Error::invalid("unrecognized argument: --exclude-promisor-objects"));
+            }
+            b"--do-walk" if show => {
+                show_walk = true;
+                walk.push(a.clone());
             }
             b"--ignore-missing" if !show => ignore_missing = true,
             b"--merge" => merge_selection_requested = true,
@@ -841,14 +846,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         None => ctx.repo.config.boolean("log.follow", false)?,
     };
     let follow = follow.unwrap_or(!show && list.walk.paths.len() == 1 && !list.walk.reverse && default_follow);
-    if source_header
-        && (show
-            || list.has_paths()
-            || list.walk.reverse
-            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd" | b"reference"))
-    {
-        return Err(Error::unsupported("source labels with filtered history, mail or show"));
-    }
     if source_header || fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
         let source = list.revs.first().copied().unwrap_or(b"HEAD");
         let source = source
@@ -914,11 +911,11 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     // asks for ordinary history traversal with show's patch defaults.
     let revision_only = |arg: &[u8]| arg.starts_with(b":/") || revision::split_path(arg).1.is_none();
     let parents_only = matches!(list.revs.as_slice(), [arg] if revision_only(arg) && arg.ends_with(b"^@"));
-    let show_tips = show && list.walk.max_count.is_none() && (list.revs.contains(&b"--all".as_slice()) || parents_only);
-    if show_tips {
-        list.no_walk = Some(!parents_only);
+    let pending = show && list.walk.max_count.is_none() && (!show_walk || list.no_walk.is_some());
+    if pending && parents_only {
+        list.no_walk = Some(false);
     }
-    let mut objects_only = show && !show_tips && list.walk.max_count.is_none();
+    let mut objects_only = pending && !parents_only && !list.revs.contains(&b"--not".as_slice());
     if objects_only {
         for &rev in &list.revs {
             if rev.starts_with(b"^")
@@ -940,6 +937,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 break;
             }
         }
+    }
+    if source_header
+        && (!objects_only && (show || list.walk.reverse)
+            || list.has_paths()
+            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd" | b"reference"))
+    {
+        return Err(Error::unsupported("source labels with filtered history, mail or show traversal"));
     }
     if objects_only && graph.enabled {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
@@ -1323,7 +1327,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
     // queue, parent prefetch or commit-graph.
-    let multiple = opts.show && list.revs.len() > 1;
+    let multiple = opts.show && (list.revs.len() > 1 || list.revs.first().is_some_and(|arg| arg.starts_with(b"--")));
     let single = opts.show
         && !multiple
         && list.walk.skip == 0
@@ -1404,6 +1408,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     }
     let mut first = true;
     let mut mixed = None;
+    let mut headings = HashMap::new();
     let mut replacements =
         (opts.show && (single || multiple)).then(|| ranges::display_replacements(ctx, &*refs)).transpose()?;
     if single && let Some(overrides) = &mut replacements {
@@ -1414,21 +1419,49 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     if multiple {
         // Keep the caller's ordering. The pathspec limits each diff, not the
         // revision queue. Check every type before writing the first heading.
-        if opts.graph.enabled || list.walk.order != fori_history::Order::Default || list.walk.reverse {
-            return Err(Error::unsupported("ordered multi-object show"));
-        }
+        // Git builtin/log.c:cmd_show walks each pending object separately.
+        list.walk.reverse = false;
         let history = history.as_mut().ok_or_else(|| Error::invalid("missing show history"))?;
-        let mut commits_only = true;
-        for (index, &arg) in list.revs.iter().enumerate() {
-            let id = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
-            commits_only &= history.tip_kind(id)? == fori_core::ObjectKind::Commit;
+        let mut add = |range: &mut ranges::Range<H>, id, name: &[u8]| -> Result<()> {
+            if history.tip_kind(id)? != fori_core::ObjectKind::Commit {
+                headings.insert(range.tips.len(), name.to_vec());
+            } else if !opts.fmt.source.is_empty() {
+                sources.entry(id).or_insert_with(|| name.into());
+            }
             range.tips.push(id);
+            Ok(())
+        };
+        let exclusion = |arg: &[u8]| arg.starts_with(b"--exclude=") || arg.starts_with(b"--exclude-hidden=");
+        if list.revs.iter().all(|arg| exclusion(arg)) {
+            list.revs.push(b"HEAD");
         }
-        if !commits_only {
+        for (index, &arg) in list.revs.iter().enumerate() {
+            if exclusion(arg) {
+                range.exclusions.push(ctx, arg)?;
+                continue;
+            }
+            if range.exclusions.incompatible(arg) {
+                return Err(Error::invalid(format!("unrecognized argument: {}", String::from_utf8_lossy(arg))));
+            }
+            if arg.starts_with(b"--")
+                && range.group(ctx, arg, |range, id, row| {
+                    add(
+                        range,
+                        id,
+                        row.map_or(b"HEAD".as_slice(), |(name, prefix, _)| ranges::groups::ref_name(name, prefix)),
+                    )
+                })?
+            {
+                continue;
+            }
+            let id = revision::resolve_in(ctx, arg, &store).map_err(|err| list.range_error(index, arg, err))?.id;
+            add(&mut range, id, arg)?;
+        }
+        if !headings.is_empty() {
             if opts.blob_textconv || opts.diff.as_ref().is_some_and(LogDiff::child_patches) {
                 return Err(Error::unsupported("mixed show with conversions or child patches"));
             }
-            mixed = Some(list.revs.iter().copied().zip(std::mem::take(&mut range.tips)));
+            mixed = Some(std::mem::take(&mut range.tips).into_iter().enumerate());
         }
         list.walk.paths.clear();
         list.no_walk = Some(false);
@@ -1640,13 +1673,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if order_all {
             list.walk.first_parent = false;
         }
-        let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
         if range.negative.is_empty()
             && let Some(sorted) = list.no_walk
         {
-            walk.tips_only(sorted)?;
+            Some(history.tip_walk(&range.tips, list.walk, sorted)?)
+        } else {
+            Some(history.excluding(&range.tips, &range.negative, list.walk)?)
         }
-        Some(walk)
     } else {
         None
     };
@@ -1679,7 +1712,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut selected = Vec::new();
     while remaining != 0 {
         if let Some(objects) = &mut mixed {
-            let Some((arg, id)) = objects.next() else { break };
+            let Some((index, id)) = objects.next() else { break };
+            let arg = headings.get(&index).map_or(&[][..], Vec::as_slice);
             let Some((commit, bytes)) =
                 crate::show::object(ctx.out, &trees, id, arg, &opts.fmt, replacements.as_ref(), &mut first)?
             else {
@@ -1687,6 +1721,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             };
             if !emitted.insert(commit) {
                 continue;
+            }
+            if !arg.is_empty() && !opts.fmt.source.is_empty() {
+                sources.insert(commit, arg.into());
             }
             page = Page::single(commit, bytes);
         } else if !ahead.ids().is_empty() {

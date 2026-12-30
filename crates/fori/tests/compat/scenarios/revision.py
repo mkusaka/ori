@@ -2288,6 +2288,98 @@ def missing_graph_paranoia(r):
     yield step('commit-graph', 'verify')
 
 
+def missing_search(r):
+    omission_history(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    with missing_loose(r, 'HEAD~2'):
+        for args in ((), ('--reverse',), ('--topo-order',), ('--children',), ('--date-order', '--children'),
+                     ('--reverse', '--topo-order', '-1'), ('--skip=1',), ('--children', '--min-parents=1')):
+            yield step('rev-list', '--missing=print-info', '--grep=tip', *args, 'HEAD')
+        yield step('rev-list', '--children', '--missing=allow-any', '--author=Test', 'HEAD')
+        yield step('rev-list', '--date-order', '--missing=allow-promisor', '--grep=tip', 'HEAD')
+
+
+def missing_search_graph(r):
+    graph_prefix(r)
+    with missing_loose(r, 'HEAD~2'):
+        for args in ((), ('--reverse',), ('--date-order', '-1'), ('--children', '--count'),
+                     ('--objects', '--in-commit-order'), ('--topo-order', '--reverse', '--skip=1')):
+            yield step('rev-list', '--missing=print', '--grep=tip', *args, 'HEAD')
+    yield step('commit-graph', 'verify')
+
+
+def missing_filtered_order(r):
+    _, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for spec in ('blob:none', 'tree:1', 'object:type=tree', 'object:type=commit'):
+            args = ('rev-list', '--objects', '--missing=print-info', '--filter=' + spec, '--filter-print-omitted')
+            yield step(*args, '--topo-order', '--in-commit-order', merge)
+            yield step(*args, '--date-order', '--children', '--count', merge)
+            yield step(*args, '--date-order', '--filter-provided-objects', '--reverse', merge)
+
+
+def missing_hidden_tree(r):
+    omission_history(r)
+    with missing_loose(r, 'HEAD:dir'):
+        for spec in ('tree:1', 'tree:2', 'object:type=blob', 'object:type=tree'):
+            args = ('rev-list', '--objects', '--missing=allow-promisor', '--filter=' + spec)
+            yield step(*args, '--filter-print-omitted', 'HEAD')
+            yield step(*args, '--topo-order', '--in-commit-order', 'HEAD')
+            yield step(*args, '--children', '--count', 'HEAD')
+
+
+def missing_tip_order(r):
+    omission_history(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    with missing_loose(r, 'HEAD~2'):
+        for args in (('--parents',), ('--children',), ('--grep=tip',), ('--objects', '--in-commit-order')):
+            yield step('rev-list', '--missing=print', '--topo-order', '--no-walk', *args, 'HEAD^', 'HEAD')
+            yield step('rev-list', '--missing=print', '--author-date-order', '--no-walk=unsorted', *args, 'HEAD')
+
+
+def pending_tip_order(r):
+    side, merge = ordered_fork(r)
+    r.env['GIT_COMMITTER_DATE'] = '@1700000100 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'latest')
+    for flags in (('--no-walk',), ('--no-walk=unsorted',), ('--no-walk', '--reverse'), ('--no-walk', '-1')):
+        yield step('rev-list', '--topo-order', *flags, 'HEAD^', 'HEAD')
+        yield step('log', '--format=%H', '--date-order', *flags, side, merge, 'HEAD')
+        yield step('show', '-s', '--format=%H', '--author-date-order', *flags, 'HEAD^', 'HEAD')
+
+
+def pending_show_walk(r):
+    omission_history(r)
+    for flags in (('--do-walk',), ('--no-walk', '--do-walk'), ('--do-walk', '--no-walk'),
+                  ('--do-walk', '--reverse')):
+        yield step('show', '-s', '--format=%s', *flags, 'HEAD')
+        yield step('show', '--oneline', '--date-order', *flags, 'HEAD', 'HEAD^')
+    yield step('show', '--topo-order', '--reverse', '-s', '--format=%H', 'HEAD:a', 'HEAD')
+
+
+def pending_show_groups(r):
+    grouped_objects(r)
+    r.setup('branch', 'old', 'HEAD^')
+    for group in ('--all', '--tags', '--tags=tree-*', '--branches', '--remotes=up', '--glob=refs/notes/*',
+                  '--glob=custom', '--tags=absent'):
+        yield step('show', '--date-order', '-s', '--format=%H', group)
+        yield step('show', '--reverse', '--oneline', group)
+
+
+def pending_show_sources(r):
+    grouped_objects(r)
+    r.setup('branch', 'old', 'HEAD^')
+    for names in (('HEAD', 'old'), ('nested', 'HEAD'), ('HEAD', 'nested'), ('--branches',), ('--tags',), ('--all',)):
+        yield step('show', '-s', '--format=%S:%s', *names)
+        yield step('show', '--oneline', '--source', '--topo-order', *names)
+
+
+def pending_show_exclusions(r):
+    grouped_objects(r)
+    for names in (('--exclude=tree-*', '--tags'), ('--exclude=refs/tags/*', '--all'), ('--branches', '--tags'),
+                  ('--tags', 'HEAD'), ('HEAD', '--tags'), ('--exclude=main',), ('--exclude-hidden=fetch', '--tags')):
+        yield step('show', '-s', '--format=%H', *names)
+
+
 def missing_commit_walk(r):
     omission_history(r)
     with missing_loose(r, 'HEAD^'):
@@ -3279,6 +3371,16 @@ cases = {
     'revision.missing-graph-author': missing_graph_author,
     'revision.missing-graph-names': missing_graph_names,
     'revision.missing-graph-paranoia': missing_graph_paranoia,
+    'revision.missing-search': missing_search,
+    'revision.missing-search-graph': missing_search_graph,
+    'revision.missing-filtered-order': missing_filtered_order,
+    'revision.missing-hidden-tree': missing_hidden_tree,
+    'revision.missing-tip-order': missing_tip_order,
+    'revision.pending-tip-order': pending_tip_order,
+    'revision.pending-show-walk': pending_show_walk,
+    'revision.pending-show-groups': pending_show_groups,
+    'revision.pending-show-exclusions': pending_show_exclusions,
+    'revision.pending-show-sources': pending_show_sources,
     'revision.missing-commit-walk': missing_commit_walk,
     'revision.missing-commit-limits': missing_commit_limits,
     'revision.missing-tip-ids': missing_tip_ids,

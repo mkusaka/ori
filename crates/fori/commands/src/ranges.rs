@@ -307,8 +307,7 @@ impl<H: HashKind> Range<H> {
         let refs = self.access.refs::<H>(ctx)?;
         ref_pages(refs.as_ref(), prefix, |page| {
             for row in page.rows() {
-                let name =
-                    if prefix == b"refs/" { row.name } else { row.name.strip_prefix(prefix).unwrap_or(row.name) };
+                let name = groups::ref_name(row.name, prefix);
                 if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) || exclusions.excludes(name) {
                     continue;
                 }

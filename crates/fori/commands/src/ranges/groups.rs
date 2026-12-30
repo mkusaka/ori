@@ -3,6 +3,10 @@ use crate::Context;
 use fori_core::{Error, Result};
 use fori_repo::Pattern;
 
+pub(crate) fn ref_name<'a>(name: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+    if prefix == b"refs/" { name } else { name.strip_prefix(prefix).unwrap_or(name) }
+}
+
 #[derive(Default)]
 pub(crate) struct Exclusions {
     patterns: Vec<Pattern>,

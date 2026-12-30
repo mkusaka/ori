@@ -283,7 +283,9 @@ impl<'a, H: HashKind> History<'a, H> {
 
     /// A no-walk compares explicit tips before suppressing packed commits.
     /// Only visible tips need their displayed parent chains simplified.
-    pub fn tip_walk(&mut self, tips: &[Id<H>], options: Options, sorted: bool) -> Result<Walk<'_, 'a, H>> {
+    pub fn tip_walk(&mut self, tips: &[Id<H>], mut options: Options, sorted: bool) -> Result<Walk<'_, 'a, H>> {
+        // Git prepare_revision_walk returns before the topological sort for --no-walk.
+        options.order = Order::Default;
         if self.stops.is_none() || options.paths.is_empty() && self.tree_filter.is_none() {
             let mut walk = self.walk(tips, options)?;
             walk.tips_only(sorted)?;
