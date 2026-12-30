@@ -296,6 +296,13 @@ def listing_link_grafts(r):
     for key in ('parent', 'numparent', 'tag', 'author', '*parent', '*tag', '*author', '*objectname'):
         yield step('ls-remote', '--refs', '--branches', '--sort='+key, '../peer')
         yield step('ls-remote', '--refs', '--tags', '--sort='+key, '../peer', 'v10', 'v2')
+    r.setup('config', 'advice.graftFileDeprecated', 'false')
+    for data in (graft.read_bytes(), b''):
+        graft.write_bytes(data)
+        yield step('ls-remote', '--refs', '--branches', '--sort=parent', '../peer')
+        r.env['GIT_ADVICE'] = '0'
+        yield step('ls-remote', '--refs', '--branches', '--sort=parent', '../peer')
+        del r.env['GIT_ADVICE']
     graft.unlink()
 
 
