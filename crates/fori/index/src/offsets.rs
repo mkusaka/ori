@@ -2,6 +2,7 @@
 //! each block. EOIE authenticates the extension headers, not their contents.
 pub(super) mod block;
 pub(super) mod raw;
+mod records;
 mod table;
 use super::{
     Index,
@@ -44,23 +45,9 @@ impl Blocks {
     }
     /// Return the next run length and whether its first name must be complete.
     pub(super) fn run(&mut self, first: usize, len: usize, offset: usize) -> Result<(usize, bool)> {
-        let (len, restart) = block::run(self.width, first, len);
-        if restart {
-            let nr = block::rows(self.width, self.entries, first).ok_or_else(bad)?;
-            for v in [offset, nr] {
-                self.records.extend_from_slice(&u32::try_from(v).map_err(|_| bad())?.to_be_bytes());
-            }
-        }
-        Ok((len, restart))
+        records::run(&mut self.records, self.width, self.entries, first, len, offset).ok_or_else(bad)
     }
     pub(super) fn write(self, out: &mut Vec<u8>) -> Result<()> {
-        if !self.records.is_empty() {
-            let size = u32::try_from(self.records.len()).ok().and_then(|n| n.checked_add(4)).ok_or_else(bad)?;
-            out.extend_from_slice(b"IEOT");
-            out.extend_from_slice(&size.to_be_bytes());
-            out.extend_from_slice(&1u32.to_be_bytes());
-            out.extend_from_slice(&self.records);
-        }
-        Ok(())
+        records::write(&self.records, out).ok_or_else(bad)
     }
 }

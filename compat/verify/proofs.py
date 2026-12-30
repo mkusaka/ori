@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_RECORDS = "crates/fori/index/src/offsets/records.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
 INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
@@ -1109,6 +1110,24 @@ PROOFS = [
         ("write", INDEX_WORDS, "while i < 10", "while i < 9", "postcondition not satisfied"),
         ("write", INDEX_WORDS, "bytes(words[i])", "bytes(words[0])", "invariant not satisfied at end of loop body"),
         ("write", INDEX_WORDS, "out.extend_from_slice(&block)", "out.extend_from_slice(&block[1..])", "postcondition not satisfied"),
+    ]),
+    ("F50", "verus", "compat/verify/fori_records.rs", set(), [
+        ("run", INDEX_RECORDS, "block::run(width, first, len)", "block::run(width, 0, len)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "if restart {", "if !restart {", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(n, entries, first)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(width, entries, 0)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "u32::try_from(offset).ok()?", "offset as u32", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "u32::try_from(nr).ok()?", "nr as u32", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "&bytes(offset)", "&bytes(nr)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "&bytes(nr)", "&bytes(offset)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "Some((n, restart))", "Some((len, restart))", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "Some((n, restart))", "Some((n, false))", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "if !data.is_empty()", "if data.len() > 8", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "checked_add(4)", "checked_add(8)", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "&[b'I', b'E', b'O', b'T',", "&[b'E', b'O', b'I', b'E',", "assertion failed"),
+        ("write", INDEX_RECORDS, "= bytes(size)", "= bytes(4)", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "d, 0, 0, 0, 1]", "d, 0, 0, 0, 2]", "postcondition not satisfied"),
+        ("write", INDEX_RECORDS, "out.extend_from_slice(data)", "out.extend_from_slice(&data[1..])", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

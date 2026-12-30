@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_only)]
 verus! {
-    pub(super) open spec fn be(b: Seq<u8>, i: int) -> int {
+    pub(crate) open spec fn be(b: Seq<u8>, i: int) -> int {
         b[i] * 0x1000000 + b[i+1] * 0x10000 + b[i+2] * 256 + b[i+3]
     }
 
@@ -61,7 +61,7 @@ pub(super) fn read(b: &[u8], decode: impl Fn([u8; 4]) -> u32) -> Option<(StatDat
     ensures be(ret@, 0) == n,
 ))]
 #[inline]
-fn bytes(n: u32) -> [u8; 4] {
+pub(crate) fn bytes(n: u32) -> [u8; 4] {
     [(n / 0x1000000) as u8, (n / 0x10000 % 256) as u8, (n / 256 % 256) as u8, (n % 256) as u8]
 }
 
