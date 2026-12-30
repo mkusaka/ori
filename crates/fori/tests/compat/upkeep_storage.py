@@ -1665,6 +1665,101 @@ def check_index_virtual_tree(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, entries, entries, {tree})
 
 
+def check_index_midx(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    entries = mixed_chain(repo, 4)
+    blob, tree, *commits = entries
+    incoming = entries
+    expected = {blob, tree, *commits[:-1]}
+    donors = [(entries, False)]
+    split = case.endswith('-split')
+    preferred = case.startswith('index-midx-prefer-')
+    if case in ('index-midx-disabled', 'index-midx-blob'):
+        if case.endswith('-disabled'):
+            git('config', 'core.multiPackIndex', 'false')
+        else:
+            donors = [([blob], False)]
+        expected = set(commits[:-1])
+    elif case == 'index-midx-marked':
+        donors = [(entries, True)]
+        expected = set()
+    elif case in ('index-midx-tree', 'index-midx-tree-split'):
+        donors = [([tree], False), ([blob, *commits], True)]
+        expected = {blob, tree}
+    elif case in ('index-midx-stop', 'index-midx-stop-split'):
+        donors = [([tree], True), ([blob, *commits], False)]
+        expected = set(commits[:-1])
+    elif case == 'index-midx-late-split':
+        donors = [([blob, *commits], False), ([tree], False)]
+    elif case == 'index-midx-early-split':
+        donors = [([tree], False), ([blob, *commits], False)]
+    elif case == 'index-midx-loose-leaf':
+        donors = [([tree, *commits], False)]
+    elif case == 'index-midx-retry':
+        # On retry only the indexed tree still wins over the marked packs.
+        donors = [([tree], False)]
+    elif case == 'index-midx-tag':
+        git('tag', '-a', 'test', '-m', 'tag', commits[0].decode())
+        tag = git('rev-parse', 'test').strip()
+        donors = [(entries.copy(), False)]
+        entries.append(tag)
+        incoming = [tag, tree, blob]
+        expected = {blob, tree, commits[0]}
+    elif preferred:
+        # Both packs have the tree. Force the older pack to win.
+        donors = [(entries, False), ([tree, commits[-1]], True)]
+        if case.endswith('-marked'):
+            donors.reverse()
+            expected = set(commits[:-1])
+    elif case.startswith('index-midx-nested-'):
+        outer = git('mktree', data=b'040000 tree ' + tree + b'\td\n').strip()
+        tip = git('commit-tree', outer.decode(), '-p', commits[-1].decode(), '-m', 'tip').strip()
+        entries.extend([outer, tip])
+        expected.update([outer, commits[-1]])
+        if case.endswith('-stop'):
+            donors = [([tree], True), ([blob, *commits, outer, tip], False)]
+            expected.difference_update([blob, tree])
+        else:
+            donors = [([outer, tip], False), ([blob, tree, *commits], False)]
+    elif case == 'index-midx-cut':
+        repo.write('.git/shallow', commits[2] + b'\n')
+        incoming = [blob, tree, *commits[2:]]
+        expected = {blob, tree, commits[2]}
+    elif case == 'index-midx-external':
+        incoming = [blob, tree, *commits[1:]]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    names = []
+    for i, (rows, marked) in enumerate(donors):
+        name = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(rows) + b'\n').strip().decode()
+        pack = directory / f'pack-{name}.pack'
+        names.append(pack.name)
+        os.utime(pack, (1500000000 + i,) * 2)
+        if marked:
+            pack.with_suffix('.promisor').touch()
+        if split:
+            git('multi-pack-index', 'write', '--incremental')
+    if not split:
+        flags = ['--preferred-pack=' + names[0]] if preferred else []
+        git('-c', 'core.multiPackIndex=true', 'multi-pack-index', 'write', *flags)
+    if case == 'index-midx-unindexed':
+        # A newer marked pack outside the MIDX has the right row count,
+        # but the tip in place of its parent. It cannot satisfy the request.
+        rows = [blob, tree, *commits[:2], commits[-1]]
+        name = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(rows) + b'\n').strip().decode()
+        pack = directory / f'pack-{name}.pack'
+        os.utime(pack, (1500000002,) * 2)
+        pack.with_suffix('.promisor').touch()
+    git('prune-packed')
+    git('-c', 'core.multiPackIndex=true', 'multi-pack-index', 'verify')
+    if split:
+        assert len(list((directory / 'multi-pack-index.d').glob('*.midx'))) == len(donors)
+    else:
+        assert (directory / 'multi-pack-index').is_file()
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, expected)
+    git('-c', 'core.multiPackIndex=true', 'multi-pack-index', 'verify')
+
+
 def check_index_duplicate(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -1721,7 +1816,15 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
     primary = directory / f'pack-{digest}.idx'
 
     def inventory():
-        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+        paths = {}
+        for path in directory.iterdir():
+            if case.startswith('index-midx-') and path.name == 'multi-pack-index.d':
+                assert case.endswith('-split') and not path.is_symlink()
+                paths[path] = (path.stat().st_ino, None)
+                paths.update({p: (p.stat().st_ino, p.read_bytes()) for p in path.iterdir()})
+            else:
+                paths[path] = (path.stat().st_ino, path.read_bytes())
+        return paths
 
     before = inventory()
     args = ['index-pack', '--stdin', '--promisor=original']
@@ -1730,13 +1833,12 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
         args.append('--threads=1')
     if case.startswith('index-tag-'):
         args.append('--rev-index')
-    for attempt in range(2):
+    # Exercise both possible output versions and a further retry.
+    for attempt in range(4 if case.startswith('index-midx-') else 2):
         code, out, err = repo.call(tool, args, data)
         assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
         assert primary.with_suffix('.pack').read_bytes() == data
         assert primary.with_suffix('.promisor').read_bytes() == b'original\n'
-        for path, saved in before.items():
-            assert (path.stat().st_ino, path.read_bytes()) == saved
         extra = []
         for idx in directory.glob('*.idx'):
             git('verify-pack', str(idx))
@@ -1748,19 +1850,28 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
             elif idx not in before:
                 assert idx.with_suffix('.promisor').read_bytes() == b''
                 extra.append(ids)
-        if empty_tree and attempt and tool == repo.git:
+        if case == 'index-midx-retry' and attempt:
+            assert len(extra) == 2 and set(entries[:2]) in extra and protected in extra, extra
+        elif empty_tree and attempt and tool == repo.git:
             # Git also repacks its virtual tree by itself on the second write.
             assert len(extra) == 2 and {empty_tree} in extra and protected in extra, extra
         else:
             assert extra == ([protected] if protected or empty_pack else []), (case, attempt, extra, protected)
         after = inventory()
-        assert all(p.suffix in ('.idx', '.rev', '.pack', '.promisor') for p in after.keys() - before.keys())
+        assert before.items() <= after.items()
+        assert all(p.parent == directory and p.suffix in ('.idx', '.rev', '.pack', '.promisor')
+                   for p in after.keys() - before.keys())
         if case not in ('index-tag-packed', 'index-tag-marked'):
             assert not list(directory.glob('*.keep'))
         assert not list(directory.glob('*.lock'))
         if not attempt:
             first = after
             git('prune-packed')
+        elif case == 'index-midx-retry' and attempt == 1:
+            assert first.keys() <= after.keys()
+            if tool != repo.git:
+                assert first.items() <= after.items()
+            first = after
         elif tool != repo.git:
             assert after == first
         assert objects(repo) == set(entries)
@@ -6574,6 +6685,26 @@ def main():
                   'index-duplicate-merge',
                   'index-duplicate-empty',
                   'index-duplicate-external',
+                  'index-midx-flat',
+                  'index-midx-tag',
+                  'index-midx-retry',
+                  'index-midx-unindexed',
+                  'index-midx-disabled',
+                  'index-midx-blob',
+                  'index-midx-marked',
+                  'index-midx-tree',
+                  'index-midx-tree-split',
+                  'index-midx-stop',
+                  'index-midx-stop-split',
+                  'index-midx-late-split',
+                  'index-midx-early-split',
+                  'index-midx-loose-leaf',
+                  'index-midx-prefer-ordinary',
+                  'index-midx-prefer-marked',
+                  'index-midx-nested-split',
+                  'index-midx-nested-stop',
+                  'index-midx-cut',
+                  'index-midx-external',
                   'index-duplicate-packed',
                   'index-duplicate-marked',
                   'index-duplicate-fresh',
@@ -6882,6 +7013,8 @@ def main():
                 check_index_mixed(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):
                 check_index_virtual_tree(repo, args.fori.resolve(), case)
+            elif case.startswith('index-midx-'):
+                check_index_midx(repo, args.fori.resolve(), case)
             elif case.startswith('index-duplicate-'):
                 check_index_duplicate(repo, args.fori.resolve(), case)
             elif case == 'index-local-links':

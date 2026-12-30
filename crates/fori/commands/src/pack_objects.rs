@@ -773,8 +773,11 @@ fn select<H: HashKind>(
         let marked;
         let mode = match &plan.filter {
             None if plan.best_effort => {
-                (marked, _) =
-                    marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?, &mut HashSet::new())?;
+                (marked, _) = marked_members(
+                    store,
+                    ctx.repo.config.boolean("core.multipackindex", true)?,
+                    &mut Protection::default(),
+                )?;
                 Walk::BestEffort { marked: &marked, endpoints: None }
             }
             Some(filter) => Walk::Filtered(filter),
@@ -984,14 +987,51 @@ pub(super) fn cruft_closure<H: HashKind>(
     walk(store, &mut history, roots, fresh, None, |id| store.contains(id), Walk::Have)
 }
 
+#[derive(Default)]
+struct Protection<H: HashKind> {
+    incoming: HashSet<Id<H>>,
+    pending: HashSet<Id<H>>,
+    indexed_copies: Vec<(crate::prune_packed::Pack<H>, crate::prune_packed::Stamp)>,
+}
+
+// A MIDX can keep selecting an ordinary pack even after a successful
+// receive. Reuse only an exact, still marked group, not a union of packs.
+fn already_protected<H: HashKind>(
+    packs: &[(crate::prune_packed::Pack<H>, crate::prune_packed::Stamp)],
+    copies: &[Id<H>],
+) -> Result<bool> {
+    let mut sorted = None;
+    'packs: for (pack, marker) in packs {
+        if pack.catalog.count() != copies.len() {
+            continue;
+        }
+        let ids = sorted.get_or_insert_with(|| {
+            let mut ids = copies.to_vec();
+            ids.sort_unstable();
+            ids
+        });
+        for (row, &id) in ids.iter().enumerate() {
+            if pack.catalog.id(row)? != id {
+                continue 'packs;
+            }
+        }
+        if !pack.source_unchanged() || !marker.matches(&pack.path.with_extension("promisor")) {
+            return Err(Error::invalid("promisor source changed during selection"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 // Best-effort exclusion uses physical membership, not the missing edges
 // promised by a pack. A marker is meaningful even without remote config.
 fn marked_members<H: HashKind>(
     store: &ObjectStore<H>,
     midx: bool,
-    pending: &mut HashSet<Id<H>>,
+    protection: &mut Protection<H>,
 ) -> Result<(HashSet<Id<H>>, bool)> {
     use crate::prune_packed::{Stamp, midx_catalogs};
+    let Protection { incoming, pending, indexed_copies } = protection;
     let mut marked = HashSet::new();
     let mut skip_empty = false;
     // Apply the lowest priority copies first. A local pack beats any
@@ -1042,27 +1082,39 @@ fn marked_members<H: HashKind>(
         }
         // Mixed directories may have a different owner for each duplicate.
         // Even byte-identical packs can have different marker files.
-        if midx && markers.iter().any(Option::is_some) && markers.iter().any(Option::is_none) {
+        // The primary MIDX also takes precedence over the incoming pack,
+        // which is not indexed by it yet. Alternate indexes do not.
+        let expand = !incoming.is_empty() && Some(dir) == store.dirs().next();
+        let mut indexed = false;
+        if midx && (expand || markers.iter().any(Option::is_some)) && markers.iter().any(Option::is_none) {
             let owners: HashMap<_, _> =
                 packs.iter().zip(&markers).map(|(pack, marker)| (pack.path.as_path(), marker.is_some())).collect();
             let mut unknown = false;
-            store.visit_multi_pack_paths(dir, |id, path| match owners.get(path) {
+            let members = store.visit_multi_pack_paths(dir, |id, path| match owners.get(path) {
                 Some(true) => {
                     marked.insert(id);
                 }
                 Some(false) => {
                     marked.remove(&id);
+                    if expand {
+                        incoming.remove(&id);
+                        pending.remove(&id);
+                    }
                 }
                 None => unknown = true,
             })?;
+            indexed = expand && !members.is_empty();
             if unknown {
                 return Err(Error::invalid("unknown promisor pack in multi-pack-index"));
             }
         }
-        for (pack, marker) in packs.iter().zip(markers) {
+        for (pack, marker) in packs.into_iter().zip(markers) {
             let unchanged = if marker.is_some() { pack.source_unchanged() } else { pack.unchanged() };
             if !unchanged || marker != Stamp::get(&pack.path.with_extension("promisor"))? {
                 return Err(Error::invalid("promisor source changed during enumeration"));
+            }
+            if indexed && let Some(marker) = marker {
+                indexed_copies.push((pack, marker));
             }
         }
     }
@@ -1076,9 +1128,11 @@ pub(super) fn local_dependencies<H: HashKind>(
     midx: bool,
     cut: &std::collections::BTreeSet<Id<H>>,
 ) -> Result<Option<Vec<Id<H>>>> {
-    let mut seen: HashSet<_> = incoming.collect();
-    let mut pending = roots.iter().copied().filter(|id| seen.contains(id)).collect();
-    let (marked, skip_empty) = marked_members(store, midx, &mut pending)?;
+    let incoming: HashSet<_> = incoming.collect();
+    let pending = roots.iter().copied().filter(|id| incoming.contains(id)).collect();
+    let mut protection = Protection { incoming, pending, indexed_copies: Vec::new() };
+    let (marked, skip_empty) = marked_members(store, midx, &mut protection)?;
+    let Protection { incoming: mut seen, mut pending, indexed_copies } = protection;
     // A local lookup can start Git's child even if every root is an
     // incoming tree. Only the virtual empty tree survives that boundary.
     let mut copies = Vec::new();
@@ -1115,6 +1169,9 @@ pub(super) fn local_dependencies<H: HashKind>(
                 copies.push(id);
             }
         }
+    }
+    if !copies.is_empty() && already_protected(&indexed_copies, &copies)? {
+        return Ok(None);
     }
     // None skips publication. Some([]) installs one marked zero-row pack.
     Ok((!copies.is_empty() || (tree_root && !skip_empty)).then_some(copies))

@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-midx-before')
+@case('index-midx-after')
 @case('index-zero-before')
 @case('index-zero-after')
 @case('index-delta-before')
@@ -2036,12 +2038,13 @@ def filter_peer(r):
 def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
+    donors = {}
     if r.name.startswith('index-zero-'):
         # The root commit has a stored tree but no parents. Its protection
         # pack has no rows, yet must follow the same index-last protocol.
         data = r.run('pack-objects --stdout --revs', r.a.encode() + b'\n')
         protected = set()
-    elif r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-', 'index-delta-')):
+    elif r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-', 'index-delta-', 'index-midx-')):
         # Match the fixed object IDs in index-mixed-tree without changing
         # the dates or identity used by either concurrent writer.
         blob = r.git('hash-object -w --stdin', b'obj')
@@ -2064,7 +2067,16 @@ def index_duplicate(r):
             protected = {commits[0], commits[2]}
         window = 10 if r.name.startswith('index-delta-') else 0
         data = r.run(f'pack-objects --stdout --window={window}', b'\n'.join([*reversed(sent), tree, blob]) + b'\n')
-        (r.dot / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
+        if r.name.startswith('index-midx-'):
+            protected = {blob, tree, *commits[:-1]}
+            for group in ([tree], [blob, *commits]):
+                name = r.git('pack-objects .git/objects/pack/pack', b'\n'.join(group) + b'\n').decode()
+                os.utime(r.packs / f'pack-{name}.pack', (1500000000,) * 2)
+                r.git('multi-pack-index write --incremental')
+            r.git('prune-packed')
+            donors = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.rglob('*') if p.is_file()}
+        else:
+            (r.dot / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
     else:
         data = r.run('pack-objects --stdout --revs', b'HEAD\n')
         protected = {r.a.encode()}
@@ -2104,7 +2116,11 @@ def index_duplicate(r):
     check(list(r.packs.glob('*.keep')) == [pin], 'extra protection pin')
     check(primary.with_suffix('.promisor').read_bytes() == b'original\n', 'lost incoming marker')
     check(primary.exists() and primary.with_suffix('.pack').read_bytes() == data.stdout, 'wrong incoming pack')
-    extra, = set(r.packs.glob('*.idx')) - {primary}
+    if donors:
+        for path, saved_donor in donors.items():
+            check((path.stat().st_ino, path.read_bytes()) == saved_donor, 'indexed donor changed')
+        r.git('multi-pack-index verify')
+    extra, = set(r.packs.glob('*.idx')) - {primary} - donors.keys()
     rows = r.git('show-index', extra.read_bytes()).splitlines()
     check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
           'wrong protected parents')
