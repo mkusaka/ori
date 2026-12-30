@@ -87,6 +87,9 @@ pub(super) fn links<'a, H: HashKind>(
         }
     }
     let mut labels = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    let fold_case = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files
+        && ctx.repo.config.boolean("core.ignorecase", false)?;
     let mut links: Vec<Link> = Vec::new();
     let mut point: usize = 0;
     let mut edited_join = false;
@@ -120,7 +123,7 @@ pub(super) fn links<'a, H: HashKind>(
             b"label" | b"l" => {
                 let key = arg()?;
                 let full = name(key)?;
-                if labels.insert(key, point).is_some() {
+                if labels.insert(key, point).is_some() || (fold_case && !folded.insert(key.to_ascii_lowercase())) {
                     return Err(Error::invalid("rebase label already exists"));
                 }
                 match (i < journal.completed, store.read(RefName::new(&full)?)?) {
@@ -292,8 +295,105 @@ fn pick(out: &mut Vec<u8>, id: impl std::fmt::Display, subject: &[u8]) {
     out.push(b'\n');
 }
 
-fn reset<H: HashKind>(out: &mut Vec<u8>, machine: &super::Replay<'_, H>, fork: Id<H>) -> Result<()> {
-    out.extend_from_slice(crate::revision::abbreviated(machine.objects, fork, &fork.hex(), machine.minimum)?);
+fn decorations<H: HashKind>(store: &dyn RefStore<H>, sides: &mut BTreeMap<Id<H>, Option<Vec<u8>>>) -> Result<()> {
+    crate::ranges::ref_pages(store, b"refs/heads/", |page| {
+        for row in page.rows() {
+            if let Some(label) = sides.get_mut(&row.id) {
+                *label = row.name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn merge_label(title: &[u8]) -> &[u8] {
+    if let Some(rest) = title.strip_prefix(b"Merge ") {
+        let mut parts = rest.splitn(3, |&b| b == b'\'');
+        if let (Some(name), Some(_)) = (parts.nth(1), parts.next()) {
+            return name;
+        }
+        if let Some(request) = rest.strip_prefix(b"pull request ")
+            && let Some(pos) = request.windows(6).position(|s| s == b" from ")
+        {
+            return request.get(pos.saturating_add(6)..).unwrap_or_default();
+        }
+    }
+    title
+}
+
+fn label<H: HashKind>(
+    machine: &super::Replay<'_, H>,
+    used: &mut BTreeSet<Vec<u8>>,
+    id: Id<H>,
+    text: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>> {
+    // Stop once even an unsuffixed loose ref would have no room for .lock.
+    let limit = limit.min(252);
+    let mut key = Vec::new();
+    let mut utf8 = true;
+    let mut rest = text;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if key.len().saturating_add(1) >= limit {
+            break;
+        }
+        if utf8 && !byte.is_ascii() {
+            let prefix = rest.get(..4).unwrap_or(rest);
+            if let Some(ch) = prefix.utf8_chunks().next().and_then(|c| c.valid().chars().next()) {
+                if key.len().saturating_add(ch.len_utf8()) > limit {
+                    break;
+                }
+                let (bytes, tail) =
+                    rest.split_at_checked(ch.len_utf8()).ok_or_else(|| Error::invalid("invalid label"))?;
+                key.extend_from_slice(bytes);
+                rest = tail;
+                continue;
+            }
+            // After a malformed sequence Git treats high bytes individually.
+            utf8 = false;
+        }
+        if byte.is_ascii_alphanumeric() || !byte.is_ascii() {
+            key.push(byte);
+        } else if !key.is_empty() && !key.ends_with(b"-") {
+            key.push(b'-');
+        }
+        rest = tail;
+    }
+    if key.is_empty() {
+        key.extend_from_slice(b"rev-");
+        key.extend_from_slice(crate::revision::abbreviated(machine.objects, id, &id.hex(), machine.minimum)?);
+    }
+    let len = key.len();
+    if (len == id.hex().as_bytes().len() && key.iter().all(u8::is_ascii_hexdigit)) || used.contains(&key) {
+        for n in 2.. {
+            key.truncate(len);
+            key.extend_from_slice(format!("-{n}").as_bytes());
+            if !used.contains(&key) {
+                break;
+            }
+        }
+    }
+    if key.len() > 250 {
+        return Err(Error::unsupported("oversized rebase label"));
+    }
+    name(&key)?;
+    used.insert(key.clone());
+    Ok(key)
+}
+
+fn reset<H: HashKind>(
+    out: &mut Vec<u8>,
+    machine: &super::Replay<'_, H>,
+    fork: Id<H>,
+    used: &BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let hex = fork.hex();
+    let short = crate::revision::abbreviated(machine.objects, fork, &hex, machine.minimum)?;
+    let prefix = (short.len()..=hex.as_bytes().len())
+        .filter_map(|width| hex.as_bytes().get(..width))
+        .find(|s| !used.contains(*s))
+        .ok_or_else(|| Error::invalid("ambiguous reset target"))?;
+    out.extend_from_slice(prefix);
     let mut data = Vec::new();
     machine.objects.read(&fork, &mut data)?;
     out.extend_from_slice(b" # ");
@@ -306,11 +406,11 @@ fn reset<H: HashKind>(out: &mut Vec<u8>, machine: &super::Replay<'_, H>, fork: I
 pub(super) fn branches<H: HashKind>(
     machine: &super::Replay<'_, H>,
     ids: &[Id<H>],
-    head: Id<H>,
-    upstream: Id<H>,
+    (head, upstream): (Id<H>, Id<H>),
     count: usize,
     cousins: bool,
     history: &mut fori_history::History<'_, H>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     // Each new side needs an ancestry check and a walk back through the spine.
     if count > 64 {
@@ -341,17 +441,23 @@ pub(super) fn branches<H: HashKind>(
     if sides.len() != count {
         return Err(Error::unsupported("nested rebase merge"));
     }
-    crate::ranges::ref_pages(machine.refs, b"refs/heads/", |page| {
-        for row in page.rows() {
-            if let Some(label) = sides.get_mut(&row.id) {
-                *label = row.name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec);
-            }
-        }
-        Ok(())
-    })?;
+    decorations(machine.refs, &mut sides)?;
     let mut body = b"label onto\n".to_vec();
     let mut main = b"\nreset onto\n".to_vec();
-    let mut labels = BTreeSet::new();
+    // Reserve all side labels before abbreviating any external reset.
+    let mut used = BTreeSet::from([b"onto".to_vec()]);
+    for &(id, side) in spine.iter().rev() {
+        if let Some(side) = side {
+            let key = sides.get_mut(&side).ok_or_else(|| Error::corrupt("missing merge side"))?;
+            let text = if let Some(branch) = key.as_deref() {
+                branch
+            } else {
+                objects.read(&id, &mut raw)?;
+                merge_label(message::subject(Commit::<H>::parse(&raw)?.message()))
+            };
+            *key = Some(label(machine, &mut used, side, text, limit)?);
+        }
+    }
     let mut data = Vec::new();
     for (id, side) in spine.into_iter().rev() {
         objects.read(&id, &mut raw)?;
@@ -360,15 +466,7 @@ pub(super) fn branches<H: HashKind>(
             pick(&mut main, id, title);
             continue;
         };
-        let label = sides.get(&side).and_then(Option::as_deref).unwrap_or(title);
-        if label == b"onto"
-            || label.contains(&b'/')
-            || (label.len() >= machine.minimum && label.iter().all(u8::is_ascii_hexdigit))
-            || !labels.insert(label.to_vec())
-            || name(label).is_err()
-        {
-            return Err(Error::unsupported("rebase label needs disambiguation"));
-        }
+        let label = sides.get(&side).and_then(Option::as_deref).ok_or_else(|| Error::corrupt("missing side label"))?;
         let mut path = Vec::new();
         let mut fork = side;
         while remaining.remove(&fork) {
@@ -385,7 +483,7 @@ pub(super) fn branches<H: HashKind>(
         if cousins || fork == upstream {
             body.extend_from_slice(b"onto");
         } else {
-            reset(&mut body, machine, fork)?;
+            reset(&mut body, machine, fork, &used)?;
         }
         body.push(b'\n');
         for id in path.into_iter().rev() {
@@ -440,6 +538,7 @@ pub(super) fn generate<H: HashKind>(
     head: Id<H>,
     join: Option<Id<H>>,
     upstream: Option<Id<H>>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let objects = machine.objects;
     let selected: BTreeSet<_> = ids.iter().copied().collect();
@@ -487,21 +586,14 @@ pub(super) fn generate<H: HashKind>(
             return Ok(body);
         }
         let title = message::subject(tip.message());
-        let mut decoration = None;
-        crate::ranges::ref_pages(machine.refs, b"refs/heads/", |page| {
-            for row in page.rows().filter(|row| row.id == side) {
-                decoration = row.name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec);
-            }
-            Ok(())
-        })?;
-        let label = decoration
-            .as_deref()
-            .or_else(|| title.strip_prefix(b"Merge branch '").and_then(|s| s.split(|&b| b == b'\'').next()))
-            .unwrap_or(b"side");
-        if matches!(label, b"onto" | b"branch-point") || label.contains(&b'/') {
-            return Err(Error::unsupported("rebase label needs disambiguation"));
-        }
-        name(label)?;
+        let mut sides = BTreeMap::from([(side, None)]);
+        decorations(machine.refs, &mut sides)?;
+        let mut used = BTreeSet::from([b"onto".to_vec()]);
+        let text = sides.get(&side).and_then(Option::as_deref).unwrap_or_else(|| merge_label(title));
+        let side_label = label(machine, &mut used, side, text, limit)?;
+        let (common, left) = main.split_at_checked(shared).ok_or_else(|| Error::corrupt("invalid merge fork"))?;
+        let point = common.last().map(|&id| label(machine, &mut used, id, b"branch-point", limit)).transpose()?;
+        let label = side_label.as_slice();
         body = [b"label onto\n\n# Branch ".as_slice(), label, b"\nreset "].concat();
         // A cousin starts below the upstream, not at the new mainline tip.
         if main.is_empty()
@@ -513,25 +605,29 @@ pub(super) fn generate<H: HashKind>(
             if fork == first || fork == upstream {
                 body.extend_from_slice(b"onto");
             } else {
-                reset(&mut body, machine, fork)?;
+                reset(&mut body, machine, fork, &used)?;
             }
         } else {
             body.extend_from_slice(b"onto");
         }
         body.push(b'\n');
-        let (common, left) = main.split_at_checked(shared).ok_or_else(|| Error::corrupt("invalid merge fork"))?;
         picks(&mut body, common)?;
-        let base = if common.is_empty() {
-            b"onto".as_slice()
-        } else {
-            body.extend_from_slice(b"label branch-point\n");
-            b"branch-point"
-        };
+        if let Some(point) = &point {
+            body.extend_from_slice(b"label ");
+            body.extend_from_slice(point);
+            body.push(b'\n');
+        }
         picks(&mut body, other.get(shared..).ok_or_else(|| Error::corrupt("invalid merge side"))?)?;
         body.extend_from_slice(b"label ");
         body.extend_from_slice(label);
         body.extend_from_slice(b"\n\nreset ");
-        body.extend_from_slice(base);
+        body.extend_from_slice(point.as_deref().unwrap_or(b"onto"));
+        if let Some(id) = common.last() {
+            let mut data = Vec::new();
+            objects.read(id, &mut data)?;
+            body.extend_from_slice(b" # ");
+            body.extend_from_slice(message::subject(Commit::<H>::parse(&data)?.message()));
+        }
         body.push(b'\n');
         picks(&mut body, left)?;
         body.extend_from_slice(b"merge -C ");

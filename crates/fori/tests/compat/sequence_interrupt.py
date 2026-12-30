@@ -298,6 +298,7 @@ def check_retry(base, trace, kind):
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_private_joins(base/'private-joins', kind)
         check_branch_resets(base/'branch-resets', kind)
+        check_generated_labels(base/'generated-labels', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1437,6 +1438,30 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_generated_labels(base, kind):
+    from scenarios.sequence import generated_labels, merge_spine
+    peers = {'collision': 'same-a-2', 'point': 'branch-point-2', 'path': 'feature-api-v2', 'reserved': 'onto-2'}
+    if kind.endswith('-files'):
+        peers['case'] = None
+    for mode, key in peers.items():
+        r = Repo(base/mode, TOOLS[0], kind)
+        if key is None:
+            merge_spine(r)
+            r.setup('branch', '-m', 'topic', 'Onto')
+            r.setup('config', 'core.ignorecase', 'true')
+            args = ['rebase', '-f', '-i', '-r', 'start']
+        else:
+            args, _ = next(generated_labels(mode)(r))
+            r.setup('update-ref', 'refs/rewritten/'+key, 'HEAD')
+        r.env['GIT_SEQUENCE_EDITOR'] = 'echo ran >.git/editor; :'
+        before = r.state(raw=True)
+        code, out, err = r.call(TOOLS[1], args)
+        assert code == 128 and not out and b'rebase label already exists' in err, err
+        assert r.state(raw=True) == before and not (r.root/'.git/editor').exists()
+        assert not (r.root/'.git/rebase-merge').exists()
+        r.setup('fsck', '--strict')
 
 
 def check_branch_resets(base, kind):

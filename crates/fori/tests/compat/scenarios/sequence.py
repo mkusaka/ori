@@ -3052,7 +3052,7 @@ def rebase_fork_resolve(where):
     return run
 
 
-def rebase_graph(r, edit=False, tail=False):
+def rebase_fork(r):
     divergence(r, False)
     r.setup('switch', '-qc', 'side')
     r.write('side-file', b'side\n')
@@ -3063,6 +3063,10 @@ def rebase_graph(r, edit=False, tail=False):
     r.setup('add', 'more')
     r.setup('commit', '-qm', 'more')
     r.setup('merge', '-q', '--no-edit', 'side')
+
+
+def rebase_graph(r, edit=False, tail=False):
+    rebase_fork(r)
     if tail:
         r.write('more', b'after merge\n')
         r.setup('commit', '-qam', 'after merge')
@@ -5278,6 +5282,81 @@ def rebase_merge_spine(r):
     assert r.setup('log', '--first-parent', '-2', '--format=%B').count(b'edited') == 2
 
 
+def generated_labels(mode):
+    def run(r):
+        shared = mode in ('point', 'point-limit')
+        multi = mode in ('collision', 'prefix', 'fork', 'fork-late', 'resume', 'abort')
+        if shared:
+            rebase_fork(r)
+            r.setup('branch', '-m', 'side', 'branch-point')
+            expected = ['branch-point-2', 'branch-point'] if mode == 'point' else ['bra-2', 'bra']
+        else:
+            merge_spine(r)
+            if not multi:
+                r.setup('reset', '-q', '--hard', 'HEAD^')
+            short = r.setup('rev-parse', '--short', 'topic').strip().decode()
+            fork = r.setup('rev-parse', '--short', 'topic^').strip().decode()
+            full = 'a' * (40 if r.algo == 'sha1' else 64)
+            subjects = {'quote': ("Merge remote-tracking branch 'up/main'", 'up-main'),
+                        'pull': ('Merge pull request #2 from group/some.branch', 'group-some-branch'),
+                        'title': ('!! Copy: changed?', 'Copy-changed-'), 'empty': ('!!!', 'rev-'+short)}
+            if mode in subjects:
+                title, key = subjects[mode]
+                r.setup('branch', '-D', 'topic')
+                r.setup('commit', '--amend', '-qm', title)
+                expected = [key]
+            elif multi:
+                first, second, expected = {
+                    'prefix': ('abcdef', 'abcdeZ', ['abcd', 'abcd-2']),
+                    'fork': (fork, 'other2', [fork, 'other2']),
+                    'fork-late': ('first', fork, ['first', fork]),
+                }.get(mode, ('same/a', 'same.a', ['same-a', 'same-a-2']))
+                r.setup('branch', '-m', 'topic', first)
+                r.setup('branch', '-m', 'other', second)
+            else:
+                branch, key = {
+                    'path': ('feature/api.v2', 'feature-api-v2'), 'dash': ('one_two---3', 'one-two-3'),
+                    'reserved': ('onto', 'onto-2'), 'hash': (full, full+'-2'), 'punct': ('___', 'rev-'+short),
+                    'limit': ('abcdef', 'abc'), 'long': ('x'*240, 'x'*233), 'invalid': ('abc', None),
+                    'exact': ('ab\u754cde', 'ab\u754c'), 'split': ('ab\u754cde', 'ab'),
+                    'zero': ('abc', 'rev-'+short), 'negative': ('abc', 'abc'),
+                }[mode]
+                r.setup('branch', '-m', 'topic', branch)
+                expected = [key]
+        limit = {'prefix': '5', 'point-limit': '4', 'limit': '4', 'exact': '5', 'split': '4',
+                 'zero': '0', 'negative': '-1', 'invalid': 'bad'}.get(mode)
+        if limit:
+            r.setup('config', 'rebase.maxLabelLength', limit)
+        editor = 'grep -E "^(label|reset|merge|# Branch) " "$1" >.git/seen; :'
+        if mode in ('resume', 'abort'):
+            editor += '''; awk '{print} /^label same-a-2$/ {print "break"}' "$1" >new && mv new "$1"; :'''
+        r.env.update(GIT_SEQUENCE_EDITOR=editor, GIT_COMMITTER_DATE='1700001000 +0000')
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('rebase', '-f', '-i', '-r', 'topic' if shared else 'start')
+        seen = r.root/'.git/seen'
+        if mode == 'invalid':
+            assert not seen.exists() and before == r.setup('rev-parse', 'HEAD')
+            assert not (r.root/'.git/rebase-merge').exists()
+            return
+        rows = seen.read_text().splitlines()
+        assert [s[6:] for s in rows if s.startswith('label ')] == ['onto', *expected], rows
+        sides = expected[1:] if shared else expected
+        assert [s[9:] for s in rows if s.startswith('# Branch ')] == sides, rows
+        assert [s.split()[3] for s in rows if s.startswith('merge ')] == sides, rows
+        if shared:
+            assert 'reset '+expected[0]+' # main' in rows, rows
+        if mode in ('fork', 'fork-late'):
+            longer = r.setup('rev-parse', 'start^').strip().decode()[:len(fork)+1]
+            assert rows.count('reset '+longer+' # base') == 2, rows
+        if mode in ('resume', 'abort'):
+            assert r.setup('rev-parse', 'refs/rewritten/same-a-2') == r.setup('rev-parse', 'HEAD')
+            yield step('rebase', '--continue' if mode == 'resume' else '--abort')
+        assert not r.setup('for-each-ref', 'refs/rewritten')
+        assert not (r.root/'.git/rebase-merge').exists()
+        assert (r.setup('rev-parse', 'HEAD') == before) == (mode == 'abort')
+    return run
+
+
 def rebase_branches(mode):
     def run(r):
         merge_spine(r)
@@ -6987,6 +7066,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.replay-unborn': replay_unborn,
          'sequence.rebase-external-reset': rebase_external_reset,
          'sequence.rebase-merge-spine': rebase_merge_spine,
+         **{'sequence.rebase-generated-'+k: generated_labels(k) for k in (
+             'point', 'point-limit', 'path', 'dash', 'reserved', 'hash', 'punct', 'limit', 'long', 'invalid',
+             'exact', 'split', 'zero', 'negative', 'quote', 'pull', 'title', 'empty', 'collision', 'prefix',
+             'fork', 'fork-late', 'resume', 'abort')},
          **{'sequence.rebase-branches-'+k: rebase_branches(k) for k in (
              'default', 'same', 'noninteractive', 'manual', 'main', 'onto', 'cousins', 'middle', 'tail', 'third',
              'long', 'unnamed', 'hook', 'break-2', 'break-4', 'break-5', 'break-8', 'break-9', 'cousins-5',

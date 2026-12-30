@@ -1343,6 +1343,9 @@ fn start<H: HashKind>(
     };
     let mut updates = updates::Updates::new();
     let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
+        // Leave room in NAME_MAX for the lock and a collision suffix.
+        let limit =
+            usize::try_from(crate::gc::number(ctx, "rebase.maxlabellength", 255 - 5 - 16)?).unwrap_or(usize::MAX);
         let text = if graph_ids.is_empty() && join.is_none() {
             if request.interactive
                 && (ctx.repo.config.get("sequence.editor").is_some()
@@ -1356,7 +1359,7 @@ fn start<H: HashKind>(
                 return Err(Error::unsupported("filtering multiple rebase branches"));
             }
             let base = upstream.ok_or_else(|| Error::unsupported("merge spine without upstream"))?;
-            match topology::branches(&machine, &ids, before, base, joins, request.cousins, &mut graph) {
+            match topology::branches(&machine, &ids, (before, base), joins, request.cousins, &mut graph, limit) {
                 Err(e)
                     if !request.force
                         && !request.cousins
@@ -1375,6 +1378,7 @@ fn start<H: HashKind>(
                 before,
                 join,
                 upstream.filter(|id| *id == onto && !request.cousins),
+                limit,
             )?
         };
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;
