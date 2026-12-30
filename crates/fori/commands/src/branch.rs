@@ -190,7 +190,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         forwarded.push(OsString::from("--sort"));
         forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
     }
-    let mut args = args.iter().peekable();
+    let mut args = args.iter();
     let mut options = true;
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
@@ -251,8 +251,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     _ => return Err(Error::unsupported("branch option")),
                 };
                 forwarded.push(arg.clone());
-                if key == bytes && (required || args.peek().is_some_and(|v| !v.as_bytes().starts_with(b"-"))) {
-                    forwarded.push(args.next().ok_or_else(|| Error::invalid("missing branch argument"))?.clone());
+                if key == bytes {
+                    if let Some(value) = args.next() {
+                        forwarded.push(value.clone());
+                    } else if required {
+                        eprintln!(
+                            "error: option `{}' requires a value",
+                            String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key))
+                        );
+                        return Ok(ExitStatus::Usage);
+                    } else {
+                        // Bind the default before appending synthesized options such as --ignore-case.
+                        forwarded.push(OsString::from("HEAD"));
+                    }
                 }
             }
             [b'-', flags @ ..] if !flags.is_empty() => {

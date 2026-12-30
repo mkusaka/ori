@@ -107,10 +107,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     _ => key,
                 };
                 let target = value.or_else(|| args.next()).unwrap_or(b"HEAD");
-                if target.starts_with(b"-") {
-                    eprintln!("error: malformed object name {}", String::from_utf8_lossy(target));
-                    return Ok(ExitStatus::Usage);
-                }
                 opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),

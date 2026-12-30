@@ -317,6 +317,50 @@ def validation(r):
     yield step('var', 'GIT_COMMITTER_IDENT')
 
 
+def list_prefixes(r):
+    seed(r)
+    r.setup('tag', 'release')
+    fmt = '--for=%(refname)'
+    for cmd in [('for-each-ref',), ('refs', 'list')]:
+        yield step(*cmd, fmt, '--cou=1', '--sor=-refname', '--incl')
+        yield step(*cmd, fmt, '--exc', 'refs/tags', '--no-exc', '--om', '--no-om')
+        yield step(*cmd, fmt, '--ign', 'REFS/HEADS', '--she', '--no-she', '--py')
+        yield step(*cmd, fmt, '--poi=HEAD', '--mer=HEAD', '--no-con=HEAD')
+        yield step(*cmd, fmt, '--end-of-options', '--count=1', 'refs/tags')
+        for arg in ('--co=1', '--p', '--s', '--no-co', '--no-st', '--no-p', '--bogus=1',
+                    '--cou', '--no-cou=2', '--incl=1', '-sort=refname', '-s=1', '-shx', '-x'):
+            yield step(*cmd, arg)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    yield step('for-each-ref', '--cou=1')
+    yield step('for-each-ref', '--no-contains=HEAD')
+
+
+def list_targets(r):
+    seed(r)
+    r.setup('tag', '-m', 'release', 'release')
+    r.setup('branch', 'other')
+    fmt = '--format=%(refname)'
+    for cmd in [('for-each-ref',), ('refs', 'list'), ('branch', '--list'), ('tag', '--list')]:
+        for opt in ('--contains', '--no-merged'):
+            yield step(*cmd, fmt, opt)
+            yield step(*cmd, fmt, opt, 'release')
+            yield step(*cmd, opt, fmt)
+            yield step(*cmd, opt, '--')
+            yield step(*cmd, opt + '=')
+            yield step(*cmd, opt + '=HEAD^{tree}')
+        yield step(*cmd, '--no-contains', '-')
+        yield step(*cmd, '--merged', '', fmt)
+        yield step(*cmd, '--points-at', '--count=1')
+        yield step(*cmd, '--points-at=missing', '--format=%(unknown)')
+    yield step('branch', '--list', '--ignore-case', '--contains')
+    yield step('branch', '--list', '--points-at')
+    yield step('tag', '--with', '--format=%(refname)')
+    for opt in ('--contains', '--merged', '--points-at'):
+        yield step('for-each-ref', opt, 'missing', '--bad')
+        yield step('for-each-ref', opt, 'missing', '--format=%(unknown)')
+        yield step('for-each-ref', opt, '0' * (40 if r.algo == 'sha1' else 64))
+
+
 def ref_fields(r):
     seed(r)
     r.setup('tag', 'light')
@@ -2303,6 +2347,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.display-referents': display_referents,
          'names.display-alias-depth': display_alias_depth,
          'names.display-worktree-alias': display_worktree_alias,
+         'names.list-prefixes': list_prefixes,
+         'names.list-targets': list_targets,
          'names.ref-fields': ref_fields,
          'names.reflog-bounds': reflog_bounds,
          'names.reflog-patch': reflog_patch,

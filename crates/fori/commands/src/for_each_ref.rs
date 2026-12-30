@@ -7,6 +7,7 @@ pub(crate) mod tracking;
 
 use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
+use fori_odb::ObjectStore;
 use fori_refs::{Peel, RefName, RefPage, RefRow};
 use fori_repo::Pattern;
 use format::Atom;
@@ -29,12 +30,35 @@ enum Test {
     Missing,
 }
 
-struct Query<'a> {
+// Git's builtin/for-each-ref.c option order determines ambiguity diagnostics.
+// The two negative history predicates take arguments, not boolean resets.
+const NAMES: &[&[u8]] = &[
+    b"shell",
+    b"perl",
+    b"python",
+    b"tcl",
+    b"omit-empty",
+    b"count",
+    b"format",
+    b"start-after",
+    b"color",
+    b"exclude",
+    b"sort",
+    b"points-at",
+    b"merged",
+    b"contains",
+    b"ignore-case",
+    b"stdin",
+    b"include-root-refs",
+];
+
+struct Query<'a, H: HashKind> {
     format: format::Format<'a>,
     sorts: Vec<Sort<'a>>,
     count: usize,
     start_after: Option<&'a [u8]>,
-    tests: Vec<(Test, &'a [u8])>,
+    tests: Vec<(Test, Id<H>)>,
+    points: Vec<Id<H>>,
     patterns: Vec<(&'a [u8], Pattern)>,
     exclude: Vec<(&'a [u8], Pattern)>,
     tags: Option<crate::tag::Listing>,
@@ -42,7 +66,6 @@ struct Query<'a> {
     roots: bool,
     stdin: bool,
     ignore_case: bool,
-    points_start: usize,
 }
 
 // parse-options reports bad option values without a synopsis. Post-parse
@@ -51,6 +74,7 @@ struct Query<'a> {
 enum ParseError {
     Option(String),
     Usage(String),
+    Synopsis,
     Fatal(Error),
 }
 
@@ -64,6 +88,7 @@ impl ParseError {
     fn fatal(self) -> Error {
         match self {
             Self::Fatal(error) => error,
+            Self::Synopsis => Error::invalid("invalid reference listing option"),
             Self::Option(message) => Error::invalid(message),
             Self::Usage(message) => {
                 eprintln!("error: {message}");
@@ -90,18 +115,19 @@ fn parse_count(value: &[u8]) -> std::result::Result<i32, ParseError> {
     })
 }
 
-impl<'a> Query<'a> {
+impl<'a, H: HashKind> Query<'a, H> {
     fn parse(
         args: &'a [OsString],
         mut colour: crate::colour::Palette,
         format_first: bool,
+        mut resolve: impl FnMut(Test, &[u8]) -> std::result::Result<Id<H>, ParseError>,
     ) -> std::result::Result<Option<Self>, ParseError> {
         let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut template = default;
         let mut sort_specs = Vec::new();
         let mut default_sort = true;
         let mut count = 0;
-        let mut points_start = 0;
+        let mut points = Vec::new();
         let mut start_after = None;
         let mut tests = Vec::new();
         let mut patterns = Vec::new();
@@ -111,32 +137,73 @@ impl<'a> Query<'a> {
         let mut stdin = false;
         let mut styles = Vec::new();
         let mut ignore_case = false;
-        let mut args = args.iter().map(|v| v.as_bytes()).peekable();
+        let mut args = args.iter().map(|v| v.as_bytes());
         let mut options = true;
         while let Some(arg) = args.next() {
             if !options || !arg.starts_with(b"-") || arg == b"-" {
                 patterns.push(arg);
                 continue;
             }
-            let mut parts = arg.splitn(2, |&b| b == b'=');
-            let key = parts.next().unwrap_or_default();
-            let value = parts.next();
-            let option = || String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key));
+            if matches!(arg, b"--" | b"--end-of-options") {
+                options = false;
+                continue;
+            }
+            if matches!(arg, b"--help" | b"--help-all") {
+                return Ok(None);
+            }
+            let Some(long) = arg.strip_prefix(b"--") else {
+                for &flag in arg.iter().skip(1) {
+                    let style = match flag {
+                        b'h' => return Ok(None),
+                        b's' => Quote::Shell,
+                        b'p' => Quote::Perl,
+                        _ if flag.is_ascii() => {
+                            return Err(ParseError::Usage(format!("unknown switch `{}'", char::from(flag))));
+                        }
+                        _ => {
+                            return Err(ParseError::Usage(format!(
+                                "unknown non-ascii option in string: `{}'",
+                                String::from_utf8_lossy(arg)
+                            )));
+                        }
+                    };
+                    if !styles.contains(&style) {
+                        styles.push(style);
+                    }
+                }
+                continue;
+            };
+            let Some((key, enabled)) = crate::options::long_option(long, NAMES)? else {
+                return Err(ParseError::Synopsis);
+            };
+            let value = long.splitn(2, |&b| b == b'=').nth(1);
+            let option = || String::from_utf8_lossy(key);
             let mut required = || {
                 value
                     .or_else(|| args.next())
                     .ok_or_else(|| ParseError::Option(format!("option `{}' requires a value", option())))
             };
-            let switch = || {
-                if value.is_some() {
-                    return Err(ParseError::Option(format!("option `{}' takes no value", option())));
-                }
-                Ok(!key.starts_with(b"--no-"))
-            };
+            if value.is_some()
+                && !matches!(key, b"merged" | b"contains")
+                && (!enabled
+                    || matches!(
+                        key,
+                        b"shell"
+                            | b"perl"
+                            | b"python"
+                            | b"tcl"
+                            | b"stdin"
+                            | b"ignore-case"
+                            | b"omit-empty"
+                            | b"include-root-refs"
+                    ))
+            {
+                let neg = if enabled { "" } else { "no-" };
+                return Err(ParseError::Option(format!("option `{neg}{}' takes no value", option())));
+            }
             match key {
-                b"--" if value.is_none() => options = false,
-                b"--format" => template = required()?,
-                b"--color" => {
+                b"format" => template = if enabled { required()? } else { default },
+                b"color" if enabled => {
                     colour = match value.unwrap_or(b"always") {
                         v if v.eq_ignore_ascii_case(b"always") => colour.force(true),
                         v if v.eq_ignore_ascii_case(b"never") => colour.force(false),
@@ -148,72 +215,44 @@ impl<'a> Query<'a> {
                         }
                     };
                 }
-                b"--no-color" => colour = colour.force(switch()?),
-                b"--no-format" => {
-                    switch()?;
-                    template = default;
-                }
-                b"--stdin" | b"--no-stdin" => stdin = switch()?,
-                b"--ignore-case" | b"--no-ignore-case" => ignore_case = switch()?,
-                [b'-', flags @ ..]
-                    if !flags.is_empty()
-                        && value.is_none()
-                        && flags.iter().all(|b| matches!(b, b's' | b'p' | b'h')) =>
-                {
-                    for flag in flags {
-                        let style = match flag {
-                            b'h' => return Ok(None),
-                            b's' => Quote::Shell,
-                            _ => Quote::Perl,
-                        };
-                        if !styles.contains(&style) {
-                            styles.push(style);
-                        }
-                    }
-                }
-                b"--shell" | b"--perl" | b"--python" | b"--tcl" | b"--no-shell" | b"--no-perl" | b"--no-python"
-                | b"--no-tcl" => {
+                b"color" => colour = colour.force(false),
+                b"stdin" => stdin = enabled,
+                b"ignore-case" => ignore_case = enabled,
+                b"omit-empty" => omit_empty = enabled,
+                b"include-root-refs" => roots = enabled,
+                b"shell" | b"perl" | b"python" | b"tcl" => {
                     let style = match key {
-                        b"--shell" | b"--no-shell" => Quote::Shell,
-                        b"--perl" | b"--no-perl" => Quote::Perl,
-                        b"--python" | b"--no-python" => Quote::Python,
+                        b"shell" => Quote::Shell,
+                        b"perl" => Quote::Perl,
+                        b"python" => Quote::Python,
                         _ => Quote::Tcl,
                     };
                     styles.retain(|s| *s != style);
-                    if switch()? {
+                    if enabled {
                         styles.push(style);
                     }
                 }
-                b"--count" => count = parse_count(required()?)?,
-                b"--start-after" => start_after = Some(required()?),
-                b"--exclude" => exclude.push(required()?),
-                b"--omit-empty" | b"--no-omit-empty" => omit_empty = switch()?,
-                b"--include-root-refs" | b"--no-include-root-refs" => roots = switch()?,
-                b"--help-all" if value.is_none() => return Ok(None),
-                b"--no-count" | b"--no-start-after" | b"--no-exclude" | b"--no-sort" | b"--no-points-at" => {
-                    switch()?;
-                    match key {
-                        b"--no-count" => count = 0,
-                        b"--no-start-after" => start_after = None,
-                        b"--no-exclude" => exclude.clear(),
-                        b"--no-sort" => {
-                            sort_specs.clear();
-                            default_sort = false;
-                        }
-                        _ => points_start = tests.len(),
-                    }
+                b"count" => count = if enabled { parse_count(required()?)? } else { 0 },
+                b"start-after" => start_after = enabled.then(required).transpose()?,
+                b"exclude" if enabled => exclude.push(required()?),
+                b"exclude" => exclude.clear(),
+                b"sort" if enabled => sort_specs.push(required()?),
+                b"sort" => {
+                    sort_specs.clear();
+                    default_sort = false;
                 }
-                b"--sort" => sort_specs.push(required()?),
-                b"--points-at" => tests.push((Test::Point, required()?)),
-                b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
-                    let test = match key {
-                        b"--merged" => Test::Merged,
-                        b"--no-merged" => Test::Unmerged,
-                        b"--contains" => Test::Contains,
-                        _ => Test::Missing,
+                b"points-at" if enabled => points.push(resolve(Test::Point, required()?)?),
+                b"points-at" => points.clear(),
+                b"merged" | b"contains" => {
+                    let test = match (key, enabled) {
+                        (b"merged", true) => Test::Merged,
+                        (b"merged", false) => Test::Unmerged,
+                        (_, true) => Test::Contains,
+                        (_, false) => Test::Missing,
                     };
-                    let target = value.or_else(|| args.next_if(|v| !v.starts_with(b"-"))).unwrap_or(b"HEAD");
-                    tests.push((test, target));
+                    // Only the last argument defaults to HEAD, even if the next word looks like an option.
+                    let target = value.or_else(|| args.next()).unwrap_or(b"HEAD");
+                    tests.push((test, resolve(test, target)?));
                 }
                 _ => return Err(Error::unsupported("for-each-ref option").into()),
             }
@@ -254,7 +293,7 @@ impl<'a> Query<'a> {
             format,
             stdin,
             ignore_case,
-            points_start,
+            points,
             sorts,
             count,
             start_after,
@@ -271,8 +310,9 @@ impl<'a> Query<'a> {
 #[test]
 fn help_precedes_sort_validation() -> Result<()> {
     let args = [OsString::from("--sort=bogus"), OsString::from("-h")];
-    assert!(Query::parse(&args, Default::default(), true).map_err(ParseError::fatal)?.is_none());
-    assert!(Query::parse(&args[..1], Default::default(), true).is_err());
+    let parse = |args| Query::<Sha1>::parse(args, Default::default(), true, |_, _| unreachable!());
+    assert!(parse(&args).map_err(ParseError::fatal)?.is_none());
+    assert!(parse(&args[..1]).is_err());
     Ok(())
 }
 
@@ -316,19 +356,65 @@ pub(super) fn usage(out: &mut dyn Write, name: &str) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 
+enum Listing<'a> {
+    Refs(&'a str),
+    Tags(crate::tag::Listing),
+    Branches(&'a crate::branch::List),
+}
+
 pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str) -> Result<ExitStatus> {
+    dispatch(ctx, args, Listing::Refs(name))
+}
+
+pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
+    dispatch(ctx, args, Listing::Tags(tags))
+}
+
+pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
+    dispatch(ctx, args, Listing::Branches(opts))
+}
+
+fn dispatch(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => prepare::<Sha1>(ctx, args, listing),
+        Format::Sha256 => prepare::<Sha256>(ctx, args, listing),
+    }
+}
+
+fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> Result<ExitStatus> {
     let mut input = Vec::new();
-    let mut query = match Query::parse(args, ctx.colour("ui")?.auto(), true) {
+    let colour = match &listing {
+        Listing::Refs(_) => ctx.colour("ui")?.auto(),
+        Listing::Tags(_) => ctx.colour("tag")?,
+        Listing::Branches(opts) => opts.colour.clone(),
+    };
+    let mut store = None;
+    let mut query = match Query::<H>::parse(args, colour, matches!(listing, Listing::Refs(_)), |test, name| {
+        let objects = match &store {
+            Some(objects) => objects,
+            None => store.insert(ctx.display_objects::<H>()?),
+        };
+        filter_target(ctx, objects, test, name)
+    }) {
         Ok(Some(query)) => query,
-        Ok(None) => return usage(ctx.out, name),
+        Ok(None) => {
+            return match listing {
+                Listing::Refs(name) => usage(ctx.out, name),
+                Listing::Tags(_) => crate::help::usage(ctx.out, b"tag"),
+                Listing::Branches(_) => crate::help::usage(ctx.out, b"branch"),
+            };
+        }
         Err(ParseError::Fatal(error)) => return Err(error),
         Err(ParseError::Option(message)) => {
             eprintln!("error: {message}");
             return Ok(ExitStatus::Usage);
         }
-        Err(ParseError::Usage(message)) => {
+        Err(e) => {
+            let Listing::Refs(name) = listing else { return Err(e.fatal()) };
             let mut err = std::io::stderr().lock();
-            writeln!(err, "error: {message}").map_err(crate::output_error)?;
+            if let ParseError::Usage(message) = e {
+                writeln!(err, "error: {message}").map_err(crate::output_error)?;
+            }
             usage(&mut err, name)?;
             return Ok(ExitStatus::Usage);
         }
@@ -347,32 +433,61 @@ pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str)
     if query.start_after.is_some() && !query.patterns.is_empty() {
         return Err(Error::invalid("cannot use --start-after with patterns"));
     }
-    dispatch(ctx, query, None)
-}
-
-pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, ctx.colour("tag")?, false).map_err(ParseError::fatal)? else {
-        return crate::help::usage(ctx.out, b"tag");
-    };
-    query.tags = Some(tags);
-    dispatch(ctx, query, None)
-}
-
-pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, opts.colour.clone(), false).map_err(ParseError::fatal)? else {
-        return crate::help::usage(ctx.out, b"branch");
-    };
-    if let Some(template) = opts.template() {
-        query.format = format::Format::parse(template, Some(opts.colour.enabled()), None).map_err(ParseError::fatal)?;
+    let mut branches = None;
+    match listing {
+        Listing::Refs(_) => (),
+        Listing::Tags(tags) => query.tags = Some(tags),
+        Listing::Branches(opts) => {
+            branches = Some(opts);
+            if let Some(template) = opts.template() {
+                query.format =
+                    format::Format::parse(template, Some(opts.colour.enabled()), None).map_err(ParseError::fatal)?;
+            }
+        }
     }
-    dispatch(ctx, query, Some(opts))
+    let store = match store {
+        Some(store) => store,
+        None => ctx.display_objects::<H>()?,
+    };
+    list(ctx, store, query, branches)
 }
 
-fn dispatch(ctx: &mut Context<'_>, query: Query<'_>, branches: Option<&crate::branch::List>) -> Result<ExitStatus> {
-    match ctx.repo.layout.format {
-        Format::Sha1 => list::<Sha1>(ctx, query, branches),
-        Format::Sha256 => list::<Sha256>(ctx, query, branches),
+fn filter_target<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    test: Test,
+    name: &[u8],
+) -> std::result::Result<Id<H>, ParseError> {
+    let result = if let Some(pattern) = name.strip_prefix(b":/") {
+        revision::search(ctx, store, None, pattern)
+    } else {
+        revision::resolve::<H>(ctx, name).map(|r| r.id)
+    };
+    let id = result.map_err(|e| {
+        if !revision::is_missing(&e) {
+            return ParseError::Fatal(e);
+        }
+        let name = String::from_utf8_lossy(name);
+        match test {
+            Test::Merged | Test::Unmerged => ParseError::Fatal(Error::invalid(format!("malformed object name {name}"))),
+            Test::Point => ParseError::Option(format!("malformed object name '{name}'")),
+            _ => ParseError::Option(format!("malformed object name {name}")),
+        }
+    })?;
+    if test == Test::Point {
+        return Ok(id);
     }
+    match fori_history::peel(store, id, fori_history::Peel::Tags, &mut Vec::new()) {
+        Ok((commit, ObjectKind::Commit)) => return Ok(commit),
+        Ok((target, kind)) => eprintln!("error: object {target} is a {}, not a commit", kind.name()),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => (),
+        Err(e) => return Err(e.into()),
+    }
+    Err(ParseError::Option(match test {
+        Test::Merged => "option `merged' must point to a commit".into(),
+        Test::Unmerged => "option `no-merged' must point to a commit".into(),
+        _ => format!("no such commit {}", String::from_utf8_lossy(name)),
+    }))
 }
 
 struct Row<'a, H: HashKind> {
@@ -581,7 +696,7 @@ fn short_width(arg: &[u8], default: usize) -> Result<usize> {
     }
 }
 
-fn abbreviate<H: HashKind>(objects: &Objects<'_, H>, rows: &mut [Row<'_, H>], q: &Query<'_>) -> Result<()> {
+fn abbreviate<H: HashKind>(objects: &Objects<'_, H>, rows: &mut [Row<'_, H>], q: &Query<'_, H>) -> Result<()> {
     let mut minimum = usize::MAX;
     for atom in q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)) {
         if atom.key == b"objectname" && !atom.peel && !atom.arg.is_empty() {
@@ -601,10 +716,10 @@ fn abbreviate<H: HashKind>(objects: &Objects<'_, H>, rows: &mut [Row<'_, H>], q:
 
 fn list<H: HashKind>(
     ctx: &mut Context<'_>,
-    mut q: Query<'_>,
+    store: ObjectStore<H>,
+    mut q: Query<'_, H>,
     branches: Option<&crate::branch::List>,
 ) -> Result<ExitStatus> {
-    let store = ctx.display_objects::<H>()?;
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
     let prefix = if q.roots {
         b"".as_slice()
@@ -708,44 +823,8 @@ fn list<H: HashKind>(
         descriptions: Default::default(),
         worktrees,
     };
-    let mut points = Vec::new();
-    let mut tests = Vec::new();
-    for (index, &(test, name)) in q.tests.iter().enumerate() {
-        let result = if test == Test::Point {
-            revision::resolve::<H>(ctx, name).map(|r| r.id)
-        } else {
-            ranges::commit(ctx, &store, name)
-        };
-        match result {
-            Ok(id) if test == Test::Point => {
-                // A reset clears the selection, not errors resolving earlier arguments.
-                if index >= q.points_start {
-                    points.push(id);
-                }
-            }
-            Ok(id) => tests.push((test, id)),
-            Err(e)
-                if matches!(test, Test::Merged | Test::Unmerged)
-                    && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
-            {
-                let option = if test == Test::Merged { "merged" } else { "no-merged" };
-                eprintln!("error: option `{option}' must point to a commit");
-                return Ok(ExitStatus::Usage);
-            }
-            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
-                let name = String::from_utf8_lossy(name);
-                match test {
-                    Test::Merged | Test::Unmerged => {
-                        return Err(Error::invalid(format!("malformed object name {name}")));
-                    }
-                    Test::Point => eprintln!("error: malformed object name '{name}'"),
-                    _ => eprintln!("error: malformed object name {name}"),
-                }
-                return Ok(ExitStatus::Usage);
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    let points = &q.points;
+    let tests = &q.tests;
     let push_counts =
         q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(|a| a.key == b"push" && a.arg.starts_with(b"track"));
     let mut base_queries = std::collections::BTreeMap::new();
@@ -834,7 +913,7 @@ fn list<H: HashKind>(
         // Keep objectname-only listings cheap, but verify on the first * atom.
         let mut row = Row { name, symref, packed: reference.packed, id, peeled: None, key_start: 0, width: 0 };
         if !points.is_empty() || needs_commit {
-            let (tip, kind, hit) = match reader.objects.peel(id, &points) {
+            let (tip, kind, hit) = match reader.objects.peel(id, points) {
                 Err(e) if points.is_empty() && matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
                 Err(e) => return Err(missing_object(e, name)),
                 Ok(result) => result,
@@ -848,7 +927,7 @@ fn list<H: HashKind>(
             }
             if let Some(history) = &mut reader.history
                 && !tests.is_empty()
-                && !matches_history(history, tip, &tests, q.tags.is_some())?
+                && !matches_history(history, tip, tests, q.tags.is_some())?
             {
                 continue;
             }

@@ -1596,6 +1596,39 @@ def exclude_during_input(base, table, algorithm):
     r.git('fsck --full --strict')
 
 
+def filter_during_input(base, table, algorithm):
+    import select
+    import subprocess as sp
+    import time
+    from overlap import TIMEOUT
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    r.git('update-ref refs/tags/old HEAD')
+    r.git('update-ref refs/tags/filter HEAD')
+    r.git('commit --allow-empty -qm next')
+    r.git('pack-refs --all')
+    read, write = os.pipe()
+    with os.fdopen(read, 'rb') as reader, os.fdopen(write, 'wb') as writer, sp.Popen(
+            [FORI, 'for-each-ref', '--stdin', '--points-at=filter', '--format=%(refname)'],
+            cwd=r.root, env=r.env, stdin=reader, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+        try:
+            writer.write(b'refs/tags\n')
+            writer.flush()
+            # Keep stdin open until the command has consumed the first pattern.
+            deadline = time.monotonic() + TIMEOUT
+            while select.select([reader], [], [], 0)[0]:
+                check(p.poll() is None and time.monotonic() < deadline, 'missing filter input gate')
+                time.sleep(0.01)
+            r.git('update-ref --stdin', b'update refs/tags/filter HEAD\ncreate refs/tags/new HEAD\n')
+            writer.close()
+            out, err = p.communicate(timeout=TIMEOUT)
+            check(p.returncode == 0 and out == b'refs/tags/old\n' and not err, (p.returncode, out, err))
+        finally:
+            if p.poll() is None:
+                p.kill()
+    r.git('fsck --full --strict')
+
+
 def deep_stack_display(base, algorithm):
     import resource
 
@@ -2732,6 +2765,7 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
+                filter_during_input(root / f'filter-{tables}' / algo, tables, algo)
                 occupied_aliases(root / f'occupied-{tables}' / algo, trace, tables, algo)
         for cmd in ('pack-refs --all', 'update-ref -d refs/heads/topic'):
             for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):
