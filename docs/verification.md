@@ -132,7 +132,7 @@ These are assumed by every proof and are not repeated in the tables.
 
 These checks are separate from the fixed `gitcore` list below. The result that counts
 is the Linux run of `compat/verify/run.py` with the indicated ID and its controls.
-The full Linux Proofs run `52602841709` at `579a13c9` passed all 328 proofs and 413
+The full Linux Proofs run `52602841709` at `766b2f8e` passed all 328 proofs and 413
 controls (aggregate job `162796281542`). That revision predates the fori checks;
 it confirms the upgraded toolchain on the previous suite only.
 
