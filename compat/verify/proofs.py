@@ -1804,6 +1804,9 @@ PROOFS = [
         ("mark", INDEX_OUTPUT, "position(start, end)", "position(0, end)", "postcondition not satisfied"),
         ("run", INDEX_RECORDS, "&bytes(offset)", "&bytes(nr)", "postcondition not satisfied"),
         ("check", "compat/verify/restart_rows.rs", "e.path, Some((prev, restart))", "e.path, Some((prev, false))", "precondition not satisfied"),
+        ("rewrite", INDEX_BLOCK, "!same_previous ||", "", "postcondition not satisfied"),
+        ("relocate", INDEX_RAW, "out.push(value);", "out.push(original);", "invariant not satisfied at end of loop body"),
+        ("splice", "compat/verify/raw_rows.rs", "rewrite(out, &rows[0], prev, restart)", "rewrite(out, &rows[0], prior, restart)", "precondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

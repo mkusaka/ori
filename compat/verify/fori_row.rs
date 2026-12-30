@@ -48,6 +48,9 @@ mod block;
 #[path = "../../crates/fori/index/src/offsets/records.rs"]
 mod records;
 mod restart_rows;
+#[path = "../../crates/fori/index/src/offsets/raw.rs"]
+mod raw;
+mod raw_rows;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;

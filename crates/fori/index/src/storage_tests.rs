@@ -2726,6 +2726,45 @@ fn splice_restart_lookup_keeps_the_first_table_across_monitor_and_duplicate() ->
 }
 
 #[test]
+fn raw_restart_rewrites_a_changed_predecessor_and_relocates_the_untouched_tail() -> Result<()> {
+    let paths = ["dir/a", "dir/b", "dir/c", "dir/d", "dir/e", "dir/f", "dir/g", "dir/h", "dir/i"];
+    let rows = paths.map(|name| (name.as_bytes(), 0));
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, &rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(original.blocks()?, [0, 3, 6]);
+    let mut inserted = [b'x'; 128];
+    inserted[..5].copy_from_slice(b"dir/c");
+    let edits = [Edit::Put(Entry { path: &inserted, ..original.row(0)? })];
+    let plan = original.splice(&edits, &options)?.with_acceleration(true, 3);
+    let mut out = b"prefix".to_vec();
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let index = Index::<Sha1>::parse(out.split_off(6))?;
+    assert_eq!(out, b"prefix");
+    index.verify_checksum()?;
+    assert_eq!(index.blocks()?, [0, 4, 8]);
+    assert_eq!(marks.len(), 10);
+    for (i, &mark) in marks.iter().enumerate() {
+        assert_eq!(mark as usize, index.offset(i)?);
+        assert_eq!(index.row(i)?, plan.entry(i)?);
+    }
+    // d remains a restart, but its predecessor now needs a two-byte strip.
+    let name = 40 + Sha1::LEN + 2;
+    assert_eq!(&original.as_bytes()[original.offset(3)? + name..original.offset(4)?], b"\x05dir/d\0");
+    assert_eq!(&index.as_bytes()[index.offset(4)? + name..index.offset(5)?], b"\x80\0dir/d\0");
+    assert_eq!(
+        &original.as_bytes()[original.offset(4)?..original.offset(6)?],
+        &index.as_bytes()[index.offset(5)?..index.offset(7)?]
+    );
+    // g loses its restart, h gains one, and the final row remains reusable.
+    assert_eq!(&index.as_bytes()[index.offset(7)? + name..index.offset(8)?], b"\x01g\0");
+    assert_eq!(&index.as_bytes()[index.offset(8)? + name..index.offset(9)?], b"\x05dir/h\0");
+    assert_eq!(&original.as_bytes()[original.offset(8)?..original.end], &index.as_bytes()[index.offset(9)?..index.end]);
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),

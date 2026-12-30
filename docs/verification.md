@@ -3304,6 +3304,34 @@ IEOT framing or checksum verification. The regression converts a v3 index
 with a stage group, adds an extended row, and checks all seven positions
 and three block records after a caller-owned prefix.
 
+### F128 — reuse and relocate a clipped v4 run (F70 root)
+
+`compat/verify/raw_rows.rs` checks a nonempty source run with no old or
+new restart in its interior. The first row can have a different predecessor,
+a different restart flag, or both. Production `block::rewrite` chooses
+between keeping the first row and calling `row::write` with the new
+predecessor. At source ordinal zero, equal predecessors must both be empty,
+so changing only the restart flag leaves the encoding valid.
+
+`raw::relocate` shifts the remaining marks from the first byte actually
+copied, not from the original run start. `output::copy` appends the raw
+slice. The proof translates each header and name range, including the last
+row whose end is not stored in the marks. A rewritten first row may change
+length or leave an empty tail. On success the prior output is unchanged
+and the complete run satisfies the new predecessor and restart conditions.
+F96's sequential decoder checks every relocated mark against its cursor
+and consumes exactly the appended bytes.
+
+The source must satisfy F127's row encoding relation with matching marks,
+valid stages, NUL-free paths and the stated header and search contracts.
+The harness assumes exact predecessor equality, supplied boundary flags
+and clipping, uses an image starting at zero, and projects source offsets
+with an identity callback. It does not establish canonical encoding for
+arbitrary accepted indexes, verify the enclosing emitter or prove rollback
+after offset overflow. The regression keeps a restart but changes its
+strip from one byte to two, moves two other boundaries, and checks both
+reused byte ranges and all reopened rows and offsets.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
