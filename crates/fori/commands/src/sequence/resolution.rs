@@ -320,7 +320,7 @@ pub(super) fn finish<H: HashKind>(
         Kind::Replay(Action::Pick, source) => (None, Some(Replay::Pick(*source))),
         Kind::Replay(Action::Revert, source) => (None, Some(Replay::Revert(*source))),
     };
-    let observed = replay.is_some().then(|| receipts(ctx)).transpose()?;
+    let observed = receipts(ctx)?;
     let state = CommitState::capture(ctx, store, &branch, merge, replay)?;
     let template_path = commit::template_path(ctx)?;
     let (source, mut text) = match kind {
@@ -380,16 +380,10 @@ pub(super) fn finish<H: HashKind>(
         text = commit::read_template(path)?;
     }
     let selected = selected.unwrap_or_else(|| commit::draft_prefix(ctx, &text));
-    if let Some(observed) = observed
-        && (receipts(ctx)? != observed || store.resolve(head)? != branch)
-    {
+    if receipts(ctx)? != observed || store.resolve(head)? != branch {
         return Err(Error::invalid("checkout or message changed during replay"));
     }
-    let draft = if let (Source::Template(_), Some([_, _, prior])) = (&source, observed) {
-        crate::effects::message::Message::replay_checked(ctx, &text, prior)?
-    } else {
-        crate::effects::message::Message::replay(ctx, &text)?
-    };
+    let draft = crate::effects::message::Message::replay_checked(ctx, &text, observed[2])?;
     // On exhaustion Git leaves the draft but never invokes the editor or message hooks.
     let prefix = selected?;
     if let Kind::Replay(operation, id) = kind

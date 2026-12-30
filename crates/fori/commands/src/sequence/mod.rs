@@ -494,15 +494,14 @@ impl<H: HashKind> Ready<H> {
         checkout: &[u8],
         id: Id<H>,
         prepared: todo::Step<H>,
+        draft: Option<crate::prune_packed::Stamp>,
     ) -> Result<Progress<H>> {
         let objects = machine.objects;
-        let todo::Step { plan, author, initial, title, .. } = prepared;
+        let todo::Step { plan, author, empty, title, .. } = prepared;
         let plan::Prepared { merged, ancestor, label, text, output, .. } = plan;
         let clean = merged.plan.clean();
-        let commit = clean && !machine.opts.no_commit;
-        let keep = if initial { machine.opts.allow_empty } else { machine.opts.keep_redundant };
-        let drop = commit && self.tree == merged.root && !initial && !keep && machine.opts.drop_redundant;
-        let markers = record::Pending::<H>::markers(ctx, commit && machine.opts.edit == Some(true), drop)?;
+        let edited = clean && !machine.opts.no_commit && machine.opts.edit == Some(true);
+        let markers = record::Pending::<H>::markers(ctx, edited, empty == Some(Redundant::Drop))?;
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {
             // A refused checkout is a failed strategy, not a published conflict.
             return Err(Error::invalid(format!("{} failed", machine.action.command())));
@@ -530,18 +529,18 @@ impl<H: HashKind> Ready<H> {
         if machine.opts.no_commit {
             return Ok(Progress::Advanced(Self { tip: self.tip, tree: merged.root }));
         }
-        let pending = record::Pending { checkout, source: id, tree: merged.root, stamp, markers, text };
-        if self.tree == merged.root {
-            if drop {
+        let pending = record::Pending { checkout, source: id, tree: merged.root, stamp, markers, text, draft };
+        match empty {
+            Some(Redundant::Drop) => {
                 pending.drop_redundant(ctx, machine, self.tip)?;
                 eprintln!("dropping {id} {} -- patch contents already upstream", String::from_utf8_lossy(&title));
-                return Ok(Progress::Advanced(self));
+                Ok(Progress::Advanced(self))
             }
-            if !keep {
-                record::empty(ctx, machine, id, &pending.text)?;
-                return Ok(Progress::Stopped);
+            Some(Redundant::Stop) => {
+                record::empty(ctx, machine, &pending)?;
+                Ok(Progress::Stopped)
             }
+            Some(Redundant::Keep) | None => record::commit(ctx, machine, self, pending, author),
         }
-        record::commit(ctx, machine, self, pending, author)
     }
 }

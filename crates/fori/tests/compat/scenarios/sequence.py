@@ -5949,6 +5949,41 @@ def range_stop(r):
     interrupted(r, 'cherry-pick', '-x', 'main..topic')
 
 
+def replay_draft_series(command, resume):
+    def run(r):
+        pick = command == 'cherry-pick'
+        if resume:
+            range_stop(r)
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            args = [command, '--continue']
+        else:
+            divergence(r, False)
+            r.setup('switch', '-q', 'topic')
+            r.write('extra', b'next\n')
+            r.setup('add', 'extra')
+            r.setup('commit', '-qm', 'second')
+            if pick:
+                r.setup('switch', '-q', 'main')
+            args = [command, 'topic~2..topic']
+        head = r.setup('rev-parse', 'HEAD')
+        # Each atomic hook save becomes the next pick's starting draft, not a peer takeover.
+        r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+set -e
+echo prepared >>.git/events
+cp "$1" "$1.new"
+echo added >>"$1.new"
+mv "$1.new" "$1"
+''').chmod(0o755)
+        yield step(*args)
+        assert r.setup('rev-parse', 'HEAD~2') == head
+        assert (r.root/'.git/events').read_bytes() == b'prepared\nprepared\n'
+        for rev in ('HEAD', 'HEAD~'):
+            assert r.setup('log', '-1', '--format=%B', rev).endswith(b'added\n\n')
+        assert not (r.root/'.git/sequencer').exists()
+    return run
+
+
 def range_skip(r):
     range_stop(r)
     yield step('cherry-pick', '--skip')
@@ -6464,6 +6499,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rerere': rerere, 'sequence.rerere-continue': rerere_continue,
          'sequence.rerere-auto': rerere_auto, 'sequence.rerere-stash': rerere_stash,
          'sequence.pick-empty-option': pick_empty_option,
+         'sequence.draft-series-pick': replay_draft_series('cherry-pick', False),
+         'sequence.draft-series-revert': replay_draft_series('revert', False),
+         'sequence.draft-series-resume': replay_draft_series('cherry-pick', True),
          'sequence.pick-empty-legacy': pick_legacy_empty,
          'sequence.pick-empty-initial': pick_initial_empty,
          'sequence.pick-empty-errors': pick_empty_errors,

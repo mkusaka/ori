@@ -392,6 +392,8 @@ impl<H: HashKind> Resolution<H> {
             self.parent.map(|id| revision::tree(machine.objects, id, &mut Vec::new())).transpose()?
         };
         let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
+        let draft_path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+        let prior = Stamp::get(&draft_path)?;
         let candidate = commit::prepare(ctx, machine.objects, false)?;
         if candidate.tree != self.tree {
             return Err(Error::invalid("index changed during rebase"));
@@ -402,8 +404,6 @@ impl<H: HashKind> Resolution<H> {
         let before_hook = (verify && super::has_hook(ctx, "pre-commit")?)
             .then(|| crate::stage::Snapshot::read(&ctx.repo.layout.index_file))
             .transpose()?;
-        let draft_path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
-        let prior = if verify { Stamp::get(&draft_path)? } else { None };
         if verify {
             match ctx.commit_hook(Hook::PreCommit(&ctx.repo.layout.index_file), true)? {
                 Outcome::Veto => return Ok(None),
@@ -421,14 +421,10 @@ impl<H: HashKind> Resolution<H> {
         if let Ok(prefix) = &prefix {
             self = self.describe(ctx, machine, position, before_hook, prefix)?;
         }
-        let draft = if verify {
-            if Stamp::get(&draft_path)? != prior {
-                return Err(Error::invalid("commit message changed during rebase pre-commit hook"));
-            }
-            Message::replay_checked(ctx, &self.template, prior)?
-        } else {
-            Message::replay(ctx, &self.template)?
-        };
+        if verify && Stamp::get(&draft_path)? != prior {
+            return Err(Error::invalid("commit message changed during rebase pre-commit hook"));
+        }
+        let draft = Message::replay_checked(ctx, &self.template, prior)?;
         let prefix = match prefix {
             Ok(prefix) => prefix,
             Err(error) => {

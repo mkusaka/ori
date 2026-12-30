@@ -61,7 +61,7 @@ struct Request<'a> {
     commit_hook: bool,
     force: bool,
 }
-fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
+pub(super) fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     Ok(hooks.configured(name)?.next().is_some() || hooks.find(name).is_some())
 }

@@ -1,6 +1,6 @@
-use super::{Action, Progress, Ready, Replay, message, promised::Inputs};
+use super::{Action, Progress, Ready, Redundant, Replay, message, promised::Inputs};
 use crate::effects::sequence::{Publication, ReplayFile, TodoFile};
-use crate::{Context, ExitStatus, effects::sequence as state, ranges};
+use crate::{Context, ExitStatus, effects::sequence as state, prune_packed::Stamp, ranges};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, Need, Page};
 use fori_refs::{RefName, RefStore, Resolved};
@@ -290,6 +290,10 @@ pub(super) fn execute<H: HashKind>(
     if tip.is_null() && batch.plans.first().and_then(|step| step.forward_parent) != Some(tip) {
         return Err(Error::unsupported("non-root pick onto unborn branch"));
     }
+    // The first index refresh and todo setup can already run hooks.
+    if let Some(first) = batch.plans.first() {
+        batch.first_draft = first.capture_draft(ctx, &machine, tip)?;
+    }
     let installed;
     if let Some(inputs) = inputs {
         installed = inputs.install(ctx, machine.objects)?;
@@ -386,8 +390,29 @@ pub(super) struct Step<H: HashKind> {
     forward_parent: Option<Id<H>>,
     pub plan: super::plan::Prepared<H>,
     pub author: Vec<u8>,
-    pub initial: bool,
+    pub empty: Option<Redundant>,
     pub title: Vec<u8>,
+}
+
+impl<H: HashKind> Step<H> {
+    fn capture_draft(&self, ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>) -> Result<Option<Stamp>> {
+        if machine.opts.no_commit
+            || !self.plan.merged.plan.clean()
+            || self.forward_parent == Some(tip)
+            || self.empty == Some(Redundant::Drop)
+        {
+            return Ok(None);
+        }
+        if self.empty == Some(Redundant::Stop)
+            || machine.opts.edit == Some(true)
+            || super::rebase::has_hook(ctx, "prepare-commit-msg")?
+        {
+            let path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+            super::check_locks([path.with_extension("lock")])?;
+            return Stamp::get(&path);
+        }
+        Ok(None)
+    }
 }
 
 pub(super) struct Batch<H: HashKind> {
@@ -398,6 +423,7 @@ pub(super) struct Batch<H: HashKind> {
     defer: bool,
     recheck_index: bool,
     refreshed: bool,
+    first_draft: Option<Stamp>,
 }
 impl<H: HashKind> Batch<H> {
     pub(super) fn prepare(
@@ -452,8 +478,17 @@ impl<H: HashKind> Batch<H> {
                 } else {
                     None
                 };
+                let initial = plan.base == commit.tree;
+                let keep = if initial { machine.opts.allow_empty } else { machine.opts.keep_redundant };
+                let empty = (ours == plan.merged.root && !stopped && !machine.opts.no_commit).then_some(if keep {
+                    Redundant::Keep
+                } else if !initial && machine.opts.drop_redundant {
+                    Redundant::Drop
+                } else {
+                    Redundant::Stop
+                });
                 ours = plan.merged.root;
-                plans.push(Step { forward_parent, initial: plan.base == commit.tree, plan, author, title });
+                plans.push(Step { forward_parent, empty, plan, author, title });
             }
             Ok(())
         })?;
@@ -472,7 +507,7 @@ impl<H: HashKind> Batch<H> {
                 }
             }
         }
-        Ok(Self { initial, pending, plans, todo, defer, recheck_index, refreshed: false })
+        Ok(Self { initial, pending, plans, todo, defer, recheck_index, refreshed: false, first_draft: None })
     }
     pub(super) fn publish(
         self,
@@ -482,7 +517,11 @@ impl<H: HashKind> Batch<H> {
         mut ready: Ready<H>,
         resuming: bool,
     ) -> Result<ExitStatus> {
-        let Self { initial, pending, plans, todo, defer, recheck_index, refreshed } = self;
+        let Self { initial, pending, plans, todo, defer, recheck_index, refreshed, mut first_draft } = self;
+        // A just-completed resolution can legitimately leave a new draft.
+        if resuming && let Some(first) = plans.first() {
+            first_draft = first.capture_draft(ctx, machine, ready.tip)?;
+        }
         let defer = defer && !resuming;
         for id in initial {
             let bytes = pending.trees.get(&id).ok_or_else(|| Error::corrupt("missing index tree"))?;
@@ -498,6 +537,7 @@ impl<H: HashKind> Batch<H> {
         }
         let count = plans.len();
         for (number, ((id, offset), step)) in todo.steps.into_iter().zip(plans).enumerate() {
+            let draft = if number == 0 { first_draft } else { step.capture_draft(ctx, machine, ready.tip)? };
             let step = if todo.persist {
                 // Private -n trees have not reached the index. Revalidate
                 // exclusion at each step but keep the entire batch retryable.
@@ -537,7 +577,7 @@ impl<H: HashKind> Batch<H> {
                 continue;
             }
             let before = ready.tip;
-            let progress = ready.step(ctx, machine, checkout, id, step)?;
+            let progress = ready.step(ctx, machine, checkout, id, step, draft)?;
             if todo.persist {
                 // Never authorize a rollback from a peer's tip observed after a hook.
                 let tip = match &progress {

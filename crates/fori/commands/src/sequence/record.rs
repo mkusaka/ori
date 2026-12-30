@@ -13,14 +13,12 @@ use crate::{
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
 
-fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8>>> {
-    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-    let event = "prepare-commit-msg";
-    let prepare = hooks.find(event).is_some() || hooks.configured(event)?.next().is_some();
-    if !prepare && !edit {
+fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool, prior: Option<Stamp>) -> Result<Option<Vec<u8>>> {
+    // Recheck after checkout. A newly installed hook has no lease on an existing draft.
+    if !edit && !super::rebase::has_hook(ctx, "prepare-commit-msg")? {
         return Ok(Some(text));
     }
-    let draft = crate::effects::message::Message::replay(ctx, &text)?;
+    let draft = crate::effects::message::Message::replay_checked(ctx, &text, prior)?;
     let outcome = if edit { draft.prepare_merge(ctx, true)? } else { draft.prepare(ctx)? };
     if outcome == Outcome::Veto {
         if !edit {
@@ -103,6 +101,7 @@ pub(super) struct Pending<'a, H: HashKind> {
     pub source: Id<H>,
     pub tree: Id<H>,
     pub stamp: Stamp,
+    pub draft: Option<Stamp>,
     pub markers: Vec<(&'static str, Option<Stamp>)>,
     pub text: Vec<u8>,
 }
@@ -190,7 +189,7 @@ pub(super) fn commit<H: HashKind>(
             Ok(prefix) => prefix,
             Err(error) => {
                 pending.check(ctx, machine, ready.tip, true)?;
-                crate::effects::message::Message::replay(ctx, &text)?;
+                crate::effects::message::Message::replay_checked(ctx, &text, pending.draft)?;
                 eprintln!("fatal: {error}");
                 return Ok(Progress::Stopped);
             }
@@ -202,7 +201,7 @@ pub(super) fn commit<H: HashKind>(
     } else {
         editor::comment(ctx)?
     };
-    let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
+    let Some(mut text) = prepare(ctx, text, edited, pending.draft)? else { return Ok(Progress::Stopped) };
     message::clean(&mut text, cleanup, prefix, edited);
     if edited && message::empty(&text, cleanup) {
         eprintln!("Aborting commit due to empty commit message.");
@@ -267,13 +266,17 @@ pub(super) fn commit<H: HashKind>(
     Ok(Progress::Advanced(Ready { tip: id, tree }))
 }
 
-pub(super) fn empty<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>, id: Id<H>, text: &[u8]) -> Result<()> {
+pub(super) fn empty<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    pending: &Pending<'_, H>,
+) -> Result<()> {
     let _candidate = crate::commit::prepare(ctx, machine.objects, false)?;
-    crate::effects::message::Message::replay(ctx, text)?;
+    crate::effects::message::Message::replay_checked(ctx, &pending.text, pending.draft)?;
     let branch = machine.refs.resolve(RefName::new(b"HEAD")?)?.name;
     // A clean, redundant revert has no REVERT_HEAD, unlike a resolved conflict.
     let active = (machine.action == Action::Pick).then_some(machine.action);
-    empty_status(ctx, machine.objects, &branch, active, id, machine.minimum)
+    empty_status(ctx, machine.objects, &branch, active, pending.source, machine.minimum)
 }
 
 pub(super) fn empty_status<H: HashKind>(

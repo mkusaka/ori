@@ -294,6 +294,8 @@ def check_retry(base, trace, kind):
     if TOOLS[0] != TOOLS[1]:
         check_exhausted_draft(base/'exhausted', kind)
         check_template_draft(base/'template', trace, kind)
+        check_resume_draft(base/'resume-draft', trace, kind)
+        check_step_draft(base/'step-draft', kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
         check_local_upstream(base/('upstream-'+target), kind, target)
@@ -858,6 +860,132 @@ def check_template_draft(base, trace, kind):
                 marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
                 assert r.setup('rev-parse', marker) == r.setup('rev-parse', 'topic')
             r.setup('fsck', '--strict')
+
+
+def check_resume_draft(base, trace, kind):
+    for command in ('merge', 'cherry-pick', 'revert', 'rebase', 'squash'):
+        events = ['create', 'replace', 'remove']
+        if command == 'merge':
+            events += ['pre', 'same', 'source']
+        for event in events:
+            trial = base/command/event
+            r = Repo(trial, TOOLS[0], kind)
+            git = r.root/'.git'
+            if command in ('rebase', 'squash'):
+                args = rebase_draft(r, 'continue' if command == 'rebase' else command, AUTO_BODY)
+            else:
+                divergence(r, True)
+                interrupted(r, command, 'topic')
+                r.write('file', b'resolved\n')
+                r.setup('add', 'file')
+                args = [command, '--continue']
+            head = r.setup('rev-parse', 'HEAD')
+            branch = r.setup('rev-parse', 'main')
+            draft = git/'COMMIT_EDITMSG'
+            original = draft.read_bytes()
+            lock = draft.with_suffix('.lock')
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch .git/prepared\n').chmod(0o755)
+            r.env['GIT_EDITOR'] = 'touch .git/edited; :'
+            if event in ('pre', 'same', 'source'):
+                change = {'pre': 'echo peer >.git/COMMIT_EDITMSG',
+                          'same': 'cp .git/COMMIT_EDITMSG .git/new && mv .git/new .git/COMMIT_EDITMSG',
+                          'source': 'echo peer >.git/MERGE_MSG'}[event]
+                hook = r.write('.git/hooks/pre-commit', ('#!/bin/sh\n'+change+'\n').encode())
+                hook.chmod(0o755)
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 128 and b'message changed during replay' in err, (event, err)
+                hook.unlink()
+            else:
+                if event == 'create':
+                    draft.unlink()
+                edit = draft.unlink if event == 'remove' else lambda: draft.write_bytes(b'peer\n')
+                stopped_peer(trial, trace, r, [TOOLS[1], *args], 'after-create', lock, edit)
+            assert not lock.exists() and not (git/'edited').exists() and not (git/'prepared').exists()
+            assert r.setup('rev-parse', 'main') == branch
+            if event == 'remove':
+                assert not draft.exists()
+            else:
+                assert draft.read_bytes() == (original if event in ('same', 'source') else b'peer\n')
+            if command == 'squash':
+                # The preceding fast-forward already happened; only the amendment must be stopped.
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'main~')
+                assert r.setup('show', ':more') == b'more\n'
+                assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0
+                assert r.setup('rev-parse', 'HEAD') == head
+                assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            else:
+                assert r.setup('rev-parse', 'HEAD') == head
+                assert r.setup('show', ':file') == (r.root/'file').read_bytes() == b'resolved\n'
+                if command == 'rebase':
+                    assert (git/'rebase-merge').is_dir()
+                else:
+                    marker = {'merge': 'MERGE_HEAD', 'cherry-pick': 'CHERRY_PICK_HEAD', 'revert': 'REVERT_HEAD'}[command]
+                    assert r.setup('rev-parse', marker) == r.setup('rev-parse', 'topic')
+                if event == 'source':
+                    assert (git/'MERGE_MSG').read_bytes() == b'peer\n'
+                # Save the peer's draft before explicitly resuming the outstanding resolution.
+                if draft.exists():
+                    draft.rename(git/'saved')
+                r.env['GIT_EDITOR'] = ':'
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 0 and (git/'prepared').exists(), (command, event, err)
+                assert r.setup('show', 'HEAD:file') == b'resolved\n'
+                if event == 'source':
+                    assert r.setup('log', '-1', '--format=%B') == b'peer\n\n'
+            r.setup('fsck', '--strict')
+
+
+def check_step_draft(base, kind):
+    for command in ('cherry-pick', 'revert'):
+        pick = command == 'cherry-pick'
+        for mode in ['edit', 'prepare', 'empty', 'unused', 'lock'] + (['exhausted'] if pick else []):
+            for hook in ('post-index-change', 'reference-transaction'):
+                r = Repo(base/command/mode/hook, TOOLS[0], kind)
+                divergence(r, False)
+                if mode == 'exhausted':
+                    r.setup('switch', '-q', 'topic')
+                    r.setup('commit', '--amend', '--cleanup=verbatim', '-qm', AUTO_FULL.decode())
+                    r.setup('switch', '-q', 'main')
+                    r.setup('config', 'core.commentChar', 'auto')
+                if mode == 'empty' or not pick:
+                    r.setup('reset', '--hard', 'topic~' if mode == 'empty' and not pick else 'topic')
+                git = r.root/'.git'
+                head = r.setup('rev-parse', 'HEAD')
+                draft = git/'COMMIT_EDITMSG'
+                lock = draft.with_suffix('.lock')
+                args = [command, 'topic']
+                if mode in ('edit', 'lock', 'exhausted'):
+                    args.insert(1, '-e')
+                if mode == 'prepare':
+                    r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch .git/prepared\n').chmod(0o755)
+                r.env['GIT_EDITOR'] = 'touch .git/edited; :'
+                r.write('.git/hooks/'+hook, b'''#!/bin/sh
+if test ! -e .git/seen; then
+    echo peer >.git/COMMIT_EDITMSG
+    touch .git/seen
+fi
+''').chmod(0o755)
+                if mode == 'lock':
+                    lock.write_bytes(b'foreign\n')
+                    before = r.state(raw=True)
+                code, _, err = r.call(TOOLS[1], args)
+                assert not (git/'edited').exists() and not (git/'prepared').exists()
+                if mode == 'lock':
+                    assert code == 128 and b'COMMIT_EDITMSG.lock' in err, err
+                    assert r.state(raw=True) == before and not (git/'seen').exists()
+                    assert lock.read_bytes() == b'foreign\n'
+                else:
+                    assert (git/'seen').exists() and not lock.exists() and draft.read_bytes() == b'peer\n'
+                    if mode == 'unused':
+                        assert code == 0 and r.setup('rev-parse', 'HEAD^') == head, err
+                    else:
+                        assert code == 128 and b'commit message changed before saving draft' in err, err
+                        assert r.setup('rev-parse', 'HEAD') == head and (git/'MERGE_MSG').exists()
+                        if pick:
+                            assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == r.setup('rev-parse', 'topic')
+                        assert (r.root/'topic').exists() == pick
+                        assert bool(r.setup('ls-files', '--', 'topic')) == pick
+                r.setup('fsck', '--strict')
 
 
 def check_resolution_draft(base, kind, command):
