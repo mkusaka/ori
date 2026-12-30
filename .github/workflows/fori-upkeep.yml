@@ -268,6 +268,9 @@ jobs:
       - name: Check explicit reflog edits and concurrent symbolic retargets
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_log_targets.py" --kind '${{ matrix.kind }}' --race
+      - name: Check previous checkout log selection across worktrees and concurrent switches
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_previous.py" --kind '${{ matrix.kind }}' --race
       - name: Check ordered reflog deletions and concurrent append
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_delete.py" --kind '${{ matrix.kind }}' --race
