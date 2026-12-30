@@ -1921,6 +1921,17 @@ impl<H: HashKind> Chain<H> {
                 state::state(ctx, "rebase-merge/git-rebase-todo", b"")?;
             }
         }
+        // Publish rollback data before the first tracked write, not between
+        // checkout and detach. Interactive and observed starts already did so.
+        let opening = if resume.is_none() && !early && !request.interactive && !request.autostash {
+            super::check_locks([ctx.repo.layout.index_file.with_added_extension("lock")])?;
+            let opening = journal.start(ctx, branch, original, self.start.tip, request)?;
+            check_checkout(refs, checkout_name, checkout.tip)?;
+            check_origin(refs, previous_orig, original)?;
+            Some(opening)
+        } else {
+            None
+        };
         let mut visible = if observed { initial_tree } else { self.end.tree };
         // Continuing a resolution already published the index. A redundant
         // checkout would erase REUC; only another pick or reset may do that.
@@ -1947,7 +1958,10 @@ impl<H: HashKind> Chain<H> {
                     check_restore(ctx, refs, checkout_name, checkout.tip)?;
                     restore.apply(ctx, objects, refs)?;
                 }
-                if early || request.interactive || request.autostash {
+                if let Some(opening) = &opening {
+                    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+                    state::retire_rebase_with(&dir, saved, || opening.check(ctx))?;
+                } else {
                     updates.check(ctx)?;
                     check_saved(ctx, false, saved)?;
                     journal.finish(ctx, saved)?;
@@ -1989,12 +2003,14 @@ impl<H: HashKind> Chain<H> {
             journal.begin(ctx)?;
             (saved.onto, saved.completed)
         } else {
-            if !early && !request.interactive && !request.autostash {
-                state::RebaseDir::create(ctx)?;
-                journal.open(ctx, branch, original, self.start.tip, request)?;
+            if let Some(opening) = &opening {
+                opening.check(ctx)?;
             }
             updates.save(ctx)?;
-            if !early && let state::Publication::Stopped = journal.advance(ctx, 0)? {
+            if !early
+                && opening.is_none()
+                && let state::Publication::Stopped = journal.advance(ctx, 0)?
+            {
                 return Ok(ExitStatus::Failure);
             }
             detach(

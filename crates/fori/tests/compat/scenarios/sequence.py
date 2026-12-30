@@ -619,6 +619,21 @@ def commit_pathspec_errors(r):
     assert r.setup('rev-parse', 'HEAD') == before
 
 
+def partial_client(r):
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    # A temporary URL in the clone reflog changes compressed table sizes and
+    # can cross the geometric compaction threshold between comparison sides.
+    url = r.root.as_uri()
+    r.setup('-c', f'url.{url}.insteadOf=fixture:source', 'clone', '-q', '--filter=blob:none',
+            '--no-checkout', '--ref-format='+refs, 'fixture:source', '../partial')
+    client = ['-C', '../partial']
+    assert r.setup(*client, 'reflog', '-1', '--format=%gs', 'HEAD') == b'clone: from fixture:source\n'
+    r.setup(*client, 'remote', 'set-url', 'origin', url)
+    return client
+
+
 def promised_series(command, mode):
     def run(r):
         paths = ('a', 'd/b')
@@ -651,12 +666,7 @@ def promised_series(command, mode):
             else:
                 r.write(path, content(path, 'topic', 'old'))
             r.setup('commit', '-qam', 'change '+path)
-        r.setup('config', 'uploadpack.allowFilter', 'true')
-        r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
-        refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
-        r.setup('clone', '-q', '--filter=blob:none', '--no-checkout', '--ref-format='+refs,
-                r.root.as_uri(), '../partial')
-        client = ['-C', '../partial']
+        client = partial_client(r)
         for ref in ('topic', 'main'):
             r.setup(*client, 'checkout', '-q', 'origin/'+ref)
         dest = r.base/'partial'
@@ -728,12 +738,7 @@ def promised_replay(command):
         r.setup('switch', '-q', 'topic')
         write('topic', 'old')
         r.setup('commit', '-qam', 'pick')
-        r.setup('config', 'uploadpack.allowFilter', 'true')
-        r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
-        refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
-        r.setup('clone', '-q', '--filter=blob:none', '--no-checkout', '--ref-format=' + refs,
-                r.root.as_uri(), '../partial')
-        client = ['-C', '../partial']
+        client = partial_client(r)
         for ref in ('main', 'topic') if command == 'rebase' else ('topic', 'main'):
             r.setup(*client, 'checkout', '-q', 'origin/' + ref)
 
@@ -3682,6 +3687,22 @@ def rebase_unmerged(r):
     assert r.state() == before
 
 
+def interrupted_header(orig, action):
+    def run(r):
+        import os
+        divergence(r, True)
+        head = r.setup('rev-parse', 'HEAD')
+        r.write('.git/rebase-merge/head-name', b'refs/heads/main\n')
+        if orig:
+            r.write('.git/rebase-merge/orig-head', head)
+        os.utime(r.root / 'file', (1700000000, 1700000000))
+        yield step('rebase', action)
+        assert r.setup('rev-parse', 'HEAD') == head and (r.root / 'file').read_bytes() == b'main\n'
+        assert not (r.root / '.git/rebase-merge/onto').exists()
+        yield step('rebase', '--quit')
+    return run
+
+
 def interrupted_todo(r):
     divergence(r, True)
     original = r.setup('rev-parse', 'HEAD')
@@ -4666,6 +4687,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.merge-verbatim': merge_verbatim,
          'sequence.am-original-before-counters': am_original_before_counters,
          'sequence.interrupted-setup': interrupted_setup,
+         'sequence.interrupted-head-skip': interrupted_header(False, '--skip'),
+         'sequence.interrupted-head-continue': interrupted_header(False, '--continue'),
+         'sequence.interrupted-onto-skip': interrupted_header(True, '--skip'),
+         'sequence.interrupted-onto-continue': interrupted_header(True, '--continue'),
          'sequence.interrupted-todo': interrupted_todo,
          'sequence.rebase-unmerged': rebase_unmerged,
          'sequence.interrupted-author': interrupted_author,

@@ -140,6 +140,39 @@ fn rescheduled<H: HashKind>(
     Ok(Some(Attempt { active, auto }))
 }
 
+// Git refreshes before reading the basic state. An incomplete header is not
+// authority to reset tracked files: refresh only a still-clean attached start.
+fn refresh_start<H: HashKind>(ctx: &Context<'_>, refs: &dyn fori_refs::RefStore<H>, branch: &[u8]) -> Result<()> {
+    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+        let name = entry.map_err(|e| Error::io("read", &dir, e))?.file_name();
+        if name != "head-name" && name != "orig-head" {
+            return Ok(());
+        }
+    }
+    let head = refs.resolve(RefName::new(b"HEAD")?)?;
+    let Some(tip) = head.id else { return Ok(()) };
+    if head.name != branch
+        || read(&dir, "orig-head")?.is_some_and(|line| line != format!("{tip}\n").as_bytes())
+        || super::has_hook(ctx, "post-index-change")?
+        || ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter."))
+    {
+        return Ok(());
+    }
+    let objects = ctx.objects::<H>()?;
+    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if snapshot.index.conflicts().next().is_some()
+        || crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?.0
+            != revision::tree(&objects, tip, &mut Vec::new())?
+        || super::edit::unstaged(ctx, &objects, &snapshot)?
+    {
+        return Ok(());
+    }
+    super::check_checkout(refs, branch, tip)?;
+    state::refresh_snapshot(ctx, &objects, snapshot)?;
+    Ok(())
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
     let mut dir = ctx.repo.layout.git_dir.join("rebase-merge");
     let apply = !dir.symlink_metadata().is_ok_and(|m| m.is_dir());
@@ -225,6 +258,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let saved_id =
         |key| -> Result<_> { Ok(Id::<H>::parse(read(&dir, key)?.unwrap_or_default().trim_ascii_end()).ok()) };
     let (Some(original), Some(onto)) = (saved_id("orig-head")?, saved_id("onto")?) else {
+        if !apply && target.is_some() && matches!(command, b"--continue" | b"--skip") && saved.is_none() {
+            refresh_start(ctx, &*refs, branch)?;
+        }
         eprintln!("error: incomplete rebase state");
         return Ok(ExitStatus::Failure);
     };

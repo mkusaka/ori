@@ -175,9 +175,57 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn fresh_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
-    let lock = draft(&ctx.repo.layout.git_dir, "rebase-merge/end", data)?;
+    fresh_rebase_file(ctx, "end", data, check).map(drop)
+}
+
+pub(crate) fn fresh_rebase_start(
+    ctx: &Context<'_>,
+    name: &'static str,
+    data: &[u8],
+) -> Result<crate::prune_packed::Stamp> {
+    if !matches!(
+        name,
+        "head-name"
+            | "orig-head"
+            | "onto"
+            | "squash-onto"
+            | "interactive"
+            | "reschedule-failed-exec"
+            | "no-reschedule-failed-exec"
+            | "trailer"
+            | "quiet"
+            | "verbose"
+            | "strategy"
+            | "strategy_opts"
+            | "allow_rerere_autoupdate"
+            | "ignore_date"
+            | "cdate_is_adate"
+            | "signoff"
+            | "drop_redundant_commits"
+            | "keep_redundant_commits"
+            | "git-rebase-todo.backup"
+            | "git-rebase-todo"
+    ) {
+        return Err(Error::invalid("unexpected initial rebase file"));
+    }
+    fresh_rebase_file(ctx, name, data, || Ok(()))
+}
+
+fn fresh_rebase_file(
+    ctx: &Context<'_>,
+    name: &str,
+    data: &[u8],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<crate::prune_packed::Stamp> {
+    let dir = &ctx.repo.layout.git_dir;
+    let name = format!("rebase-merge/{name}");
+    let lock = draft(dir, &name, data)?;
+    let before = lock.path().symlink_metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
     check()?;
-    lock.commit_new()
+    lock.commit_new()?;
+    crate::prune_packed::Stamp::get(&dir.join(&name))?
+        .filter(|s| before.is_file() && s.published_from(&before))
+        .ok_or_else(|| Error::invalid(format!("{name} changed during publication")))
 }
 
 pub(crate) fn update_rebase_refs(

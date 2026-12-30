@@ -46,6 +46,34 @@ pub(super) struct Journal {
     pub(super) text: Vec<u8>,
     ends: Vec<usize>,
 }
+// Only the fixed startup files, never an entry per pick. A checkout filter or
+// another client can replace the journal while the worktree is changing.
+#[derive(Default)]
+pub(super) struct Opening(Vec<(&'static str, crate::prune_packed::Stamp)>);
+
+impl Opening {
+    fn save(&mut self, ctx: &Context<'_>, name: &'static str, data: &[u8]) -> Result<()> {
+        self.0.push((name, state::fresh_rebase_start(ctx, name, data)?));
+        Ok(())
+    }
+
+    pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+        if !dir.symlink_metadata().map_err(|e| Error::io("inspect", &dir, e))?.is_dir()
+            || self.0.iter().any(|(key, stamp)| !stamp.matches(&dir.join(key)))
+        {
+            return Err(Error::invalid("initial rebase journal changed during checkout"));
+        }
+        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+            let file = entry.map_err(|e| Error::io("read", &dir, e))?.file_name();
+            if !self.0.iter().any(|&(key, _)| file == key) {
+                return Err(Error::invalid("unexpected initial rebase state during checkout"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn write(ctx: &Context<'_>, file: &str, body: &[u8]) -> Result<()> {
     state::state(ctx, &format!("rebase-merge/{file}"), body)
 }
@@ -252,49 +280,72 @@ impl Journal {
         onto: Id<H>,
         request: &Request<'_>,
     ) -> Result<()> {
-        write(ctx, "head-name", &[branch, b"\n"].concat())?;
-        write(ctx, "orig-head", format!("{before}\n").as_bytes())?;
-        write(ctx, "onto", format!("{onto}\n").as_bytes())?;
+        self.header(branch, before, onto, request, |name, bytes| write(ctx, name, bytes))
+    }
+
+    pub(super) fn start<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        branch: &[u8],
+        before: Id<H>,
+        onto: Id<H>,
+        request: &Request<'_>,
+    ) -> Result<Opening> {
+        state::RebaseDir::create(ctx)?;
+        let mut opening = Opening::default();
+        self.header(branch, before, onto, request, |name, bytes| opening.save(ctx, name, bytes))?;
+        opening.save(ctx, "git-rebase-todo", self.split(0)?.1)?;
+        opening.check(ctx)?;
+        Ok(opening)
+    }
+
+    fn header<H: HashKind>(
+        &self,
+        branch: &[u8],
+        before: Id<H>,
+        onto: Id<H>,
+        request: &Request<'_>,
+        mut save: impl FnMut(&'static str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        save("head-name", &[branch, b"\n"].concat())?;
+        save("orig-head", format!("{before}\n").as_bytes())?;
+        save("onto", format!("{onto}\n").as_bytes())?;
         if request.root && request.onto.is_empty() {
-            write(ctx, "squash-onto", format!("{onto}\n").as_bytes())?;
+            save("squash-onto", format!("{onto}\n").as_bytes())?;
         }
-        write(ctx, "interactive", b"")?;
-        write(ctx, if request.reschedule { "reschedule-failed-exec" } else { "no-reschedule-failed-exec" }, b"")?;
+        save("interactive", b"")?;
+        save(if request.reschedule { "reschedule-failed-exec" } else { "no-reschedule-failed-exec" }, b"")?;
         if !request.trailers.is_empty() {
             let mut body = request.trailers.join(&b'\n');
             body.push(b'\n');
-            write(ctx, "trailer", &body)?;
+            save("trailer", &body)?;
         }
         if request.quiet {
-            write(ctx, "quiet", b"")?;
+            save("quiet", b"")?;
         }
         if request.verbose.is_some() {
-            write(ctx, "verbose", b"")?;
+            save("verbose", b"")?;
         }
-        request.strategy.save(ctx)?;
+        request.strategy.save(&mut save)?;
         if let Some(auto) = request.rerere_auto {
-            write(
-                ctx,
-                "allow_rerere_autoupdate",
-                if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
-            )?;
+            save("allow_rerere_autoupdate", if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" })?;
         }
         if request.ignore_date {
-            write(ctx, "ignore_date", b"")?;
+            save("ignore_date", b"")?;
         }
         if request.author_date {
-            write(ctx, "cdate_is_adate", b"")?;
+            save("cdate_is_adate", b"")?;
         }
         if request.signoff {
-            write(ctx, "signoff", b"--signoff\n")?;
+            save("signoff", b"--signoff\n")?;
         }
         match request.redundant {
-            super::Redundant::Drop => write(ctx, "drop_redundant_commits", b"")?,
-            super::Redundant::Keep => write(ctx, "keep_redundant_commits", b"")?,
+            super::Redundant::Drop => save("drop_redundant_commits", b"")?,
+            super::Redundant::Keep => save("keep_redundant_commits", b"")?,
             super::Redundant::Stop => (),
         }
         if !request.interactive {
-            write(ctx, "git-rebase-todo.backup", &self.text)?;
+            save("git-rebase-todo.backup", &self.text)?;
         }
         Ok(())
     }
