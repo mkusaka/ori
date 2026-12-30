@@ -43,6 +43,14 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review retirement probes
+
+From this directory, run `python3 -B retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` or select `macos-26` separately. Use native mixed-I/O archives from one tested revision. Check job ownership, the planned shards and archive digests first. Do not combine platforms, revisions or reruns to fill gaps. Git self-comparisons do not run the native peer races.
+
+The reviewer requires nine writer selections in each of the four formats. It checks commit redirects, preview and partial indexes, stash reservations before and after publication, both marks exports, merge and sequencer cleanup, ordinary and peer submodule removal, legacy remote migration and merge input compensation. Fault ordinals can change across builds. ENOSPC and EIO must target the same occurrence within a probe; the second marks export must target a later occurrence than the first. Clean hook and log comparisons cannot substitute for missing injections. Older logs without these probes cannot establish coverage.
+
+The result covers retirement only. An ordinary writer retry can still differ even with 36/36 selections verified. Check `io_delta.py`, durability, linked transactions and the workflow outcome separately.
+
 ## Review upkeep recovery
 
 For a `fori-ci/upkeep-*` run, save the complete `jobs.json` response in a directory named by the numeric run ID. Use the original attempt only. Save `artifacts.json` and each `recovery-<kind>.zip` under its artifact name. For runs without recovery archives, save the corresponding raw job logs as `<job-id>.log` instead. This also covers older matrices with one job per command. Run `python3 -B recovery_results.py RUN_DIRECTORY FULL_COMMIT` from this directory. The reviewer checks the run, revision, command step outcomes and archive digests. It does not fetch missing evidence or fall back to a job log after an archive fails verification.
