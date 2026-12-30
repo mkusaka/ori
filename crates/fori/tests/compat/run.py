@@ -272,7 +272,8 @@ def run_steps(base, repos, candidate, scenario, row):
         a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
         if row.get('scenario') == 'patches.am-hg-dates' and args == ('am', 'one', 'two'):
             row.setdefault('hg_date_errors', []).append(dict(
-                step=number, upstream=a[2][:256].partition(b'\n')[0].decode(errors='replace'),
+                step=number, exits=[a[0], b[0]], candidate_unchanged=right.state(raw=True) == original,
+                upstream=a[2][:256].partition(b'\n')[0].decode(errors='replace'),
                 candidate=b[2][:256].partition(b'\n')[0].decode(errors='replace')))
         deltas = [difference(x,y,key) for x,y,key in zip(observable(args,a),observable(args,b),
                                                          ('exit','stdout','stderr'))]

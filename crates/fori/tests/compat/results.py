@@ -14,9 +14,15 @@ from tables import geometric_weight
 def load(path):
     if path.suffix != '.zip':
         return json.loads(path.read_bytes())
-    with zipfile.ZipFile(path) as archive:
+    return load_zip(path)
+
+
+def load_zip(source):
+    with zipfile.ZipFile(source) as archive:
         if archive.namelist().count('run.json') != 1:
             raise ValueError('expected exactly one run.json')
+        if archive.getinfo('run.json').file_size > 64 << 20:
+            raise ValueError('oversized run.json')
         return json.loads(archive.read('run.json'))
 
 

@@ -63,7 +63,10 @@ class Progress(unittest.TestCase):
     def test_hg_date_lines_do_not_define_the_verdict(self):
         options = dict(args=('am', 'one', 'two'), git=(1, b'', b'first\nmore'), native=(1, b'', b'x'*300))
         row, _ = self.trial('patches.am-hg-dates', **options)
-        self.assertEqual(row['hg_date_errors'], [dict(step=1, upstream='first', candidate='x'*256)])
+        self.assertEqual(row['hg_date_errors'], [dict(step=1, upstream='first', candidate='x'*256,
+                                                      exits=[1, 1], candidate_unchanged=True)])
+        changed, _ = self.trial('patches.am-hg-dates', changed=True, **options)
+        self.assertIs(changed['hg_date_errors'][0]['candidate_unchanged'], False)
         other, _ = self.trial('other', **options)
         self.assertNotIn('hg_date_errors', other)
         self.assertEqual(row['result'], other['result'])

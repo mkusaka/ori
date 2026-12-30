@@ -129,6 +129,22 @@ class GCResults(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'counterpart|counts|publication|incomplete'):
                 gc_results.review([row.replace(old, new) for row in lines], KIND)
 
+    def test_missing_draft_closes_are_separate_from_late_write_failures(self):
+        lines = []
+        for line in log():
+            if any(f"('close', {n}, '.git/objects/pack/tmp'" in line for n in (20, 21)):
+                if line.startswith('verified GC expiry prefix'):
+                    continue
+                if line.startswith('verified site '):
+                    line = line.replace('verified site ', 'FAIL ') + " RuntimeError(('invalid GC draft record',))"
+            lines.append(line.replace('passed 147 failures 42', 'passed 143 failures 46'))
+        with self.assertRaisesRegex(ValueError, '4/189 incomplete; reported late counts 30 verified, 42 failed') as error:
+            gc_results.review(lines, KIND)
+        self.assertEqual(str(error.exception).count('invalid GC draft record'), 4)
+        for n in (20, 21):
+            for mode in ('EIO', 'ENOSPC'):
+                self.assertIn(f"{mode} ('close', {n},", str(error.exception))
+
     def test_missing_repeated_or_displaced_prefix(self):
         lines = log()
         i = next(i for i, line in enumerate(lines) if line.startswith('verified GC expiry prefix'))

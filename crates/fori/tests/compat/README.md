@@ -35,6 +35,23 @@ Scenarios are paired generators. Each `scenarios/*.py` module whose name does no
 
 `together.py` checks both alternating schedules against upstream, then concurrent disjoint adds against a serial replay of successes. It also pauses status in a clean filter, stages `b` with upstream and verifies the refresh does not lose the concurrent add. Raise `--writers` and `--steps` in CI. `faults.py` uses timed process-group kills on macOS and Linux. Linux also needs `strace` with syscall injection and permission to trace children. It injects at traced mutation syscall entry for the main writer, not its descendants. Use `--command commit` or `--command index-pack` for commit or pack recovery. Stale locks in the disposable fixture are reported and removed before upstream recovery. Both scripts take `--kind` for one repository kind.
 
+## Verify a saved branch check
+
+From this directory at the tested revision, use an original `fori-ci/check` run's numeric directory containing the full `jobs.json`, `artifacts.json` and the named ZIP from the same run. Supply the full tested commit ID independently. For example:
+
+```sh
+python3 -B check_results.py "$run" self sha1-files --head "$head"
+python3 -B check_results.py "$run" ubuntu-24.04-arm sha1-files --head "$head"
+python3 -B check_results.py "$run" ubuntu-24.04 --head "$head"
+python3 -B check_results.py "$run" macos-26 --head "$head"
+```
+
+The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Repeat for each tested format. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
+
+The reader requires one assigned job with successful checks and upload in order. It verifies the archive size and digest and reads the same open file. It rejects reruns because the artifact manifest identifies the run but not the attempt. Incomplete, failed or filtered jobs need separate investigation with the individual readers above; never treat a missing job as a pass. The final line identifies one job and artifact, not a whole run.
+
+For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.
+
 ## Inspect recursive update tables
 
 For `submodule.recursive-names` on reftable, `results.py` shows the parent module's stack in `tables.list` order before and after the first command. The corresponding `run.json` row contains `parent_tables.before` and `parent_tables.after`, each with `upstream` and `candidate` arrays. Each table has its update range, physical bytes, geometric weight, references `[update, name, type]` and logs `[update, name, message]` in record order. A null message marks a deletion. Clone messages use `<ROOT>`; sizes come from the original bytes, not the normalized message.
@@ -123,7 +140,7 @@ The native reftable fixture collapses four pack drafts to the same `tmp` site. B
 
 For a failed native close 20 or 21, also require the remaining drafts to close in order after unlink. `OV_IO_GC_DRAFTS=close` tracks the three original writable descriptors, device and inode, name and size. Only after the injected close fails may the tracer emit `close:unlinked` with the original name. It requires zero links and the exact descriptor path (on Linux, the original name plus the procfs ` (deleted)` suffix). A literal suffixed name, an unverified cleanup or a missing tail is not evidence.
 
-Run `python3 -B gc_results.py DIRECTORY PLATFORM` on the saved writer archives after verifying their digests. It checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. The command exits nonzero for incomplete evidence **or** ordinary failures.
+Run `python3 -B gc_results.py DIRECTORY PLATFORM` on the saved writer archives after verifying their digests. It checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence **or** ordinary failures.
 
 `io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.
 

@@ -4,6 +4,8 @@ Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) be
 
 Before running the mixed I/O tests, check both binaries in one invocation from `crates/fori`: `cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http`. Separate builds missed a type error in `prune` that appeared only with the combined dependency graph. This checks types, not the Linux release link or the runtime interception of writes.
 
+For a [cached branch check](tests/compat/README.md#verify-a-saved-branch-check), run `python3 -B crates/fori/tests/compat/check_results.py RUN_ID ubuntu-24.04-arm sha1-files --head FULL_SHA` from the tested revision. Use `self` instead of the platform for Git self-comparisons. Omit the format to verify the overlap job and its archive together. A successful review covers only that job.
+
 For [private-volume recovery](tests/compat/README.md#verify-private-volume-recovery), run `python3 -B crates/fori/tests/compat/volume_results.py RUN_ID --head FULL_SHA` from the tested revision. Inspect each client's initial and retry statuses. A failed Git control keeps the group red even when fori recovers. Report a separately verified `Git retry refused` outcome apart from successful retries. Older logs with only `retry 0 {}` cannot establish both results. For a failed group, read `all initial/retry statuses` in `volume.log` alongside the `volume refusal` diagnostics. Those rows describe the failure; they do not count as a pass.
 
 For a recursive submodule update difference, [inspect the parent tables](tests/compat/README.md#inspect-recursive-update-tables) in `run.json`. The first differing filename alone cannot distinguish a changed reference from a different compaction decision.

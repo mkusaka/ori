@@ -20,6 +20,7 @@ def compare(events, verdicts, evidence, totals):
     phases = gc_faults.phases(events)
     counts = Counter()
     failures = paired = late_failures = 0
+    incomplete = []
     # The four server writes precede the graph. A pair of matching log lines
     # alone would also accept the graph at 23 when the tracer missed all four.
     git = {n: (ordinal, path) for n, _, ordinal, path in io_delta.gc_stops()}
@@ -61,13 +62,18 @@ def compare(events, verdicts, evidence, totals):
                 if passed:
                     rows.append(f"{DISK}{site} after status 0 {{'packs': 1, 'indexes': 1}}")
             if evidence.get(key) != rows:
-                raise ValueError(f'missing or shifted GC publication at {key}')
+                incomplete.append(f'{mode} {site}: {verdicts[key]}')
             counts[phase] += 1
             failures += not passed
     if totals != (paired, late_failures):
         raise ValueError(f'wrong GC late retry counts: expected {(paired, late_failures)}, got {totals}')
     if counts != PHASES:
         raise ValueError(f'wrong GC phase counts: {counts}')
+    if incomplete:
+        total = sum(counts.values())
+        raise ValueError(f'missing or shifted GC publication: {len(incomplete)}/{total} incomplete; '
+                         f'reported late counts {paired} verified, {late_failures} failed; first four: '
+                         + '; '.join(incomplete[:4]))
     return sum(counts.values()), paired, failures
 
 

@@ -446,7 +446,7 @@ def audit(path, runner_os='Linux'):
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,
                         'import-duplex.txt': import_duplex})
     failures = []
-    with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
+    with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
             try:
                 if archive is None:
