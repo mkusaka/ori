@@ -589,6 +589,49 @@ def same_branch(r):
     yield step('reflog', 'show', 'main')
 
 
+def pack_configured(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('config', 'hook.observe.event', 'reference-transaction')
+    r.setup('config', 'hook.observe.command', './observe')
+    hook = r.write('observe', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest "$1" != prepared\n')
+    hook.chmod(0o755)
+    yield step('refs', 'optimize', '--all')
+    yield step('show-ref', '--head')
+
+
+def pack_hooks(r, veto=None):
+    seed(r)
+    r.setup('branch', 'box/topic')
+    r.setup('tag', '-m', 'annotated', 'release')
+    r.setup('tag', 'light')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/main')
+    script = b'''#!/bin/sh
+cat >last
+if test -e .git/packed-refs.lock; then kind=pack; else kind=prune; fi
+{
+    echo "$kind-$1"
+    cat last
+    for path in .git/packed-refs* .git/refs/heads/* .git/refs/heads/box/* .git/refs/tags/*
+    do
+        if test -f "$path"; then echo "$path"; fi
+    done
+} >>trace
+'''
+    if veto:
+        script += b'test "$kind-$1" != ' + veto + b'\n'
+    hook = r.write('.git/hooks/reference-transaction', script)
+    hook.chmod(0o755)
+    if not veto:
+        yield step('pack-refs', '--auto')
+        yield step('pack-refs', '--no-prune')
+        yield step('pack-refs', '--include=refs/heads/*', '--exclude=refs/heads/main')
+    yield step('pack-refs', '--all')
+    if not veto:
+        yield step('pack-refs', '--all')
+    yield step('show-ref', '--head')
+
+
 def relocation_veto(r, phase):
     seed(r)
     r.setup('config', 'branch.main.description', 'original')
@@ -893,6 +936,29 @@ def local_merge_target(r):
     yield step('-c', 'branch.topic.remote', 'branch', '-d', 'topic')
     yield step('-c', 'branch.topic.merge', 'branch', '-d', 'topic')
     yield step('branch', '-d', 'topic')
+
+
+def literal_upstream(r):
+    seed(r)
+    r.setup('update-ref', 'slot', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'victim')
+    for name in ('main', 'victim'):
+        r.setup('config', f'branch.{name}.remote', '.')
+        r.setup('config', f'branch.{name}.merge', 'slot')
+    for state in ('literal', 'shadow', 'first'):
+        if state == 'shadow':
+            r.setup('branch', 'slot')
+        if state == 'first':
+            r.setup('config', 'core.warnAmbiguousRefs', 'false')
+        yield step('status', '-sb')
+        yield step('status', '--porcelain=v2', '--branch')
+        yield step('for-each-ref', '--format=%(upstream):%(upstream:track)', 'refs/heads/main')
+        if state != 'shadow':
+            yield step('rev-parse', '--verify', 'slot')
+        yield step('branch', '-d', 'victim')
+        yield step('show-ref', '--verify', 'refs/heads/victim')
+        yield step('reflog', 'show', '--format=%H:%gs', 'refs/heads/victim')
 
 
 def local_tracking_status(r):
@@ -1868,6 +1934,13 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
+         'names.literal-upstream': literal_upstream,
+         'names.pack-configured': pack_configured,
+         'names.pack-hooks': pack_hooks,
+         'names.pack-preparing': lambda r: pack_hooks(r, b'pack-preparing'),
+         'names.pack-prepared': lambda r: pack_hooks(r, b'pack-prepared'),
+         'names.prune-preparing': lambda r: pack_hooks(r, b'prune-preparing'),
+         'names.prune-prepared': lambda r: pack_hooks(r, b'prune-prepared'),
          'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
          'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

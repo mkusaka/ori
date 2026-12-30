@@ -259,6 +259,7 @@ struct Row<'a, H: HashKind> {
 
 struct Reader<'a, H: HashKind> {
     refs: &'a [RefRow<'a, H>],
+    store: &'a dyn fori_refs::RefStore<H>,
     head: &'a [u8],
     objects: Objects<'a, H>,
     scratch: Vec<u8>,
@@ -565,6 +566,7 @@ fn list<H: HashKind>(
     let mut reader = Reader {
         strict: ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
         refs: &names,
+        store: &*refs,
         head: detached
             .as_ref()
             .map_or_else(|| head.as_ref().map_or(&[][..], |h| h.name.as_slice()), |(_, label)| label.as_slice()),

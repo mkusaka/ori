@@ -328,6 +328,10 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         self.hook.rejected.unwrap_or_default()
     }
 
+    pub(crate) fn pack_hook(&mut self) -> &mut dyn TransactionHook {
+        &mut self.hook
+    }
+
     fn transaction(&mut self) -> Transaction<'_, H> {
         Transaction { edits: self.edits, committer: self.committer, logs: self.logs, hook: Some(&mut self.hook) }
     }

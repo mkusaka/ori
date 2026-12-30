@@ -4,7 +4,7 @@ use crate::{
     transfer::refspec::{Mode, Spec},
 };
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{RefName, RefStore};
+use fori_refs::RefStore;
 use fori_repo::Config;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -160,10 +160,7 @@ pub(crate) fn dwim_target<H: HashKind>(
     let mut found = None;
     for &(prefix, suffix) in crate::revision::REF_RULES {
         let candidate = [prefix, merge, suffix].concat();
-        let Ok(name) = RefName::new(&candidate) else { continue };
-        if prefix.is_empty() && !name.is_root() && !candidate.starts_with(b"refs/") {
-            continue;
-        }
+        let Some(name) = crate::revision::ref_candidate(&candidate) else { continue };
         let resolved = store.resolve(name)?;
         if resolved.id.is_some() {
             if found.replace(resolved.name).is_some() {
@@ -291,16 +288,19 @@ impl<H: HashKind> Reader<'_, H> {
             b"track" | b"track,nobracket" | b"nobracket,track" | b"trackshort" => {
                 let short = arg == b"trackshort";
                 let bracket = arg == b"track";
-                let Some(upstream) =
-                    self.refs.binary_search_by(|r| r.name.cmp(target)).ok().and_then(|i| self.refs.get(i))
-                else {
+                let id = if target.starts_with(b"refs/") {
+                    self.refs.binary_search_by(|r| r.name.cmp(target)).ok().map(|i| self.refs[i].id)
+                } else {
+                    target_id(self.store, target)?
+                };
+                let Some(upstream) = id else {
                     if !short {
                         out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
                     }
                     return Ok(());
                 };
                 let history = self.history.as_mut().ok_or_else(|| Error::invalid("missing tracking walk"))?;
-                let counts = history.ahead_behind(tip, upstream.id)?;
+                let counts = history.ahead_behind(tip, upstream)?;
                 let (a, b) = (counts.ahead, counts.behind);
                 if short {
                     out.extend_from_slice(match (a, b) {
