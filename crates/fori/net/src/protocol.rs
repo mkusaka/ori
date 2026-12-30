@@ -134,8 +134,8 @@ impl Depth {
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
         let line = match self {
-            Self::Absolute(n) | Self::Relative(n) => format!("deepen {n}\n"),
-            Self::Unshallow => format!("deepen {}\n", i32::MAX),
+            Self::Absolute(n) | Self::Relative(n) => format!("deepen {n}"),
+            Self::Unshallow => format!("deepen {}", i32::MAX),
             Self::Revisions { since, exclude } => {
                 if since.is_none() && exclude.is_empty() {
                     return Err(invalid("missing shallow revision"));
@@ -277,6 +277,7 @@ impl std::fmt::Display for BlobFilter {
 #[derive(Default)]
 pub(crate) struct PackOptions {
     pub progress: Option<bool>,
+    pub sideband_all: bool,
     pub uri_origin: Option<Vec<u8>>,
     pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     pub wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
@@ -303,17 +304,17 @@ pub(crate) fn fetch_with<H: HashKind>(
         return Err(invalid("fetch needs a want"));
     }
     if options.thin {
-        Packet::Data(b"thin-pack\n").encode(&mut out)?;
+        Packet::Data(b"thin-pack").encode(&mut out)?;
     }
     if !options.show_progress() {
-        Packet::Data(b"no-progress\n").encode(&mut out)?;
+        Packet::Data(b"no-progress").encode(&mut out)?;
     }
     if options.include_tag {
-        Packet::Data(b"include-tag\n").encode(&mut out)?;
+        Packet::Data(b"include-tag").encode(&mut out)?;
     }
-    Packet::Data(b"ofs-delta\n").encode(&mut out)?;
-    if options.uri_origin.is_some() {
-        Packet::Data(b"sideband-all\n").encode(&mut out)?;
+    Packet::Data(b"ofs-delta").encode(&mut out)?;
+    if options.sideband_all {
+        Packet::Data(b"sideband-all").encode(&mut out)?;
     }
     let mut buf = Vec::with_capacity(74);
     let mut ids = |out: &mut Vec<u8>, prefix: &[u8], values: &[Id<H>]| -> io::Result<()> {
@@ -321,7 +322,9 @@ pub(crate) fn fetch_with<H: HashKind>(
             buf.clear();
             buf.extend_from_slice(prefix);
             buf.extend_from_slice(id.hex().as_bytes());
-            buf.push(b'\n');
+            if prefix != b"shallow " {
+                buf.push(b'\n');
+            }
             Packet::Data(&buf).encode(out)?;
         }
         Ok(())
@@ -334,11 +337,11 @@ pub(crate) fn fetch_with<H: HashKind>(
         }
     }
     if let Some(filter) = filter {
-        Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
+        Packet::Data(format!("filter {filter}").as_bytes()).encode(&mut out)?;
     }
     if let Some(origin) = &options.uri_origin {
         let request =
-            if origin.starts_with(b"https://") { b"packfile-uris https\n".as_slice() } else { b"packfile-uris http\n" };
+            if origin.starts_with(b"https://") { b"packfile-uris https".as_slice() } else { b"packfile-uris http" };
         Packet::Data(request).encode(&mut out)?;
     }
     for name in options.wanted.keys() {
@@ -517,6 +520,7 @@ mod tests {
             thin: true,
             include_tag: true,
             progress: Some(false),
+            sideband_all: true,
             uri_origin: Some(b"https://example.invalid".to_vec()),
             ..Default::default()
         };
@@ -531,7 +535,7 @@ mod tests {
             rest = tail;
             match packet {
                 Packet::Delimiter => args.clear(),
-                Packet::Data(line) => args.push(std::str::from_utf8(line).unwrap().trim_end()),
+                Packet::Data(line) => args.push(std::str::from_utf8(line).unwrap()),
                 _ => (),
             }
         }
@@ -545,12 +549,12 @@ mod tests {
                 "sideband-all",
                 &format!("shallow {id}"),
                 "deepen 2",
-                "deepen-relative",
+                "deepen-relative\n",
                 "filter blob:none",
                 "packfile-uris https",
-                &format!("want {id}"),
-                &format!("have {id}"),
-                "done"
+                &format!("want {id}\n"),
+                &format!("have {id}\n"),
+                "done\n"
             ]
         );
         Ok(())

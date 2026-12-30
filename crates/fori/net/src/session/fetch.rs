@@ -72,8 +72,11 @@ fn packfile_uri_origin_and_sideband() -> io::Result<()> {
         Packet::Data(format!("\x01{} {uri}\n", "a".repeat(40)).as_bytes()).encode(&mut input)?;
         Packet::Delimiter.encode(&mut input)?;
         Packet::Data(b"\x01packfile\n").encode(&mut input)?;
-        let mut options =
-            protocol::PackOptions { uri_origin: Some(b"https://example.test/".to_vec()), ..Default::default() };
+        let mut options = protocol::PackOptions {
+            sideband_all: true,
+            uri_origin: Some(b"https://example.test/".to_vec()),
+            ..Default::default()
+        };
         let result =
             Session::<fori_core::Sha1>::pack_section(&mut Reader::new(&input[..]), &mut options, |_, _| Ok(()));
         assert_eq!(result.is_ok(), allowed);
@@ -182,14 +185,13 @@ fn legacy<H: HashKind>(
         buf.clear();
         buf.extend_from_slice(b"shallow ");
         buf.extend_from_slice(id.hex().as_bytes());
-        buf.push(b'\n');
         Packet::Data(&buf).encode(&mut request)?;
     }
     if let Some(depth) = depth {
         depth.encode(&mut request)?;
     }
     if let Some(filter) = filter {
-        Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut request)?;
+        Packet::Data(format!("filter {filter}").as_bytes()).encode(&mut request)?;
     }
     Packet::Flush.encode(&mut request)?;
     // On a duplex stream the server writes shallow boundaries before it
@@ -361,7 +363,7 @@ impl<H: HashKind> Session<H> {
         options: &mut protocol::PackOptions,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<()> {
-        reader.banded = options.uri_origin.is_some();
+        reader.banded = options.sideband_all;
         let mut section = section_header::<H>(reader, "packfile")?;
         if section == Section::Shallow {
             // A shallow server can send this section even to a full
@@ -486,7 +488,7 @@ impl<H: HashKind> Session<H> {
             return Err(invalid("server does not support wait-for-done"));
         }
         let mut request = self.caps.header(super::Command::Fetch)?;
-        Packet::Data(b"wait-for-done\n").encode(&mut request)?;
+        Packet::Data(b"wait-for-done").encode(&mut request)?;
         let mut buf = Vec::with_capacity(70);
         for id in haves {
             buf.clear();
@@ -538,7 +540,7 @@ impl<H: HashKind> Session<H> {
         let request = protocol::fetch_with(header, wants, haves, Round::Negotiate, (&[], None), filter, &self.pack)?;
         self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
-        reader.banded = self.pack.uri_origin.is_some();
+        reader.banded = self.pack.sideband_all;
         if !Self::acknowledgments(&mut reader, haves, common)? {
             self.end_round(common)?;
             return Ok(Progress::Continue(self));
@@ -1068,6 +1070,49 @@ mod tests {
         let err = Session::acknowledgments(&mut Reader::new(input.as_slice()), &changed, &mut common).unwrap_err();
         assert_eq!(err.to_string(), "unexpected acknowledgment");
         assert!(common.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn banded_acknowledgments_clear_partial_results_on_failure() -> io::Result<()> {
+        let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        for (tail, valid) in [
+            (b"\x01ready".as_slice(), true),
+            (b"ready", false),
+            (b"\x03failure", false),
+            (b"\x04unknown", false),
+            (b"\x01", false),
+            (b"", false),
+        ] {
+            let mut bytes = Vec::new();
+            for line in [
+                b"\x02".as_slice(),
+                b"\x01acknowledgments\n",
+                format!("\x01ACK {tip}\n").as_bytes(),
+                b"\x02progress\n",
+                tail,
+            ] {
+                Packet::Data(line).encode(&mut bytes)?;
+            }
+            Packet::Delimiter.encode(&mut bytes)?;
+            Packet::Data(b"\x02").encode(&mut bytes)?;
+            Packet::Data(b"\x01packfile\n").encode(&mut bytes)?;
+            Packet::Data(b"\x01PACK").encode(&mut bytes)?;
+            let mut reader = Reader::new(bytes.as_slice());
+            reader.banded = true;
+            let mut common = vec![Id::null()];
+            let result = Session::acknowledgments(&mut reader, &[tip], &mut common);
+            if valid {
+                assert!(result?);
+                assert_eq!(common, [tip]);
+                let mut options = protocol::PackOptions { sideband_all: true, ..Default::default() };
+                Session::<Sha1>::pack_section(&mut reader, &mut options, |_, _| Ok(()))?;
+                assert_eq!(reader.into_inner(), b"0009\x01PACK");
+            } else {
+                assert!(result.is_err(), "{tail:?}");
+                assert!(common.is_empty());
+            }
+        }
         Ok(())
     }
 

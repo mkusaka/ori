@@ -240,22 +240,25 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     assert_eq!(common, [tip]);
     io::copy(&mut pack, &mut io::sink())?;
     pack.finish()?;
-    filtered_rounds(&repo, tip)?;
+    filtered_rounds(&repo, tip, false)?;
+    filtered_rounds(&repo, tip, true)?;
     push(&repo, tip).await
 }
 
-fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {
+fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>, banded: bool) -> io::Result<()> {
     use fori_net::{
         process::Version,
         protocol::BlobFilter,
         session::{Negotiated, Progress},
     };
-    let trace = repo.0.join("filter.trace");
+    let trace = repo.0.join(format!("filter-{banded}.trace"));
     let open = |enabled: bool| {
         let mut helper = repo.command();
         helper.env("GIT_TRACE_PACKET", &trace).args([
             "-c",
             &format!("uploadpack.allowFilter={enabled}"),
+            "-c",
+            &format!("uploadpack.allowSidebandAll={banded}"),
             "upload-pack",
         ]);
         Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?.list::<H>(|_| Ok(()))
@@ -281,6 +284,8 @@ fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {
     io::copy(&mut pack, &mut io::sink())?;
     pack.finish()?;
     let packets = fs::read_to_string(trace)?;
+    assert_eq!(packets.matches("< sideband-all").count(), if banded { 2 } else { 0 });
+    assert!(!packets.contains("< packfile-uris "));
     assert_eq!(packets.matches("< filter blob:none").count(), 2);
     assert_eq!(packets.matches(&format!("< want {tip}")).count(), 2);
     Ok(())

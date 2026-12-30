@@ -28,6 +28,7 @@ struct Capabilities {
     ref_in_want: bool,
     diagnostics: push::Diagnostics,
     bundle_uri: bool,
+    sideband_all: bool,
     packfile_uris: bool,
     uri_origin: Option<Box<[u8]>>,
     depth: bool,
@@ -130,8 +131,8 @@ impl Capabilities {
             b"fetch" => {
                 self.fetch = true;
                 let mut features = value.split(|&b| b == b' ');
-                self.packfile_uris =
-                    features.clone().any(|f| f == b"sideband-all") && features.any(|f| f == b"packfile-uris");
+                self.sideband_all = features.clone().any(|f| f == b"sideband-all");
+                self.packfile_uris = self.sideband_all && features.any(|f| f == b"packfile-uris");
                 self.ref_in_want = value.split(|&b| b == b' ').any(|feature| feature == b"ref-in-want");
                 self.wait_for_done = value.split(|&b| b == b' ').any(|feature| feature == b"wait-for-done");
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
@@ -504,13 +505,14 @@ impl Negotiated {
 
     fn into_session<H: HashKind>(mut self, shallow: Vec<Id<H>>) -> Session<H> {
         let uri_origin = self.caps.uri_origin.take().map(Vec::from);
+        let sideband_all = self.caps.sideband_all;
         let progress = self.caps.progress;
         Session {
             certificate: None,
             upload: self.upload,
             caps: Box::new(self.caps),
             legacy: !matches!(self.greeting, Greeting::V2 { .. }),
-            pack: protocol::PackOptions { progress, uri_origin, ..Default::default() },
+            pack: protocol::PackOptions { progress, sideband_all, uri_origin, ..Default::default() },
             advertised: Default::default(),
             shallow,
         }
