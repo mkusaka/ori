@@ -66,11 +66,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             let Some(name) = name else { return Ok(usage(command)) };
-            if !names(&ctx.repo.config).contains(name) {
+            let cfg = &ctx.repo.config;
+            let remote = crate::transfer::config::remote_for_head(cfg, Some((&ctx.repo.layout, b"")), Some(name))?;
+            let Some(remote) = remote.filter(|remote| remote.configured(cfg)) else {
                 let _ = writeln!(io::stderr().lock(), "error: No such remote '{}'", String::from_utf8_lossy(name));
                 return Ok(ExitStatus::NoMatch);
-            }
-            for url in urls(&ctx.repo.config, name, push, true)? {
+            };
+            let selected = if push { remote.push_urls(cfg)? } else { remote.fetch_urls(cfg)? };
+            for url in selected {
                 ctx.line(&url)?;
                 if !all {
                     break;
