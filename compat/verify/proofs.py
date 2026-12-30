@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
@@ -835,6 +836,23 @@ PROOFS = [
         ("first", INDEX_DISPATCH, "return Some(row);", "return None;", "postcondition not satisfied"),
         ("first", INDEX_DISPATCH, "return Some(row);", "return rows.last();", "postcondition not satisfied"),
         ("first", INDEX_DISPATCH, "i += 1;", "return None;", "postcondition not satisfied"),
+    ]),
+    ("F36", "verus", "compat/verify/fori_sections.rs", set(), [
+        ("read", INDEX_SECTIONS, "while !data.is_empty()", "while data.len() >= 8", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "data.split_at_checked(8)", "data.split_at_checked(9)", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "split_at_checked(8).ok_or(Failure::Truncated)", "split_at_checked(8).ok_or(Failure::Mandatory)", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "header[0], header[1]", "header[1], header[0]", "assertion failed"),
+        ("read", INDEX_SECTIONS, "header[2], header[3]", "header[2], header[4]", "assertion failed"),
+        ("read", INDEX_SECTIONS, "(header[4] as u32) * 0x1000000", "0u32", "assertion failed"),
+        ("read", INDEX_SECTIONS, "(header[5] as u32) * 0x10000", "(header[5] as u32) * 0x100", "assertion failed"),
+        ("read", INDEX_SECTIONS, "(header[6] as u32) * 0x100", "header[6] as u32", "assertion failed"),
+        ("read", INDEX_SECTIONS, "+ header[7] as u32", "+ header[6] as u32", "assertion failed"),
+        ("read", INDEX_SECTIONS, "&mut rest, body, len as usize", "&mut rest, input.len(), len as usize", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_SECTIONS, "len as usize).ok_or(Failure::Truncated)", "len as usize).ok_or(Failure::Mandatory)", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "if !dispatch::record", "if dispatch::record", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "return Err(Failure::Mandatory);", "return Err(Failure::Truncated);", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "data = rest;", "return Ok(rows);", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "    Ok(rows)\n}", "    Ok(Vec::new())\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
