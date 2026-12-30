@@ -105,6 +105,8 @@ def sites(log, root):
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}\.temp\.\w+$', r'\1#.temp', path)
+        # Git's mkdtemp is distinct from the native pid-counter stage. Keep the full child path.
+        path = re.sub(r'^\.git/ref_migration\.[A-Za-z0-9]{6}/', '.git/ref_migration.XXXXXX/', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
         path = re.sub(r'(^|/)(\.fori-(?:apply|resolution|old|new)-)[0-9a-f]+(?:-\d+)?$', r'\1\2#', path)
         path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
@@ -455,6 +457,12 @@ def check_pop_compaction():
 
 
 def controls(trace, base):
+    log = base/'migration-sites'
+    paths = ('Ya3q8x/HEAD', 'b92Dc0/HEAD', 'Ya3q8x/refs/heads', '123-4/HEAD', 'foreign/HEAD')
+    log.write_bytes(b''.join(f'write .git/ref_migration.{p}'.encode().ljust(1024, b'\0') for p in paths))
+    expected = ('XXXXXX/HEAD', 'XXXXXX/HEAD', 'XXXXXX/refs/heads', '#/HEAD', 'foreign/HEAD')
+    if list(sites(log, base)) != [('write', n, '.git/ref_migration.' + p) for n, p in enumerate(expected, 1)]:
+        raise RuntimeError('lost migration path or ordinal')
     exe = base/'control'
     subprocess.run(['cc', '-x', 'c', '-', '-o', exe], input=CONTROL.encode(), check=True)
     with tempfile.TemporaryDirectory(dir=base) as td:
@@ -744,6 +752,154 @@ def checkout_guard(events):
     if not closes or not closes[0] < published < closes[-1]:
         raise RuntimeError('missing checkout list close before or after publication')
     return events[next(i for i in closes if i > published)]
+
+
+def physical_tree(root):
+    # Compare within one fixture: neither a new inode nor a different table salt is equivalent.
+    import stat
+    image = {}
+    for path in root.rglob('*'):
+        meta = path.lstat()
+        if not (stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)):
+            raise RuntimeError(('unexpected physical entry', path))
+        data = path.read_bytes() if stat.S_ISREG(meta.st_mode) else None
+        # Directory link counts reflect the children already enumerated here.
+        image[path.relative_to(root)] = meta.st_dev, meta.st_ino, meta.st_mode, meta.st_nlink if data is not None else None, data
+    return image
+
+
+def damage(path):
+    # Keep the inode, length and mtime, so checking only a cached stat cannot pass.
+    meta = path.stat()
+    with path.open('r+b') as f:
+        byte, = f.read(1)
+        f.seek(0)
+        f.write(bytes([byte ^ 1]))
+    os.utime(path, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+
+
+def migration_peer(opts, change):
+    import overlap
+    tables = opts.kind.endswith('-reftable')
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as gates:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, opts.trace_env, tables, seed=opts.io_seed)
+        cmd, _ = writers.prepare(r, 'refs-migrate')
+        committed = change == 'cleanup'
+        point = 'after-rename /.git/config' if committed else 'after-exclusive /.git/' + ('refs' if tables else 'reftable')
+        original = physical_tree(r.root)
+        config = r.dot/'config'
+        retained = None
+        lock = r.dot/'config.lock'
+        owner = None
+
+        def edit():
+            nonlocal retained, owner
+            if not committed:
+                owner = lock.lstat()
+            stage, = r.dot.glob('ref_migration.*')
+            if change == 'config':
+                config.write_bytes(config.read_bytes() + b'\n[peer]\n note = kept\n')
+            elif change == 'replace':
+                peer = r.dot/'peer'
+                peer.write_bytes(config.read_bytes())
+                peer.replace(config)
+            elif change == 'draft':
+                damage(lock)
+            elif change == 'adopt':
+                config.write_bytes(lock.read_bytes())
+            elif change == 'member':
+                rel = Path('packed-refs' if tables else 'reftable/tables.list')
+                damage(r.dot/rel)
+            else:
+                (stage/'peer').write_bytes(b'peer')
+            now = physical_tree(r.root)
+            if change in ('config', 'replace'):
+                original[Path('.git/config')] = now[Path('.git/config')]
+            if change == 'adopt':
+                # An independent format switch owns the installed store. No reverse move is safe.
+                retained = stage.relative_to(r.root)
+                original.clear()
+                original.update(now)
+                del original[Path('.git/config.lock')]
+            elif committed:
+                # The switch already happened: expect the old image in the stage, not a rollback.
+                retained = stage.relative_to(r.root)
+                before = original.copy()
+                original.clear()
+                for path, entry in now.items():
+                    if path.is_relative_to(retained) and path != retained and path.name != 'peer':
+                        if not tables:
+                            original[Path('.git')/path.relative_to(retained)] = entry
+                    elif len(path.parts) > 1 and path.parts[0] == '.git' and path.parts[1] in (
+                            ('reftable',) if tables else ('HEAD', 'refs', 'logs', 'packed-refs')):
+                        continue
+                    else:
+                        original[path] = entry
+                for path, entry in before.items():
+                    if len(path.parts) > 1 and path.parts[0] == '.git' and path.parts[1] in (
+                            'HEAD', 'refs', 'reftable', 'logs', 'packed-refs'):
+                        original[retained/path.relative_to('.git')] = entry
+            elif change in ('member', 'foreign'):
+                # Rollback must keep the entire disputed new image, not the old discovery stubs.
+                retained = stage.relative_to(r.root)
+                original[retained] = now[retained]
+                installed = ('HEAD', 'refs', 'packed-refs', 'logs') if tables else ('reftable',)
+                for path, entry in now.items():
+                    if path.parts[:1] == ('.git',) and len(path.parts) > 1 and path.parts[1] in installed:
+                        original[retained/path.relative_to('.git')] = entry
+                    elif path.is_relative_to(retained) and (not tables or path.name == 'peer'):
+                        original[path] = entry
+
+        def check_reverse():
+            if not os.path.samestat(owner, lock.lstat()):
+                raise RuntimeError('lost config reservation during migration rollback')
+
+        reverse = None if committed or change == 'adopt' else ('/refs' if tables else '/reftable', check_reverse)
+        codes = r.overlap(cmd, point, '--version', pause_candidate=True, receipt=edit, next_gate=reverse,
+                          held=[] if committed else ['config.lock'], success=(False, True), gate_dir=Path(gates))
+        current = physical_tree(r.root)
+        if retained and os.fsencode(r.root/retained) not in r.gated_stderr:
+            raise RuntimeError('unnamed disputed migration stage')
+        if codes != (128, 0) or r.errors or current != original:
+            raise RuntimeError(('migration failed to preserve store', change, codes, r.errors,
+                                [k for k in original.keys() | current.keys() if original.get(k) != current.get(k)]))
+        writers.check_locks(r)
+        r.git('fsck --full --strict')
+
+
+def linked_damage(opts, target, change):
+    import overlap
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as gates:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, opts.trace_env, True, seed=opts.io_seed)
+        r.git('worktree add -q -b linked ../linked main')
+        original = physical_tree(r.base)
+        first, second = Path('.git/worktrees/linked/reftable'), Path('.git/reftable')
+        if target != 'HEAD':
+            first, second = second, first
+        point = f'after-rename /{first}/tables.list'
+        if change == 'candidate':
+            point = f'after-link /{first}/tables.list.prev'
+
+        def edit():
+            if change == 'candidate':
+                path = r.root/first/'tables.list.new'
+            elif change == 'list':
+                path = r.root/second/'tables.list.lock'
+            else:
+                directory = r.root/(first if change == 'first' else second)
+                path, = [p for p in directory.glob('*.ref') if p.relative_to(r.base) not in original]
+            damage(path)
+
+        held = [directory.relative_to('.git')/'tables.list.lock' for directory in (first, second)]
+        cmd = f'-C ../linked update-ref -m inspected {target} {r.a}'
+        codes = r.overlap(cmd, point, '--version', pause_candidate=True, receipt=edit,
+                          held=held, success=(False, True), gate_dir=Path(gates))
+        # Never replay over an invalid stack. Inspect both even if the first fsck failed.
+        checks = [r.run(prefix + 'fsck --full --strict').returncode for prefix in ('', '-C ../linked ')]
+        current = physical_tree(r.base)
+        if codes != (128, 0) or r.errors or any(checks) or current != original:
+            delta = sorted(str(k) for k in original.keys() | current.keys() if original.get(k) != current.get(k))
+            raise RuntimeError(('linked damage', codes, 'fsck', checks, r.errors, delta, r.gated_stderr[:180]))
 
 
 def linked_update_sites(events):
@@ -1184,8 +1340,28 @@ def effects(opts, trial):
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
+        if 'refs-migrate' in opts.effects and opts.fori != opts.upstream:
+            for change in ('config', 'replace', 'draft', 'member', 'foreign', 'adopt', 'cleanup'):
+                planned += 1
+                try:
+                    migration_peer(opts, change)
+                    passed += 1
+                    print('verified migration peer', change, flush=True)
+                except Exception as exc:
+                    failures += 1
+                    print('FAIL migration peer', change, repr(exc), flush=True)
         if 'update-ref' in opts.effects and refs == 'reftable':
             for target in ('HEAD', 'refs/heads/linked'):
+                if opts.fori != opts.upstream:
+                    for change in ('candidate', 'first', 'second', 'list'):
+                        planned += 1
+                        try:
+                            linked_damage(opts, target, change)
+                            passed += 1
+                            print('verified linked draft check', target, change, flush=True)
+                        except Exception as exc:
+                            failures += 1
+                            print('FAIL linked draft check', target, change, repr(exc), flush=True)
                 # Also replay a fixed id: HEAD~ may no longer resolve after a split move.
                 for revision, sync in (('HEAD~ HEAD', False), (opts.io_seed.a, False), ('HEAD~ HEAD', True)):
                     try:

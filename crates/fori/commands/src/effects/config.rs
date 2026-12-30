@@ -8,15 +8,74 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Keep the format change invisible until the replacement store is in place.
-pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Result<ClosedLock> {
-    let mut lock = Lock::take(path, FileMode::Normal)?;
-    let metadata = fs::symlink_metadata(path).map_err(|e| Error::io("stat config", path, e))?;
-    if !metadata.is_file() {
-        return Err(Error::invalid("migration needs a regular config file"));
+/// The format switch can be separated from preparation by an entire store copy.
+pub(super) struct FormatLock {
+    lock: ClosedLock,
+    original: Vec<u8>,
+    metadata: fs::Metadata,
+    replacement: Vec<u8>,
+    owner: (u64, u64),
+}
+
+impl FormatLock {
+    pub(super) fn finish(
+        self,
+        path: &Path,
+        installed: Result<()>,
+        rollback: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let checked = installed.and_then(|()| {
+            check_draft(&self.lock, &self.replacement)?;
+            verify(path, path, &self.original, Some(&self.metadata))
+        });
+        // Keep config.lock through the last reverse move. A peer can also have
+        // selected the newly installed store directly, in which case it must stay.
+        let undo = || {
+            let limit = (self.original.len() as u64).max(16 << 20);
+            let (current, _) = image(path, Some(limit))?;
+            if current != self.original && format_keys(&current)? != format_keys(&self.original)? {
+                return Err(Error::invalid("repository format changed; keeping both reference stores"));
+            }
+            rollback()
+        };
+        if let Err(error) = checked {
+            if !self.lock.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == self.owner) {
+                eprintln!("warning: lost config lock; keeping both reference stores");
+            } else if let Err(why) = undo() {
+                eprintln!("warning: rollback failed: {why}");
+            }
+            return Err(error);
+        }
+        self.lock.commit_or_rollback(undo)
     }
+}
+
+type FormatKey = (Vec<u8>, Option<Vec<u8>>);
+
+fn format_keys(bytes: &[u8]) -> Result<Vec<FormatKey>> {
+    let mut keys = Vec::new();
+    fori_repo::parse(bytes, |key, value| {
+        if matches!(key, b"extensions.refstorage" | b"core.repositoryformatversion") {
+            keys.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+        }
+        Ok(())
+    })?;
+    Ok(keys)
+}
+
+fn check_draft(lock: &ClosedLock, expected: &[u8]) -> Result<()> {
+    let (draft, metadata) = image(lock.path(), Some(expected.len() as u64))?;
+    if draft != expected || metadata.is_none_or(|m| m.nlink() != 1) {
+        return Err(Error::invalid("config draft changed before publication"));
+    }
+    Ok(())
+}
+
+pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Result<FormatLock> {
+    let mut lock = Lock::take(path, FileMode::Normal)?;
+    let (original, metadata) = crate::bounded::Budget::new(usize::MAX).regular_file(path)?;
     lock.file().set_permissions(metadata.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
-    let mut bytes = fs::read(path).map_err(|e| Error::io("read config", path, e))?;
+    let mut bytes = std::borrow::Cow::Borrowed(original.as_slice());
     let version = if version_one { b"1".as_slice() } else { b"0" };
     for (key, value) in [
         (b"core.repositoryformatversion".as_slice(), Some(version)),
@@ -25,14 +84,16 @@ pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Resul
         let mut out = Vec::new();
         let request = Request::Pair { key, value, matcher: Matcher::Any, all: true, append: false };
         match edit::rewrite(&bytes, request, &mut out)? {
-            Outcome::Changed => bytes = out,
+            Outcome::Changed => bytes = std::borrow::Cow::Owned(out),
             Outcome::Missing if value.is_none() => (),
             _ => return Err(Error::invalid("cannot update repository format")),
         }
     }
     fori_repo::parse(&bytes, |_, _| Ok(()))?;
     lock.write_all(&bytes).map_err(|e| Error::io("write config", path, e))?;
-    lock.close()
+    let meta = lock.file().metadata().map_err(|e| Error::io("stat config lock", lock.path(), e))?;
+    let owner = (meta.dev(), meta.ino());
+    Ok(FormatLock { lock: lock.close()?, replacement: bytes.into_owned(), original, metadata, owner })
 }
 
 /// Retire only the file read by the migration, never a replacement at its old name.
@@ -174,6 +235,7 @@ pub(crate) fn apply_locked(
         fori_repo::parse(&output, |_, _| Ok(()))?;
         lock.write_all(&output).map_err(|e| Error::io("write config", path, e))?;
         let lock = lock.close()?;
+        check_draft(&lock, &output)?;
         verify(path, alias, &bytes, original.as_ref())?;
         lock.commit()?;
     }

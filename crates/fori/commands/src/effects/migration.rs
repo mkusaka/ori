@@ -2,7 +2,7 @@
 //! migration requires exclusive use. Detect changes before switching and keep
 //! the old image until the format change is published in config.
 use crate::Context;
-use fori_core::{ClosedLock, Error, HashKind, Result};
+use fori_core::{Error, HashKind, Result};
 use fori_refs::RefName;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
@@ -10,24 +10,39 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
+
+type Inventory = BTreeMap<PathBuf, Entry>;
+
+#[derive(PartialEq)]
+struct Entry {
+    identity: (u64, u64, u32),
+    data: Option<Vec<u8>>,
+}
+
+fn identity(meta: &fs::Metadata) -> (u64, u64, u32) {
+    (meta.dev(), meta.ino(), meta.mode())
+}
 
 pub(crate) struct Snapshot<'a> {
     root: &'a Path,
     tables: bool,
-    old: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    old: Inventory,
 }
 pub(crate) struct Prepared<'a> {
     before: Snapshot<'a>,
     stage: Stage,
     new: BTreeSet<OsString>,
-    lock: ClosedLock,
+    lock: super::config::FormatLock,
 }
 pub(crate) enum Migration<'a> {
     DryRun(PathBuf),
-    Install(Prepared<'a>),
+    Install(Box<Prepared<'a>>),
 }
 impl<'a> Snapshot<'a> {
     pub(crate) fn inspect(root: &'a Path, tables: bool) -> Result<Self> {
@@ -65,23 +80,18 @@ impl<'a> Snapshot<'a> {
         let mut stage = Stage::new(root)?;
         if !tables {
             for sub in ["refs/heads", "refs/tags"] {
-                mkdir(&stage.dir.join(sub))?;
+                stage.mkdir(Path::new(sub))?;
             }
         }
         for (path, data) in image {
-            let path = stage.dir.join(path);
-            if let Some(parent) = path.parent() {
-                mkdir(parent)?;
-            }
-            let mut file = fs::File::create_new(&path).map_err(|e| Error::io("create migrated reference", &path, e))?;
-            file.write_all(&data).map_err(|e| Error::io("write migrated reference", &path, e))?;
-            fori_core::close(file).map_err(|e| Error::io("close migrated reference", &path, e))?;
+            stage.write(path, data)?;
         }
+        stage.verify(tables)?;
         let Some(lock) = lock else {
             stage.keep = true;
             return Ok(Migration::DryRun(std::mem::take(&mut stage.dir)));
         };
-        Ok(Migration::Install(Prepared { before: self, stage, new, lock }))
+        Ok(Migration::Install(Box::new(Prepared { before: self, stage, new, lock })))
     }
 }
 impl Prepared<'_> {
@@ -94,8 +104,17 @@ impl Prepared<'_> {
         // only while reftable is active: there they are just placeholders.
         let mut installed = Vec::new();
         // Refuse filesystems without atomic exchange before the first change.
-        for _ in 0..2 {
-            rename(&stage.dir.join("HEAD"), &stage.dir.join("refs"), true)?;
+        let probe = || {
+            stage.check_root()?;
+            rename(&stage.dir.join("HEAD"), &stage.dir.join("refs"), true)
+        };
+        probe()?;
+        if let Err(error) = probe() {
+            // Only restore the staging layout if the exchange really did not happen.
+            if stage.matches("HEAD", "refs") && stage.matches("refs", "HEAD") {
+                probe()?;
+            }
+            return Err(error);
         }
         stage.keep = true;
         let result = (|| {
@@ -104,6 +123,10 @@ impl Prepared<'_> {
                 if tables && shared {
                     continue;
                 }
+                stage.check_root()?;
+                if !stage.matches(key, key) || (shared && !same(&root.join(key), &old[Path::new(key)])) {
+                    return Err(Error::invalid("replaced migration input"));
+                }
                 rename(&stage.dir.join(key), &root.join(key), shared)?;
                 installed.push((key, shared));
             }
@@ -111,41 +134,66 @@ impl Prepared<'_> {
             if inventory_with_stubs(root, !tables, &stage.dir)? != old {
                 return Err(Error::invalid("reference store changed during migration"));
             }
-            lock.commit()
+            stage.check_root()?;
+            // Only the inactive discovery stubs should remain after installation.
+            let remaining = fori_core::directory_names(&stage.dir)
+                .map_err(|e| Error::io("inspect migration stage", &stage.dir, e))?;
+            if remaining.len() != 2 || remaining.iter().any(|key| key != "HEAD" && key != "refs") {
+                return Err(Error::invalid("unexpected entries in migration stage"));
+            }
+            if inventory_with_stubs(root, tables, &stage.dir)? != stage.entries {
+                return Err(Error::invalid("installed reference store changed during migration"));
+            }
+            Ok(())
         })();
-        if let Err(err) = result {
+        lock.finish(&root.join("config"), result, || {
             let mut restored = true;
             for (key, shared) in installed.into_iter().rev() {
-                if let Err(undo) = rename(&root.join(key), &stage.dir.join(key), shared) {
+                let undo = stage.check_root().and_then(|()| {
+                    if !same(&root.join(key), &stage.entries[Path::new(key)])
+                        || (shared && !same(&stage.dir.join(key), &old[Path::new(key)]))
+                    {
+                        return Err(Error::invalid("replaced migration backup"));
+                    }
+                    rename(&root.join(key), &stage.dir.join(key), shared)
+                });
+                if let Err(undo) = undo {
                     eprintln!("error: cannot restore {}: {undo}", key.display());
                     restored = false;
                 }
             }
-            if restored {
-                match inventory(root, !tables) {
-                    Ok(current) if current == old => stage.keep = false,
-                    Ok(_) => eprintln!("error: reference store changed during rollback"),
-                    Err(check) => eprintln!("error: cannot verify rollback: {check}"),
-                }
+            if !restored || inventory(root, !tables)? != old {
+                return Err(Error::invalid("cannot verify reference store after rollback"));
             }
-            return Err(err);
-        }
+            stage.verify(tables)?;
+            stage.keep = false;
+            Ok(())
+        })?;
         // Config now selects the complete new store. Never roll it back.
         // Assemble the old image in the stage and check it before deletion.
         for key in old.keys().filter(|p| p.components().count() == 1) {
             let shared = new.contains(key.as_os_str());
             if tables || !shared {
+                stage.check_root()?;
+                if !same(&root.join(key), &old[key]) || (shared && !stage.matches(key, key)) {
+                    return Err(Error::invalid("replaced migration entry"));
+                }
                 rename(&root.join(key), &stage.dir.join(key), shared)?;
             }
         }
-        if inventory(&stage.dir, !tables)? != old {
-            return Err(Error::invalid("reference store changed during migration"));
-        }
+        stage.entries = old;
+        stage.verify(!tables)?;
         stage.cleanup()
     }
 }
-fn mkdir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(|e| Error::io("create migration directory", path, e))
+fn inspect(path: &Path) -> io::Result<fs::Metadata> {
+    match path.symlink_metadata() {
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => path.symlink_metadata(),
+        result => result,
+    }
+}
+fn same(path: &Path, entry: &Entry) -> bool {
+    inspect(path).is_ok_and(|meta| identity(&meta) == entry.identity)
 }
 fn rename(src: &Path, dst: &Path, shared: bool) -> Result<()> {
     if shared { renameat_with(CWD, src, CWD, dst, RenameFlags::EXCHANGE) } else { super::claim::move_new(src, dst) }
@@ -153,10 +201,10 @@ fn rename(src: &Path, dst: &Path, shared: bool) -> Result<()> {
 }
 
 // Never discard an unrelated file, symlink, outstanding lock or stale table.
-fn inventory(root: &Path, tables: bool) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+fn inventory(root: &Path, tables: bool) -> Result<Inventory> {
     inventory_with_stubs(root, tables, root)
 }
-fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<Inventory> {
     let mut result = BTreeMap::new();
     let mut dirs = vec![(root, root.to_owned())];
     while let Some((base, dir)) = dirs.pop() {
@@ -189,14 +237,17 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTree
                 {
                     return Err(Error::invalid("unexpected directory in reference store"));
                 }
-                result.insert(rel.to_owned(), None);
+                result.insert(rel.to_owned(), Entry { identity: identity(&meta), data: None });
                 dirs.push((base, path));
                 continue;
             }
             if !meta.is_file() {
                 return Err(Error::invalid("non-regular file in reference store"));
             }
-            let data = fs::read(&path).map_err(|e| Error::io("read reference storage", &path, e))?;
+            let (data, opened) = crate::bounded::Budget::new(meta.len() as usize).regular_file(&path)?;
+            if identity(&opened) != identity(&meta) {
+                return Err(Error::invalid("reference replaced while reading migration input"));
+            }
             if tables {
                 match bytes {
                     b"HEAD" if data == b"ref: refs/heads/.invalid\n" => (),
@@ -211,13 +262,13 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTree
                     return Err(Error::invalid("unexpected file in reference store"));
                 }
             }
-            result.insert(rel.to_owned(), Some(data));
+            result.insert(rel.to_owned(), Entry { identity: identity(&meta), data: Some(data) });
         }
     }
     if tables {
         let list = result
             .get(Path::new("reftable/tables.list"))
-            .and_then(Option::as_deref)
+            .and_then(|entry| entry.data.as_deref())
             .ok_or_else(|| Error::corrupt("missing reftable list"))?;
         let members: BTreeSet<_> = list.split(|&b| b == b'\n').collect();
         for path in result.keys().filter(|p| p.extension().is_some_and(|e| e == "ref")) {
@@ -231,6 +282,8 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTree
 
 struct Stage {
     dir: PathBuf,
+    root: (u64, u64, u32),
+    entries: Inventory,
     keep: bool,
 }
 impl Stage {
@@ -238,7 +291,10 @@ impl Stage {
         for n in 0..128 {
             let dir = root.join(format!("ref_migration.{}-{n}", std::process::id()));
             match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Ok(Self { dir, keep: false }),
+                Ok(()) => {
+                    let meta = inspect(&dir).map_err(|e| Error::io("inspect migration stage", &dir, e))?;
+                    return Ok(Self { dir, root: identity(&meta), entries: Inventory::new(), keep: false });
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::io("create reference migration", dir, e)),
             }
@@ -246,19 +302,111 @@ impl Stage {
         Err(Error::invalid("no available migration directory"))
     }
 
+    fn check_root(&self) -> Result<()> {
+        let meta = inspect(&self.dir).map_err(|e| Error::io("inspect migration stage", &self.dir, e))?;
+        if !meta.is_dir() || identity(&meta) != self.root {
+            return Err(Error::invalid("migration stage replaced"));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, tables: bool) -> Result<()> {
+        self.check_root()?;
+        // Unlike the repository root, the private stage must contain only store entries.
+        let names =
+            fori_core::directory_names(&self.dir).map_err(|e| Error::io("inspect migration stage", &self.dir, e))?;
+        if names.iter().any(|key| !self.entries.contains_key(Path::new(key)))
+            || inventory(&self.dir, tables)? != self.entries
+        {
+            return Err(Error::invalid("migration stage changed"));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, path: impl AsRef<Path>, key: impl AsRef<Path>) -> bool {
+        self.entries.get(key.as_ref()).is_some_and(|entry| same(&self.dir.join(path), entry))
+    }
+
+    fn mkdir(&mut self, rel: &Path) -> Result<()> {
+        let mut parent = PathBuf::new();
+        for part in rel {
+            parent.push(part);
+            let path = self.dir.join(&parent);
+            if let Some(entry) = self.entries.get(&parent) {
+                if !same(&path, entry) {
+                    return Err(Error::invalid("replaced migration directory"));
+                }
+                continue;
+            }
+            let io = |e| Error::io("create migration directory", &path, e);
+            fs::create_dir(&path).map_err(io)?;
+            let meta = inspect(&path).map_err(io)?;
+            if !meta.is_dir() {
+                return Err(Error::invalid("replaced migration directory"));
+            }
+            self.entries.insert(parent.clone(), Entry { identity: identity(&meta), data: None });
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, rel: PathBuf, data: Vec<u8>) -> Result<()> {
+        self.check_root()?;
+        if let Some(parent) = rel.parent() {
+            self.mkdir(parent)?;
+        }
+        let path = self.dir.join(&rel);
+        let io = |e| Error::io("create migrated reference", &path, e);
+        let mut file = fs::File::create_new(&path).map_err(io)?;
+        let meta = file.metadata().map_err(|error| {
+            if let Ok(meta) = file.metadata() {
+                self.entries.insert(rel.clone(), Entry { identity: identity(&meta), data: Some(Vec::new()) });
+            }
+            io(error)
+        })?;
+        let result = file.write_all(&data);
+        let written = if result.is_ok() { data } else { Vec::new() };
+        self.entries.insert(rel, Entry { identity: identity(&meta), data: Some(written) });
+        result.map_err(|e| Error::io("write migrated reference", &path, e))?;
+        fori_core::close(file).map_err(|e| Error::io("close migrated reference", &path, e))
+    }
+
     fn cleanup(&mut self) -> Result<()> {
-        fs::remove_dir_all(&self.dir).map_err(|e| Error::io("remove migration stage", &self.dir, e))?;
+        // Reverse path order removes children first. Never recurse into an unrecorded entry.
+        for (rel, entry) in self.entries.iter().rev() {
+            self.check_root()?;
+            for parent in rel.ancestors().skip(1).take_while(|p| !p.as_os_str().is_empty()) {
+                if !self.matches(parent, parent) {
+                    return Err(Error::invalid("migration stage parent changed"));
+                }
+            }
+            let path = self.dir.join(rel);
+            let io = |e| Error::io("remove migration stage", &path, e);
+            if let Some(expected) = &entry.data {
+                let (data, meta) = crate::bounded::Budget::new(expected.len()).regular_file(&path)?;
+                if data != *expected || identity(&meta) != entry.identity || !same(&path, entry) {
+                    return Err(Error::invalid("migration stage file changed"));
+                }
+                fs::remove_file(&path).map_err(io)?;
+            } else if same(&path, entry) {
+                fs::remove_dir(&path).map_err(io)?;
+            } else {
+                return Err(Error::invalid("migration stage directory changed"));
+            }
+        }
+        self.check_root()?;
+        fs::remove_dir(&self.dir).map_err(|e| Error::io("remove migration stage", &self.dir, e))?;
         self.dir.clear();
         Ok(())
     }
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.keep {
-            if let Err(err) = self.cleanup() {
-                eprintln!("error: {err}");
-            }
-        } else if !self.dir.as_os_str().is_empty() {
+        if !self.keep
+            && let Err(err) = self.cleanup()
+        {
+            eprintln!("error: {err}");
+        }
+        if !self.dir.as_os_str().is_empty() {
             eprintln!("warning: retained migration stage: {}", self.dir.display());
         }
     }
