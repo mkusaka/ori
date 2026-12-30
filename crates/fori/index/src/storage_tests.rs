@@ -2765,6 +2765,48 @@ fn raw_restart_rewrites_a_changed_predecessor_and_relocates_the_untouched_tail()
 }
 
 #[test]
+fn raw_restarts_clip_uneven_source_blocks_without_shortening_output_records() -> Result<()> {
+    let rows =
+        ["dir/a", "dir/b", "dir/c", "dir/d", "dir/e", "dir/f", "dir/g", "dir/h"].map(|name| (name.as_bytes(), 0));
+    let plain = Index::<Sha1>::parse(encoded(4, &rows)?)?;
+    let mut bytes = plain.as_bytes()[..12].to_vec();
+    let mut table = vec![1u32];
+    // The old starts are not multiples of a single width. Two interrupt the first new block.
+    for (first, count) in [(0, 1), (1, 1), (2, 3), (5, 3)] {
+        table.extend([bytes.len() as u32, count as u32]);
+        for i in first..first + count {
+            let previous = if i == 0 { &[][..] } else { rows[i - 1].0 };
+            encode::entry_at(&mut bytes, plain.row(i)?, true, previous, i == first)?;
+        }
+    }
+    bytes.extend_from_slice(b"IEOT\0\0\0\x24");
+    for word in table {
+        bytes.extend_from_slice(&word.to_be_bytes());
+    }
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(original.blocks()?, [0, 1, 2, 5]);
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    for requested in [0, 3] {
+        let mut out = Vec::new();
+        let marks =
+            original.splice(&[], &options)?.with_acceleration(false, requested).write_with_offsets(None, &mut out)?;
+        let mut fresh = Vec::new();
+        plain.splice(&[], &options)?.with_acceleration(false, requested).write(None, &mut fresh)?;
+        assert_eq!(out, fresh);
+        let index = Index::<Sha1>::parse(out)?;
+        index.verify_checksum()?;
+        assert_eq!(index.blocks()?, if requested == 0 { vec![] } else { vec![0, 3, 6] });
+        assert_eq!(marks.len(), rows.len());
+        for (i, mark) in marks.into_iter().enumerate() {
+            assert_eq!(index.offset(i)?, mark as usize);
+            assert_eq!(index.row(i)?, plain.row(i)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),

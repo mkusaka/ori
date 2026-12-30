@@ -6,36 +6,26 @@ mod block;
 mod raw;
 #[path = "../../crates/fori/index/src/offsets/table.rs"]
 mod table;
+mod old_restarts;
 use vstd::prelude::*;
 
 verus! {
-proof fn increasing(starts: Seq<usize>, entries: usize, j: int, k: int)
-    requires table::ordered(starts, entries), 0 <= j < k < starts.len(),
-    ensures starts[j] < starts[k],
-    decreases k - j,
-{
-    if j + 1 < k { increasing(starts, entries, j, k - 1); }
-}
 
 // The standard partition search supplies i; the slice satisfies F44.
 fn boundaries(starts: &[usize], i: usize, cursor: usize, end: usize, width: usize, ordinal: usize, entries: usize)
     requires cursor < end <= entries, i <= starts@.len(), table::ordered(starts@, entries),
         forall|j: int| 0 <= j < starts@.len() ==> (#[trigger] starts@[j] <= cursor <==> j < i),
 {
-    let (stop, restart) = raw::clip(starts, i, cursor, end);
+    proof { reveal(old_restarts::sorted); }
+    let (stop, restart) = old_restarts::clip(starts, i, cursor, end, entries);
     assert(cursor < stop <= end);
     let (len, _) = block::run(width, ordinal, stop - cursor);
     let next = cursor + len;
     assert(cursor < next <= end);
     assert forall|j: int| 0 <= j < starts@.len() implies
-        !(cursor < #[trigger] starts@[j] < next) by {
-        if i < j { increasing(starts@, entries, i as int, j); }
-    }
-    assert forall|j: int| 0 <= j < starts@.len() && #[trigger] starts@[j] == cursor implies restart by {
-        if j < i - 1 { increasing(starts@, entries, j, i - 1); }
-    }
-    if restart { assert(starts@[i-1] == cursor); }
-    if stop < end { assert(starts@[i as int] == stop); }
+        !(cursor < #[trigger] starts@[j] < next) by { }
+    assert(restart == starts@.contains(cursor));
+    assert(stop < end ==> starts@.contains(stop));
 }
 
 fn relocated(rows: &[u32], from: usize, base: usize, out: &mut Vec<u32>) {

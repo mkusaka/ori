@@ -51,6 +51,10 @@ mod restart_rows;
 #[path = "../../crates/fori/index/src/offsets/raw.rs"]
 mod raw;
 mod raw_rows;
+#[path = "../../crates/fori/index/src/offsets/table.rs"]
+mod table;
+mod old_restarts;
+mod raw_selection;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;

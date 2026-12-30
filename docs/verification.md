@@ -3332,6 +3332,35 @@ after offset overflow. The regression keeps a restart but changes its
 strip from one byte to two, moves two other boundaries, and checks both
 reused byte ranges and all reopened rows and offsets.
 
+### F129 — derive the v4 copy window from both block schedules (F45/F70)
+
+`compat/verify/old_restarts.rs` shares F45's ordered-start argument with
+F70. A checked binary search uses production `raw::before` to partition
+starts at the source cursor. `raw::clip` reports an old restart exactly
+on membership and caps the piece at the next strictly later start, if
+one intervenes. The search witnesses the contract of `partition_point`;
+it does not verify the standard library implementation.
+
+`compat/verify/raw_selection.rs` combines that cap with `block::width`
+and `records::run` at the output ordinal. The window is nonempty, has
+no interior restart in either coordinate system, and ends at the piece
+end or a restart in at least one system. This includes an empty old table,
+uneven source blocks and disabled output blocks. From a source encoded
+according to its own starts and offsets, `slice` proves F128's input
+relation for the selected rows, predecessor and exact byte endpoint.
+After a successful splice each row satisfies the output encoding at its
+new ordinal. Only a new restart appends a pair: its offset is the first
+returned mark and its count covers the remaining block even when an old
+boundary shortens the copy.
+
+This checks one step, with ordered old starts, canonical source fields,
+valid stages, exact predecessor comparison, a fitting output count and
+initial offset, and a piece that fits the remaining output rows. It does
+not derive source encoding from parser acceptance, prove that successive
+callbacks pass the right state, or establish rollback. The regression
+rewrites source blocks of lengths 1, 1, 3 and 3 with and without output
+restarts and compares the complete bytes against a source without IEOT.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

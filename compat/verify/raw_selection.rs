@@ -1,0 +1,159 @@
+//! F129: derive the v4 copy window from old starts and the new output ordinal.
+use super::{block, expanded_rows::{Entry, previous}, old_restarts, output,
+    raw_rows::{encoded, run, splice, stop}, records};
+use vstd::arithmetic::div_mod::{lemma_add_mod_noop_right, lemma_mod_self_0, lemma_small_mod};
+use vstd::prelude::*;
+
+verus! {
+
+spec fn boundary(width: usize, ordinal: int) -> bool {
+    width > 0 && ordinal % (width as int) == 0
+}
+
+proof fn distance(width: usize, ordinal: usize, n: int)
+    requires width > 0, 0 < n <= width - ordinal % width,
+    ensures boundary(width, ordinal + n) == (n == width - ordinal % width),
+{
+    let remainder = ordinal % width + n;
+    lemma_add_mod_noop_right(n, ordinal as int, width as int);
+    if remainder == width { lemma_mod_self_0(width as int); }
+    else { lemma_small_mod(remainder as nat, width as nat); }
+}
+
+// The old block list and the new width use different coordinate systems.
+spec fn window(starts: Seq<usize>, pos: usize, end: usize, ordinal: usize, width: usize,
+    next: usize, was: bool, restart: bool) -> bool {
+    &&& pos < next <= end
+    &&& was == starts.contains(pos)
+    &&& restart == boundary(width, ordinal as int)
+    &&& next == end || starts.contains(next) || boundary(width, ordinal + (next - pos))
+    &&& forall|q: usize| pos < q < next ==> !#[trigger] starts.contains(q) &&
+        !boundary(width, ordinal + (q - pos))
+}
+
+fn select(starts: &[usize], entries: usize, pos: usize, end: usize, ordinal: usize,
+    total: usize, width: usize, offset: usize, pairs: &mut Vec<u8>) -> (r: (usize, bool, bool))
+    requires old_restarts::sorted(starts@, entries), pos < end <= entries,
+        ordinal + (end - pos) <= total <= u32::MAX, offset <= u32::MAX,
+    ensures window(starts@, pos, end, ordinal, width, r.0, r.1, r.2),
+        if r.2 { records::record(old(pairs)@, final(pairs)@, offset, records::count(width, total, ordinal)) }
+        else { final(pairs)@ == old(pairs)@ },
+{
+    let i = old_restarts::search(starts, entries, pos);
+    let (cap, was) = old_restarts::clip(starts, i, pos, end, entries);
+    let (n, restart) = records::run(pairs, width, total, ordinal, cap - pos, offset).unwrap();
+    let next = pos + n;
+    proof {
+        if next < cap {
+            assert(width > 0 && n == width - ordinal % width);
+            distance(width, ordinal, n as int);
+        }
+        assert forall|q: usize| pos < q < next implies !#[trigger] starts@.contains(q) &&
+            !boundary(width, ordinal + (q - pos)) by {
+            if starts@.contains(q) {
+                let j = choose|j: int| 0 <= j < starts.len() && starts@[j] == q;
+                assert(!(pos < starts@[j] < cap));
+            }
+            if width > 0 { distance(width, ordinal, q - pos); }
+        }
+    }
+    (next, was, restart)
+}
+
+// The entire source is encoded according to its own table. Do not assume
+// the clipped subrange already satisfies the single-run contract.
+spec fn source(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, cut: usize,
+    starts: Seq<usize>, empty: &[u8]) -> bool {
+    &&& rows.len() == marks.len() <= usize::MAX
+    &&& cut <= bytes.len() && empty.len() == 0
+    &&& old_restarts::sorted(starts, rows.len() as usize)
+    &&& forall|i: int| 0 <= i < rows.len() ==> #[trigger] field(bytes, rows, marks, cut, starts, empty, i)
+}
+
+spec fn field(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, cut: usize,
+    starts: Seq<usize>, empty: &[u8], i: int) -> bool {
+    &&& marks[i] < stop(marks, cut as int, i) <= cut
+    &&& rows[i].stage <= 3
+    &&& encoded(bytes, marks[i] as int, stop(marks, cut as int, i), rows[i],
+        previous(rows, i, empty), true, starts.contains(i as usize))
+}
+
+proof fn increasing(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, cut: usize,
+    starts: Seq<usize>, empty: &[u8], a: int, b: int)
+    requires 0 <= a <= b < marks.len(), source(bytes, rows, marks, cut, starts, empty),
+    ensures marks[a] <= marks[b],
+    decreases b - a,
+{
+    if a < b {
+        increasing(bytes, rows, marks, cut, starts, empty, a, b-1);
+        assert(field(bytes, rows, marks, cut, starts, empty, b-1));
+        assert(marks[b-1] < stop(marks, cut as int, b-1));
+    }
+}
+
+proof fn slice(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, cut: usize, starts: Seq<usize>,
+    empty: &[u8], pos: usize, next: usize, was: bool)
+    requires source(bytes, rows, marks, cut, starts, empty), pos < next <= rows.len(),
+        was == starts.contains(pos), forall|q: usize| pos < q < next ==> !#[trigger] starts.contains(q),
+    ensures run(bytes, rows.subrange(pos as int, next as int), marks.subrange(pos as int, next as int),
+        stop(marks, cut as int, next - 1), previous(rows, pos as int, empty), was),
+{
+    let part = rows.subrange(pos as int, next as int);
+    let offsets = marks.subrange(pos as int, next as int);
+    let to = stop(marks, cut as int, next - 1);
+    let prior = previous(rows, pos as int, empty);
+    assert(field(bytes, rows, marks, cut, starts, empty, next-1));
+    assert(marks[next-1] < to <= cut);
+    assert forall|i: int| 0 <= i < part.len() implies {
+        let at = #[trigger] offsets[i];
+        &&& offsets[0] <= at < stop(offsets, to, i) <= to
+        &&& encoded(bytes, at as int, stop(offsets, to, i), part[i], previous(part, i, prior), true, i == 0 && was)
+    } by {
+        let j = pos + i;
+        assert(field(bytes, rows, marks, cut, starts, empty, j));
+        increasing(bytes, rows, marks, cut, starts, empty, pos as int, j);
+        if j+1 < next { increasing(bytes, rows, marks, cut, starts, empty, j+1, next-1); }
+        assert(stop(offsets, to, i) == stop(marks, cut as int, j));
+        assert(previous(part, i, prior) == previous(rows, j, empty));
+        assert(starts.contains(j as usize) == (i == 0 && was));
+        assert(offsets[i] == marks[j]);
+    }
+}
+
+fn check(bytes: &[u8], rows: &[Entry], marks: &[u32], cut: usize, starts: &[usize],
+    empty: &[u8], pos: usize, end: usize, ordinal: usize, total: usize, requested: usize,
+    prev: &[u8], same: bool, mut out: Vec<u8>, mut pairs: Vec<u8>)
+    requires source(bytes@, rows@, marks@, cut, starts@, empty), pos < end <= rows.len(),
+        ordinal + (end - pos) <= total <= u32::MAX, out.len() <= u32::MAX,
+        same == (previous(rows@, pos as int, empty)@ == prev@),
+{
+    let width = block::width(total, requested);
+    let offset = output::position(0, out.len());
+    let ghost before = pairs@;
+    let (next, was, restart) = select(starts, rows.len(), pos, end, ordinal, total, width, offset, &mut pairs);
+    let prior = if pos == 0 { empty } else { rows[pos-1].path };
+    let to = if next == rows.len() { cut } else { marks[next] as usize };
+    let part = &rows[pos..next];
+    let positions = &marks[pos..next];
+    proof {
+        slice(bytes@, rows@, marks@, cut, starts@, empty, pos, next, was);
+        assert(to == stop(marks@, cut as int, next-1));
+        assert(field(bytes@, rows@, marks@, cut, starts@, empty, pos as int));
+        assert(part@[0] == rows@[pos as int]);
+    }
+    let Some(actual) = splice(&mut out, bytes, part, positions, to, pos, prior, prev, same, was, restart)
+        else { return };
+    proof {
+        assert(actual@[0] == offset);
+        if restart {
+            assert(records::record(before, pairs@, actual@[0] as usize, records::count(width, total, ordinal)));
+        } else { assert(pairs@ == before); }
+        assert forall|i: int| 0 <= i < part.len() implies encoded(out@, #[trigger] actual@[i] as int,
+            stop(actual@, out.len() as int, i), part@[i], previous(part@, i, prev), true,
+            boundary(width, ordinal + i)) by {
+            assert(starts@.contains((pos+i) as usize) == (i == 0 && was));
+            assert(boundary(width, ordinal + i) == (i == 0 && restart));
+        }
+    }
+}
+}

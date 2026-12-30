@@ -6,15 +6,15 @@ use vstd::prelude::*;
 verus! {
 
 #[verifier::opaque]
-spec fn encoded(bytes: Seq<u8>, start: int, end: int, e: Entry, prev: &[u8], v4: bool, restart: bool) -> bool {
+pub(super) open spec fn encoded(bytes: Seq<u8>, start: int, end: int, e: Entry, prev: &[u8], v4: bool, restart: bool) -> bool {
     expanded_rows::encoded(bytes, start, end, e, prev, v4, restart)
 }
 
-spec fn stop(marks: Seq<u32>, end: int, i: int) -> int {
+pub(super) open spec fn stop(marks: Seq<u32>, end: int, i: int) -> int {
     if i + 1 == marks.len() { end } else { marks[i+1] as int }
 }
 
-spec fn run(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, end: int, prev: &[u8], restart: bool) -> bool {
+pub(super) open spec fn run(bytes: Seq<u8>, rows: Seq<Entry>, marks: Seq<u32>, end: int, prev: &[u8], restart: bool) -> bool {
     &&& 0 < rows.len() == marks.len()
     &&& end <= bytes.len()
     &&& forall|i: int| 0 <= i < rows.len() ==> {
@@ -202,7 +202,7 @@ fn rewrite(out: &mut Vec<u8>, e: &Entry, prev: &[u8], restart: bool)
     }
 }
 
-fn splice(out: &mut Vec<u8>, source: &[u8], rows: &[Entry], positions: &[u32], to: usize,
+pub(super) fn splice(out: &mut Vec<u8>, source: &[u8], rows: &[Entry], positions: &[u32], to: usize,
     first: usize, prior: &[u8], prev: &[u8], same: bool, was: bool, restart: bool)
     -> (result: Option<Vec<u32>>)
     requires run(source@, rows@, positions@, to as int, prior, was), rows@[0].stage <= 3,
