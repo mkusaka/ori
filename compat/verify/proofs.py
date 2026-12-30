@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
@@ -1054,6 +1055,33 @@ PROOFS = [
         ("write", INDEX_FIXED, "push(out, bits);", "push(out, extra);", "postcondition not satisfied"),
         ("write", INDEX_FIXED, "    if extra != 0 {\n        push", "    if extra == 0 {\n        push", "postcondition not satisfied"),
         ("write", INDEX_FIXED, "push(out, extra);", "push(out, bits);", "postcondition not satisfied"),
+    ]),
+    ("F48", "verus", "compat/verify/fori_stat.rs", set(), [
+        ("stored_size", INDEX_STAT, "0 if bytes != 0 => 1 << 31", "0 if bytes != 0 => 0", "assertion failed"),
+        ("stored_size", INDEX_STAT, "0 if bytes != 0 => 1 << 31", "0 => 1 << 31", "assertion failed"),
+        ("stored_size", INDEX_STAT, "low => low,", "low => low >> 1,", "assertion failed"),
+        ("is_racy", INDEX_STAT, "        mode & 0o170000 != 0o160000\n", "        mode & 0o170000 != 0o120000\n", "postcondition not satisfied"),
+        ("is_racy", INDEX_STAT, "&& index.sec != 0\n", "&& index.sec == 0\n", "postcondition not satisfied"),
+        ("is_racy", INDEX_STAT, "if nanos && self.mtime.sec == index.sec", "if nanos", "postcondition not satisfied"),
+        ("is_racy", INDEX_STAT, "self.mtime.nsec >= index.nsec\n", "self.mtime.nsec > index.nsec\n", "postcondition not satisfied"),
+        ("is_racy", INDEX_STAT, "self.mtime.sec >= index.sec", "self.mtime.sec > index.sec", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.size == actual.size", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.mtime.sec == actual.mtime.sec", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "&& (!opts.check_stat", "&& (opts.check_stat", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.mtime.nsec == actual.mtime.nsec", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "&& (!opts.trust_ctime", "&& (opts.trust_ctime", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.ctime.sec == actual.ctime.sec", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.ctime.nsec == actual.ctime.nsec", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.uid == actual.uid", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.gid == actual.gid", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "self.ino == actual.ino", "true", "postcondition not satisfied"),
+        ("matches", INDEX_STAT, "!opts.check_device || self.dev == actual.dev", "true", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "return if gitlink_changed", "return if !gitlink_changed", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "if opts.file_mode && (mode ^ disk_mode) & 0o100", "if opts.file_mode && (mode ^ disk_mode) & 0o010", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "if !opts.symlinks =>", "if opts.symlinks =>", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "_ => return TypeChanged", "_ => return Clean", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "self.size == 0 && !empty_blob", "self.size == 0 && empty_blob", "postcondition not satisfied"),
+        ("compare", INDEX_STAT, "else if self.matches(actual, opts)", "else if !self.matches(actual, opts)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
