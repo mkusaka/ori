@@ -547,24 +547,6 @@ fn rewritten<'a, H: HashKind>(
     Ok(expanded)
 }
 
-// Unlike a URL list, receivepack is a single command. Later declarations
-// neither replace the first one nor clear it with an empty value.
-fn configured_receiver<'a>(config: &'a fori_repo::Config, name: &[u8], preview: bool) -> Result<Option<&'a OsStr>> {
-    let mut receivers = HashMap::new();
-    for (_, key, value) in config.entries() {
-        let Some(remote) = key.strip_prefix(b"remote.").and_then(|key| key.strip_suffix(b".receivepack")) else {
-            continue;
-        };
-        let value = value.ok_or_else(|| Error::invalid("missing value for remote receivepack"))?;
-        if let std::collections::hash_map::Entry::Vacant(slot) = receivers.entry(remote) {
-            slot.insert(OsStr::from_bytes(value));
-        } else if !preview {
-            eprintln!("error: more than one receivepack given, using the first");
-        }
-    }
-    Ok(receivers.get(name).copied())
-}
-
 fn push<'a, H: HashKind>(
     ctx: &'a Context<'_>,
     mut opts: Options<'a>,
@@ -576,13 +558,12 @@ fn push<'a, H: HashKind>(
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
+    if !opts.preview && (!opts.plumbing || opts.tracking_remote.is_some()) {
+        config::check_services(config, Some(layout))?;
+    }
     let head = revision::head::<H>(layout)?;
     if opts.plumbing {
         let dest = requested.ok_or_else(|| Error::invalid("missing destination"))?;
-        if let Some(name) = opts.tracking_remote {
-            // Named plumbing parses the remote but never adopts its receiver.
-            configured_receiver(config, name, false)?;
-        }
         let remote = plumbing::destination(config, layout, dest, opts.tracking_remote)?;
         return push_url(ctx, opts, (&remote, dest), &head, specs, out, required);
     }
@@ -606,7 +587,9 @@ fn push<'a, H: HashKind>(
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
         .ok_or_else(|| Error::invalid("no remote configured"))?;
-    opts.receive = opts.receive.or(configured_receiver(config, remote.name, opts.preview)?);
+    if opts.receive.is_none() {
+        opts.receive = remote.service(config, b".receivepack")?;
+    }
     let urls = remote.push_urls(config)?;
     if let [url] = urls.as_slice()
         && !opts.multiple

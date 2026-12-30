@@ -2,7 +2,7 @@ pub(crate) mod legacy;
 use crate::revision;
 use fori_core::{Error, Format, Result, Sha1, Sha256};
 use fori_repo::{Config, Layout};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
 pub(crate) fn names(config: &Config) -> BTreeSet<&[u8]> {
     ordered_names(config).collect()
@@ -182,6 +182,18 @@ impl<'r> Remote<'r> {
         if destinations.is_empty() { self.fetch_urls(config) } else { Ok(destinations) }
     }
 
+    // Service commands are first-wins strings, not resettable URL lists.
+    pub(crate) fn service<'a>(&self, config: &'a Config, field: &[u8]) -> Result<Option<&'a OsStr>> {
+        let key = [b"remote.", self.name, field].concat();
+        match config.entries().find(|(_, k, _)| *k == key) {
+            None => Ok(None),
+            Some((_, _, None | Some(b""))) => {
+                Err(Error::invalid(format!("empty service command for '{}'", String::from_utf8_lossy(&key))))
+            }
+            Some((_, _, Some(value))) => Ok(Some(OsStr::from_bytes(value))),
+        }
+    }
+
     pub(crate) fn field<'a>(&'a self, config: &'a Config, field: &[u8]) -> Result<Vec<&'a [u8]>> {
         let mut result = values(config, self.name, field)?;
         if let Some(legacy) = &self.legacy {
@@ -222,11 +234,45 @@ pub(crate) fn fetch_remote<'a>(
     optional_remote(config, layout, requested)?.ok_or_else(|| Error::invalid("no remote configured"))
 }
 
+// Report declarations during remote resolution, including --get-url and
+// command-line overrides. Opening another connection must not repeat them.
+pub(crate) fn check_services(config: &Config, layout: Option<&Layout>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (i, (source, key, value)) in config.entries().enumerate() {
+        let Some(rest) = key.strip_prefix(b"remote.") else { continue };
+        let Some(dot) = rest.iter().rposition(|&b| b == b'.') else { continue };
+        let field = &rest[dot + 1..];
+        if dot == 0 || !matches!(field, b"uploadpack" | b"receivepack") {
+            continue;
+        }
+        if value.is_none() {
+            let key = String::from_utf8_lossy(key);
+            eprintln!("error: missing value for '{key}'");
+            if let (Some(path), Some(line)) = (&source.file, config.entry_line(i)) {
+                let path = layout
+                    .and_then(|l| l.worktree.as_ref())
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .unwrap_or(path);
+                return Err(Error::invalid(format!(
+                    "bad config variable '{key}' in file '{}' at line {line}",
+                    path.display()
+                )));
+            }
+            return Err(Error::invalid(format!("unable to parse '{key}' from command-line config")));
+        }
+        if !seen.insert(key) {
+            eprintln!("error: more than one {} given, using the first", String::from_utf8_lossy(field));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn optional_remote<'a>(
     config: &'a Config,
     layout: Option<&Layout>,
     requested: Option<&'a [u8]>,
 ) -> Result<Option<Remote<'a>>> {
+    check_services(config, layout)?;
     let Some(layout) = layout else { return remote_for_head(config, None, requested) };
     let head = match layout.format {
         Format::Sha1 => revision::head::<Sha1>(layout)?.name,

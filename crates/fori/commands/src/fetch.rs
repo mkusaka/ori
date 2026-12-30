@@ -381,6 +381,10 @@ fn execute_for<H: HashKind>(
     opts.compact = compact_output(config)?;
     // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
     transfer::negotiate::Algorithm::parse(ctx)?;
+    // Validate once per dispatch, not once per candidate in the group preview.
+    config::check_services(config, Some(layout))?;
+    let head = crate::revision::head::<H>(layout)?.name;
+    let resolve = |name| config::remote_for_head(config, Some((layout, &head)), name);
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
     let group = |name: &[u8]| -> Result<Vec<&[u8]>> {
         let mut members = Vec::new();
@@ -451,7 +455,7 @@ fn execute_for<H: HashKind>(
         selected.dedup();
         let mut remotes = Vec::new();
         for name in selected {
-            let remote = config::fetch_remote(config, Some(layout), Some(name))?;
+            let remote = resolve(Some(name))?.ok_or_else(|| Error::invalid("no remote configured"))?;
             let skip = remote
                 .field(config, b".skipfetchall")?
                 .last()
@@ -492,8 +496,7 @@ fn execute_for<H: HashKind>(
         }
     }
     if probe {
-        let remote = config::optional_remote(config, Some(layout), positional.first().copied())?
-            .ok_or_else(missing_probe_remote)?;
+        let remote = resolve(positional.first().copied())?.ok_or_else(missing_probe_remote)?;
         opts.negotiation_defaults(config, &remote)?;
         if opts.restrict.is_empty() {
             return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
@@ -506,7 +509,7 @@ fn execute_for<H: HashKind>(
     }
     forced_updates(config, &mut opts, show_forced)?;
     let mut rest = positional.into_iter();
-    let Some(remote) = config::optional_remote(config, Some(layout), rest.next())? else {
+    let Some(remote) = resolve(rest.next())? else {
         if stdin {
             return Err(multiple_stdin());
         }
@@ -573,7 +576,7 @@ fn execute_for<H: HashKind>(
     let maintenance = maintenance_options(ctx, &opts)?;
     let upload = match opts.upload.as_deref() {
         Some(program) => Some(program),
-        None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
+        None => remote.service(config, b".uploadpack")?,
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let follow = opts.follow_head::<H>(ctx, &remote, &specs, &configured)?;

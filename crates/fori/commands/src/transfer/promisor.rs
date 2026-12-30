@@ -306,8 +306,8 @@ pub(crate) fn download_from<H: HashKind>(
             return Err(Error::invalid("invalid promisor remote name"));
         }
         let remote = config::fetch_remote(config, Some(layout), Some(name))?;
+        let upload = remote.service(config, b".uploadpack")?;
         let connect = || {
-            let upload = remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes);
             let peer =
                 open_at_depth(config, super::setup_dir(layout, &ctx.cwd), &remote.url, upload, None, Some(depth))?;
             peer.list::<H>(|_| Ok(())).map_err(transport_error)

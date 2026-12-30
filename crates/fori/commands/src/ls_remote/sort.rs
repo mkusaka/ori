@@ -1,9 +1,11 @@
-//! Sort advertisements locally. Only dereferenced keys need tag bodies.
+//! Sort advertisements locally. Read bodies only for tag peeling and identity keys.
+mod identity;
 use super::Row;
 use crate::revision;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_refs::{Next, Query, RefName, RefPage};
 use fori_repo::{Config, Layout};
+use identity::Identity;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -18,6 +20,7 @@ enum Field {
     Size,
     Disk,
     Base,
+    Identity(Identity),
     Head,
     Empty,
 }
@@ -40,19 +43,9 @@ impl Key {
         let mut parts = field.strip_prefix(b"*").unwrap_or(field).splitn(2, |&b| b == b':');
         let atom = parts.next().unwrap_or_default();
         let arg = parts.next().unwrap_or_default();
-        let object = matches!(
+        let identity = matches!(
             atom,
-            b"objecttype"
-                | b"objectsize"
-                | b"objectname"
-                | b"deltabase"
-                | b"tree"
-                | b"parent"
-                | b"numparent"
-                | b"object"
-                | b"type"
-                | b"tag"
-                | b"author"
+            b"author"
                 | b"authorname"
                 | b"authoremail"
                 | b"authordate"
@@ -66,16 +59,30 @@ impl Key {
                 | b"taggerdate"
                 | b"creator"
                 | b"creatordate"
-                | b"describe"
-                | b"subject"
-                | b"body"
-                | b"trailers"
-                | b"contents"
-                | b"signature"
-                | b"raw"
-                | b"ahead-behind"
-                | b"is-base"
         );
+        let object = identity
+            || matches!(
+                atom,
+                b"objecttype"
+                    | b"objectsize"
+                    | b"objectname"
+                    | b"deltabase"
+                    | b"tree"
+                    | b"parent"
+                    | b"numparent"
+                    | b"object"
+                    | b"type"
+                    | b"tag"
+                    | b"describe"
+                    | b"subject"
+                    | b"body"
+                    | b"trailers"
+                    | b"contents"
+                    | b"signature"
+                    | b"raw"
+                    | b"ahead-behind"
+                    | b"is-base"
+            );
         if object && !repository {
             return Err(Error::invalid(format!(
                 "not a git repository, but the field '{}' requires access to object data",
@@ -111,6 +118,7 @@ impl Key {
             b"upstream" | b"push" | b"HEAD" | b"color" | b"align" | b"end" | b"if" | b"then" | b"else" | b"rest" => {
                 return Err(Error::unsupported("ls-remote sort key"));
             }
+            _ if identity => Field::Identity(Identity::parse(field, version.is_some())?),
             _ if object => return Err(Error::unsupported("ls-remote sort key")),
             _ => return Err(Error::invalid(format!("unknown field name: {}", String::from_utf8_lossy(field)))),
         };
@@ -118,7 +126,7 @@ impl Key {
         if deref && !repository {
             return Err(Error::unsupported("ls-remote sort key"));
         }
-        let arg = if matches!(kind, Field::Size | Field::Disk) { &[][..] } else { arg };
+        let arg = if matches!(kind, Field::Size | Field::Disk | Field::Identity(_)) { &[][..] } else { arg };
         let short = if matches!(kind, Field::Empty) {
             None
         } else if arg == b"short" {
@@ -307,6 +315,7 @@ struct Metadata<H: HashKind> {
     base: Id<H>,
     peeled: Option<Id<H>>,
     width: usize,
+    people: [Box<[identity::Value]>; 2],
 }
 
 struct Objects<H: HashKind> {
@@ -316,6 +325,8 @@ struct Objects<H: HashKind> {
     storage: bool,
     deref: bool,
     scratch: Vec<u8>,
+    loaded: Option<Id<H>>,
+    mailmap: Option<crate::pretty::mailmap::Map>,
     cache: HashMap<Id<H>, Metadata<H>>,
 }
 
@@ -340,6 +351,7 @@ impl<H: HashKind> Objects<H> {
             if self.store.read(&physical, &mut self.scratch)? != ObjectKind::Tag {
                 return Err(Error::invalid("bad tag"));
             }
+            self.loaded = Some(physical);
             let tag = fori_history::Tag::<H>::parse(&self.scratch)?;
             let (next, declared) = (tag.target, tag.kind);
             self.load(next, depth + 1).map_err(|e| match e.reason() {
@@ -355,7 +367,35 @@ impl<H: HashKind> Objects<H> {
             None
         };
         let (disk, base) = if self.storage { self.store.storage(&physical)? } else { (0, Id::null()) };
-        self.cache.insert(id, Metadata { kind, size, disk, base, peeled, width: 0 });
+        self.cache.insert(id, Metadata { kind, size, disk, base, peeled, width: 0, people: Default::default() });
+        Ok(())
+    }
+
+    fn identities(&mut self, ctx: &crate::Context<'_>, id: Id<H>, fields: &[Vec<&Identity>; 2]) -> Result<()> {
+        // Direct and peeled views may request different fields of the same object.
+        for (view, target) in [Some(id), self.cache[&id].peeled].into_iter().enumerate() {
+            let Some(target) = target else { continue };
+            let fields = &fields[view];
+            if fields.is_empty() {
+                continue;
+            }
+            let info = self.cache.get_mut(&target).ok_or_else(|| Error::invalid("missing sort target"))?;
+            let Some(kind @ (ObjectKind::Commit | ObjectKind::Tag)) = info.kind else { continue };
+            if !info.people[view].is_empty() {
+                continue;
+            }
+            let physical = self.replacements.resolve(target)?;
+            if self.loaded != Some(physical) {
+                if self.store.read(&physical, &mut self.scratch)? != kind {
+                    return Err(Error::corrupt("object type changed during sort"));
+                }
+                self.loaded = Some(physical);
+            }
+            info.people[view] = fields
+                .iter()
+                .map(|field| field.render(kind, &self.scratch, ctx, &mut self.mailmap))
+                .collect::<Result<_>>()?;
+        }
         Ok(())
     }
 }
@@ -397,20 +437,32 @@ fn sort_objects<H: HashKind>(
     if ctx.repo.layout.format != H::FORMAT {
         return visit_pairs(rows, &mut |row| Err(missing(row)));
     }
+    let mut fields = [Vec::new(), Vec::new()];
+    for key in keys {
+        if let Field::Identity(person) = &key.field {
+            fields[usize::from(key.deref)].push(person);
+        }
+    }
+    let people = fields.iter().any(|v| !v.is_empty());
     let mut objects = Objects {
         store: ctx.objects::<H>()?,
         replacements: crate::ranges::display_overrides(ctx)?,
-        header: deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
+        header: people || deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
         storage: keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base)),
         deref,
         scratch: Vec::new(),
+        loaded: None,
+        mailmap: None,
         cache: HashMap::new(),
     };
     let read = |objects: &mut Objects<H>, row: &Row<H>| -> Result<()> {
-        objects.load(row.id, 0).map_err(|e| match e.reason() {
-            Reason::Missing(_) => missing(row),
-            _ => e,
-        })
+        objects
+            .load(row.id, 0)
+            .and_then(|()| if people { objects.identities(ctx, row.id, &fields) } else { Ok(()) })
+            .map_err(|e| match e.reason() {
+                Reason::Missing(_) => missing(row),
+                _ => e,
+            })
     };
     if let Some(min) = keys.iter().filter(|k| k.deref && k.field == Field::Object).filter_map(|k| k.short).min() {
         visit_pairs(rows, &mut |row| read(&mut objects, row))?;
@@ -467,11 +519,21 @@ pub(super) fn apply<H: HashKind>(
             abbreviate(layout, keys, rows)?;
         }
     }
+    let mut slots = [0, 0];
+    for key in keys.iter_mut() {
+        if let Field::Identity(person) = &mut key.field {
+            let slot = &mut slots[usize::from(key.deref)];
+            person.slot = *slot;
+            *slot += 1;
+        }
+    }
+    let empty_person = identity::Value::default();
+    let mut date_initialized = false;
     let mut suffixes = None;
     let mut suffixed = (Vec::new(), Vec::new());
     let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
-        for key in keys.iter().rev() {
+        for (priority, key) in keys.iter().rev().enumerate() {
             let mut bytes = |left: &[u8], right: &[u8]| {
                 if key.version && left != right {
                     let suffixes = suffixes.get_or_insert_with(|| super::version_suffixes(config));
@@ -483,6 +545,23 @@ pub(super) fn apply<H: HashKind>(
             let target = |row: &Row<H>| if key.deref { cache[&row.id].peeled } else { Some(row.id) };
             let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
+                Field::Identity(ref person) => {
+                    let value = |row| {
+                        metadata(row)
+                            .and_then(|m| m.people[usize::from(key.deref)].get(person.slot))
+                            .unwrap_or(&empty_person)
+                    };
+                    let (left, right) = (value(a), value(b));
+                    // cmp_ref_sorting selects the primary comparison mode before
+                    // populating the first date; secondary fields are already rendered.
+                    let initial = priority == 0 && !date_initialized && (left.time.is_some() || right.time.is_some());
+                    date_initialized |= initial;
+                    if !key.version && (person.numeric() || initial) {
+                        left.time.unwrap_or(0).cmp(&right.time.unwrap_or(0))
+                    } else {
+                        bytes(&left.text, &right.text)
+                    }
+                }
                 Field::Kind => {
                     let kind = |row| metadata(row).and_then(|m| m.kind).map_or(&[][..], |k| k.name().as_bytes());
                     bytes(kind(a), kind(b))
@@ -532,7 +611,9 @@ pub(super) fn apply<H: HashKind>(
         arena[a.name.clone()].cmp(&arena[b.name.clone()])
     };
     if let Some(ctx) = ctx
-        && keys.iter().any(|k| k.deref || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base))
+        && keys.iter().any(|k| {
+            k.deref || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base | Field::Identity(_))
+        })
     {
         return sort_objects(ctx, keys, rows, arena, compare);
     }
