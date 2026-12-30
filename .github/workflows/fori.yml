@@ -26,6 +26,8 @@ env:
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
 jobs:
   lint:
+    permissions:
+      contents: read
     if: &check github.event_name != 'workflow_dispatch'
     timeout-minutes: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 55 || 20 }}
     strategy:
@@ -47,7 +49,7 @@ jobs:
     steps:
       - &checkout
         id: source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./crates/fori/ci
@@ -98,12 +100,14 @@ jobs:
       - &publish-controls
         if: ${{ !cancelled() && steps.mutations.outputs.started == 'true' }}
         timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: controls-${{ matrix.os }}
           if-no-files-found: error
           path: controls.txt
   tests:
+    permissions:
+      contents: read
     if: *check
     # Keep the original test budget in addition to the controls and upload.
     timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && 80 || 45 }}
@@ -153,6 +157,8 @@ jobs:
         working-directory: crates/fori
         run: cargo test --locked -p fori-net --features http
   compat-linux-tools:
+    permissions:
+      contents: read
     if: &full github.event_name != 'workflow_dispatch' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
     timeout-minutes: 45
     strategy:
@@ -174,13 +180,15 @@ jobs:
           http: true
       - id: package
         run: bash crates/fori/ci/compat_clients.sh pack
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clients-${{ matrix.os }}
           path: compat-clients.tar
           retention-days: 1
           if-no-files-found: error
   compat-macos-tools:
+    permissions:
+      contents: read
     if: *full
     timeout-minutes: 45
     strategy:
@@ -190,6 +198,8 @@ jobs:
     outputs: *release-output
     steps: *compat-build
   compat:
+    permissions:
+      contents: read
     needs: compat-linux-tools
     if: *full
     name: &compat-name compat (${{ matrix.os }}, ${{ matrix.kind }}, ${{ matrix.main }})
@@ -208,7 +218,7 @@ jobs:
         env: *functional
         with:
           mode: controls
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clients-${{ matrix.os }}
       - id: clients
@@ -257,12 +267,14 @@ jobs:
         run: bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
       - &compat-log
         if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}
           if-no-files-found: error
           path: ${{ steps.compare.outputs.report }}
   compat-macos:
+    permissions:
+      contents: read
     needs: compat-macos-tools
     if: *full
     name: *compat-name
@@ -277,6 +289,8 @@ jobs:
     steps: *compat-steps
   # A single ARM sample needs no transfer or second queue when x64 is primary.
   compat-arm:
+    permissions:
+      contents: read
     if: ((github.event_name == 'push' && github.ref != 'refs/heads/main') || github.event_name == 'schedule') && vars.FORI_LINUX_X64 != ''
     name: compat (${{ matrix.os }}, ${{ matrix.kind }})
     timeout-minutes: 60
@@ -293,6 +307,8 @@ jobs:
       - *compat-compare
       - *compat-log
   overlap-tools:
+    permissions:
+      contents: read
     # Build only the interposable Linux clients, alongside the release producer.
     if: *full
     timeout-minutes: 35
@@ -311,7 +327,7 @@ jobs:
           http: true
       - id: package
         run: bash crates/fori/ci/compat_clients.sh pack-dynamic
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: overlap-clients-${{ matrix.os }}
           path: overlap-clients.tar
@@ -320,6 +336,8 @@ jobs:
   # With ARM primary, build x64 interposition in parallel with static-tools.
   # Separate producers keep one architecture's queue out of the other's path.
   overlap-hosted-tools:
+    permissions:
+      contents: read
     if: &hosted-overlap github.event_name == 'pull_request' || ((github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && !vars.FORI_LINUX_X64)
     timeout-minutes: 35
     strategy:
@@ -329,6 +347,8 @@ jobs:
     outputs: *dynamic-output
     steps: *overlap-build
   overlap:
+    permissions:
+      contents: read
     needs: [compat-linux-tools, overlap-tools]
     if: *full
     name: &overlap-name overlap (${{ matrix.os }})
@@ -347,7 +367,7 @@ jobs:
           mode: controls
       - if: matrix.static
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.static && 'static-tools' || format('clients-{0}', matrix.os) }}
       - if: matrix.static
@@ -381,7 +401,7 @@ jobs:
             [[ ! -e $file && ! -L $file ]] || exit 1
           done <<< "$FILES"
       - if: runner.os == 'Linux'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: overlap-clients-${{ matrix.os }}
       - if: runner.os == 'Linux'
@@ -525,12 +545,14 @@ jobs:
       - if: *release-ready
         run: bash crates/fori/ci/metrics.sh "$PWD/crates/fori/target/release/fori" >> "$GITHUB_STEP_SUMMARY"
       - if: *release-ready
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: overlap-${{ matrix.os }}
           if-no-files-found: error
           path: *overlap-files
   overlap-macos:
+    permissions:
+      contents: read
     needs: compat-macos-tools
     if: *full
     name: *overlap-name
@@ -543,6 +565,8 @@ jobs:
     runs-on: *platform
     steps: *overlap-steps
   overlap-hosted:
+    permissions:
+      contents: read
     needs: [static-tools, overlap-hosted-tools]
     if: *hosted-overlap
     name: *overlap-name
@@ -555,6 +579,8 @@ jobs:
     runs-on: *platform
     steps: *overlap-steps
   self-comparison:
+    permissions:
+      contents: read
     # Shows that the comparison itself is right; it does not depend on fori.
     if: github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main'
     timeout-minutes: 60
@@ -572,12 +598,14 @@ jobs:
       - id: compare
         run: FORI="$FORI_GIT" bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
       - if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-self-${{ matrix.kind }}
           if-no-files-found: error
           path: ${{ steps.compare.outputs.report }}
   controls:
+    permissions:
+      contents: read
     # Preserve the standalone pull request check and hosted routing.
     if: github.event_name == 'pull_request'
     timeout-minutes: 30
@@ -597,6 +625,8 @@ jobs:
         run: *mutations
       - *publish-controls
   static-tools:
+    permissions:
+      contents: read
     outputs:
       release: ${{ steps.package.outputs.client }}
       transfer: ${{ steps.package.outputs.transfer }}
@@ -611,7 +641,7 @@ jobs:
         run: |
           bash crates/fori/ci/compat_clients.sh pack-static
           bash crates/fori/ci/transfer.sh pack upstream.tar
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: static-tools
           path: |
@@ -619,6 +649,8 @@ jobs:
             upstream.tar
           if-no-files-found: error
   faults:
+    permissions:
+      contents: read
     needs: static-tools
     if: *full
     timeout-minutes: 35
@@ -626,7 +658,7 @@ jobs:
     steps:
       - *checkout
       - &download-tools
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: static-tools
       - &restore-tools
@@ -661,13 +693,13 @@ jobs:
         run: |
           python3 -B crates/fori/tests/compat/platform_full.py --upstream "$FORI_GIT" --fori "$FORI" 2>&1 | tee "$LOGS/fori-faults-full.txt"
       - if: *fault-ready
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-faults
           path: ${{ steps.logs.outputs.dir }}/faults.txt
           if-no-files-found: error
       - if: *fault-ready
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fori-faults
           path: ${{ steps.logs.outputs.dir }}/fori-faults-*.txt
@@ -683,7 +715,7 @@ jobs:
     outputs:
       batches: ${{ steps.select.outputs.batches }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -708,13 +740,15 @@ jobs:
               test -f "previous/$shard/counts.json"
             fi
           done < previous/shards
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: first-parent-counts
           path: previous/
           retention-days: 1
           if-no-files-found: error
   counts:
+    permissions:
+      contents: read
     needs: [count-plan, static-tools]
     strategy:
       max-parallel: 4
@@ -729,7 +763,7 @@ jobs:
       - *download-tools
       - *restore-tools
       - id: parents
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: first-parent-counts
           path: previous
@@ -752,7 +786,7 @@ jobs:
       - name: Publish work counts ${{ matrix.panels[0].id }}
         if: ${{ !cancelled() && steps.measure.outputs.report != '' }}
         timeout-minutes: 5
-        uses: &upload-counts actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}counts-${{ matrix.panels[0].id }}-${{ github.sha }}
           path: ${{ steps.measure.outputs.report }}
@@ -768,7 +802,7 @@ jobs:
       - name: Publish work counts ${{ matrix.panels[1].id }}
         if: ${{ !cancelled() && steps.second.outputs.report != '' }}
         timeout-minutes: 5
-        uses: *upload-counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}counts-${{ matrix.panels[1].id }}-${{ github.sha }}
           path: ${{ steps.second.outputs.report }}
@@ -784,7 +818,7 @@ jobs:
       - name: Publish work counts ${{ matrix.panels[2].id }}
         if: ${{ !cancelled() && steps.third.outputs.report != '' }}
         timeout-minutes: 5
-        uses: *upload-counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}counts-${{ matrix.panels[2].id }}-${{ github.sha }}
           path: ${{ steps.third.outputs.report }}
