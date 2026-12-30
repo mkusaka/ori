@@ -1,23 +1,25 @@
--u --set-upstream --no-set-upstream|record tracking for successful branches
+-v --verbose -q --quiet --no-verbose --no-quiet|adjust or reset reporting detail
 --repo=<repository> --no-repo|choose the target when no repository argument is given
 --all --branches --no-all --no-branches|push all local branches
 --mirror --no-mirror|mirror all refs, including deletions
 -d --delete --no-delete|remove destination refs
---prune --no-prune|remove unmatched destinations
 --tags --no-tags|send all tags
---follow-tags --no-follow-tags|include reachable annotated tags
+-n --dry-run --no-dry-run|preview without updating refs
+--porcelain --no-porcelain|print machine-readable results
 -f --force --no-force|allow non-fast-forward updates
 --force-with-lease[=<ref>[:<expect>]]|require the expected remote tip
 --no-force-with-lease|clear lease requirements
 --force-if-includes --no-force-if-includes|check integration of tracking updates
---atomic --no-atomic|request an all-or-nothing remote update
 --recurse-submodules=<mode> --no-recurse-submodules|check or push child commits
 --thin --no-thin|allow deltas against remote objects
 --receive-pack=<program> --exec=<program> --no-receive-pack --no-exec|select or reset the receiving service
--o --push-option=<value> --no-push-option|send or reset server options
---no-verify --verify|skip or restore the pre-push hook
---signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
--n --dry-run --no-dry-run|preview without updating refs
---porcelain --no-porcelain|print machine-readable results
+-u --set-upstream --no-set-upstream|record tracking for successful branches
 --progress --no-progress|control pack progress
--q --quiet -v --verbose --no-quiet --no-verbose|adjust or reset reporting detail
+--prune --no-prune|remove unmatched destinations
+--no-verify --verify|skip or restore the pre-push hook
+--follow-tags --no-follow-tags|include reachable annotated tags
+--signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
+--atomic --no-atomic|request an all-or-nothing remote update
+-o --push-option=<value> --no-push-option|send or reset server options
+-4 --ipv4|use IPv4 addresses only
+-6 --ipv6|use IPv6 addresses only

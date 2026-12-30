@@ -11152,6 +11152,114 @@ def push_target_hint(r):
     yield step('-c', 'advice.pushRepoLooksLikeRef=false', 'push', 'peer/topic/part')
 
 
+def push_family(r, case, flags, family):
+    from tempfile import NamedTemporaryFile
+    upstream_peer(r)
+    r.setup('remote', 'set-url', 'origin', 'fixture:peer')
+    r.write('../ssh', b'''#!/bin/sh
+echo "$*" >>"$SSH_CALLS"
+case "$*" in
+    *"'peer'") exec git-receive-pack ../peer ;;
+    *"'two'") exec git-receive-pack ../two ;;
+    *) exit 1 ;;
+esac
+''').chmod(0o755)
+    r.env.update(GIT_SSH='../ssh', GIT_SSH_VARIANT='ssh', GIT_TEST_PROTOCOL_VERSION='0')
+    name = 'origin'
+    peers = ['peer']
+    if case in ('group', 'urls'):
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../two')
+        peers.append('two')
+        if case == 'group':
+            name = 'pair'
+            r.setup('remote', 'add', 'two', 'fixture:two')
+            r.setup('config', 'remotes.pair', 'origin two')
+        else:
+            for peer in peers:
+                r.setup('config', '--add', 'remote.origin.pushurl', 'fixture:'+peer)
+    elif case == 'simple':
+        r.env['GIT_SSH_VARIANT'] = 'simple'
+    elif case == 'veto':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >../veto\nexit 7\n').chmod(0o755)
+    elif case == 'v1':
+        r.env['GIT_TEST_PROTOCOL_VERSION'] = '1'
+    for peer in peers:
+        r.write('../'+peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >>updates\n').chmod(0o755)
+    with NamedTemporaryFile(mode='r') as calls:
+        r.env['SSH_CALLS'] = calls.name
+        yield step('push', '--porcelain', *flags, name, 'main', *(['--ipv6'] if case == 'late' else []))
+        actual = calls.read().splitlines()
+    if case == 'simple':
+        assert not actual
+    else:
+        prefix = '-o SendEnv=GIT_PROTOCOL ' if case == 'v1' else ''
+        program = 'custom' if case == 'custom' else 'git-receive-pack'
+        expected = [f"{prefix}-{family} fixture {program} '{peer}'" for peer in peers]
+        # Native multi-target pushes also preview every URL before publication.
+        assert actual == expected or len(peers) > 1 and actual == expected * 2, actual
+    if case == 'veto':
+        assert (r.base/'veto').read_bytes().startswith(b'refs/heads/main ')
+    for peer in peers:
+        updates = r.base/peer/'updates'
+        if case in ('simple', 'dry', 'veto'):
+            assert not updates.exists() and not r.setup('-C', '../'+peer, 'for-each-ref')
+        else:
+            assert len(updates.read_bytes().splitlines()) == 1
+            assert r.setup('-C', '../'+peer, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+        r.setup('-C', '../'+peer, 'fsck', '--strict')
+
+
+def push_family_helper(r, family):
+    import os
+    from tempfile import NamedTemporaryFile
+    upstream_peer(r)
+    r.setup('remote', 'set-url', 'origin', 'sample::peer')
+    r.env['PATH'] = str(r.base) + os.pathsep + r.env['PATH']
+    r.write('../git-remote-sample', b'''#!/bin/sh
+while IFS= read -r row; do
+    echo "$row" >>"$HELPER_CALLS"
+    case "$row" in
+        capabilities) printf 'option\\nconnect\\n\\n' ;;
+        option*) echo ok ;;
+        'connect git-receive-pack')
+            # The receiver must not borrow objects from the helper's sender.
+            unset GIT_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+            echo; exec git-receive-pack ../peer ;;
+        *) exit 1 ;;
+    esac
+done
+''').chmod(0o755)
+    with NamedTemporaryFile(mode='r') as trace:
+        r.env['HELPER_CALLS'] = trace.name
+        yield step('-c', 'protocol.sample.allow=always', 'push', '--porcelain', '-6', f'--ipv{family}', 'origin', 'main')
+        calls = trace.read().splitlines()
+    options = ['capabilities', 'option progress false', 'option verbosity 1', f'option family ipv{family}']
+    connect = ['connect git-receive-pack']
+    # Git additionally offers thin packs before handing over the wire.
+    assert calls in (options + connect, options + ['option thin true'] + connect), calls
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_family_errors(r, command):
+    upstream_peer(r)
+    flags = ('--ipv', '--no-ip', '--ipv6=x', '--ipv4=') if command == 'push' else ('-4', '-6', '--ipv4', '--ipv6')
+    r.write('../ssh', b'#!/bin/sh\ntouch ../contacted\nexit 1\n').chmod(0o755)
+    r.env.update(GIT_SSH='../ssh', GIT_SSH_VARIANT='ssh')
+    for flag in flags:
+        yield step(command, 'fixture:peer', flag, 'main')
+        assert not (r.base/'contacted').exists()
+
+
+def push_missing_values(r, command):
+    upstream_peer(r)
+    flags = ['--rece', '--exec', '--push-option']
+    flags += ['-o', '-4o', '--repo', '--recurse-submodules'] if command == 'push' else ['--remote']
+    for flag in flags:
+        yield step(command, '../peer', 'main', flag)
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
 def push_invalid_family(r):
     for flag in ('--no-ipv4', '--no-ipv6'):
         yield step('push', flag)
@@ -12202,6 +12310,23 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.follow-optional-target': lambda r: push_follow_optional(r, True),
          'push.progress': push_progress,
          'push.negotiate-glob': lambda r: push_negotiate(r, True), 'push.invalid-family': push_invalid_family,
+         'push.missing-values': lambda r: push_missing_values(r, 'push'),
+         'send-pack.missing-values': lambda r: push_missing_values(r, 'send-pack'),
+         'push.family-short': lambda r: push_family(r, 'short', ['-4'], 4),
+         'push.family-long': lambda r: push_family(r, 'long', ['--ipv6'], 6),
+         'push.family-cluster': lambda r: push_family(r, 'cluster', ['-q46'], 6),
+         'push.family-late': lambda r: push_family(r, 'late', ['--ipv4'], 6),
+         'push.family-simple': lambda r: push_family(r, 'simple', ['-4'], 4),
+         'push.family-dry': lambda r: push_family(r, 'dry', ['--dry-run', '-6'], 6),
+         'push.family-veto': lambda r: push_family(r, 'veto', ['-64'], 4),
+         'push.family-v1': lambda r: push_family(r, 'v1', ['-6'], 6),
+         'push.family-custom': lambda r: push_family(r, 'custom', ['-4', '--receive-pack=custom'], 4),
+         'push.family-group': lambda r: push_family(r, 'group', ['--ipv6', '--ipv4'], 4),
+         'push.family-urls': lambda r: push_family(r, 'urls', ['-6'], 6),
+         'push.family-helper4': lambda r: push_family_helper(r, 4),
+         'push.family-helper6': lambda r: push_family_helper(r, 6),
+         'push.family-errors': lambda r: push_family_errors(r, 'push'),
+         'send-pack.family-errors': lambda r: push_family_errors(r, 'send-pack'),
          'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
          'push.recursive-partial': lambda r: push_partial(r, True),
          'fetch.legacy-unadvertised': legacy_unadvertised,

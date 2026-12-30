@@ -16,25 +16,29 @@ pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
     let mut fields = arg.splitn(2, |b| *b == b'=');
     let key = fields.next().unwrap_or_default();
     let value = fields.next();
-    // Unsupported Git options must still participate in ambiguity checks.
-    let (table, reserved) = if plumbing {
-        (include_str!("plumbing.options"), "--stateless-rpc --no-receive-pack --no-exec")
-    } else {
-        // Only a complete second no- prefix can negate Git's no-verify option.
-        let extra = if key.starts_with(b"--no-no-") { "--no-no-verify" } else { "--ipv4 --ipv6" };
-        (include_str!("../push.options"), extra)
-    };
+    // Git reports the last two matches in declaration order. Keep the help
+    // tables in that order, including the positions of unsupported spellings.
+    let table = if plumbing { include_str!("plumbing.options") } else { include_str!("../push.options") };
     let names = table.lines().filter_map(|line| line.split_once('|').map(|(flags, _)| flags));
+    let negative = key.starts_with(b"--no-") || matches!(arg, b"--n" | b"--no");
     let mut found = None;
-    let mut ambiguous = false;
-    for flag in names.chain([reserved]).flat_map(str::split_ascii_whitespace) {
-        let name = flag.split(['[', '=']).next().unwrap_or_default().as_bytes();
-        if name.starts_with(key) {
-            ambiguous = found.replace((name, flag.contains('='))).is_some();
-            if key == name {
-                ambiguous = false;
-                break;
-            }
+    let mut previous = None;
+    for flag in names.flat_map(str::split_ascii_whitespace) {
+        let name = match flag.split(['[', '=']).next().unwrap_or_default() {
+            "--no-stateless-rpc" if !negative => "--stateless-rpc",
+            "--receive-pack" if plumbing && negative => "--no-receive-pack",
+            "--exec" if plumbing && negative => "--no-exec",
+            "--verify" if key.starts_with(b"--no-no-") => "--no-no-verify",
+            name => name,
+        }
+        .as_bytes();
+        if name.starts_with(b"--no-") != negative || !name.starts_with(key) {
+            continue;
+        }
+        previous = found.replace((name, !negative && flag.contains('=')));
+        if key == name {
+            previous = None;
+            break;
         }
     }
     let Some((name, takes_value)) = found else {
@@ -50,14 +54,27 @@ pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
             String::from_utf8_lossy(&key[2..])
         )));
     }
-    if ambiguous {
+    if let Some((other, _)) = previous {
+        // Bare no- matches both an empty negated name and the negation prefix.
+        let other = if arg == b"--no-" { name } else { other };
+        eprintln!(
+            "error: ambiguous option: {} (could be --{} or --{})",
+            String::from_utf8_lossy(&arg[2..]),
+            diagnostic(other),
+            diagnostic(name),
+        );
         return usage();
     }
     if value.is_some() && !takes_value {
-        eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(&name[2..]));
+        eprintln!("error: option `{}' takes no value", diagnostic(name));
         return Ok(None);
     }
     Ok(Some((if name == b"--no-no-verify" { b"--verify" } else { name }, value)))
+}
+
+fn diagnostic(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    // Git declares no-verify, so its negated form is printed with two prefixes.
+    String::from_utf8_lossy(if name == b"--verify" { b"no-no-verify" } else { &name[2..] })
 }
 
 #[test]

@@ -13,7 +13,10 @@ use crate::{
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_net::session::push::{Rewrite, Status, Update};
+use fori_net::{
+    process::Family,
+    session::push::{Rewrite, Status, Update},
+};
 use fori_odb::{ObjectStore, PackOptions};
 use fori_refs::{Change, Edit, Follow, Next, Query, RefName, RefPage, RefStore};
 use std::{
@@ -48,6 +51,7 @@ struct Options<'a, H: HashKind> {
     preview: bool,
     depth: usize,
     receive: Option<&'a OsStr>,
+    family: Option<Family>,
     plumbing: bool,
     tracking_remote: Option<&'a [u8]>,
     stdin: bool,
@@ -113,10 +117,19 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
         let Some((arg, attached)) = long::resolve(arg, plumbing)? else {
             return Ok(ExitStatus::Code(129));
         };
-        let mut value = || attached.or_else(|| args.value());
+        let mut missing = false;
+        let mut value = || {
+            let value = attached.or_else(|| args.value());
+            if value.is_none() {
+                missing = true;
+                let (kind, name) = arg.strip_prefix(b"--").map_or(("switch", arg), |name| ("option", name));
+                eprintln!("error: {kind} `{}' requires a value", String::from_utf8_lossy(name));
+            }
+            value
+        };
         match arg {
             b"--repo" if !plumbing => {
-                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = value() else { return Ok(ExitStatus::Code(129)) };
                 repo = Some(value);
             }
             b"--no-repo" if !plumbing => repo = None,
@@ -133,7 +146,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             }
             b"--no-receive-pack" | b"--no-exec" if !plumbing => opts.receive = None,
             b"--receive-pack" | b"--exec" => {
-                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = value() else { return Ok(ExitStatus::Code(129)) };
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
@@ -172,7 +185,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             b"--no-verify" | b"--verify" if !plumbing => opts.no_verify = arg == b"--no-verify",
             b"--no-recurse-submodules" if !plumbing => opts.recursion = Recursion::No,
             b"--recurse-submodules" if !plumbing => {
-                let Some(mode) = value() else { return Ok(ExitStatus::Usage) };
+                let Some(mode) = value() else { return Ok(ExitStatus::Code(129)) };
                 opts.recursion = if mode == b"only-is-on-demand" {
                     opts.recursion.for_child(true)
                 } else {
@@ -181,15 +194,20 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             }
             b"--no-push-option" => push_options.clear(),
             b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
-                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = value() else { return Ok(ExitStatus::Code(129)) };
                 push_options.push(value);
             }
-            [flag] if flag.is_ascii_graphic() && !matches!(flag, b'h' | b'4' | b'6') => {
+            b"4" | b"--ipv4" if !plumbing => opts.family = Some(Family::V4),
+            b"6" | b"--ipv6" if !plumbing => opts.family = Some(Family::V6),
+            [flag] if flag.is_ascii_graphic() && *flag != b'h' => {
                 eprintln!("error: unknown switch `{}'", char::from(*flag));
                 return crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" });
             }
             _ if plumbing => {
                 if !plumbing::option(&mut opts, arg, value) {
+                    if missing {
+                        return Ok(ExitStatus::Code(129));
+                    }
                     return crate::help::usage_error(b"send-pack");
                 }
             }
@@ -960,7 +978,8 @@ fn push_url<H: HashKind>(
         depth: None,
     };
     let alias = (!opts.plumbing).then_some(remote.name);
-    let peer = transfer::open_push(config, push_dir(ctx), (alias, url), receive, controls, &layout.objects_dir)?;
+    let peer =
+        transfer::open_push(config, push_dir(ctx), (alias, url), receive, opts.family, controls, &layout.objects_dir)?;
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;

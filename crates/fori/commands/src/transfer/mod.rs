@@ -177,6 +177,7 @@ pub(crate) fn open_push(
     cwd: &Path,
     (alias, url): (Option<&[u8]>, &[u8]),
     receive: Option<&OsStr>,
+    family: Option<Family>,
     controls: Controls<'_>,
     objects: &Path,
 ) -> Result<Peer> {
@@ -185,7 +186,8 @@ pub(crate) fn open_push(
         Some(name) => config::vcs_url(config, name, url)?,
         None => None,
     };
-    let (endpoint, ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;
+    let (endpoint, mut ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;
+    ssh.family = family;
     if alias.is_none() && matches!(endpoint, Endpoint::Http | Endpoint::Https | Endpoint::External { .. }) {
         return Err(Error::unsupported("send-pack requires a direct connection"));
     }
@@ -195,7 +197,7 @@ pub(crate) fn open_push(
         if receive.is_some() {
             return Err(Error::unsupported("custom HTTP receive service"));
         }
-        return http::open(config, cwd, (alias, url), version, Some(controls.verbose), None).map(Peer::Wire);
+        return http::open(config, cwd, (alias, url), version, Some(controls.verbose), family).map(Peer::Wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
         if receive.is_some() {
@@ -203,7 +205,7 @@ pub(crate) fn open_push(
         }
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects), version)?;
-        return helper.open(helper::Operation::Push, controls, None);
+        return helper.open(helper::Operation::Push, controls, family);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
