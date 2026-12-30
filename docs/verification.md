@@ -1929,8 +1929,9 @@ from a consumed invalid token at the first failure. Tokens are not a wire
 format. The generic proof uses the reader's result and cursor contract,
 not a trace of arbitrary side effects. It does not establish the real
 closure's field boundaries, validation or auxiliary tables, or compose
-F73–F75 across a complete index image. F77 composes the plain field
-readers with this driver independently of the validation closure.
+F73–F75 across a complete index image. F77 and F78 compose the plain and
+compressed field readers with this driver independently of the validation
+closure.
 
 ### F77 — plain index row boundaries and object association
 
@@ -1957,6 +1958,33 @@ This is a composition of production functions, not verification of the
 ordering, path validity, sparse flags, extension contents or v4. In
 particular, short names are framed by length, not validated for internal
 NULs here. Allocation is assumed to succeed.
+
+### F78 — v4 row boundaries and predecessor chains (same F77 proof root)
+
+`compat/verify/v4_fields.rs` runs `scan::admit` and `scan::collect` with
+`header::read`, `flags::expected` and `compressed::read`. It reuses F77's
+conversion and search witnesses. The input starts at the first row, is at
+most `u32::MAX` bytes long and has a byte-sized object ID width. The count
+and expanded storage budget are arbitrary.
+
+For each completed row the proof relates the object ID and flags to the
+current input, accounts for both header widths, and follows the strip
+varint to the first NUL in the suffix. The next read starts immediately
+after that NUL. The strip count cannot exceed the immediately preceding
+name length, even when the arena contains longer names. Each reconstructed
+name satisfies the declared length rule and the accumulated bytes fit the
+budget. The resulting spans still select every earlier name, including
+empty names and repeated paths. On a read error the proof identifies the
+first failing ordinal and header or compressed field rejection cursor;
+the completed prefix still satisfies the storage invariant.
+
+The scan threads the arena length, not a second vector of bytes. Induction
+shows that the logical concatenation of decoded paths satisfies F75's
+`arena::step` at every successful transition. F75 separately checks the
+actual append under its prefix-copy contract. This does not verify the
+`Layout::read` closure, version selection, native callbacks, initial image
+offset, path validation, stage ordering or extension contents. Allocation
+is assumed to succeed.
 
 ## Properties
 

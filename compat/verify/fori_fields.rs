@@ -1,4 +1,4 @@
-//! F77: plain index field boundaries across the sequential reader.
+//! F77/F78: plain and compressed field boundaries across the sequential reader.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
@@ -22,6 +22,9 @@ mod compressed;
 mod uncompressed;
 #[path = "../../crates/fori/index/src/layout/scan.rs"]
 mod scan;
+#[path = "../../crates/fori/index/src/layout/arena.rs"]
+mod arena;
+mod v4_fields;
 use stat::StatData;
 use vstd::prelude::*;
 verus! {

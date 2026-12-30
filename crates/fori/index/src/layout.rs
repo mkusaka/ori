@@ -270,6 +270,51 @@ fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
 }
 
 #[test]
+fn compressed_scan_keeps_each_stage_id_and_uses_only_the_last_length() -> Result<()> {
+    use fori_core::Sha1;
+
+    let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x05".to_vec();
+    let mut offsets = Vec::new();
+    for (i, (bits, field)) in
+        [(0x1006u16, b"\0dir/aa\0".as_slice()), (0x6006, b"\0\0"), (0x3006, b"\0\0"), (5, b"\x02b\0"), (1, b"\x05z\0")]
+            .into_iter()
+            .enumerate()
+    {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(&[0; 40]);
+        bytes.extend_from_slice(&[i as u8 + 1; Sha1::LEN]);
+        bytes.extend_from_slice(&bits.to_be_bytes());
+        if i == 1 {
+            bytes.extend_from_slice(&[0x40, 0]);
+        }
+        bytes.extend_from_slice(field);
+    }
+    let extension = b"REUC\0\0\0\x01x";
+    bytes.extend_from_slice(extension);
+    let mut data = &bytes[12..];
+    let layout = Layout::read::<Sha1, true, false>(&mut data, &bytes, 5, 4, Timestamp::default(), false)?;
+    assert_eq!(data, extension);
+    assert_eq!(layout.conflicts, [0, 1, 2]);
+    assert_eq!(layout.extended, [1]);
+    assert_eq!(layout.names, b"dir/aadir/aadir/aadir/bz");
+    for (i, path) in [b"dir/aa".as_slice(), b"dir/aa", b"dir/aa", b"dir/b", b"z"].into_iter().enumerate() {
+        let row = layout.rows[i];
+        assert_eq!(row.offset as usize, offsets[i]);
+        let entry = row.entry::<Sha1>(&bytes, row.path(&layout.names)?, false)?;
+        assert_eq!(entry.path, path);
+        assert_eq!(entry.stage, [1, 2, 3, 0, 0][i]);
+        assert_eq!(entry.id.as_bytes(), &[i as u8 + 1; Sha1::LEN]);
+    }
+    // Six fits the earlier stages, but not the immediately preceding name.
+    let strip = offsets[4] + 42 + Sha1::LEN;
+    bytes[strip] = 6;
+    let mut data = &bytes[12..];
+    assert!(Layout::read::<Sha1, true, false>(&mut data, &bytes, 5, 4, Timestamp::default(), false).is_err());
+    assert_eq!(data, &bytes[strip + 1..]);
+    Ok(())
+}
+
+#[test]
 fn scan_stops_at_the_extension_or_the_first_invalid_strip() -> Result<()> {
     use fori_core::Sha1;
 

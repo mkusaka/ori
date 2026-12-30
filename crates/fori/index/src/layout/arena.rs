@@ -14,7 +14,7 @@ verus! {
         if s.len() > 0 { remaining(s.skip(1), acc * 128 + s[0] as int % 128 + 1); }
     }
 
-    proof fn delimiter(s: Seq<u8>)
+    pub(super) proof fn delimiter(s: Seq<u8>)
         requires s.len() <= usize::MAX,
         ensures compressed::first(s, compressed::zero(s)),
         decreases s.len(),

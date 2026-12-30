@@ -94,6 +94,7 @@ INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
 INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
 PLAIN_FIELDS = "compat/verify/fori_fields.rs"
+V4_FIELDS = "compat/verify/v4_fields.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
 INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
@@ -1593,6 +1594,16 @@ PROOFS = [
         ("read", PLAIN_FIELDS, "Ok((i, size, h.id, h.bits, path))", "Ok((i, size, path, h.bits, h.id))", "postcondition not satisfied"),
         ("lookup", PLAIN_FIELDS, "let offset = (at + header) as u32;", "let offset = header as u32;", "assertion failed"),
         ("lookup", PLAIN_FIELDS, "let length = row.4.len() as u32;", "let length = flags::expected(row.3) as u32;", "assertion failed"),
+        ("collect", LAYOUT_SCAN, "previous = Some(row);", "if previous.is_none() { previous = Some(row); }", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_COMPRESSED, "previous.checked_sub(strip)", "used.checked_sub(strip)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = suffix;", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "keep, suffix.len(), limit)", "keep, suffix.len(), used)", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits: bits & 0xbfff, extra", "postcondition not satisfied"),
+        ("read", V4_FIELDS, "Some(row) => row.len, None => 0", "Some(row) => row.start, None => 0", "postcondition not satisfied"),
+        ("read", V4_FIELDS, "c.used += parts.len;", "c.used = parts.len;", "postcondition not satisfied"),
+        ("read", V4_FIELDS, "let expected = flags::expected(h.bits);", "let expected = flags::expected(h.extra);", "postcondition not satisfied"),
+        ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field: c.data, start, len: parts.len", "postcondition not satisfied"),
+        ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field, start: c.used, len: parts.len", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
