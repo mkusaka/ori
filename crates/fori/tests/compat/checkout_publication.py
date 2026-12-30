@@ -189,11 +189,12 @@ def index_stdin_preflight(base, trace):
 
 
 def index_inputs(base, trace, kind):
-    table = kind in ('aliases', 'partial', 'stdin', 'collapsed')
+    table = kind in ('aliases', 'partial', 'stdin', 'collapsed', 'stage-refresh')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
            'full': 'checkout-index -afu', 'collapsed': 'checkout-index -afu',
            'stage': 'checkout-index -f --stage=2 -- one two', 'stdin': 'checkout-index -fuz --stdin',
+           'stage-refresh': 'checkout-index -fu --stage 2 -- one two',
            'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
     if kind in ('full', 'collapsed'):
         (seed.root/'outside').mkdir()
@@ -207,8 +208,13 @@ def index_inputs(base, trace, kind):
         oid = seed.oid(':one')
         seed.git('update-index --force-remove one two')
         seed.git('update-index --index-info', f'100644 {oid} 2\tone\n100644 {oid} 2\ttwo\n'.encode())
+    if kind == 'stage-refresh':
+        rows = [f'100644 {seed.oid(":" + name)} {stage}\t{name}\n'.encode()
+                for name in ('one', 'two') for stage in (1, 2, 3)]
+        seed.git('update-index --force-remove one two')
+        seed.git('update-index --index-info', b''.join(rows))
     args = argv(FORI, cmd)
-    links = kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed')
+    links = kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed', 'stage-refresh')
     data = b'two\0one\0' if kind == 'stdin' else b''
 
     def prepare(key):
@@ -231,6 +237,11 @@ def index_inputs(base, trace, kind):
     p, sites = io_errors.run(trace, control.base, control.root, args, control.env, data, None, 'checkout-index')
     check(p.returncode == int(kind == 'partial') and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
     check([x.read_bytes() for x in outputs] == [b'one\n', b'one\n' if kind == 'stage' else b'two\n'], cmd)
+    if kind == 'stage-refresh':
+        check(control.git('ls-files -u') == b''.join(rows).rstrip(), cmd)
+        sizes = [int(line.split()[1]) for line in control.git('ls-files --debug').splitlines()
+                 if line.startswith(b'  size:')]
+        check(sizes == [0, 4, 0, 0, 4, 0], sizes)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
     check((first[2], second[2]) == ('0', '1'), sites)
     targets = [(second, errno.EIO), (next(s for s in sites if s[0] == 'write' and s[2] == 'one'), errno.ENOSPC),
@@ -238,6 +249,9 @@ def index_inputs(base, trace, kind):
     if links:
         targets.extend([(second, errno.ENOSPC),
                         (next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'), errno.EIO)])
+    if kind == 'stage-refresh':
+        targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), error)
+                       for op, error in (('write', errno.ENOSPC), ('close', errno.EIO)))
     if kind == 'partial':
         targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), errno.EIO)
                        for op in ('close', 'unlink'))
@@ -2064,7 +2078,7 @@ if __name__ == '__main__':
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
         index_stdin_preflight(root/'stdin-preflight', trace)
-        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore', 'stdin', 'full', 'collapsed'):
+        for kind in ('aliases', 'plain', 'stage', 'stage-refresh', 'partial', 'restore', 'stdin', 'full', 'collapsed'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for update in (False, True):

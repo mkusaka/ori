@@ -31,7 +31,8 @@ struct Options<'a> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut literal = false;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let arg = arg.as_bytes();
         match arg {
             _ if literal => opts.paths.push(arg),
@@ -44,9 +45,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-stdin" => opts.stdin = false,
             b"--no-create" => opts.existing = true,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
-            b"--stage=1" => opts.stage = 1,
-            b"--stage=2" => opts.stage = 2,
-            b"--stage=3" => opts.stage = 3,
+            b"--stage" => {
+                let Some(value) = args.next() else {
+                    eprintln!("error: option `stage' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.stage = stage(value.as_bytes())?;
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--stage=") => opts.stage = stage(value)?,
             [b'-', flags @ ..] if !flags.is_empty() => {
                 for flag in flags {
                     match flag {
@@ -72,12 +78,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.stdin && opts.all {
         return Err(Error::invalid("git checkout-index: don't mix '--all' and '--stdin'"));
     }
-    if opts.stage != 0 && opts.update {
-        return Err(Error::unsupported("checkout-index refresh of conflict stages"));
-    }
     match ctx.repo.layout.format {
         Format::Sha1 => checkout::<Sha1>(ctx, opts),
         Format::Sha256 => checkout::<Sha256>(ctx, opts),
+    }
+}
+
+fn stage(value: &[u8]) -> Result<u8> {
+    // Git's option_parse_stage checks the first byte for numbered stages.
+    match value {
+        [digit @ b'1'..=b'3', ..] => Ok(digit - b'0'),
+        b"all" => Err(Error::unsupported("checkout-index temporary output")),
+        _ => Err(Error::invalid("stage should be between 1 and 3 or all")),
     }
 }
 
@@ -225,7 +237,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let base = &snapshot;
     // Only paths already present before checkout lose their skip bit. This
     // includes unselected paths, but not new --ignore-skip-worktree-bits outputs.
-    let mut present = std::collections::BTreeMap::new();
+    let mut restage = std::collections::BTreeMap::new();
     if opts.update && probe {
         use fori_core::Reason;
         use std::io::ErrorKind;
@@ -237,7 +249,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
             match inspect(RepoPath::new(entry.path)?) {
                 Ok(Some(_)) => {
-                    present.insert(entry.path, entry);
+                    restage.insert(entry.path, entry);
                 }
                 Ok(None) => (),
                 // A file blocking a skipped subtree isn't a materialized child.
@@ -251,7 +263,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         Ok(entry.mode != 0o040000
             && (opts.ignore_skip
                 || !entry.flags.skip_worktree
-                || present.contains_key(entry.path)
+                || restage.contains_key(entry.path)
                 || (!opts.update && probe && tree.stat(RepoPath::new(entry.path)?)?.is_some())))
     };
     let mut entries = Vec::new();
@@ -373,6 +385,11 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                 Disk::Modified
             }
         };
+        // Refresh addresses stage zero. Keep the selected conflict row so a
+        // stat update cannot resolve it or disturb the other stages.
+        if opts.update && entry.stage != 0 {
+            restage.insert(entry.path, entry);
+        }
         let target = Some(Item { id: entry.id, mode: entry.mode });
         paths.push(PathState { path, trees: Trees::One, index: target, target, disk });
     }
@@ -438,19 +455,19 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         if publish {
             let mut updates = Updates::for_image(base);
             updates.force_write = true;
-            // Stage is needed for the flag change, but no tree object changed.
+            // Neither flag changes nor conflict stat updates change tree objects.
             let cache =
-                if !expand && !present.is_empty() { base.index.extension(b"TREE").map(<[u8]>::to_vec) } else { None };
-            let clear_skip = |entry: fori_index::Entry<'_, H>, stat| {
+                if !expand && !restage.is_empty() { base.index.extension(b"TREE").map(<[u8]>::to_vec) } else { None };
+            let refresh = |entry: fori_index::Entry<'_, H>, stat| {
                 let flags = fori_index::Flags { skip_worktree: false, ..entry.flags };
-                Action::Stage(0, entry.id, entry.mode, stat, flags)
+                Action::Stage(entry.stage, entry.id, entry.mode, stat, flags)
             };
             for ((path, _), &stat) in plan.files.iter().zip(&stats) {
-                let action = present.remove(path.as_bytes()).map_or(Action::Refresh(stat), |e| clear_skip(e, stat));
+                let action = restage.remove(path.as_bytes()).map_or(Action::Refresh(stat), |e| refresh(e, stat));
                 updates.push(path.as_bytes(), action);
             }
-            for (path, entry) in present {
-                updates.push(path, clear_skip(entry, entry.stat));
+            for (path, entry) in restage {
+                updates.push(path, refresh(entry, entry.stat));
             }
             held.bind(snapshot).and_then(|lock| lock.check(ctx, updates)).and_then(|mut checked| {
                 if expand && let Some((rules, _)) = &rules {

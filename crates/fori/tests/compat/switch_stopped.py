@@ -208,6 +208,62 @@ def guarded_read_tree(base, trace):
             r.git('fsck --strict')
 
 
+def index_stage_refresh(base, trace):
+    for table in (False, True):
+        for case in ('early', 'late', 'same'):
+            r = Repo(base/str(table)/case, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            index = r.dot/'index'
+            resolved = index.read_bytes()
+            one, two = r.root/'one', r.root/'two'
+            ours, theirs = r.oid(':one'), r.oid(':two')
+            r.git('update-index --force-remove one two')
+            rows = b''.join(f'100644 {oid} {stage}\t{name}\n'.encode()
+                            for name in ('one', 'two') for stage, oid in ((2, ours), (3, theirs)))
+            r.git('update-index --index-info', rows)
+            before = index.read_bytes()
+            for path in (one, two):
+                path.write_bytes(b'unsaved edits\n')
+            originals = one.stat(), two.stat()
+            receipt = []
+            success = case == 'same'
+
+            def edit():
+                check(index.read_bytes() == before, case)
+                if case == 'early':
+                    check(one.read_bytes() == two.read_bytes() == b'unsaved edits\n', case)
+                else:
+                    check(one.read_bytes() == b'two\n' and not two.exists(), case)
+                    check(len(list(r.dot.glob('.fori-stage-*/*'))) == 2, case)
+                if not success:
+                    peer = r.dot/'replacement'
+                    peer.write_bytes(resolved if case == 'late' else before)
+                    peer.replace(index)
+                receipt.append((index.stat(), index.read_bytes()))
+
+            gate = 'after-create index.lock' if case == 'early' else 'create two'
+            status = r.overlap('checkout-index -afu --stage=3', gate, 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(success, True))
+            check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+            (peer, image), = receipt
+            if success:
+                check(one.read_bytes() == two.read_bytes() == b'two\n', case)
+                check(index.read_bytes() != before and r.git('ls-files -u') == rows.rstrip(), case)
+            else:
+                check(b'index changed' in r.gated_stderr, r.gated_stderr)
+                check(os.path.samestat(peer, index.stat()) and index.read_bytes() == image, case)
+                for slot, (path, st) in enumerate(zip((one, two), originals)):
+                    if case == 'late':
+                        # A different installed index forbids automatic rollback.
+                        saved, = r.dot.glob(f'.fori-stage-*/{slot}')
+                        check(os.fsencode(saved) in r.gated_stderr and path.read_bytes() == b'two\n', r.gated_stderr)
+                        path = saved
+                    check(os.path.samestat(st, path.stat()) and path.read_bytes() == b'unsaved edits\n', case)
+            if case != 'late':
+                check(not list(r.dot.glob('.fori-stage-*')), case)
+            check(not (r.dot/'index.lock').exists(), case)
+            r.git('fsck --strict')
+
+
 def index_sparse_refresh(base, trace):
     for collapsed in (False, True):
         flag = '--sparse-index' if collapsed else '--no-sparse-index'
@@ -853,6 +909,8 @@ def main():
         print('Three-tree checkout kept late edits and additions')
         guarded_read_tree(root/'guarded-read', trace)
         print('One-tree updates kept peer index and HEAD changes before planning and under reservation')
+        index_stage_refresh(root/'index-stage-refresh', trace)
+        print('Conflict stage refresh preserved peer indexes and unsaved files under reservation')
         index_sparse_refresh(root/'index-sparse-refresh', trace)
         print('Sparse checkout-index refresh preserved peer settings and local files')
         read_tree_publication(root/'read-publication', trace)

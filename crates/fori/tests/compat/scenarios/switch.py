@@ -512,6 +512,72 @@ def index_stdin_stage(r):
     yield step('checkout-index', '--stdin', '-q', data=b'other\n')
 
 
+def index_stage_refresh(r, case):
+    seed(r)
+    names = ('left', 'right')
+    bodies = (b'base\n', b'ours longer\n', b'theirs\n')
+    ids = [r.setup('hash-object', '-w', '--stdin', data=body).strip() for body in bodies]
+    rows = [b'100644 ' + oid + f' {stage}\t{name}\n'.encode()
+            for name in names for stage, oid in enumerate(ids, 1)]
+    r.setup('update-index', '--index-info', data=b''.join(rows))
+    r.setup('update-index', '--index-version=4')
+    r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>trace\n').chmod(0o755)
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    trace = r.root / 'trace'
+    if case == 'blocked':
+        r.write('left', b'local\n')
+    args, data, stage, count = {
+        'base': (['-u', '--stage=1', 'left'], b'', 1, 1),
+        'all': (['-au', '--stage', '2'], b'', 2, 2),
+        'stdin': (['-uz', '--stdin', '--stage=3'], b'right\0left\0', 3, 2),
+        'repeat': (['-u', '--stage=1', '--stage', '3', 'left'], b'', 3, 1),
+        'prefix-digit': (['-u', '--stage=2suffix', 'left'], b'', 2, 1),
+        'partial': (['-fu', '--stage=1', 'left', 'missing'], b'', 1, 1),
+        'blocked': (['-u', '--stage=2', 'left'], b'', 2, 0),
+        'missing': (['-fu', 'left', '--stage'], b'', None, 0),
+        'invalid': (['-fu', 'left', '--stage=0'], b'', None, 0),
+    }[case]
+    yield step('checkout-index', *args, data=data)
+    published = count and case != 'partial'
+    assert r.setup('ls-files', '-u').splitlines(keepends=True) == rows
+    assert r.setup('ls-files', '--resolve-undo') == b''
+    if published:
+        assert trace.read_bytes() == b'0 0\n'
+    else:
+        assert not trace.exists() and index.read_bytes() == before
+    for i, name in enumerate(names):
+        path = r.root / name
+        if i < count:
+            assert path.read_bytes() == bodies[stage - 1]
+        elif case == 'blocked' and not i:
+            assert path.read_bytes() == b'local\n'
+        else:
+            assert not path.exists()
+        sizes = [int(line.split()[1]) for line in r.setup('ls-files', '--debug', name).splitlines()
+                 if line.startswith(b'  size:')]
+        assert sizes == [len(body) if published and i < count and n == stage else 0
+                         for n, body in enumerate(bodies, 1)], sizes
+
+
+def index_stage_cycle(r):
+    seed(r)
+    data = [b'first\n', b'second\n', b'third\n']
+    rows = [b'100644 ' + r.setup('hash-object', '-w', '--stdin', data=body).strip()
+            + f' {stage}\tconflict\n'.encode() for stage, body in enumerate(data, 1)]
+    r.setup('update-index', '--index-info', data=b''.join(rows))
+    cached = {}
+    for stage in (2, 3, 1):
+        yield step('checkout-index', '-fu', '--stage', str(stage), 'conflict')
+        assert (r.root / 'conflict').read_bytes() == data[stage - 1]
+        assert r.setup('ls-files', '-u') == b''.join(rows)
+        debug = r.setup('ls-files', '--debug', 'conflict').split(b'conflict\n')[1:]
+        for n, prior in cached.items():
+            assert debug[n - 1] == prior
+        cached[stage] = debug[stage - 1]
+        assert b'  size: %d\t' % len(data[stage - 1]) in cached[stage]
+
+
 def index_force_links(r):
     seed(r)
     r.write('b', b'second\n')
@@ -5057,7 +5123,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout-index.stdin-full': index_stdin_sparse(False), 'checkout-index.stdin-collapsed': index_stdin_sparse(True),
          'checkout-index.force-links': index_force_links, 'checkout-index.force-partial': index_force_partial,
          'restore.link-aliases': restore_link_aliases,
-         'checkout-index.refresh': index_refresh, 'restore.paths': restore,
+         'checkout-index.refresh': index_refresh, 'checkout-index.stage-cycle': index_stage_cycle,
+         **{'checkout-index.stage-' + case: lambda r, case=case: index_stage_refresh(r, case)
+            for case in ('base', 'all', 'stdin', 'repeat', 'prefix-digit', 'partial', 'blocked', 'missing', 'invalid')},
+         'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
          'read-tree.unborn-untracked': read_tree_unborn,
