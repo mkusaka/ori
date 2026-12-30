@@ -418,13 +418,33 @@ def check_final(r, writer, initial, clean, algorithm, result, site, tip, index, 
         return
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
-    bases = parts(initial)
     driver = writer == 'merge-driver'
     tree = r.oid('AUTO_MERGE')
     if (r.oid() != tip or r.oid('ORIG_HEAD') != tip or r.oid('keep-tip') != tip
             or r.git('symbolic-ref HEAD') != b'refs/heads/main' or (r.dot/'index').read_bytes() != index
             or any(line.startswith(b'warning: HEAD was updated') for line in result.stderr.splitlines())):
         raise RuntimeError('unexpected pending merge publication')
+    split = merge_stack(r, initial, clean, tip, tree, driver)
+    required = failed_merge_files(initial, clean)
+    if driver:
+        import state
+        # Moving the same preimage back can change ctime. Interpret the exact original index against it.
+        required['repo/two'] = initial['repo/two']
+        required['repo/.git/index'] = initial['repo/.git/index'][0], state.index(index, r.root, algorithm)
+    else:
+        if 'repo/three' in initial:
+            raise RuntimeError('unexpected preexisting merge output')
+        if clean['repo/three'][1] != b'three\n' or r.git('ls-files --stage -- three'):
+            raise RuntimeError('expected the side addition outside the original index')
+        required['repo/.git/index'] = initial['repo/.git/index']
+    check_maintenance(r, writer, required, algorithm, before, split)
+    detail = 'original index and two; no merge markers' if driver else 'original index; untracked three; no merge markers'
+    print('verified failed merge publication', site, tree, detail, flush=True)
+    return before
+
+
+def merge_stack(r, initial, clean, tip, tree, driver):
+    bases = parts(initial)
     header = {key: bases[0][key] for key in ('version', 'width')}
     orig, auto = ('ref', b'ORIG_HEAD'), ('ref', b'AUTO_MERGE')
     if driver:
@@ -443,30 +463,17 @@ def check_final(r, writer, initial, clean, algorithm, result, site, tip, index, 
         combined = [base, header | {'range': (10, 11), orig: (0, 1, (tip,)), auto: (1, 1, (tree,))}]
     if assemble(initial, combined) != members(clean):
         raise RuntimeError('unexpected uninterrupted merge stack')
-    split = assemble(initial, [*bases, header | {'range': (10, 10), orig: (0, 1, (tip,))},
-                               header | {'range': (11, 11), auto: (0, 1, (tree,))}])
-    # The strategy failed after checkout. A hard reset restores tracked files,
-    # but an addition absent from the original index remains untracked.
+    return assemble(initial, [*bases, header | {'range': (10, 10), orig: (0, 1, (tip,))},
+                              header | {'range': (11, 11), auto: (0, 1, (tree,))}])
+
+
+def failed_merge_files(initial, clean):
     required = clean.copy()
     for name in ('repo/.git/MERGE_HEAD', 'repo/.git/MERGE_MODE', 'repo/.git/MERGE_MSG'):
         if name in initial:
             raise RuntimeError(('unexpected preexisting merge output', name))
         del required[name]
-    if driver:
-        import state
-        # Moving the same preimage back can change ctime. Interpret the exact original index against it.
-        required['repo/two'] = initial['repo/two']
-        required['repo/.git/index'] = initial['repo/.git/index'][0], state.index(index, r.root, algorithm)
-    else:
-        if 'repo/three' in initial:
-            raise RuntimeError('unexpected preexisting merge output')
-        if clean['repo/three'][1] != b'three\n' or r.git('ls-files --stage -- three'):
-            raise RuntimeError('expected the side addition outside the original index')
-        required['repo/.git/index'] = initial['repo/.git/index']
-    check_maintenance(r, writer, required, algorithm, before, split)
-    detail = 'original index and two; no merge markers' if driver else 'original index; untracked three; no merge markers'
-    print('verified failed merge publication', site, tree, detail, flush=True)
-    return before
+    return required
 
 
 def maintenance(r, writer, clean, algorithm, old, new):

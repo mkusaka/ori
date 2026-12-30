@@ -563,6 +563,12 @@ def check_pop_compaction():
     assert not writers.uncompacted_pop(expected, actual)
 
 
+def build_control(base):
+    exe = base/'control'
+    subprocess.run(['cc', '-x', 'c', '-', '-o', exe], input=CONTROL.encode(), check=True)
+    return exe
+
+
 def controls(trace, base):
     log = base/'migration-sites'
     paths = ('Ya3q8x/HEAD', 'b92Dc0/HEAD', 'Ya3q8x/refs/heads', '123-4/HEAD', 'foreign/HEAD')
@@ -570,8 +576,7 @@ def controls(trace, base):
     expected = ('XXXXXX/HEAD', 'XXXXXX/HEAD', 'XXXXXX/refs/heads', '#/HEAD', 'foreign/HEAD')
     if list(sites(log, base)) != [('write', n, '.git/ref_migration.' + p) for n, p in enumerate(expected, 1)]:
         raise RuntimeError('lost migration path or ordinal')
-    exe = base/'control'
-    subprocess.run(['cc', '-x', 'c', '-', '-o', exe], input=CONTROL.encode(), check=True)
+    exe = build_control(base)
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)/'repo'
         for path in PUSH_CLOSE:

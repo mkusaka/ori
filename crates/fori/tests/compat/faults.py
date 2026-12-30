@@ -1125,13 +1125,16 @@ def effects(opts):
     # overlap binds its default executable when defining Repo.run.
     os.environ['FORI_GIT'] = str(opts.upstream)
     if opts.io_errors:
-        recovery = 0
-        if 'gc-full' in opts.effects and opts.kind.endswith('-reftable') and opts.fori != opts.upstream:
-            # Keep ordinary failures and their exact site receipts even if the supplement fails.
-            script = Path(__file__).with_name('gc_recovery.py')
-            recovery = subprocess.run([sys.executable, '-Bu', script, opts.kind],
-                                      env=dict(os.environ, FORI=str(opts.fori))).returncode
-        return io_errors.effects(opts, effect_trial) or int(bool(recovery))
+        recovery_failed = False
+        if opts.kind.endswith('-reftable') and opts.fori != opts.upstream:
+            # Keep ordinary failures and their exact site receipts even if a supplement fails.
+            for writer, name in (('gc-full', 'gc_recovery.py'), ('merge-driver', 'driver_recovery.py')):
+                if writer in opts.effects:
+                    script = Path(__file__).with_name(name)
+                    result = subprocess.run([sys.executable, '-Bu', script, opts.kind],
+                                            env=dict(os.environ, FORI=str(opts.fori)))
+                    recovery_failed |= result.returncode != 0
+        return io_errors.effects(opts, effect_trial) or int(recovery_failed)
     migration_close_control()
     failures = planned = recovered = 0
     trials = [(w, k) for w in opts.effects for k in (KINDS if w == 'refs-migrate' else [None])]

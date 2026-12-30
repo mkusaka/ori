@@ -91,6 +91,12 @@ Before the ordinary `gc-full` trials, the native reftable run prints separate `G
 
 The 36 one-shot stops cover expiry writes 8–23 and server information writes 29–30 with EIO and ENOSPC. Require status 128, the exact interrupted edit or output, and the predicted expiry prefix before any recovery. For each independently interrupted input, compare both clients' `pack-refs --auto` and next GC on separate copies. The six private trials cover writes 27–28 with both errors and persistent ENOSPC. An inode witness identifies the pack pin before index publication; there is no paired write. Check the unchanged source objects, empty pack directory, surviving peer lock and both recovery paths. Only disposable tests run another GC.
 
+## Check full-disk merge-driver recovery
+
+Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects merge-driver` here and repeat for `sha256-reftable`. Before the ordinary baselines, require three `Driver recovery preserved output` pairs and `Driver recovery counts preserved 3` per hash. These are **not equality receipts**. Compare the ordinary failures independently, including the persistent ENOSPC writes at native 17, 18 and 19. A missing ordinary target is not a pass.
+
+The fixture starts clean. Each client must hit the paired final compaction write, exit 128 and preserve the original index, the input in `HEAD` and the resolution in `AUTO_MERGE`. The native worktree must retain the complete driver output. Check both maintenance clients on separate copies, then compare both clients' refused retries from copies of **each** interrupted repository with its own original retry. Require the same files, refs, ordered logs and physical tables for the same input. This is not a test of pre-existing edits or advice to retry a real merge.
+
 ## Check the reftable publication boundary
 
 Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients. For each hash, require `PASS compaction boundary` from Git (26 late injections) and fori (23). Setting both clients to Git runs the oracle alone. The clients write and install tables differently, so check their own schedules, not matching syscall numbers.
