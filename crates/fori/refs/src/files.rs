@@ -32,6 +32,48 @@ pub(crate) fn os(bytes: &[u8]) -> Result<&OsStr> {
     }
 }
 
+// Compare a directory's children without first joining each leaf to the root.
+// A partial final component can match siblings as well as a whole directory.
+fn child_prefix<'a>(dir: &[u8], prefix: &'a [u8]) -> Option<&'a [u8]> {
+    if dir.starts_with(prefix) {
+        Some(b"")
+    } else {
+        prefix.strip_prefix(dir)?.strip_prefix(std::path::MAIN_SEPARATOR_STR.as_bytes())
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn child_prefix_matches_full_path_tests_at_every_byte_boundary() {
+    let paths: &[&[u8]] = &[
+        b"refs",
+        b"refs/heads",
+        b"refs/heads/topic",
+        b"refs/heads/topic/sub",
+        b"refs/heads/topic-2",
+        b"refs/replace",
+        b"refs/replacements",
+        b"refs/\xff",
+    ];
+    for &dir in paths {
+        for leaf in [b"heads".as_slice(), b"topic", b"topic-2", b"sub", b"replace", b"\xff"] {
+            let joined = [dir, b"/", leaf].concat();
+            for path in paths.iter().copied().chain([joined.as_slice()]) {
+                let longer = [path, b"/next"].concat();
+                for end in 0..=longer.len() {
+                    let prefix = &longer[..end];
+                    let wanted = child_prefix(dir, prefix);
+                    assert_eq!(wanted.is_some_and(|p| leaf.starts_with(p)), joined.starts_with(prefix));
+                    assert_eq!(
+                        wanted.is_some_and(|p| leaf.starts_with(p) || p.starts_with(leaf)),
+                        joined.starts_with(prefix) || prefix.starts_with(&joined),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn missing(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
@@ -258,36 +300,43 @@ impl<H: HashKind> Files<H> {
     ) -> Result<()> {
         let root = if current { &self.git } else { &self.common };
         let mut dirs = vec![root.join("refs")];
+        let mut path = PathBuf::new();
         while let Some(dir) = dirs.pop() {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e) if missing(&e) => continue,
                 Err(e) => return Err(Error::io("list references", dir, e)),
             };
+            let relative = dir.strip_prefix(root).map_err(|_| Error::invalid("invalid reference path"))?;
+            let wanted = child_prefix(relative.as_os_str().as_encoded_bytes(), prefix);
+            // Still drain the iterator for errors even when no child can match.
             for item in entries {
                 let entry = item.map_err(|e| Error::io("list references", &dir, e))?;
-                let path = entry.path();
-                let relative = path.strip_prefix(root).map_err(|_| Error::invalid("invalid reference path"))?;
-                let bytes = relative.as_os_str().as_encoded_bytes();
-                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                let Some(wanted) = wanted else { continue };
+                let leaf = entry.file_name();
+                let name = leaf.as_encoded_bytes();
+                let matches = name.starts_with(wanted);
+                if name.starts_with(b".") || (!matches && !wanted.starts_with(name)) {
                     continue;
                 }
-                if !bytes.starts_with(prefix) && !prefix.starts_with(bytes) {
+                let kind = entry.file_type().map_err(|e| Error::io("inspect reference", entry.path(), e))?;
+                if kind.is_dir() {
+                    dirs.push(dir.join(leaf));
                     continue;
                 }
-                let kind = entry.file_type().map_err(|e| Error::io("inspect reference", &path, e))?;
+                path.clear();
+                path.push(&dir);
+                path.push(&leaf);
                 // The directory iterator follows links for classification; direct lookup
                 // still interprets a normalized refs/... link even if it dangles on disk.
                 if !names_only && kind.is_symlink() && !path.is_file() {
                     continue;
                 }
-                if kind.is_dir() {
-                    dirs.push(path);
+                if !matches {
                     continue;
                 }
-                if !bytes.starts_with(prefix) {
-                    continue;
-                }
+                let relative = path.strip_prefix(root).map_err(|_| Error::invalid("invalid reference path"))?;
+                let bytes = relative.as_os_str().as_encoded_bytes();
                 let Ok(name) = RefName::qualified(bytes) else {
                     if !bytes.ends_with(b".lock") && kind.is_file() {
                         emit(bytes, None);
