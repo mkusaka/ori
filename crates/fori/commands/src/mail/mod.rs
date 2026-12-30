@@ -6,10 +6,10 @@ pub(crate) use mime::latin1;
 mod split;
 
 pub(crate) fn mailinfo(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    info::run(&ctx.repo.config, &ctx.cwd, ctx.out, args)
+    info::run(Some(&ctx.repo), &ctx.repo.config, &ctx.cwd, ctx.out, args)
 }
 pub(crate) fn info_standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    info::run(&ctx.config, &ctx.cwd, ctx.out, args)
+    info::run(None, &ctx.config, &ctx.cwd, ctx.out, args)
 }
 mod trailers;
 pub(crate) use trailers::{
@@ -17,10 +17,10 @@ pub(crate) use trailers::{
 };
 
 pub(crate) fn mailsplit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    split::run(&ctx.cwd, ctx.out, args)
+    split::run(Some(&ctx.repo), &ctx.cwd, ctx.out, args)
 }
 pub(crate) fn split_standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    split::run(&ctx.cwd, ctx.out, args)
+    split::run(None, &ctx.cwd, ctx.out, args)
 }
 
 use crate::{Context, ExitStatus, Standalone};

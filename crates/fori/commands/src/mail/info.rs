@@ -1,5 +1,5 @@
 use super::mime;
-use crate::{ExitStatus, output_error};
+use crate::{ExitStatus, diff_tree::Destination, output_error};
 use fori_core::{Error, Result};
 use fori_repo::Config;
 use std::{
@@ -477,7 +477,13 @@ impl Mail {
         Ok(mail)
     }
 }
-pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run(
+    repo: Option<&fori_repo::Repository>,
+    config: &Config,
+    cwd: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+) -> Result<ExitStatus> {
     let mut opts = Options::configured(config)?;
     let mut explicit = None;
     let mut paths = Vec::new();
@@ -517,15 +523,24 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     if !opts.no_convert && !opts.latin1 {
         mime::charset(explicit.or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"utf-8"))?;
     }
+    let prepare =
+        |name: &OsString| (name != "/dev/null").then(|| Destination::for_repo(repo, cwd, name.as_bytes())).transpose();
+    let message = prepare(message)?;
+    let diff = prepare(patch)?;
+    if let (Some(a), Some(b)) = (&message, &diff) {
+        a.distinct(b)?;
+    }
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read mail", "stdin", e))?;
     let mail = Mail::parse(&input, &opts)?;
-    for (path, body) in [(message, mail.message), (patch, mail.patch)] {
-        let path = cwd.join(path);
-        let mut file = std::fs::File::create(&path).map_err(|e| Error::io("create mail", &path, e))?;
-        file.write_all(&body).and_then(|()| fori_core::close(file)).map_err(|e| Error::io("write mail", path, e))?;
+    match (message, diff) {
+        (Some(a), Some(b)) => a.publish_pair(&mail.message, &b, &mail.patch)?,
+        (Some(a), None) => a.publish(&mail.message)?,
+        (None, Some(b)) => b.publish(&mail.patch)?,
+        (None, None) => (),
     }
     if input.trim_ascii().is_empty() {
+        eprintln!("error: empty patch: '{}'", patch.to_string_lossy());
         return Ok(ExitStatus::Failure);
     }
     out.write_all(&mail.metadata).map_err(output_error)?;

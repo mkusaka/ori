@@ -1946,6 +1946,55 @@ def mailinfo(r):
                                                b'Content-Type: text/plain\n\nbody\n---\n+patch\n--MiX--\n'))
 
 
+def mailinfo_outputs(r):
+    data = b'Subject: [PATCH] example\n\nbody\n---\n+patch\n'
+    r.write('left/message', b'prior message').chmod(0o755)
+    r.write('right/patch', b'prior patch')
+    yield step('mailinfo', 'left/message', 'right/patch', data=data)
+    yield step('mailinfo', 'left/message', 'right/patch', data=b'Subject: next\n\ntext only\n')
+
+
+def mailinfo_empty(r):
+    r.write('msg', b'old message')
+    r.write('patch', b'old patch')
+    yield step('mailinfo', 'msg', 'patch', data=b'')
+    yield step('mailinfo', 'msg', 'patch', data=b' \t\r\n')
+
+
+def mailinfo_discard(r):
+    data = b'From: A <a@example.org>\nSubject: [PATCH] discard\n\nbody\n---\n+patch\n'
+    yield step('mailinfo', '/dev/null', '/dev/null', data=data)
+    yield step('mailinfo', '/dev/null', 'patch', data=data)
+    yield step('mailinfo', 'message', '/dev/null', data=data)
+
+
+def mailsplit_collision(r):
+    letter = b'From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n'
+    r.write('out/0002', b'prior letter')
+    yield step('mailsplit', '-oout', data=letter * 2)
+    yield step('mailsplit', '-oout/', '--', '-', data=letter)
+    yield step('mailsplit', '-f2', '-oout', data=letter)
+
+
+def mailsplit_missing(r):
+    r.write('box', b'From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n')
+    r.write('out/keep', b'prior')
+    yield step('mailsplit', '-oout', 'box', 'absent')
+    yield step('mailsplit', '-omissing', data=b'')
+    yield step('mailsplit', '-omissing', 'box')
+    r.write('empty', b'')
+    yield step('mailsplit', 'empty', 'out')
+
+
+def mailsplit_numbering(r):
+    r.write('out/keep', b'prior')
+    data = b'From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n'
+    for flags in ((), ('-d2', 'out'), ('-d10', 'out'), ('-oout', '-'), ('--bad',), ('a', 'b', 'out')):
+        yield step('mailsplit', *flags, data=data)
+    yield step('mailsplit', '-d+3', '-oout', data=data)
+    yield step('mailsplit', '-d5more', '-f9', '-oout', data=data)
+
+
 def mailsplit(r):
     r.write('messages/keep', b'')
     line = b'From ' + b'0'*40 + b' Mon Sep 17 00:00:00 2001\r\n'
@@ -3282,6 +3331,12 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
+         'patches.mailinfo-outputs': mailinfo_outputs,
+         'patches.mailinfo-empty': mailinfo_empty,
+         'patches.mailinfo-discard': mailinfo_discard,
+         'patches.mailsplit-collision': mailsplit_collision,
+         'patches.mailsplit-missing': mailsplit_missing,
+         'patches.mailsplit-numbering': mailsplit_numbering,
          'patches.am-link-series': am_link_series,
          'patches.am-link-copy': am_link_copy,
          'patches.am-link-occupied': am_link_occupied,
