@@ -45,6 +45,7 @@ impl<H: HashKind> Reftable<H> {
 enum Mode {
     Manual,
     Automatic,
+    Required,
     NoWork,
 }
 
@@ -58,7 +59,8 @@ pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Outcome {
         return Outcome { result: Ok(()), finished: true };
     }
     let mut mode = Mode::Automatic;
-    let result = automatic(dir, compact_prefix::<H>(dir, true, settings, None, &mut mode));
+    let result = compact_prefix::<H>(dir, true, settings, None, &mut mode);
+    let result = automatic(dir, result, &mode);
     // Git finishes without a list lock when no segment is due. A failure
     // closing our extra guard must still be reported, but cannot veto the hook.
     Outcome { finished: result.is_ok() || matches!(mode, Mode::NoWork), result }
@@ -66,7 +68,7 @@ pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Outcome {
 
 // The transaction is already visible. Contention or a superseded segment
 // can wait for the next writer, but a failed publication must be reported.
-fn automatic(dir: &Path, result: Result<()>) -> Result<()> {
+fn automatic(dir: &Path, result: Result<()>, mode: &Mode) -> Result<()> {
     let Err(error) = result else { return Ok(()) };
     if matches!(error.reason(), fori_core::Reason::Locked(_)) {
         return Ok(());
@@ -77,7 +79,11 @@ fn automatic(dir: &Path, result: Result<()>) -> Result<()> {
         "warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n\
          hint: after correcting the error, run 'pack-refs --auto' for stack {dir:?}; verify other command outputs separately"
     );
-    Err(error.after_ref_publication())
+    Err(if matches!(mode, Mode::Required) {
+        error.required_compaction_failure()
+    } else {
+        error.after_ref_publication()
+    })
 }
 
 fn compaction_range<H: HashKind>(
@@ -116,7 +122,9 @@ pub(super) fn before_second<H: HashKind>(dir: &Path, settings: Settings, boundar
     if !settings.auto_compact {
         return Ok(());
     }
-    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(boundary), &mut Mode::Automatic))
+    let mut mode = Mode::Automatic;
+    let result = compact_prefix::<H>(dir, true, settings, Some(boundary), &mut mode);
+    automatic(dir, result, &mode)
 }
 
 fn compact_prefix<H: HashKind>(
@@ -140,6 +148,9 @@ fn compact_prefix<H: HashKind>(
         *mode = Mode::NoWork;
         return lock.close().map(drop);
     };
+    if background {
+        *mode = Mode::Required;
+    }
     // Acquire newest first. An older merger may own the base while newer
     // writers can still combine a contiguous suffix of at least two tables.
     let mut held = Vec::new();
@@ -277,12 +288,19 @@ mod tests {
     fn automatic_compaction_ignores_contention_not_io() {
         let lock = fori_core::Reason::Locked("tables.list.lock".into());
         let dir = std::path::Path::new("reftable");
-        assert!(super::automatic(dir, Err(lock.into())).is_ok());
+        assert!(super::automatic(dir, Err(lock.into()), &super::Mode::Required).is_ok());
+        for mode in [super::Mode::Automatic, super::Mode::NoWork] {
+            let idle = fori_core::Error::io("close", "tables.list.lock", std::io::Error::other("guard"));
+            let Err(error) = super::automatic(dir, Err(idle), &mode) else { panic!("lost guard error") };
+            assert!(error.is_ref_published() && !error.is_required_compaction_failure());
+        }
         let failure = fori_core::Error::io("close", "tables.list.lock", std::io::Error::other("delayed error"));
         assert!(!failure.is_ref_published());
         let message = failure.to_string();
-        let Err(late) = super::automatic(dir, Err(failure)) else { panic!("lost compaction error") };
-        assert!(late.is_ref_published());
+        let Err(late) = super::automatic(dir, Err(failure), &super::Mode::Required) else {
+            panic!("lost compaction error")
+        };
+        assert!(late.is_ref_published() && late.is_required_compaction_failure());
         assert_eq!(late.to_string(), message);
         assert!(matches!(late.reason(), fori_core::Reason::Io { action: "close", .. }));
         assert!(std::error::Error::source(&late).is_some());

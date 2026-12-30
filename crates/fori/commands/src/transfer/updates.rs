@@ -315,7 +315,19 @@ pub(crate) fn publish_tracking<H: HashKind>(
     tracking: &[Edit<'_, H>],
     updates: &[Edit<'_, H>],
 ) -> Result<()> {
-    publish_tracking_with(ctx, refs, tracking, updates, || Ok(()))
+    let result = publish_tracking_with(ctx, refs, tracking, updates, || Ok(()));
+    // Git's update_one_tracking_ref reports the error but keeps the push receipt.
+    if tracking.len() == 1
+        && updates.is_empty()
+        && let Err(error) = &result
+        && error.is_required_compaction_failure()
+        && matches!(error.reason(), fori_core::Reason::Io { .. })
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "error: {error}");
+        return Ok(());
+    }
+    result
 }
 
 pub(crate) fn prunes_branch<H: HashKind>(deletions: &[Edit<'_, H>]) -> bool {

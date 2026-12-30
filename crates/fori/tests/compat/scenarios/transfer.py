@@ -6530,6 +6530,107 @@ def hook_custom_component(r, event):
     assert (r.root/'order').read_bytes() == b'configured\nfile\n'
 
 
+def hook_membership(r, operation, change):
+    event = {'run': 'post-merge', 'push': 'pre-push', 'ref': 'reference-transaction',
+             'commit': 'pre-commit'}[operation]
+    if operation == 'push':
+        upstream_peer(r)
+    elif operation in ('commit', 'ref'):
+        seed(r)
+    directory = '.git/hooks'
+    if change == 'path':
+        directory = 'custom'
+        (r.root/directory).mkdir()
+        r.setup('config', 'core.hooksPath', directory)
+    hook = directory+'/'+event
+    traditional = b'#!/bin/sh\necho file "$@" >>seen\ncat >>file-input\n'
+    r.write('next', traditional).chmod(0o755)
+    remove = change in ('remove', 'revoke', 'veto-remove')
+    if remove or change == 'enable':
+        r.write(hook, traditional).chmod(0o644 if change == 'enable' else 0o755)
+    action = {'enable': 'chmod +x', 'revoke': 'chmod -x', 'remove': 'rm -f',
+              'veto-remove': 'rm -f'}.get(change, 'cp next')+' '+hook
+    if operation == 'ref':
+        action = 'if test "$1" = preparing; then '+action+'; fi'
+    script = '#!/bin/sh\necho configured "$@" >>seen\ncat >>config-input\n'+action+' || exit 32\n'
+    if change == 'veto-remove':
+        script += 'exit 4\n'
+    r.write('first', script.encode()).chmod(0o755)
+    r.setup('config', 'hook.first.event', event)
+    r.setup('config', 'hook.first.command', './first')
+    if operation == 'run':
+        r.write('input', b'payload\0data\n')
+        yield step('hook', 'run', '--to-stdin=input', event, '--', 'arg')
+        assert (r.root/'config-input').read_bytes() == b'payload\0data\n'
+        if not remove:
+            assert not (r.root/'file-input').exists()
+            yield step('hook', 'run', '--to-stdin=input', event, '--', 'arg')
+            assert (r.root/'file-input').read_bytes() == b'payload\0data\n'
+    elif operation == 'push':
+        yield step('push', '--porcelain', 'origin', 'main')
+        tip = r.setup('rev-parse', 'main').strip()
+        assert (r.root/'config-input').read_bytes() == (
+            b'refs/heads/main '+tip+b' refs/heads/main '+b'0'*len(tip)+b'\n')
+        assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)') == (b'' if remove else tip+b'\n')
+    elif operation == 'ref':
+        yield step('update-ref', 'refs/heads/check', 'HEAD')
+        assert bool(r.setup('for-each-ref', 'refs/heads/check')) != remove
+        phases = ['configured preparing', 'configured aborted'] if remove else [
+            'configured preparing', 'configured prepared', 'file prepared', 'configured committed', 'file committed']
+        assert (r.root/'seen').read_text().splitlines() == phases
+        if not remove:
+            assert (r.root/'file-input').read_bytes().splitlines() == (r.root/'config-input').read_bytes().splitlines()[1:]
+    else:
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('commit', '--allow-empty', '-qm', 'next')
+        assert (r.setup('rev-parse', 'HEAD') == before) == remove
+    if operation != 'ref':
+        names = [line.split()[0] for line in (r.root/'seen').read_bytes().splitlines()]
+        assert names == ([b'configured', b'configured', b'file'] if operation == 'run' and not remove else [b'configured'])
+
+
+def hook_commit_launch(r, veto):
+    seed(r)
+    before = r.setup('rev-parse', 'HEAD')
+    for name, command in [('first', 'echo first >>seen; exit '+str(veto)),
+                          ('missing', './absent-command'), ('last', 'echo last >>seen')]:
+        r.setup('config', f'hook.{name}.event', 'pre-commit')
+        r.setup('config', f'hook.{name}.command', command)
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho file >>seen\n').chmod(0o755)
+    yield step('commit', '--allow-empty', '-qm', 'next')
+    assert (r.root/'seen').read_bytes() == b'first\n'
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def hook_value_push(r, key):
+    upstream_peer(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho ran >seen\n').chmod(0o755)
+    yield step('-c', key, 'push', '--porcelain', 'origin', 'main')
+    assert not (r.root/'seen').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def hook_value(r, key, source):
+    args = []
+    if source == 'cli':
+        args = ['-c', key]
+    else:
+        _, name, field = key.split('.', 2)
+        config = f'[hook "{name}"]\n {field}\n'.encode()
+        if source == 'include':
+            r.write('.git/extra', config)
+            r.setup('config', 'include.path', 'extra')
+        else:
+            with (r.root/'.git/config').open('ab') as file:
+                file.write(config)
+            args = ['-c', key+'=2']
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho ran >seen\n').chmod(0o755)
+    yield step(*args, 'hook', 'list', 'pre-push')
+    yield step(*args, 'hook', 'run', 'pre-push')
+    assert (r.root/'seen').exists() == (key in ('hook.jobs', 'hook.test.enabled', 'hook.test.parallel'))
+
+
 def hook_push_order(r, veto):
     upstream_peer(r)
     for name in 'abcd':
@@ -10524,6 +10625,30 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.overlap-parallel': lambda r: hook_name_overlap(r, 'parallel'),
          'hook.custom-dot': lambda r: hook_custom_component(r, 'lint.check'),
          'hook.custom-underscore': lambda r: hook_custom_component(r, 'lint_check'),
+         'hook.membership-add': lambda r: hook_membership(r, 'run', 'add'),
+         'hook.membership-enable': lambda r: hook_membership(r, 'run', 'enable'),
+         'hook.membership-remove': lambda r: hook_membership(r, 'run', 'remove'),
+         'hook.membership-revoke': lambda r: hook_membership(r, 'run', 'revoke'),
+         'hook.membership-veto': lambda r: hook_membership(r, 'run', 'veto-remove'),
+         'hook.membership-path': lambda r: hook_membership(r, 'run', 'path'),
+         'hook.membership-push-add': lambda r: hook_membership(r, 'push', 'add'),
+         'hook.membership-push-remove': lambda r: hook_membership(r, 'push', 'remove'),
+         'hook.membership-ref-add': lambda r: hook_membership(r, 'ref', 'add'),
+         'hook.membership-ref-remove': lambda r: hook_membership(r, 'ref', 'remove'),
+         'hook.membership-commit-add': lambda r: hook_membership(r, 'commit', 'add'),
+         'hook.membership-commit-remove': lambda r: hook_membership(r, 'commit', 'remove'),
+         'hook.membership-commit-launch': lambda r: hook_commit_launch(r, 0),
+         'hook.membership-commit-veto': lambda r: hook_commit_launch(r, 4),
+         'hook.value-push-jobs': lambda r: hook_value_push(r, 'hook.pre-push.jobs'),
+         'hook.value-push-unknown': lambda r: hook_value_push(r, 'hook.other.unknown'),
+         'hook.value-jobs': lambda r: hook_value(r, 'hook.pre-push.jobs', 'cli'),
+         'hook.value-global': lambda r: hook_value(r, 'hook.jobs', 'cli'),
+         'hook.value-command': lambda r: hook_value(r, 'hook.test.command', 'include'),
+         'hook.value-event': lambda r: hook_value(r, 'hook.test.event', 'include'),
+         'hook.value-hidden': lambda r: hook_value(r, 'hook.test.jobs', 'override'),
+         'hook.value-unknown': lambda r: hook_value(r, 'hook.test.unknown', 'cli'),
+         'hook.value-enabled': lambda r: hook_value(r, 'hook.test.enabled', 'cli'),
+         'hook.value-parallel': lambda r: hook_value(r, 'hook.test.parallel', 'cli'),
          'hook.push-order': lambda r: hook_push_order(r, False),
          'hook.push-order-veto': lambda r: hook_push_order(r, True),
          'hook.parallel': hook_parallel,

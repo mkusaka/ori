@@ -192,7 +192,15 @@ impl Dispatch<'_> {
             let status = child::parallel_hooks(name, jobs, commands, input)?;
             return Ok((if veto && status != 0 { Outcome::Veto } else { Outcome::Passed }, status));
         }
-        let mut outcome = Outcome::Absent;
+        // Git lists both kinds before invoking the first command. A later
+        // transaction phase builds its own list, even after an earlier veto.
+        let traditional = hooks.traditional(name);
+        let mut outcome =
+            if matches!(event, Hook::Explicit(..)) && (traditional.is_some() || hooks.names(name).next().is_some()) {
+                Outcome::Passed
+            } else {
+                Outcome::Absent
+            };
         let mut status = 0u8;
         let mut region = None;
         let mut run = |cmd: Command, program: &OsStr, shell: bool| -> Result<bool> {
@@ -218,12 +226,16 @@ impl Dispatch<'_> {
                     child::report_signal(program, status);
                     child::exit_code(status)
                 }
-                Err(e) if hook_input.is_some() => {
+                Err(e) => {
                     let fori_core::Reason::Io { action, path, source } = e.reason() else { return Err(e) };
-                    if !matches!(
-                        (&event, *action),
-                        (Hook::Explicit(..), "run") | (Hook::PrePush(..) | Hook::Reference(..), "start")
-                    ) {
+                    let launch_failed = match (&event, *action) {
+                        (Hook::Explicit(..), "run") | (Hook::PrePush(..) | Hook::Reference(..), "start") => true,
+                        (_, "run") if input.is_none() => {
+                            matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
+                        }
+                        _ => false,
+                    };
+                    if !launch_failed {
                         return Err(e);
                     }
                     child::hook_exec_error(path, source);
@@ -231,7 +243,6 @@ impl Dispatch<'_> {
                     outcome = if veto { Outcome::Veto } else { Outcome::Passed };
                     return Ok(false);
                 }
-                Err(e) => return Err(e),
             };
             // Git hook.c combines the exit codes of all hooks for this event.
             status |= u8::try_from(code).unwrap_or(1);
@@ -251,15 +262,14 @@ impl Dispatch<'_> {
             }
         } else {
             for command in hooks.configured(name)? {
-                run(child::shell(command, !args.is_empty()), command, true)?;
+                if !run(child::shell(command, !args.is_empty()), command, true)? {
+                    return Ok((outcome, status));
+                }
             }
         }
-        if let Some(path) = hooks.find(name) {
+        if let Some(path) = traditional.filter(|_| !hooks.event_disabled(name)) {
             let program = path.strip_prefix(root).unwrap_or(&path).as_os_str();
             run(Command::new(program), program, false)?;
-        }
-        if matches!(event, Hook::Explicit(..)) && outcome == Outcome::Absent {
-            outcome = explicit_missing(&hooks, name);
         }
         Ok((outcome, status))
     }

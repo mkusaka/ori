@@ -101,6 +101,11 @@ fn event_name(name: &[u8]) -> bool {
             | b"post-index-change"
     )
 }
+// Only the two boolean fields accept a valueless hook.<name>.<field>.
+fn needs_value(key: &[u8]) -> bool {
+    key.contains(&b'.') && !key.ends_with(b".enabled") && !key.ends_with(b".parallel")
+}
+
 impl<'a> Hooks<'a> {
     /// Explicit custom events must still be a single hook-directory entry.
     pub fn valid_name(name: &str) -> bool {
@@ -129,17 +134,34 @@ impl<'a> Hooks<'a> {
         let mut jobs = HashMap::new();
         let mut job_names = Vec::new();
         let mut parallel = HashSet::new();
-        for (source, key, v) in config.entries() {
+        for (index, (source, key, v)) in config.entries().enumerate() {
             let Some(key) = key.strip_prefix(b"hook.") else { continue };
+            if v.is_none() && needs_value(key) {
+                let key = String::from_utf8_lossy(key);
+                eprintln!("error: missing value for 'hook.{key}'");
+                if let (Some(file), Some(line)) = (&source.file, config.entry_line(index)) {
+                    let path = repo
+                        .and_then(|r| r.layout.worktree.as_ref())
+                        .and_then(|root| file.strip_prefix(root).ok())
+                        .unwrap_or(file);
+                    return Err(Error::invalid(format!(
+                        "bad config variable 'hook.{key}' in file '{}' at line {line}",
+                        path.display()
+                    )));
+                }
+                return Err(Error::invalid(format!("unable to parse 'hook.{key}' from command-line config")));
+            }
             if key == b"jobs" || key.ends_with(b".jobs") {
+                // A bare global hook.jobs leaves the previous count in effect.
+                let Some(value) = v else { continue };
                 let event = key.strip_suffix(b".jobs").unwrap_or_default();
-                let parsed = v.and_then(|s| crate::config::integer(s).ok()).and_then(|n| i32::try_from(n).ok());
+                let parsed = crate::config::integer(value).ok().and_then(|n| i32::try_from(n).ok());
                 let count = match parsed {
                     Some(-1) => std::thread::available_parallelism().map_or(1, usize::from),
                     Some(n @ 1..) => n as usize,
                     _ => {
                         let key = String::from_utf8_lossy(key);
-                        let value = String::from_utf8_lossy(v.unwrap_or_default());
+                        let value = String::from_utf8_lossy(value);
                         let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
                         eprintln!("warning: hook.{key} must be {constraint}, ignoring: '{value}'");
                         continue;
@@ -152,9 +174,8 @@ impl<'a> Hooks<'a> {
             }
             let Some(dot) = memchr::memrchr(b'.', key) else { continue };
             let (name, field) = key.split_at(dot);
-            match field {
-                b".event" => {
-                    let event = v.ok_or_else(|| Error::invalid("missing hook event"))?;
+            match (field, v) {
+                (b".event", Some(event)) => {
                     if !event.is_empty() {
                         if event_name(name) {
                             let label = String::from_utf8_lossy(name);
@@ -171,10 +192,10 @@ impl<'a> Hooks<'a> {
                     }
                     registrations.assign(name, event, source.scope)?;
                 }
-                b".command" => {
-                    commands.insert(name, OsStr::from_bytes(v.ok_or_else(|| Error::invalid("missing hook command"))?));
+                (b".command", Some(command)) => {
+                    commands.insert(name, OsStr::from_bytes(command));
                 }
-                b".enabled" => match crate::config::boolean(v) {
+                (b".enabled", _) => match crate::config::boolean(v) {
                     Ok(false) => {
                         disabled.insert(name);
                     }
@@ -183,7 +204,7 @@ impl<'a> Hooks<'a> {
                     }
                     Err(_) => (),
                 },
-                b".parallel" => match crate::config::boolean(v) {
+                (b".parallel", _) => match crate::config::boolean(v) {
                     Ok(true) => {
                         parallel.insert(name);
                     }
@@ -257,6 +278,10 @@ impl<'a> Hooks<'a> {
     /// Reject excessive fan-out before contact, not just at hook dispatch.
     pub fn check_tracking_jobs(repo: &'a Repository) -> Result<()> {
         let config = &repo.config;
+        // --no-verify skips pre-push, but a tracking transaction still loads all hooks.
+        if config.entries().any(|(_, key, v)| v.is_none() && key.strip_prefix(b"hook.").is_some_and(needs_value)) {
+            Self::new(repo)?;
+        }
         if config.raw("hook.jobs").is_none() && config.raw("hook.reference-transaction.jobs").is_none() {
             return Ok(());
         }

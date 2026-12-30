@@ -10,6 +10,7 @@ struct Detail {
     reason: Reason,
     hash_path_mismatch: bool,
     ref_published: bool,
+    required_compaction_failure: bool,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -62,6 +63,16 @@ impl Error {
         self.0.ref_published
     }
 
+    /// Automatic compaction selected a segment after the reference transaction was published.
+    pub fn required_compaction_failure(mut self) -> Self {
+        self.0.required_compaction_failure = true;
+        self.after_ref_publication()
+    }
+
+    pub fn is_required_compaction_failure(&self) -> bool {
+        self.0.required_compaction_failure
+    }
+
     pub fn invalid(what: impl Into<String>) -> Self {
         Reason::Invalid(what.into()).into()
     }
@@ -94,7 +105,12 @@ impl Error {
 impl From<Reason> for Error {
     #[cold]
     fn from(reason: Reason) -> Self {
-        Self(Box::new(Detail { reason, hash_path_mismatch: false, ref_published: false }))
+        Self(Box::new(Detail {
+            reason,
+            hash_path_mismatch: false,
+            ref_published: false,
+            required_compaction_failure: false,
+        }))
     }
 }
 

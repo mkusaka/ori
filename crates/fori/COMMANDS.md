@@ -20,6 +20,13 @@ See [When fori refuses a command](REFUSALS.md) for examples and next steps.
 - Index writes can retain valid cache-tree entries that Git invalidates.
   The cached tree must still describe the same staged entries.
 
+### Tracking updates after push
+
+If automatic reftable compaction fails with an I/O error while merging a
+selected segment after `push` publishes a tracking ref, the push can still
+succeed. Do not repeat the update. Correct the I/O error and run
+`pack-refs --auto` as directed by the warning.
+
 ### Interrupted linked reftable updates
 
 Two list replacements are not atomic together. If the warning says a linked
@@ -258,7 +265,7 @@ refusals, not instructions to invoke another Git client.
 | `hash-object` | partly | Files, stdin, stdin-paths and writes; --path applies supported clean conversions even to virtual paths. |
 | `help` | partly | Overview, Git 2.98.0 builtin -h synopses, option lists for status, add, commit, switch, restore, log, diff, push, pull, fetch, merge, rebase, stash, branch, tag and clone, lists, guides, interfaces, documented configuration keys and completions, configured HTML browser, immediate or show-only spelling correction. No manual viewer, default browser, delayed or interactive correction. Suggestions limited to names up to 255 bytes. |
 | `history` | partly | Fixup with staged changes, dry-run, head or branches and empty policy. No merge, signed or encoded commits, sparse or unmerged index, descendant conflicts, reedit-message or other operations. |
-| `hook` | partly | Run and list, including configured hooks outside repositories. Both accept unambiguous long option prefixes and `--end-of-options`. Use `hook run <event> -- <args>` to forward arguments literally; `hook list -- <event>` lists one event. Explicit `hook run` supports `-j` and configured parallelism with separate input file opens. Parallel `pre-push` and `reference-transaction` hooks each receive the full update list, even if a peer closes stdin early. A reference hook can veto during `preparing` or `prepared`, not after commit or abort. Parallel runs group output on stderr and allow up to 32 simultaneous hooks. Other implicit parallel hook lists remain restricted. A non-executable hook is skipped with `advice.ignoredHook` once per hook per repository. Post-merge receives the merge or pull reflog action. Reassigning a command to an event fills its old slot with the last entry before appending it. An empty event assignment removes that command from every event. A disabled command does not disable a same-named event. Custom event names allow ASCII letters, digits, hyphen, underscore and dot, except `.` and `..`. |
+| `hook` | partly | Run and list, including configured hooks outside repositories. Both accept unambiguous long option prefixes and `--end-of-options`. Use `hook run <event> -- <args>` to forward arguments literally; `hook list -- <event>` lists one event. Explicit `hook run` supports `-j` and configured parallelism with separate input file opens. Parallel `pre-push` and `reference-transaction` hooks each receive the full update list, even if a peer closes stdin early. A reference hook can veto during `preparing` or `prepared`, not after commit or abort. Parallel runs group output on stderr and allow up to 32 simultaneous hooks. Other implicit parallel hook lists remain restricted. Each event selects its traditional executable before running configured commands. Installing or enabling one takes effect on the next invocation, including the next transaction phase. Removing a selected executable causes a launch failure rather than silently skipping it. A non-executable hook is skipped with `advice.ignoredHook` once per hook per repository. Only `enabled` and `parallel` may omit the value in `hook.<name>.<field>`; a bare global `hook.jobs` is ignored. Post-merge receives the merge or pull reflog action. Reassigning a command to an event fills its old slot with the last entry before appending it. An empty event assignment removes that command from every event. A disabled command does not disable a same-named event. Custom event names allow ASCII letters, digits, hyphen, underscore and dot, except `.` and `..`. |
 | `http-backend` | out of scope |  |
 | `http-fetch` | partly | Single `--packfile=HASH` with `--index-pack-arg=index-pack` and `--index-pack-arg=--stdin`, optional `--keep`. Private full download, no redirects, 1 GiB limit, expected checksum required. No dumb walker, shared partials or custom indexer. |
 | `http-push` | out of scope |  |

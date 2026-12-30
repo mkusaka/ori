@@ -67,6 +67,22 @@ fn order() {
     }
     tracking_job_limit().unwrap();
     reset_moved_registrations().unwrap();
+    tracking_checks_missing_values().unwrap();
+}
+
+fn tracking_checks_missing_values() -> Result<(), Box<dyn std::error::Error>> {
+    for field in ["event", "command", "jobs", "other"] {
+        let key = format!("hook.nested.name.{field}");
+        let settings = [key.clone().into(), format!("{key}=2").into()];
+        let repo = Repository::discover(Path::new("."), &settings)?;
+        let error = Hooks::check_tracking_jobs(&repo).expect_err("missing hook value must stop preflight");
+        assert_eq!(error.to_string(), format!("unable to parse '{key}' from command-line config"));
+    }
+    let settings = ["hook.jobs=2", "hook.jobs", "hook.test.enabled", "hook.test.parallel", "hook.unknown"];
+    let repo = Repository::discover(Path::new("."), &settings.map(Into::into))?;
+    Hooks::check_tracking_jobs(&repo)?;
+    assert_eq!(Hooks::new(&repo)?.jobs("pre-push"), 2);
+    Ok(())
 }
 
 fn reset_moved_registrations() -> Result<(), Box<dyn std::error::Error>> {
