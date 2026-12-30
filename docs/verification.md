@@ -1542,6 +1542,27 @@ This checks the length and individual group boundaries, not the complete
 serialization loop, big-endian byte conversion, allocation or backpatching
 of the encoded word count and final marker index.
 
+### F60 — complete bitmap serialization and reader acceptance
+
+`compat/verify/fori_ewah.rs` imports `index/src/bitmap/{encode,stream,marker,
+frame,expand}.rs`. The shared split and monitor writer calls `encode::write`
+with native big-endian conversions. Assuming those conversions have their
+usual byte values and allocation succeeds, the writer succeeds exactly when
+F59's trimmed length fits the bit field. Rejection leaves the output unchanged.
+Success preserves its existing prefix and appends a frame with the exact bit
+length, encoded word count, marker and literal bytes, and final marker index.
+Both counts are relative to the body after the eight-byte header. The empty
+set still has one control word.
+
+The loop invariant relates the emitted prefix to every valid encoding of the
+remaining words. It bounds the encoded size by two words per consumed word
+plus one for the empty case, so the count and trailer conversions cannot fail.
+`read_back` checks F32's actual frame reader on that frame with a sufficient
+bit limit. Induction over the groups proves F34's `fits` acceptance condition:
+expanding each group reconstructs the corresponding trimmed prefix, and the
+last position and padding match. This is not a proof of the native conversion
+implementations, allocation, enclosing extension lengths or file publication.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
