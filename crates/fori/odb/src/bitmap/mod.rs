@@ -14,13 +14,13 @@ pub use write::{
 /// validate the header and its binding to the exact pack or MIDX.
 pub fn verify_checksum<H: HashKind>(path: &Path) -> Result<()> {
     let io = |e| Error::io("read bitmap", path, e);
-    let (mut file, len) = match crate::table::open_sidecar(path) {
+    let (mut file, meta) = match crate::open_pack_file(path) {
         Ok(opened) => opened,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io(err)),
     };
     let mut digest = H::File::default();
-    let body = len.checked_sub(H::LEN as u64).ok_or_else(|| Error::corrupt("short bitmap"))?;
+    let body = meta.len().checked_sub(H::LEN as u64).ok_or_else(|| Error::corrupt("short bitmap"))?;
     let mut input = file.by_ref().take(body);
     let mut buf = [0; 32768];
     loop {

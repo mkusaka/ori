@@ -287,9 +287,9 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::invalid("thin or promisor pack requires --stdin"));
         }
         let path = options.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
-        let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
+        let (file, meta) = crate::open_pack_file(path).map_err(|e| Error::io("open", path, e))?;
         let limit = options.max_input_size;
-        if limit != 0 && file.metadata().map_err(|e| Error::io("stat", path, e))?.len() > limit {
+        if limit != 0 && meta.len() > limit {
             return Err(too_large(limit));
         }
         let batch = scan(&file, io::sink(), false)?;
@@ -308,7 +308,7 @@ impl<H: HashKind> ObjectStore<H> {
                 // A freshly initialized repository can legitimately lack
                 // objects/pack. Another receiver may be creating it too.
                 match std::fs::create_dir(&dir) {
-                    Ok(()) => crate::write::shared(&dir, self.options.shared_repository)?,
+                    Ok(()) => crate::write::share_directory(&dir, self.options.shared_repository)?,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                     Err(e) => return Err(Error::io("create pack directory", dir, e)),
                 }

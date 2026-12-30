@@ -1,4 +1,4 @@
-use super::{Context, Error, HashKind, Path, PathBuf, Result, fs, verify_pack};
+use super::{Context, Error, HashKind, Path, PathBuf, Result, verify_pack};
 use fori_core::FileDigest;
 use std::io::{Read, Write, stderr};
 
@@ -20,8 +20,8 @@ pub(super) fn pack<H: HashKind>(ctx: &Context<'_>, path: &Path) -> Result<()> {
     index.verify_checksum()?;
     let mut offsets = index.reverse()?.iter().peekable();
     let io = |e| Error::io("read damaged pack", path, e);
-    let mut file = fs::File::open(path).map_err(io)?;
-    let size = file.metadata().map_err(io)?.len();
+    let (mut file, meta) = fori_odb::open_pack_file(path).map_err(io)?;
+    let size = meta.len();
     let end = size.checked_sub(H::LEN as u64).ok_or_else(|| Error::corrupt("short pack"))?;
     let display = location(ctx, path);
     let mut hash = H::File::default();

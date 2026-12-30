@@ -71,6 +71,8 @@ pub struct ReceiveOptions {
     /// Only a user's persistent --keep may mark an existing pack. An
     /// internal pin could make a concurrent repack skip its replacement.
     pub explicit_keep: bool,
+    /// Direct index-pack creates keep and promisor markers with mode 0600.
+    pub private_markers: bool,
     /// Raw marker contents. Only blobs may be absent unless the caller's
     /// connectivity policy explicitly accepts further missing links.
     pub promisor: Option<Vec<u8>>,

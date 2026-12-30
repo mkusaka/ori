@@ -31,7 +31,7 @@ pub use pack::Reader;
 pub use page::{Batch, Body};
 pub use probe::Abbreviations;
 pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackReceipt};
-pub use table::read_pack_index;
+pub use table::{open_pack_file, read_pack_index};
 mod receive;
 pub use receive::{
     Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,

@@ -1,6 +1,6 @@
 mod order;
 use super::{Batch, ReceiveOptions, ReceivedPack, invalid, io_error};
-use crate::{index::PackStamp, write::shared};
+use crate::{index::PackStamp, write::share_file};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
 use std::fs;
 use std::io::{self, Write};
@@ -106,11 +106,10 @@ fn checked_draft(file: TempFile, stamp: PackStamp) -> Result<TempFile> {
     Ok(file)
 }
 fn compare(file: &fs::File, path: &Path) -> Result<PackStamp> {
-    let other = fs::File::open(path).map_err(io_error)?;
+    let (other, before) = fori_core::open_regular(path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
     let conflict = || Error::invalid(format!("different file already exists: {}", path.display()));
-    let before = other.metadata().map_err(io_error)?;
-    if !before.is_file() || before.len() != len {
+    if before.len() != len {
         return Err(conflict());
     }
     let mut a = [0; 32768];
@@ -312,7 +311,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     let _publication = fori_core::trace::region("fori-odb", "index-publish");
     let mut stamps = Vec::with_capacity(files.len());
     for (i, (file, _)) in files.iter_mut().enumerate() {
-        shared(file.path(), mode)?;
+        share_file(file.file(), file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
             fori_core::fsync_with(file.file(), opts.fsync_method).map_err(|e| Error::io("sync", file.path(), e))?;
         }
@@ -328,6 +327,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             compare(file.file(), path)?;
         }
     }
+    let marker_mode = if opts.private_markers { 0 } else { mode };
     let marker = if let Some(contents) = &opts.promisor {
         let path = pack.with_extension("promisor");
         match fs::symlink_metadata(&path) {
@@ -336,7 +336,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let mut file = TempFile::new(dir, FileMode::Private)?;
                 file.write_all(contents).map_err(io_error)?;
-                shared(file.path(), mode)?;
+                share_file(file.file(), file.path(), marker_mode)?;
                 if opts.fsync_index {
                     fori_core::fsync_with(file.file(), opts.fsync_method).map_err(io_error)?;
                 }
@@ -356,7 +356,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             keep.write_all(message).map_err(io_error)?;
             keep.write_all(b"\n").map_err(io_error)?;
         }
-        shared(keep.path(), mode)?;
+        share_file(keep.file(), keep.path(), marker_mode)?;
         let stamp = close_writer(&mut keep)?;
         let path = pack.with_extension("keep");
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -396,7 +396,9 @@ pub(crate) fn install_index_files<H: HashKind>(
     if order::wait(published, || idx.try_exists().map_err(io_error))? {
         // A concurrent first publisher must finish its keep decision
         // before this receiver can expose the pack through its index.
-        let fd = fs::File::open(&pack).map_err(io_error)?;
+        // An explicit input may be a symlink; an adopted destination may not.
+        let (fd, _) =
+            if installing { fori_core::open_regular(&pack) } else { crate::open_pack_file(&pack) }.map_err(io_error)?;
         coordinate(fd.lock_shared())?;
     }
     if marked_repack && (!published || marker.is_none() || idx.try_exists().map_err(io_error)?) {

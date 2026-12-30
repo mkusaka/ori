@@ -124,6 +124,7 @@ pub(crate) fn protect_links_at<H: HashKind>(
     let options = ReceiveOptions {
         keep: Some(Vec::new()),
         promisor: Some(Vec::new()),
+        private_markers: opts.private_markers,
         fsync_method: opts.fsync_method,
         fsync_pack: opts.fsync_pack,
         fsync_index: opts.fsync_index,
@@ -201,6 +202,7 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
     };
     let storage = fori_repo::Storage::new(config)?;
     let mut opts = ReceiveOptions {
+        private_markers: true,
         fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,

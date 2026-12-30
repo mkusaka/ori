@@ -888,8 +888,8 @@ fn partial_bitmap<H: HashKind>(
             }
             fori_odb::verify_bitmap_checksum::<H>(&path)?;
             let mut header = vec![0; 12 + H::LEN];
-            fs::File::open(&path)
-                .and_then(|mut f| f.read_exact(&mut header))
+            fori_core::open_regular(&path)
+                .and_then(|(mut f, _)| f.read_exact(&mut header))
                 .map_err(|e| Error::io("read bitmap", &path, e))?;
             if !header.starts_with(b"BITM\0\x01") || header.get(12..) != Some(sum.as_bytes()) || !stamp.matches(&path) {
                 return Err(Error::corrupt("mismatched pack bitmap"));

@@ -13,22 +13,24 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// Git accepts symlinks to regular sidecars. Check the opened target, not a racy path stat.
-pub(super) fn open_sidecar(path: &Path) -> io::Result<(File, u64)> {
+/// Read-only pack and sidecar access follows symlinks to regular files, like Git.
+/// Publication and adoption must instead use `fori_core::open_regular`.
+pub fn open_pack_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
     if !meta.is_file() {
         let kind = if meta.is_dir() { io::ErrorKind::IsADirectory } else { io::ErrorKind::InvalidInput };
-        return Err(io::Error::new(kind, "non-regular pack sidecar"));
+        return Err(io::Error::new(kind, "non-regular pack file"));
     }
-    Ok((file, meta.len()))
+    Ok((file, meta))
 }
 
 /// Eager index readers need a resident image, not a descriptor per pack.
 pub fn read_pack_index(path: &Path) -> io::Result<Vec<u8>> {
-    let (file, len) = open_sidecar(path)?;
+    let (file, meta) = open_pack_file(path)?;
+    let len = meta.len();
     let mut bytes = Vec::new();
     let capacity = usize::try_from(len).map_err(io::Error::other)?;
     bytes.try_reserve_exact(capacity.saturating_add(1)).map_err(io::Error::other)?;
@@ -94,12 +96,12 @@ impl Table {
         }
     }
     pub(super) fn open(path: &Path) -> Result<Option<Self>> {
-        let (file, len) = match open_sidecar(path) {
+        let (file, meta) = match open_pack_file(path) {
             Ok(opened) => opened,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io("open index", path, e)),
         };
-        let len = usize::try_from(len).map_err(|_| bad())?;
+        let len = usize::try_from(meta.len()).map_err(|_| bad())?;
         if len <= SMALL {
             // The descriptor is still private. Read straight into spare capacity
             // instead of zeroing an entire index before overwriting it. Bound

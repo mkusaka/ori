@@ -40,7 +40,7 @@ impl<H: HashKind> PackIndex<H> {
     }
 
     fn open_for_scan(&self) -> Result<File> {
-        File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))
+        crate::open_pack_file(&self.path).map(|(file, _)| file).map_err(|e| Error::io("open", &self.path, e))
     }
 
     /// Check exactly the inode selected for compressed reuse, without

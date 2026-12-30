@@ -413,8 +413,9 @@ impl<H: HashKind> ObjectStore<H> {
                 continue;
             }
             let Some(first_offset) = index.find(first)? else { continue };
-            let file = File::open(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
-            let (end, stamp) = pack_end(&file, index, None, &Frames::Required)?;
+            let (file, meta) =
+                crate::open_pack_file(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
+            let (end, stamp) = pack_end(&file, meta, index, None, &Frames::Required)?;
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
@@ -770,11 +771,11 @@ fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflat
 
 fn pack_end<H: HashKind>(
     file: &File,
+    metadata: fs::Metadata,
     index: &Index<H>,
     first: Option<(u64, &mut window::Window<H>)>,
     frames: &Frames,
 ) -> Result<(u64, PackStamp)> {
-    let metadata = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?;
     let len = metadata.len();
     let end = len.checked_sub(H::LEN as u64).filter(|&n| n >= 12).ok_or_else(invalid)?;
     let mut page = first.and_then(|(pos, window)| {
@@ -941,7 +942,7 @@ impl<H: HashKind> Reader<'_, H> {
             {
                 opened
             } else {
-                let file = match File::open(&idx.path) {
+                let (file, meta) = match crate::open_pack_file(&idx.path) {
                     Ok(f) => f,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         retired = true;
@@ -951,7 +952,7 @@ impl<H: HashKind> Reader<'_, H> {
                 };
                 let first =
                     if self.pin && i < PINNED { Some((offset, self.scratch.windows.slot(slot)?)) } else { None };
-                let (end, stamp) = match pack_end(&file, idx, first, &self.frames) {
+                let (end, stamp) = match pack_end(&file, meta, idx, first, &self.frames) {
                     Ok(info) => info,
                     Err(err)
                         if !matches!(self.frames, Frames::Required)

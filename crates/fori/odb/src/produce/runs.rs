@@ -126,13 +126,13 @@ impl<'a, H: HashKind> Source<'a, H> {
         Ok((!records.is_empty()).then_some(Self { index, file, records, complete: None }))
     }
     fn open(index: &PackIndex<H>) -> Result<Option<(File, u64)>> {
-        let file = match File::open(&index.path) {
+        let (file, meta) = match crate::open_pack_file(&index.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io("open pack", &index.path, e)),
         };
         let err = |e| Error::io("read pack", &index.path, e);
-        let end = file.metadata().map_err(err)?.len().checked_sub(H::LEN as u64).ok_or_else(invalid)?;
+        let end = meta.len().checked_sub(H::LEN as u64).ok_or_else(invalid)?;
         let mut trailer = H::Bytes::default();
         file.read_exact_at(trailer.as_mut(), end).map_err(err)?;
         let mut header = [0; 12];

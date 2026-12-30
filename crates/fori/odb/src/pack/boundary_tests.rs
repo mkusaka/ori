@@ -50,9 +50,9 @@ fn only_checked_pack_frames_seed_the_first_window() -> Test {
             for damage in [0, 7, 11, end as usize, bytes.len() - 1] {
                 bytes[damage] ^= 0x80;
                 file.write_all_at(&bytes, 0)?;
-                assert!(pack_end(file, &index, None, &Frames::Required).is_err());
-                assert!(pack_end(file, &index, Some((pos, &mut window)), &Frames::Required).is_err());
-                assert!(matches!(pack_end(file, &index, None, &Frames::Inspect),
+                assert!(pack_end(file, file.metadata()?, &index, None, &Frames::Required).is_err());
+                assert!(pack_end(file, file.metadata()?, &index, Some((pos, &mut window)), &Frames::Required).is_err());
+                assert!(matches!(pack_end(file, file.metadata()?, &index, None, &Frames::Inspect),
                     Err(err) if matches!(err.reason(), fori_core::Reason::Corrupt(_))));
                 bytes[damage] ^= 0x80;
             }
@@ -62,7 +62,7 @@ fn only_checked_pack_frames_seed_the_first_window() -> Test {
                 assert!(matches!(frames.read(file, copy.path(), &mut [0; 12], bytes.len() as u64 - 1),
                     Err(err) if matches!(err.reason(), fori_core::Reason::Io { .. })));
             }
-            let (limit, stamp) = pack_end(file, &index, Some((pos, &mut window)), &Frames::Required)?;
+            let (limit, stamp) = pack_end(file, file.metadata()?, &index, Some((pos, &mut window)), &Frames::Required)?;
             assert_eq!(limit, end);
             window.bind(&stamp);
             let mut cursor = window.cursor(index.checksum(), region);

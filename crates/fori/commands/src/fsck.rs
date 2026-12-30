@@ -448,8 +448,12 @@ impl<H: HashKind> Inventory<H> {
                     continue;
                 }
                 let pack = path.with_extension("pack");
-                if !pack.try_exists().map_err(|e| Error::io("stat", &pack, e))? {
-                    continue;
+                // Match pack discovery before crediting any IDs, even in connectivity-only mode.
+                match pack.metadata() {
+                    Ok(meta) if meta.is_file() => (),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io("stat", &pack, e)),
                 }
                 let promisor =
                     partial && pack.with_extension("promisor").try_exists().map_err(|e| Error::io("stat", &pack, e))?;

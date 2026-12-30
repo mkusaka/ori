@@ -3,10 +3,10 @@ use crate::DraftWriter;
 use crate::{
     PackIndex, ReceiveOptions, ReceivedPack,
     receive::{build_sidecars, install_index_files},
-    write::shared,
+    write::share_file,
 };
 use fori_core::{Error, HashKind, Id, Result};
-use std::{fs::File, os::unix::fs::MetadataExt, thread};
+use std::{os::unix::fs::MetadataExt, thread};
 
 impl<H: HashKind> ObjectStore<H> {
     /// Repack a unique set of local objects. Unlike a network receipt the
@@ -224,7 +224,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         // Hold the producer inode through link and temporary-name removal. A
         // canonical file adopted instead cannot share this live inode number.
-        let pinned = File::open(temp.path()).map_err(stat)?;
+        let (pinned, _) = fori_core::open_regular(temp.path()).map_err(stat)?;
         let ages = ages(checksum)?;
         let build = || {
             let _build = fori_core::trace::region("fori-repack", "index-build");
@@ -233,7 +233,7 @@ impl<H: HashKind> ObjectStore<H> {
         };
         let (fingerprint, files) =
             if options.fsync_pack && before.len() >= 8 << 20 && pack.threads != 1 && fori_core::threads(2) > 1 {
-                shared(temp.path(), mode)?;
+                share_file(temp.file(), temp.path(), mode)?;
                 let ready = sync_and_build(
                     || {
                         fori_core::fsync_with(temp.file(), options.fsync_method)

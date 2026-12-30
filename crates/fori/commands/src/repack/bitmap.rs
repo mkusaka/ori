@@ -265,7 +265,8 @@ fn inherited<H: HashKind>(packs: &[super::Pack<H>], positions: &HashMap<&Id<H>, 
         let path = pack.path.with_extension("bitmap");
         let Some(stamp) = super::Stamp::get(&path)? else { continue };
         let io = |e| Error::io("read bitmap cache", &path, e);
-        let mut input = BufReader::new(std::fs::File::open(&path).map_err(io)?);
+        let (file, _) = fori_core::open_regular(&path).map_err(io)?;
+        let mut input = BufReader::new(file);
         let mut header = [0; 12];
         input.read_exact(&mut header).map_err(io)?;
         if !header.starts_with(b"BITM\0\x01") {

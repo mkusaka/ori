@@ -34,15 +34,18 @@ pub(super) fn compress(z: &mut Deflate, mut bytes: &[u8], out: &mut impl Write) 
     }
 }
 
-pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
+pub(super) fn share_directory(path: &Path, setting: i32) -> Result<()> {
     if setting == 0 {
         return Ok(());
     }
-    let file = fs::File::open(path).map_err(|e| Error::io("open", path, e))?;
+    let file = fanout_dir(path).map_err(|e| Error::io("open", path, e))?;
     share_file(&file, path, setting)
 }
 
-fn share_file(file: &fs::File, path: &Path, setting: i32) -> Result<()> {
+pub(super) fn share_file(file: &fs::File, path: &Path, setting: i32) -> Result<()> {
+    if setting == 0 {
+        return Ok(());
+    }
     let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
     let old = meta.permissions().mode() & 0o7777;
     let mut bits = setting.unsigned_abs() & 0o777;

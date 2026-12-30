@@ -163,8 +163,8 @@ impl<H: HashKind> PackIndex<H> {
         self.verify_names()?;
         self.verify_reverse_index()?;
         let order = self.reverse()?;
-        let file = File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
-        let before = self.stamp(&file)?;
+        let (file, meta) = crate::open_pack_file(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
+        let before = PackStamp::from(meta);
         let io = |e| Error::io("read", &self.path, e);
         let end = file.metadata().map_err(io)?.len().checked_sub(H::LEN as u64).ok_or_else(invalid)?;
         let mut digest = H::File::default();
@@ -270,8 +270,8 @@ impl<H: HashKind> PackIndex<H> {
         if rows.finish() != receipt.rows {
             return Err(Error::corrupt("replacement index changed"));
         }
-        let mut file = File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
-        let before = self.stamp(&file)?;
+        let (mut file, meta) = crate::open_pack_file(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
+        let before = PackStamp::from(meta);
         // Only the exact file whose bytes the writer hashed may use the
         // receipt directly. An adopted pack still needs an independent read.
         if receipt.published.as_ref() == Some(&before) {

@@ -3565,6 +3565,127 @@ def verification_image(repo):
     return {p: (p.stat().st_ino, p.read_bytes()) for p in repo.root.rglob('*') if p.is_file()}
 
 
+def check_shared_pack_input(repo, tool, case):
+    mode = case.removeprefix('pack-shared-')
+    seed(repo)
+    git = repo.setup
+    git('config', 'core.sharedRepository', '0660')
+    data = git('pack-objects', '--stdout', '--all')
+    directory = repo.root / '.git/objects/pack'
+    checksum = data[-len(git('rev-parse', 'HEAD').strip()) // 2:].hex()
+    if mode.startswith('named'):
+        repo.write('original', data)
+        path = repo.root / 'input.pack'
+        path.symlink_to('original')
+        args = ['index-pack']
+        if mode == 'named-output':
+            args.extend(['-o', 'other.idx'])
+        code, out, err = repo.call(tool, [*args, 'input.pack'])
+        assert (code, out) == (0, (checksum + '\n').encode()), (code, out, err)
+        assert path.is_symlink() and path.read_bytes() == data
+        index = repo.root / ('other.idx' if mode == 'named-output' else 'input.idx')
+        assert index.is_file()
+        if mode == 'named-output':
+            index.rename(repo.root / 'input.idx')
+        git('verify-pack', 'input.idx')
+    else:
+        args = ['index-pack', '--stdin']
+        if mode in ('keep', 'both'):
+            args.append('--keep=shared')
+        if mode in ('promisor', 'both'):
+            args.append('--promisor=shared')
+        code, out, err = repo.call(tool, args, data=data)
+        report = 'keep' if mode in ('keep', 'both') else 'pack'
+        assert (code, out) == (0, f'{report}\t{checksum}\n'.encode()), (code, out, err)
+        primary = directory / f'pack-{checksum}.pack'
+        assert primary.read_bytes() == data
+        for suffix, present in (('.keep', mode in ('keep', 'both')), ('.promisor', mode in ('promisor', 'both'))):
+            marker = primary.with_suffix(suffix)
+            assert marker.exists() == present
+            if present:
+                assert marker.read_bytes() == b'shared\n'
+        for path in directory.iterdir():
+            if path.suffix in ('.promisor', '.keep'):
+                assert path.stat().st_mode & 0o777 == 0o600, path
+            else:
+                assert path.suffix in ('.pack', '.idx', '.rev') and path.stat().st_mode & 0o777 == 0o440, path
+            if path.suffix == '.idx':
+                git('verify-pack', str(path))
+    git('fsck', '--strict', '--full')
+
+
+def check_pack_input(repo, tool, case):
+    mode = case.removeprefix('pack-input-')
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    index = pack.with_suffix('.idx')
+    original = index.read_bytes()
+    width = len(git('rev-parse', 'HEAD').strip())
+    peer = mode.startswith('peer-')
+    if peer:
+        for src in (pack, index):
+            shutil.copyfile(src, directory / ('pack-' + '1' * width + src.suffix))
+        mode = mode.removeprefix('peer-')
+    args = {
+        'full': ['fsck', '--full'],
+        'strict': ['fsck', '--strict'],
+        'quick': ['fsck', '--no-full'],
+        'connected': ['fsck', '--connectivity-only'],
+        'verify': ['verify-pack', '-v', str(index)],
+        'standalone': ['verify-pack', '-v', str(index)],
+        'index': ['index-pack', '--verify', str(pack)],
+        'stat': ['index-pack', '--verify-stat-only', str(pack)],
+        'strict-index': ['index-pack', '--verify', '--strict', str(pack)],
+        'cat': ['cat-file', '-p', 'HEAD'],
+    }[mode]
+    if mode == 'standalone' and width == 64:
+        args.insert(1, '--object-format=sha256')
+    cwd = repo.root.parent if mode == 'standalone' else repo.root
+
+    def run(exe):
+        result = subprocess.run([exe, *args], cwd=cwd, env=repo.env, input=b'', capture_output=True, timeout=10)
+        return result.returncode, result.stdout
+
+    healthy = run(repo.git)
+    assert healthy[0] == (2 if mode == 'quick' else 0), (mode, healthy)
+    saved = repo.root / 'saved'
+    pack.rename(saved)
+    missing = run(repo.git)
+    expected = 10 if args[0] == 'fsck' else 1 if args[0] == 'verify-pack' else 128
+    assert missing[0] == (0 if peer else expected), (mode, missing)
+    pack.symlink_to(saved)
+    before = verification_image(repo)
+    assert run(tool) == healthy, mode
+    assert pack.is_symlink() and verification_image(repo) == before
+    pack.unlink()
+    pack.mkdir()
+    before = verification_image(repo)
+    assert run(tool) == missing, mode
+    assert verification_image(repo) == before
+    pack.rmdir()
+    if tool != repo.git:
+        # A named pack is a seekable input. Never ask Git to open an unpaired pipe.
+        pipe = repo.root / 'pipe'
+        os.mkfifo(pipe)
+        for linked in (False, True):
+            if linked:
+                pack.symlink_to(pipe)
+            else:
+                os.link(pipe, pack)
+            inode = pack.lstat().st_ino
+            before = verification_image(repo)
+            assert run(tool) == missing, mode
+            assert verification_image(repo) == before and pack.lstat().st_ino == inode
+            pack.unlink()
+        pipe.unlink()
+    saved.rename(pack)
+    assert index.read_bytes() == original and run(tool) == healthy, mode
+    git('fsck', '--strict', '--full')
+
+
 def check_sidecar_input(repo, tool, case):
     mode = case.removeprefix('sidecar-input-')
     seed(repo)
@@ -9132,6 +9253,25 @@ def main():
                   'rollup-limit-config',
                   'rollup-limit-config-bitmap',
                   'rollup-limit-fit',
+                  'pack-shared-named',
+                  'pack-shared-named-output',
+                  'pack-shared-keep',
+                  'pack-shared-promisor',
+                  'pack-shared-both',
+                  'pack-input-full',
+                  'pack-input-strict',
+                  'pack-input-quick',
+                  'pack-input-connected',
+                  'pack-input-verify',
+                  'pack-input-standalone',
+                  'pack-input-index',
+                  'pack-input-stat',
+                  'pack-input-strict-index',
+                  'pack-input-cat',
+                  'pack-input-peer-full',
+                  'pack-input-peer-connected',
+                  'pack-input-peer-strict',
+                  'pack-input-peer-cat',
                   'sidecar-input-duplicate',
                   'sidecar-input-strict',
                   'sidecar-input-connected',
@@ -9597,6 +9737,10 @@ def main():
                 check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
+            elif case.startswith('pack-shared-'):
+                check_shared_pack_input(repo, args.fori.resolve(), case)
+            elif case.startswith('pack-input-'):
+                check_pack_input(repo, args.fori.resolve(), case)
             elif case.startswith('sidecar-input-'):
                 check_sidecar_input(repo, args.fori.resolve(), case)
             elif case.startswith('verify-links-'):

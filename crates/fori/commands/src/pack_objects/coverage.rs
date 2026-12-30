@@ -4,7 +4,6 @@
 use fori_core::{FileDigest, HashKind, Id};
 use fori_odb::ObjectStore;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -57,7 +56,7 @@ pub(super) fn covered<H: HashKind>(store: &ObjectStore<H>, objects: &Path, pack:
 }
 
 fn trailer<H: HashKind>(path: &Path) -> Option<Id<H>> {
-    let mut file = File::open(path).ok()?;
+    let (mut file, _) = fori_odb::open_pack_file(path).ok()?;
     file.seek(SeekFrom::End(-i64::try_from(H::LEN).ok()?)).ok()?;
     let mut bytes = H::Bytes::default();
     file.read_exact(bytes.as_mut()).ok()?;
@@ -65,8 +64,8 @@ fn trailer<H: HashKind>(path: &Path) -> Option<Id<H>> {
 }
 
 fn valid<H: HashKind>(path: &Path, binding: Id<H>, count: usize) -> Option<bool> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len().checked_sub(H::LEN as u64)?;
+    let (mut file, meta) = fori_odb::open_pack_file(path).ok()?;
+    let len = meta.len().checked_sub(H::LEN as u64)?;
     let mut digest = H::File::default();
     let mut buf = [0; 32768];
     let mut body = (&mut file).take(len);

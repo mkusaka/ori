@@ -86,7 +86,7 @@ impl<H: HashKind> PackIndex<H> {
         mut position: impl FnMut(Id<H>) -> Option<usize>,
         count: usize,
     ) -> Option<(usize, Vec<u8>)> {
-        let (file, _) = crate::table::open_sidecar(path).ok()?;
+        let (file, _) = crate::open_pack_file(path).ok()?;
         let mut input = BufReader::new(file);
         let header = read::<12>(&mut input)?;
         if !header.starts_with(b"BITM\0\x01") || header[6] != 0 || header[7] & !0x14 != 1 {

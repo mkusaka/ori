@@ -3,7 +3,7 @@ use super::{
     pack::{Entry, Region},
 };
 use fori_core::{Error, HashKind, Id, Reason, Result};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
@@ -51,7 +51,7 @@ impl<H: HashKind> ObjectStore<H> {
         for refresh in [false, true] {
             for idx in self.indexes(refresh)?.iter() {
                 let Some(pos) = idx.find(id)? else { continue };
-                let file = match File::open(&idx.path) {
+                let (file, meta) = match crate::open_pack_file(&idx.path) {
                     Ok(f) => f,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
@@ -59,12 +59,7 @@ impl<H: HashKind> ObjectStore<H> {
                 let position = |at| idx.storage_position(at, self.options.in_memory_reverse_index, self.packs.report);
                 let end = match position(pos)?.1 {
                     Some(end) => end,
-                    None => file
-                        .metadata()
-                        .map_err(|e| Error::io("stat", &idx.path, e))?
-                        .len()
-                        .checked_sub(H::LEN as u64)
-                        .ok_or_else(bad)?,
+                    None => meta.len().checked_sub(H::LEN as u64).ok_or_else(bad)?,
                 };
                 let (entry, _) = Region { file: &file, pos, end }.header::<H>()?;
                 let base = match entry {
