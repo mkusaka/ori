@@ -373,10 +373,10 @@ pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str)
     dispatch(ctx, args, Listing::Refs(name))
 }
 
-// Tag actions depend on the predicates left after resets. Resolve once, when the
+// Branch and tag actions depend on the predicates left after resets. Resolve once, when the
 // option consumes its argument, rather than passing names through a second parser.
 #[derive(Default)]
-pub(super) struct TagFilters<H: HashKind> {
+pub(super) struct RefFilters<H: HashKind> {
     store: Option<ObjectStore<H>>,
     tests: Vec<(Test, Id<H>)>,
     pub(super) points: Vec<Id<H>>,
@@ -385,7 +385,7 @@ pub(super) struct TagFilters<H: HashKind> {
     pub(super) ignore_case: bool,
 }
 
-impl<H: HashKind> TagFilters<H> {
+impl<H: HashKind> RefFilters<H> {
     fn objects(&mut self, ctx: &Context<'_>) -> Result<&ObjectStore<H>> {
         Ok(match self.store {
             Some(ref store) => store,
@@ -470,24 +470,34 @@ impl<H: HashKind> TagFilters<H> {
     }
 }
 
-pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    dispatch(ctx, args, Listing::Branches(opts))
+pub(super) fn branches<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    opts: &crate::branch::List,
+    filters: RefFilters<H>,
+) -> Result<ExitStatus> {
+    prepare(ctx, args, Listing::Branches(opts), filters)
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => prepare::<Sha1>(ctx, args, listing),
-        Format::Sha256 => prepare::<Sha256>(ctx, args, listing),
+        Format::Sha1 => prepare::<Sha1>(ctx, args, listing, RefFilters::default()),
+        Format::Sha256 => prepare::<Sha256>(ctx, args, listing, RefFilters::default()),
     }
 }
 
-fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> Result<ExitStatus> {
+fn prepare<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    listing: Listing<'_>,
+    filters: RefFilters<H>,
+) -> Result<ExitStatus> {
     let mut input = Vec::new();
     let colour = match &listing {
         Listing::Refs(_) => ctx.reference_colour(false)?,
         Listing::Branches(opts) => opts.colour.clone(),
     };
-    let mut store = None;
+    let mut store = filters.store;
     let mut query = match Query::<H>::parse(args, colour, matches!(listing, Listing::Refs(_)), |test, name| {
         let objects = match &store {
             Some(objects) => objects,
@@ -535,9 +545,8 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
     match listing {
         Listing::Refs(_) => (),
         Listing::Branches(opts) => {
-            if let Some(status) = opts.check_action::<H>(ctx, !query.points.is_empty() || !query.tests.is_empty())? {
-                return Ok(status);
-            }
+            query.points = filters.points;
+            query.tests = filters.tests;
             branches = Some(opts);
             if let Some(template) = opts.template() {
                 query.format =

@@ -991,6 +991,44 @@ def branch_prefix_values(r):
     yield step('show-ref', '--verify', 'refs/heads/side')
 
 
+def branch_action_resets(r):
+    seed(r)
+    r.setup('branch', '--track', 'side', 'main')
+    for args in [('-d', '--no-delete'), ('-m', '--no-move'), ('-c', '--no-copy'),
+                 ('--edit-description', '--no-edit-description'), ('--unset-upstream', '--no-unset-upstream'),
+                 ('-u', 'missing', '--no-set-upstream-to'), ('--dry-run', '--no-dry-run'),
+                 ('--recurse-submodules', '--no-recurse-submodules'), ('-d', '--no-del', 'side'),
+                 ('--list', '--no-list', 'created'), ('--show-current', '--no-show-current', 'other'),
+                 ('--delete', '--no-delete', '-m', 'other', 'moved'), ('-C', '--no-copy', 'moved', 'created'),
+                 ('-M', '--no-move', 'created', 'moved'), ('-D', '--no-delete', 'moved'),
+                 ('--unset-upstream', '--no-unset-upstream', '-l', 'side'), ('-d', '-l', '--no-list', 'side')]:
+        yield step('branch', *args)
+    yield step('branch', '--format=%(refname) %(upstream)')
+
+
+def branch_display_actions(r):
+    seed(r)
+    for args in [('--sort=missing', 'side'), ('--format=%(unknown)', 'second'), ('--color=auto', 'third'),
+                 ('--abbrev=5', '--omit-empty', 'fourth'), ('-a', 'side'), ('-r', 'side'), ('-avd', 'side'),
+                 ('--points-at=HEAD', '--no-points-at', 'extra'), ('--no-points-at', '-d', 'extra'),
+                 ('--points-at=HEAD', '--no-points-at', '-d', 'fourth'), ('--format', '-D', '-d', 'third'),
+                 ('--sort=missing', '-d', 'second'), ('-di', 'side')]:
+        yield step('branch', *args)
+    yield step('show-ref', '--branches')
+
+
+def branch_action_validation(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for bad in ('--points-at=missing', '--contains=missing', '--no-merged=missing', '--color=bad',
+                '--abbrev=bad', '--column=row,bad', '--track=bad'):
+        yield step('branch', '-D', bad, '--no-points-at', 'side')
+        yield step('branch', bad, '--unknown', '-D', 'side')
+    yield step('branch', '-D', '--points-at=HEAD', '--no-list', 'side')
+    yield step('branch', '-d', '--no-delete', '--show-current', '--list')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+
+
 def branch_force_resets(r):
     seed(r)
     r.setup('branch', 'side')
@@ -3050,6 +3088,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-switch-values': branch_switch_values,
          'names.branch-prefixes': branch_prefixes, 'names.branch-ambiguous': branch_ambiguous,
          'names.branch-prefix-values': branch_prefix_values, 'names.branch-force-resets': branch_force_resets,
+         'names.branch-action-resets': branch_action_resets, 'names.branch-display-actions': branch_display_actions,
+         'names.branch-action-validation': branch_action_validation,
          'names.branch-tracking-switches': branch_tracking_switches,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,

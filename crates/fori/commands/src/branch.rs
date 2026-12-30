@@ -30,29 +30,6 @@ pub(crate) struct List {
 }
 
 impl List {
-    // Check after filter resolution: --no-points-at clears selection, not earlier errors.
-    pub(super) fn check_action<H: HashKind>(
-        &self,
-        ctx: &mut Context<'_>,
-        filtered: bool,
-    ) -> Result<Option<ExitStatus>> {
-        let list = self.list || filtered || self.forked.is_some();
-        if self.current {
-            if list {
-                return usage_error().map(Some);
-            }
-            let name = revision::head::<H>(&ctx.repo.layout)?.name;
-            if let Some(branch) = name.strip_prefix(b"refs/heads/") {
-                ctx.line(branch)?;
-            }
-            return Ok(Some(ExitStatus::Success));
-        }
-        if !self.patterns.is_empty() && !list {
-            return Err(Error::unsupported("branch creation"));
-        }
-        Ok(None)
-    }
-
     /// The built-in non-verbose format never asks for an ambiguous short
     /// refname, so it need not enumerate unrelated tags or remote branches.
     pub(crate) fn plain_prefix(&self) -> &'static [u8] {
@@ -310,14 +287,6 @@ fn long_option(long: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
     crate::options::long_option(long, FLAGS)
 }
 
-fn column_option(arg: &[u8]) -> Option<&[u8]> {
-    match arg {
-        b"--column" => Some(b"always"),
-        b"--no-column" => Some(b"never"),
-        _ => arg.strip_prefix(b"--column="),
-    }
-}
-
 pub(super) fn colour_slot(slot: &[u8]) -> bool {
     matches!(slot, b"reset" | b"plain" | b"remote" | b"local" | b"current" | b"upstream" | b"worktree")
 }
@@ -347,24 +316,36 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => crate::refs::default_entry(ctx, index, source, key, value)?,
         }
     }
-    // Resolve prefixes before routing. Values can themselves spell writer switches.
-    let mut args = std::borrow::Cow::Borrowed(args);
-    let mut positional = false;
-    let mut listing = false;
-    let mut action = false;
-    let mut skip = false;
-    for index in 0..args.len() {
-        if skip {
-            skip = false;
-            continue;
-        }
-        let arg = args[index].as_bytes();
+    match ctx.repo.layout.format {
+        Format::Sha1 => parse::<Sha1>(ctx, args, columns, forwarded),
+        Format::Sha256 => parse::<Sha256>(ctx, args, columns, forwarded),
+    }
+}
+
+fn parse<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    mut columns: crate::refs::Columns,
+    mut forwarded: Vec<OsString>,
+) -> Result<ExitStatus> {
+    use change::tracking::Mode;
+    use for_each_ref::Test;
+    let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
+    let mut write = change::Options::default();
+    let mut filters = for_each_ref::RefFilters::<H>::default();
+    let mut forks = Vec::new();
+    let mut ignore_case = false;
+    let mut legacy = false;
+    // Uppercase action bits survive both --no-force and the lowercase action reset.
+    let (mut delete, mut rename, mut copy) = (false, false, false);
+    let mut args = args.iter().map(|s| s.as_bytes());
+    while let Some(arg) = args.next() {
         if matches!(arg, b"--" | b"--end-of-options") {
-            positional |= index + 1 < args.len();
+            write.names.extend(args);
             break;
         }
         let Some(long) = arg.strip_prefix(b"--") else {
-            if let Some(flags) = arg.strip_prefix(b"-") {
+            if let Some(flags) = arg.strip_prefix(b"-").filter(|flags| !flags.is_empty()) {
                 if flags.len() >= 3
                     && !matches!(flags[0], b't' | b'u')
                     && (flags.starts_with(b"no-") || FLAGS.iter().any(|name| name.starts_with(flags)))
@@ -376,19 +357,35 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     match flag {
                         b'h' => return usage(ctx.out),
                         b'u' => {
-                            action = true;
-                            skip = i + 1 == flags.len();
+                            let target = if i + 1 == flags.len() { args.next() } else { Some(&flags[i + 1..]) };
+                            let Some(target) = target else {
+                                eprintln!("error: switch `u' requires a value");
+                                return Ok(ExitStatus::Usage);
+                            };
+                            write.upstream = Some(target);
                             break;
                         }
                         b't' => {
-                            if change::short_track(&flags[i + 1..]).is_none() {
+                            let Some(mode) = change::short_track(&flags[i + 1..]) else {
                                 return change::invalid_track();
-                            }
+                            };
+                            write.track = mode;
+                            legacy = false;
                             break;
                         }
-                        b'd' | b'D' | b'm' | b'M' | b'c' | b'C' => action = true,
-                        b'l' | b'a' | b'r' => listing = true,
-                        b'v' | b'q' | b'f' | b'i' => (),
+                        b'd' => write.delete = true,
+                        b'D' => delete = true,
+                        b'm' => write.rename = true,
+                        b'M' => rename = true,
+                        b'c' => write.copy = true,
+                        b'C' => copy = true,
+                        b'l' => opts.list = true,
+                        b'a' => opts.scope = Scope::Both,
+                        b'r' => opts.scope = Scope::Remote,
+                        b'v' => opts.verbose = opts.verbose.saturating_add(1),
+                        b'q' => write.quiet = true,
+                        b'f' => write.force = true,
+                        b'i' => ignore_case = true,
                         _ => {
                             eprintln!("error: unknown switch `{}'", char::from(flag));
                             return usage_error();
@@ -396,14 +393,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                 }
             } else {
-                positional = true;
+                write.names.push(arg);
             }
             continue;
         };
         let Some((name, enabled)) = long_option(long)? else { return usage_error() };
-        let mut parts = long.splitn(2, |&c| c == b'=');
-        let key = parts.next().unwrap_or_default();
-        let value = parts.next();
+        let value = long.splitn(2, |&c| c == b'=').nth(1);
         let takes_word = matches!(name, b"contains" | b"merged")
             || enabled
                 && matches!(
@@ -417,117 +412,73 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         | b"sort"
                         | b"points-at"
                 );
-        skip = takes_word && value.is_none();
-        match name {
-            b"delete"
-            | b"move"
-            | b"copy"
-            | b"edit-description"
-            | b"unset-upstream"
-            | b"set-upstream-to"
-            | b"delete-merged"
-            | b"dry-run"
-            | b"recurse-submodules" => action |= enabled,
-            b"quiet" | b"verbose" | b"track" | b"force" | b"create-reflog" | b"set-upstream" | b"column" => (),
-            _ => listing = true,
-        }
         let neg = if enabled { "" } else { "no-" };
         if value.is_some() && !takes_word && !(enabled && matches!(name, b"track" | b"color" | b"abbrev" | b"column")) {
             eprintln!("error: option `{neg}{}' takes no value", String::from_utf8_lossy(name));
             return Ok(ExitStatus::Usage);
         }
-        if name == b"track" && value.is_some_and(|v| !matches!(v, b"direct" | b"inherit")) {
-            return change::invalid_track();
-        }
-        if key.len() != name.len() + neg.len() {
-            let expanded = [b"--".as_slice(), neg.as_bytes(), name, &long[key.len()..]].concat();
-            args.to_mut()[index] = std::os::unix::ffi::OsStringExt::from_vec(expanded);
-        }
-    }
-    if action || positional && !listing {
-        return change::run(ctx, &args, columns);
-    }
-    list(ctx, &args, columns, forwarded)
-}
-
-fn list(
-    ctx: &mut Context<'_>,
-    args: &[OsString],
-    mut columns: crate::refs::Columns,
-    mut forwarded: Vec<OsString>,
-) -> Result<ExitStatus> {
-    let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
-    let mut forks = Vec::new();
-    let mut patterns = Vec::new();
-    let mut ignore_case = false;
-    let mut args = args.iter();
-    let mut options = true;
-    while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
-        if !options || !bytes.starts_with(b"-") {
-            patterns.push(bytes);
-            continue;
-        }
-        let mut parts = bytes.splitn(2, |&b| b == b'=');
-        let key = parts.next().unwrap_or_default();
-        let value = parts.next();
-        match bytes {
-            b"--" | b"--end-of-options" => options = false,
-            b"--show-current" | b"--no-show-current" => opts.current = bytes == b"--show-current",
-            b"--list" | b"--no-list" => opts.list = bytes == b"--list",
-            b"--no-sort" | b"--no-points-at" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
-            b"--no-format" => {
-                opts.custom = false;
-                forwarded.push(arg.clone());
+        let word = if takes_word {
+            match value.or_else(|| args.next()) {
+                Some(word) => word,
+                None if matches!(name, b"contains" | b"merged" | b"with" | b"without") => b"HEAD",
+                None => {
+                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                    return Ok(ExitStatus::Usage);
+                }
             }
-            b"--ignore-case" | b"--no-ignore-case" => ignore_case = bytes == b"--ignore-case",
-            b"--quiet"
-            | b"--track"
-            | b"--no-track"
-            | b"--track=direct"
-            | b"--track=inherit"
-            | b"--force"
-            | b"--create-reflog"
-            | b"--set-upstream"
-            | b"--no-quiet"
-            | b"--no-force"
-            | b"--no-create-reflog"
-            | b"--no-recurse-submodules"
-            | b"--no-dry-run"
-            | b"--no-delete"
-            | b"--no-move"
-            | b"--no-copy"
-            | b"--no-edit-description"
-            | b"--no-set-upstream-to"
-            | b"--no-set-upstream"
-            | b"--no-unset-upstream" => (),
-            b"--abbrev" => opts.abbrev = None,
-            b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
-            _ if let Some(style) = column_option(bytes) => {
+        } else {
+            b""
+        };
+        match name {
+            b"show-current" => opts.current = enabled,
+            b"list" => opts.list = enabled,
+            b"ignore-case" => ignore_case = enabled,
+            b"quiet" => write.quiet = enabled,
+            b"force" => write.force = enabled,
+            b"delete" => write.delete = enabled,
+            b"copy" => write.copy = enabled,
+            b"move" => write.rename = enabled,
+            b"delete-merged" => write.merged.push(word),
+            b"dry-run" => write.dry = enabled,
+            b"edit-description" => write.describe = enabled,
+            b"create-reflog" => write.log = enabled,
+            b"set-upstream-to" => write.upstream = enabled.then_some(word),
+            b"unset-upstream" => write.unset = enabled,
+            b"set-upstream" => {
+                legacy = enabled;
+                write.track = Mode::None;
+            }
+            b"recurse-submodules" => write.recurse = Some(enabled),
+            b"track" => {
+                legacy = false;
+                write.track = match (enabled, value) {
+                    (false, _) => Mode::None,
+                    (_, None | Some(b"direct")) => Mode::Direct,
+                    (_, Some(b"inherit")) => Mode::Inherit,
+                    _ => return change::invalid_track(),
+                };
+            }
+            b"abbrev" if !enabled => opts.abbrev = Some(usize::MAX),
+            b"abbrev" if value.is_none() => opts.abbrev = None,
+            b"column" => {
+                let style = if enabled { value.unwrap_or(b"always") } else { b"never" };
                 if !columns.option(style) {
                     return Ok(ExitStatus::Usage);
                 }
             }
-            _ if key == b"--abbrev" => {
+            b"abbrev" => {
                 let Some(width) = crate::show_ref::Abbrev::parse(value.unwrap_or_default()) else {
                     eprintln!("error: option `abbrev' expects a numerical value");
                     return Ok(ExitStatus::Usage);
                 };
                 opts.abbrev = width.minimum();
             }
-            _ if key == b"--forked" => {
-                let Some(value) = value.or_else(|| args.next().map(|a| a.as_bytes())) else {
-                    eprintln!("error: option `forked' requires a value");
-                    return Ok(ExitStatus::Usage);
-                };
-                forks.push(value);
-            }
-            b"--all" => opts.scope = Scope::Both,
-            b"--remotes" => opts.scope = Scope::Remote,
-            b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
-            b"--no-verbose" => opts.verbose = 0,
-            b"--no-color" => opts.colour = opts.colour.force(false),
-            _ if key == b"--color" => {
+            b"forked" => forks.push(word),
+            b"all" => opts.scope = Scope::Both,
+            b"remotes" => opts.scope = Scope::Remote,
+            b"verbose" => opts.verbose = if enabled { opts.verbose.saturating_add(1) } else { 0 },
+            b"color" if !enabled => opts.colour = opts.colour.force(false),
+            b"color" => {
                 opts.colour = match for_each_ref::colour_option(opts.colour, value.unwrap_or(b"always")) {
                     Ok(colour) => colour,
                     Err(message) => {
@@ -536,73 +487,89 @@ fn list(
                     }
                 };
             }
-            _ if bytes.starts_with(b"--") => {
-                let key = match key {
-                    b"--with" => b"--contains".as_slice(),
-                    b"--without" => b"--no-contains",
-                    _ => key,
-                };
-                let required = match key {
-                    b"--format" => {
-                        opts.custom = true;
-                        true
-                    }
-                    b"--sort" | b"--points-at" => true,
-                    b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => false,
-                    _ => return Err(Error::unsupported("branch option")),
-                };
-                let value = match value.or_else(|| args.next().map(|a| a.as_bytes())) {
-                    Some(value) => value,
-                    None if !required => b"HEAD",
-                    None => {
-                        eprintln!(
-                            "error: option `{}' requires a value",
-                            String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key))
-                        );
-                        return Ok(ExitStatus::Usage);
-                    }
-                };
-                forwarded.push(std::ffi::OsStr::from_bytes(key).to_owned());
-                forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
-            }
-            [b'-', flags @ ..] if !flags.is_empty() => {
-                for flag in flags {
-                    match flag {
-                        b't' => break,
-                        b'a' => opts.scope = Scope::Both,
-                        b'r' => opts.scope = Scope::Remote,
-                        b'v' => opts.verbose = opts.verbose.saturating_add(1),
-                        b'l' => opts.list = true,
-                        b'i' => ignore_case = true,
-                        b'q' | b'f' => (),
-                        _ => return Err(Error::unsupported("branch option")),
-                    }
+            b"format" | b"sort" | b"omit-empty" => {
+                if name == b"format" {
+                    opts.custom = enabled;
+                }
+                forwarded.push(format!("--{neg}{}", String::from_utf8_lossy(name)).into());
+                if takes_word {
+                    forwarded.push(std::ffi::OsStr::from_bytes(word).to_owned());
                 }
             }
-            _ => return Err(Error::unsupported("branch operation")),
+            b"points-at" if !enabled => filters.points.clear(),
+            _ => {
+                let test = match (name, enabled) {
+                    (b"contains" | b"with", true) => Test::Contains,
+                    (b"contains" | b"without", _) => Test::Missing,
+                    (b"merged", true) => Test::Merged,
+                    (b"merged", false) => Test::Unmerged,
+                    (b"points-at", _) => Test::Point,
+                    _ => return Err(Error::unsupported("branch option")),
+                };
+                if !filters.add(ctx, test, word)? {
+                    return Ok(ExitStatus::Usage);
+                }
+            }
         }
     }
     if !forks.is_empty() {
-        fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut List, forks: &[&[u8]]) -> Result<()> {
-            let refs = revision::refs::<H>(&ctx.repo.layout)?;
-            let tracking = for_each_ref::tracking::branches(&ctx.repo.config, &*refs)?;
-            opts.fork(&ctx.repo.config, &*refs, forks, &tracking)
+        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+        let tracking = for_each_ref::tracking::branches(&ctx.repo.config, &*refs)?;
+        opts.fork(&ctx.repo.config, &*refs, &forks, &tracking)?;
+    }
+    write.delete |= delete;
+    write.rename |= rename;
+    write.copy |= copy;
+    write.force |= delete || rename || copy;
+    let actions = write.actions();
+    let listing = opts.list || !forks.is_empty() || filters.list_option().is_some();
+    if actions + usize::from(listing) + usize::from(opts.current) > 1 {
+        return usage_error();
+    }
+    let create = actions == 0 && !listing && !opts.current && !write.names.is_empty();
+    if write.dry && write.merged.is_empty() {
+        return Err(Error::invalid("--dry-run requires --delete-merged"));
+    }
+    if write.recurse == Some(true) {
+        if !ctx.repo.config.boolean("submodule.propagatebranches", false)? {
+            return Err(Error::invalid(
+                "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
+            ));
         }
-        match ctx.repo.layout.format {
-            Format::Sha1 => select::<Sha1>(ctx, &mut opts, &forks)?,
-            Format::Sha256 => select::<Sha256>(ctx, &mut opts, &forks)?,
+        if !create {
+            return Err(Error::invalid("--recurse-submodules can only be used to create branches"));
         }
+    }
+    opts.columns = columns.finish((opts.verbose != 0).then_some("--verbose"))?;
+    if create && opts.scope != Scope::Local {
+        return Err(Error::invalid(
+            "the -a, and -r, options to 'git branch' do not take a branch name.\nDid you mean to use: -a|-r --list <pattern>?",
+        ));
+    }
+    if write.delete && opts.scope == Scope::Both && !write.names.is_empty() {
+        return Err(Error::invalid("cannot use -a with -d"));
+    }
+    if create && legacy {
+        return Err(Error::invalid(
+            "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead",
+        ));
+    }
+    if create || actions != 0 {
+        write.remote = opts.scope == Scope::Remote;
+        return change::run::<H>(ctx, &write);
+    }
+    if opts.current {
+        let name = revision::head::<H>(&ctx.repo.layout)?.name;
+        if let Some(branch) = name.strip_prefix(b"refs/heads/") {
+            ctx.line(branch)?;
+        }
+        return Ok(ExitStatus::Success);
     }
     if ignore_case {
         forwarded.push(OsString::from("--ignore-case"));
     }
-    opts.patterns = patterns.into_iter().map(|p| Pattern::new(p, false, ignore_case)).collect();
-    if opts.current {
-        // Current-branch display validates filter targets, but never renders or sorts rows.
-        forwarded.extend([OsString::from("--no-sort"), OsString::from("--no-format")]);
-    }
-    opts.columns = columns.finish((opts.verbose != 0).then_some("--verbose"))?;
-    for_each_ref::branches(ctx, &forwarded, &opts)
+    opts.patterns = write.names.into_iter().map(|p| Pattern::new(p, false, ignore_case)).collect();
+    for_each_ref::branches(ctx, &forwarded, &opts, filters)
 }
 
 pub(crate) fn detached<H: HashKind>(

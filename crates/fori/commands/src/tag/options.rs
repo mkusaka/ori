@@ -110,7 +110,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     let mut mode = Mode::default();
-    let mut filters = for_each_ref::TagFilters::<H>::default();
+    let mut filters = for_each_ref::RefFilters::<H>::default();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         if matches!(arg, b"--" | b"--end-of-options") {

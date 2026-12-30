@@ -48,7 +48,7 @@ fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
     mut opt: Options<'_>,
     mode: Option<u8>,
-    mut filters: for_each_ref::TagFilters<H>,
+    mut filters: for_each_ref::RefFilters<H>,
 ) -> Result<ExitStatus> {
     let predicate = filters.list_option();
     let only_list = opt.lines.map(|_| "-n").or(predicate);

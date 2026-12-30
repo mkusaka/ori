@@ -6,9 +6,9 @@ mod recursive;
 mod relocate;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, for_each_ref::tracking as upstream, ranges, revision};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, HashKind, Result};
 use fori_refs::{Follow, RefName, RefStore, Target};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::path::PathBuf;
 use tracking::Mode;
 
 fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
@@ -43,175 +43,38 @@ pub(super) fn invalid_track() -> Result<ExitStatus> {
 }
 
 #[derive(Default)]
-struct Options<'a> {
-    recurse: Option<bool>,
-    delete: bool,
-    remote: bool,
-    merged: Vec<&'a [u8]>,
-    dry: bool,
-    rename: bool,
-    copy: bool,
-    force: bool,
-    log: bool,
-    quiet: bool,
-    track: Mode,
-    upstream: Option<&'a [u8]>,
-    unset: bool,
-    describe: bool,
-    names: Vec<&'a [u8]>,
+pub(super) struct Options<'a> {
+    pub(super) recurse: Option<bool>,
+    pub(super) delete: bool,
+    pub(super) remote: bool,
+    pub(super) merged: Vec<&'a [u8]>,
+    pub(super) dry: bool,
+    pub(super) rename: bool,
+    pub(super) copy: bool,
+    pub(super) force: bool,
+    pub(super) log: bool,
+    pub(super) quiet: bool,
+    pub(super) track: Mode,
+    pub(super) upstream: Option<&'a [u8]>,
+    pub(super) unset: bool,
+    pub(super) describe: bool,
+    pub(super) names: Vec<&'a [u8]>,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::refs::Columns) -> Result<ExitStatus> {
-    let mut opts = Options::default();
-    let mut verbose = false;
-    let mut forced_action = false;
-    let mut args = args.iter().map(|s| s.as_bytes());
-    while let Some(arg) = args.next() {
-        match arg {
-            b"--" | b"--end-of-options" => {
-                opts.names.extend(args);
-                break;
-            }
-            b"--recurse-submodules" | b"--no-recurse-submodules" => opts.recurse = Some(arg == b"--recurse-submodules"),
-            b"--delete" => opts.delete = true,
-            b"--set-upstream" => {
-                return Err(Error::invalid(
-                    "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead",
-                ));
-            }
-            b"--remotes" => opts.remote = true,
-            _ if matches!(
-                arg.split(|&b| b == b'=').next(),
-                Some(
-                    b"--list"
-                        | b"--with"
-                        | b"--without"
-                        | b"--show-current"
-                        | b"--contains"
-                        | b"--no-contains"
-                        | b"--merged"
-                        | b"--no-merged"
-                        | b"--points-at"
-                        | b"--forked"
-                )
-            ) =>
-            {
-                return super::usage_error();
-            }
-            b"--dry-run" => opts.dry = true,
-            b"--delete-merged" => {
-                let Some(pattern) = args.next() else {
-                    eprintln!("error: option `delete-merged' requires a value");
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.merged.push(pattern);
-            }
-            _ if let Some(pattern) = arg.strip_prefix(b"--delete-merged=") => opts.merged.push(pattern),
-            b"--copy" => opts.copy = true,
-            b"--move" => opts.rename = true,
-            b"--force" | b"--no-force" => opts.force = arg == b"--force",
-            b"--create-reflog" | b"--no-create-reflog" => opts.log = arg == b"--create-reflog",
-            b"--no-dry-run" => opts.dry = false,
-            b"--no-track" => opts.track = Mode::None,
-            b"--track" | b"--track=direct" => opts.track = Mode::Direct,
-            b"--track=inherit" => opts.track = Mode::Inherit,
-            _ if arg.starts_with(b"--track=") => return invalid_track(),
-            b"--unset-upstream" => opts.unset = true,
-            b"--edit-description" => opts.describe = true,
-            b"--set-upstream-to" => {
-                let Some(target) = args.next() else {
-                    eprintln!("error: option `set-upstream-to' requires a value");
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.upstream = Some(target);
-            }
-            arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
-            b"--quiet" | b"--no-quiet" => opts.quiet = arg == b"--quiet",
-            b"--verbose" | b"--no-verbose" => verbose = arg == b"--verbose",
-            _ if let Some(style) = super::column_option(arg) => {
-                if !columns.option(style) {
-                    return Ok(ExitStatus::Usage);
-                }
-            }
-            [b'-', flags @ ..] if !flags.is_empty() => {
-                let mut flags = flags.iter();
-                while let Some(&flag) = flags.next() {
-                    match flag {
-                        b'l' => return super::usage_error(),
-                        b'd' => opts.delete = true,
-                        b'r' => opts.remote = true,
-                        b'm' | b'M' => {
-                            opts.rename = true;
-                            forced_action |= flag == b'M';
-                        }
-                        b'c' | b'C' => {
-                            opts.copy = true;
-                            forced_action |= flag == b'C';
-                        }
-                        b'D' => {
-                            forced_action = true;
-                            opts.delete = true;
-                        }
-                        b'f' => opts.force = true,
-                        b'u' => {
-                            let target = if flags.as_slice().is_empty() { args.next() } else { Some(flags.as_slice()) };
-                            let Some(target) = target else {
-                                eprintln!("error: switch `u' requires a value");
-                                return Ok(ExitStatus::Usage);
-                            };
-                            opts.upstream = Some(target);
-                            break;
-                        }
-                        b't' => {
-                            let Some(mode) = short_track(flags.as_slice()) else { return invalid_track() };
-                            opts.track = mode;
-                            break;
-                        }
-                        b'q' => opts.quiet = true,
-                        b'v' => verbose = true,
-                        _ => return Err(Error::unsupported("branch option")),
-                    }
-                }
-            }
-            _ => opts.names.push(arg),
-        }
-    }
-    // --no-force clears -f, not the force bit carried by -D, -M or -C.
-    opts.force |= forced_action;
-    // Repeated switches for one action are allowed, but distinct actions conflict.
-    let actions = [
-        opts.delete,
-        opts.rename,
-        opts.copy,
-        opts.describe,
-        opts.upstream.is_some(),
-        opts.unset,
-        !opts.merged.is_empty(),
-    ];
-    let action_count = actions.into_iter().filter(|active| *active).count();
-    if action_count > 1 {
-        return super::usage_error();
-    }
-    if opts.dry && opts.merged.is_empty() {
-        return Err(Error::invalid("--dry-run requires --delete-merged"));
-    }
-    columns.finish(verbose.then_some("--verbose"))?;
-    if !opts.dry {
-        ctx.repo.layout.check_ref_writer()?;
-    }
-    if opts.recurse == Some(true) {
-        if !ctx.repo.config.boolean("submodule.propagatebranches", false)? {
-            return Err(Error::invalid(
-                "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
-            ));
-        }
-        if action_count != 0 || opts.names.is_empty() {
-            return Err(Error::invalid("--recurse-submodules can only be used to create branches"));
-        }
-    }
-    match ctx.repo.layout.format {
-        Format::Sha1 => change::<Sha1>(ctx, &opts),
-        Format::Sha256 => change::<Sha256>(ctx, &opts),
+impl Options<'_> {
+    pub(super) fn actions(&self) -> usize {
+        [
+            self.delete,
+            self.rename,
+            self.copy,
+            self.describe,
+            self.upstream.is_some(),
+            self.unset,
+            !self.merged.is_empty(),
+        ]
+        .into_iter()
+        .filter(|active| *active)
+        .count()
     }
 }
 
@@ -263,7 +126,10 @@ fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[
     branch_name(ctx, input)
 }
 
-fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+    if !opts.dry {
+        ctx.repo.layout.check_ref_writer()?;
+    }
     if opts.remote && !opts.delete {
         return Ok(ExitStatus::Usage);
     }
