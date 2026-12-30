@@ -51,6 +51,10 @@ def stage(name):
     if name.startswith(('Set up ', 'Run actions/checkout@', 'Post Run actions/checkout@', 'Complete ',
                         'Reserve fresh race evidence directories')):
         return 'setup'
+    if name in ('Refuse compatibility-format writers before touching state or stdin',
+                'Test HTTPS with disposable certificates and Git http-backend',
+                'Verify the public repository with the system trust store'):
+        return 'checks'
     if name.startswith(('Trial writer-errors-', 'Trial concurrent seed ', 'Verify stopped stash for seed ',
                         'Check shared race controls', 'Run cargo test ', 'Run cargo clippy ', 'Run cargo fmt ',
                         'Run sh compat/verify/ci.sh run ', 'Run python3 -B -m unittest ',

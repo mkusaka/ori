@@ -88,6 +88,23 @@ An unsuccessful shared native setup leaves both controls and workspace
 coverage missing. The Linux configuration diagnostic is for setup or
 workspace failures, not a control mismatch or artifact delivery failure.
 
+## Read a failed compatibility job
+
+The native client restore (or standalone ARM build) must succeed before a
+comparison can start. After that, inspect the writer refusal probe, local
+transport probes, public trust check and scenario report separately. Each
+probe step has a five-minute timeout inside the 60-minute job. On SHA-1/files,
+`Local transport exits: HTTPS=0 SOCKS=0` means both disposable tests passed.
+The public repository check still needs successful earlier steps and runs
+only on Linux. A failed local probe must not trigger a live request.
+
+An ordinary probe failure keeps the job red but does not skip the comparison.
+Check `compat-<os>-<kind>` against the registry at the tested commit with
+`tests/compat/results.py`. A difference can leave a useful report. Conversely,
+a matching report cannot clear an earlier failure, even if the upload was
+successful. Cancellation, runner loss and a job timeout may prevent publication.
+Keep upstream self-comparisons separate; those do not depend on native clients.
+
 ## Check the fast main test profile
 
 Only a push to `main` selects `fast-tests`. It sets Cargo's test optimization

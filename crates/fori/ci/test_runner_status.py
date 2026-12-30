@@ -108,6 +108,21 @@ class Timings(unittest.TestCase):
         self.assertEqual(totals['artifacts'], 60)
         self.assertEqual(sum(totals.values()), 180)
 
+    def test_compatibility_probe_failure_and_later_comparison_both_cost_time(self):
+        def step(name, start, end, result):
+            return dict(name=name, started_at=f'2026-01-01T01:0{start}:00Z',
+                        completed_at=f'2026-01-01T01:0{end}:00Z', conclusion=result)
+
+        steps = [step('Refuse compatibility-format writers before touching state or stdin', 0, 1, 'success'),
+                 step('Test HTTPS with disposable certificates and Git http-backend', 1, 2, 'failure'),
+                 step('Verify the public repository with the system trust store', 2, 2, 'skipped'),
+                 step("Run bash crates/fori/ci/compare.sh run 'sha1-files'", 2, 3, 'success')]
+        times, _ = job_times(dict(JOB, steps=steps))
+        self.assertEqual(times['checks'], 180)
+        self.assertEqual(times['other'], 0)
+        self.assertEqual(stage(steps[2]['name']), 'checks')
+        self.assertEqual(classify(dict(JOB, steps=steps)), 'failed-step')
+
     def test_named_writer_uploads_still_count_as_artifacts(self):
         self.assertEqual(stage('Trial writer-errors-macos-26-7'), 'checks')
         self.assertEqual(stage('Publish writer-errors-macos-26-7'), 'artifacts')
