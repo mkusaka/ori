@@ -5,6 +5,7 @@ use crate::invalid;
 pub use external::external_command;
 use std::process::{Child, Command, Stdio};
 use std::{
+    borrow::Cow,
     env,
     ffi::{OsStr, OsString},
     io,
@@ -203,6 +204,49 @@ mod tests {
     }
 
     #[test]
+    fn only_executable_names_ignore_case() {
+        let plain = OsStr::from_bytes(b"dir/\xff/PLiNk.ExE -v");
+        assert!(matches!(executable(plain), Cow::Borrowed(b"dir/\xff/PLiNk.ExE")));
+        for (program, expected) in [
+            (plain, Variant::Plink),
+            (OsStr::new("'two words/TortoisePLINK' -v"), Variant::Tortoise),
+            (OsStr::new("bin/ss\\h"), Variant::Open),
+            (OsStr::new("bin/\"pLiNk\" -v"), Variant::Plink),
+            (OsStr::new("bin/ssh.exe.exe"), Variant::Auto),
+            (OsStr::new("wrapper ssh"), Variant::Auto),
+        ] {
+            assert_eq!(variant(None, program, true), expected);
+            assert_eq!(variant(Some(OsStr::new("auto")), program, true), expected);
+            assert_eq!(variant(Some(OsStr::new("AUTO")), program, true), Variant::Open);
+        }
+        assert_eq!(variant(None, plain, false), Variant::Auto);
+        assert_eq!(variant(None, OsStr::new("two words/PLINK"), false), Variant::Plink);
+    }
+
+    #[test]
+    fn quote_remote_paths_without_growing_the_command() {
+        let program = OsStr::from_bytes(b"custom-\xff --flag");
+        for service in [Service::Push(Version::V0), Service::Fetch(Version::V2), Service::Custom(Version::V0, program)]
+        {
+            for path in [b"/repo".as_slice(), b"'!", b"!!!foo''bar!", b"\xff'\n \\`$()!", &[b'a'; 1024]] {
+                let mut expected = service.program().as_bytes().to_vec();
+                expected.extend_from_slice(b" '");
+                for &c in path {
+                    match c {
+                        b'!' => expected.extend_from_slice(b"'\\!'"),
+                        b'\'' => expected.extend_from_slice(b"'\\''"),
+                        _ => expected.push(c),
+                    }
+                }
+                expected.push(b'\'');
+                let command = remote(service, OsStr::from_bytes(path));
+                assert_eq!(command.as_bytes(), expected);
+                assert_eq!(command.capacity(), expected.len());
+            }
+        }
+    }
+
+    #[test]
     fn stream_reads_each_small_response_once() -> io::Result<()> {
         let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
         let mut discovery = Vec::new();
@@ -271,19 +315,23 @@ fn check(value: &OsStr) -> io::Result<()> {
     Ok(())
 }
 fn remote(service: Service<'_>, path: &OsStr) -> OsString {
-    let mut bytes = service.program().as_bytes().to_vec();
+    let program = service.program().as_bytes();
+    let path = path.as_bytes();
+    let escapes = memchr::memchr2_iter(b'\'', b'!', path);
+    let mut bytes = Vec::with_capacity(program.len() + path.len() + 3 + 3 * escapes.clone().count());
+    bytes.extend_from_slice(program);
     bytes.extend_from_slice(b" '");
-    for &c in path.as_bytes() {
-        if matches!(c, b'\'' | b'!') {
-            bytes.extend_from_slice(&[b'\'', b'\\', c, b'\'']);
-        } else {
-            bytes.push(c)
-        }
+    let mut start = 0;
+    for at in escapes {
+        bytes.extend_from_slice(&path[start..at]);
+        bytes.extend_from_slice(&[b'\'', b'\\', path[at], b'\'']);
+        start = at + 1;
     }
+    bytes.extend_from_slice(&path[start..]);
     bytes.push(b'\'');
     OsString::from_vec(bytes)
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Variant {
     Open,
     Plink,
@@ -297,10 +345,15 @@ pub enum Family {
     V6,
 }
 
-fn executable(command: &OsStr) -> Vec<u8> {
+fn executable(command: &OsStr) -> Cow<'_, [u8]> {
+    let command = command.as_bytes().trim_ascii_start();
+    let first = command.split(u8::is_ascii_whitespace).next().unwrap_or_default();
+    if memchr::memchr3(b'\\', b'\'', b'"', first).is_none() {
+        return Cow::Borrowed(first);
+    }
     let mut quote = None;
-    let mut word = Vec::new();
-    let mut bytes = command.as_bytes().trim_ascii_start().iter().copied();
+    let mut word = Vec::with_capacity(first.len());
+    let mut bytes = command.iter().copied();
     while let Some(b) = bytes.next() {
         match b {
             b'\\' if quote != Some(b'\'') => {
@@ -314,7 +367,29 @@ fn executable(command: &OsStr) -> Vec<u8> {
             _ => word.push(b),
         }
     }
-    word
+    Cow::Owned(word)
+}
+
+fn variant(setting: Option<&OsStr>, program: &OsStr, shell: bool) -> Variant {
+    // Git connect.c compares overrides literally but folds executable names.
+    match setting.map(OsStr::as_bytes) {
+        None | Some(b"auto") => {}
+        Some(b"simple") => return Variant::Simple,
+        Some(b"plink" | b"putty") => return Variant::Plink,
+        Some(b"tortoiseplink") => return Variant::Tortoise,
+        _ => return Variant::Open,
+    }
+    let word = if shell { executable(program) } else { Cow::Borrowed(program.as_bytes()) };
+    let name = word.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    if name.eq_ignore_ascii_case(b"ssh") || name.eq_ignore_ascii_case(b"ssh.exe") {
+        Variant::Open
+    } else if name.eq_ignore_ascii_case(b"plink") || name.eq_ignore_ascii_case(b"plink.exe") {
+        Variant::Plink
+    } else if name.eq_ignore_ascii_case(b"tortoiseplink") || name.eq_ignore_ascii_case(b"tortoiseplink.exe") {
+        Variant::Tortoise
+    } else {
+        Variant::Auto
+    }
 }
 
 #[derive(Default)]
@@ -350,26 +425,14 @@ impl Ssh {
         let version = service.version();
         check(host)?;
         check(path)?;
-        let shell = env::var_os("GIT_SSH_COMMAND").or_else(|| self.command.clone());
-        let program = shell.clone().or_else(|| env::var_os("GIT_SSH")).unwrap_or_else(|| "ssh".into());
-        let variant = env::var_os("GIT_SSH_VARIANT").or_else(|| self.variant.clone()).unwrap_or_else(|| "auto".into());
-        let mut kind = match variant.as_bytes().to_ascii_lowercase().as_slice() {
-            b"auto" => {
-                let word = if shell.is_some() { executable(&program) } else { program.as_bytes().to_vec() };
-                match word.rsplit(|&b| b == b'/').next().unwrap_or_default().to_ascii_lowercase().as_slice() {
-                    b"ssh" | b"ssh.exe" => Variant::Open,
-                    b"plink" | b"plink.exe" => Variant::Plink,
-                    b"tortoiseplink" | b"tortoiseplink.exe" => Variant::Tortoise,
-                    _ => Variant::Auto,
-                }
-            }
-            b"simple" => Variant::Simple,
-            b"plink" | b"putty" => Variant::Plink,
-            b"tortoiseplink" => Variant::Tortoise,
-            _ => Variant::Open,
-        };
+        let command = env::var_os("GIT_SSH_COMMAND");
+        let shell = command.as_deref().or(self.command.as_deref());
+        let direct = if shell.is_none() { env::var_os("GIT_SSH") } else { None };
+        let program = shell.or(direct.as_deref()).unwrap_or(OsStr::new("ssh"));
+        let setting = env::var_os("GIT_SSH_VARIANT");
+        let mut kind = variant(setting.as_deref().or(self.variant.as_deref()), program, shell.is_some());
         let make = |kind, probe| {
-            let mut c = if shell.is_some() { Upload::custom_service(&program) } else { Command::new(&program) };
+            let mut c = if shell.is_some() { Upload::custom_service(program) } else { Command::new(program) };
             if probe {
                 c.arg("-G");
             }

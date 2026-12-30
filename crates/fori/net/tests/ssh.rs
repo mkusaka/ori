@@ -12,7 +12,18 @@ fn ssh_argv() -> io::Result<()> {
     smol::block_on(smol::future::or(
         async {
             let Ok(mode) = std::env::var(FLAG) else {
-                for mode in ["ssh", "tortoiseplink", "simple", "auto", "putty"] {
+                for mode in [
+                    "ssh",
+                    "tortoiseplink",
+                    "simple",
+                    "auto",
+                    "putty",
+                    "plink",
+                    "Simple",
+                    "PLINK",
+                    "TortoisePlink",
+                    "Putty",
+                ] {
                     let mut test = smol::process::Command::new(std::env::current_exe()?);
                     test.args(["--exact", "ssh_argv"])
                         .env(FLAG, mode)
@@ -20,16 +31,17 @@ fn ssh_argv() -> io::Result<()> {
                         .env_remove("GIT_SSH_VARIANT")
                         .env_remove("GIT_SSH")
                         .kill_on_drop(true);
-                    if mode == "ssh" {
+                    if matches!(mode, "ssh" | "PLINK") {
                         test.env("GIT_SSH_COMMAND", ECHO).env("GIT_SSH_VARIANT", mode);
                     }
                     assert!(test.status().await?.success());
                 }
                 return Ok(());
             };
+            let overridden = matches!(mode.as_str(), "ssh" | "PLINK");
             let ssh = Ssh {
-                command: Some(if mode == "ssh" { "false" } else { ECHO }.into()),
-                variant: Some(if mode == "ssh" { "simple" } else { &mode }.into()),
+                command: Some(if overridden { "false" } else { ECHO }.into()),
+                variant: Some(if overridden { "simple" } else { &mode }.into()),
                 family: Some(Family::V6),
             };
             let run = ssh.connect(OsStr::new("user@host"), Some(2222), OsStr::new("p'! a"));
@@ -42,7 +54,7 @@ fn ssh_argv() -> io::Result<()> {
             process.output.read_to_string(&mut output)?;
             process.finish()?;
             let args = match mode.as_str() {
-                "ssh" | "auto" => "-o\nSendEnv=GIT_PROTOCOL\n-6\n-p",
+                "ssh" | "auto" | "Simple" | "PLINK" | "TortoisePlink" | "Putty" => "-o\nSendEnv=GIT_PROTOCOL\n-6\n-p",
                 "tortoiseplink" => "-6\n-batch\n-P",
                 _ => "-6\n-P",
             };

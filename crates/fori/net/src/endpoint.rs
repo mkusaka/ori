@@ -1,5 +1,7 @@
 //! Resolve the transport before applying protocol policy or launching a child.
 mod proxy;
+#[cfg(test)]
+mod ssh_tests;
 use crate::process::{Service, Ssh, Upload, Version};
 use crate::session::Negotiated;
 use fori_core::{Error, Result};
@@ -27,17 +29,19 @@ pub enum Endpoint {
 pub fn decode(bytes: &[u8]) -> Result<OsString> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
-    while let Some((&b, tail)) = rest.split_first() {
-        rest = tail;
-        if let (b'%', [a, b, tail @ ..]) = (b, tail)
+    while let Some(at) = memchr::memchr(b'%', rest) {
+        decoded.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let [a, b, tail @ ..] = rest
             && let (Some(hi), Some(lo)) = (char::from(*a).to_digit(16), char::from(*b).to_digit(16))
         {
             decoded.push(((hi << 4) | lo) as u8);
             rest = tail;
         } else {
-            decoded.push(b);
+            decoded.push(b'%');
         }
     }
+    decoded.extend_from_slice(rest);
     if decoded.contains(&0) {
         return Err(Error::invalid("NUL in remote URL"));
     }
@@ -71,22 +75,24 @@ fn host_part(input: &[u8]) -> Result<(OsString, &[u8])> {
 
 // Git connect.c:get_host_and_port. A bare IPv6 literal has no port;
 // brackets can surround just the address or the whole user@address.
-fn ssh_target(authority: &[u8], path: OsString) -> Result<Endpoint> {
-    let (user, server) = if authority.starts_with(b"[") {
-        (&[][..], authority)
+fn ssh_target(authority: OsString, path: OsString) -> Result<Endpoint> {
+    let bytes = authority.as_bytes();
+    let (user, server) = if bytes.starts_with(b"[") {
+        (&[][..], bytes)
     } else {
-        authority
-            .iter()
-            .rposition(|&b| b == b'@')
-            .and_then(|i| authority.split_at_checked(i + 1))
-            .unwrap_or((&[], authority))
+        let start = memchr::memrchr(b'@', bytes).map_or(0, |i| i + 1);
+        bytes.split_at(start)
     };
-    let (host, port) = if !server.starts_with(b"[") && server.iter().filter(|&&b| b == b':').nth(1).is_some() {
-        (OsStr::from_bytes(server).to_owned(), &[][..])
+    // Both URI decoding and scp-style parsing already own the authority.
+    let (host, port) = if memchr::memchr2(b'[', b':', server).is_none()
+        || !server.starts_with(b"[") && server.iter().filter(|&&b| b == b':').nth(1).is_some()
+    {
+        (authority, &[][..])
     } else {
-        host_part(server)?
+        let (host, port) = host_part(server)?;
+        let host = if user.is_empty() { host } else { OsString::from_vec([user, host.as_bytes()].concat()) };
+        (host, port)
     };
-    let host = if user.is_empty() { host } else { OsString::from_vec([user, host.as_bytes()].concat()) };
     let port = if port.is_empty() {
         None
     } else {
@@ -99,9 +105,12 @@ fn ssh_target(authority: &[u8], path: OsString) -> Result<Endpoint> {
                 .to_owned(),
         )
     };
-    let path = match path.as_bytes() {
-        [b'/', tail @ ..] if tail.starts_with(b"~") => OsStr::from_bytes(tail).to_owned(),
-        _ => path,
+    let path = if path.as_bytes().starts_with(b"/~") {
+        let mut bytes = path.into_vec();
+        bytes.remove(0);
+        OsString::from_vec(bytes)
+    } else {
+        path
     };
     Ok(Endpoint::Ssh { host, port, path })
 }
@@ -156,7 +165,7 @@ impl Endpoint {
         }
         let Some(uri) = tail.strip_prefix(b"//") else {
             let (host, path) = host_part(url)?;
-            return ssh_target(host.as_bytes(), OsStr::from_bytes(path).to_owned());
+            return ssh_target(host, OsStr::from_bytes(path).to_owned());
         };
         match scheme {
             b"https" => return Ok(Self::Https),
@@ -175,7 +184,7 @@ impl Endpoint {
         if scheme == b"file" {
             return Ok(Self::File(path.into()));
         }
-        ssh_target(decode(authority)?.as_bytes(), path)
+        ssh_target(decode(authority)?, path)
     }
 
     pub fn protocol(&self) -> &str {
