@@ -326,7 +326,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 _ => {}
             }
         }
-        if !range.negative.is_empty() {
+        if !range.negative.is_empty() || boundary.is_some() {
             let bitmap = list.bitmap && history.allows_bitmap();
             if bitmap
                 && bitmap_boundary(ctx)?
@@ -349,8 +349,26 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 && (list.missing == Missing::Error || list.exclude_promisor)
                 && (!list.quiet || list.edge_hint)
             {
-                for (id, tree) in history.object_edges(&range.tips, &range.negative, &list.walk, &explicit)? {
-                    result.tree(store, tree, &mut buf)?;
+                // Without a limited walk Git marks only the initial tips and their immediate parents.
+                let immediate = boundary.is_some()
+                    && !list.children
+                    && if list.walk.order == fori_history::Order::Default {
+                        range.negative.is_empty()
+                    } else {
+                        history.graph().is_some_and(fori_history::Graph::has_generations)
+                    };
+                if immediate && let Some(ids) = boundary {
+                    for &id in range.negative.iter().chain(range.tips.iter().filter(|id| ids.contains(id))) {
+                        let pos = history.position(id)?;
+                        result.tree(store, history.get(pos)?.tree, &mut buf)?;
+                    }
+                }
+                for fori_history::ObjectEdge { id, tree } in
+                    history.object_edges(&range.tips, &range.negative, &list.walk, &explicit, immediate)?
+                {
+                    if let Some(tree) = tree {
+                        result.tree(store, tree, &mut buf)?;
+                    }
                     if list.edge_hint {
                         result.edges.push(id);
                     }

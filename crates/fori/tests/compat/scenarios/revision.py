@@ -1236,6 +1236,104 @@ def promisor_gaps(r):
     del r.env['GIT_NO_LAZY_FETCH']
 
 
+def promised_fork(r):
+    seed(r)
+    r.setup('branch', 'base')
+    middle = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'base', '-m', 'middle').strip().decode()
+    r.setup('tag', '-a', 'promise', '-m', 'promise', middle)
+    mark_promisor(r, 'promise')
+    r.setup('tag', '-d', 'promise')
+    for branch in ('side', 'other'):
+        r.write(branch, branch.encode())
+        r.setup('add', branch)
+        tree = r.setup('write-tree').strip().decode()
+        tip = r.setup('commit-tree', tree, '-p', middle, '-m', branch).strip().decode()
+        r.setup('branch', branch, tip)
+    merge = r.setup('commit-tree', tree, '-p', 'other', '-p', 'side', '-m', 'merge').strip().decode()
+    r.setup('update-ref', 'refs/heads/main', merge)
+    mark_promisor(r, 'base', 'HEAD:side')
+    r.setup('config', 'remote.offline.promisor', 'true')
+    return middle
+
+
+def promisor_order(r):
+    middle = promised_fork(r)
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--topo-order', '--children', 'HEAD')
+    yield step(*args, '--date-order', '--objects-edge', 'HEAD')
+    yield step(*args, '--author-date-order', '--objects', 'other', 'side')
+    yield step(*args, '--author-date-order', '--objects', 'other', 'side', '--')
+    yield step(*args, '--objects-edge', middle)
+    (r.root / '.git/objects' / middle[:2] / middle[2:]).unlink()
+    for order in ('--topo-order', '--date-order', '--author-date-order'):
+        yield step(*args, order, '--parents', 'HEAD')
+        yield step(*args, order, '--children', 'HEAD')
+        yield step(*args, order, '--objects', 'HEAD')
+        yield step(*args, order, '--count', 'other', 'side')
+        yield step(*args, order, '--count', 'other', 'side', '--')
+    yield step(*args, '--children', '--reverse', 'HEAD')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step('cat-file', '-e', middle)
+
+
+def promisor_edges(r):
+    middle = promised_fork(r)
+    args = ('rev-list', '--exclude-promisor-objects', '--objects-edge')
+    yield step(*args, '--topo-order', 'HEAD')
+    yield step(*args, '--children', 'HEAD')
+    yield step(*args, 'side..HEAD')
+    (r.root / '.git/objects' / middle[:2] / middle[2:]).unlink()
+    yield step(*args, '--topo-order', 'side..HEAD')
+    yield step(*args, '--date-order', '--exclude-first-parent-only', 'HEAD', '^side')
+    yield step(*args, '--date-order', '--exclude-first-parent-only', 'HEAD', '^side', '--')
+    mark_promisor(r, 'side')
+    yield step(*args, '--author-date-order', 'HEAD')
+    yield step(*args, '--topo-order', 'other', 'side')
+    yield step(*args, '--topo-order', 'other', 'side', '--')
+    yield step(*args, '--topo-order', '--first-parent', 'HEAD')
+
+
+def promisor_graph(r):
+    middle = promised_fork(r)
+    r.setup('commit-graph', 'write', '--reachable')
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--topo-order', '--objects-edge', 'HEAD')
+    yield step(*args, '--date-order', '--objects-edge', 'HEAD', '^side', '--')
+    path = r.root / '.git/objects' / middle[:2] / middle[2:]
+    saved = path.read_bytes()
+    path.unlink()
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step(*args, '--topo-order', '--parents', 'HEAD')
+    yield step(*args, '--date-order', '--children', 'HEAD')
+    yield step(*args, '--author-date-order', '--objects', 'HEAD')
+    yield step(*args, '--topo-order', '--objects', 'HEAD')
+    yield step(*args, '--topo-order', '--count', 'HEAD')
+    yield step('-c', 'core.commitGraph=false', *args, '--topo-order', '--count', 'HEAD')
+    yield step('cat-file', '-e', middle)
+    # Restore the fixture's missing object before verifying the graph.
+    assert not path.exists()
+    path.write_bytes(saved)
+
+
+def promisor_input(r):
+    middle = promised_fork(r)
+    (r.root / '.git/objects' / middle[:2] / middle[2:]).unlink()
+    args = ('rev-list', '--exclude-promisor-objects', '--stdin')
+    yield step(*args, data=b'HEAD\n')
+    yield step(*args, '--objects', data=b'HEAD\n^base\n')
+    yield step(*args, '--children', data=b'other\nside\n')
+    yield step(*args, '--topo-order', '--count', data=b'HEAD\n--not\nside\n')
+    yield step(*args, '--date-order', '--parents', data=b'--branches\n')
+    yield step(*args, '--objects-edge', data=b'side..HEAD\n')
+    yield step(*args, '--count', data=b'')
+    yield step(*args, '--count', data=b'HEAD\n\nside\n')
+    yield step(*args, '--count', data=middle.encode() + b'\n')
+    yield step('rev-list', '--stdin', '--count', data=b'base\r\n')
+    yield step(*args, data=b'--invalid\n')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step('cat-file', '-e', middle)
+
+
 def promisor_connectivity(r):
     seed(r)
     parent = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'missing').strip().decode()
@@ -1304,6 +1402,10 @@ cases = {
     'revision.promisor-boundary': promisor_boundary,
     'revision.promisor-gaps': promisor_gaps,
     'revision.promisor-connectivity': promisor_connectivity,
+    'revision.promisor-order': promisor_order,
+    'revision.promisor-edges': promisor_edges,
+    'revision.promisor-input': promisor_input,
+    'revision.promisor-graph': promisor_graph,
     'revision.clone-connectivity': clone_connectivity,
     'revision.no-object-tips': no_object_tips,
     'revision.batch-links': batch_links,

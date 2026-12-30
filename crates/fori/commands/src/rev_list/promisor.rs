@@ -2,7 +2,47 @@ use super::{objects, revision};
 use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
-use std::{collections::HashSet, sync::OnceLock};
+use std::{collections::HashSet, ffi::OsString, os::unix::ffi::OsStrExt, sync::OnceLock};
+
+// Only admit combinations supported by the bounded revision-input reader.
+// Reject incompatible command-line modes and broken markers before stdin.
+pub(super) fn preflight(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
+    let mut stdin = false;
+    for arg in args {
+        match arg.as_bytes() {
+            b"--stdin" if stdin => return Err(Error::invalid("duplicate --stdin")),
+            b"--stdin" => stdin = true,
+            b"--exclude-promisor-objects"
+            | b"--objects"
+            | b"--objects-edge"
+            | b"--objects-edge-aggressive"
+            | b"--quiet"
+            | b"--count"
+            | b"--children"
+            | b"--parents"
+            | b"--reverse"
+            | b"--timestamp"
+            | b"--topo-order"
+            | b"--date-order"
+            | b"--author-date-order"
+            | b"--first-parent"
+            | b"--not"
+            | b"--all"
+            | b"--branches"
+            | b"--tags"
+            | b"--remotes" => (),
+            bytes if bytes.starts_with(b"-") => {
+                return Err(Error::unsupported("modified promisor exclusion with stdin"));
+            }
+            _ => (),
+        }
+    }
+    match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => super::connectivity::check_markers(ctx, &ctx.objects::<fori_core::Sha1>()?)?,
+        fori_core::Format::Sha256 => super::connectivity::check_markers(ctx, &ctx.objects::<fori_core::Sha256>()?)?,
+    };
+    Ok(())
+}
 
 // Pack membership stops traversal even for a duplicate loose object. Direct
 // links out of the pack only excuse missing objects, never the next generation.
@@ -48,10 +88,15 @@ impl<H: HashKind> Boundary<H> {
         Ok(self.links.get().is_some_and(|links| links.contains(id)))
     }
 
-    pub(super) fn tips(&self, store: &ObjectStore<H>, revs: &mut Vec<&[u8]>) -> Result<()> {
+    pub(super) fn tips(
+        &self,
+        store: &ObjectStore<H>,
+        revs: &mut Vec<&[u8]>,
+        input: &std::ops::Range<usize>,
+    ) -> Result<()> {
         let mut ignore = false;
         let mut kept = Vec::new();
-        for &arg in revs.iter() {
+        for (i, &arg) in revs.iter().enumerate() {
             if arg == b"--ignore-missing" {
                 ignore = true;
                 continue;
@@ -66,6 +111,9 @@ impl<H: HashKind> Boundary<H> {
                 }
                 if parents.is_some() {
                     return Err(Error::invalid(format!("bad object {id}")));
+                }
+                if input.contains(&i) {
+                    return Err(Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg))));
                 }
                 return Err(revision::unknown_argument(arg));
             }

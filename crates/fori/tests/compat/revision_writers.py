@@ -102,13 +102,21 @@ def promisor_preflight(git, fori, kind):
         for configured in ('false', 'true'):
             r.setup('config', 'remote.offline.promisor', configured)
             before = snapshot(r.root)
-            for mode in ('full', 'incremental'):
+            for extra in (['--connectivity-check=full'], ['--connectivity-check=incremental'], [], ['--date-order']):
                 stream.seek(0)
-                cmd = [fori, *args, '--connectivity-check=' + mode]
+                cmd = [fori, *args, *extra]
                 p = subprocess.run(cmd, cwd=r.root, env=r.env, stdin=stream, capture_output=True, timeout=10)
                 assert p.returncode == 128 and b'promisor' in p.stderr and not p.stdout, p
                 assert stream.tell() == 0 and snapshot(r.root) == before
         print(kind, 'orphan promisor refused before stdin; repository unchanged')
+        (r.root / '.git/objects/pack/orphan.promisor').unlink()
+        before = snapshot(r.root)
+        for option in ('--use-bitmap-index', '--missing=print', '--boundary', '--stdin', '--ignore-missing'):
+            stream.seek(0)
+            p = subprocess.run([fori, *args, option], cwd=r.root, env=r.env, stdin=stream, capture_output=True, timeout=10)
+            assert p.returncode == 128 and not p.stdout and stream.tell() == 0, p
+            assert snapshot(r.root) == before
+        print(kind, 'incompatible promisor modes refused before stdin; repository unchanged')
 
 
 def backup_race(git, fori, kind):

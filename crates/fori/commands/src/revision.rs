@@ -88,8 +88,12 @@ pub(super) fn abbreviated<'a, H: HashKind>(
 }
 
 pub(super) fn unknown_argument(arg: &[u8]) -> Error {
+    ambiguous_argument(arg, "unknown revision or path not in the working tree.")
+}
+
+pub(super) fn ambiguous_argument(arg: &[u8], reason: &str) -> Error {
     Error::invalid(format!(
-        "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+        "ambiguous argument '{}': {reason}\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
         String::from_utf8_lossy(arg)
     ))
 }

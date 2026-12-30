@@ -27,6 +27,7 @@ pub(crate) struct Listing<'a> {
     anchors: Vec<&'a [u8]>,
     pub(crate) no_walk: Option<bool>,
     pub(crate) revs: Vec<&'a [u8]>,
+    input_revs: std::ops::Range<usize>,
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
@@ -222,13 +223,34 @@ impl<'a> Listing<'a> {
     }
 
     pub(crate) fn parse_log(ctx: &Context<'_>, args: &'a [OsString], attributes: bool) -> Result<Self> {
+        Self::parse_args(ctx, args, attributes, 0..0)
+    }
+
+    fn parse_args(
+        ctx: &Context<'_>,
+        args: &'a [OsString],
+        attributes: bool,
+        input: std::ops::Range<usize>,
+    ) -> Result<Self> {
         let prefix = &ctx.repo.layout.prefix;
         let explicit = args.iter().any(|a| a == "--");
         let mut first_path = None;
         let mut list = Self::default();
         let opts = &mut list.walk;
+        let total = args.len();
         let mut args = args.iter().map(|s| s.as_bytes());
         while let Some(arg) = args.next() {
+            // stdin revisions are never filenames. The input reader already
+            // validated pseudo-options and split off its explicit pathspec.
+            if input.contains(&(total - args.len() - 1)) && !arg.starts_with(b"--no-walk") && arg != b"--do-walk" {
+                if list.input_revs.is_empty() {
+                    list.input_revs.start = list.revs.len();
+                }
+                list.revs.push(arg);
+                list.input_revs.end = list.revs.len();
+                continue;
+            }
+            let name = arg.strip_prefix(b"^").unwrap_or(arg);
             match arg {
                 b"--" => break,
                 b"--count" => list.count = true,
@@ -284,14 +306,19 @@ impl<'a> Listing<'a> {
                 _ if !explicit
                     && ctx.repo.layout.worktree.is_some()
                     && !arg.starts_with(b"-")
-                    && ctx.cwd.join(OsStr::from_bytes(arg)).symlink_metadata().is_ok() =>
+                    && !name.is_empty()
+                    && ctx.cwd.join(OsStr::from_bytes(name)).symlink_metadata().is_ok() =>
                 {
                     let resolved = match ctx.repo.layout.format {
-                        Format::Sha1 => revision::resolve::<Sha1>(ctx, arg).is_ok(),
-                        Format::Sha256 => revision::resolve::<Sha256>(ctx, arg).is_ok(),
+                        Format::Sha1 => revision::resolve::<Sha1>(ctx, name).is_ok(),
+                        Format::Sha256 => revision::resolve::<Sha256>(ctx, name).is_ok(),
                     };
                     if resolved {
-                        return Err(Error::invalid("ambiguous argument: both revision and filename"));
+                        return Err(revision::ambiguous_argument(name, "both revision and filename"));
+                    }
+                    if name != arg {
+                        list.revs.push(arg);
+                        continue;
                     }
                     first_path = Some(arg);
                     break;
@@ -503,7 +530,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && ["--objects", "--quiet"].iter().all(|key| flags.clone().any(|s| s == key));
     let exclude_promisor = flags.clone().any(|arg| arg == "--exclude-promisor-objects");
     if exclude_promisor && !connectivity && flags.clone().any(|a| a == "--stdin") {
-        return Err(Error::unsupported("promisor exclusion with stdin"));
+        promisor::preflight(ctx, args)?;
     }
     if connectivity {
         return match ctx.repo.layout.format {
@@ -532,6 +559,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut quiet = false;
     let mut stdin = false;
     let mut input_paths = Vec::new();
+    let mut input_args = 0..0;
     let mut expanded = Vec::new();
     let mut selection = None;
     let mut first_filter = None;
@@ -672,7 +700,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         return Err(Error::refused("rev-list --ignore-missing with stdin traversal"));
                     }
                     stdin = true;
+                    let start = expanded.len();
                     input_paths = input::read(ctx, &mut expanded)?;
+                    input_args = start..expanded.len();
                 }
                 b"--header" | b"--parents" | b"--timestamp" | b"--children" | b"--filter-provided-objects" => (),
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
@@ -714,7 +744,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Ok(ExitStatus::Usage);
     }
-    let mut list = Listing::parse(ctx, args)?;
+    let mut list = Listing::parse_args(ctx, args, false, input_args)?;
     if list.revs.is_empty()
         && let Some(name) = fallback
     {
@@ -884,8 +914,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || list.unpacked
             || list.sides
             || list.has_paths()
-            || list.walk.order != Order::Default
-            || children
             || list.boundary
             || list.cherry_pick
             || list.cherry_mark
@@ -941,17 +969,27 @@ fn show<H: HashKind>(
     }
     let boundary = list.exclude_promisor.then(|| promisor::Boundary::load(ctx, &store)).transpose()?;
     let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
+    let graph_rows = boundary.is_some()
+        && !checking
+        && history.graph().is_some()
+        && !ctx
+            .repo
+            .local_env("GIT_COMMIT_GRAPH_PARANOIA")
+            .map(|v| fori_repo::config_boolean(Some(v.as_bytes())))
+            .transpose()?
+            .unwrap_or(false);
     if let Some(boundary) = &boundary {
-        boundary.tips(&store, &mut list.revs)?;
-        history.stop_at(|id| {
+        boundary.tips(&store, &mut list.revs, &list.input_revs)?;
+        history.stop_at(graph_rows, |id| {
+            use fori_history::WalkBoundary;
             if boundary.contains(&id) {
-                return Ok(true);
+                return Ok(WalkBoundary::Packed);
             }
             if objects::present(&store, &id)? {
-                return Ok(false);
+                return Ok(WalkBoundary::Follow);
             }
             if boundary.promised(&store, &id)? {
-                return Ok(true);
+                return Ok(WalkBoundary::Missing);
             }
             Err(Error::invalid(format!("bad object {id}")))
         });
@@ -1170,7 +1208,7 @@ fn show<H: HashKind>(
     if list.children && !list.count && !list.quiet {
         walk.prepare_children()?;
     }
-    if list.missing != objects::Missing::Error {
+    if list.missing != objects::Missing::Error && !list.exclude_promisor {
         walk.collect_missing_parents()?;
     }
     if let Some(o) = &objects {
@@ -1210,7 +1248,7 @@ fn show<H: HashKind>(
     };
     let mut rewritten = Vec::new();
     let verbose = list.header.is_some() || list.timestamp;
-    let need = if list.objects || verbose || list.search.is_some() {
+    let need = if list.objects && !graph_rows || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
         fori_history::Need::Ids
@@ -1246,6 +1284,11 @@ fn show<H: HashKind>(
             }
         }
         if let Some(o) = &mut objects {
+            if need == fori_history::Need::Ids {
+                for &id in page.ids() {
+                    o.roots.push(walk.commit_tree(id)?);
+                }
+            }
             for (id, raw) in page.bodies() {
                 if list.verify && fori_core::hash_object(fori_core::ObjectKind::Commit, raw)? != id {
                     return Err(Error::corrupt(format!("hash mismatch for commit {id}")));
