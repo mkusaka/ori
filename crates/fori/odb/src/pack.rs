@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod boundary_tests;
+mod decode_work;
 #[cfg(test)]
 mod header_tests;
 mod headers;
@@ -467,6 +468,7 @@ struct TreeWork {
     bytes: u64,
     compressed: u64,
     decode: Duration,
+    streams: decode_work::Streams,
     hash: Duration,
     output: Duration,
 }
@@ -623,6 +625,7 @@ impl<H: HashKind> Reader<'_, H> {
             fori_core::trace::number("fetch", "tree_decode_ns", work.decode.as_nanos());
             fori_core::trace::number("fetch", "tree_hash_ns", work.hash.as_nanos());
             fori_core::trace::number("fetch", "tree_output_ns", work.output.as_nanos());
+            work.streams.emit();
         }
     }
 
@@ -878,6 +881,8 @@ impl<H: HashKind> ObjectStore<H> {
                     }
                     if stack.is_empty() {
                         let start = input.region.pos;
+                        let timing = scratch.tree_work.as_mut().filter(|_| VERIFY && kind == ObjectKind::Tree);
+                        let sample = timing.map(|work| (work, decode_work::Prefix::new(input.current_span())));
                         let mut decoder = match scratch.state.take() {
                             Some(z) => Decoder::reuse(input, z),
                             None => Decoder::new(input),
@@ -893,8 +898,7 @@ impl<H: HashKind> ObjectStore<H> {
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
                         if size <= buf.len() as u64 {
-                            let timing = scratch.tree_work.as_mut().filter(|_| VERIFY && kind == ObjectKind::Tree);
-                            let start = timing.as_ref().map(|_| Instant::now());
+                            let start = sample.as_ref().map(|_| Instant::now());
                             let bytes = decoder.body(buf, size as usize).map_err(|_| invalid())?;
                             let decoded = start.map(|_| Instant::now());
                             if VERIFY && hash_object::<H>(kind, bytes)? != *id {
@@ -904,8 +908,8 @@ impl<H: HashKind> ObjectStore<H> {
                             let state = scratch.state.insert(decoder.state());
                             prefix(sink, kind, size)?;
                             sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
-                            if let (Some(work), Some(start), Some(decoded), Some(verified)) =
-                                (timing, start, decoded, verified)
+                            if let (Some((work, prefix)), Some(start), Some(decoded), Some(verified)) =
+                                (sample, start, decoded, verified)
                             {
                                 work.output += verified.elapsed();
                                 work.decode += decoded - start;
@@ -913,6 +917,7 @@ impl<H: HashKind> ObjectStore<H> {
                                 work.count += 1;
                                 work.bytes = work.bytes.saturating_add(size);
                                 work.compressed = work.compressed.saturating_add(state.total_in());
+                                work.streams.record(prefix, size, state.total_in(), decoded - start);
                             }
                             if VERIFY && kind == ObjectKind::Tree && trace_ranges() {
                                 fori_core::trace::number("odb", "buffered_tree_bytes", size);

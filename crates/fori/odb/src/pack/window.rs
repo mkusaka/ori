@@ -37,6 +37,19 @@ pub(super) struct Cursor<'a, H: HashKind> {
     window: &'a mut Window<H>,
     pub(super) region: Region<'a>,
 }
+impl<H: HashKind> Cursor<'_, H> {
+    // A diagnostic must not fill the window or swap its two spans.
+    pub(super) fn current_span(&self) -> &[u8] {
+        let pos = self.region.pos;
+        let skip = pos.wrapping_sub(self.window.start);
+        if skip >= self.window.bytes.len() as u64 {
+            return &[];
+        }
+        let tail = &self.window.bytes[skip as usize..];
+        let len = self.region.end.saturating_sub(pos).min(tail.len() as u64);
+        &tail[..len as usize]
+    }
+}
 impl<H: HashKind> BufRead for Cursor<'_, H> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let pos = self.region.pos;
@@ -162,6 +175,29 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         self.region.pos = self.region.pos.saturating_add(n as u64);
     }
 }
+#[test]
+fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()> {
+    use fori_core::Sha1;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut window = Window::<Sha1> {
+        pack: Some(Id::null()),
+        start: 100,
+        bytes: vec![1, 2, 3, 4],
+        previous: Some((104, vec![5, 6])),
+    };
+    for (pos, end, expected) in [(99, 110, &[][..]), (101, 103, &[2, 3]), (102, 110, &[3, 4]), (104, 110, &[])] {
+        let cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+        assert_eq!(cursor.current_span(), expected);
+        assert_eq!(cursor.region.pos, pos);
+        assert_eq!(window.start, 100);
+    }
+    let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 104, end: 106 });
+    assert_eq!(cursor.fill_buf()?, &[5, 6]);
+    assert_eq!(cursor.current_span(), &[5, 6]);
+    Ok(())
+}
+
 #[test]
 fn small_backward_scan_keeps_the_final_page() -> io::Result<()> {
     use fori_core::Sha1;

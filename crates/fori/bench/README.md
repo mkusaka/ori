@@ -381,6 +381,26 @@ trees gives explicit zeroes. Profiles predating this split omit all six
 fields; partial splits are rejected. Across different CPU models only the
 work counts are compared.
 
+To separate decoder work from crossing an input span, the same clocked
+walk partitions these verified streams into five groups. Before decoding,
+it notes how many compressed bytes remain in the current pack window and
+the first DEFLATE block header, without filling or switching windows. Only
+a successful, verified result contributes. If the consumed zlib stream
+extends past that span it counts as `split`, even if another resident window
+can supply the rest. This does not imply a syscall or disk read. Otherwise:
+
+- `stored`, `fixed` and `dynamic` are single final blocks: uncompressed,
+  fixed Huffman codes or dynamic Huffman codes respectively.
+- `multi` starts with a non-final block, regardless of the later block types.
+
+`tree_<group>_{count,bytes,compressed,decode_ns}` sum to the corresponding
+four tree totals. Each contained stored stream has exactly 11 bytes of
+framing in addition to its payload. These are the existing decode intervals
+partitioned by stream, not new timers. Compare both counts and bytes before
+attributing a large time share to a block type. `hour_compare.py --by-cpu`
+shows only counts and bytes across unmatched CPUs. Older panels without the
+whole partition remain readable; a partial or inconsistent split is invalid.
+
 New `pack_overlap.sources` counters describe successful first-time parses
 in the boundary scan, not visits to already marked offsets. `targets` counts
 distinct requested offsets; `ofs` and `ref` include incidental delta bases,

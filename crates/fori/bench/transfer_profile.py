@@ -102,7 +102,8 @@ def walk_summary(row, detail, timed):
 def check_walk(work, visits, blob_edges=()):
     fields = {*bench.WALK_FIELDS, 'walk_us', 'buffered', 'buffered_bytes', 'below_260'}
     nested = fields.union(bench.TREE_FIELDS)
-    if (not isinstance(work, dict) or set(work) not in (fields, nested, nested.union(bench.WITNESS_FIELDS))
+    witness = nested.union(bench.WITNESS_FIELDS)
+    if (not isinstance(work, dict) or set(work) not in (fields, nested, witness, witness.union(bench.STREAM_FIELDS))
             or len(visits) != 1
             or any(type(n) is not int or n < 0 for n in work.values())):
         raise ValueError('invalid walk work')
@@ -123,6 +124,18 @@ def check_walk(work, visits, blob_edges=()):
                 or work['tree_compressed'] < work['tree_count'] or measured > work['walk_body_ns']
                 or not work['tree_count'] and (measured or work['tree_compressed'])):
             raise ValueError('inconsistent buffered tree work')
+    if 'tree_split_count' in work:
+        for metric in bench.STREAM_METRICS:
+            total = sum(work[f'tree_{kind}_{metric}'] for kind in bench.STREAM_TYPES)
+            if total != work[f'tree_{metric}']:
+                raise ValueError(f'inconsistent tree stream {metric}')
+        for kind in bench.STREAM_TYPES:
+            count, size, compressed, elapsed = (work[f'tree_{kind}_{k}'] for k in bench.STREAM_METRICS)
+            # Zlib header and trailer, plus at least two bytes of DEFLATE.
+            # One final stored block also carries a flag byte and LEN/NLEN.
+            if (compressed < 8 * count or size > count * (32 << 20) or not count and (compressed or elapsed)
+                    or kind == 'stored' and (size > 65535 * count or compressed != size + 11 * count)):
+                raise ValueError(f'impossible {kind} tree stream')
     # The enclosing Trace2 duration is rounded to microseconds.
     if sum(work[k] for k in fields if k.endswith('_ns')) > (work['walk_us'] + 1) * 1000:
         raise ValueError('walk timers exceed enclosing phase')
