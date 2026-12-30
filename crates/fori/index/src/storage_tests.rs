@@ -68,6 +68,40 @@ fn split_links_require_a_matching_plain_base_and_complete_bitmap_pair() -> Resul
 }
 
 #[test]
+fn extension_dispatch_keeps_the_first_payload_and_skips_only_optional_tags() -> Result<()> {
+    use fori_core::Reason;
+
+    let mut data = Vec::new();
+    for tag in [b"TREE", b"REUC", b"UNTR", b"EOIE", b"IEOT"] {
+        data.extend_from_slice(tag);
+        data.extend_from_slice(b"\0\0\0\x04");
+        data.extend_from_slice(tag);
+    }
+    data.extend_from_slice(b"TREE\0\0\0\x01!sdir\0\0\0\0sdir\0\0\0\x01!");
+    let index = parse::<Sha1>(&data)?;
+    for tag in [b"TREE", b"REUC", b"UNTR", b"EOIE", b"IEOT"] {
+        assert_eq!(index.extension(tag), Some(tag.as_slice()));
+    }
+    assert_eq!(index.extension(b"sdir"), Some(b"".as_slice()));
+    assert_eq!(index.extensions.len(), 8);
+
+    for lead in 0..=u8::MAX {
+        let tag = [lead, 0, 255, b'!'];
+        let mut bytes = tag.to_vec();
+        bytes.extend_from_slice(b"\0\0\0\x04linkTREE\0\0\0\x01x");
+        let result = parse::<Sha1>(&bytes);
+        if lead.is_ascii_uppercase() {
+            let index = result?;
+            assert_eq!(index.extension(&tag), None);
+            assert_eq!(index.extension(b"TREE"), Some(b"x".as_slice()));
+        } else {
+            assert!(matches!(result, Err(e) if matches!(e.reason(), Reason::Unsupported(_))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn extension_payloads_stop_before_the_trailer_and_split_monitors_wait() -> Result<()> {
     use fori_core::{Reason, Sha256};
 

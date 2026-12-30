@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
@@ -816,6 +817,24 @@ PROOFS = [
         ("expand", INDEX_EXPAND, "let control = read(head)?;", "let control = read(head)?; if control != 0 { return None; }", "postcondition not satisfied"),
         ("expand", INDEX_EXPAND, "if !marker::complete", "if position > 0 && bits > 0 || !marker::complete", "postcondition not satisfied"),
         ("expand", INDEX_EXPAND, "    Some(out)\n}", "    if !out.is_empty() { return None; } Some(out)\n}", "postcondition not satisfied"),
+    ]),
+    ("F35", "verus", "compat/verify/fori_dispatch.rs", set(), [
+        ("record", INDEX_DISPATCH, "[b'T', b'R', b'E', b'E']\n", "[b'T', b'R', b'E', b'X']\n", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "| [b'F', b'S', b'M', b'N']", "", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "| [b'l', b'i', b'n', b'k']", "", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "| [b's', b'd', b'i', b'r']", "", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "b'A'..=b'Z'", "b'B'..=b'Z'", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "b'A'..=b'Z'", "b'A'..=b'Y'", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "b'A'..=b'Z'", "b'A'..=b'z'", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "_ => return false", "_ => return true", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "rows.push(Extension { tag, payload })", "rows.push(Extension { tag, payload: 0..0 })", "postcondition not satisfied"),
+        ("record", INDEX_DISPATCH, "_, _, _] => ()", "_, _, _] => rows.push(Extension { tag, payload })", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),
+        ("first", INDEX_DISPATCH, "(row.tag[0] == tag[0]) & ", "", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, " & (row.tag[3] == tag[3])", "", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, "return Some(row);", "return None;", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, "return Some(row);", "return rows.last();", "postcondition not satisfied"),
+        ("first", INDEX_DISPATCH, "i += 1;", "return None;", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
