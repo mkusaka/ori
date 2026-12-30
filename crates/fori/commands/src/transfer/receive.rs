@@ -752,14 +752,19 @@ fn receive<H: HashKind>(
     // order used for the publication check. Never echo a server addition.
     let shallow: Vec<_> = boundary.current().iter().copied().collect();
     let borrowed_window = options.borrowed && (depth.is_some() || filtered) && session.supports_rounds();
+    let legacy_window =
+        direct && session.stateful_rounds() && matches!(options.source, Source::Fetch | Source::UpdateShallow);
     let shallow_window =
         direct && !shallow.is_empty() && plumbing.is_some() && (session.supports_rounds() || session.stateful_rounds());
-    if negotiate && (borrowed_window || shallow_window) {
-        negotiate::initial_window(&session, store, options.algorithm, &mut offers, &shallow)?;
+    let reference_window = (borrowed_window || shallow_window) && offers.len() < negotiate::INITIAL_FLUSH;
+    if negotiate && (legacy_window || reference_window) {
+        // A deepening fetch does not mark advertised commits complete.
+        let known = (!legacy_window || depth.is_none()).then_some(&session);
+        negotiate::initial_window(known, store, options.algorithm, &mut offers, &shallow, include)?;
     }
     let filter = filtered.then_some(options.filter);
-    let queued = !direct && options.algorithm == Algorithm::Skipping && session.stateful_rounds();
-    if (session.http_legacy() || session.stateful_rounds()) && !queued && !shallow_window && offers.len() > 1 {
+    let unbatched = if direct { !legacy_window && !shallow_window } else { !include.fits_legacy_batch() };
+    if (session.http_legacy() || session.stateful_rounds() && unbatched) && offers.len() > 1 {
         negotiate::order_legacy(&session, store, &mut offers, depth.is_some())?;
     }
     if !include.is_empty() && (unfiltered || direct) {
@@ -785,6 +790,9 @@ fn receive<H: HashKind>(
         session.fetch(&wants, &offers).map_err(transport_error)?
     } else if direct {
         let direct_v2 = session.supports_rounds();
+        if legacy_window && offers.len() < negotiate::INITIAL_FLUSH {
+            fori_core::trace::number("negotiation_v0_v1", "total_rounds", 0);
+        }
         let stream =
             session.fetch_with(&wants, &offers, &shallow, depth.clone(), filter, change).map_err(transport_error)?;
         if direct_v2 {

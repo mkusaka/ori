@@ -110,7 +110,7 @@ impl Queue {
         &mut self,
         history: &mut History<'_, H>,
         algorithm: Algorithm,
-        session: &Session<H>,
+        known: Option<&Session<H>>,
     ) -> Result<Option<Id<H>>> {
         while let Some((_, _, pos)) = self.order.pop() {
             let state = self.seen.get_mut(&pos).ok_or_else(|| Error::invalid("unknown negotiation position"))?;
@@ -122,14 +122,22 @@ impl Queue {
             let next = state.parent(algorithm);
             let commit = history.get(pos)?;
             let id = commit.id;
-            if session.advertised(&id) {
+            if known.is_some_and(|session| session.advertised(&id)) {
                 self.acknowledge(history, id)?;
                 return Ok(Some(id));
             }
             self.parents.extend(commit.parents.iter().rev());
             let mut queued = false;
             while let Some(parent) = self.parents.pop() {
-                queued |= self.enqueue(history, parent, next)?;
+                match self.enqueue(history, parent, next) {
+                    Ok(added) => queued |= added,
+                    // A missing hint can be supplied by this very transfer.
+                    // It is neither a have nor evidence of connectivity.
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                        eprintln!("error: Could not read {}", history.id(parent)?);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if send || !queued {
                 return Ok(Some(id));
@@ -205,6 +213,11 @@ impl<H: HashKind> Offers<H> {
 
     pub(super) fn is_empty(&self) -> bool {
         self.ids.is_empty()
+    }
+
+    pub(super) fn fits_legacy_batch(&self) -> bool {
+        // Git checks the first flush only after one walked commit.
+        self.ids.len() < PIPE_SAFE
     }
 }
 
@@ -479,7 +492,7 @@ fn probe_with<H: HashKind>(
         // Includes are unconditional offers, not roots for a walk through their parents.
         haves.extend(extra.iter());
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
+            let Some(id) = queue.next(&mut history, algorithm, None)? else { break };
             if store.stored(&id)? {
                 haves.push(id);
             }
@@ -648,7 +661,10 @@ fn mark_recent<H: HashKind>(
             }
             let time = match history.get(parent) {
                 Ok(commit) => commit.time,
-                Err(e) if matches!(e.reason(), Reason::Missing(_)) => continue,
+                Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
+                    eprintln!("error: Could not read {id}");
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             // Mark even the first parent below the cutoff, but don't expand it.
@@ -782,6 +798,8 @@ fn from_tips<'a, H: HashKind>(
     store: &'a ObjectStore<H>,
     tips: &[Id<H>],
     shallow: &[Id<H>],
+    algorithm: Algorithm,
+    include: &Offers<H>,
 ) -> Result<(History<'a, H>, Queue)> {
     // Stop both offers and ACK propagation at the same cut, even if an
     // alternate or an earlier transfer still holds the hidden parents.
@@ -795,29 +813,103 @@ fn from_tips<'a, H: HashKind>(
         let pos = history.position(tip)?;
         queue.enqueue(&mut history, pos, State::default())?;
     }
+    if algorithm == Algorithm::Consecutive {
+        queue.include(&mut history, include)?;
+    }
     Ok((history, queue))
 }
+
+pub(super) const INITIAL_FLUSH: usize = 16;
+const PIPE_SAFE: usize = 32;
 
 // Direct requests have a single have window. Let a diverged reference
 // expose a common parent without sending the whole local history.
 pub(super) fn initial_window<H: HashKind>(
-    session: &Session<H>,
+    known: Option<&Session<H>>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
     tips: &mut Vec<Id<H>>,
     shallow: &[Id<H>],
+    include: &Offers<H>,
 ) -> Result<()> {
-    const INITIAL_FLUSH: usize = 16;
-    if tips.is_empty() || tips.len() >= INITIAL_FLUSH {
-        return Ok(());
-    }
-    let (mut history, mut queue) = from_tips(store, tips, shallow)?;
+    let (mut history, mut queue) = from_tips(store, tips, shallow, algorithm, include)?;
     tips.clear();
-    while tips.len() < INITIAL_FLUSH {
-        let Some(id) = queue.next(&mut history, algorithm, session)? else { break };
-        tips.push(id);
+    while tips.len() < INITIAL_FLUSH.saturating_sub(include.ids.len()) {
+        let Some(id) = queue.next(&mut history, algorithm, known)? else { break };
+        if !include.contains(&id) && store.stored(&id)? {
+            tips.push(id);
+        }
     }
     Ok(())
+}
+
+fn stateful<H: HashKind>(
+    mut session: Session<H>,
+    store: &ObjectStore<H>,
+    algorithm: Algorithm,
+    wants: &[Id<H>],
+    tips: &[Id<H>],
+    include: &Offers<H>,
+) -> Result<Pack> {
+    let (mut history, mut queue) = from_tips(store, tips, &[], algorithm, include)?;
+    let negotiation = fori_core::trace::region("fetch-pack", "negotiation_v0_v1");
+    let mut haves: Vec<_> = include.iter().collect();
+    let mut reply = Vec::new();
+    let mut rounds = 0usize;
+    let mut unanswered = 0usize;
+    let mut previous = 0;
+    let mut ready = false;
+    let first = INITIAL_FLUSH.max(haves.len() + 1);
+    let pipelined = first == INITIAL_FLUSH;
+    loop {
+        // Only a first flush of exactly 16 leaves one window in flight.
+        // Drain promptly, but apply ACKs at the same point as fetch-pack.
+        let limit = if rounds < 2 { first } else { PIPE_SAFE };
+        let before = haves.len();
+        while haves.len() < limit {
+            let Some(id) = queue.next(&mut history, algorithm, Some(&session))? else { break };
+            if !include.contains(&id) && store.stored(&id)? {
+                haves.push(id);
+            }
+        }
+        if haves.len() < limit {
+            break;
+        }
+        let added = haves.len() - before;
+        unanswered = unanswered.saturating_add(added);
+        rounds += 1;
+        let _round = fori_core::trace::region_detail(
+            "negotiation_v0_v1",
+            "round",
+            Some(fori_core::trace::Detail::Number(rounds)),
+        );
+        fori_core::trace::number("negotiation_v0_v1", "haves_added", added);
+        fori_core::trace::number("negotiation_v0_v1", "in_vain", unanswered);
+        let pending = reply.len();
+        let request = if rounds == 1 { wants } else { &[] };
+        let next_ready = session.stateful_batch(request, &haves, &mut reply).map_err(transport_error)?;
+        haves.clear();
+        let end = if pipelined { pending } else { reply.len() };
+        if ready || !pipelined && next_ready {
+            break;
+        }
+        if end > previous {
+            unanswered = 0;
+            for &id in &reply[previous..end] {
+                queue.acknowledge(&mut history, id)?;
+            }
+        } else if end != 0 && unanswered > 256 {
+            break;
+        }
+        previous = end;
+        ready = next_ready;
+    }
+    drop(negotiation);
+    fori_core::trace::number("negotiation_v0_v1", "total_rounds", rounds);
+    if rounds == 0 {
+        return session.fetch(wants, &haves).map_err(transport_error);
+    }
+    session.stateful_finish(&haves, &reply).map_err(transport_error)
 }
 
 // Repeat the client's original request, not the server's proposed roots.
@@ -841,47 +933,20 @@ pub(super) fn start_with<H: HashKind>(
         session.fetch_with(wants, haves, shallow, depth.cloned(), filter, change).map_err(transport_error)
     };
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
-    let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
-    if !stateful && !session.supports_rounds() {
+    let plain = shallow.is_empty() && depth.is_none() && filter.is_none();
+    if plain && session.stateful_rounds() && include.fits_legacy_batch() {
+        return stateful(session, store, algorithm, wants, tips, include);
+    }
+    if !session.supports_rounds() {
         if include.is_empty() {
             return finish(session, tips, change);
         }
         let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id)).copied()).collect();
         return finish(session, &offers, change);
     }
-    let (mut history, mut queue) = from_tips(store, tips, shallow)?;
+    let (mut history, mut queue) = from_tips(store, tips, shallow, algorithm, include)?;
     let mut haves = Vec::new();
     let mut reply = Vec::new();
-    if stateful {
-        // Git pipelines two 16-have requests before consuming the first stateful ACKs.
-        let mut request = wants;
-        loop {
-            haves.clear();
-            if !request.is_empty() {
-                haves.extend(include.iter());
-            }
-            for _ in 0..32 {
-                let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
-                if !include.contains(&id) && store.stored(&id)? {
-                    haves.push(id);
-                }
-            }
-            if haves.is_empty() && !request.is_empty() {
-                return finish(session, &[], change);
-            }
-            let previous = reply.len();
-            if haves.is_empty() || session.stateful_batch(request, &haves, &mut reply).map_err(transport_error)? {
-                return session.stateful_done(&reply).map_err(transport_error);
-            }
-            for &id in reply.iter().skip(previous) {
-                queue.acknowledge(&mut history, id)?;
-            }
-            request = &[];
-        }
-    }
-    if algorithm == Algorithm::Consecutive {
-        queue.include(&mut history, include)?;
-    }
     let mut common = Offers::default();
     let mut batch = 16usize;
     let mut unanswered = 0usize;
@@ -897,7 +962,7 @@ pub(super) fn start_with<H: HashKind>(
         haves.extend(include.iter());
         let before = haves.len();
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
+            let Some(id) = queue.next(&mut history, algorithm, depth.is_none().then_some(&session))? else { break };
             // Parents may have been read from a still-private repack.
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);

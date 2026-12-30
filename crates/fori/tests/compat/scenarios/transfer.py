@@ -3275,7 +3275,8 @@ def negotiation_order(r, mode):
 
     # Six hits a resize boundary; sixteen overlapping includes must not
     # consume the whole walk window before it reaches the oldest local tip.
-    count = 16 if mode == 'window' else 6
+    window = mode in ('window', 'legacy-window')
+    count = 16 if window else 6
     ids = [root(i) for i in range(count)]
     r.setup('clone', '-q', '--bare', '--no-local', '.', '../peer')
     r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
@@ -3294,9 +3295,18 @@ def negotiation_order(r, mode):
             del r.env['GIT_TRACE_PACKET']
         offers = packets(oracle.read(), b'fetch> have ')
     assert sorted(offers) == sorted(common) == sorted(ids)
-    tip = 'refs/heads/*' if mode == 'window' else 't-1'
+    tip = 'refs/heads/*' if window else 't-1'
     args = ('--negotiation-tip='+tip, *include, '../peer')
-    if mode in ('fetch', 'window'):
+    if mode == 'legacy-window':
+        # Unconditional offers count toward the threshold, but only a
+        # walked commit triggers the flush. This batch therefore has 17.
+        trace = yield from fetch_packets(r, '-c', 'protocol.version=0', 'fetch', '--no-tags', *args,
+                                         f'refs/heads/t{count}')
+        sent = packets(trace, b'fetch> ')
+        assert sent[1:] == [b'0000', *(b'have '+oid for oid in (*offers, local)), b'0000', b'done'], sent
+        assert receipt.read_bytes().startswith(wanted+b'\t')
+        yield step('fsck', '--full', '--strict', '--no-dangling')
+    elif mode in ('fetch', 'window'):
         trace = yield from fetch_packets(r, *fetch, '--no-tags', *args, f'refs/heads/t{count}')
         assert packets(trace, b'fetch> have ') == [*offers, local, *common, *offers]
         assert packets(trace, b'fetch< ACK ') == offers
@@ -3606,6 +3616,157 @@ def negotiation_recursive(r, staged=False):
     assert [row.split(b'\t')[0] for row in receipt.splitlines()] == hidden
     assert r.setup(*child, 'rev-parse', 'FETCH_HEAD').strip() == hidden[0]
     assert r.setup(*child, 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+
+
+def legacy_walk(r, mode, version='0', *, partial=True):
+    import json
+    from tempfile import NamedTemporaryFile
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    if partial and mode in ('filter', 'skip-filter'):
+        r.setup(*c, 'fetch', '-q', '--filter=blob:none', '--no-write-fetch-head', '../repo', 'main')
+    else:
+        r.setup(*c, 'fetch-pack', '--no-progress', '--all', '../repo')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'wanted')
+    wanted = r.setup('rev-parse', 'HEAD').strip()
+    # A single local tip can fill multiple windows. Keep the shared base
+    # unadvertised so it must be found by walking, not by matching names.
+    count = {'window': 15, 'include-window': 15, 'tail': 17, 'pipeline': 31, 'grow': 63, 'ready': 40}.get(mode, 6)
+    stream = bytearray()
+    for i in range(count):
+        stream.extend(f'commit refs/heads/local\ncommitter A <a@example.org> {1700000001+i} +0000\ndata 1\nx\n'.encode())
+        if not i:
+            stream.extend(b'from '+base+b'\n')
+        stream.extend(b'\n')
+    r.setup(*c, 'fast-import', '--quiet', data=bytes(stream))
+    chain = r.setup(*c, 'rev-list', 'local').splitlines()
+    assert len(chain) == count+1 and chain[-1] == base
+    expected = chain
+    opts = []
+    dot = r.base/'client/.git'
+    if mode in ('depth', 'pack-depth', 'advertised'):
+        # An advertised side branch stops the ordinary walk, but not a
+        # deepening request for main. The server does not cut this side.
+        r.setup(*c, 'push', '-q', '../repo', 'local~3:refs/heads/share')
+        if mode == 'advertised':
+            expected = chain[:4]
+    if mode in ('ready', 'cut', 'pack-cut', 'include'):
+        # Hide the shared commit behind a remote tip. It is the only
+        # common offer reachable before the cut or unconditional include.
+        distance = {'include': 2, 'ready': 3}.get(mode, 4)
+        r.setup(*c, 'push', '-q', '../repo', f'local~{distance}:refs/heads/share')
+        r.setup('switch', '-q', 'share')
+        r.setup('commit', '-qm', 'hide shared tip', '--allow-empty')
+    if mode == 'ready':
+        # A first-window ACK can stop the third window, not the second.
+        expected = chain[:32]
+    if mode in ('cut', 'pack-cut'):
+        (dot/'shallow').write_bytes(chain[4]+b'\n')
+        expected = chain[:5]
+    if mode in ('depth', 'pack-depth'):
+        opts.append('--depth=2')
+    if mode in ('filter', 'pack-filter', 'skip-filter'):
+        opts.append('--filter=blob:none')
+    if mode in ('skip', 'skip-filter'):
+        r.setup(*c, 'config', 'fetch.negotiationAlgorithm', 'skipping')
+        expected = [chain[i] for i in (0, 2, 5, 6)]
+    if mode == 'restrict':
+        opts.append('--negotiation-tip=local~1')
+        expected = chain[1:]
+    if mode == 'include':
+        opts.append('--negotiation-include=local~2')
+        expected = [chain[2], *chain[:2]]
+    if mode == 'include-window':
+        opts.append('--negotiation-include='+base.decode())
+        expected = [base, *chain[:-1]]
+    if mode == 'tag':
+        r.setup(*c, 'tag', '-am', 'shared', 'tagged', 'local~4')
+    pack = mode.startswith('pack')
+    cmd = ['fetch-pack', '--no-progress'] if pack else ['fetch', '-q', '--no-tags', '--no-auto-maintenance']
+    with NamedTemporaryFile() as events:
+        r.env.update(GIT_TRACE2_EVENT=events.name, GIT_TRACE2_EVENT_NESTING='8')
+        try:
+            trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, *cmd, *opts,
+                                             '../repo', 'refs/heads/main')
+        finally:
+            del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE2_EVENT_NESTING']
+        counters = [(e['key'], int(e['value'])) for e in map(json.loads, events)
+                    if e.get('category') == 'negotiation_v0_v1' and 'key' in e]
+    prefix = b'fetch-pack> ' if pack else b'fetch> '
+    sent = [line.split(prefix)[1] for line in trace.splitlines() if prefix in line]
+    packets = []
+    data = []
+    total = 0
+    for i, oid in enumerate(expected, 1):
+        packets.append(b'have '+oid)
+        if i in (16, 32, 64):
+            packets.append(b'0000')
+            added = (32 if i == 64 else 16) - int(mode == 'include-window')
+            total += added
+            data.extend([('haves_added', added), ('in_vain', total)])
+    first = next(i for i, line in enumerate(sent) if line.startswith(b'have '))
+    assert sent[first:] == packets+[b'done'], sent
+    assert counters == data+[('total_rounds', len(data)//2)], counters
+    assert r.setup(*c, 'rev-parse', 'local').strip() == chain[0]
+    if not pack:
+        assert r.setup(*c, 'rev-parse', 'FETCH_HEAD').strip() == wanted
+    if mode in ('cut', 'pack-cut'):
+        assert (dot/'shallow').read_bytes() == chain[4]+b'\n'
+    r.setup(*c, 'cat-file', '-e', wanted.decode()+'^{commit}')
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def depth_walk(r):
+    clone_source(r)
+    r.setup('commit', '--allow-empty', '-qm', 'parent')
+    r.setup('commit', '--allow-empty', '-qm', 'shared')
+    r.setup('branch', 'share')
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'fetch', '-q', '../repo', 'share:refs/heads/base')
+    r.setup(*c, 'switch', '-q', 'base')
+    r.setup(*c, 'commit', '--allow-empty', '-qm', 'client')
+    chain = r.setup(*c, 'rev-list', 'HEAD').splitlines()
+    r.setup('commit', '--allow-empty', '-qm', 'remote')
+    # In v2 the first walk precedes the shallow response. The advertised
+    # share is not a common stop, nor is its soon-to-be-shallow parent.
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags',
+                                     '--depth=2', '../repo', 'main', 'share')
+    sent = [line.split(b'fetch> ')[1] for line in trace.splitlines() if b'fetch> ' in line]
+    start = sent.index(b'command=fetch')
+    window = sent[start:sent.index(b'0000', start)]
+    assert [p[5:] for p in window if p.startswith(b'have ')] == chain, window
+    assert chain[2] in (r.base/'client/.git/shallow').read_bytes().splitlines()
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
+def repair_walk(r, version, pack=False):
+    clone_source(r)
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'fetch-pack', '--no-progress', '--all', '../repo')
+    tree = r.setup('rev-parse', 'HEAD:').strip().decode()
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    missing = r.setup(*c, 'commit-tree', tree, '-p', base, '-m', 'shared').strip().decode()
+    tip = r.setup(*c, 'commit-tree', tree, '-p', missing, '-m', 'local').strip()
+    r.setup(*c, 'branch', 'local', tip.decode())
+    r.setup(*c, 'push', '-q', '../repo', 'local~1:refs/heads/share')
+    r.setup('switch', '-q', 'share')
+    r.setup('commit', '-qm', 'new', '--allow-empty')
+    wanted = r.setup('rev-parse', 'HEAD').strip()
+    dot = r.base/'client/.git'
+    (dot/'objects'/missing[:2]/missing[2:]).unlink()
+    cmd = ['fetch-pack', '--no-progress'] if pack else ['fetch', '-q', '--no-tags', '--no-auto-maintenance']
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, *cmd, '../repo', 'refs/heads/share')
+    prefix = b'fetch-pack> have ' if pack else b'fetch> have '
+    assert [line.split(prefix)[1] for line in trace.splitlines() if prefix in line] == [tip]
+    assert b'> want '+wanted in trace
+    assert r.setup(*c, 'rev-parse', 'local').strip() == tip
+    assert r.setup(*c, 'rev-parse', 'local^', wanted.decode()+'^').splitlines() == [missing.encode()]*2
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
 def negotiation_tagged_ancestors(r):
@@ -13628,6 +13789,32 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.negotiation-staged-retry': lambda r: negotiation_recursive(r, True),
          'fetch.backfill-restricted': lambda r: fetch_backfill(r, True),
          'fetch.negotiation-objects': negotiation_objects,
+         'fetch.legacy-walk': lambda r: legacy_walk(r, 'normal'),
+         'fetch.legacy-walk-skip': lambda r: legacy_walk(r, 'skip', '1'),
+         'fetch.legacy-walk-tag': lambda r: legacy_walk(r, 'tag'),
+         'fetch.legacy-walk-advertised': lambda r: legacy_walk(r, 'advertised'),
+         'fetch.depth-walk': depth_walk,
+         'fetch.repair-walk': lambda r: repair_walk(r, '2'),
+         'fetch.repair-walk-legacy': lambda r: repair_walk(r, '0'),
+         'fetch-pack.repair-walk': lambda r: repair_walk(r, '2', True),
+         'fetch-pack.repair-walk-legacy': lambda r: repair_walk(r, '1', True),
+         'fetch.legacy-walk-restrict': lambda r: legacy_walk(r, 'restrict', '1'),
+         'fetch.legacy-walk-include': lambda r: legacy_walk(r, 'include'),
+         'fetch.legacy-walk-window': lambda r: legacy_walk(r, 'window'),
+         'fetch.legacy-walk-overlap': lambda r: negotiation_order(r, 'legacy-window'),
+         'fetch.legacy-walk-include-window': lambda r: legacy_walk(r, 'include-window', '1'),
+         'fetch.legacy-walk-tail': lambda r: legacy_walk(r, 'tail'),
+         'fetch.legacy-walk-pipeline': lambda r: legacy_walk(r, 'pipeline', '1'),
+         'fetch.legacy-walk-grow': lambda r: legacy_walk(r, 'grow'),
+         'fetch.legacy-walk-ready': lambda r: legacy_walk(r, 'ready'),
+         'fetch.legacy-walk-cut': lambda r: legacy_walk(r, 'cut'),
+         'fetch.legacy-walk-depth': lambda r: legacy_walk(r, 'depth', '1'),
+         'fetch.legacy-walk-filter': lambda r: legacy_walk(r, 'filter'),
+         'fetch.legacy-walk-skip-filter': lambda r: legacy_walk(r, 'skip-filter', '1'),
+         'fetch-pack.legacy-walk': lambda r: legacy_walk(r, 'pack', '1'),
+         'fetch-pack.legacy-walk-cut': lambda r: legacy_walk(r, 'pack-cut'),
+         'fetch-pack.legacy-walk-depth': lambda r: legacy_walk(r, 'pack-depth'),
+         'fetch-pack.legacy-walk-filter': lambda r: legacy_walk(r, 'pack-filter', '1'),
          'fetch.negotiation-tagged-ancestors': negotiation_tagged_ancestors,
          'fetch.negotiation-alternate': negotiation_alternate,
          'pull.merge-shorthand': pull_merge_shorthand,
