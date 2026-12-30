@@ -470,6 +470,104 @@ def index_stdin_options(r):
     assert (r.root / 'a').read_bytes() == b'first\n'
 
 
+def index_option_order(r, case):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000,) * 2)
+    r.setup('update-index', '--refresh')
+    a = r.write('a', b'unsaved edits\n')
+    other = r.write('other', b'second\n')
+    r.setup('add', 'other')
+    other.unlink()
+    r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>.git/calls\n').chmod(0o755)
+    calls = r.root / '.git/calls'
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    if case == 'force':
+        yield step('checkout-index', '-fu', 'a', '--no-force')
+        assert a.read_bytes() == b'unsaved edits\n' and index.read_bytes() == before and not calls.exists()
+        yield step('checkout-index', '--no-force', 'a', '-f')
+    elif case == 'all':
+        yield step('checkout-index', '-af', '--no-all', 'a')
+        assert not other.exists()
+    elif case == 'stdin':
+        yield step('checkout-index', '-afz', '--no-all', '--no-stdin', '--stdin', data=b'a\0')
+        assert not other.exists()
+    elif case == 'quiet':
+        yield step('checkout-index', '-q', '--no-quiet', 'missing')
+        yield step('checkout-index', '--no-quiet', '-q', 'missing')
+        assert a.read_bytes() == b'unsaved edits\n' and index.read_bytes() == before
+        return
+    elif case == 'create':
+        yield step('checkout-index', '--create', '-n', 'other')
+        assert not other.exists()
+        yield step('checkout-index', '-n', '--create', 'other')
+        assert other.read_bytes() == b'second\n'
+        other.unlink()
+        yield step('checkout-index', '--no-create', '--no-no-create', 'other')
+        assert other.read_bytes() == b'second\n'
+        return
+    elif case == 'index':
+        yield step('checkout-index', '-uf', '--no-index', 'a')
+        assert index.read_bytes() == before and not calls.exists()
+        a.write_bytes(b'another local edit\n')
+        yield step('checkout-index', '--no-index', '-fu', 'a')
+        assert calls.read_bytes() == b'0 0\n' and index.read_bytes() != before
+        assert a.read_bytes() == b'first\n'
+        return
+    elif case == 'skip':
+        r.setup('update-index', '--skip-worktree', 'other')
+        yield step('checkout-index', '--ignore-skip-worktree-bits', '--no-ignore-skip-worktree-bits', 'other')
+        assert not other.exists()
+        yield step('checkout-index', '--no-ign', '--ign', 'other')
+        assert other.read_bytes() == b'second\n'
+        return
+    elif case == 'output':
+        yield step('checkout-index', '--prefix', 'unused/', '--no-prefix', '--temp', '--no-temp', '-f', 'a')
+        assert not (r.root / 'unused').exists()
+        yield step('checkout-index', '--prefix=unused/', '--prefix=', 'other')
+        assert other.read_bytes() == b'second\n' and not (r.root / 'unused').exists()
+    elif case == 'stage':
+        blob = r.setup('rev-parse', ':a').strip()
+        r.setup('update-index', '--index-info', data=b'100644 ' + blob + b' 2\tconflict\n')
+        yield step('checkout-index', '--stage=all', '--no-temp', '--sta', '2', 'conflict')
+        assert (r.root / 'conflict').read_bytes() == b'first\n'
+        return
+    elif case == 'abbrev':
+        yield step('checkout-index', '--a', '--no-a', '--for', '--std', '--no-st', 'a')
+    elif case == 'strict':
+        r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+        yield step('checkout-index', '--for', 'a')
+        assert a.read_bytes() == b'unsaved edits\n' and index.read_bytes() == before
+        yield step('checkout-index', '--no-create', '--create', '--force', 'a')
+    else:
+        raise AssertionError(case)
+    assert a.read_bytes() == b'first\n' and index.read_bytes() == before and not calls.exists()
+
+
+def index_option_paths(r):
+    seed(r)
+    names = ('-', '-q', '--force', '--stage=all', '--no-prefix', '--')
+    for name in names:
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '--', *names)
+    for name in names:
+        (r.root / name).unlink()
+    yield step('checkout-index', '-', '--end-of-options', *names[1:])
+    for name in names:
+        assert (r.root / name).read_bytes() == name.encode() + b'\n'
+
+
+def index_invalid_option(r, args):
+    seed(r)
+    path = r.write('a', b'local edits\n')
+    original = path.stat()
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    yield step('checkout-index', '-fu', 'a', *args)
+    assert path.read_bytes() == b'local edits\n' and os.path.samestat(original, path.stat())
+    assert index.read_bytes() == before and not (r.root / '.git/index.lock').exists()
+
+
 @pin_replaced
 def index_stdin_subdir(r):
     seed(r)
@@ -5120,6 +5218,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout-index.stdin-options': index_stdin_options, 'checkout-index.stdin-partial': index_stdin_partial,
          'checkout-index.stdin-records': index_stdin_records,
          'checkout-index.stdin-subdir': index_stdin_subdir, 'checkout-index.stdin-stage': index_stdin_stage,
+         'checkout-index.options-paths': index_option_paths,
+         **{'checkout-index.options-' + case: lambda r, case=case: index_option_order(r, case)
+            for case in ('force', 'all', 'stdin', 'quiet', 'create', 'index', 'skip', 'output', 'stage', 'abbrev', 'strict')},
+         **{'checkout-index.invalid-' + case: lambda r, args=args: index_invalid_option(r, args)
+            for case, args in {'stage-temp': ('--stage=all', '--no-temp'), 'prefix': ('--prefix',),
+                               'negated-stage': ('--no-stage',), 'value': ('--no-index=1',),
+                               'ambiguous': ('--st',), 'short': ('-fx',)}.items()},
          'checkout-index.stdin-full': index_stdin_sparse(False), 'checkout-index.stdin-collapsed': index_stdin_sparse(True),
          'checkout-index.force-links': index_force_links, 'checkout-index.force-partial': index_force_partial,
          'restore.link-aliases': restore_link_aliases,

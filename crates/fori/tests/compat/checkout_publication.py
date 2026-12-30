@@ -160,6 +160,26 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
+def index_output_preflight(base, trace):
+    r = Repo(base, FORI, trace, False)
+    one = r.root/'one'
+    one.write_bytes(b'local edits\n')
+    index = r.dot/'index'
+    before = index.read_bytes()
+    original = one.stat()
+    names = set(r.root.iterdir())
+    # Never silently redirect an active temporary or prefixed checkout onto
+    # the original paths, even when the output option follows an operand.
+    for opts in ('--no-prefix --prefix=out/', '--prefix out/', '--pre=out/', '--no-temp --temp',
+                 '--te', '--stage=2 --stage=all', '--stage=all --temp'):
+        p = r.run('checkout-index -fu one ' + opts, exe=FORI)
+        check(p.returncode == 128 and b'not supported' in p.stderr and not p.stdout, (opts, p.stderr))
+        check(set(r.root.iterdir()) == names and index.read_bytes() == before, opts)
+        check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'local edits\n', opts)
+        check(not list(r.dot.glob('.fori-stage-*')), opts)
+        writers.check_locks(r)
+
+
 def index_stdin_preflight(base, trace):
     r = Repo(base, FORI, trace, False)
     one = r.root/'one'
@@ -2129,6 +2149,7 @@ if __name__ == '__main__':
         for kind in ('one', 'two', 'linked', 'delete-all', 'conflict', 'sparse-two', 'sparse-three'):
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
+        index_output_preflight(root/'output-preflight', trace)
         index_stdin_preflight(root/'stdin-preflight', trace)
         index_expansion_receipts(root/'index-expansion', trace)
         print('Unmerged sparse expansion kept conflict rows, resolve-undo and bounded raw diagnostics')

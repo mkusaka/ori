@@ -2,6 +2,7 @@
 use crate::{
     Context, ExitStatus,
     effects::index::{Action, LockedIndex, Updates},
+    options::{Argument, Flags, long_option},
     stage::Snapshot,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
@@ -30,44 +31,91 @@ struct Options<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
-    let mut literal = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let arg = arg.as_bytes();
+    let mut args = Flags::with_dash_operand(args);
+    let mut prefix = false;
+    let mut temp = None;
+    let mut all_stages = false;
+    while let Some(arg) = args.next_with_end_of_options() {
         match arg {
-            _ if literal => opts.paths.push(arg),
-            b"--" => literal = true,
-            b"--all" => opts.all = true,
-            b"--force" => opts.force = true,
-            b"--quiet" => opts.quiet = true,
-            b"--index" => opts.update = true,
-            b"--stdin" => opts.stdin = true,
-            b"--no-stdin" => opts.stdin = false,
-            b"--no-create" => opts.existing = true,
-            b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
-            b"--stage" => {
-                let Some(value) = args.next() else {
-                    eprintln!("error: option `stage' requires a value");
-                    return Ok(ExitStatus::Usage);
+            Argument::Operand(path) => opts.paths.push(path.as_bytes()),
+            Argument::Flag(b"a") => opts.all = true,
+            Argument::Flag(b"f") => opts.force = true,
+            Argument::Flag(b"u") => opts.update = true,
+            Argument::Flag(b"q") => opts.quiet = true,
+            Argument::Flag(b"n") => opts.existing = true,
+            Argument::Flag(b"z") => opts.nul = true,
+            Argument::Flag([b'-', b'-', long @ ..]) => {
+                // Stage is the only non-negatable option. Git also accepts the
+                // literal negation of --no-create as a synonym for --create.
+                const NAMES: &[&[u8]] = &[
+                    b"all",
+                    b"ignore-skip-worktree-bits",
+                    b"force",
+                    b"quiet",
+                    b"create",
+                    b"index",
+                    b"stdin",
+                    b"temp",
+                    b"prefix",
+                    b"stage",
+                ];
+                let names: &[&[u8]] = if long.starts_with(b"no-no-") {
+                    &[b"no-create"]
+                } else if long.starts_with(b"no-") || matches!(long, b"n" | b"no") {
+                    &NAMES[..NAMES.len() - 1]
+                } else {
+                    NAMES
                 };
-                opts.stage = stage(value.as_bytes())?;
-            }
-            _ if let Some(value) = arg.strip_prefix(b"--stage=") => opts.stage = stage(value)?,
-            [b'-', flags @ ..] if !flags.is_empty() => {
-                for flag in flags {
-                    match flag {
-                        b'a' => opts.all = true,
-                        b'f' => opts.force = true,
-                        b'u' => opts.update = true,
-                        b'q' => opts.quiet = true,
-                        b'n' => opts.existing = true,
-                        b'z' => opts.nul = true,
-                        _ => return Err(Error::unsupported("checkout-index option")),
+                let Some((name, enabled)) = long_option(long, names)? else {
+                    return crate::help::usage_error(b"checkout-index");
+                };
+                let value = long.splitn(2, |&b| b == b'=').nth(1);
+                if enabled && matches!(name, b"stage" | b"prefix") {
+                    let Some(value) = value.or_else(|| args.value()) else {
+                        eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                        return Ok(ExitStatus::Usage);
+                    };
+                    if name == b"prefix" {
+                        prefix = !value.is_empty();
+                    } else {
+                        all_stages = value == b"all";
+                        if !all_stages {
+                            opts.stage = stage(value)?;
+                        }
                     }
+                    continue;
+                }
+                if value.is_some() {
+                    let neg = if enabled { "" } else { "no-" };
+                    eprintln!("error: option `{neg}{}' takes no value", String::from_utf8_lossy(name));
+                    return Ok(ExitStatus::Usage);
+                }
+                match name {
+                    b"all" => opts.all = enabled,
+                    b"ignore-skip-worktree-bits" => opts.ignore_skip = enabled,
+                    b"force" => opts.force = enabled,
+                    b"quiet" => opts.quiet = enabled,
+                    b"create" => opts.existing = !enabled,
+                    b"no-create" => opts.existing = enabled,
+                    b"index" => opts.update = enabled,
+                    b"stdin" => opts.stdin = enabled,
+                    b"temp" => temp = Some(enabled),
+                    b"prefix" => prefix = false,
+                    _ => return Err(Error::unsupported("checkout-index option")),
                 }
             }
-            _ => opts.paths.push(arg),
+            Argument::Flag(flag) => {
+                eprintln!("error: unknown switch `{}'", String::from_utf8_lossy(flag));
+                return crate::help::usage_error(b"checkout-index");
+            }
         }
+    }
+    // Only the final option values select the output mode.
+    if all_stages && temp == Some(false) {
+        return Err(Error::invalid("options '--stage=all' and '--no-temp' cannot be used together"));
+    }
+    if all_stages || temp == Some(true) || prefix {
+        return Err(Error::unsupported("checkout-index temporary or prefixed output"));
     }
     if opts.all && !opts.paths.is_empty() {
         return Err(Error::invalid("git checkout-index: don't mix '--all' and explicit filenames"));
@@ -88,7 +136,6 @@ fn stage(value: &[u8]) -> Result<u8> {
     // Git's option_parse_stage checks the first byte for numbered stages.
     match value {
         [digit @ b'1'..=b'3', ..] => Ok(digit - b'0'),
-        b"all" => Err(Error::unsupported("checkout-index temporary output")),
         _ => Err(Error::invalid("stage should be between 1 and 3 or all")),
     }
 }
