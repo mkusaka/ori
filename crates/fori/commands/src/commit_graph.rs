@@ -241,11 +241,18 @@ fn referenced<H: HashKind>(
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
     tips: &mut Vec<Id<H>>,
+    automatic: bool,
 ) -> Result<()> {
     let mut scratch = Vec::new();
     crate::ranges::ref_pages(refs, b"refs/", |page| {
         for row in page.rows() {
-            let (id, kind) = peel(store, row.id, Peel::Tags, &mut scratch)?;
+            // Automatic selection may skip an absent ref tip, not a broken tag chain or ancestor.
+            let mut direct = true;
+            let (id, kind) = match fori_history::peel_with(store, row.id, Peel::Tags, &mut scratch, |_| direct = false)
+            {
+                Err(err) if automatic && direct && matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                other => other?,
+            };
             if kind == ObjectKind::Commit {
                 tips.push(id);
             }
@@ -261,7 +268,7 @@ pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<boo
     let store = ctx.objects::<H>()?;
     let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
     let mut tips = Vec::new();
-    referenced(&store, refs.as_ref(), &mut tips)?;
+    referenced(&store, refs.as_ref(), &mut tips, true)?;
     let graph = if ctx.repo.config.boolean("core.commitgraph", true)? {
         Graph::<H>::open_for_walk(&ctx.repo.layout.objects_dir)
     } else {
@@ -370,7 +377,8 @@ fn generate<H: HashKind>(
     } else if opts.reachable {
         // A missing parent can also be named by a tag. Defer that failure
         // until the split layout and configuration have been validated.
-        if let Err(err) = referenced(&store, refs.as_ref(), &mut tips) {
+        let automatic = opts.maintenance.as_ref().is_some_and(|task| task.threshold > 0);
+        if let Err(err) = referenced(&store, refs.as_ref(), &mut tips, automatic) {
             if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                 return Err(err);
             }

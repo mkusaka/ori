@@ -54,6 +54,10 @@ pub(super) struct Boundary<H: HashKind> {
 
 impl<H: HashKind> Boundary<H> {
     pub(super) fn load(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Self> {
+        Ok(Self { packed: Self::members(store)?, configured: crate::fsck::has_promisor(ctx)?, links: OnceLock::new() })
+    }
+
+    pub(super) fn members(store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
         let mut packed = Vec::new();
         for pack in objects::packs(store, Some("promisor"))? {
             pack.verify_checksum()?;
@@ -63,7 +67,7 @@ impl<H: HashKind> Boundary<H> {
         }
         packed.sort_unstable();
         packed.dedup();
-        Ok(Self { packed, configured: crate::fsck::has_promisor(ctx)?, links: OnceLock::new() })
+        Ok(packed)
     }
 
     pub(super) fn contains(&self, id: &Id<H>) -> bool {
@@ -76,16 +80,28 @@ impl<H: HashKind> Boundary<H> {
             return Ok(false);
         }
         if self.links.get().is_none() {
-            let mut links = HashSet::new();
-            let mut buf = Vec::new();
-            for &member in &self.packed {
-                read_links(store, member, &mut buf, |child| {
-                    links.insert(child);
-                })?;
-            }
+            let links = Self::direct_links(store, &self.packed, |_| false)?;
             self.links.get_or_init(|| links);
         }
         Ok(self.links.get().is_some_and(|links| links.contains(id)))
+    }
+
+    pub(super) fn direct_links(
+        store: &ObjectStore<H>,
+        members: &[Id<H>],
+        finished: impl Fn(&Id<H>) -> bool,
+    ) -> Result<HashSet<Id<H>>> {
+        let mut links = HashSet::new();
+        let mut buf = Vec::new();
+        for member in members {
+            if store.header(member)?.0 != ObjectKind::Blob {
+                let kind = store.read(member, &mut buf)?;
+                crate::fsck::links::<H>(kind, &buf, finished(member), |child, _| {
+                    links.insert(child);
+                })?;
+            }
+        }
+        Ok(links)
     }
 
     pub(super) fn tips(
@@ -122,17 +138,4 @@ impl<H: HashKind> Boundary<H> {
         *revs = kept;
         Ok(())
     }
-}
-
-pub(super) fn read_links<H: HashKind>(
-    store: &ObjectStore<H>,
-    id: Id<H>,
-    buf: &mut Vec<u8>,
-    mut visit: impl FnMut(Id<H>),
-) -> Result<()> {
-    if store.header(&id)?.0 != ObjectKind::Blob {
-        let kind = store.read(&id, buf)?;
-        crate::fsck::links::<H>(kind, buf, false, |child, _| visit(child))?;
-    }
-    Ok(())
 }

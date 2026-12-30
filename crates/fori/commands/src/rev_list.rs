@@ -7,6 +7,7 @@ pub(crate) use connectivity::FetchCheck;
 pub(super) use connectivity::alternate_refs;
 mod incremental;
 pub(crate) mod input;
+mod missing;
 mod objects;
 mod omitted;
 mod promisor;
@@ -1025,7 +1026,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.filter_provided = filter_provided;
     list.print_omitted = print_omitted;
     if missing != objects::Missing::Error
-        && (!list.objects || list.sides || list.has_paths() || list.walk.order != Order::Default)
+        && (list.sides
+            || list.has_paths()
+            || list.walk.order != Order::Default
+            || !list.objects
+                && (physical || list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary))
     {
         return Err(Error::unsupported("missing object walk options"));
     }
@@ -1133,9 +1138,18 @@ fn show<H: HashKind>(
         ranges::Range::default()
     };
     let filtered = list.selection.is_some();
+    let mut report = missing::Report::new(ctx, &list)?;
     let mut objects = if list.objects {
         list.filter(&mut history, &store);
-        Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history, boundary.as_ref())?)
+        Some(objects::Objects::prepare(
+            ctx,
+            &store,
+            &mut list,
+            &mut range,
+            &mut history,
+            boundary.as_ref(),
+            std::mem::take(&mut report),
+        )?)
     } else {
         let mut ignore_missing = false;
         for (index, &arg) in list.revs.iter().enumerate() {
@@ -1144,6 +1158,9 @@ fn show<H: HashKind>(
             }
             if arg == b"--ignore-missing" {
                 ignore_missing = true;
+                continue;
+            }
+            if report.tip(&store, arg.strip_prefix(b"^").unwrap_or(arg))? {
                 continue;
             }
             if ignore_missing && !arg.starts_with(b"-") {
@@ -1317,6 +1334,7 @@ fn show<H: HashKind>(
         (0, usize::MAX)
     };
     let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
+    let mut reverse_missing = list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
     let mut walk = if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
@@ -1377,7 +1395,30 @@ fn show<H: HashKind>(
     let mut formatted = Vec::new();
     let mut converted = Vec::new();
     let mut accepted = Vec::new();
+    let parents = |objects: &mut Option<objects::Objects<'_, H>>,
+                   report: &mut missing::Report<H>,
+                   ids: &[fori_core::Id<H>]|
+     -> Result<()> {
+        for &id in ids {
+            if search {
+                return Err(Error::invalid(format!("cannot read commit object {id}")));
+            }
+            let out = match objects {
+                Some(o) if !o.commit(id) => continue,
+                Some(o) => &mut o.report,
+                None => &mut *report,
+            };
+            out.link(&store, id, fori_core::ObjectKind::Commit, &[])?;
+        }
+        Ok(())
+    };
+    let mut checked = 0;
     while remaining != 0 && walk.read_page(need, limit, &mut page)? {
+        // Reverse walks discover absent ancestors before emitting their descendants.
+        if std::mem::take(&mut reverse_missing) {
+            parents(&mut objects, &mut report, walk.missing_parents())?;
+            checked = walk.missing_parents().len();
+        }
         if let Some(search) = &list.search {
             let (_, raw) = page.bodies().next().ok_or_else(|| Error::corrupt("missing commit body"))?;
             if !search.matches(raw, fori_history::Commit::<H>::parse(raw)?.message(), &plain, &mut grep_line)? {
@@ -1426,6 +1467,9 @@ fn show<H: HashKind>(
         } else {
             page.ids()
         };
+        if list.missing == objects::Missing::Promisor {
+            objects.as_mut().map_or(&mut report, |o| &mut o.report).finish_commits(commits);
+        }
         if list.quiet {
             continue;
         }
@@ -1532,17 +1576,10 @@ fn show<H: HashKind>(
     if list.count && index.is_some() {
         total = ids.len();
     }
+    parents(&mut objects, &mut report, &walk.missing_parents()[checked..])?;
     if let Some(mut o) = objects {
-        for &id in walk.missing_parents() {
-            if search {
-                return Err(Error::invalid(format!("cannot read commit object {id}")));
-            }
-            if o.commit(id) {
-                o.absent(id, fori_core::ObjectKind::Commit);
-            }
-        }
         let count = o.finish(&store, ctx)?;
-        o.print_reports(ctx)?;
+        o.print_omitted(ctx)?;
         if list.verify {
             o.verify(&store)?;
         }
@@ -1552,7 +1589,9 @@ fn show<H: HashKind>(
         if !list.quiet {
             total = total.saturating_add(count);
         }
+        report = o.report;
     }
+    report.print(ctx)?;
     if let Some(index) = index.filter(|_| !list.count || list.test_bitmap) {
         index.finish(&mut ids, &store)?;
         if list.test_bitmap {

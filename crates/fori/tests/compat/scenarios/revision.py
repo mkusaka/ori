@@ -705,6 +705,20 @@ def graph_tips(r):
     yield step('-c', 'core.commitGraph=false', 'log', '--graph', '--first-parent', '--oneline', 'main', 'topic')
 
 
+def graph_absent_tip(r):
+    seed(r)
+    orphan = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'unavailable').strip().decode()
+    r.setup('branch', 'bad', orphan)
+    with missing_loose(r, orphan):
+        for threshold in (100, 1):
+            args = ('-c', f'maintenance.commit-graph.auto={threshold}', 'maintenance')
+            yield step(*args, 'is-needed', '--auto', '--task=commit-graph')
+            yield step(*args, 'run', '--no-detach', '--auto', '--task=commit-graph')
+        yield step('maintenance', 'is-needed', '--auto', '--task=commit-graph')
+    yield step('commit-graph', 'verify')
+    yield step('rev-list', '--count', '--all')
+
+
 def graph_layer_spelling(r):
     seed(r)
     r.setup('commit-graph', 'write', '--split=replace', '--reachable')
@@ -1930,6 +1944,71 @@ def missing_loose(r, name):
         hidden.rename(path)
 
 
+def missing_commit_walk(r):
+    omission_history(r)
+    with missing_loose(r, 'HEAD^'):
+        for flags in [(), ('--parents',), ('--count',), ('--quiet',), ('-z',),
+                      ('--missing-only',), ('--missing-only', '-z'), ('--reverse',)]:
+            yield step('rev-list', '--missing=print-info', *flags, 'HEAD')
+        yield step('rev-list', '--missing=allow-any', 'HEAD')
+        yield step('rev-list', '--missing=allow-promisor', 'HEAD')
+
+
+def missing_commit_limits(r):
+    omission_history(r)
+    with missing_loose(r, 'HEAD^'):
+        for flags in [('-1',), ('-2',), ('--skip=1',), ('--skip=2',), ('--min-parents=1',),
+                      ('--max-parents=0',), ('--first-parent',), ('--reverse', '-1')]:
+            yield step('rev-list', '--missing=print', '--count', *flags, 'HEAD')
+        yield step('rev-list', '--missing=allow-promisor', '-1', 'HEAD')
+        yield step('rev-list', '--missing=allow-promisor', '--reverse', 'HEAD')
+        yield step('rev-list', '--missing=print', '--grep=nested', 'HEAD')
+
+
+def missing_tip_ids(r):
+    omission_history(r)
+    oid = 'f' * len(r.setup('rev-parse', 'HEAD').strip())
+    for flags in [(), ('--objects',)]:
+        yield step('rev-list', *flags, '--missing=allow-promisor', '--count', oid)
+        yield step('rev-list', *flags, '--missing=allow-promisor', '--count', oid, 'HEAD')
+        yield step('rev-list', *flags, '--missing=print-info', '-z', oid, oid)
+        yield step('rev-list', *flags, '--missing=print', '--missing-only', '^' + oid, 'HEAD')
+
+
+def missing_tip_links(r):
+    omission_history(r)
+    for name in ['HEAD^', 'HEAD:dir', 'HEAD:dir/large']:
+        oid = r.setup('rev-parse', name).strip().decode()
+        with missing_loose(r, name):
+            for tip in (oid, '^' + oid):
+                yield step('rev-list', '--objects', '--missing=print-info', '--missing-only', tip, 'HEAD')
+                yield step('rev-list', '--objects', '--missing=allow-promisor', '--count', tip, 'HEAD')
+            yield step('rev-list', '--missing=print-info', 'HEAD', oid)
+
+
+def missing_promise_prefix(r):
+    omission_history(r)
+    for name in ['HEAD^', 'HEAD:dir', 'HEAD:dir/large']:
+        with missing_loose(r, name):
+            yield step('rev-list', '--objects', '--missing=allow-promisor', 'HEAD')
+            yield step('rev-list', '--objects', '--missing=allow-promisor', '-z', 'HEAD')
+            yield step('rev-list', '--missing=allow-promisor', '--count', 'HEAD')
+
+
+def missing_promised_links(r):
+    omission_history(r)
+    mark_promisor(r, 'HEAD', 'HEAD^{tree}')
+    r.setup('config', 'remote.offline.promisor', 'true')
+    for name in ['HEAD^', 'HEAD:dir', 'HEAD:dir/large']:
+        oid = r.setup('rev-parse', name).strip().decode()
+        with missing_loose(r, name):
+            yield step('rev-list', '--missing=allow-promisor', '--count', oid, 'HEAD')
+            yield step('rev-list', '--objects', '--missing=allow-promisor', '--count', oid, 'HEAD')
+            yield step('rev-list', '--objects', '--missing=print-info', '--missing-only', 'HEAD')
+            yield step('rev-list', '--missing=allow-promisor', '--reverse', 'HEAD')
+            yield step('rev-list', '--missing=allow-promisor', '--skip=1', 'HEAD')
+
+
 def missing_parents(r):
     omission_history(r)
     r.setup('commit', '--allow-empty', '-qm', 'tip')
@@ -2713,6 +2792,7 @@ cases = {
     'revision.batch-links': batch_links,
     'revision.batch-filters': batch_filters,
     'revision.graph-tips': graph_tips,
+    'revision.graph-absent-tip': graph_absent_tip,
     'revision.explicit-child': explicit_child,
     'revision.history-output': history_output,
     'revision.quiet-output': quiet_output,
@@ -2822,6 +2902,12 @@ cases = {
     'revision.omitted-missing': omitted_missing,
     'revision.missing-counts': missing_counts,
     'revision.missing-parents': missing_parents,
+    'revision.missing-commit-walk': missing_commit_walk,
+    'revision.missing-commit-limits': missing_commit_limits,
+    'revision.missing-tip-ids': missing_tip_ids,
+    'revision.missing-tip-links': missing_tip_links,
+    'revision.missing-promise-prefix': missing_promise_prefix,
+    'revision.missing-promised-links': missing_promised_links,
     'revision.filters': filters,
     'revision.search': search,
     'revision.message-tips': message_tips,

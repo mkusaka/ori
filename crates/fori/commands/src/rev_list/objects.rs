@@ -5,7 +5,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::{Commit, History, Need, Page, Tag};
 use fori_odb::ObjectStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) enum Missing {
@@ -78,12 +78,6 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, marker: Option<&str>) -
     Ok(indexes)
 }
 
-struct Absent {
-    serial: usize,
-    kind: Option<ObjectKind>,
-    info: Vec<u8>,
-}
-
 pub(super) struct Objects<'p, H: HashKind> {
     boundary: Option<&'p super::promisor::Boundary<H>>,
     max_depth: usize,
@@ -101,8 +95,7 @@ pub(super) struct Objects<'p, H: HashKind> {
     direct: Vec<(Id<H>, Option<ObjectKind>, Vec<u8>)>,
     missing: Missing,
     fetch_missing: bool,
-    missing_only: bool,
-    absent: BTreeMap<Id<H>, Absent>,
+    pub(super) report: super::missing::Report<H>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
@@ -121,6 +114,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         range: &mut ranges::Range<H>,
         history: &mut History<'_, H>,
         boundary: Option<&'p super::promisor::Boundary<H>>,
+        report: super::missing::Report<H>,
     ) -> Result<Self> {
         if list.sides && list.count {
             return Err(Error::invalid("marked counting and '--objects' cannot be used together"));
@@ -141,8 +135,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
             direct: Vec::new(),
             missing: list.missing,
             fetch_missing: list.fetch_missing,
-            missing_only: list.missing_only,
-            absent: BTreeMap::new(),
+            report,
             path: Vec::new(),
             paths: list.walk.paths.clone(),
             patterns: list.patterns.clone(),
@@ -209,12 +202,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 && (ranges::object_path(name)
                     || (!name.ends_with(b"^!") && !name.ends_with(b"^@") && ranges::parent_range(name)?.is_none()))
             {
-                if list.missing != Missing::Error
-                    && let Ok(id) = Id::<H>::parse(name)
-                    && !present(store, &id)?
-                {
-                    let serial = result.absent.len();
-                    result.absent.entry(id).or_insert(Absent { serial, kind: None, info: Vec::new() });
+                if result.report.tip(store, name)? {
                     continue;
                 }
                 let rev = revision::resolve::<H>(ctx, name).map_err(|err| list.range_error(index, arg, err))?;
@@ -475,28 +463,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
             Some(_) => Err(Error::corrupt(format!("object {id} is not a {}", kind.name()))),
         }
     }
-    pub(super) fn absent(&mut self, id: Id<H>, kind: ObjectKind) {
-        let serial = self.absent.len();
-        let entry = self.absent.entry(id).or_insert(Absent { serial, kind: Some(kind), info: Vec::new() });
-        let info = &mut entry.info;
-        if self.missing != Missing::Info || !info.is_empty() {
-            return;
-        }
-        if self.nul && !self.path.is_empty() {
-            info.extend_from_slice(b"\0path=");
-            info.extend_from_slice(&self.path);
-        } else if !self.path.is_empty() {
-            info.extend_from_slice(b" path=");
-            let start = info.len();
-            fori_diff::quote_path(info, &self.path, true);
-            if self.path.contains(&b' ') && info.get(start) != Some(&b'"') {
-                info.insert(start, b'"');
-                info.push(b'"');
-            }
-        }
-        info.extend_from_slice(if self.nul { b"\0type=" } else { b" type=" });
-        info.extend_from_slice(kind.name().as_bytes());
-    }
     fn verify_one(store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind, direct: bool) -> Result<()> {
         // Git diagnoses a misplaced leaf but rejects a bad command-line tip.
         match store.stream(&id, &mut std::io::sink()) {
@@ -640,7 +606,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 return Err(Error::invalid(format!("bad tree object {id}")));
             }
             if !matches!(self.missing, Missing::Print | Missing::Info) || emit {
-                self.absent(id, ObjectKind::Tree);
+                self.report.link(store, id, ObjectKind::Tree, &self.path)?;
             }
             return Ok(());
         }
@@ -776,36 +742,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
                 return Err(Error::invalid(format!("missing blob object '{id}'")));
             }
-            self.absent(id, ObjectKind::Blob);
+            self.report.link(store, id, ObjectKind::Blob, &self.path)?;
             return Ok(());
         }
         self.record(id, ObjectKind::Blob)
-    }
-
-    // Only direct links from promisor packs are promises. A missing link
-    // from a locally written tree must still fail in a partial repository.
-    fn check_promises(&mut self, store: &ObjectStore<H>, ctx: &Context<'_>) -> Result<()> {
-        let mut buf = Vec::new();
-        if crate::fsck::has_promisor(ctx)? {
-            for pack in packs(store, Some("promisor"))? {
-                pack.verify_checksum()?;
-                for i in 0..pack.count() {
-                    super::promisor::read_links(store, pack.id(i)?, &mut buf, |child| {
-                        self.absent.remove(&child);
-                    })?;
-                    if self.absent.is_empty() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        if let Some((id, entry)) = self.absent.iter().min_by_key(|(_, entry)| entry.serial) {
-            if let Some(kind) = entry.kind {
-                return Err(Error::invalid(format!("unexpected missing {} object '{id}'", kind.name())));
-            }
-            return Err(fori_core::Reason::Missing(id.to_string()).into());
-        }
-        Ok(())
     }
 
     // Each lazy request creates a separately observable promisor pack.
@@ -871,7 +811,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 self.path.clear();
                 id = tag.target;
                 if self.missing != Missing::Error && !present(store, &id)? {
-                    self.absent(id, tag.kind);
+                    self.report.link(store, id, tag.kind, &[])?;
                     break;
                 }
             }
@@ -883,45 +823,18 @@ impl<'p, H: HashKind> Objects<'p, H> {
             result?;
             self.bytes.clear();
         }
-        if self.missing == Missing::Promisor && !self.absent.is_empty() {
-            self.check_promises(store, ctx)?;
-        }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;
         self.bytes.clear();
         Ok(self.total)
     }
 
     // Git builtin/rev-list.c reports omissions before missing objects, after all traversal pages.
-    pub(super) fn print_reports(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+    pub(super) fn print_omitted(&mut self, ctx: &mut Context<'_>) -> Result<()> {
         if let Some(ids) = self.selection.take().and_then(Selection::omissions) {
             for id in ids.iter() {
                 writeln!(ctx.out, "~{id}").map_err(output_error)?;
             }
         }
-        if matches!(self.missing, Missing::Print | Missing::Info) {
-            // rev-list initializes its oidmap for 16K entries; hashmap.c
-            // iterates buckets in ascending order and prepends collisions.
-            let mut absent: Vec<_> = std::mem::take(&mut self.absent).into_iter().collect();
-            let mut buckets = 65536usize;
-            while absent.len() > buckets * 4 / 5 {
-                buckets *= 4;
-            }
-            absent.sort_unstable_by_key(|(id, entry)| {
-                let hash = u32::from_ne_bytes(id.as_bytes()[..4].try_into().expect("object ID"));
-                (hash as usize & (buckets - 1), std::cmp::Reverse(entry.serial))
-            });
-            for (id, Absent { info, .. }) in absent {
-                if !self.missing_only && !self.nul {
-                    self.bytes.push(b'?');
-                }
-                self.bytes.extend_from_slice(id.hex().as_bytes());
-                if self.nul {
-                    self.bytes.extend_from_slice(b"\0missing=yes");
-                }
-                self.bytes.extend_from_slice(&info);
-                self.bytes.push(if self.nul { 0 } else { b'\n' });
-            }
-        }
-        ctx.out.write_all(&self.bytes).map_err(output_error)
+        Ok(())
     }
 }
