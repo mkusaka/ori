@@ -2,7 +2,7 @@ use super::{Layer, MultiIndex, bytes, invalid, wide, word};
 use crate::{ObjectStore, PackIndex};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -307,7 +307,7 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, |_| false, |_| false)
+        Self::encode_index(indexes, version, preferred, None, |_| false, |_| false, None)
     }
 
     /// A layer has its own pack slots, but cannot repeat an object in its base.
@@ -317,7 +317,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         in_base: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, |_| false, in_base)
+        Self::encode_index(indexes, version, preferred, None, |_| false, in_base, None)
     }
 
     /// Prefer fresh copies over rows inherited from the last index, even
@@ -328,7 +328,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         inherited: impl Fn(&Path) -> bool,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, inherited, |_| false)
+        Self::encode_index(indexes, version, preferred, None, inherited, |_| false, None)
     }
 
     /// Return the exact pseudo-pack permutation encoded in RIDX alongside
@@ -355,8 +355,19 @@ impl<H: HashKind> PackIndex<H> {
             Some((base.len(), &mut inverse)),
             |_| false,
             |id| base.contains(&id),
+            None,
         )?;
         Ok((bytes, inverse))
+    }
+
+    /// Preserve the supplied pack order and each verified row's original owner.
+    /// Objects not selected in the compacted layers must not enter the output.
+    pub fn encode_compacted_layer<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        owners: &HashMap<Id<H>, usize>,
+        inverse: Option<(usize, &mut Vec<usize>)>,
+    ) -> Result<Vec<u8>> {
+        Self::encode_index(indexes, 2, None, inverse, |_| false, |_| false, Some(owners))
     }
 
     fn encode_index<'a>(
@@ -366,6 +377,7 @@ impl<H: HashKind> PackIndex<H> {
         inverse: Option<(usize, &mut Vec<usize>)>,
         inherited: impl Fn(&Path) -> bool,
         in_base: impl Fn(Id<H>) -> bool,
+        owners: Option<&HashMap<Id<H>, usize>>,
     ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
@@ -374,7 +386,9 @@ impl<H: HashKind> PackIndex<H> {
         if packs.is_empty() {
             return Err(Error::invalid("no pack files to index"));
         }
-        packs.sort_unstable_by_key(|p| p.path.file_name());
+        if owners.is_none() {
+            packs.sort_unstable_by_key(|p| p.path.file_name());
+        }
         let mut queue = BinaryHeap::new();
         let mut filenames = Vec::new();
         let mut found = preferred.is_none();
@@ -416,7 +430,7 @@ impl<H: HashKind> PackIndex<H> {
         let mut last = None;
         while let Some(Reverse((id, secondary, time, slot, row))) = queue.pop() {
             let pack = packs.get(slot).ok_or_else(invalid)?;
-            if last != Some(id) && !in_base(id) {
+            if last != Some(id) && !in_base(id) && owners.is_none_or(|map| map.get(&id) == Some(&slot)) {
                 let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
                 *fan.get_mut(bucket).ok_or_else(invalid)? += 1;
                 names.extend_from_slice(id.as_bytes());
@@ -447,6 +461,9 @@ impl<H: HashKind> PackIndex<H> {
         for n in fan {
             total = total.checked_add(n).ok_or_else(invalid)?;
             put(&mut fanout, total)?;
+        }
+        if owners.is_some_and(|map| map.len() != total) {
+            return Err(invalid());
         }
         if need_high {
             // LOFF changes the meaning of every offset with bit 31 set.
