@@ -33,6 +33,7 @@ def path_controls(events):
     passed('tracking config kept conflicting and independent peer edits')
     passed('sparse refresh preserved the peer index')
     passed('archive list retained existing output and symbolic link')
+    passed('nonregular ignore and attribute sources stopped before clean or add')
     passed('post-save cleanup failure named the saved stash and retained the peer lock')
     for case in ('dirty', 'clean', 'scoped', 'missing', 'recreated', 'blocker', 'staged', 'staged-delete',
                  'extra', 'index', 'same-index', 'head', 'outside'):

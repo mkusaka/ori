@@ -1,14 +1,15 @@
 """Offline controls for mixed-sequence trace coverage and comparisons."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from zipfile import ZipFile
+from unittest.mock import patch
+from zipfile import BadZipFile, ZipFile
 
-from sequence_results import TRIALS, archive, changes, review, trace
+from sequence_results import TRIALS, archive, changes, main, report_changes, review, trace, transitions
 
 
 def rows(case='detach', direction='FG'):
@@ -110,6 +111,46 @@ class SequenceResults(unittest.TestCase):
             self.assertEqual(changes({key: 'unclassified'}, {other: 'unclassified'}),
                              {'no later action': 1, 'no earlier action': 1})
 
+    def test_recovered_success_and_matching_refusal_are_distinct(self):
+        trial = ('sha1-reftable', 'rebase', 'FG')
+        before, after = rows(*trial[1:]), rows(*trial[1:])
+        for row in before[-2:]:
+            row['controls']['abort'] = [0, 1, 'AUTO_MERGE', '', 'branch changed']
+        after[-1]['controls']['abort'] = [1, 1]
+        old, new = {}, {}
+        _, left = trace(map(json.dumps, before), trial, statuses=old)
+        _, right = trace(map(json.dumps, after), trial, statuses=new)
+        self.assertEqual(changes(left, right), {'later equal': 2})
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(report_changes(left, right, old, new, details=True))
+        text = output.getvalue()
+        self.assertIn("('unclassified', 0, 1) -> ('equal', 0, 0) 1", text)
+        self.assertIn("('unclassified', 0, 1) -> ('equal', 1, 1) 1", text)
+        records = [json.loads(line[7:]) for line in text.splitlines() if line.startswith('action ')]
+        self.assertEqual(len(records), 2)
+        for record, fault, rc, result in zip(records, ('error', 'kill'), (128, -9), (0, 1)):
+            self.assertEqual(record, dict(key=[*trial, 'continue', 1, '.git/index.lock', fault, 'abort'],
+                                          before='unclassified', after='equal', old=[rc, 0, 1], new=[rc, result, result]))
+
+    def test_classification_is_not_a_matching_refusal(self):
+        data = rows()
+        data[1]['controls']['skip'] = [1, 128, 'TREE', '', 'locked']
+        trial = ('sha256-files', 'detach', 'FG')
+        old, new = {}, {}
+        _, left = trace(map(json.dumps, data), trial, statuses=old)
+        data[1]['classified']['skip'] = 'foreign-lock'
+        _, right = trace(map(json.dumps, data), trial, statuses=new)
+        change, = transitions(left, right, old, new)
+        self.assertEqual(change[1:], ('unclassified', (128, 1, 128), 'foreign-lock', (128, 1, 128)))
+
+    def test_missing_previous_failure_is_not_a_clean_comparison(self):
+        key = ('sha256-reftable', 'revert', 'GF', 'continue', 12, 'file', 'kill', 'continue')
+        shifted = (*key[:4], 13, *key[5:])
+        for prior in ({key: 'unclassified'}, {(*key[:-1], 'exception'): 'exception'}):
+            with patch('sys.argv', ['sequence_results', '2', '--before', '1']), redirect_stdout(io.StringIO()), \
+                    patch('sequence_results.review', side_effect=[({shifted: 'equal'}, True), (prior, True)]):
+                self.assertEqual(main(), 1)
+
     def test_guard_and_truncated_trial(self):
         with self.assertRaisesRegex(ValueError, 'missing start baseline'):
             read([])
@@ -150,6 +191,73 @@ class SequenceResults(unittest.TestCase):
 
             self.assertEqual(list(archive(path, Item(digest=digest))), [b'checked'])
 
+    def test_native_guard_receipt_follows_success_only(self):
+        import sequence_interrupt as producer
+        with patch.object(producer.signal, 'alarm'), patch.object(producer.overlap, 'build_trace'), \
+                patch.object(producer.overlap, 'require_dynamic'), patch.object(producer, 'Repo'), \
+                patch.object(producer, 'phases', return_value=[]), patch.object(producer, 'check_retry') as guard:
+            for case, direction, tools, expected in [('detach', 'FG', ('git', 'fori'), True),
+                                                      ('detach', 'GF', ('git', 'fori'), False),
+                                                      ('detach', 'FG', ('git', 'git'), False),
+                                                      ('rebase', 'FG', ('git', 'fori'), False)]:
+                args = ['sequence_interrupt', 'sha1-files', '--case', case, '--producer', direction]
+                with patch('sys.argv', args), patch.object(producer, 'TOOLS', tools), \
+                        redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+                    guard.reset_mock()
+                    self.assertEqual(producer.main(), 0)
+                    self.assertEqual(guard.call_count, int(expected))
+                    self.assertEqual(out.getvalue(), '')
+                    self.assertEqual(err.getvalue(), 'PASS native sequence guards sha1-files detach FG\n' if expected else '')
+                    if expected:
+                        guard.side_effect = AssertionError('peer edit lost')
+                        with redirect_stderr(io.StringIO()) as failed, self.assertRaises(AssertionError):
+                            producer.main()
+                        self.assertFalse(failed.getvalue())
+                        guard.side_effect = None
+
+    def test_guard_receipts_bind_kind_case_and_producer(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'trial.zip'
+            trial = ('sha1-files', 'detach', 'FG')
+            marker = 'PASS native sequence guards sha1-files detach FG\n'
+
+            def read_guard(text, identity=trial):
+                with ZipFile(path, 'w') as z:
+                    z.writestr('sequence.jsonl', 'trace')
+                    z.writestr('sequence.stderr', text)
+                item = dict(digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
+                return list(archive(path, item, trial=identity, require_guards=True))
+
+            self.assertEqual(read_guard('warning\n' + marker), [b'trace'])
+            for text in ('', marker * 2, marker.replace('sha1', 'sha256'), marker.replace('FG', 'GF')):
+                with self.assertRaisesRegex(ValueError, 'guard receipt'):
+                    read_guard(text)
+            for identity in [('sha1-files', 'detach', 'GF'), ('sha1-files', 'rebase', 'FG')]:
+                with self.assertRaisesRegex(ValueError, 'guard receipt'):
+                    read_guard(marker, identity)
+
+    def test_require_stderr_distinguishes_missing_empty_and_corrupt(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'trial.zip'
+
+            def item():
+                return dict(digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
+
+            with ZipFile(path, 'w') as z:
+                z.writestr('sequence.jsonl', 'trace')
+            self.assertEqual(list(archive(path, item())), [b'trace'])
+            with self.assertRaisesRegex(ValueError, 'missing stderr'):
+                list(archive(path, item(), trial=TRIALS[0], require_guards=True))
+            with ZipFile(path, 'a') as z:
+                z.writestr('sequence.stderr', '')
+            self.assertEqual(list(archive(path, item(), trial=TRIALS[0], require_guards=True)), [b'trace'])
+            with ZipFile(path, 'w') as z:
+                z.writestr('sequence.jsonl', 'trace')
+                z.writestr('sequence.stderr', 'producer diagnostic')
+            path.write_bytes(path.read_bytes().replace(b'producer diagnostic', b'producer Xiagnostic'))
+            with self.assertRaises(BadZipFile):
+                list(archive(path, item()))
+
     def test_grouped_run(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)/'10'
@@ -169,18 +277,23 @@ class SequenceResults(unittest.TestCase):
             jobs = [dict(name=f'sequence shard {i}', id=i+1, steps=steps[i*8:i*8+8], run_attempt=1,
                          run_id=10, head_sha=sha) for i in range(6)]
 
-            def run():
+            def run(**options):
                 (root/'jobs.json').write_text(json.dumps(dict(jobs=jobs, total_count=6)))
                 (root/'artifacts.json').write_text(json.dumps(dict(artifacts=items, total_count=len(items))))
-                return review(root)
+                return review(root, **options)
 
             original, full = run()
             self.assertTrue(full)
             self.assertEqual(len(original), 8 * (10 + 30 + 4*24))
+            strict, complete = run(require_guards=True)
+            self.assertFalse(complete)
+            self.assertEqual(strict, {k: v for k, v in original.items() if k[2] == 'FG' and k[1] != 'detach'})
             steps[0]['conclusion'] = 'failure'
             items[1]['digest'] = 'bad'
             path.unlink()
-            partial, full = run()
+            statuses = {}
+            partial, full = run(statuses=statuses)
+            self.assertEqual(statuses.keys(), partial.keys())
             self.assertFalse(full)
             self.assertEqual(len(original) - len(partial), 10 + 10 + 24)
             items.append(items[0])

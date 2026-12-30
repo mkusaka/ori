@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -1912,6 +1913,7 @@ def main():
             overlap.require_dynamic(tool, trace, base)
         if opts.case in (None, 'detach') and opts.producer != 'GF' and TOOLS[0] != TOOLS[1]:
             check_retry(base/'retry', trace, opts.kind)
+            print('PASS native sequence guards', opts.kind, 'detach FG', file=sys.stderr, flush=True)
         for name in ([opts.case] if opts.case else CASES):
             actions = ['continue', 'abort', 'quit', 'skip']
             if name in ('rebase', 'detach'):
