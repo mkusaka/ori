@@ -438,6 +438,11 @@ fn prepare<'a>(
         settings.extend_from_slice(overrides);
         *config = Config::standalone(cwd, &settings)?;
     }
+    for (source, key, value) in config.entries() {
+        if matches!(key, b"branch.autosetuprebase" | b"branch.autosetupmerge") {
+            transfer::config::check_branch_default(source, key, value)?;
+        }
+    }
     let recursive = !opts.active.is_empty();
     if recursive {
         if jobs != -1 {
@@ -1210,6 +1215,20 @@ fn download<'a, H: HashKind>(
             config::Request::Pair { key, value: Some(value), matcher: config::Matcher::Any, all: false, append: false },
         )?;
     }
+    // Cleanup must not remove a repository once another writer owns a ref or config in it.
+    let mut keep = || {
+        for directory in pending.drain(..) {
+            directory.keep();
+        }
+    };
+    // Only use identity to decide whether failure cleanup is safe. The locked
+    // batch compares individual settings so unrelated peer edits can survive.
+    let config_path = git.join("config");
+    let initial_config = if !bare && short.is_some() {
+        crate::prune_packed::Stamp::get(&config_path).inspect_err(|_| keep())?
+    } else {
+        None
+    };
     // This is the private repository just initialized by this operation,
     // not a second discovery of an untrusted source directory.
     let worktree = (!bare).then(|| init.worktree.as_deref().unwrap_or(&dest));
@@ -1534,12 +1553,6 @@ fn download<'a, H: HashKind>(
     let mut publish = || -> Result<()> {
         let (initial, followed) =
             edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
-        // Cleanup must not remove a repository once another writer owns a ref in it.
-        let mut keep = || {
-            for directory in pending.drain(..) {
-                directory.keep();
-            }
-        };
         let branch_name = branch.as_deref().map(RefName::qualified).transpose()?;
         // Reftable records the bundle transaction before the advertised
         // refs. Files must still be empty for initialize_packed.
@@ -1655,16 +1668,45 @@ fn download<'a, H: HashKind>(
         }
         if !bare
             && let Some(short) = short
-            && let Some(full) = branch.as_deref()
+            && let Some(name) = branch_name
         {
-            config::set_local(&ctx, &[b"branch.", short, b".remote"].concat(), Some(remote.name))?;
-            config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
-            if config
-                .get("branch.autosetuprebase")
-                .is_some_and(|mode| mode.eq_ignore_ascii_case(b"remote") || mode.eq_ignore_ascii_case(b"always"))
-            {
-                config::set_local(&ctx, &[b"branch.", short, b".rebase"].concat(), Some(b"true"))?;
+            // A committed hook can switch HEAD after the ref locks have been released.
+            let full = name.as_bytes();
+            let unchanged = match (refs.read(name), checkout) {
+                (Ok(Some(Target::Direct(id, _))), Some(tip)) => id == tip,
+                (Ok(None), None) => true,
+                _ => false,
+            };
+            if !unchanged || !matches!(refs.read(head_name), Ok(Some(Target::Symbolic(target))) if target == full) {
+                keep();
+                return Err(Error::invalid("branch changed before configuring clone upstream"));
             }
+            transfer::config::with_upstream(&ctx.repo.config, short, remote.name, full, |pairs| {
+                // Unlike a user-managed config, this file was created by clone. Never
+                // follow a replacement link or recreate a peer's removed configuration.
+                let (current, _) = crate::bounded::Budget::new(16 << 20).regular_file(&config_path)?;
+                let request =
+                    config::Request::Batch { path: &config_path, expected: &ctx.repo.config, pairs, series: None };
+                let timeout = ctx.repo.config.integer("core.configlocktimeout", 1000)?;
+                crate::effects::config::apply_locked(
+                    &config_path,
+                    request,
+                    timeout,
+                    &config_path,
+                    None,
+                    Some(&current),
+                )?;
+                Ok(())
+            })
+            .inspect_err(|error| {
+                let lock = config_path.with_extension("lock").symlink_metadata();
+                if !matches!(error.reason(), fori_core::Reason::Io { .. })
+                    || !initial_config.is_some_and(|stamp| stamp.matches(&config_path))
+                    || !matches!(lock, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    keep();
+                }
+            })?;
         }
         Ok(())
     };

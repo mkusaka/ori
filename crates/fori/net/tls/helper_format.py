@@ -37,6 +37,8 @@ def serve(mode):
                 assert negotiated or mode == 'unsolicited'
                 if mode == 'race':
                     config.write_bytes(config.read_bytes() + b'\n[peer]\n\tkey = keep\n')
+                if mode == 'readonly':
+                    config.chmod(0o444)
                 if mode == 'link':
                     config.unlink()
                     config.symlink_to(home / 'sentinel')
@@ -120,7 +122,10 @@ def check(root, client):
         return
     sentinel = root / 'sentinel'
     sentinel.write_bytes(b'[core]\n\tbare = true\n')
-    for mode in ['unsolicited', 'decline', 'race', 'link', 'missing']:
+    modes = ['unsolicited', 'decline', 'race', 'link', 'missing']
+    if os.geteuid() != 0:
+        modes.append('readonly')
+    for mode in modes:
         seen.write_text('')
         run('clone', 'sample::' + mode, 'bad', tool=client, error=128)
         assert not (root / 'bad').exists() and sentinel.read_bytes() == b'[core]\n\tbare = true\n'

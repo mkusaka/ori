@@ -1422,7 +1422,6 @@ fn set_upstream<H: HashKind>(
     remote: &[u8],
     rows: &[Decided<'_, H>],
 ) -> Result<bool> {
-    use crate::config::LocalPair::{Append, Check, Single};
     let Some(head) = opts.upstream_head.as_deref() else { return Ok(true) };
     // Only ref_map entries without a peer_ref compete, not opportunistic mappings.
     let mut sources = rows.iter().filter(|row| row.dest.is_none());
@@ -1458,33 +1457,11 @@ fn set_upstream<H: HashKind>(
     if opts.dry_run {
         return Ok(true);
     }
-    let key = |suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
-    let origin = key(b".remote");
-    let merge = key(b".merge");
-    let rebase = key(b".rebase");
-    // Don't bind this branch to a remote that was redirected during transfer.
-    let field = |suffix: &[u8]| [b"remote.".as_slice(), remote, suffix].concat();
-    let url = field(b".url");
-    let mapping = field(b".fetch");
-    let vcs = field(b".vcs");
-    // branch.c unsets a single merge value, then appends even when duplicate keys warned.
-    let mut changes = vec![
-        Check(b"branch.autosetuprebase"),
-        Check(&url),
-        Check(&mapping),
-        Check(&vcs),
-        Single(&origin, Some(remote)),
-        Single(&merge, None),
-        Append(&merge, source),
-    ];
-    if matches!(ctx.repo.config.get("branch.autosetuprebase"), Some(b"remote" | b"always")) {
-        changes.push(Single(&rebase, Some(b"true")));
-    }
     // Never retarget this operation to a branch checked out during transfer.
     if crate::revision::head::<H>(&ctx.repo.layout)?.name != head {
         return Err(Error::invalid("HEAD changed before setting upstream"));
     }
-    if let Err(error) = crate::config::set_local_checked(ctx, &changes) {
+    if let Err(error) = config::set_upstream(ctx, branch, remote, source) {
         if !matches!(error.reason(), fori_core::Reason::Locked(_)) {
             return Err(error);
         }

@@ -234,6 +234,44 @@ pub(crate) fn fetch_remote<'a>(
     optional_remote(config, layout, requested)?.ok_or_else(|| Error::invalid("no remote configured"))
 }
 
+pub(crate) fn set_upstream(ctx: &crate::Context<'_>, branch: &[u8], remote: &[u8], source: &[u8]) -> Result<()> {
+    with_upstream(&ctx.repo.config, branch, remote, source, |pairs| crate::config::set_local_checked(ctx, pairs))
+}
+
+/// Prepare one branch.c tracking update. Fetch and clone have different lock and cleanup rules.
+pub(crate) fn with_upstream(
+    config: &Config,
+    branch: &[u8],
+    remote: &[u8],
+    source: &[u8],
+    publish: impl FnOnce(&[crate::config::LocalPair<'_>]) -> Result<()>,
+) -> Result<()> {
+    use crate::config::LocalPair::{Append, Check, Single};
+    let key = |suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
+    let origin = key(b".remote");
+    let merge = key(b".merge");
+    let rebase = key(b".rebase");
+    // Don't bind this branch to a remote that was redirected during transfer.
+    let field = |suffix: &[u8]| [b"remote.".as_slice(), remote, suffix].concat();
+    let url = field(b".url");
+    let mapping = field(b".fetch");
+    let vcs = field(b".vcs");
+    // branch.c unsets a single merge value, then appends even when duplicate keys warned.
+    let mut changes = vec![
+        Check(b"branch.autosetuprebase"),
+        Check(&url),
+        Check(&mapping),
+        Check(&vcs),
+        Single(&origin, Some(remote)),
+        Single(&merge, None),
+        Append(&merge, source),
+    ];
+    if matches!(config.get("branch.autosetuprebase"), Some(b"remote" | b"always")) {
+        changes.push(Single(&rebase, Some(b"true")));
+    }
+    publish(&changes)
+}
+
 // git_default_config validates these even when no upstream is being installed.
 pub(crate) fn check_branch_default(source: &fori_repo::Source, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     match (key, value) {

@@ -302,7 +302,7 @@ pub(crate) fn apply_locked(
         Request::Section { .. } | Request::Copy { .. } | Request::AddSection { .. } | Request::RemoveBranches { .. }
     );
     if let Some(meta) = &original {
-        if !section && expected.is_none() {
+        if !section {
             let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let probe = open(path, flags, Mode::empty()).map_err(|e| Error::io("write config", display, e.into()))?;
             fori_core::close(fs::File::from(probe)).map_err(|e| Error::io("close config", display, e))?;
