@@ -46,7 +46,7 @@ struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette) -> Result<Option<Self>> {
+    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette, format_first: bool) -> Result<Option<Self>> {
         let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut template = default;
         let mut sort_specs = Vec::new();
@@ -136,25 +136,27 @@ impl<'a> Query<'a> {
             }
         }
         // Help and --no-sort take effect before sort fields are validated.
+        let parse_format = || format::Format::parse(template, Some(colour.enabled()));
+        let format = format_first.then(parse_format).transpose()?;
         let mut sorts = Vec::with_capacity(sort_specs.len());
-        for spec in sort_specs.into_iter().rev() {
+        for spec in sort_specs {
             let reverse = spec.starts_with(b"-");
             let spec = spec.strip_prefix(b"-").unwrap_or(spec);
             let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
             let field = version.unwrap_or(spec);
             let mut atom = Atom::parse(field)?;
-            if atom.key == b"is-base" {
-                return Err(Error::unsupported("sorting by is-base"));
-            }
             let numeric = matches!(atom.key, b"objectsize" | b"numparent")
                 || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
                 || atom.key.ends_with(b"date") && !field.contains(&b':');
-            if numeric && atom.key.ends_with(b"date") {
+            if numeric && version.is_none() && atom.key.ends_with(b"date") {
                 atom.arg = b"unix";
             }
             sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
         }
-        let mut format = format::Format::parse(template, Some(colour.enabled()))?;
+        let mut format = match format {
+            Some(format) => format,
+            None => parse_format()?,
+        };
         let compile = |raw: &'a [u8]| (raw, Pattern::new(raw, true, ignore_case));
         format.quote = styles.first().copied();
         if styles.len() == 1
@@ -184,8 +186,8 @@ impl<'a> Query<'a> {
 #[test]
 fn help_precedes_sort_validation() -> Result<()> {
     let args = [OsString::from("--sort=bogus"), OsString::from("-h")];
-    assert!(Query::parse(&args, Default::default())?.is_none());
-    assert!(Query::parse(&args[..1], Default::default()).is_err());
+    assert!(Query::parse(&args, Default::default(), true)?.is_none());
+    assert!(Query::parse(&args[..1], Default::default(), true).is_err());
     Ok(())
 }
 
@@ -195,7 +197,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str) -> Result<ExitStatus> {
     let mut input = Vec::new();
-    let Some(mut query) = Query::parse(args, ctx.colour("ui")?.auto())? else {
+    let Some(mut query) = Query::parse(args, ctx.colour("ui")?.auto(), true)? else {
         let usage = crate::help::reserved_usage(b"for-each-ref").ok_or_else(|| Error::invalid("missing ref usage"))?;
         ctx.line(usage.replacen("for-each-ref", name, 1).as_bytes())?;
         return Ok(ExitStatus::Success);
@@ -222,7 +224,7 @@ pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str)
 }
 
 pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, ctx.colour("tag")?)? else {
+    let Some(mut query) = Query::parse(args, ctx.colour("tag")?, false)? else {
         return crate::help::usage(ctx.out, b"tag");
     };
     query.tags = Some(tags);
@@ -230,7 +232,7 @@ pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::L
 }
 
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, opts.colour.clone())? else {
+    let Some(mut query) = Query::parse(args, opts.colour.clone(), false)? else {
         return crate::help::usage(ctx.out, b"branch");
     };
     if let Some(template) = opts.template() {
@@ -617,16 +619,25 @@ fn list<H: HashKind>(
     }
     let push_counts =
         q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(|a| a.key == b"push" && a.arg.starts_with(b"track"));
-    for atom in q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)) {
+    let mut base_queries = std::collections::BTreeMap::new();
+    // Branch and tag register sort atoms first; for-each-ref verifies the format first.
+    let (before, after) = if branches.is_some() || q.tags.is_some() {
+        (q.sorts.as_slice(), &[][..])
+    } else {
+        (&[][..], q.sorts.as_slice())
+    };
+    for atom in before.iter().map(|s| s.atom).chain(q.format.atoms()).chain(after.iter().map(|s| s.atom)) {
         match atom.key {
-            b"ahead-behind" if !reader.comparisons.contains_key(atom.arg) => {
-                let base = ranges::commit(ctx, &store, atom.arg).map_err(|e| match e.reason() {
+            b"ahead-behind" | b"is-base" => {
+                let queries = if atom.key == b"is-base" { &mut base_queries } else { &mut reader.comparisons };
+                let std::collections::btree_map::Entry::Vacant(entry) = queries.entry(atom.arg) else { continue };
+                let base = base::resolve(ctx, &store, atom.arg).map_err(|e| match e.reason() {
                     fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
                         Error::invalid(format!("failed to find '{}'", String::from_utf8_lossy(atom.arg)))
                     }
                     _ => e,
                 })?;
-                reader.comparisons.insert(atom.arg, base);
+                entry.insert(base);
             }
             b"describe" if !reader.descriptions.contains_key(atom.arg) => {
                 let pattern = [b"%(describe:".as_slice(), atom.arg, b")"].concat();
@@ -660,7 +671,8 @@ fn list<H: HashKind>(
     // Like ref-filter's gentle commit lookup, omit missing tips before
     // computing column widths. Plain listings need only the ref names.
     let needs_commit = branches.is_some_and(crate::branch::List::needs_commit) || !tests.is_empty();
-    let find_base = q.format.has(b"is-base");
+    // Branch validates base arguments but only tag and for-each-ref select a winner.
+    let find_base = branches.is_none() && !base_queries.is_empty();
     let mut rows = Vec::new();
     let extra =
         detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
@@ -713,7 +725,7 @@ fn list<H: HashKind>(
         }
     }
     if find_base {
-        reader.bases = base::select(ctx, &store, &q.format, &rows)?;
+        reader.bases = base::select(ctx, &store, base_queries, &rows)?;
     }
     abbreviate(&reader.objects, &mut rows, &q)?;
     let by_name = |a: &Row<'_, H>, b: &Row<'_, H>| {
@@ -731,21 +743,7 @@ fn list<H: HashKind>(
         rows.sort_unstable_by(by_name);
     }
     if !q.sorts.is_empty() {
-        let mut suffixes = Vec::new();
-        if q.sorts.iter().any(|s| s.version) {
-            for key in ["versionsort.suffix", "versionsort.prereleasesuffix"] {
-                for value in ctx.repo.config.all(key) {
-                    if let Some(value) = value {
-                        suffixes.push(value);
-                    } else {
-                        eprintln!("error: missing value for '{key}'");
-                    }
-                }
-                if !suffixes.is_empty() {
-                    break;
-                }
-            }
-        }
+        let mut suffixes = None;
         let mut keys = Vec::new();
         let mut arena = Vec::new();
         for row in &mut rows {
@@ -753,6 +751,15 @@ fn list<H: HashKind>(
             for sort in &q.sorts {
                 let start = arena.len();
                 reader.field(ctx, row, sort.atom, &mut arena)?;
+                if sort.version {
+                    // versioncmp compares C strings, even for binary %(raw) values.
+                    if let Some(n) = arena.get(start..).and_then(|s| s.iter().position(|&c| c == 0)) {
+                        arena.truncate(start + n);
+                    }
+                } else if sort.numeric && arena.len() == start {
+                    // Inapplicable numeric fields sort as zero but still render empty.
+                    arena.push(b'0');
+                }
                 if q.ignore_case
                     && !sort.version
                     && let Some(key) = arena.get_mut(start..)
@@ -769,13 +776,18 @@ fn list<H: HashKind>(
                     return order;
                 }
             }
-            for (i, sort) in q.sorts.iter().enumerate() {
+            // Validate in argument order but compare the last specified key first.
+            for (i, sort) in q.sorts.iter().enumerate().rev() {
                 let get = |start: usize| {
                     keys.get(start.saturating_add(i)).and_then(|r| arena.get(r.clone())).unwrap_or_default()
                 };
                 let (left, right) = (get(a.key_start), get(b.key_start));
                 let order = if sort.version {
-                    crate::ls_remote::version_with_suffixes(left, right, &suffixes)
+                    if left == right {
+                        continue;
+                    }
+                    let suffixes = suffixes.get_or_insert_with(|| crate::ls_remote::version_suffixes(&ctx.repo.config));
+                    crate::ls_remote::version_with_suffixes(left, right, suffixes)
                 } else if sort.numeric {
                     left.len().cmp(&right.len()).then(left.cmp(right))
                 } else {

@@ -384,6 +384,87 @@ def ref_colours(r):
         yield step('for-each-ref', '--no-color', '--format=%(' + atom + ')')
 
 
+def base_sort(r):
+    seed(r)
+    r.setup('branch', 'early')
+    r.setup('tag', 'root')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'twin')
+    r.setup('tag', '-a', 'tip', '-m', 'tip')
+    fmt = '--format=%(refname:short)'
+    # The first equal tip wins before sorting, not after applying --count.
+    yield step('for-each-ref', '--sort=is-base:HEAD', fmt, 'refs/heads')
+    yield step('refs', 'list', '--sort=-is-base:HEAD', '--count=1', fmt, 'refs/heads')
+    yield step('for-each-ref', '--sort=-refname', '--sort=is-base:HEAD~',
+               fmt + '|%(is-base:HEAD~)|%(is-base:HEAD)', 'refs/heads')
+    yield step('for-each-ref', '--sort=-is-base:HEAD', fmt + '|%(*is-base:HEAD)', 'refs/heads/t*')
+    yield step('tag', '-l', '--sort=-is-base:HEAD', fmt + '|%(is-base:HEAD)')
+    yield step('branch', '--sort=-is-base:HEAD', fmt + '|%(is-base:HEAD)')
+    yield step('for-each-ref', '--sort=is-base:missing', fmt, 'refs/absent')
+    yield step('for-each-ref', fmt + '%(is-base:missing)', 'refs/absent')
+    yield step('tag', '-l', '--sort=is-base')
+    yield step('branch', '--sort=is-base:missing')
+    yield step('for-each-ref', '--sort=is-base:missing', '--no-sort', fmt)
+    yield step('for-each-ref', '--sort=*ahead-behind:HEAD', fmt + '|%(*ahead-behind:HEAD)')
+    yield step('tag', '-l', '--sort=-*ahead-behind:HEAD', fmt + '|%(*ahead-behind:HEAD)')
+    yield step('branch', fmt + '|%(*ahead-behind:HEAD)')
+    yield step('for-each-ref', '--sort=is-base:HEAD^{tree}')
+    yield step('refs', 'list', '--sort=ahead-behind:HEAD^{tree}')
+
+
+def sort_validation(r):
+    seed(r)
+    for cmd in [('for-each-ref',), ('refs', 'list'), ('tag', '-l'), ('branch',)]:
+        yield step(*cmd, '--sort=first', '--sort=second')
+        yield step(*cmd, '--sort=first', '--format=%(other)')
+        yield step(*cmd, '--sort=is-base:absent', '--format=%(is-base:other)')
+        yield step(*cmd, '--sort=is-base:absent', '--sort=ahead-behind:other')
+        yield step(*cmd, '--sort=first', '--no-sort', '--format=%(refname)')
+
+
+def version_sort(r):
+    seed(r)
+    for name in ('v1', 'v1-rc', 'v1-post', 'v2', 'v10'):
+        r.setup('tag', name)
+    modern = ('-c', 'versionsort.suffix=-post')
+    legacy = ('-c', 'versionsort.prereleasesuffix=-rc')
+    missing = ('-c', 'versionsort.suffix')
+    order = '--sort=v:refname'
+    fmt = '--format=%(refname:short)'
+    yield step(*modern, *legacy, 'tag', '-l', order)
+    yield step(*modern, *missing, *legacy, 'tag', '-l', order)
+    yield step(*missing, *missing, 'refs', 'list', order, fmt)
+    yield step(*modern, '-c', 'versionsort.prereleasesuffix', 'for-each-ref', order, fmt)
+    # A singleton, an equal key and an unused tiebreaker never consult suffixes.
+    yield step(*missing, 'tag', '-l', order, 'v1')
+    yield step(*missing, 'tag', '-l', '--sort=version:objecttype')
+    yield step(*missing, 'for-each-ref', order, '--sort=refname', fmt)
+    for name, data in [('a', b'foo\0z'), ('z', b'foo\0a')]:
+        oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+        r.setup('update-ref', 'refs/blobs/' + name, oid)
+    for field in ('raw', 'v:raw', '-version:raw', 'version:raw:size'):
+        yield step(*missing, 'for-each-ref', '--sort=' + field, fmt, 'refs/blobs')
+
+
+def numeric_sort(r):
+    seed(r)
+    r.setup('tag', 'a-root')
+    r.setup('tag', '-a', 'z-tag', '-m', 'annotation')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', 'middle')
+    fmt = '--format=%(refname:short)|%(numparent)|%(*numparent)'
+    for order in ('numparent', '-numparent', '*numparent', '-*numparent'):
+        yield step('tag', '-l', '--sort=' + order, fmt)
+        yield step('for-each-ref', '--sort=-refname', '--sort=' + order, fmt, 'refs/tags')
+    # A version sort uses the displayed weekday, not the numeric timestamp.
+    for name, stamp in [('monday', 1704067200), ('friday', 1704412800)]:
+        r.env['GIT_COMMITTER_DATE'] = f'{stamp} +0000'
+        r.setup('commit', '--allow-empty', '-qm', name)
+        r.setup('branch', 'date-' + name)
+    for order in ('committerdate', 'v:committerdate', 'committerdate:short'):
+        yield step('for-each-ref', '--sort=' + order, '--format=%(refname:short)', 'refs/heads/date-*')
+
+
 def ref_expansions(r):
     seed(r)
     r.setup('tag', '-a', 'v1', '-m', 'First\n\nKey:   one\n continuation\nOther: two')
@@ -1509,6 +1590,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.ref-colours': ref_colours,
+         'names.base-sort': base_sort,
+         'names.sort-validation': sort_validation,
+         'names.version-sort': version_sort,
+         'names.numeric-sort': numeric_sort,
          'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
          'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}
