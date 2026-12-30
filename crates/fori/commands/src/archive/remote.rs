@@ -1,14 +1,21 @@
 //! The remote side is an installed upload-archive server, never a local
 //! archive command. Only pkt-lines cross this process boundary.
-use crate::{ExitStatus, diff_tree::OutputDirectory, output_error, prune_packed::Stamp, transfer};
+use crate::{
+    ExitStatus,
+    diff_tree::{Destination, OutputDirectory},
+    output_error,
+    prune_packed::Stamp,
+    transfer,
+};
 use fori_core::{Error, FileDigest, HashKind, Result, Sha256, TempFile};
 use fori_net::{
     endpoint::Endpoint,
     packet::{self, Band, Packet, Reader},
     process::{Upload, Version},
 };
-use fori_repo::Config;
+use fori_repo::{Config, Repository};
 use std::{
+    borrow::BorrowMut,
     ffi::{OsStr, OsString},
     io::{self, Read, Seek, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -17,13 +24,13 @@ use std::{
 };
 
 // A helper can block after sending data. Inode identity alone misses edits during that wait.
-struct Draft {
-    file: TempFile,
+struct Draft<F> {
+    file: F,
     digest: <Sha256 as HashKind>::File,
     len: u64,
 }
 
-impl Write for Draft {
+impl<F: Write> Write for Draft<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = self.file.write(bytes)?;
         self.digest.update(&bytes[..n]);
@@ -36,13 +43,18 @@ impl Write for Draft {
     }
 }
 
-impl Draft {
-    fn publish(mut self, dir: &OutputDirectory, name: &OsStr) -> Result<()> {
-        self.flush().map_err(output_error)?;
-        let meta = self.file.file().metadata().map_err(output_error)?;
+impl<F: BorrowMut<TempFile>> Draft<F> {
+    fn new(file: F) -> Self {
+        Self { file, digest: Default::default(), len: 0 }
+    }
+
+    fn intact(&mut self) -> Result<bool> {
+        let file = self.file.borrow_mut();
+        file.flush().map_err(output_error)?;
+        let meta = file.file().metadata().map_err(output_error)?;
         let stamp = Stamp::from_metadata(&meta);
         let mut digest = <Sha256 as HashKind>::File::default();
-        let input = self.file.file_mut();
+        let input = file.file_mut();
         input.rewind().map_err(output_error)?;
         let mut remaining = self.len;
         let mut buf = [0; 16384];
@@ -54,16 +66,11 @@ impl Draft {
             remaining -= n as u64;
             digest.update(&buf[..n]);
         }
-        if remaining != 0
-            || meta.nlink() != 1
-            || meta.len() != self.len
-            || digest.finish() != self.digest.finish()
-            || !stamp.matches(self.file.path())
-        {
-            self.file.into_closed_path()?;
-            return Err(Error::invalid("archive draft changed during transfer"));
-        }
-        self.file.persist_new(&dir.checked_root()?.join(name))
+        Ok(remaining == 0
+            && meta.nlink() == 1
+            && meta.len() == self.len
+            && digest.finish() == self.digest.clone().finish()
+            && stamp.matches(file.path()))
     }
 }
 
@@ -101,9 +108,32 @@ fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> i
         }
     }
 }
+fn exchange(
+    mut child: Upload,
+    request: &[u8],
+    stateless: bool,
+    consume: impl FnOnce(&mut dyn Read) -> io::Result<ExitStatus>,
+) -> io::Result<ExitStatus> {
+    child.input.write_all(request)?;
+    // One request per archive. Close stdin before checking the final EOF and exit status.
+    drop(std::mem::replace(&mut child.input, Box::new(io::sink())));
+    let status = consume(&mut child.output)?;
+    if status == ExitStatus::Failure {
+        return Ok(status);
+    }
+    if stateless && Reader::new(&mut child.output).read_untraced()? != Packet::ResponseEnd {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected archive response-end packet"));
+    }
+    if child.output.read(&mut [0])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing archive data"));
+    }
+    child.finish()?;
+    Ok(status)
+}
+
 pub(super) fn run(
     config: &Config,
-    root: &Path,
+    repo: Option<&Repository>,
     cwd: &Path,
     out: &mut dyn Write,
     args: &[OsString],
@@ -206,7 +236,7 @@ pub(super) fn run(
         // Do not expose a partial archive or overwrite a file created during the transfer.
         let destination = if let Some(path) = &target {
             let parent = path.parent().ok_or_else(|| Error::invalid("missing archive directory"))?;
-            let dir = OutputDirectory::bind(None, parent)?;
+            let dir = OutputDirectory::bind(repo, parent)?;
             let name = path.file_name().ok_or_else(|| Error::invalid("missing archive filename"))?;
             if dir.initially_missing() || !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
                 return Err(Error::invalid("invalid archive output path"));
@@ -221,39 +251,18 @@ pub(super) fn run(
             None
         };
         let mut staged = None;
-        let mut consume = |input: &mut dyn Read| {
+        let consume = |input: &mut dyn Read| {
             let dest: &mut dyn Write = if let Some((dir, _)) = &destination {
                 let dir = dir.checked_root().map_err(io::Error::other)?;
-                staged.insert(Draft {
-                    file: TempFile::new(dir, fori_core::FileMode::Normal).map_err(io::Error::other)?,
-                    digest: Default::default(),
-                    len: 0,
-                })
+                staged.insert(Draft::new(TempFile::new(dir, fori_core::FileMode::Normal).map_err(io::Error::other)?))
             } else {
                 out
             };
             receive(input, dest, &mut io::stderr().lock())
         };
         let status = if let Endpoint::Helper { name: helper, address } = endpoint {
-            let (mut child, stateless) = transfer::archive_helper(cwd, &helper, &address, name, version)?;
-            child.input.write_all(&request).map_err(transfer::transport_error)?;
-            // No second request. Close stdin before waiting for the helper to exit.
-            drop(std::mem::replace(&mut child.input, Box::new(io::sink())));
-            let status = consume(&mut child.output).map_err(transfer::transport_error)?;
-            if status == ExitStatus::Failure {
-                return Ok(status);
-            }
-            if stateless
-                && Reader::new(&mut child.output).read_untraced().map_err(transfer::transport_error)?
-                    != Packet::ResponseEnd
-            {
-                return Err(Error::invalid("expected archive response-end packet"));
-            }
-            if child.output.read(&mut [0]).map_err(transfer::transport_error)? != 0 {
-                return Err(Error::invalid("trailing archive helper data"));
-            }
-            child.finish().map_err(transfer::transport_error)?;
-            status
+            let (child, stateless) = transfer::archive_helper(cwd, &helper, &address, name, version)?;
+            exchange(child, &request, stateless, consume).map_err(transfer::transport_error)?
         } else {
             if !matches!(version, Version::V2) {
                 return Err(Error::invalid("can't connect to subservice git-upload-archive"));
@@ -263,13 +272,19 @@ pub(super) fn run(
                 .map_err(transfer::transport_error)?
         };
         if status == ExitStatus::Success
-            && let (Some(file), Some((dir, name))) = (staged, destination)
+            && let (Some(mut draft), Some((dir, name))) = (staged, destination)
         {
-            file.publish(&dir, name)?;
+            if !draft.intact()? {
+                draft.file.into_closed_path()?;
+                return Err(Error::invalid("archive draft changed during transfer"));
+            }
+            draft.file.persist_new(&dir.checked_root()?.join(name))?;
         }
         return Ok(status);
     }
-    let mut child = match endpoint {
+    let destination = output.map(|name| Destination::for_repo(repo, cwd, name)).transpose()?;
+    let root = repo.and_then(|repo| repo.layout.worktree.as_deref()).unwrap_or(cwd);
+    let child = match endpoint {
         Endpoint::Local(path) | Endpoint::File(path) => {
             let mut server = service.map_or_else(|| Command::new("git-upload-archive"), Upload::custom_service);
             fori_core::child::prepare_path(&mut server);
@@ -282,28 +297,32 @@ pub(super) fn run(
         _ => return Err(Error::unsupported("upload-archive transport")),
     }
     .map_err(transfer::transport_error)?;
-    child.input.write_all(&request).map_err(transfer::transport_error)?;
-    let mut file = if let Some(name) = output {
-        let target = cwd.join(OsStr::from_bytes(name));
-        Some(std::fs::File::create(&target).map_err(|e| Error::io("write archive", target, e))?)
-    } else {
-        None
+    let stream = |dest: &mut dyn Write| {
+        exchange(child, &request, false, |input| receive(input, dest, &mut io::stderr().lock()))
+            .map_err(|e| Error::io("receive archive", "remote", e))
     };
-    let dest: &mut dyn Write = match &mut file {
-        Some(f) => f,
-        None => out,
-    };
-    if receive(&mut child.output, dest, &mut io::stderr().lock())
-        .map_err(|e| Error::io("receive archive", "remote", e))?
-        == ExitStatus::Failure
-    {
-        return Ok(ExitStatus::Failure);
-    }
-    child.finish().map_err(|e| Error::io("finish upload-archive", "remote", e))?;
-    if let (Some(file), Some(name)) = (file, output) {
-        fori_core::close(file).map_err(|e| Error::io("close archive", cwd.join(OsStr::from_bytes(name)), e))?;
-    }
-    Ok(ExitStatus::Success)
+    let Some(destination) = destination else { return stream(out) };
+    let mut rejected = false;
+    let result = destination.publish_with(|file| {
+        let mut draft = Draft::new(&mut *file);
+        let status = stream(&mut draft);
+        if !draft.intact()? {
+            // Leave the edited inode behind; the destination guard owns the replacement scratch file.
+            let current = Stamp::from_metadata(&file.file().metadata().map_err(output_error)?);
+            if current.matches(file.path()) {
+                let dir = file.path().parent().ok_or_else(|| Error::invalid("missing archive directory"))?;
+                let empty = TempFile::new(dir, fori_core::FileMode::Private)?;
+                std::mem::replace(file, empty).into_closed_path()?;
+            }
+            return Err(Error::invalid("archive draft changed during transfer"));
+        }
+        rejected = status? == ExitStatus::Failure;
+        if rejected {
+            return Err(Error::invalid("remote rejected archive request"));
+        }
+        Ok(())
+    });
+    if rejected { Ok(ExitStatus::Failure) } else { result.map(|()| ExitStatus::Success) }
 }
 #[cfg(test)]
 mod tests {
