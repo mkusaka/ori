@@ -473,7 +473,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
 }
 
 enum Header<H: HashKind> {
-    Id(Id<H>),
+    Id(Id<H>, bool),
     Subject(Vec<u8>),
 }
 
@@ -618,7 +618,12 @@ impl<H: HashKind> Output<'_, H> {
         let opts = self.opts;
         self.out.write_all(&opts.line_prefix).map_err(output_error)?;
         match &header {
-            Header::Id(id) => self.out.write_all(id.hex().as_bytes()),
+            Header::Id(id, excluded) => {
+                if *excluded {
+                    self.out.write_all(b"^ ").map_err(output_error)?;
+                }
+                self.out.write_all(id.hex().as_bytes())
+            }
             Header::Subject(bytes) => self.out.write_all(bytes),
         }
         .and_then(|()| self.out.write_all(&[opts.term()]))
@@ -714,9 +719,9 @@ impl<H: HashKind> Output<'_, H> {
         if !opts.quiet_rename_limit {
             if let Some(limit) = &opts.walk_limit {
                 let mut total = limit.take();
-                // A log walk takes the maximum. Separate parents of one diff-tree
-                // request share the last matrix check, not the last path pair.
-                if !opts.separate {
+                // A log walk takes the maximum. A diff-tree request keeps the
+                // last matrix check, including any pending command-line comparison.
+                if !opts.separate && !opts.stream {
                     total.needed = total.needed.max(needed.needed);
                 } else if needed.checked {
                     total.needed = needed.needed;
@@ -992,7 +997,7 @@ fn compare<H: HashKind>(
                 return Ok(ExitStatus::Success);
             }
             if !opts.no_id {
-                header = Some(Header::Id(id));
+                header = Some(Header::Id(id, false));
             }
             (parent.map(&mut tree).transpose()?, Some(commit.tree))
         }

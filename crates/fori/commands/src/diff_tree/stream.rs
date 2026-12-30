@@ -1,10 +1,11 @@
 //! `diff-tree --stdin` multiplexes object requests and literal lines. Use one
 //! store and renderer for the stream, flushing each record independently.
 use super::{AttrWalk, Command, DisplayTrees, Header, Options, Output, gitlinks, top_level};
-use crate::{Context, ExitStatus, output_error, revision};
+use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_history::Commit;
-use std::collections::HashMap;
+use fori_history::{Commit, Peel, peel};
+use fori_odb::ObjectStore;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -16,6 +17,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut subject = false;
     let mut quick = false;
     let mut all_paths = false;
+    let explicit = args.iter().any(|arg| arg == "--");
     for arg in args {
         if paths {
             flags.push(arg.clone());
@@ -31,12 +33,16 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 paths = true;
                 flags.push(arg.clone());
             }
-            path if !path.starts_with(b"-") && ctx.cwd.join(arg).exists() => {
+            path if !explicit && !path.starts_with(b"-") && ctx.cwd.join(arg).exists() => {
                 paths = true;
                 flags.push("--".into());
                 flags.push(arg.clone());
             }
+            rev if !rev.starts_with(b"-") => flags.push(arg.clone()),
             b"--stdin" => (),
+            b"--merge-base" => {
+                return Err(Error::invalid("options '--stdin' and '--merge-base' cannot be used together"));
+            }
             b"--always" => always = true,
             b"--combined-all-paths" => all_paths = true,
             b"-m" | b"-c" | b"--cc" => flags.push(arg.clone()),
@@ -73,7 +79,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--pickaxe-regex"
                     | b"--diff-filter"
                     | b"--find-object" => (),
-                    _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
+                    _ => return Err(Error::unsupported("diff-tree --stdin option")),
                 }
                 flags.push(arg.clone());
             }
@@ -94,16 +100,17 @@ fn render<H: HashKind>(
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
-    if !revs.is_empty() {
-        return Err(Error::unsupported("diff-tree --stdin revision"));
-    }
     if all_paths && !opts.combined_tree {
         return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
     }
     if opts.reverse && opts.combined_tree {
         return Err(Error::unsupported("reverse combined diff-tree stream"));
     }
+    if !revs.is_empty() && paths.patterns().next().is_some() {
+        return Err(Error::unsupported("diff-tree --stdin revisions with pathspecs"));
+    }
     opts.combined_paths = all_paths;
+    opts.stream = true;
     opts.record_prefix = !opts.line_prefix.is_empty();
     let limit = opts.walk_limit.insert(Default::default()).clone();
     let mut advice = super::queue::Limit::default();
@@ -111,6 +118,8 @@ fn render<H: HashKind>(
     let diff = super::LogDiff { opts, paths, high };
     let (opts, paths) = (&diff.opts, &diff.paths);
     let store = ctx.objects::<H>()?;
+    let mut excluded = HashSet::new();
+    let pending = initial(ctx, &store, &revs, args.iter().any(|arg| arg == "--"), &mut excluded)?;
     let trees = DisplayTrees::<_, false> { store: &store, visit_equal: paths.has_object_mode() };
     let snapshot;
     let mut source = if paths.needs_attributes() {
@@ -144,25 +153,56 @@ fn render<H: HashKind>(
     let mut grafts = HashMap::new();
     let mut parent_data = Vec::new();
     let mut combined = Vec::new();
+    // Command-line pairs have no input-line banner and precede stream advice collection.
+    let mut initial_commit = match pending.as_slice() {
+        [id] => {
+            let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
+            if kind == ObjectKind::Commit {
+                Some(id)
+            } else {
+                eprintln!("error: object {id} is a {}, not a commit", kind.name());
+                None
+            }
+        }
+        [a, b] => {
+            let mut tree = |id| {
+                let (target, kind) = peel(&store, id, Peel::Tags, &mut parent_data)?;
+                if kind == ObjectKind::Blob {
+                    return Err(Error::invalid(format!("unable to read tree ({id})")));
+                }
+                revision::tree(&store, target, &mut parent_data)
+            };
+            compare(&mut output, Some(tree(*a)?), tree(*b)?)?;
+            None
+        }
+        _ => None,
+    };
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     let mut raw = Vec::new();
     loop {
-        line.clear();
-        // builtin/diff-tree.c uses fgets with a 1000-byte buffer.
-        if (&mut input)
-            .take(999)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| Error::io("read diff-tree requests", "stdin", e))?
-            == 0
-        {
-            break;
-        }
-        let Some((id, rest)) = request::<H>(&line) else {
-            output.out.write_all(&line).and_then(|()| output.out.flush()).map_err(output_error)?;
-            continue;
+        let positional = initial_commit.take();
+        let (id, rest) = if let Some(id) = positional {
+            (id, &[][..])
+        } else {
+            line.clear();
+            // fgets consumes the whole chunk, but fputs and strlen stop at NUL.
+            if (&mut input)
+                .take(999)
+                .read_until(b'\n', &mut line)
+                .map_err(|e| Error::io("read diff-tree requests", "stdin", e))?
+                == 0
+            {
+                break;
+            }
+            let bytes = line.split(|&b| b == 0).next().unwrap_or_default();
+            let Some((id, rest)) = request::<H>(bytes) else {
+                output.out.write_all(bytes).and_then(|()| output.out.flush()).map_err(output_error)?;
+                continue;
+            };
+            let Some(rest) = rest.strip_suffix(b"\n") else { continue };
+            (id, rest)
         };
-        let Some(rest) = rest.strip_suffix(b"\n") else { continue };
         let kind = match store.read(&id, &mut raw) {
             Ok(kind) => kind,
             Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
@@ -177,7 +217,7 @@ fn render<H: HashKind>(
                         crate::pretty::commit_subject(commit.message(), &mut bytes);
                         Header::Subject(bytes)
                     } else {
-                        Header::Id(id)
+                        Header::Id(id, excluded.contains(&id))
                     }
                 };
                 let supplied = graft(&mut grafts, id, rest)?;
@@ -211,7 +251,7 @@ fn render<H: HashKind>(
                 } else if (!merge || opts.separate) && (first.is_some() || opts.root) {
                     // A root has one comparison against an empty tree.
                     for parent in std::iter::once(first).chain(list.map(Some)) {
-                        let base = parent.map(|p| revision::tree(&store, p, &mut parent_data)).transpose()?;
+                        let base = parent.map(|p| parent_tree(&store, p, &mut parent_data)).transpose()?;
                         output.header = (!opts.no_id).then(header);
                         compare(&mut output, base, commit.tree)?;
                         shown |= !opts.no_id && output.header.is_none();
@@ -229,8 +269,14 @@ fn render<H: HashKind>(
                 };
                 match store.header(&right) {
                     Ok((ObjectKind::Tree, _)) => (),
-                    Ok(_) => continue,
-                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+                    Ok(_) => {
+                        eprintln!("error: Object {right} not a tree");
+                        continue;
+                    }
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                        eprintln!("error: Could not read {right}");
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
                 writeln!(output.out, "{id} {right}").map_err(output_error)?;
@@ -244,13 +290,81 @@ fn render<H: HashKind>(
         }
         // Within a separate merge only the last matrix check wins. Across
         // requests builtin/diff-tree.c retains the largest resulting limit.
+        output.out.flush().map_err(output_error)?;
+        if positional.is_some() {
+            continue;
+        }
         let current = limit.take();
         advice.needed = advice.needed.max(current.needed);
         advice.degraded |= current.degraded;
-        output.out.flush().map_err(output_error)?;
     }
     super::warn_limit("diff.renameLimit", advice);
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+fn parent_tree<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, data: &mut Vec<u8>) -> Result<Id<H>> {
+    match store.read(&id, data) {
+        Ok(ObjectKind::Commit) => return revision::tree_id(ObjectKind::Commit, id, data),
+        Ok(_) => eprintln!("error: Object {id} not a commit"),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => eprintln!("error: Could not read {id}"),
+        Err(e) => return Err(e),
+    }
+    Err(Error::invalid(format!("unable to parse commit {id}")))
+}
+
+// diff-tree dispatches by pending object count, not by revision walk order.
+fn initial<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    revs: &[&[u8]],
+    explicit: bool,
+    excluded: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let mut ids = Vec::with_capacity(revs.len());
+    for &arg in revs {
+        let mut resolve = || -> Result<()> {
+            if ranges::dots(arg).is_some()
+                || !arg.contains(&b':')
+                    && (arg.ends_with(b"^!") || arg.ends_with(b"^@") || ranges::parent_range(arg)?.is_some())
+            {
+                let mut range = ranges::Range::display();
+                let mut history = ranges::display_history(ctx, store)?;
+                if let Some([(_, left, _), (_, right, _)]) = range.add_with_endpoints(ctx, store, &mut history, arg)? {
+                    ids.extend([left.target, right.target]);
+                    if !range.left.is_empty() {
+                        ids.extend_from_slice(&range.negative);
+                    }
+                } else {
+                    ids.extend_from_slice(&range.negative);
+                    ids.extend(range.tips);
+                }
+                excluded.extend(range.negative);
+                return Ok(());
+            }
+            let name = arg.strip_prefix(b"^").unwrap_or(arg);
+            let id = revision::resolve_in(ctx, name, store)?.id;
+            if arg.starts_with(b"^") {
+                excluded.insert(id);
+            }
+            ids.push(id);
+            Ok(())
+        };
+        resolve().map_err(|err| {
+            if !revision::is_missing(&err) {
+                err
+            } else if explicit {
+                Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)))
+            } else {
+                revision::unknown_argument(arg)
+            }
+        })?;
+    }
+    if let [left, right] = ids.as_mut_slice()
+        && excluded.contains(right)
+    {
+        std::mem::swap(left, right);
+    }
+    Ok(ids)
 }
 
 // Git replaces the parsed commit's parents for subsequent requests, not just

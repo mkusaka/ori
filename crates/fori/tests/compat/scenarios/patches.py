@@ -4098,6 +4098,74 @@ def stream_parent_replacements(r):
     yield step('diff-tree', '--stdin', '-c', '--name-status', data=requests(merge, left))
 
 
+def stream_initial_commit(r):
+    merge, left, right = width_merge(r)
+    r.setup('tag', '-a', 'side', '-m', 'side', left)
+    data = requests('literal', merge + ' ' + right, left, merge)
+    for rev in ('HEAD', 'HEAD^', 'HEAD~2', 'side'):
+        for flags in (('-m', '--raw', '--root'), ('-c', '--stat', '-p'), ('--cc', '--format=%s', '--name-status', '-z'),
+                      ('--always', '--format=%s', '-s')):
+            yield step('diff-tree', rev, '--stdin', *flags, data=data)
+
+
+def stream_initial_pairs(r):
+    base, moved, edited, empty = stream_history(r)
+    trees = r.setup('rev-parse', 'HEAD~3^{tree}', 'HEAD^{tree}').decode().splitlines()
+    data = requests('literal', ' '.join(trees), moved, edited, empty)
+    for revs in ((base, edited), ('HEAD~3', 'HEAD'), tuple(trees), ('HEAD~3^{tree}', 'HEAD'), ('HEAD', '^HEAD~3')):
+        for flags in (('-r', '-C', '-C', '--name-status', '-z'), ('--stat', '-p', '--line-prefix=X'),
+                      ('--format=%s', '-Sneedle', '--raw')):
+            yield step('diff-tree', '--stdin', *flags, *revs, data=data)
+
+
+def stream_initial_ranges(r):
+    merge, left, right = width_merge(r)
+    data = requests('literal', left, right, merge)
+    for rev in ('HEAD^..HEAD', 'HEAD^..', '..HEAD^', 'HEAD^@', 'HEAD^-2', 'HEAD^^!', 'HEAD^!',
+                'HEAD...HEAD^', 'HEAD^2^{tree}..HEAD^{tree}'):
+        yield step('diff-tree', '--stdin', '-m', '--raw', rev, data=data)
+        yield step('diff-tree', '--stdin', '--format=%s', '--stat', rev, data=data)
+
+
+def stream_initial_advice(r):
+    merge, left, right = limit_merge(r, 5, 3)
+    for data in (b'', b'literal\n', requests(right), requests(merge + ' ' + right), requests(merge + ' ' + left)):
+        for limit in ('-l1', '-l3'):
+            yield step('diff-tree', '--stdin', '-M', limit, '--stat', 'HEAD^', 'HEAD', data=data)
+
+
+def stream_initial_exit(r):
+    _, moved, edited, empty = stream_history(r)
+    for data in (b'', b'literal\n', requests(empty), requests(moved), requests(edited, empty)):
+        for flags in (('--quiet',), ('--exit-code', '--name-only'), ('--exit-code', '--stat', '--format=%s')):
+            yield step('diff-tree', '--stdin', *flags, 'HEAD^', data=data)
+
+
+def stream_initial_errors(r):
+    merge, left, _ = width_merge(r)
+    for args in (('missing',), ('missing', '--'), ('HEAD..missing',), ('HEAD^{tree}',), ('HEAD:a',),
+                 ('HEAD:a', 'HEAD'), ('HEAD', 'HEAD:a'), ('--merge-base', 'HEAD', 'HEAD^')):
+        yield step('diff-tree', '--stdin', '--name-status', *args, data=requests('literal', left, merge))
+
+
+def stream_chunks(r):
+    _, left, right = width_merge(r)
+    for prefix in (b'literal\0tail\n', left.encode() + b'\0tail\n', b'x' * 998 + b'\n', b'x' * 999,
+                   b'lit\0' + b'y' * 995, left.encode().ljust(999, b'x')):
+        yield step('diff-tree', '--stdin', '--name-only', data=prefix + requests(right) + left.encode())
+
+
+def stream_object_types(r):
+    _, left, right = width_merge(r)
+    r.setup('tag', '-a', 'side', '-m', 'side', right)
+    tree, blob, tag = r.setup('rev-parse', 'HEAD^{tree}', 'HEAD:a', 'side').decode().splitlines()
+    missing = 'a' * len(left)
+    for parent in (tree, blob, tag, missing):
+        yield step('diff-tree', '--stdin', '--name-only', data=requests('literal', left + ' ' + parent, right))
+    for other in (left, blob, tag, missing):
+        yield step('diff-tree', '--stdin', '--raw', data=requests(tree + ' ' + other, 'literal', right))
+
+
 def stream_attributes(r):
     attr_sources(r)
     r.setup('commit', '-qm', 'copy')
@@ -5999,6 +6067,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-merge-empty-side': stream_merge_empty_side,
          'patches.stream-octopus': stream_octopus,
          'patches.stream-parent-replacements': stream_parent_replacements,
+         'patches.stream-initial-commit': stream_initial_commit,
+         'patches.stream-initial-pairs': stream_initial_pairs,
+         'patches.stream-initial-ranges': stream_initial_ranges,
+         'patches.stream-initial-advice': stream_initial_advice,
+         'patches.stream-initial-exit': stream_initial_exit,
+         'patches.stream-initial-errors': stream_initial_errors,
+         'patches.stream-chunks': stream_chunks,
+         'patches.stream-object-types': stream_object_types,
          'patches.diff-stream-widths': diff_stream_widths,
          'patches.diff-config-widths': diff_config_widths,
          'patches.filesystem-widths': filesystem_widths,
