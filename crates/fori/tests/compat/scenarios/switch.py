@@ -3339,6 +3339,55 @@ def module_recursive_obstruction(r):
         assert r.setup(*outer, '-C', name, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':' + name)
 
 
+def module_add_rejections(r):
+    registered_child(r)
+    add = ('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q')
+    original = [(r.root / name).read_bytes() for name in ('.gitmodules', '.git/config', '.git/index')]
+    for args in [('--no-progress', '../child', 'new'), ('--no-dissociate', '../child', 'new'),
+                 ('-b',), ('--branch', ''), ('--reference',), ('--name',), ('--ref-format',),
+                 ('--depth',), ('--unknown',), (), ('-h',), ('../child', 'new', 'extra'),
+                 ('--depth=bad', '../child', 'new'), ('--depth=2147483648', '../child', 'new'),
+                 ('--ref-format=bad', '../child', 'new'), ('--name=', '../child', 'new')]:
+        yield step(*add, *args)
+        assert not (r.root / 'new').exists() and not (r.root / '.git/modules/new').exists()
+        assert [(r.root / name).read_bytes() for name in ('.gitmodules', '.git/config', '.git/index')] == original
+
+
+    helper = (*add[:2], 'submodule--helper', 'add', '-q')
+    yield step(*helper, '--depth=bad', '--depth=0', '../child', 'new')
+    assert not (r.root / 'new').exists() and not (r.root / '.git/modules/new').exists()
+    assert [(r.root / name).read_bytes() for name in ('.gitmodules', '.git/config', '.git/index')] == original
+    yield step(*helper, '--no-progress', '--no-dissociate', '../child', 'new')
+    assert r.setup('rev-parse', ':new') == r.setup('-C', '../child', 'rev-parse', 'HEAD')
+
+
+def module_add_values(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'side', 'HEAD^')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '--branch=absent', '-bside',
+               '--ref-storage-format=bad', '--ref-format', 'files', '--depth=bad', '--depth', '0',
+               '--name=old', '--name', 'chosen', '--', '../child', 'other')
+    assert r.setup('-C', 'other', 'rev-parse', '--show-ref-format') == b'files\n'
+    assert r.setup('-C', 'other', 'symbolic-ref', 'HEAD') == b'refs/heads/side\n'
+    assert r.setup('rev-parse', ':other') == r.setup('-C', '../child', 'rev-parse', 'side')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.chosen.branch') == b'side\n'
+    assert (r.root / 'other/a').read_bytes() == b'one'
+
+
+def module_add_inferred(r):
+    registered_child(r)
+    for source, path in (('../child/', 'child'), ('../alternate/.git/', 'alternate'),
+                         ('../repo:short.git', 'short')):
+        if path != 'child':
+            r.setup('clone', '-q', '../child', source.removesuffix('/.git/'))
+        yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source)
+        key = 'submodule.' + path
+        assert r.setup('config', '--blob', ':.gitmodules', key + '.path') == path.encode() + b'\n'
+        assert r.setup('config', '--blob', ':.gitmodules', key + '.url') == source.encode() + b'\n'
+        assert r.setup('rev-parse', ':' + path) == r.setup('-C', '../child', 'rev-parse', 'HEAD')
+        assert (r.root / path / 'a').read_bytes() == b'two'
+
+
 def module_add_paths(r):
     registered_child(r)
     (r.root / 'inside').mkdir()
@@ -3819,6 +3868,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.linked-modules': linked_modules,
          'submodule.move-link': module_move,
          'submodule.duplicate-link': module_duplicate,
+         'submodule.add-rejections': module_add_rejections,
+         'submodule.add-values': module_add_values,
+         'submodule.add-inferred': module_add_inferred,
          'submodule.add-paths': module_add_paths,
          'submodule.add-ignored': module_add_ignored,
          'submodule.name-conflict': module_name_conflict,

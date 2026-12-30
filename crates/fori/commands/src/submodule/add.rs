@@ -1,6 +1,6 @@
 //! Register an existing or freshly cloned working repository. The index splice is prepared
 //! before publishing either configuration file or the new manifest blob.
-use super::{foreach, mapping, sync, url};
+use super::{foreach, mapping, options, sync, url};
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
@@ -29,12 +29,12 @@ struct Add<'a> {
     references: crate::clone::modules::References,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
     let mut clone = crate::clone::modules::Policy::default();
     let mut storage = b"files".as_slice();
-    let mut progress = false;
+    let (mut progress, mut refs, mut depth) = (false, None, None);
     let mut references = crate::clone::modules::References::default();
     while let Some(&arg) = iter.peek() {
         match arg {
@@ -44,61 +44,87 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
             }
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
-            b"--progress" | b"--no-progress" => progress = arg == b"--progress",
-            b"--dissociate" | b"--no-dissociate" => references.dissociate = arg == b"--dissociate",
-            a if let Some(value) = a.strip_prefix(b"--reference=") => {
-                references.paths = vec![OsStr::from_bytes(value).into()];
-            }
-            a if let Some(value) = a.strip_prefix(b"--object-storage-format=") => storage = value,
-            b"-b"
-            | b"--branch"
-            | b"--name"
-            | b"--ref-storage-format"
-            | b"--object-storage-format"
-            | b"--depth"
-            | b"--reference" => {
-                iter.next();
-                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == b"--object-storage-format" {
-                    storage = value;
-                } else if arg == b"--reference" {
-                    references.paths = vec![OsStr::from_bytes(value).into()];
-                } else if arg == b"--depth" {
-                    clone.depth = Some(crate::transfer::shallow::number(value)?);
-                } else if arg == b"--ref-storage-format" {
-                    clone.refs = Some(crate::init::storage(value)?);
-                } else if arg == b"--name" {
-                    name = Some(value)
-                } else {
-                    branch = Some(value)
+            b"--no-progress" if helper => progress = false,
+            b"--no-dissociate" if helper => references.dissociate = false,
+            b"--progress" => progress = true,
+            b"--dissociate" => references.dissociate = true,
+            [b'-', b'b', value @ ..] if !value.is_empty() => branch = Some(value),
+            a if a.starts_with(b"-") => {
+                let mut pair = a.splitn(2, |&c| c == b'=');
+                let key = pair.next().unwrap_or_default();
+                let value = match pair.next() {
+                    Some(value) => value,
+                    None => {
+                        iter.next();
+                        let Some(&value) = iter.peek().filter(|v| !v.is_empty()) else { return options::usage() };
+                        value
+                    }
+                };
+                match key {
+                    b"-b" | b"--branch" => branch = Some(value),
+                    b"--name" => name = Some(value),
+                    b"--reference" => references.paths = vec![OsStr::from_bytes(value).into()],
+                    b"--ref-format" | b"--ref-storage-format" => refs = Some(value),
+                    b"--object-storage-format" => storage = value,
+                    b"--depth" => {
+                        // Only the shell wrapper drops earlier values before integer parsing.
+                        if let Some(previous) = depth.replace(value)
+                            && helper
+                            && options::integer("option `depth'", previous).is_none()
+                        {
+                            return Ok(ExitStatus::Usage);
+                        }
+                    }
+                    _ => return options::usage(),
                 }
-                continue;
             }
-            _ if let Some(value) = arg.strip_prefix(b"--ref-storage-format=") => {
-                clone.refs = Some(crate::init::storage(value)?)
-            }
-            _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
-                clone.depth = Some(crate::transfer::shallow::number(value)?)
-            }
-            a if a.starts_with(b"--name=") => name = a.strip_prefix(b"--name="),
-            a if a.starts_with(b"--branch=") => branch = a.strip_prefix(b"--branch="),
-            a if a.starts_with(b"-") => return Err(Error::unsupported("submodule add option")),
             _ => break,
         }
         iter.next();
     }
-    super::check_object_storage(storage)?;
-    let Some(url) = iter.next() else { return Err(Error::unsupported("submodule add usage")) };
-    let explicit = iter.next();
-    let path = explicit.unwrap_or_else(|| {
-        let tail = url.rsplit(|c| *c == b'/').next().unwrap_or_default();
-        tail.strip_suffix(b".git").unwrap_or(tail)
-    });
-    if iter.next().is_some()
-        || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':'))
-    {
-        return Err(Error::unsupported("submodule add path syntax"));
+    let Some(url) = iter.next().filter(|v| !v.is_empty()) else { return options::usage() };
+    if let Some(raw) = depth {
+        let Some(n) = options::integer("option `depth'", raw) else { return Ok(ExitStatus::Usage) };
+        clone.depth = std::num::NonZeroU32::new(n.max(0) as u32);
     }
+    let explicit = iter.next();
+    if iter.next().is_some() {
+        eprintln!(
+            "usage: git submodule add [<options>] [--] <repository> [<path>]
+
+    -b, --[no-]branch <branch>
+                          branch of repository to add as submodule
+    -f, --[no-]force      allow adding an otherwise ignored submodule path
+    -q, --[no-]quiet      print only error messages
+    --[no-]progress       force cloning progress
+    --[no-]reference <repository>
+                          reference repository
+    --[no-]ref-storage-format <format>
+                          specify the reference storage format to use
+    --[no-]object-storage-format <format>
+                          specify the object storage format to use
+    --[no-]dissociate     borrow the objects from reference repositories
+    --[no-]name <name>    sets the submodule's name to the given string instead of defaulting to its path
+    --[no-]depth <n>      depth for shallow clones\n"
+        );
+        return Ok(ExitStatus::Usage);
+    }
+    clone.refs = refs.map(options::refs).transpose()?;
+    super::check_object_storage(storage)?;
+    if !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':')) {
+        return Err(Error::invalid(format!(
+            "repo URL: '{}' must be absolute or begin with ./|../",
+            String::from_utf8_lossy(url)
+        )));
+    }
+    let inferred;
+    let path = match explicit {
+        Some(path) => path,
+        None => {
+            inferred = crate::clone::guess(url, false, false)?;
+            inferred.as_os_str().as_bytes()
+        }
+    };
     // Use the same repository-relative spelling for the gitlink, manifest and gitdir.
     let prefix = &ctx.repo.layout.prefix;
     if !prefix.is_empty() && (url.starts_with(b"./") || url.starts_with(b"../")) {
@@ -118,6 +144,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
         return Err(Error::unsupported("submodule add path normalization"));
     }
     let name = name.unwrap_or(path);
+    if name.is_empty() {
+        return Err(Error::invalid("'' is not a valid submodule name"));
+    }
     mapping::validate(name)?;
     mapping::validate(path)?;
     clone.single = clone.depth.is_some();
