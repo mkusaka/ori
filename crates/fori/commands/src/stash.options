@@ -1,13 +1,15 @@
--m --message <text>|name the saved changes
+-m --message <text> --no-message|set or clear the stash message
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
--S --staged|save only staged changes
--p --patch|select hunks to save or show
+-S --staged --no-staged|control whether to save only staged changes
+-p --patch --no-patch|control hunk selection when saving or showing changes
+--auto-advance|advance to the next file in patch mode
+--end-of-options|treat following arguments as operands
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
---pathspec-from-file=<file>|read pathspecs from file or stdin
+--pathspec-from-file=<file> --no-pathspec-from-file|read pathspecs from file or stdin; negation retains prior input
 --pathspec-file-nul --no-pathspec-file-nul|control NUL-separated pathspecs
 --label-base=<name> --label-ours=<name> --label-theirs=<name>|choose conflict labels for apply
 -u --include-untracked --no-include-untracked|control inclusion of untracked files
--a --all|include ignored files too
+-a --all --no-all|include ignored files too or disable untracked collection
 --only-untracked|show only untracked files
 --index --no-index|restore staged changes when applying
 --format=<format> --pretty=<format> --oneline|format stash list entries, including %gd and %gs
@@ -19,7 +21,7 @@
 --reverse|incompatible with the stash list reflog walk
 --cc|show a combined diff
 --print --to-ref <ref>|select the export destination
--q --quiet|suppress progress messages
+-q --quiet --no-quiet|control progress messages
 -i --regexp-ignore-case|ignore case in stash show searches
 -S<string> -G<regex>|search for changes in stash show
 --src-prefix=<text> --dst-prefix=<text>|set stash show path prefixes

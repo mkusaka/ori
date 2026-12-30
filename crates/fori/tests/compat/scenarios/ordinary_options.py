@@ -647,6 +647,122 @@ def removal_tree(r):
     r.setup('commit', '-qm', 'removal input')
 
 
+def stash_operands(r):
+    for name in ('a', 'b', '-', '-u', 'sub/nest/c'):
+        os.utime(r.write(name, b'base\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'worktree edit\n')
+
+
+def stash_clusters(r):
+    stash_operands(r)
+    r.write('extra', b'untracked\n')
+    yield step('stash', '-qumfirst')
+    assert r.setup('show', 'refs/stash^3:extra') == b'untracked\n'
+    r.write('a', b'staged changes\n')
+    r.setup('add', 'a')
+    r.write('b', b'outside\n')
+    yield step('stash', 'push', '-qSm', '-u')
+    assert (r.root / 'b').read_bytes() == b'outside\n'
+    yield step('stash', 'push', 'b', '-qm=literal')
+    yield step('stash', 'list')
+
+
+def stash_negations(r):
+    stash_operands(r)
+    r.write('extra', b'untracked\n')
+    r.write('.git/info/exclude', b'ignored\n')
+    r.write('ignored', b'ignored\n')
+    yield step('stash', 'push', '-qaS', '--no-staged', '--no-include-untracked', '--no-quiet', '-mold', '--no-message')
+    assert (r.root / 'extra').is_file() and (r.root / 'ignored').is_file()
+    r.write('a', b'second edit\n')
+    yield step('stash', 'push', '-pqu', '--no-all', '--no-patch', '--no-auto-advance', '--auto-advance')
+    assert (r.root / 'extra').is_file()
+    yield step('stash', 'push', '-qaumthird')
+    assert not (r.root / 'extra').exists() and (r.root / 'ignored').is_file()
+    yield step('stash', 'list')
+
+
+def stash_save_options(r):
+    stash_operands(r)
+    r.write('extra', b'untracked\n')
+    yield step('stash', 'save', 'one', '-qu', 'two', '-mignored')
+    assert r.setup('show', 'refs/stash^3:extra') == b'untracked\n'
+    r.write('a', b'next edit\n')
+    yield step('stash', 'save', '-q', '--', 'literal', '-u')
+    r.write('a', b'final edit\n')
+    yield step('stash', 'save', 'words', '-q', '--end-of-options', '-S')
+    yield step('stash', 'list')
+
+
+def stash_save_rejections(r):
+    stash_operands(r)
+    yield step('stash', 'save', '-h')
+    yield step('stash', 'push', '-h')
+    yield step('stash', 'push', '-qz')
+    yield step('stash', 'save', 'words', '--unknown')
+    yield step('stash', 'save', 'words', '-m')
+    yield step('stash', 'save', 'words', '-S')
+    yield step('stash', 'push', '-qSu')
+    yield step('stash', 'save', 'words', '-pu')
+    yield step('stash', '-Su')
+    yield step('stash', '-S')
+    assert not r.setup('stash', 'list')
+    assert r.setup('show', ':a') == b'base\n' and (r.root / 'a').read_bytes() == b'worktree edit\n'
+
+
+def stash_dash_paths(r):
+    stash_operands(r)
+    for name in ('-', '-u'):
+        r.write(name, b'dash edit\n')
+    yield step('stash', 'push', '-qmfirst', '-')
+    yield step('stash', 'push', '--end-of-options', '-u')
+    assert (r.root / 'a').read_bytes() == b'worktree edit\n'
+    yield step('stash', 'push', 'a', '--')
+    yield step('stash', '-q', '--end-of-options', 'a')
+    assert (r.root / 'a').read_bytes() == b'worktree edit\n'
+    yield step('stash', '-qmfinal', '--', 'a')
+    yield step('stash', 'list')
+
+
+def stash_missing_paths(r):
+    stash_operands(r)
+    yield step('stash', 'push', '--', 'absent', './missing', 'absent', ':^skip')
+    yield step('stash', '--', 'a', 'missing', ':!skip')
+    yield step('stash', 'push', '--', ':(glob)no*', ':/absent', ':(exclude,icase)sub')
+    yield step('-C', 'sub/nest', 'stash', 'push', '--', '../missing', './none', '../../other')
+    yield step('--literal-pathspecs', 'stash', 'push', '--', ':!a')
+    yield step('stash', 'push', '--', ':^a')
+    assert not r.setup('stash', 'list') and (r.root / 'a').read_bytes() == b'worktree edit\n'
+
+
+def stash_option_values(r):
+    stash_operands(r)
+    for args in [('-qm',), ('--message',), ('--pathspec-from-file',), ('-qU',), ('-Ubad',),
+                 ('--inter-hunk-context=',), ('-qU2',), ('--no-auto-advance', '-p', '--no-patch'),
+                 ('-S', '--pathspec-from-file=absent'), ('-pS', '--pathspec-from-file=absent')]:
+        yield step('stash', 'push', *args)
+    assert not r.setup('stash', 'list') and (r.root / 'a').read_bytes() == b'worktree edit\n'
+    r.write('b', b'outside\n')
+    yield step('stash', 'push', '-qSU-1', '--no-staged', '--pathspec-from-file=-', '--no-pathspec-from-file',
+               '--pathspec-file-nul', data=b'a\0')
+    assert (r.root / 'b').read_bytes() == b'outside\n'
+    yield step('stash', 'list')
+
+
+def stash_patch_options(r):
+    stash_operands(r)
+    yield step('stash', 'push', '-SpU2', '--inter-hunk-context=1', '--', 'a', data=b'y\n')
+    assert r.setup('show', 'refs/stash:a') == b'worktree edit\n'
+    assert (r.root / 'a').read_bytes() == b'base\n'
+    r.write('a', b'another edit\n')
+    yield step('stash', 'save', 'skip', '-p', data=b'n\n')
+    yield step('stash', '-p', data=b'n\n')
+    assert (r.root / 'a').read_bytes() == b'another edit\n'
+    yield step('stash', 'list')
+
+
 def stash_cleanup_order(r):
     seed(r)
     for name in ('flat', 'dir/mid', 'sub/dir/deep'):
@@ -1883,6 +1999,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-list-selection': stash_list_selection,
          'ordinary.stash-list-names': stash_list_names,
          'ordinary.stash-list-patches': stash_list_patches,
+         'ordinary.stash-clusters': stash_clusters,
+         'ordinary.stash-negations': stash_negations,
+         'ordinary.stash-save-options': stash_save_options,
+         'ordinary.stash-save-rejections': stash_save_rejections,
+         'ordinary.stash-dash-paths': stash_dash_paths,
+         'ordinary.stash-missing-paths': stash_missing_paths,
+         'ordinary.stash-option-values': stash_option_values,
+         'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,

@@ -494,6 +494,31 @@ impl Pathspec {
     pub fn patterns(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         self.items.iter().map(|item| item.text.as_slice())
     }
+    /// Git's PATHSPEC_PREFIX_ORIGIN spelling for diagnostics on a parsed argument.
+    pub fn prefix_origin(&self, position: usize, arg: &[u8]) -> Result<Vec<u8>> {
+        let item = self.items.get(position).ok_or_else(invalid)?;
+        let mut out = b":(".to_vec();
+        if let Some(long) = arg.strip_prefix(b":(") {
+            let words = long.split(|&c| c == b')').next().unwrap_or_default();
+            if words.split(|&c| c == b',').any(|w| !w.is_empty() && !w.starts_with(b"prefix:")) {
+                out.extend_from_slice(words);
+                out.push(b',');
+            }
+        } else {
+            if item.magic.top {
+                out.extend_from_slice(b"top,");
+            }
+            if item.magic.exclude {
+                out.extend_from_slice(b"exclude,");
+            }
+        }
+        // The matcher stores the directory without its final separator.
+        let n = item.exact;
+        let slash = item.magic.prefix.is_none() && n != 0 && item.text.get(n) == Some(&b'/');
+        out.extend_from_slice(format!("prefix:{})", n + usize::from(slash)).as_bytes());
+        out.extend_from_slice(&item.text);
+        Ok(out)
+    }
     /// A changed path must touch at least one of these whole components.
     /// Return None if any positive alternative can match without a fixed prefix.
     pub fn literal_prefixes(&self) -> Option<Vec<Vec<u8>>> {

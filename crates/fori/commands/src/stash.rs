@@ -74,6 +74,37 @@ pub(crate) fn list_name<H: HashKind>(refs: &dyn RefStore<H>) -> Result<&'static 
     Ok(if refs.resolve(RefName::new(b"stash")?)?.id.is_some() { STASH } else { b"stash" })
 }
 
+fn push_usage(save: bool) -> String {
+    let (verb, operands, files) = if save {
+        ("save", "[<message>]", "")
+    } else {
+        (
+            "[push]",
+            "[(-m | --message) <message>]\n                 [--pathspec-from-file=<file> [--pathspec-file-nul]]\n                 [--] [<pathspec>...]",
+            "    --[no-]pathspec-from-file <file>\n                          read pathspec from file\n    --[no-]pathspec-file-nul\n                          with --pathspec-from-file, pathspec elements are separated with NUL character\n",
+        )
+    };
+    format!(
+        "usage: git stash {verb} [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]
+                 [-u | --include-untracked] [-a | --all] {operands}
+
+    -k, --[no-]keep-index keep index
+    -S, --[no-]staged     stash staged changes only
+    -p, --[no-]patch      stash in patch mode
+    --[no-]auto-advance   auto advance to the next file when selecting hunks interactively
+    -U, --unified <n>     generate diffs with <n> lines context
+    --inter-hunk-context <n>
+                          show context between diff hunks up to the specified number of lines
+    -q, --[no-]quiet      quiet mode
+    -u, --[no-]include-untracked
+                          include untracked files in stash
+    -a, --[no-]all        include ignore files
+    -m, --[no-]message <message>
+                          stash message
+{files}"
+    )
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
         Format::Sha1 => command::<Sha1>(ctx, args),
@@ -86,8 +117,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         Some((verb, rest)) if !verb.as_bytes().starts_with(b"-") => (verb.as_bytes(), rest),
         _ => (b"".as_slice(), args),
     };
-    if op == b"push" && matches!(args, [flag] if flag == "-h") {
-        ctx.line(b"usage: git stash [push] [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]\n                 [--] [<pathspec>...]")?;
+    if matches!(op, b"push" | b"save") && matches!(args, [flag] if flag == "-h") {
+        ctx.line(push_usage(op == b"save").as_bytes())?;
         return Ok(ExitStatus::Success);
     }
     if matches!(op, b"" | b"push" | b"save" | b"create" | b"export") {
@@ -472,60 +503,120 @@ fn create_inner<H: HashKind>(
     let mut staged = false;
     let mut patch = false;
     let mut unstage = false;
-    let mut settings = crate::add::patch::Settings::default();
+    let (mut context, mut inter_hunk) = (-1, -1);
+    let mut manual = false;
     let mut paths = Vec::new();
     let mut message = Vec::new();
     if push {
         let mut file = crate::add::PathFile::default();
         let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            let bytes = arg.as_bytes();
-            if op == b"save" && (bytes == b"--" || !bytes.starts_with(b"-")) {
-                // Legacy save takes one free-form message, never a pathspec.
-                message = (bytes != b"--")
-                    .then_some(bytes)
-                    .into_iter()
-                    .chain(args.map(|s| s.as_bytes()))
-                    .collect::<Vec<_>>()
-                    .join(&b' ');
-                break;
+        let mut cluster = b"".as_slice();
+        loop {
+            let (flag, inline) = if let Some((letter, tail)) = cluster.split_at_checked(1) {
+                cluster = tail;
+                let value = (matches!(letter, b"m" | b"U") && !tail.is_empty()).then(|| std::mem::take(&mut cluster));
+                (letter, value)
+            } else {
+                let Some(arg) = args.next() else { break };
+                match arg.as_bytes() {
+                    b"--" | b"--end-of-options" => {
+                        // KEEP_DASHDASH: only push removes a leading separator.
+                        if arg == "--" {
+                            paths.push(arg.clone());
+                        }
+                        paths.extend(args.cloned());
+                        break;
+                    }
+                    b"--pathspec-from-file" if op != b"save" && args.as_slice().is_empty() => {
+                        eprintln!("error: option `pathspec-from-file' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    }
+                    // The negated filename switch does not discard an earlier input.
+                    b"--no-pathspec-from-file" if op != b"save" => continue,
+                    bytes if op != b"save" && file.option(bytes, &mut args)? => continue,
+                    long @ [b'-', b'-', ..] => {
+                        let mut parts = long.splitn(2, |&c| c == b'=');
+                        (parts.next().unwrap_or_default(), parts.next())
+                    }
+                    [b'-', short @ ..] if !short.is_empty() => {
+                        cluster = short;
+                        continue;
+                    }
+                    _ => {
+                        paths.push(arg.clone());
+                        if op.is_empty() {
+                            paths.extend(args.cloned());
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let label = || match flag.strip_prefix(b"--") {
+                Some(name) => format!("option `{}'", String::from_utf8_lossy(name)),
+                None => format!("switch `{}'", String::from_utf8_lossy(flag)),
+            };
+            match flag {
+                b"m" | b"--message" | b"U" | b"--unified" | b"--inter-hunk-context" => {
+                    let Some(value) = inline.or_else(|| args.next().map(|s| s.as_bytes())) else {
+                        eprintln!("error: {} requires a value", label());
+                        return Ok(ExitStatus::Usage);
+                    };
+                    if matches!(flag, b"m" | b"--message") {
+                        message = value.to_vec();
+                    } else if let Some(n) = fori_repo::config_integer(value).ok().and_then(|v| i32::try_from(v).ok()) {
+                        if flag == b"--inter-hunk-context" {
+                            inter_hunk = n;
+                        } else {
+                            context = n;
+                        }
+                    } else {
+                        let expected = if value.is_empty() {
+                            "a numerical value"
+                        } else {
+                            "an integer value with an optional k/m/g suffix"
+                        };
+                        eprintln!("error: {} expects {expected}", label());
+                        return Ok(ExitStatus::Usage);
+                    }
+                }
+                _ if inline.is_some() => {
+                    eprintln!("error: {} takes no value", label());
+                    return Ok(ExitStatus::Usage);
+                }
+                b"--no-message" => message.clear(),
+                b"p" | b"--patch" | b"--no-patch" => patch = flag != b"--no-patch",
+                b"--auto-advance" | b"--no-auto-advance" => manual = flag == b"--no-auto-advance",
+                b"k" | b"--keep-index" | b"--no-keep-index" => {
+                    keep = flag != b"--no-keep-index";
+                    unstage = !keep;
+                }
+                b"S" | b"--staged" | b"--no-staged" => staged = flag != b"--no-staged",
+                b"u" | b"--include-untracked" => include = Some(fori_work::Untracked::All),
+                b"a" | b"--all" => include = Some(fori_work::Untracked::Unfiltered),
+                b"--no-all" | b"--no-include-untracked" => include = None,
+                b"q" | b"--quiet" | b"--no-quiet" => quiet = flag != b"--no-quiet",
+                _ => {
+                    eprintln!("error: unknown {}", label());
+                    if op.is_empty() {
+                        return crate::help::usage_error(b"stash");
+                    }
+                    eprintln!("{}", push_usage(op == b"save"));
+                    return Ok(ExitStatus::Usage);
+                }
             }
-            if let Some(msg) =
-                bytes.strip_prefix(b"--message=").or_else(|| bytes.strip_prefix(b"-m").filter(|s| !s.is_empty()))
-            {
-                message = msg.to_vec();
-                continue;
+        }
+        if op == b"save" {
+            // Legacy operands override -m, but later options still control cleanup.
+            if !paths.is_empty() {
+                message = paths.iter().map(|s| s.as_bytes()).collect::<Vec<_>>().join(&b' ');
+                paths.clear();
             }
-            match bytes {
-                b"-m" | b"--message" => {
-                    let Some(msg) = args.next() else { return Ok(ExitStatus::Usage) };
-                    message = msg.as_bytes().to_vec();
-                }
-                b"-p" | b"--patch" => patch = true,
-                b"--no-auto-advance" if !patch && !args.as_slice().iter().any(|s| s == "-p" || s == "--patch") => {
-                    return Err(Error::invalid("the option '--no-auto-advance' requires '--patch'"));
-                }
-                option if op != b"save" && file.option(option, &mut args)? => (),
-                option if settings.option(option, &mut args)? => (),
-                b"-k" | b"--keep-index" => {
-                    keep = true;
-                    unstage = false;
-                }
-                b"--no-keep-index" => {
-                    keep = false;
-                    unstage = true;
-                }
-                b"-S" | b"--staged" => staged = true,
-                b"-u" | b"--include-untracked" => include = Some(fori_work::Untracked::All),
-                b"-a" | b"--all" => include = Some(fori_work::Untracked::Unfiltered),
-                b"-q" | b"--quiet" => quiet = true,
-                b"--" => {
-                    paths.extend(args.cloned());
-                    break;
-                }
-                path if op.is_empty() && !patch && !path.starts_with(b"-") => return Err(unexpected(path)),
-                path if !path.starts_with(b"-") => paths.push(arg.clone()),
-                _ => return Err(Error::refused_option("stash push", bytes)),
+        } else if let Some(first) = paths.first() {
+            if first == "--" {
+                paths.remove(0);
+            } else if op.is_empty() && !patch {
+                return Err(unexpected(first.as_bytes()));
             }
         }
         let conflict = patch.then_some("--patch").or(staged.then_some("--staged"));
@@ -535,18 +626,27 @@ fn create_inner<H: HashKind>(
     } else {
         message = args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>().join(&b' ');
     }
-    settings.check(patch)?;
-    if patch && include.is_some() {
-        eprintln!("Can't use --patch and --include-untracked or --all at the same time");
-        return Ok(ExitStatus::Failure);
+    for (name, value) in [("--unified", context), ("--inter-hunk-context", inter_hunk)] {
+        if value < -1 && (patch || op == b"save") {
+            return Err(Error::invalid(format!("'{name}' cannot be negative")));
+        }
+        if value != -1 && !patch {
+            return Err(Error::invalid(format!("the option '{name}' requires '--patch'")));
+        }
     }
-    if patch && (staged || quiet || capture.is_some()) {
+    if manual && !patch {
+        return Err(Error::invalid("the option '--no-auto-advance' requires '--patch'"));
+    }
+    let failed = if op.is_empty() { ExitStatus::Failure } else { ExitStatus::Fatal };
+    if (patch || staged) && include.is_some() {
+        let mode = if patch { "--patch" } else { "--staged" };
+        eprintln!("Can't use {mode} and --include-untracked or --all at the same time");
+        return Ok(failed);
+    }
+    if patch && (manual || quiet || capture.is_some()) {
         return Err(Error::unsupported("combined interactive stash options"));
     }
-    if staged && include.is_some() {
-        eprintln!("Can't use --staged and --include-untracked or --all at the same time");
-        return Ok(ExitStatus::Failure);
-    }
+    staged &= !patch;
     let prefix = &ctx.repo.layout.prefix;
     let spec = ctx.repo.config.pathspec(prefix, &paths)?;
     if spec.needs_attributes() {
@@ -641,7 +741,12 @@ fn create_inner<H: HashKind>(
     let save_index = |tree| commit(&objects, tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat());
     if patch {
         let mut unified = crate::add::patch::configured(ctx)?;
-        settings.apply(&mut unified);
+        if let Ok(n) = usize::try_from(context) {
+            unified.context = n;
+        }
+        if let Ok(n) = usize::try_from(inter_hunk) {
+            unified.inter_hunk = n;
+        }
         return crate::restore::patch::stash(
             ctx,
             &objects,
@@ -664,7 +769,7 @@ fn create_inner<H: HashKind>(
             },
         )
         .map(|status| match status {
-            ExitStatus::Failure if op == b"push" => ExitStatus::Fatal,
+            ExitStatus::Failure => failed,
             other => other,
         });
     }
@@ -676,42 +781,33 @@ fn create_inner<H: HashKind>(
     let mut positive = false;
     let mut matched = false;
     if scoped {
-        let mut hits = vec![false; paths.len()];
+        let mut hits = vec![None; paths.len()];
         let mut cursor = index.cursor();
-        while !hits.iter().all(|hit| *hit)
+        while !hits.iter().all(Option::is_some)
             && let Some(e) = cursor.advance()?
         {
-            spec.mark_matches(e.path, None, &mut hits)?;
+            spec.match_index(e.path, false, None, &mut hits)?;
         }
-        for (arg, found) in paths.iter().zip(hits) {
-            if arg.as_bytes().starts_with(b":!") || arg.as_bytes().starts_with(b":(exclude") {
-                selected.push(arg.clone());
-                continue;
-            }
-            positive = true;
-            if found {
-                matched = true;
-                selected.push(arg.clone());
-            } else if include.is_none() {
-                let path = arg.as_bytes();
-                if sparse
-                    && paths.len() == 1
-                    && ctx.repo.layout.prefix.is_empty()
-                    && !path.starts_with(b":")
-                    && spec.literal_prefixes() == Some(vec![path.to_vec()])
-                    && crate::sparse_checkout::Rules::open(ctx)?.is_some_and(|rules| rules.includes(path))
-                {
-                    eprintln!(
-                        "error: pathspec ':(prefix:0){}' did not match any file(s) known to git\nDid you forget to 'git add'?",
-                        String::from_utf8_lossy(path)
-                    );
-                    return Ok(ExitStatus::Fatal);
+        if include.is_none() && hits.iter().any(Option::is_none) {
+            let literal = ctx.repo.config.pathspec_defaults.resolved()?.literal == Some(true);
+            let mut err = std::io::stderr().lock();
+            for (i, (arg, hit)) in paths.iter().zip(&hits).enumerate() {
+                if hit.is_none() {
+                    let name = if literal { arg.as_bytes().to_vec() } else { spec.prefix_origin(i, arg.as_bytes())? };
+                    err.write_all(b"error: pathspec '")
+                        .and_then(|()| err.write_all(&name))
+                        .and_then(|()| err.write_all(b"' did not match any file(s) known to git\n"))
+                        .map_err(crate::output_error)?;
                 }
-                eprintln!(
-                    "error: pathspec '{}' did not match any file(s) known to git\nDid you forget to 'git add'?",
-                    arg.to_string_lossy()
-                );
-                return Ok(ExitStatus::Fatal);
+            }
+            writeln!(err, "Did you forget to 'git add'?").map_err(crate::output_error)?;
+            return Ok(failed);
+        }
+        for ((arg, hit), excluded) in paths.iter().zip(hits).zip(spec.exclusions()) {
+            positive |= !excluded;
+            matched |= !excluded && hit.is_some();
+            if excluded || hit.is_some() {
+                selected.push(arg.clone());
             }
         }
     }
@@ -1010,7 +1106,7 @@ fn create_inner<H: HashKind>(
         if !quiet {
             eprintln!("No staged changes");
         }
-        return Ok(ExitStatus::Fatal);
+        return Ok(failed);
     }
     let mut parents = vec![id, index_commit];
     if include.is_some() {
