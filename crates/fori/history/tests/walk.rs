@@ -362,6 +362,64 @@ fn path_pages_keep_parent_bodies() -> Test {
 }
 
 #[test]
+fn interleaved_history_pages_keep_edges_dates_and_failed_slots_separate() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        for i in 0..6 {
+            writeln!(input, "commit refs/heads/main\ncommitter A <a@b> {} +0000\ndata 1\nx\n", 1700000000 + i)?;
+        }
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let all = repo.list::<H>(&["rev-list", "HEAD"])?;
+        let store = repo.store::<H>()?;
+        repo.git(&["commit-graph", "write", "--reachable"], "")?;
+        for indexed in [false, true] {
+            let graph = indexed.then(|| Graph::open(&repo.0.join(".git/objects"))).flatten();
+            assert_eq!(graph.is_some(), indexed);
+            let mut history = History::with_graph(&store, Overrides::default(), graph);
+            // Intern names only. No extra commits or objects for the gaps.
+            let mut slots = Vec::new();
+            let mut gap = 0u32;
+            for (&id, at) in all.iter().zip([0, 255, 256, 511, 512, 2048]) {
+                while gap < at {
+                    let mut bytes = H::Bytes::default();
+                    bytes.as_mut()[..4].copy_from_slice(&gap.to_be_bytes());
+                    history.position(Id::from_bytes(bytes.as_ref()).ok_or("bad test name")?)?;
+                    gap += 1;
+                }
+                slots.push(history.position(id)?);
+                gap += 1;
+            }
+            let missing = history.position(Id::null())?;
+            for i in [5, 0, 4, 2, 1, 3] {
+                let parsed = history.get(slots[i])?;
+                assert_eq!(parsed.id, all[i]);
+                assert_eq!(parsed.parents, &slots[i + 1..(i + 2).min(slots.len())]);
+                assert!(history.get(missing).is_err());
+            }
+            let before = history.object_reads();
+            assert_eq!(history.merge_base(all[0], all[5])?, Some(all[5]));
+            assert_eq!(history.merge_base(all[4], all[1])?, Some(all[4]));
+            let walk = history.walk(&all[..1], Options::default())?;
+            assert_eq!(walk.collect::<fori_core::Result<Vec<_>>>()?, all);
+            assert_eq!(history.object_reads(), before);
+            for (i, &pos) in slots.iter().enumerate() {
+                assert_eq!(history.author_time(pos)?, 1700000005 - i as u64);
+            }
+            let dated = history.object_reads();
+            for (i, &pos) in slots.iter().enumerate().rev() {
+                assert_eq!(history.author_time(pos)?, 1700000005 - i as u64);
+            }
+            assert_eq!(history.object_reads(), dated);
+            assert_eq!(history.count_reachable(&all[..1], &all[4..])?, 4);
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn overlapping_tips_keep_git_order_across_walks() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();

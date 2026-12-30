@@ -6,6 +6,9 @@ use fori_odb::ObjectStore;
 
 use crate::{Commit, Graph};
 
+mod rows;
+use rows::Rows;
+
 /// Dense address within one History. Naming a parent doesn't read its object.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Position(pub(crate) u32);
@@ -282,7 +285,7 @@ pub struct History<'a, H: HashKind> {
     pub(crate) changed_paths: i64,
     missing_parent: Option<MissingParent<H>>,
     names: Names<H>,
-    rows: Vec<Option<Row<H>>>,
+    rows: Rows<H>,
     edges: Vec<Position>,
     buffer: Vec<u8>,
     tree_buffer: Vec<u8>,
@@ -328,7 +331,7 @@ impl<'a, H: HashKind> History<'a, H> {
             changed_paths: -1,
             missing_parent: None,
             names: Names::default(),
-            rows: Vec::new(),
+            rows: Rows::default(),
             edges: Vec::new(),
             buffer: Vec::new(),
             tree_buffer: Vec::new(),
@@ -391,16 +394,12 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 
     pub fn author_time(&mut self, pos: Position) -> Result<u64> {
-        let id = self.get(pos)?.id;
-        if let Some(time) = self.rows.get(pos.0 as usize).and_then(Option::as_ref).and_then(|row| row.author) {
+        let (id, row) = self.row(pos)?;
+        if let Some(time) = row.author {
             return Ok(time);
         }
         let time = self.read_author(id)?;
-        let row = self
-            .rows
-            .get_mut(pos.0 as usize)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| Error::invalid("missing history row"))?;
+        let row = self.rows.get_mut(pos).ok_or_else(|| Error::invalid("missing history row"))?;
         row.author = Some(time);
         Ok(time)
     }
@@ -495,8 +494,8 @@ impl<'a, H: HashKind> History<'a, H> {
             return false;
         };
         let mut pos = start;
-        for _ in 0..self.rows.len() {
-            let Some(row) = self.rows.get(pos.0 as usize).and_then(Option::as_ref) else {
+        for _ in 0..self.rows.loaded {
+            let Some(row) = self.rows.get(pos) else {
                 break;
             };
             let Some(edge) = row.edges.clone().next() else {
@@ -598,23 +597,25 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 
     pub(crate) fn loaded(&self, pos: Position) -> bool {
-        self.rows.get(pos.0 as usize).is_some_and(Option::is_some)
+        self.rows.get(pos).is_some()
     }
 
-    pub fn get(&mut self, pos: Position) -> Result<Parsed<'_, H>> {
+    fn row(&mut self, pos: Position) -> Result<(Id<H>, &Row<H>)> {
         let id = self.id(pos)?;
-        let index = pos.0 as usize;
         if !self.loaded(pos) {
             let checkpoint = self.edges.len();
             let row = self.read_row(id, None).inspect_err(|_| self.edges.truncate(checkpoint))?;
-            self.rows.resize(self.names.ids.len(), None);
-            *self.rows.get_mut(index).ok_or_else(|| Error::invalid("missing history slot"))? = Some(row);
+            self.rows.insert(pos, row);
         }
-        let row = self.rows.get(index).and_then(Option::as_ref).ok_or_else(|| Error::invalid("missing history row"))?;
-        let parents = self
-            .edges
-            .get(row.edges.start as usize..row.edges.end as usize)
-            .ok_or_else(|| Error::invalid("missing history edges"))?;
-        Ok(Parsed { id, tree: row.tree, time: row.time, generation: row.generation, parents })
+        let row = self.rows.get(pos).ok_or_else(|| Error::invalid("missing history row"))?;
+        Ok((id, row))
+    }
+
+    pub fn get(&mut self, pos: Position) -> Result<Parsed<'_, H>> {
+        let (id, row) = self.row(pos)?;
+        let (tree, time, generation) = (row.tree, row.time, row.generation);
+        let edges = row.edges.start as usize..row.edges.end as usize;
+        let parents = self.edges.get(edges).ok_or_else(|| Error::invalid("missing history edges"))?;
+        Ok(Parsed { id, tree, time, generation, parents })
     }
 }
