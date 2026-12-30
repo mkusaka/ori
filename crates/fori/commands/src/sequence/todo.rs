@@ -1,4 +1,4 @@
-use super::{Action, Progress, Ready, Replay, message};
+use super::{Action, Progress, Ready, Replay, message, promised::Inputs};
 use crate::effects::sequence::{Publication, ReplayFile, TodoFile};
 use crate::{Context, ExitStatus, effects::sequence as state, ranges};
 use fori_core::{Error, HashKind, Id, Result};
@@ -277,19 +277,15 @@ pub(super) fn execute<H: HashKind>(
         }
         return Err(Error::invalid(format!("{action} failed")));
     };
-    let inputs = match todo.steps.as_slice() {
-        [(id, _)] if !machine.opts.no_commit => super::promised::Inputs::prepare(ctx, machine, tree, *id)?,
-        _ => None,
-    };
-    let store = machine.objects;
-    let mut machine = Replay { objects: inputs.as_ref().map_or(store, |i| &i.objects), ..replay };
-    let mut batch = Batch::prepare(ctx, &machine, tree, pending, todo)?;
+    let mut inputs = None;
+    let mut machine = replay;
+    let mut batch = Batch::prepare(ctx, &machine, tree, pending, todo, &mut inputs)?;
     if tip.is_null() && batch.plans.first().and_then(|step| step.forward_parent) != Some(tip) {
         return Err(Error::unsupported("non-root pick onto unborn branch"));
     }
     let installed;
-    if let Some(inputs) = &inputs {
-        installed = inputs.install(ctx, store)?;
+    if let Some(inputs) = inputs {
+        installed = inputs.install(ctx, machine.objects)?;
         machine.objects = &installed;
     }
     let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
@@ -402,6 +398,7 @@ impl<H: HashKind> Batch<H> {
         tree: Id<H>,
         mut pending: fori_diff::merge::Plan<H>,
         mut todo: Todo<H>,
+        inputs: &mut Option<Inputs<H>>,
     ) -> Result<Self> {
         let initial: Vec<_> = pending.trees.keys().copied().collect();
         let attr_index = fori_index::Image::empty();
@@ -410,10 +407,20 @@ impl<H: HashKind> Batch<H> {
         let mut ours = tree;
         let mut plans = Vec::new();
         let mut stopped = false;
+        let partial = !todo.steps.is_empty() && Inputs::<H>::enabled(ctx)?;
         todo.visit(machine, |id, commit, short| {
             if !stopped {
-                let plan =
-                    super::plan::for_commit(ctx, machine, ours, (id, commit, short), &mut pending, &mut integrate)?;
+                if partial {
+                    Inputs::extend(inputs, ctx, machine, ours, commit, Some(&pending))?;
+                }
+                let source = (id, commit, short);
+                let plan = if let Some(staged) = inputs.as_ref() {
+                    let store = &staged.objects;
+                    let mut merge = crate::merge::replay_with_children(&ctx.repo, store, &attr_index, tree, Some(ctx))?;
+                    super::plan::for_commit(ctx, machine, store, ours, source, &mut pending, &mut merge)?
+                } else {
+                    super::plan::for_commit(ctx, machine, machine.objects, ours, source, &mut pending, &mut integrate)?
+                };
                 stopped = !plan.merged.plan.clean();
                 let title = if stopped || ours == plan.merged.root {
                     message::subject(commit.message()).to_vec()

@@ -190,7 +190,7 @@ pub(super) fn run<H: HashKind>(
     if control == Control::Continue && stopped.operation.is_some() && opts.signing.is_some() {
         return Err(Error::unsupported("signed replay conflict resolution"));
     }
-    let machine = Replay {
+    let mut machine = Replay {
         objects,
         refs,
         action,
@@ -243,6 +243,7 @@ pub(super) fn run<H: HashKind>(
         super::record::empty(ctx, &machine, id, &text)?;
         return Ok(ExitStatus::Failure);
     }
+    let mut inputs = None;
     let batch = if multiple {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         // The todo is published before checkout. A missing operation ref does
@@ -264,10 +265,15 @@ pub(super) fn run<H: HashKind>(
         }
         let verify = control == Control::Continue && resolution.is_none();
         let remaining = todo::remaining(ctx, &machine, text, verify.then_some(tip))?;
-        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining)?)
+        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining, &mut inputs)?)
     } else {
         None
     };
+    let installed;
+    if let Some(inputs) = inputs {
+        installed = inputs.install(ctx, objects)?;
+        machine.objects = &installed;
+    }
     if control == Control::Skip {
         let status = stopped.reset(ctx, &machine, tip)?;
         if status != ExitStatus::Success {

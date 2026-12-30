@@ -19,7 +19,7 @@ import tempfile
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import divergence, promised_replay, rebase_updates, replay_gitlink
+from scenarios.sequence import divergence, promised_replay, promised_series, rebase_updates, replay_gitlink
 from state import snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
@@ -1063,7 +1063,78 @@ def check_message_lock(base, kind, action):
     r.setup('fsck', '--strict')
 
 
+def check_promised_series(base, kind, command):
+    r = Repo(base, TOOLS[0], kind)
+    steps = promised_series(command, 'clean')(r)
+    args, data = next(steps)
+    client = ['-C', '../partial']
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'missing' in err and r.state(raw=True) == before, err
+    del r.env['GIT_NO_LAZY_FETCH']
+
+    # Refuse only the second merge after both private downloads succeeded.
+    r.setup(*client, 'config', 'merge.sample.driver', 'false')
+    second = 'a' if command == 'revert' else 'd/b'
+    attrs = r.write('../partial/.git/info/attributes', (second+' merge=sample\n').encode())
+    trace = base.parent/('packets-'+command)
+    r.env['GIT_TRACE_PACKET'] = str(trace)
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'not supported by fori yet: custom merge driver' in err, err
+    assert r.state(raw=True) == before
+    del r.env['GIT_TRACE_PACKET']
+    wants = {line.split(b'want ')[1].split()[0] for line in trace.read_bytes().splitlines() if b'want ' in line}
+    assert wants == {r.setup('rev-parse', 'main~2:'+path).strip() for path in ('a', 'd/b')}, wants
+    attrs.unlink()
+    assert not r.call(TOOLS[1], args, data)[0]
+    assert next(steps, None) is None
+
+
+def check_promised_peer(base, kind, event):
+    r = Repo(base, TOOLS[0], kind)
+    steps = promised_series('cherry-pick', 'continue')(r)
+    args, data = next(steps)
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    args, data = next(steps)
+    client = ['-C', '../partial']
+    root = base/'partial'
+    git = root/'.git'
+    action = {
+        'todo': 'echo foreign >.git/sequencer/todo',
+        'message': 'echo foreign >.git/MERGE_MSG',
+        'index': 'echo foreign >peer && git add peer',
+        'head': 'git branch peer HEAD && git symbolic-ref HEAD refs/heads/peer',
+        'marker': 'git update-ref CHERRY_PICK_HEAD HEAD',
+    }[event]
+    r.write('../gate', ('#!/bin/sh\nset -e\n'+action+'\nexec git upload-pack "$@"\n').encode()).chmod(0o755)
+    r.setup(*client, 'config', 'remote.origin.uploadpack', '../gate')
+    old = r.setup(*client, 'rev-parse', 'HEAD')
+    marker = r.setup(*client, 'rev-parse', 'CHERRY_PICK_HEAD')
+    packs = set((git/'objects/pack').iterdir())
+    todo = (git/'sequencer/todo').read_bytes()
+    message = (git/'MERGE_MSG').read_bytes()
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'replay state changed while fetching' in err, (event, err)
+    assert set((git/'objects/pack').iterdir()) == packs
+    assert r.setup(*client, 'rev-parse', 'HEAD') == old
+    assert r.setup(*client, 'rev-parse', 'CHERRY_PICK_HEAD') == (old if event == 'marker' else marker)
+    assert (git/'sequencer/todo').read_bytes() == (b'foreign\n' if event == 'todo' else todo)
+    assert (git/'MERGE_MSG').read_bytes() == (b'foreign\n' if event == 'message' else message)
+    assert r.setup(*client, 'show', ':a') == b'resolved\n'
+    if event == 'index':
+        assert r.setup(*client, 'show', ':peer') == b'foreign\n'
+    if event == 'head':
+        assert r.setup(*client, 'symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+    r.setup(*client, 'fsck', '--strict')
+
+
 def check_promised_refusal(base, kind):
+    for command in ('cherry-pick', 'revert'):
+        check_promised_series(base.parent/('series-'+command), kind, command)
+    for event in ('todo', 'message', 'index', 'head', 'marker'):
+        check_promised_peer(base.parent/('promised-'+event), kind, event)
     r = Repo(base, TOOLS[0], kind)
     steps = promised_replay('rebase')(r)
     args, data = next(steps)

@@ -619,6 +619,96 @@ def commit_pathspec_errors(r):
     assert r.setup('rev-parse', 'HEAD') == before
 
 
+def promised_series(command, mode):
+    def run(r):
+        paths = ('a', 'd/b')
+        repeat = mode == 'repeat'
+        revert = command == 'revert'
+        conflict = mode in ('continue', 'skip', 'abort')
+        first, second = reversed(paths) if revert else paths
+
+        def content(path, start, end, middle=None):
+            middle = middle or (start if repeat else 'constant')
+            return f'{start}\ncommon\n{middle}\nseparator\n{end}\n{path}\n'.encode()
+
+        for path in paths:
+            r.write(path, content(path, 'base', 'old'))
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'topic')
+        for path in paths:
+            r.write(path, content(path, 'base', 'unused'))
+        r.setup('commit', '-qam', 'intermediate')
+        for path in paths:
+            start = 'conflict' if conflict and path == first else 'topic' if revert else 'base'
+            r.write(path, content(path, start, 'new'))
+        r.setup('commit', '-qam', 'destination')
+        r.setup('switch', '-q', 'topic')
+        for path in paths:
+            if repeat:
+                for name in paths:
+                    r.write(name, content(name, 'topic', 'old', 'base' if path == paths[0] else 'topic'))
+            else:
+                r.write(path, content(path, 'topic', 'old'))
+            r.setup('commit', '-qam', 'change '+path)
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+        refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+        r.setup('clone', '-q', '--filter=blob:none', '--no-checkout', '--ref-format='+refs,
+                r.root.as_uri(), '../partial')
+        client = ['-C', '../partial']
+        for ref in ('topic', 'main'):
+            r.setup(*client, 'checkout', '-q', 'origin/'+ref)
+        dest = r.base/'partial'
+        old = r.setup(*client, 'rev-parse', 'HEAD')
+
+        def missing():
+            lines = r.setup(*client, 'rev-list', '--all', '--objects', '--missing=print').splitlines()
+            return {line[1:] for line in lines if line.startswith(b'?')}
+
+        unused = {r.setup('rev-parse', 'main~:'+path).strip() for path in paths}
+        needed = {path: r.setup('rev-parse', 'main~2:'+path).strip() for path in paths}
+        intermediate = {r.setup('rev-parse', 'topic~:'+path).strip() for path in paths} if repeat else set()
+        assert missing() == unused | set(needed.values()) | intermediate
+        options = ['--no-edit'] if revert else []
+        tips = ['origin/topic~', 'origin/topic']
+        if revert:
+            tips.reverse()
+        if mode == 'index':
+            options.append('-n')
+            r.write('../partial/d/extra', b'keep staged\n')
+            r.setup(*client, 'add', 'd/extra')
+        yield step(*client, command, *options, *tips)
+        if conflict:
+            assert missing() == unused | {needed[second]}
+            assert r.setup(*client, 'ls-files', '-u', first)
+            if mode == 'continue':
+                r.write('../partial/'+first, b'resolved\n')
+                r.setup(*client, 'add', first)
+            yield step(*client, command, '--'+mode)
+        assert missing() == (unused | {needed[second]} if mode == 'abort' else unused)
+        assert not (dest/'.git/sequencer').exists()
+        if mode in ('index', 'abort'):
+            assert r.setup(*client, 'rev-parse', 'HEAD') == old
+        else:
+            count = b'1\n' if mode == 'skip' else b'2\n'
+            assert r.setup(*client, 'rev-list', '--count', 'origin/main..HEAD') == count
+        if mode == 'index':
+            assert r.setup(*client, 'show', ':d/extra') == b'keep staged\n'
+            assert r.setup(*client, 'diff', '--cached', '--name-only') == b'a\nd/b\nd/extra\n'
+        else:
+            assert not r.setup(*client, 'status', '--porcelain')
+        for path in paths:
+            expected = content(path, 'base' if revert else 'topic', 'new')
+            if mode == 'abort' or (mode == 'skip' and path == first):
+                expected = r.setup('show', 'main:'+path)
+            if mode == 'continue' and path == first:
+                expected = b'resolved\n'
+            assert (dest/path).read_bytes() == expected
+        r.setup(*client, 'fsck', '--strict')
+    return run
+
+
 def promised_replay(command):
     def run(r):
         # The base is needed for the three-way merge; the intermediate
@@ -4535,6 +4625,18 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.pick-gitlink': replay_gitlink('cherry-pick', True),
          'sequence.commit-pathspec-errors': commit_pathspec_errors,
          'sequence.replay-missing-mode': replay_missing_mode,
+         'sequence.promised-series-pick': promised_series('cherry-pick', 'clean'),
+         'sequence.promised-series-revert': promised_series('revert', 'clean'),
+         'sequence.promised-repeat-pick': promised_series('cherry-pick', 'repeat'),
+         'sequence.promised-repeat-revert': promised_series('revert', 'repeat'),
+         'sequence.promised-index-pick': promised_series('cherry-pick', 'index'),
+         'sequence.promised-index-revert': promised_series('revert', 'index'),
+         'sequence.promised-continue-pick': promised_series('cherry-pick', 'continue'),
+         'sequence.promised-continue-revert': promised_series('revert', 'continue'),
+         'sequence.promised-skip-pick': promised_series('cherry-pick', 'skip'),
+         'sequence.promised-skip-revert': promised_series('revert', 'skip'),
+         'sequence.promised-abort-pick': promised_series('cherry-pick', 'abort'),
+         'sequence.promised-abort-revert': promised_series('revert', 'abort'),
          'sequence.promised-rebase': promised_replay('rebase'),
          'sequence.promised-pick': promised_replay('cherry-pick'),
          'sequence.promised-revert': promised_replay('revert'),
