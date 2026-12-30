@@ -377,7 +377,7 @@ fn generate<H: HashKind>(
     } else if opts.reachable {
         // A missing parent can also be named by a tag. Defer that failure
         // until the split layout and configuration have been validated.
-        let automatic = opts.maintenance.as_ref().is_some_and(|task| task.threshold > 0);
+        let automatic = opts.maintenance.as_ref().is_some_and(|task| task.auto);
         if let Err(err) = referenced(&store, refs.as_ref(), &mut tips, automatic) {
             if !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                 return Err(err);
@@ -590,14 +590,8 @@ fn generate<H: HashKind>(
             );
         }
     }
-    if opts.maintenance.as_ref().is_some_and(|task| new_commits < task.threshold) {
-        return Ok(ExitStatus::Success);
-    }
-    let _maintenance_lock = if let Some(run) = opts.maintenance.as_ref().and_then(|task| task.run) {
-        let Some(lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-        if run.child {
-            crate::maintenance::background::release(None)?;
-        }
+    let _maintenance_lock = if let Some(task) = &opts.maintenance {
+        let Some(lock) = task.begin(ctx, Some(new_commits))? else { return Ok(ExitStatus::Success) };
         Some(lock)
     } else {
         None

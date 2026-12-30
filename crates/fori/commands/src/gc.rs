@@ -260,7 +260,7 @@ fn collect<H: HashKind>(
         let Some(full) = automatic::<H>(ctx)? else {
             let Some(run) = invocation else { return Ok(ExitStatus::Success) };
             return match run.companion {
-                Some(GcTask::Graph { threshold, .. }) => write_graph(ctx, threshold, invocation),
+                Some(GcTask::Graph { threshold, .. }) => write_graph(ctx, threshold, opts.auto, invocation),
                 Some(GcTask::Foreground { tasks, .. }) => {
                     let tasks: Vec<_> = tasks.into_iter().flatten().map(|(task, _)| task).collect();
                     maintenance::group::<H>(ctx, run, &tasks)
@@ -306,8 +306,13 @@ fn collect<H: HashKind>(
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
 }
 
-fn write_graph(ctx: &Context<'_>, threshold: usize, run: Option<crate::maintenance::Invocation>) -> Result<ExitStatus> {
-    crate::maintenance::GraphTask { threshold, run }.write(ctx).map_err(|err| {
+fn write_graph(
+    ctx: &Context<'_>,
+    threshold: usize,
+    auto: bool,
+    run: Option<crate::maintenance::Invocation>,
+) -> Result<ExitStatus> {
+    crate::maintenance::GraphTask { threshold, auto, run }.write(ctx).map_err(|err| {
         // After acquiring the group lock, hooks or foreground tasks may already have run.
         if run.is_none() && matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
             commit_graph::changed_graph()
@@ -695,7 +700,7 @@ fn finish_collection<H: HashKind>(
     };
     let start = std::time::Instant::now();
     if let Some(GcTask::Graph { threshold, after: false }) = companion {
-        let status = write_graph(ctx, threshold, None)?;
+        let status = write_graph(ctx, threshold, opts.auto, None)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -705,7 +710,7 @@ fn finish_collection<H: HashKind>(
     let after_gc = |ctx: &Context<'_>| {
         permit.check()?;
         match companion {
-            Some(GcTask::Graph { threshold, after: true }) => write_graph(ctx, threshold, None),
+            Some(GcTask::Graph { threshold, after: true }) => write_graph(ctx, threshold, opts.auto, None),
             _ => Ok(ExitStatus::Success),
         }
     };

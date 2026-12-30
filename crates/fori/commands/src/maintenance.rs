@@ -466,7 +466,7 @@ pub(super) fn preflight_refs<H: fori_core::HashKind>(ctx: &Context<'_>) -> Resul
 
 fn graph(ctx: &Context<'_>, run: Invocation) -> Result<ExitStatus> {
     if let Some(threshold) = graph_limit(ctx, run.auto)? {
-        GraphTask { threshold, run: Some(run) }.write(ctx)
+        GraphTask { threshold, auto: run.auto, run: Some(run) }.write(ctx)
     } else {
         Ok(ExitStatus::Success)
     }
@@ -508,12 +508,44 @@ fn graph_limit(ctx: &Context<'_>, auto: bool) -> Result<Option<usize>> {
 
 pub(super) struct GraphTask {
     pub(super) threshold: usize,
+    // Manual and forced automatic writes both have a zero threshold.
+    pub(super) auto: bool,
     // Combined tasks already hold maintenance.lock during foreground work.
     pub(super) run: Option<Invocation>,
 }
 
 impl GraphTask {
+    // Without a graph plan, evaluate the same condition as is-needed.
+    pub(super) fn begin(&self, ctx: &Context<'_>, new_commits: Option<usize>) -> Result<Option<Permit>> {
+        let due = match new_commits {
+            Some(count) => count >= self.threshold,
+            None if self.threshold == 0 => true,
+            None => match ctx.repo.layout.format {
+                fori_core::Format::Sha1 => graph_needed::<fori_core::Sha1>(ctx, self.threshold)?,
+                fori_core::Format::Sha256 => graph_needed::<fori_core::Sha256>(ctx, self.threshold)?,
+            },
+        };
+        if !due {
+            return Ok(None);
+        }
+        let Some(run) = self.run else { return Ok(Some(Permit::default())) };
+        let Some(permit) = run.acquire(ctx)? else { return Ok(None) };
+        if run.child {
+            background::release(None)?;
+        }
+        Ok(Some(permit))
+    }
+
     pub(super) fn write(self, ctx: &Context<'_>) -> Result<ExitStatus> {
+        // Git schedules the task even when the writer will not produce a graph.
+        let shallow = ctx.repo.layout.common_dir.join("shallow");
+        if !ctx.repo.config.boolean("core.commitgraph", true)?
+            || shallow.try_exists().map_err(|e| Error::io("stat", &shallow, e))?
+        {
+            let Some(_permit) = self.begin(ctx, None)? else { return Ok(ExitStatus::Success) };
+            let _task = fori_core::trace::region("maintenance", "commit-graph");
+            return Ok(ExitStatus::Success);
+        }
         match commit_graph::maintain(ctx, self) {
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
                 eprintln!("error: failed to write commit-graph: {err}");
@@ -648,7 +680,7 @@ pub(super) fn group<H: fori_core::HashKind>(
         {
             return Err(Error::invalid("commit-graph locked"));
         }
-        let status = GraphTask { threshold, run: Some(check) }.write(ctx)?;
+        let status = GraphTask { threshold, auto: run.auto, run: Some(check) }.write(ctx)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -788,7 +820,7 @@ pub(super) fn group<H: fori_core::HashKind>(
             }
             Task::Graph => {
                 if let Some(threshold) = graph {
-                    let status = GraphTask { threshold, run: None }.write(ctx).map_err(|e| {
+                    let status = GraphTask { threshold, auto: run.auto, run: None }.write(ctx).map_err(|e| {
                         if remote_prefetch && matches!(e.reason(), Reason::Unsupported(_)) {
                             commit_graph::changed_graph()
                         } else {
@@ -919,7 +951,7 @@ impl Invocation {
         }
         let Some(GcTask::Graph { threshold, .. }) = self.companion else { return Ok(ExitStatus::Success) };
         let check = Self { phase: Phase::Check, child: false, ..self };
-        GraphTask { threshold, run: Some(check) }.write(ctx)
+        GraphTask { threshold, auto: self.auto, run: Some(check) }.write(ctx)
     }
 
     // Git checks the outer lock before opening task stores. Only short-circuit
