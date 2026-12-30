@@ -1,3 +1,4 @@
+use super::{ParseError, Quote};
 use fori_core::{Error, HashKind, Id, Result};
 
 /// Verify commands must render the object just authenticated; looking the
@@ -6,7 +7,7 @@ pub(crate) struct VerifiedFormat<'a>(Format<'a>);
 
 impl<'a> VerifiedFormat<'a> {
     pub(crate) fn parse(input: &'a [u8]) -> Result<Self> {
-        let format = Format::parse(input, None)?;
+        let format = Format::parse(input, None, None).map_err(ParseError::fatal)?;
         format.check_nesting()?;
         for atom in format.atoms() {
             if atom.peel
@@ -310,7 +311,7 @@ pub(super) struct Format<'a> {
     tokens: Vec<Token<'a>>,
     stack: Vec<Frame<'a>>,
     nesting_error: Option<&'static str>,
-    pub(super) quote: Option<super::quote::Quote>,
+    quote: Option<Quote>,
 }
 
 struct Frame<'a> {
@@ -329,7 +330,11 @@ impl<'a> Format<'a> {
         self.tokens.iter().any(|t| matches!(t,Token::Field(a) if a.key==key))
     }
 
-    pub(super) fn parse(mut s: &'a [u8], colour: Option<bool>) -> Result<Self> {
+    pub(super) fn parse(
+        mut s: &'a [u8],
+        colour: Option<bool>,
+        quote: Option<Quote>,
+    ) -> std::result::Result<Self, ParseError> {
         let mut tokens = Vec::new();
         let mut reset = false;
         let mut text = Vec::new();
@@ -359,7 +364,9 @@ impl<'a> Format<'a> {
                 text.push(b'%');
                 continue;
             };
-            let end = rest.iter().position(|&b| b == b')').ok_or_else(invalid)?;
+            let end = rest.iter().position(|&b| b == b')').ok_or_else(|| {
+                ParseError::Usage(format!("malformed format string %({}", String::from_utf8_lossy(rest)))
+            })?;
             let (name, tail) = rest.split_at(end);
             s = tail.strip_prefix(b")").ok_or_else(invalid)?;
             if !text.is_empty() {
@@ -370,7 +377,7 @@ impl<'a> Format<'a> {
             let key = parts.next().unwrap_or_default();
             let arg = parts.next().unwrap_or_default();
             let token = match key {
-                b"color" if arg.is_empty() => return Err(Error::invalid("expected format: %(color:<color>)")),
+                b"color" if arg.is_empty() => return Err(Error::invalid("expected format: %(color:<color>)").into()),
                 b"color" => {
                     let value = arg;
                     let enabled = colour.ok_or_else(|| Error::unsupported("verified tag format atom"))?;
@@ -390,14 +397,28 @@ impl<'a> Format<'a> {
                         return Err(Error::invalid(format!(
                             "unrecognized %(if) argument: {}",
                             String::from_utf8_lossy(arg)
-                        )));
+                        ))
+                        .into());
                     }
                     Token::If(arg)
                 }
                 b"then" => Token::Then,
                 b"else" => Token::Else,
                 b"end" => Token::End,
-                _ => Token::Field(Atom::parse(name)?),
+                _ => {
+                    let atom = Atom::parse(name)?;
+                    if atom.key == b"raw"
+                        && atom.arg.is_empty()
+                        && matches!(quote, Some(Quote::Shell | Quote::Python | Quote::Tcl))
+                    {
+                        let field = String::from_utf8_lossy(name);
+                        return Err(Error::invalid(format!(
+                            "--format={field} cannot be used with --python, --shell, --tcl"
+                        ))
+                        .into());
+                    }
+                    Token::Field(atom)
+                }
             };
             // Git checks the atoms even for an empty selection, but runs the
             // supporting atom handlers only when formatting a selected row.
@@ -415,7 +436,7 @@ impl<'a> Format<'a> {
         if reset {
             tokens.push(Token::Colour(b"\x1b[m".to_vec()));
         }
-        Ok(Self { tokens, stack: Vec::new(), nesting_error, quote: None })
+        Ok(Self { tokens, stack: Vec::new(), nesting_error, quote })
     }
 
     fn check_nesting(&self) -> Result<()> {

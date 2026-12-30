@@ -377,6 +377,69 @@ def display_flags(r):
     yield step('for-each-ref', '--format=%(flag:short):%(refname)', 'refs/tags/link')
 
 
+def list_format_errors(r):
+    seed(r)
+    r.setup('tag', 'one')
+    for cmd in (('for-each-ref',), ('refs', 'list'), ('branch', '--list'), ('tag', '--list')):
+        yield step(*cmd, '--format=prefix%(refname)tail%(missing', 'absent')
+        yield step(*cmd, '--format=%%(literal')
+        yield step(*cmd, '--format=%%%(missing')
+        yield step(*cmd, '--format=%(unknown)%(unfinished')
+        yield step(*cmd, '--sort=bad', '--format=%(unfinished')
+    yield step('for-each-ref', '--format=%(unfinished', '--no-format')
+    yield step('refs', 'list', '--format=%(unfinished', '--format=%(refname)')
+    yield step('refs', 'list', '--start-after=a', '--sort=bad', '--format=%(unfinished')
+    yield step('for-each-ref', '--shell', '--format=%(*raw)%(unfinished')
+    yield step('for-each-ref', '--python', '--sort=bad', '--format=%(raw)')
+    yield step('for-each-ref', '--shell', '--perl', '--format=%(unknown)')
+
+
+def list_counts(r):
+    seed(r)
+    for tag in ('one', 'two', 'three'):
+        r.setup('tag', tag)
+    fmt = '--format=%(refname)'
+    for value in ('+2', '0x2', ' 03', '08', '1k', '0M', '2g', '2147483648', '-2147483649', '-1', '-2G', '', 'x'):
+        yield step('for-each-ref', fmt, '--count=' + value)
+    yield step('refs', 'list', fmt, '--count', '-1', '--no-count')
+    yield step('refs', 'list', fmt, '--count=-1', '--count=1')
+    yield step('for-each-ref', fmt, '--count=bad', '--count=1')
+    yield step('for-each-ref', fmt, '--count=-1', '--format=%(unknown)')
+    yield step('for-each-ref', fmt, '--count=1', '--no-count', '--sort=-refname')
+    yield step('refs', 'list', '--count')
+    yield step('refs', 'list', '-h')
+    yield step('for-each-ref', '--count=-1', '-h')
+    yield step('for-each-ref', '--sort=bad', '--help-all')
+
+
+def list_option_resets(r):
+    seed(r)
+    r.setup('tag', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', 'tip')
+    fmt = '--format=%(refname)'
+    after = '--start-after=refs/heads/main'
+    for cmd in (('for-each-ref',), ('refs', 'list')):
+        yield step(*cmd, fmt, after, '--no-start-after', 'refs/heads')
+        yield step(*cmd, fmt, after, '--no-sort', '--sort=-refname')
+        yield step(*cmd, fmt, after, '--no-sort', '--sort=refname', '--sort=flag')
+        yield step(*cmd, fmt, after, '--sort=bad', '--no-sort')
+        yield step(*cmd, fmt, after, '--stdin', data=b'refs/tags\n')
+        yield step(*cmd, fmt, after, '--no-start-after', '--stdin', data=b'refs/tags\n')
+        yield step(*cmd, fmt, '--points-at=base', '--no-points-at')
+        yield step(*cmd, fmt, '--points-at=base', '--no-points-at', '--points-at=tip')
+        yield step(*cmd, fmt, '--contains=tip', '--points-at=base', '--no-points-at')
+        yield step(*cmd, fmt, '--points-at=absent', '--no-points-at')
+        yield step(*cmd, fmt, '-ss')
+        yield step(*cmd, fmt, '-sp')
+        yield step(*cmd, fmt, '-sp', '--no-perl')
+        yield step(*cmd, fmt, '-')
+    yield step('for-each-ref', '--color=ALWAYS', '--format=%(color:red)%(refname)')
+    for arg in ('--color=bad', '--format', '--sort', '--start-after', '--exclude', '--points-at',
+                '--no-format=x', '--shell=x', '--no-color=x', '--no-count=1', '--no-points-at=x', '--stdin=x'):
+        yield step('refs', 'list', arg)
+
+
 def format_conditions(r):
     seed(r)
     r.setup('tag', 'one')
@@ -2178,6 +2241,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
          'names.display-flags': display_flags,
+         'names.list-format-errors': list_format_errors,
+         'names.list-counts': list_counts,
+         'names.list-option-resets': list_option_resets,
          'names.format-conditions': format_conditions,
          'names.format-alignment': format_alignment,
          'names.display-referents': display_referents,

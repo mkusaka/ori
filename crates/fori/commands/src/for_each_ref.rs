@@ -42,15 +42,66 @@ struct Query<'a> {
     roots: bool,
     stdin: bool,
     ignore_case: bool,
-    conflicting_quotes: bool,
+    points_start: usize,
+}
+
+// parse-options reports bad option values without a synopsis. Post-parse
+// usage errors include it, while invalid atoms remain fatal for all callers.
+#[derive(Debug)]
+enum ParseError {
+    Option(String),
+    Usage(String),
+    Fatal(Error),
+}
+
+impl From<Error> for ParseError {
+    fn from(error: Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl ParseError {
+    fn fatal(self) -> Error {
+        match self {
+            Self::Fatal(error) => error,
+            Self::Option(message) => Error::invalid(message),
+            Self::Usage(message) => {
+                eprintln!("error: {message}");
+                Error::invalid("unable to parse format string")
+            }
+        }
+    }
+}
+
+fn parse_count(value: &[u8]) -> std::result::Result<i32, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError::Option("option `count' expects a numerical value".into()));
+    }
+    let n = fori_repo::config_integer(value).map_err(|_| {
+        ParseError::Option("option `count' expects an integer value with an optional k/m/g suffix".into())
+    })?;
+    i32::try_from(n).map_err(|_| {
+        ParseError::Option(format!(
+            "value {} for option `count' not in range [{},{}]",
+            String::from_utf8_lossy(value),
+            i32::MIN,
+            i32::MAX
+        ))
+    })
 }
 
 impl<'a> Query<'a> {
-    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette, format_first: bool) -> Result<Option<Self>> {
+    fn parse(
+        args: &'a [OsString],
+        mut colour: crate::colour::Palette,
+        format_first: bool,
+    ) -> std::result::Result<Option<Self>, ParseError> {
         let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut template = default;
         let mut sort_specs = Vec::new();
+        let mut default_sort = true;
         let mut count = 0;
+        let mut points_start = 0;
         let mut start_after = None;
         let mut tests = Vec::new();
         let mut patterns = Vec::new();
@@ -63,55 +114,95 @@ impl<'a> Query<'a> {
         let mut args = args.iter().map(|v| v.as_bytes()).peekable();
         let mut options = true;
         while let Some(arg) = args.next() {
-            if !options || !arg.starts_with(b"-") {
+            if !options || !arg.starts_with(b"-") || arg == b"-" {
                 patterns.push(arg);
                 continue;
             }
             let mut parts = arg.splitn(2, |&b| b == b'=');
             let key = parts.next().unwrap_or_default();
             let value = parts.next();
-            let mut required =
-                || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing ref option argument"));
+            let option = || String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key));
+            let mut required = || {
+                value
+                    .or_else(|| args.next())
+                    .ok_or_else(|| ParseError::Option(format!("option `{}' requires a value", option())))
+            };
+            let switch = || {
+                if value.is_some() {
+                    return Err(ParseError::Option(format!("option `{}' takes no value", option())));
+                }
+                Ok(!key.starts_with(b"--no-"))
+            };
             match key {
                 b"--" if value.is_none() => options = false,
                 b"--format" => template = required()?,
                 b"--color" => {
                     colour = match value.unwrap_or(b"always") {
-                        b"always" => colour.force(true),
-                        b"never" => colour.force(false),
-                        b"auto" => colour.auto(),
-                        _ => return Err(Error::invalid("invalid color mode")),
+                        v if v.eq_ignore_ascii_case(b"always") => colour.force(true),
+                        v if v.eq_ignore_ascii_case(b"never") => colour.force(false),
+                        v if v.eq_ignore_ascii_case(b"auto") => colour.auto(),
+                        _ => {
+                            return Err(ParseError::Option(
+                                "option `color' expects \"always\", \"auto\", or \"never\"".into(),
+                            ));
+                        }
                     };
                 }
-                b"--no-color" if value.is_none() => colour = colour.force(false),
-                b"--no-format" if value.is_none() => template = default,
-                b"--stdin" | b"--no-stdin" if value.is_none() => stdin = key == b"--stdin",
-                b"--ignore-case" | b"--no-ignore-case" if value.is_none() => ignore_case = key == b"--ignore-case",
-                b"--shell" | b"-s" | b"--perl" | b"-p" | b"--python" | b"--tcl" | b"--no-shell" | b"--no-perl"
-                | b"--no-python" | b"--no-tcl"
-                    if value.is_none() =>
+                b"--no-color" => colour = colour.force(switch()?),
+                b"--no-format" => {
+                    switch()?;
+                    template = default;
+                }
+                b"--stdin" | b"--no-stdin" => stdin = switch()?,
+                b"--ignore-case" | b"--no-ignore-case" => ignore_case = switch()?,
+                [b'-', flags @ ..]
+                    if !flags.is_empty()
+                        && value.is_none()
+                        && flags.iter().all(|b| matches!(b, b's' | b'p' | b'h')) =>
                 {
+                    for flag in flags {
+                        let style = match flag {
+                            b'h' => return Ok(None),
+                            b's' => Quote::Shell,
+                            _ => Quote::Perl,
+                        };
+                        if !styles.contains(&style) {
+                            styles.push(style);
+                        }
+                    }
+                }
+                b"--shell" | b"--perl" | b"--python" | b"--tcl" | b"--no-shell" | b"--no-perl" | b"--no-python"
+                | b"--no-tcl" => {
                     let style = match key {
-                        b"--shell" | b"-s" | b"--no-shell" => Quote::Shell,
-                        b"--perl" | b"-p" | b"--no-perl" => Quote::Perl,
+                        b"--shell" | b"--no-shell" => Quote::Shell,
+                        b"--perl" | b"--no-perl" => Quote::Perl,
                         b"--python" | b"--no-python" => Quote::Python,
                         _ => Quote::Tcl,
                     };
                     styles.retain(|s| *s != style);
-                    if !key.starts_with(b"--no-") {
+                    if switch()? {
                         styles.push(style);
                     }
                 }
-                b"--count" => count = revision::number(required()?)?,
+                b"--count" => count = parse_count(required()?)?,
                 b"--start-after" => start_after = Some(required()?),
                 b"--exclude" => exclude.push(required()?),
-                b"--no-exclude" if value.is_none() => exclude.clear(),
-                b"--omit-empty" | b"--no-omit-empty" if value.is_none() => omit_empty = key == b"--omit-empty",
-                b"--include-root-refs" | b"--no-include-root-refs" if value.is_none() => {
-                    roots = key == b"--include-root-refs"
+                b"--omit-empty" | b"--no-omit-empty" => omit_empty = switch()?,
+                b"--include-root-refs" | b"--no-include-root-refs" => roots = switch()?,
+                b"--help-all" if value.is_none() => return Ok(None),
+                b"--no-count" | b"--no-start-after" | b"--no-exclude" | b"--no-sort" | b"--no-points-at" => {
+                    switch()?;
+                    match key {
+                        b"--no-count" => count = 0,
+                        b"--no-start-after" => start_after = None,
+                        b"--no-exclude" => exclude.clear(),
+                        b"--no-sort" => {
+                            sort_specs.clear();
+                            default_sort = false;
+                        }
+                        _ => points_start = tests.len(),
+                    }
                 }
-                b"-h" if value.is_none() => return Ok(None),
-                b"--no-sort" if value.is_none() => sort_specs.clear(),
                 b"--sort" => sort_specs.push(required()?),
                 b"--points-at" => tests.push((Test::Point, required()?)),
                 b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
@@ -124,20 +215,21 @@ impl<'a> Query<'a> {
                     let target = value.or_else(|| args.next_if(|v| !v.starts_with(b"-"))).unwrap_or(b"HEAD");
                     tests.push((test, target));
                 }
-                _ => return Err(Error::unsupported("for-each-ref option")),
+                _ => return Err(Error::unsupported("for-each-ref option").into()),
             }
         }
-        if start_after.is_some() {
-            if !patterns.is_empty() {
-                return Err(Error::invalid("cannot use --start-after with patterns"));
-            }
-            if !sort_specs.is_empty() {
-                return Err(Error::invalid("cannot use --start-after with custom sort options"));
-            }
+        let count =
+            usize::try_from(count).map_err(|_| ParseError::Usage(format!("invalid --count argument: `{count}'")))?;
+        if styles.len() > 1 {
+            return Err(ParseError::Usage("more than one quoting style?".into()));
         }
         // Help and --no-sort take effect before sort fields are validated.
-        let parse_format = || format::Format::parse(template, Some(colour.enabled()));
+        let parse_format = || format::Format::parse(template, Some(colour.enabled()), styles.first().copied());
         let format = format_first.then(parse_format).transpose()?;
+        // Git starts with a refname key; --no-sort removes it as well.
+        if start_after.is_some() && sort_specs.len() + usize::from(default_sort) > 1 {
+            return Err(Error::invalid("cannot use --start-after with custom sort options").into());
+        }
         let mut sorts = Vec::with_capacity(sort_specs.len());
         for spec in sort_specs {
             let reverse = spec.starts_with(b"-");
@@ -153,23 +245,16 @@ impl<'a> Query<'a> {
             }
             sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
         }
-        let mut format = match format {
+        let format = match format {
             Some(format) => format,
             None => parse_format()?,
         };
         let compile = |raw: &'a [u8]| (raw, Pattern::new(raw, true, ignore_case));
-        format.quote = styles.first().copied();
-        if styles.len() == 1
-            && matches!(format.quote, Some(Quote::Shell | Quote::Python | Quote::Tcl))
-            && format.atoms().any(|a| a.key == b"raw" && a.arg.is_empty())
-        {
-            return Err(Error::invalid("--format=raw cannot be used with --python, --shell, --tcl"));
-        }
         Ok(Some(Self {
             format,
             stdin,
             ignore_case,
-            conflicting_quotes: styles.len() > 1,
+            points_start,
             sorts,
             count,
             start_after,
@@ -186,7 +271,7 @@ impl<'a> Query<'a> {
 #[test]
 fn help_precedes_sort_validation() -> Result<()> {
     let args = [OsString::from("--sort=bogus"), OsString::from("-h")];
-    assert!(Query::parse(&args, Default::default(), true)?.is_none());
+    assert!(Query::parse(&args, Default::default(), true).map_err(ParseError::fatal)?.is_none());
     assert!(Query::parse(&args[..1], Default::default(), true).is_err());
     Ok(())
 }
@@ -195,17 +280,59 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list_command(ctx, args, "for-each-ref")
 }
 
+// Option text from Git's builtin/for-each-ref.c and ref-filter.h.
+const OPTIONS: &str = "
+    -s, --[no-]shell      quote placeholders suitably for shells
+    -p, --[no-]perl       quote placeholders suitably for perl
+    --[no-]python         quote placeholders suitably for python
+    --[no-]tcl            quote placeholders suitably for Tcl
+    --[no-]omit-empty     do not output a newline after empty formatted refs
+
+    --[no-]count <n>      show only <n> matched refs
+    --[no-]format <format>
+                          format to use for the output
+    --[no-]start-after <marker>
+                          start iteration after the provided marker
+    --[no-]color[=<when>] respect format colors
+    --[no-]exclude <pattern>
+                          exclude refs which match pattern
+    --[no-]sort <key>     field name to sort on
+    --[no-]points-at <object>
+                          print only refs which points at the given object
+    --merged <commit>     print only refs that are merged
+    --no-merged <commit>  print only refs that are not merged
+    --contains <commit>   print only refs which contain the commit
+    --no-contains <commit>
+                          print only refs which don't contain the commit
+    --[no-]ignore-case    sorting and filtering are case insensitive
+    --[no-]stdin          read reference patterns from stdin
+    --[no-]include-root-refs
+                          also include root refs
+";
+
+pub(super) fn usage(out: &mut dyn Write, name: &str) -> Result<ExitStatus> {
+    let synopsis = crate::help::reserved_usage(b"for-each-ref").ok_or_else(|| Error::invalid("missing ref usage"))?;
+    writeln!(out, "{}\n{OPTIONS}", synopsis.replacen("for-each-ref", name, 1)).map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
+}
+
 pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str) -> Result<ExitStatus> {
     let mut input = Vec::new();
-    let Some(mut query) = Query::parse(args, ctx.colour("ui")?.auto(), true)? else {
-        let usage = crate::help::reserved_usage(b"for-each-ref").ok_or_else(|| Error::invalid("missing ref usage"))?;
-        ctx.line(usage.replacen("for-each-ref", name, 1).as_bytes())?;
-        return Ok(ExitStatus::Success);
+    let mut query = match Query::parse(args, ctx.colour("ui")?.auto(), true) {
+        Ok(Some(query)) => query,
+        Ok(None) => return usage(ctx.out, name),
+        Err(ParseError::Fatal(error)) => return Err(error),
+        Err(ParseError::Option(message)) => {
+            eprintln!("error: {message}");
+            return Ok(ExitStatus::Usage);
+        }
+        Err(ParseError::Usage(message)) => {
+            let mut err = std::io::stderr().lock();
+            writeln!(err, "error: {message}").map_err(crate::output_error)?;
+            usage(&mut err, name)?;
+            return Ok(ExitStatus::Usage);
+        }
     };
-    if query.conflicting_quotes {
-        eprintln!("error: more than one quoting style?");
-        return Ok(ExitStatus::Usage);
-    }
     if query.stdin {
         if !query.patterns.is_empty() {
             return Err(Error::invalid("unknown arguments supplied with --stdin"));
@@ -216,15 +343,15 @@ pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str)
             let pattern = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
             query.patterns.push((pattern, Pattern::new(pattern, true, query.ignore_case)));
         }
-        if query.start_after.is_some() && !query.patterns.is_empty() {
-            return Err(Error::invalid("cannot use --start-after with patterns"));
-        }
+    }
+    if query.start_after.is_some() && !query.patterns.is_empty() {
+        return Err(Error::invalid("cannot use --start-after with patterns"));
     }
     dispatch(ctx, query, None)
 }
 
 pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, ctx.colour("tag")?, false)? else {
+    let Some(mut query) = Query::parse(args, ctx.colour("tag")?, false).map_err(ParseError::fatal)? else {
         return crate::help::usage(ctx.out, b"tag");
     };
     query.tags = Some(tags);
@@ -232,11 +359,11 @@ pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::L
 }
 
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    let Some(mut query) = Query::parse(args, opts.colour.clone(), false)? else {
+    let Some(mut query) = Query::parse(args, opts.colour.clone(), false).map_err(ParseError::fatal)? else {
         return crate::help::usage(ctx.out, b"branch");
     };
     if let Some(template) = opts.template() {
-        query.format = format::Format::parse(template, Some(opts.colour.enabled()))?;
+        query.format = format::Format::parse(template, Some(opts.colour.enabled()), None).map_err(ParseError::fatal)?;
     }
     dispatch(ctx, query, Some(opts))
 }
@@ -583,14 +710,19 @@ fn list<H: HashKind>(
     };
     let mut points = Vec::new();
     let mut tests = Vec::new();
-    for &(test, name) in &q.tests {
+    for (index, &(test, name)) in q.tests.iter().enumerate() {
         let result = if test == Test::Point {
             revision::resolve::<H>(ctx, name).map(|r| r.id)
         } else {
             ranges::commit(ctx, &store, name)
         };
         match result {
-            Ok(id) if test == Test::Point => points.push(id),
+            Ok(id) if test == Test::Point => {
+                // A reset clears the selection, not errors resolving earlier arguments.
+                if index >= q.points_start {
+                    points.push(id);
+                }
+            }
             Ok(id) => tests.push((test, id)),
             Err(e)
                 if matches!(test, Test::Merged | Test::Unmerged)
