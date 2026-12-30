@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
@@ -853,6 +854,18 @@ PROOFS = [
         ("read", INDEX_SECTIONS, "return Err(Failure::Mandatory);", "return Err(Failure::Truncated);", "postcondition not satisfied"),
         ("read", INDEX_SECTIONS, "data = rest;", "return Ok(rows);", "postcondition not satisfied"),
         ("read", INDEX_SECTIONS, "    Ok(rows)\n}", "    Ok(Vec::new())\n}", "postcondition not satisfied"),
+    ]),
+    ("F37", "verus", "compat/verify/fori_rank.rs", set(), [
+        ("count", INDEX_RANK, "let mut n = 0;", "let mut n = 1;", "invariant not satisfied before loop"),
+        ("count", INDEX_RANK, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),
+        ("count", INDEX_RANK, "while i < words.len()", "while i <= words.len()", "assertion failed"),
+        ("count", INDEX_RANK, "n += words[i]", "n = words[i]", "invariant not satisfied at end of loop body"),
+        ("count", INDEX_RANK, "words[i].count_ones()", "(words[i] >> 1).count_ones()", "invariant not satisfied at end of loop body"),
+        ("count", INDEX_RANK, "words[i].count_ones()", "(words[i] as u32).count_ones()", "invariant not satisfied at end of loop body"),
+        ("count", INDEX_RANK, "words[i].count_ones() as usize", "(words[i] != 0) as usize", "invariant not satisfied at end of loop body"),
+        ("count", INDEX_RANK, "words[i].count_ones()", "words[0].count_ones()", "invariant not satisfied at end of loop body"),
+        ("count", INDEX_RANK, "i += 1;", "return n;", "postcondition not satisfied"),
+        ("count", INDEX_RANK, "    n\n}", "    words.len()\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
