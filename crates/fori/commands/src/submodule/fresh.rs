@@ -4,7 +4,7 @@ use super::{mapping, url};
 use crate::effects::{bootstrap, claim, gitlink};
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, Standalone, clone, rev_parse, revision, stage, switch, transfer};
-use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
+use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result};
 use fori_repo::{Config, Repository};
 use std::{
     ffi::{OsStr, OsString},
@@ -938,41 +938,14 @@ impl<H: HashKind> Fresh<H> {
     }
 }
 
-pub(super) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut filter = None;
-    let (mut path, mut name, mut raw, mut quiet) = (None, None, None, false);
-    let mut args = args.iter().map(|a| a.as_bytes());
-    while let Some(arg) = args.next() {
-        match arg {
-            b"--path" => path = args.next(),
-            b"--filter" => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                filter = Some(crate::transfer::receive::blob_filter(value)?);
-            }
-            a if a.starts_with(b"--filter=") => filter = Some(crate::transfer::receive::blob_filter(&a[9..])?),
-            b"--name" => name = args.next(),
-            b"--url" => raw = args.next(),
-            b"--quiet" | b"-q" => quiet = true,
-            // Fresh targets are empty and a full local clone fetches all branches.
-            b"--require-init" | b"--no-single-branch" => (),
-            _ => return Err(Error::unsupported("submodule helper clone option")),
-        }
-    }
-    let (Some(path), Some(name), Some(raw)) = (path, name, raw) else {
-        return Err(Error::unsupported("submodule helper clone arguments"));
-    };
-    match ctx.repo.layout.format {
-        Format::Sha1 => helper_clone::<Sha1>(ctx, path, name, raw, quiet, filter),
-        Format::Sha256 => helper_clone::<Sha256>(ctx, path, name, raw, quiet, filter),
-    }
-}
-fn helper_clone<H: HashKind>(
+pub(super) fn helper_clone<H: HashKind>(
     ctx: &mut Context<'_>,
     path: &[u8],
     name: &[u8],
     raw: &[u8],
     quiet: bool,
-    filter: Option<fori_net::protocol::BlobFilter>,
+    policy: clone::modules::Policy,
+    references: &clone::modules::References,
 ) -> Result<ExitStatus> {
     let (base, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
     let cfg = mapping::load(ctx, &base)?;
@@ -995,14 +968,15 @@ fn helper_clone<H: HashKind>(
         .get(path, 0)?
         .filter(|e| e.mode == 0o160000)
         .ok_or_else(|| Error::invalid("missing gitlink"))?;
+    references.check(ctx, policy)?;
     let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
     plan.install(
         ctx,
         &mut super::status::Listing { quiet, ..Default::default() },
         false,
         &ctx.cwd.clone(),
-        clone::modules::Policy { filter, ..Default::default() },
-        &Default::default(),
+        policy,
+        references,
     )?;
     Ok(ExitStatus::Success)
 }

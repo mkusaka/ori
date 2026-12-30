@@ -1111,6 +1111,7 @@ fn create<H: HashKind>(
         jobs: opts.jobs,
         depth: opts.shallow_submodules.then_some(std::num::NonZeroU32::MIN),
         remote: opts.remote_submodules,
+        progress: false,
         single: opts.single,
         refs: opts.init.refs,
         filter: opts.filter.filter(|_| also_filter),

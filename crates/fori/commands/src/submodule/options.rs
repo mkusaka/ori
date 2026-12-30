@@ -176,6 +176,22 @@ pub(super) fn integer(label: &str, value: &[u8]) -> Option<i32> {
     None
 }
 
+pub(super) fn filter(current: &mut Option<fori_net::protocol::BlobFilter>, value: Option<&[u8]>) -> Result<()> {
+    let Some(value) = value else {
+        *current = None;
+        return Ok(());
+    };
+    if value == b"auto" {
+        return Err(Error::invalid("'auto' filter not supported by this command"));
+    }
+    let next = crate::transfer::receive::blob_filter(value)?;
+    *current = Some(match *current {
+        Some(previous) => previous.combine(next)?,
+        None => next,
+    });
+    Ok(())
+}
+
 pub(super) fn refs(value: &[u8]) -> Result<fori_repo::RefStorage> {
     crate::init::storage(value).map_err(|err| {
         if matches!(err.reason(), fori_core::Reason::Invalid(_)) {

@@ -107,6 +107,7 @@ pub(crate) struct Policy {
     pub(crate) jobs: Option<usize>,
     pub(crate) depth: Option<std::num::NonZeroU32>,
     pub(crate) remote: bool,
+    pub(crate) progress: bool,
     pub(crate) single: bool,
     pub(crate) refs: Option<fori_repo::RefStorage>,
     pub(crate) filter: Option<fori_net::protocol::BlobFilter>,
@@ -501,6 +502,9 @@ fn install<'a, H: HashKind>(
     args.extend([OsString::from("--no-checkout"), "--separate-git-dir".into(), admin.clone().into()]);
     if quiet {
         args.push("-q".into());
+    }
+    if policy.progress {
+        args.push("--progress".into());
     }
     if let Some(depth) = policy.depth {
         args.push(format!("--depth={depth}").into());

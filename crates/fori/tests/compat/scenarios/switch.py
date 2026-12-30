@@ -7619,6 +7619,95 @@ def module_recursive_prefix(r):
         assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
+def module_clone_arguments(r):
+    seed(r)
+    before = r.setup('ls-files', '--stage')
+    for args in [(), ('-h',), ('--help-all',), ('-qh',), ('-path',), ('--pr',), ('--ref',), ('--ref-s',),
+                 ('--unknown',), ('--no-url=bad',), ('--no-depth=2',), ('--depth=bad', '--no-depth'),
+                 ('--depth=2g',), ('--quiet=yes',), ('--prefix',), ('--path', 'sub', '--url=x', '--no-path'),
+                 ('--name=x', '--url=x', '--path='), ('--ref-format=bad', '--object-storage-format=bad'),
+                 ('--object-storage-format=bad',), ('--ref-storage-format=bad', '--no-ref-format'),
+                 ('--filter=auto',), ('--filter=invalid',), ('--filter=blob:none', '--no-filter'),
+                 ('operand', '--depth=bad'), ('--end-of-options', '--bad'), ('--', '--bad')]:
+        yield step('submodule--helper', 'clone', *args)
+    assert not (r.root/'.git/modules').exists() and r.setup('ls-files', '--stage') == before
+
+
+def module_clone_policy(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'extra', 'HEAD~')
+    source = r.base/'child'
+    pin = r.setup('rev-parse', ':sub')
+    for label, args in [
+            ('shallow', ('--ref-storage-format=bad', '--ref-format=reftable', '--depth=1')),
+            ('all', ('--single-branch', '--depth', '1', '--no-single-branch')),
+            ('single', ('--depth=1', '--no-depth', '--single-branch', '--object-storage-format=files')),
+            ('borrow', ('--reference=missing', '--no-reference', '--reference', '../child', '--no-dissociate')),
+            ('copy', ('--reference=' + str(source), '--dissociate', '--depth=-1'))]:
+        dest = '../' + label
+        r.setup('clone', '-q', r.root.as_uri(), dest)
+        (r.base/label/'inside').mkdir()
+        yield step('-C', dest + '/inside', '-c', 'protocol.file.allow=always', 'submodule--helper', 'clone', '-qq',
+                   '--path=wrong', '--pa=sub', '--name=sub', '--url=' + source.as_uri(), '--prefix=ignored/',
+                   '--progress', '--no-progress', '--require-init', *args)
+        admin = r.base/label/'.git/modules/sub'
+        child = ('-C', dest + '/sub')
+        assert (r.base/label/'sub/.git').is_file() and not (r.base/label/'sub/a').exists()
+        assert not (admin/'index').exists() and r.setup(*child, 'rev-parse', 'HEAD') == pin
+        assert (admin/'shallow').exists() == (label in ('shallow', 'all'))
+        assert bool(r.setup(*child, 'for-each-ref', 'refs/remotes/origin/extra')) == (label not in ('single', 'shallow'))
+        if label == 'shallow':
+            assert r.setup(*child, 'rev-parse', '--show-ref-format') == b'reftable\n'
+        alternate = admin/'objects/info/alternates'
+        assert alternate.exists() == (label == 'borrow')
+        if alternate.exists():
+            assert alternate.read_text().splitlines() == [str(source/'.git/objects')]
+        r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_clone_progress(r):
+    from .transfer import fetch_packets
+    registered_child(r)
+    for label, command in [
+            ('forced', ('submodule', 'update', '--init', '--quiet', '--progress', 'sub')),
+            ('cancel', ('submodule--helper', 'update', '--init', '--progress', '--no-progress', 'sub')),
+            ('direct', ('submodule--helper', 'clone', '--quiet', '--progress', '--path=sub', '--name=sub',
+                        '--url', (r.base/'child').as_uri()))]:
+        dest = '../' + label
+        r.setup('clone', '-q', r.root.as_uri(), dest)
+        packets = yield from fetch_packets(r, '-C', dest, '-c', 'protocol.version=2',
+                                           '-c', 'protocol.file.allow=always', *command)
+        assert b'> want ' in packets
+        assert (b'> no-progress' in packets) == (label == 'cancel')
+        assert (r.base/label/'sub/a').exists() == (label != 'direct')
+        r.setup('-C', dest + '/sub', 'fsck', '--full', '--strict')
+
+
+def module_helper_filters(r):
+    registered_child(r)
+    filters = ('--filter=blob:none', '--filter', 'blob:limit=2k')
+    for label, command in [
+            ('clone-filter', ('submodule--helper', 'clone', '--path=sub', '--name=sub',
+                              '--url', (r.base/'child').as_uri(), *filters)),
+            ('update-filter', ('submodule--helper', 'update', '--init', *filters, 'sub')),
+            ('cancel', ('submodule--helper', 'update', '--init', *filters, '--no-filter', 'sub')),
+            ('wrapper', ('submodule', 'update', '--init', *filters, 'sub'))]:
+        dest = '../' + label
+        r.setup('clone', '-q', r.root.as_uri(), dest)
+        yield step('-C', dest, '-c', 'protocol.file.allow=always', *command)
+        child = ('-C', dest + '/sub')
+        key = [*child, 'config', 'remote.origin.partialclonefilter']
+        if label == 'cancel':
+            assert r.call(r.git, key)[0] == 1
+        else:
+            expected = b'blob:limit=2048\n' if label == 'wrapper' else b'combine:blob:none+blob:limit=2k\n'
+            assert r.setup(*key) == expected
+        assert (r.base/label/'sub/a').exists() == (label != 'clone-filter')
+        r.setup(*child, 'fsck', '--full', '--strict')
+    yield step('submodule', 'update', '--progress', 'sub')
+    yield step('submodule--helper', 'update', '--progress', '--no-progress', '--progress', 'sub')
+
+
 def module_helper_clone_options(r):
     registered_child(r)
     r.setup('clone', '-q', '../repo', '../copy')
@@ -8336,6 +8425,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.helper-rejections': module_helper_rejections,
          'submodule.helper-options': module_helper_options,
          'submodule.helper-clone-options': module_helper_clone_options,
+         'submodule.clone-arguments': module_clone_arguments,
+         'submodule.clone-policy': module_clone_policy,
+         'submodule.clone-progress': module_clone_progress,
+         'submodule.helper-filters': module_helper_filters,
          'submodule.remote-clone': module_remote_clone,
          'submodule.require-init': module_require_init,
          'submodule.require-clone': module_require_clone,

@@ -7,6 +7,7 @@ pub(crate) mod deinit;
 mod edit;
 mod foreach;
 mod fresh;
+mod helper_clone;
 pub(crate) use fresh::Checkout as InitialCheckout;
 mod mapping;
 mod options;
@@ -121,7 +122,7 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     if let [action, rest @ ..] = args
         && action == "clone"
     {
-        return fresh::helper(ctx, rest);
+        return helper_clone::run(ctx, rest);
     }
     if let [action, rest @ ..] = args
         && action == "update"

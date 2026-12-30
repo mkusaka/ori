@@ -122,7 +122,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--recommend-shallow" | b"--no-recommend-shallow" => opts.ignore_shallow = arg == "--no-recommend-shallow",
             b"--dissociate" => opts.references.dissociate = true,
             [b'-', b'j', n @ ..] if !n.is_empty() => jobs = Some(("switch `j'", n)),
-            b"--progress" => return Err(Error::unsupported("submodule update option")),
+            b"--progress" => opts.clone.progress = true,
             b"--remote" => opts.remote = true,
             b"--no-fetch" | b"-N" => opts.no_fetch = true,
             a => {
@@ -161,7 +161,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
         let Some(n) = integer(label, value) else { return Ok(ExitStatus::Usage) };
         opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
     }
-    opts.clone.filter = filter.map(crate::transfer::receive::blob_filter).transpose()?;
+    super::options::filter(&mut opts.clone.filter, filter)?;
     finish(ctx, opts, iter.as_slice(), refs, storage)
 }
 
@@ -230,7 +230,7 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let mut opts = Options::default();
     let mut paths = Vec::new();
     let (mut refs, mut storage, mut jobs, mut depth) = (None, b"files".as_slice(), None, 0);
-    let (mut progress, mut require_init) = (false, false);
+    let mut require_init = false;
     loop {
         if flags.path_typo(&typos) {
             return Ok(ExitStatus::Usage);
@@ -358,10 +358,8 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             b"recommend-shallow" => opts.ignore_shallow = !on,
             b"quiet" => opts.quiet = on,
             b"single-branch" => opts.single = Some(on),
-            b"filter" if !on => opts.clone.filter = None,
-            b"filter" if opts.clone.filter.is_some() => return Err(Error::unsupported("multiple submodule filters")),
-            b"filter" => opts.clone.filter = Some(crate::transfer::receive::blob_filter(value)?),
-            b"progress" => progress = on,
+            b"filter" => super::options::filter(&mut opts.clone.filter, on.then_some(value))?,
+            b"progress" => opts.clone.progress = on,
             b"require-init" => require_init = on,
             b"super-prefix" => opts.super_prefix = value.to_vec(),
             _ => return Err(Error::unsupported("submodule update option")),
@@ -373,9 +371,6 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     // All fresh and retained clones already require an empty destination.
     // Apply the implication after parsing, independently of --no-init.
     opts.init |= require_init;
-    if progress {
-        return Err(Error::unsupported("submodule update option"));
-    }
     if let Some(n) = jobs {
         opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
     }
