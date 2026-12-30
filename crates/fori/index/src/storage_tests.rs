@@ -195,6 +195,33 @@ fn extension_dispatch_keeps_the_first_payload_and_skips_only_optional_tags() -> 
 }
 
 #[test]
+fn monitor_selection_uses_first_payloads_even_when_the_link_follows() -> Result<()> {
+    use fori_core::{Reason, Sha256};
+
+    let mut valid = Vec::new();
+    bitmap::Monitor::baseline(b"first", 0)?.write(&mut valid, &[])?;
+    let invalid = b"FSMN\0\0\0\x01!";
+    let plain = parse::<Sha256>(&[valid.as_slice(), invalid].concat())?;
+    assert_eq!(plain.monitor.as_ref().ok_or_else(bad)?.token, b"first");
+
+    let mut data = invalid.to_vec();
+    data.extend_from_slice(&valid);
+    assert!(matches!(parse::<Sha256>(&data), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+
+    // A later link defers the first monitor, rather than falling back to the second.
+    let short = b"link\0\0\0\x14abcdefghijklmnopqrst";
+    let mut link = b"link\0\0\0\x20".to_vec();
+    link.extend_from_slice(&[1; Sha256::LEN]);
+    let split = parse::<Sha256>(&[data.as_slice(), &link, short].concat())?;
+    assert!(split.monitor.is_none());
+    assert_eq!(split.extension(b"FSMN"), Some(b"!".as_slice()));
+    assert_eq!(split.extension(b"link"), Some(&link[8..]));
+    let malformed = [data.as_slice(), short, &link].concat();
+    assert!(matches!(parse::<Sha256>(&malformed), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    Ok(())
+}
+
+#[test]
 fn extension_payloads_stop_before_the_trailer_and_split_monitors_wait() -> Result<()> {
     use fori_core::{Reason, Sha256};
 

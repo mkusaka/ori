@@ -1010,7 +1010,8 @@ entries. Other tags leave the list unchanged and are accepted exactly when
 the first byte is ASCII `A` through `Z`. In particular an unknown mandatory
 tag cannot silently disable split or sparse handling.
 
-`Index::extension` calls `first`. The scan terminates and returns the earliest
+`Index::extension` calls `first` through F81's `metadata::get`. The scan
+terminates and returns the earliest
 row matching all four bytes, or `None` exactly when there is no match. The
 harness composes two payload splits with two records of the same known tag:
 even an empty first payload wins. This describes the existing lookup policy,
@@ -2034,6 +2035,29 @@ This checks the production components in sequence with the harness field
 readers, not the `Layout::read` validation closure or `Index::decode` as a
 whole. It does not imply that framing alone makes an index valid, verify
 payload contents or authenticate the stored checksum.
+
+### F81 — extension payload selection and monitor admission
+
+`Index::extension` uses `index/src/metadata.rs::get` to return a checked
+slice of the original image for the first matching tag. Missing tags and
+out-of-bounds first ranges yield `None`; lookup does not fall through to a
+later duplicate. `Index::decode` calls `metadata::monitor` to apply F29's
+policy to the selected `link` and `sdir` before parsing a monitor.
+
+`compat/verify/fori_metadata.rs` runs `envelope::read` and
+`envelope::finish` and proves by induction that, for any known tag, the
+selected bytes equal the first matching payload in the serialized extension
+suffix. This holds across ignored optional records and repeated tags,
+including an empty first payload. The proof assumes the consumed row length
+and the unnamed and sparse flags are supplied correctly.
+
+For a successfully framed suffix, absent required markers take precedence
+over nonempty sparse metadata, which in turn takes precedence over a short
+link. An admitted split index returns no monitor to parse, even if `FSMN`
+precedes `link`. An admitted plain index selects exactly the first `FSMN`,
+if present. This checks selection, not parsing that payload (F62), validating
+the linked base, or applying dirty bits after expansion. It describes this
+reader's policy, not another reader's behavior on duplicate extensions.
 
 ## Properties
 

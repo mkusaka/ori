@@ -139,6 +139,7 @@ INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_ENVELOPE = "crates/fori/index/src/envelope.rs"
+INDEX_METADATA = "crates/fori/index/src/metadata.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
@@ -1636,6 +1637,22 @@ PROOFS = [
         ("finish", INDEX_ENVELOPE, "sections::read(rest, body)?", "sections::read(&[], body)?", "postcondition not satisfied"),
         ("finish", INDEX_ENVELOPE, "sections::read(rest, body)?", "sections::read(rest, body).unwrap_or(Vec::new())", "postcondition not satisfied"),
         ("finish", INDEX_ENVELOPE, "Ok((end, extensions))", "Ok((end, Vec::new()))", "postcondition not satisfied"),
+    ]),
+    ("F81", "verus", "compat/verify/fori_metadata.rs", set(), [
+        ("get", INDEX_METADATA, "dispatch::first(rows, tag)?", "dispatch::first(&[], tag)?", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "bytes.get(ext.payload.start..ext.payload.end)", "bytes.get(0..ext.payload.end)", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "bytes.get(ext.payload.start..ext.payload.end)", "bytes.get(ext.payload.start..bytes.len())", "postcondition not satisfied"),
+        ("get", INDEX_METADATA, "bytes.get(ext.payload.start..ext.payload.end)", "bytes.get(ext.payload.end..ext.payload.end)", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "get(bytes, rows, &[0x6c, 0x69, 0x6e, 0x6b])", 'get(bytes, rows, &[0x4c, 0x49, 0x4e, 0x4b])', "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "get(bytes, rows, &[0x73, 0x64, 0x69, 0x72])", "link", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "extension::admit(unnamed, sparse, link, marker, width)?", "extension::admit(false, sparse, link, marker, width)?", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "extension::admit(unnamed, sparse, link, marker, width)?", "extension::admit(unnamed, false, link, marker, width)?", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "extension::admit(unnamed, sparse, link, marker, width)?", "extension::admit(unnamed, sparse, marker, link, width)?", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "extension::admit(unnamed, sparse, link, marker, width)?", "extension::admit(unnamed, sparse, link, marker, 20)?", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "if extension::admit", "if !extension::admit", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(link)\n", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))\n", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

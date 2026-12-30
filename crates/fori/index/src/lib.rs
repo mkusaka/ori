@@ -20,6 +20,7 @@ pub use image::{Image, MonitorView, Slot};
 mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};
+mod metadata;
 mod offsets;
 mod plain;
 mod rewrite;
@@ -111,22 +112,14 @@ impl<H: HashKind> Index<H> {
             sections::Failure::Truncated => bad(),
             sections::Failure::Mandatory => Error::unsupported("mandatory index extension"),
         })?;
-        let mut index = Self { bytes, version, end, checksum, layout, extensions, monitor: None };
-        let plain = extension::admit(
-            index.layout.unnamed,
-            index.layout.sparse,
-            index.extension(b"link"),
-            index.extension(b"sdir"),
-            H::LEN,
-        )
-        .map_err(|failure| match failure {
-            extension::Failure::Invalid => bad(),
-            extension::Failure::SparsePayload => Error::unsupported("sparse directory extension payload"),
-        })?;
-        if plain && let Some(data) = index.extension(b"FSMN") {
-            index.monitor = Some(bitmap::Monitor::parse(data, count)?);
-        }
-        Ok(index)
+        let monitor = metadata::monitor(&bytes, &extensions, layout.unnamed, layout.sparse, H::LEN)
+            .map_err(|failure| match failure {
+                extension::Failure::Invalid => bad(),
+                extension::Failure::SparsePayload => Error::unsupported("sparse directory extension payload"),
+            })?
+            .map(|data| bitmap::Monitor::parse(data, count))
+            .transpose()?;
+        Ok(Self { bytes, version, end, checksum, layout, extensions, monitor })
     }
     pub fn len(&self) -> usize {
         self.layout.rows.len()
@@ -155,8 +148,7 @@ impl<H: HashKind> Index<H> {
         self.version
     }
     pub fn extension(&self, tag: &[u8; 4]) -> Option<&[u8]> {
-        let ext = dispatch::first(&self.extensions, tag)?;
-        self.bytes.get(ext.payload.clone())
+        metadata::get(&self.bytes, &self.extensions, tag)
     }
     pub fn cursor(&self) -> Cursor<'_, H> {
         Cursor { index: self, position: 0 }
