@@ -102,8 +102,8 @@ odb/src/produce/open/catalog/index.rs TempFile::new
 odb/src/produce/open/catalog/tests.rs TempFile::new*2 fs::create_dir*4 fs::remove_dir_all*2
 odb/src/receive.rs file.write_all*2
 odb/src/receive/mutations.rs TempFile::new*4
-odb/src/receive/publish.rs .persist*2 .persist_new File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*5 temp.write_all*2
-odb/src/receive/stages.rs TempFile::new*2 fs::create_dir
+odb/src/receive/publish.rs .persist*2 .persist_new .release_private*3 File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*5 temp.write_all*2
+odb/src/receive/stages.rs .release_private TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir import:utimensat linkat utimensat
 odb/src/write/private.rs import:unlinkat unlinkat

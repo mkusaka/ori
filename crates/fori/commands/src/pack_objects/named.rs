@@ -85,15 +85,13 @@ pub(super) fn write<H: HashKind>(
             if !rest.is_empty() && maps.take().is_some() && !plan.quiet_bitmap {
                 eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
             }
-            file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
             let mut name = prefix.to_owned();
             name.push(format!("-{checksum}.pack"));
             let path = ctx.cwd.join(name);
             let sidecar = path.with_extension("bitmap");
             let prior = if maps.is_some() { Stamp::get(&sidecar)? } else { None };
             options.pack_path = Some(path.clone());
-            store.receive_pack(file.file(), &options)?;
-            file.discard()?;
+            store.receive_spooled_pack(file, &options)?;
             if let Some(cruft) = &selection.cruft {
                 let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
                 let start = selection.ids.len() - remaining.len();

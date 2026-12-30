@@ -1392,12 +1392,11 @@ fn install_loose_batch<H: HashKind>(
     {
         return Ok(None);
     }
-    file.file_mut().rewind().map_err(|e| Error::io("rewind pack", &dir, e))?;
     options.pack_path = Some(match archive {
         Some(prefix) => filtered::output(prefix, checksum),
         None => dir.join(format!("loose-{checksum}.pack")),
     });
-    let result = store.receive_pack(file.file(), &options)?;
+    let result = store.receive_spooled_pack(file, &options)?;
     if result.checksum != checksum || result.count as usize != ids.len() {
         return Err(Error::corrupt("unexpected replacement pack"));
     }

@@ -1951,6 +1951,62 @@ def index_promise(r):
         check(marker.read_bytes() == b'original\n' and index.exists(), 'incomplete promised pack')
 
 
+@case('draft-pack')
+@case('draft-keep')
+@case('draft-promisor')
+@case('draft-rev')
+@case('draft-idx')
+@case('draft-before-idx')
+def pack_draft(r):
+    oid = r.git('hash-object -w --stdin', b'private pack draft')
+    data = r.run('pack-objects --stdout', oid + b'\n')
+    data.check_returncode()
+    digest = data.stdout[-len(oid) // 2:].hex()
+    stem = r.packs / ('pack-' + digest)
+    before_index = r.name == 'draft-before-idx'
+    suffix = '.pack' if before_index else '.' + r.name.removeprefix('draft-')
+    cmd = 'index-pack --stdin --rev-index --keep=protect --promisor=origin'
+    peer = {}
+
+    def image(path):
+        return path.stat().st_ino, path.read_bytes()
+
+    def replace():
+        public = stem.with_suffix(suffix)
+        if r.exe == GIT:
+            # Git creates its markers directly and has no matching private draft.
+            path = r.packs / 'peer-draft'
+        else:
+            drafts = r.packs.glob('tmp_fori_*')
+            if before_index:
+                path, = [p for p in drafts if p.read_bytes().startswith(b'\xfftOc')]
+            else:
+                path, = [p for p in drafts if p.samefile(public)]
+            if suffix != '.keep':
+                peer[public] = image(public)
+        # Do not publish a substituted index or remove an identical peer inode.
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(b'peer' if before_index else public.read_bytes())
+        tmp.replace(path)
+        peer[path] = image(path)
+
+    point = 'after-link ' + ('.idx' if r.exe == GIT else suffix)
+    receipt = b'keep\t' + digest.encode() + b'\n'
+    status = r.overlap(cmd, point, 'branch peer', pause_candidate=True, stdin=data.stdout, receipt=replace,
+                       success=(r.exe == GIT, True), expected_stdout=receipt if r.exe == GIT else b'')
+    check(status == (0 if r.exe == GIT else 128, 0), status)
+    check(all(image(p) == prior for p, prior in peer.items()), 'replaced draft or published file lost')
+    if r.exe != GIT:
+        check(stem.with_suffix('.idx').exists() == (suffix == '.idx'), 'published past cleanup failure')
+        retry = r.run(cmd, data.stdout, r.exe)
+        check(not retry.returncode and retry.stdout == receipt, retry)
+        check(all(image(p) == prior for p, prior in peer.items()), 'retry changed peer receipt')
+    check(stem.with_suffix('.keep').read_bytes() == b'protect\n', 'missing final keep')
+    check(stem.with_suffix('.promisor').read_bytes() == b'origin\n', 'missing final marker')
+    check(r.oid('peer') == r.b, 'lost peer branch')
+    r.git(['verify-pack', stem.with_suffix('.idx')])
+
+
 @case('promisor-after-index')
 @case('promisor-after-pack')
 @case('promisor-source-marker')
