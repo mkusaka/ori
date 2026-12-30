@@ -390,7 +390,7 @@ fn record<H: HashKind>(
         let revert = refs.resolve(RefName::new(b"REVERT_HEAD")?)?.id;
         match (pick, revert) {
             (Some(id), None) => Some(state::Replay::Pick(id)),
-            (None, Some(_)) => Some(state::Replay::Revert),
+            (None, Some(id)) => Some(state::Replay::Revert(id)),
             (None, None) if !pending => None,
             _ => return Err(Error::unsupported("in-progress operation")),
         }
@@ -416,6 +416,7 @@ fn record<H: HashKind>(
     {
         return Err(Error::unsupported("partial or rewritten replay commit"));
     }
+    let commit_state = state::CommitState::capture(ctx, &*refs, merge, replay)?;
     let objects = ctx.objects::<H>()?;
     let rewrite = if opts.amend && !opts.skip_rewrite_hook {
         Some(crate::notes::rewrite::Rewrite::prepare(ctx, &*refs, &objects, "notes.rewrite.amend")?)
@@ -794,7 +795,7 @@ fn record<H: HashKind>(
     {
         return Err(Error::invalid("MERGE_HEAD changed during commit"));
     }
-    state::commit(ctx, &*refs, edit, &committer, candidate.lock, replay)?;
+    state::commit(ctx, &*refs, edit, &committer, candidate.lock, commit_state)?;
     // The temporary partial-commit index is only for pre-publication hooks.
     drop(temporary);
     if rerere {

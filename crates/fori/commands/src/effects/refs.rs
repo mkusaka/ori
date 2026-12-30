@@ -336,7 +336,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         refs.prepare(self.transaction())
     }
 
-    fn apply<S: FnOnce() -> Result<()>>(
+    pub(super) fn apply<S: FnOnce() -> Result<()>>(
         mut self,
         refs: &dyn RefStore<H>,
         between: impl FnOnce() -> Result<()>,
@@ -608,8 +608,27 @@ pub(crate) fn try_publish_as<H: HashKind>(
     edits: &[Edit<'_, H>],
     committer: &[u8],
 ) -> Result<Result<()>> {
+    try_publish_checked(ctx, refs, edits, committer, || Ok(()))
+}
+
+fn try_publish_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    committer: &[u8],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Result<()>> {
     let mut proposal = Move::checked(ctx, edits, committer, log_policy(ctx)?)?;
-    let result = proposal.prepare(refs).and_then(PreparedUpdate::commit);
+    let result = match proposal.prepare(refs) {
+        Ok(prepared) => {
+            if let Err(error) = check() {
+                prepared.abort();
+                return Err(error);
+            }
+            prepared.commit()
+        }
+        Err(error) => Err(error),
+    };
     if proposal.hook.veto {
         result?;
         return Err(Error::invalid("ref update vetoed"));
@@ -625,6 +644,15 @@ pub(crate) fn cleanup_auto_merge<H: HashKind>(
     refs: &dyn RefStore<H>,
     committer: &[u8],
 ) -> Result<()> {
+    cleanup_auto_merge_checked(ctx, refs, committer, || Ok(())).map(|_| ())
+}
+
+pub(super) fn cleanup_auto_merge_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    committer: &[u8],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let edits = [Edit {
         name: RefName::new(b"AUTO_MERGE")?,
         expected: Expected::Any,
@@ -633,10 +661,9 @@ pub(crate) fn cleanup_auto_merge<H: HashKind>(
         message: b"",
     }];
     // A refused cleanup is optional; a failed filesystem operation is not.
-    if let Err(error) = try_publish_as(ctx, refs, &edits, committer)?
-        && matches!(error.reason(), fori_core::Reason::Io { .. })
-    {
-        return Err(error);
+    match try_publish_checked(ctx, refs, &edits, committer, check)? {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => Err(error),
+        Err(_) => Ok(false),
     }
-    Ok(())
 }

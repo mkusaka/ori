@@ -51,6 +51,13 @@ impl Stamp {
 
 /// Lock the complete set before the first unlink. Never delete a newly arrived marker.
 pub(super) fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+    remove_checked(files, || Ok(()))
+}
+
+pub(in crate::effects) fn remove_checked(
+    files: impl IntoIterator<Item = PathBuf>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut held = Vec::new();
     for file in files {
         let stat = match statat(CWD, &file, AtFlags::SYMLINK_NOFOLLOW) {
@@ -69,10 +76,14 @@ pub(super) fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
         guard.check(CWD, lock.path()).map_err(|e| Error::io("verify lock", lock.path(), e))?;
         original.check(CWD, file).map_err(|e| Error::io("verify marker", file, e))
     };
+    verify()?;
     held.iter().try_for_each(check)?;
     for entry in &held {
         check(entry)?;
         fs::remove_file(&entry.0).map_err(|e| Error::io("remove", &entry.0, e))?;
+    }
+    for (_, _, lock, _) in held {
+        lock.unlock()?;
     }
     Ok(())
 }
