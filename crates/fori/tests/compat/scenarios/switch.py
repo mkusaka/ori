@@ -3837,6 +3837,53 @@ def worktree_add_invalid_names(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_add_branch_peer(r, action):
+    seed(r)
+    first = r.setup('rev-parse', 'HEAD').strip()
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    if action == 'reset':
+        r.setup('branch', 'topic', 'HEAD^')
+    r.env['PEER_GIT'] = r.git
+    r.env['PEER_ACTION'] = action
+    r.env['RECEIPT'] = str(r.root / 'receipt')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+topic=no
+while read old new name; do
+    test "$name" != refs/heads/topic || topic=yes
+done
+test "$1" = committed && test "$topic" = yes && test ! -f "$RECEIPT" || exit 0
+case "$PEER_ACTION" in
+    take|force|reset) set -- worktree add -q ../other topic ;;
+    current) set -- switch -q topic ;;
+    delete) set -- update-ref -d refs/heads/topic ;;
+    move) set -- update-ref refs/heads/topic HEAD^ ;;
+esac
+"$PEER_GIT" -c core.hooksPath=/dev/null "$@" && echo ok >"$RECEIPT"
+''').chmod(0o755)
+    r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho "$2" >seen\n').chmod(0o755)
+    options = ['-B' if action == 'reset' else '-b', 'topic']
+    if action == 'force':
+        options.append('--force')
+    if action == 'delete':
+        options.append('--no-checkout')
+    if action == 'current':
+        options = []  # Infer the new branch name from the directory.
+    yield step('worktree', 'add', '-q', *options, '../topic')
+    assert (r.root / 'receipt').read_bytes() == b'ok\n'
+    root = r.base / 'topic'
+    if action in ('force', 'move'):
+        tip = r.setup('rev-parse', 'refs/heads/topic').strip()
+        assert (root / 'seen').read_bytes() == tip + b'\n'
+        if action == 'move':
+            assert tip == first and (root / 'a').read_bytes() == b'first\n'
+    else:
+        assert not root.exists() and not (r.root / '.git/worktrees/topic').exists()
+    if action in ('take', 'force', 'reset'):
+        assert r.setup('-C', '../other', 'symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_add_branch_errors(r):
     seed(r)
     r.setup('branch', 'taken')
@@ -5792,6 +5839,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-literal-registration': worktree_add_literal_registration,
          'worktree.add-invalid-names': worktree_add_invalid_names,
          'worktree.add-branch-errors': worktree_add_branch_errors,
+         **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
+            for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,
          'worktree.add-tracking': worktree_add_tracking, 'worktree.add-clusters': worktree_add_clusters,
          'worktree.add-force-reset': worktree_add_force_reset, 'worktree.add-usage': worktree_add_usage,

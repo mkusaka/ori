@@ -197,8 +197,18 @@ pub(super) fn check_branch<H: HashKind>(
     branch: &[u8],
     include_current: bool,
 ) -> Result<()> {
-    for wt in registrations(ctx)? {
-        if wt.bare || (!include_current && wt.dir == ctx.repo.layout.git_dir) {
+    let skip = (!include_current).then_some(ctx.repo.layout.git_dir.as_path());
+    check_branch_in(store, branch, &registrations(ctx)?, skip)
+}
+
+fn check_branch_in<H: HashKind>(
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+    trees: &[Registration],
+    skip: Option<&Path>,
+) -> Result<()> {
+    for wt in trees {
+        if wt.bare || skip == Some(wt.dir.as_path()) {
             continue;
         }
         let mut occupied = store.resolve(RefName::new(&wt.head)?)?.name == branch;

@@ -196,6 +196,21 @@ fn usage() -> Result<ExitStatus> {
     Ok(ExitStatus::Usage)
 }
 
+fn checked_commit<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    id: fori_core::Id<H>,
+    checkout: bool,
+) -> Result<fori_core::Id<H>> {
+    let commit =
+        fori_history::peel(objects, id, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?.0;
+    if checkout {
+        let tree = revision::tree(objects, commit, &mut Vec::new())?;
+        crate::checkout_index::preflight_tree(ctx, objects, tree)?;
+    }
+    Ok(commit)
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut detach, mut replace, mut checkout, mut quiet) = (false, false, true, false);
     let mut create = None;
@@ -369,15 +384,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let mut start = rev.unwrap_or(OsStr::new("HEAD"));
     let mut branch_name = None;
+    let mut branch_target = None;
     let explicit_branch = create;
     let remote;
     if !detach && create.is_none() && !orphan {
         let short = rev.unwrap_or(basename);
         let full = [b"refs/heads/".as_slice(), short.as_bytes()].concat();
-        if let Ok(name) = RefName::new(&full)
-            && store.resolve(name)?.id.is_some()
-        {
+        let local = RefName::new(&full).ok().map(|name| store.resolve(name)).transpose()?;
+        if let Some(target) = local.filter(|target| target.id.is_some()) {
             start = short;
+            branch_target = Some(target);
             branch_name = Some(full);
         } else if (rev.is_some() || guess)
             && let Some(found) = crate::switch::remote_for(ctx, &*store, short.as_bytes())?
@@ -436,8 +452,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             return Err(Error::unsupported("worktree inside repository metadata"));
         }
     }
-    let objects = ctx.objects::<H>()?;
-    let id = if orphan {
+    let mut objects = ctx.objects::<H>()?;
+    let mut id = if orphan {
         create.get_or_insert(basename);
         crate::effects::index::check_write_config(ctx)?;
         fori_core::Id::null()
@@ -450,12 +466,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 _ => e,
             })?
             .id;
-        fori_history::peel(&objects, id, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?.0
+        checked_commit(ctx, &objects, id, checkout)?
     };
-    if checkout && !orphan {
-        let tree = revision::tree(&objects, id, &mut Vec::new())?;
-        crate::checkout_index::preflight_tree(ctx, &objects, tree)?;
-    }
     let committer = ctx.repo.config.reflog_ident()?;
     let policy = ctx.repo.policies()?;
     let (loose, packed, table, factor, sync) = (
@@ -490,10 +502,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if track.is_some() && create.is_none() {
         return Err(Error::invalid("--[no-]track can only be used if a new branch is created"));
     }
+    let trees = super::registrations(ctx)?;
     if force == 0
         && let Some(full) = &branch_name
     {
-        super::check_branch(ctx, &*store, full, true)?;
+        super::check_branch_in(&*store, full, &trees, None)?;
     }
     if let Some(name) = create
         && !orphan
@@ -514,7 +527,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if input.is_empty() {
         return Err(Error::invalid("invalid path ''"));
     }
-    let trees = super::registrations(ctx)?;
     let mut candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add", Path::new(input))?;
     let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
     let leaf = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
@@ -550,18 +562,57 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         if status != ExitStatus::Success {
             return Ok(status);
         }
+        // Branch hooks can claim the checkout or change the branch before add resumes.
+        let current = super::registrations(ctx)?;
+        candidate.check_registration(&trees, &current)?;
+        let full = branch_name.as_deref().ok_or_else(|| Error::invalid("missing worktree branch"))?;
+        let fresh = refs::store::<H>(ctx)?;
+        if force == 0 {
+            super::check_branch_in(&*fresh, full, &current, None)?;
+        }
+        let target = fresh.resolve(RefName::new(full)?)?;
+        let tip = target.id.ok_or_else(|| Error::invalid(format!("invalid reference: {}", name.to_string_lossy())))?;
+        if tip != id {
+            objects = ctx.objects::<H>()?;
+            id = checked_commit(ctx, &objects, tip, checkout)
+                .map_err(|e| Error::invalid(format!("cannot check out changed worktree branch: {e}")))?;
+        }
+        branch_target = Some(target);
         // Tracking configuration can legitimately change the common file.
         format = link_format(ctx, relative)?;
     }
     let common = &ctx.repo.layout.common_dir;
     let stale = candidate.reserve()?;
     let verify = || candidate.verify_add(&ctx.repo.layout, stage, parent);
+    let verify_branch = || -> Result<()> {
+        if let Some(full) = branch_name.as_deref() {
+            let name = RefName::new(full)?;
+            let fresh = refs::store::<H>(ctx)?;
+            let changed = if let Some(saved) = &branch_target {
+                let now = fresh.resolve(name)?;
+                now.name != saved.name || now.id != saved.id
+            } else {
+                // An orphan branch must still be unborn.
+                fresh.read(name)?.is_some()
+            };
+            if changed {
+                return Err(Error::invalid("worktree branch changed during retirement"));
+            }
+        }
+        Ok(())
+    };
     verify()?;
+    if stale.is_some() {
+        verify_branch()?;
+    }
     if let Some(format) = format {
         format.enable(ctx)?;
     }
     if let Some(stale) = stale {
-        stale.erase_if(|| verify().map(drop))?;
+        stale.erase_if(|| {
+            verify_branch()?;
+            verify().map(drop)
+        })?;
     }
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;

@@ -170,6 +170,17 @@ impl<'a> Candidate<'a> {
         Ok(Self { path, root, parent, existing, stale, force })
     }
 
+    pub(super) fn check_registration(&self, before: &[Registration], after: &[Registration]) -> Result<()> {
+        // A hook can register the destination and take it offline again. Force
+        // only authorizes the registration inspected before the hook ran.
+        let matches = |wt: &&Registration| wt.root == self.root;
+        let old = before.iter().filter(matches).map(|wt| &wt.dir);
+        if !old.eq(after.iter().filter(matches).map(|wt| &wt.dir)) {
+            return Err(Error::invalid("worktree destination registration changed"));
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&mut self) -> Result<Option<Reserved<'a>>> {
         self.stale.take().map(|plan| plan.reserve(self.force)).transpose()
     }

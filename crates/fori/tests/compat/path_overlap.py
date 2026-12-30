@@ -1343,6 +1343,88 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def add_branch_retirement(base, trace, table, change):
+    r = Repo(base, FORI, trace, table)
+    root, offline = base/'held', base/'offline'
+    admin = r.dot/'worktrees/held'
+    r.git('worktree add -q --detach ../held HEAD')
+    (root/'pending').write_bytes(b'saved\n')
+    r.git('-C ../held add pending')
+    r.git('-C ../held update-ref refs/worktree/private HEAD^')
+    (root/'pending').write_bytes(b'local\n')
+    root.rename(offline)
+    args = 'worktree add -q -f --relative-paths '
+    if change == 'orphan':
+        args += '--orphan -b topic ../held'
+        peer = 'branch topic HEAD^'
+    elif change == 'delete':
+        args += '-b topic ../held HEAD'
+        peer = 'update-ref -d refs/heads/topic'
+    else:
+        r.git('branch topic HEAD')
+        args += '../held topic'
+        peer = ('symbolic-ref refs/heads/topic refs/heads/main' if change == 'alias' else
+                'update-ref refs/heads/topic HEAD^')
+
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in admin.rglob('*') if p.is_file()}
+
+    before = image()
+    config = (r.dot/'config').read_bytes()
+    late = change == 'late'
+    gate = 'after-rename retired' if late else 'after-create worktrees/held/index.lock'
+    held = [] if late else ['worktrees/held/gitdir.lock', 'worktrees/held/index.lock']
+    status = r.overlap(args, gate, peer, pause_candidate=True, held=held, success=(False, True))
+    check(status == (128, 0) and not r.errors, (change, status, r.errors))
+    check(not root.exists() and image() == before, ('lost offline registration', change))
+    check(not list(r.dot.glob('.fori-stage-*')), 'leaked retirement stage')
+    check(r.git('show :pending', cwd=offline) == b'saved' and (offline/'pending').read_bytes() == b'local\n',
+          'lost offline edits')
+    check(r.git('rev-parse refs/worktree/private', cwd=offline).decode() == r.a, 'lost private ref')
+    if not late:
+        check((r.dot/'config').read_bytes() == config, 'changed format after losing branch')
+    if change == 'delete':
+        check(r.run('rev-parse --verify refs/heads/topic').returncode != 0, 'recreated deleted branch')
+    elif change == 'alias':
+        check(r.git('symbolic-ref refs/heads/topic') == b'refs/heads/main', 'lost peer symbolic target')
+    else:
+        check(r.oid('refs/heads/topic') == r.a, 'lost peer branch tip')
+    r.git('fsck --full --strict')
+
+
+def add_offline_peer(base, trace, table, force):
+    r = Repo(base, FORI, trace, table)
+    root, offline = base/'linked', base/'offline'
+    admin = r.dot/'worktrees/linked'
+    hook = r.dot/'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    r.env['PEER_GIT'] = str(GIT)
+    r.env['RECEIPT'] = str(r.root/'receipt')
+    hook.write_text('''#!/bin/sh
+set -e
+cat >/dev/null
+test "$1" = committed && test ! -f "$RECEIPT" || exit 0
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+"$PEER_GIT" -c core.hooksPath=/dev/null worktree add -q --detach ../linked HEAD^
+echo staged >../linked/pending
+"$PEER_GIT" -c core.hooksPath=/dev/null -C ../linked add pending
+mv ../linked ../offline
+echo done >"$RECEIPT"
+''')
+    hook.chmod(0o755)
+    config = (r.dot/'config').read_bytes()
+    option = '-f ' if force else ''
+    result = r.run('worktree add -q ' + option + '--relative-paths -b topic ../linked HEAD', exe=FORI)
+    check((r.root/'receipt').read_bytes() == b'done\n', 'missed branch hook')
+    check(result.returncode == 128 and not root.exists(), ('registered peer destination twice', result.stderr))
+    check(list(admin.parent.iterdir()) == [admin], 'changed peer registration')
+    check((r.dot/'config').read_bytes() == config, 'enabled relative links after peer registration')
+    check(r.git('show :pending', cwd=offline) == b'staged', 'lost peer staging')
+    check(r.git('rev-parse HEAD', cwd=offline).decode() == r.a, 'lost offline HEAD')
+    check(r.oid('refs/heads/topic') == r.b, 'rolled back published branch')
+    r.git('fsck --full --strict')
+
+
 def retirement_access(base, trace, table, action):
     r = Repo(base, FORI, trace, table)
     root = base/'linked'
@@ -1703,6 +1785,10 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    for change in ('orphan', 'delete', 'move', 'alias', 'late'):
+        add_branch_retirement(base/'branch'/change, trace, table, change)
+    for force in (False, True):
+        add_offline_peer(base/'offline-peer'/str(force), trace, table, force)
     prune_descriptors(base/'prune-descriptors', trace, table)
     for action in ('live', 'missing', 'prune', 'add', 'move', 'late', 'batch'):
         retirement_access(base/'access'/action, trace, table, action)
